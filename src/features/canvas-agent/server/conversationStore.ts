@@ -81,19 +81,20 @@ export function readConversationStageData(
   db: InstanceType<typeof Database>,
   userId: string,
   conversationId: string,
-): { stage: string; facts: Record<string, unknown> } {
+): { stage: string; facts: Record<string, unknown>; playbookId?: string } {
   const row = db.prepare(
     "SELECT agent_stage_data FROM canvas_agent_conversations WHERE id = ? AND user_id = ?"
   ).get(conversationId, userId) as { agent_stage_data?: string } | undefined;
   const raw = String(row?.agent_stage_data || "").trim();
   if (!raw) return { stage: "", facts: {} };
   try {
-    const parsed = JSON.parse(raw) as { stage?: unknown; facts?: unknown };
+    const parsed = JSON.parse(raw) as { stage?: unknown; facts?: unknown; playbookId?: unknown };
     return {
       stage: typeof parsed.stage === "string" ? parsed.stage : "",
       facts: parsed.facts && typeof parsed.facts === "object" && !Array.isArray(parsed.facts)
         ? parsed.facts as Record<string, unknown>
         : {},
+      ...(typeof parsed.playbookId === "string" && parsed.playbookId ? { playbookId: parsed.playbookId } : {}),
     };
   } catch {
     return { stage: "", facts: {} };
@@ -104,12 +105,13 @@ export function writeConversationStageData(
   db: InstanceType<typeof Database>,
   userId: string,
   conversationId: string,
-  next: { stage?: string; facts?: Record<string, unknown> },
+  next: { stage?: string; facts?: Record<string, unknown>; playbookId?: string },
 ): void {
   const current = readConversationStageData(db, userId, conversationId);
   const merged = {
     stage: next.stage ?? current.stage,
     facts: { ...current.facts, ...(next.facts || {}) },
+    playbookId: next.playbookId ?? current.playbookId ?? "",
     updatedAt: Date.now(),
   };
   db.prepare(

@@ -1,4 +1,4 @@
-﻿import { spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 
 const checks = [
   ["node", ["scripts/check-canvas-task-isolation.mjs"]],
@@ -15,6 +15,7 @@ const checks = [
   ["npx", ["tsx", "scripts/check-canvas-agent-conversations.ts"]],
   ["node", ["scripts/check-canvas-connect-reason.mjs"]],
   ["node", ["--experimental-strip-types", "scripts/check-canvas-delete-save.mjs"]],
+  ["npx", ["tsx", "scripts/check-layer-decompose.ts"]],
 ];
 
 for (const [command, args] of checks) {

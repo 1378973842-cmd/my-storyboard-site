@@ -63,13 +63,28 @@ export default defineConfig(({ mode }) => {
           : { host: 'localhost', port: 24679 },
       /** 画布 JSON 存于 data/，保存/删除时不触发整页 reload */
       watch: {
-        ignored: ['**/data/**'],
+        ignored: [
+          '**/data/**',
+          '**/uploads/**',
+          '**/public/uploads/**',
+          '**/*.tmp*',
+          '**/*.sqlite*',
+        ],
       },
       /** 无限画布 API 仍走原版 FastAPI（默认 canvas_source 启动在 3000） */
       proxy: {
         '/api': {
           target: process.env.CANVAS_API_ORIGIN || 'http://127.0.0.1:3000',
           changeOrigin: true,
+        },
+        /**
+         * 素材/图层拆分结果是站内真实文件（/uploads/layers/...，登录 Cookie + 同源签名控制）。
+         * 独立跑 vite dev 时若不代理，会被 SPA 回退成 index.html → <img> 裂图 / canvas 拿不到像素。
+         * 本项目平时用 `npm run dev`（Express 挂 vite middleware，同端口），此代理仅作兜底。
+         */
+        '/uploads': {
+          target: `http://127.0.0.1:${devHttpPort}`,
+          changeOrigin: false,
         },
       },
     },

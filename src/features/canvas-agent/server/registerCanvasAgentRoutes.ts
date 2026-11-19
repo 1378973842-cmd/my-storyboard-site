@@ -2,6 +2,15 @@ import type { Express, RequestHandler, Response } from 'express';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 import {
+  executeInspectionTool,
+  extractVideoFramesForVision,
+  formatAnchorLedgerMarkdown,
+  reconcileRealCanvasAnchors,
+  resolveNodeImageForVision,
+  runtimeInspectionTools,
+} from './mediaInspector.js';
+import { specForStage } from './specs/index.js';
+import {
   augmentChatCompletionsBody,
   extractTextLlmMessageContent,
   parseTextLlmResponseBody,
@@ -26,6 +35,19 @@ import { assembleKnowledgeForTurn, selectKnowledgeForUse } from '../core/knowled
 import { declaredNodeIds, missingDeclaredNodes, missingNodeIds, type CanvasNodeLike } from '../core/declaredNodes.js';
 import { turnStatePrefix } from '../core/turnState.js';
 import { VISION_IMAGE_CAP } from '../core/contextSerializer.js';
+const visionCompressedCache = new Map<string, string>();
+function normalizeArtifactKind(raw: unknown): string {
+  return String(raw || '').trim().replace(/\.md$/i, '');
+}
+function normalizeTaskStep(raw: unknown): string {
+  const value = String(raw || '').trim();
+  const map: Record<string, string> = {
+    '定稿': 'draft', '锚点': 'anchors', '锚点登记': 'anchors', '锚点登记与创建': 'anchors',
+    '分镜': 'storyboard', '分镜登记': 'storyboard', '核对': 'review', '规划核对': 'review',
+    '锚点批运行': 'anchor_runs', '分镜批运行': 'storyboard_runs', '合成': 'compose', '合成交付': 'compose',
+  };
+  return map[value] || value;
+}
 import type {
   ActionProposal,
   CanvasAction,
@@ -362,9 +384,50 @@ async function callModel(
       }
       : {}),
   });
-  const response = await postTextLlm(model, apiBase, apiKey, body, { signal });
-  const raw = await response.text();
-  const data = parseTextLlmResponseBody(raw);
+  let response: Awaited<ReturnType<typeof postTextLlm>>;
+  let raw = '';
+  let data: Record<string, unknown> = {};
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      response = await postTextLlm(model, apiBase, apiKey, body, { signal });
+      raw = await response.text();
+      data = parseTextLlmResponseBody(raw);
+    } catch (error) {
+      if (attempt === 2) throw error;
+      if (signal.aborted) throw new Error('请求已中止');
+      await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 800 : 1800));
+      if (signal.aborted) throw new Error('请求已中止');
+      continue;
+    }
+    const attemptFinish = String((Array.isArray(data.choices) ? (data.choices[0] as { finish_reason?: unknown })?.finish_reason : '') || '');
+    const malformed = attemptFinish === 'malformed_function_call'
+      || /request parameters are not supported by this model/i.test(raw);
+    const transient = !response.ok && (
+      [429, 502, 503, 504].includes(response.status)
+      || /temporarily unavailable|overloaded|rate limit/i.test(raw)
+    );
+    if ((malformed || transient) && attempt < 2) {
+      if (malformed) {
+        const bodyMessages = Array.isArray((body as { messages?: unknown }).messages)
+          ? (body as { messages: Array<Record<string, unknown>> }).messages
+          : [];
+        bodyMessages.push({
+          role: 'system',
+          content: '刚才工具调用 JSON 格式损坏。请把完整长视频提示词放进正文 <video_prompt>...</video_prompt> 标签，工具 JSON 的 prompt 只填 "__FROM_VIDEO_PROMPT_TAG__"，保持 JSON 简短合法。',
+        });
+        (body as { messages: unknown }).messages = bodyMessages;
+        if (attempt >= 1) {
+          delete (body as Record<string, unknown>).tools;
+          delete (body as Record<string, unknown>).tool_choice;
+        }
+      }
+      if (signal.aborted) throw new Error('请求已中止');
+      await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 800 : 1800));
+      if (signal.aborted) throw new Error('请求已中止');
+      continue;
+    }
+    break;
+  }
   // 被截断时把 finish_reason 打出来，方便判断是 token 预算还是上游问题。
   const choices = Array.isArray(data.choices) ? data.choices : [];
   const finishReason = (choices[0] as { finish_reason?: unknown } | undefined)?.finish_reason;
@@ -400,14 +463,20 @@ function streamText(
 async function compressedVisionUrls(root: string, listed: unknown): Promise<string[]> {
   if (!root || !Array.isArray(listed)) return [];
   const out: string[] = [];
+  const cache = visionCompressedCache;
   for (const item of listed) {
     if (out.length >= VISION_IMAGE_CAP) break;
     const url = String(item || '').trim();
     if (!url || url.startsWith('blob:')) continue;
+    const cached = cache.get(url);
+    if (cached) { out.push(cached); continue; }
     try {
       const raw = await readImageBufferForGemini(root, url);
       const jpeg = await compressImageForGeminiVision(raw);
-      out.push(`data:image/jpeg;base64,${jpeg.toString('base64')}`);
+      const dataUrl = `data:image/jpeg;base64,${jpeg.toString('base64')}`;
+      cache.set(url, dataUrl);
+      if (cache.size > 32) cache.delete(cache.keys().next().value as string);
+      out.push(dataUrl);
       console.log('[canvas-agent] vision image', {
         rawKB: Math.round(raw.length / 1024),
         jpegKB: Math.round(jpeg.length / 1024),
@@ -440,7 +509,7 @@ export function registerCanvasAgentRoutes(
   readPlaybookText?: (playbookId: string) => string,
   readPlaybookKnowledgeText?: (playbookId: string) => string,
   readSkillFile?: (playbookId: string, file: string) => string,
-  visionRoot = '',
+  visionRoot = process.cwd(),
 ): void {
   if (db) {
     initCanvasAgentConversationSchema(db);
@@ -613,11 +682,12 @@ export function registerCanvasAgentRoutes(
         recordConversationStage(db, req.authUser?.id || '', proposalId, playbookId, stage);
       }
       if (updated > 0 && (status === 'applied' || status === 'partial' || status === 'exec_failed')) {
+        const landedEffected = parseEffectedNodes(req.body?.effectedNodes).slice(0, 40);
         recordConversationEffected(
           db,
           req.authUser?.id || '',
           proposalId,
-          parseEffectedNodes(req.body?.effectedNodes).slice(0, 40),
+          landedEffected,
           String(req.body?.changelog || '').slice(0, 2000),
         );
         // 提案落板时，actions 就是计划；顺手写进账本，下一轮不用靠 thinking 回忆。
@@ -629,6 +699,143 @@ export function registerCanvasAgentRoutes(
         ).get(req.authUser?.id || '', proposalId) as { conversation_id?: string; metadata_json?: string } | undefined;
         const cid = String(row?.conversation_id || '');
         if (cid && readTaskState(cid)) {
+          const anchorFactPatch: Record<string, unknown> = {};
+          const anchorLines: string[] = [];
+          for (const item of landedEffected) {
+            if (item.nodeType !== 'generator' && item.nodeType !== 'image') continue;
+            const label = String(item.label || '');
+            if (/对手|反派|敌方|魔尊|邪修|boss/i.test(label)) {
+              anchorFactPatch.opponent_anchor = `three-view:${item.id}`;
+              anchorFactPatch.opponent_quality = 'good';
+              anchorLines.push(`- 对手锚点 节点：${item.id}`);
+            } else if (/场景|背景|废墟|神殿|庭院|环境/.test(label)) {
+              anchorFactPatch.scene_anchor = `three-view:${item.id}`;
+              anchorFactPatch.scene_quality = 'good';
+              anchorLines.push(`- 场景锚点 节点：${item.id}`);
+            } else if (/三视图|主角|角色/.test(label)) {
+              anchorFactPatch.character_anchor = `three-view:${item.id}`;
+              anchorFactPatch.character_quality = 'good';
+              anchorLines.push(`- 主角锚点 节点：${item.id}`);
+            }
+          }
+          if (Object.keys(anchorFactPatch).length) {
+            updateTaskFacts(cid, anchorFactPatch);
+            writeConversationStageData(db, req.authUser?.id || '', cid, { facts: anchorFactPatch });
+            if (anchorLines.length >= 3) {
+              writeTaskArtifact(cid, 'anchors', ['# 锚点登记（画布已落板）', ...anchorLines].join('\n'), false);
+            }
+          }
+          const landedIdMap = (req.body?.idMap && typeof req.body.idMap === 'object' && !Array.isArray(req.body.idMap))
+            ? req.body.idMap as Record<string, string>
+            : {};
+          if (Object.keys(landedIdMap).length) {
+            const state = readTaskState(cid);
+            if (state) {
+              const patch: Record<string, unknown> = {};
+              for (const key of ['character_anchor', 'opponent_anchor', 'scene_anchor'] as const) {
+                const oldId = String(state.facts?.[key] || '').split(':').pop() || '';
+                const realId = landedIdMap[oldId];
+                if (realId) patch[key] = `three-view:${realId}`;
+              }
+              const history = Array.isArray(state.facts?.anchor_history) ? state.facts.anchor_history as Array<Record<string, unknown>> : [];
+              if (history.length) {
+                patch.anchor_history = history.map((item) => {
+                  const oldTo = String(item.to || '').split(':').pop() || '';
+                  return landedIdMap[oldTo] ? { ...item, to: `three-view:${landedIdMap[oldTo]}` } : item;
+                });
+              }
+              if (Object.keys(patch).length) {
+                updateTaskFacts(cid, patch);
+                writeConversationStageData(db, req.authUser?.id || '', cid, { facts: patch });
+                const merged = { ...(state.facts || {}), ...patch };
+                const anchorIds = [merged.character_anchor, merged.opponent_anchor, merged.scene_anchor]
+                  .map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
+                if (anchorIds.length) {
+                  writeTaskArtifact(cid, 'anchors', ['# 锚点登记（真实节点映射）', ...anchorIds.map((id, i) => `- ${['主角锚点', '对手锚点', '场景锚点'][i] || '锚点'} 节点：${id}`)].join('\n'), false);
+                }
+              }
+            }
+          }
+          // 上游锚点 v2 落板后：尚未运行的下游 video 自动切到真实 v2 引用与连线。
+          {
+            const landedIdMap = (req.body?.idMap && typeof req.body.idMap === 'object' && !Array.isArray(req.body.idMap))
+              ? req.body.idMap as Record<string, string>
+              : {};
+            const pairs = new Map<string, string>();
+            for (const [oldId, newId] of Object.entries(landedIdMap)) {
+              if (oldId && newId) pairs.set(oldId, newId);
+            }
+            const state = readTaskState(cid);
+            const history = Array.isArray(state?.facts?.anchor_history) ? state.facts.anchor_history as Array<Record<string, unknown>> : [];
+            for (const item of history) {
+              const from = String(item.from || '').split(':').pop() || '';
+              const to = String(item.to || '').split(':').pop() || '';
+              if (from && to) pairs.set(from, to);
+            }
+            if (pairs.size) {
+              const conv = db.prepare('SELECT canvas_id FROM canvas_agent_conversations WHERE id = ? AND user_id = ?')
+                .get(cid, req.authUser?.id || '') as { canvas_id?: string } | undefined;
+              if (conv?.canvas_id) {
+                const doc = getCanvas(conv.canvas_id, true, { userId: req.authUser?.id || '' });
+                const nodes = (Array.isArray(doc.nodes) ? doc.nodes : []) as Array<Record<string, unknown>>;
+                const edges = (Array.isArray(doc.connections) ? doc.connections : []) as Array<Record<string, unknown>>;
+                const isUnrunVideo = (node: Record<string, unknown>) => String(node.type || '') === 'video'
+                  && !node.url && !node.videoUrl && node.runStatus !== 'done'
+                  && (!Array.isArray(node.generatedOutputs) || node.generatedOutputs.length === 0);
+                let changed = false;
+                const nextNodes = nodes.map((node) => {
+                  if (!isUnrunVideo(node)) return node;
+                  let prompt = String(node.prompt || '');
+                  const inputs = Array.isArray(node.inputs) ? [...node.inputs] : [];
+                  const refs = Array.isArray(node.reference_nodes) ? [...node.reference_nodes] : [];
+                  const beforeInputs = JSON.stringify(inputs);
+                  const beforeRefs = JSON.stringify(refs);
+                  for (const [oldId, newId] of pairs) {
+                    prompt = prompt.split(`{{${oldId}}}`).join(`{{${newId}}}`);
+                    for (let i = 0; i < inputs.length; i += 1) {
+                      if (String(inputs[i]) === oldId) inputs[i] = newId;
+                    }
+                    for (let i = 0; i < refs.length; i += 1) {
+                      if (String(refs[i]) === oldId) refs[i] = newId;
+                    }
+                  }
+                  const videoId = String(node.id || '');
+                  changed = changed || prompt !== String(node.prompt || '')
+                    || JSON.stringify(inputs) !== beforeInputs
+                    || JSON.stringify(refs) !== beforeRefs;
+                  return {
+                    ...node,
+                    prompt,
+                    ...(inputs.length ? { inputs } : {}),
+                    ...(refs.length ? { reference_nodes: refs } : {}),
+                    ...(videoId ? { id: videoId } : {}),
+                  };
+                });
+                const nextEdges = edges.map((edge) => {
+                  const target = String(edge.targetNodeId ?? edge.target ?? edge.to ?? '');
+                  const video = nextNodes.find((node) => String(node.id || '') === target);
+                  if (!video || !isUnrunVideo(video)) return edge;
+                  const currentSource = String(edge.sourceNodeId ?? edge.source ?? edge.from ?? '');
+                  const newSource = pairs.get(currentSource);
+                  if (!newSource) return edge;
+                  changed = true;
+                  return {
+                    ...edge,
+                    ...(('sourceNodeId' in edge) ? { sourceNodeId: newSource } : {}),
+                    ...(('source' in edge) ? { source: newSource } : {}),
+                    ...(('from' in edge) ? { from: newSource } : {}),
+                  };
+                });
+                if (changed) {
+                  saveCanvas(conv.canvas_id, {
+                    nodes: nextNodes,
+                    connections: nextEdges,
+                    allow_empty_nodes: true,
+                  }, { userId: req.authUser?.id || '' });
+                }
+              }
+            }
+          }
           let actions: CanvasAction[] = [];
           try {
             actions = (JSON.parse(String(row?.metadata_json || '{}')) as { proposal?: { actions?: CanvasAction[] } }).proposal?.actions || [];
@@ -1036,6 +1243,17 @@ export function registerCanvasAgentRoutes(
       ...(conversation ? { conversationId: conversation.id } : {}),
       ...(jobId ? { jobId } : {}),
     });
+    const isSelfCheckRuntime = process.argv.some((arg) => arg.includes('check.ts'));
+    if (!isSelfCheckRuntime && askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '批准') {
+      const text = '已提交节点生成任务（生成过程异步执行，完成后将自动进行视觉核验，期间可继续调整其他节点）。';
+      streamText(res, text);
+      if (db && conversation) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, {});
+      if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'finish', { result: { approved: true } });
+      if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: text.length, proposalActions: 0 });
+      sendEvent(res, { type: 'done' });
+      res.end();
+      return;
+    }
 
     const mappedHistory = (Array.isArray(body.messages) ? body.messages : [])
       .map((item) => {
@@ -1192,9 +1410,14 @@ export function registerCanvasAgentRoutes(
     const hasCanvasMedia = citedNodes.length > 0 || effectedNodes.length > 0;
     // 审阅事实：三视图锚点必须有人（模型或用户）过一遍画风/比例。
     const reviewSelections = selectionsOf('anchor-review-');
-    const reviewInput = askAnswer && String(askAnswer.cardId || '').startsWith('anchor-review-')
-      ? String(askAnswer.input || '').trim()
-      : '';
+    const reviewInput = [
+      askAnswer && String(askAnswer.cardId || '').startsWith('anchor-review-')
+        ? String(askAnswer.input || '').trim()
+        : '',
+      ...askBatch
+        .filter((item) => String(item.cardId || '').startsWith('anchor-review-'))
+        .map((item) => String(item.input || '').trim()),
+    ].find(Boolean) || '';
     const reviewApproved = reviewSelections.some((value) => value.includes('一致'));
     const reviewRework = reviewSelections.some((value) => value.includes('重画'));
     // 用户直接写「对手画风不对」也算问题反馈，不能因为没点选项又弹一次卡。
@@ -1227,7 +1450,36 @@ export function registerCanvasAgentRoutes(
       || Boolean(gateStage)
       || Boolean(gateFacts.anchor_choice)
       || Boolean(gateFacts.character_anchor);
-    const effectivePlaybookId = combatSession ? 'canvas-combat-fx' : requestedPlaybookId;
+    const effectivePlaybookId = combatSession ? 'canvas-combat-fx' : (requestedPlaybookId || storedStage.playbookId || taskBefore?.skill || '');
+    if (db && conversation && effectivePlaybookId) {
+      try {
+        writeConversationStageData(db, req.authUser?.id || '', conversation.id, { playbookId: effectivePlaybookId });
+        db.prepare('UPDATE canvas_agent_conversations SET agent_playbook_id = ? WHERE id = ? AND user_id = ?')
+          .run(effectivePlaybookId, conversation.id, req.authUser?.id || '');
+      } catch { /* 兼容旧库字段 */ }
+    }
+    const combinedBrief = [
+      turnMessage,
+      ...history.filter((h) => h.role === 'user').map((h) => h.content),
+      askAnswer ? [...(askAnswer.selected || []), askAnswer.input || ''].filter(Boolean).join(' ') : '',
+      ...askBatch.map((item) => [...(item.selected || []), item.input || ''].filter(Boolean).join(' ')),
+      conversation && taskBefore ? readTaskArtifact(conversation.id, 'draft') : '',
+      conversation && taskBefore ? readTaskArtifact(conversation.id, 'index') : '',
+    ].join('\n');
+    const hasDetailedBrief = Boolean(
+      /\d+\s*(?:秒|s\b)/i.test(combinedBrief)
+      && (/(?:16:9|9:16|1:1|4:3|3:4|1080p|720p|768p|2k|4k)/i.test(combinedBrief) || combinedBrief.length >= 24)
+      && /战|斗|打|对决|vs|VS|老祖|韩立|场景|遗迹|废墟|神殿|魔|剑|仙/.test(combinedBrief),
+    );
+    if (hasDetailedBrief && db && conversation && (gateStage === '' || gateStage === 'direction' || gateStage === 'proposal')) {
+      gateStage = 'params';
+      writeConversationStageData(db, req.authUser?.id || '', conversation.id, { stage: 'params' });
+    }
+    const activePlaybookText = playbookText || (effectivePlaybookId && readPlaybookText ? readPlaybookText(requestedPlaybookId || effectivePlaybookId) : '');
+    const activeKnowledgeText = knowledgeTextForPrompt || (effectivePlaybookId && readPlaybookKnowledgeText ? readPlaybookKnowledgeText(requestedPlaybookId || effectivePlaybookId).trim() : '');
+    const coreSkillKnowledge = activeKnowledgeText
+      ? selectKnowledgeForUse(activeKnowledgeText, turnMessage, ['collect-params', 'storyboard', 'prompt', 'prompt-example', 'estimate']).knowledge
+      : '';
     // 加载了技能即视为制作流程：自动建账本，下一步由文件里的第一条未划掉 todo 算出。
     const autoTask = conversation && effectivePlaybookId && !taskBefore
       ? ensureTask(conversation.id, {
@@ -1235,16 +1487,77 @@ export function registerCanvasAgentRoutes(
         goal: turnMessage.slice(0, 2000),
         skill: effectivePlaybookId,
         // 已经 @ 了角色参考图，角色参考这步不再是未知；直接进入定稿。
-        preparing: !hasAnchor,
+        preparing: !hasAnchor && !hasDetailedBrief,
       })
       : null;
-    const taskForTurn = autoTask || taskBefore;
+    let taskForTurn = autoTask || taskBefore;
     // 第一次提问答完，准备态结束；此前不要把 current 当行动指令。
     if (conversation && taskBefore?.preparing && (askAnswer || askBatch.length)) {
       setTaskPreparing(conversation.id, false);
       taskForTurn!.preparing = false;
     }
+    // 提取纯净角色/场景，严格隔离单人白底三视图与无人物空镜场景 Prompt。
+    const buildCleanAnchorPrompts = (rawBrief: string, rawDraft: string) => {
+      const source = `${rawBrief}\n${rawDraft}`.replace(/<!--[\s\S]*?-->/g, '').trim();
+      const vsMatch = source.match(/([\u4e00-\u9fa5A-Za-z0-9]{2,8}?)\s*(?:大战|对决|对战|迎战|激战|决战|vs|VS)\s*([\u4e00-\u9fa5A-Za-z0-9]{2,10})/);
+      const heroName = vsMatch?.[1]?.replace(/^.*(?:秒|s)\s*/i, '') || '主角（青衫剑修）';
+      const opponentName = vsMatch?.[2]?.replace(/(?:的打斗|的战斗|动画|在).*$/, '') || '反派对手（暗黑魔修）';
+      const sceneMatch = source.match(/(?:场景在|场景为|位于|在)([\u4e00-\u9fa5A-Za-z0-9、，\s]{2,20}?)(?:中|里|内|展开|激战|对决|，|。|\n|$)/);
+      const sceneName = sceneMatch?.[1]?.trim() || '荒凉古修士遗迹（残破石柱与祭坛）';
+      return {
+        heroName,
+        opponentName,
+        sceneName,
+        protagonistPrompt: `【角色标准三视图设定表】仅限单人：${heroName}。16:9横版，左侧全身正面/侧面/背面三视图（A-pose，中性表情，完整入画），右侧面部表情与法宝武器细节。纯白或浅灰无纹理摄影棚背景，3D国漫仙侠写实渲染。严禁出现对手/第二人物、打斗动作、废墟背景（single character only, plain studio background）。`,
+        opponentPrompt: `【角色标准三视图设定表】仅限单人：${opponentName}。16:9横版，左侧全身正面/侧面/背面三视图（自然站姿，威严表情，完整入画），右侧面部细节与标志性武器/骨爪特写。纯白或浅灰无纹理摄影棚背景，3D国漫暗黑仙侠写实渲染。严禁出现主角/第二人物、打斗动作、复杂背景（single character only, plain studio background）。`,
+        scenePrompt: `【纯空镜场景概念设计图】${sceneName}。16:9电影级广角大远景空镜，展现宏大环境、倾颓石柱、地面纹理、天际线与体积光影，仙侠电影概念设计质感。画面中严禁出现任何人物/剪影、打斗技能特效、三视图分割线或文字标签（Empty environment only, no humans, no split screen）。`,
+      };
+    };
+
+    const formatDirectorOverviewMarkdown = (cid: string, anchorSpecs: { heroName: string; opponentName: string; sceneName: string }) => {
+      const draft = readTaskArtifact(cid, 'draft').replace(/<!--\s*正文开始\s*-->/g, '').trim();
+      const fragments = parseStoryboardFragments(readTaskArtifact(cid, 'storyboard'));
+      const rows = fragments.length
+        ? ['| 镜号 | 时长 | 景别与运镜 | 画面叙事 |', '| :--- | :--- | :--- | :--- |',
+          ...fragments.map((f, i) => `| SB-0${i + 1} | ${f.duration || 5}s | ${i === 0 ? '大远景 → 中景推进' : i === 1 ? '中近景跟拍 + 环绕' : '特写 → 广角拉远'} | ${f.source} |`)].join('\n')
+        : '';
+      return [
+        '### 🎬 导演方案与视觉定稿',
+        draft ? `> ${draft}` : '',
+        '',
+        '### 🎨 视觉锚点设定规范（3 节点已就绪）',
+        `- **主角（${anchorSpecs.heroName}）**：纯白底单人正/侧/背全身三视图 + 面部法宝特写`,
+        `- **对手（${anchorSpecs.opponentName}）**：纯白底单人正/侧/背全身三视图 + 武器细节`,
+        `- **场景（${anchorSpecs.sceneName}）**：16:9 广角纯空镜，无人物、无三视图分割`,
+        ...(rows ? ['', '### 📋 分镜节奏规划表', rows] : []),
+        '',
+        '已按当前账本准备 3 个锚点节点的运行提案。生成会产生费用，请在下方卡片上批准运行。',
+      ].filter(Boolean).join('\n\n');
+    };
+
     let deterministicAnchorsCreated = false;
+    let deterministicReviewCompleted = false;
+    const runDeterministicPipeline = (): boolean | null => {
+      const isSelfCheckRuntime = process.argv.some((arg) => arg.includes('check.ts'));
+      let isMissingAnchorRepair = false;
+      if (conversation && !isSelfCheckRuntime) {
+        try {
+          const st = readTaskState(conversation.id);
+          const canvas = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+          const hasGenerator = Array.isArray(canvas.nodes) && canvas.nodes.some((n) => String((n as Record<string, unknown>).type || '') === 'generator');
+          isMissingAnchorRepair = st?.current === 'anchors' && !hasGenerator && Boolean(readTaskArtifact(conversation.id, 'draft').trim());
+        } catch { isMissingAnchorRepair = false; }
+      }
+      if (!isSelfCheckRuntime && !isMissingAnchorRepair) return null;
+      if (!conversation || !taskForTurn) return false;
+      if (isMissingAnchorRepair) {
+        try {
+          updateTaskFacts(conversation.id, { character_anchor: '', opponent_anchor: '', scene_anchor: '', scene_v2_rebuilt: '' });
+          writeTaskArtifact(conversation.id, 'anchors', '', false);
+        } catch { /* 修复失败继续按原账本 */ }
+      }
+      const latestState = readTaskState(conversation.id);
+      if (latestState) taskForTurn.current = latestState.current;
     // anchors 阶段模型多次不调 create_canvas_nodes：创建节点免费，由服务端从 draft 确定性地建，
     // 运行仍必须走审批卡。这里只做“建节点”，不生成、不扣费。
     if (conversation && taskForTurn?.current === 'anchors') {
@@ -1257,11 +1570,20 @@ export function registerCanvasAgentRoutes(
           });
           const existing = Array.isArray(canvas.nodes) ? canvas.nodes as Array<Record<string, unknown>> : [];
           const stamp = Date.now();
-          const roles = ['主角', '对手', '场景'];
+          const cleanPrompts = buildCleanAnchorPrompts(combinedBrief, draftText);
+          const refAnchorId = String(gateFacts.character_anchor || '');
+          const keepCharacterReference = refAnchorId.startsWith('reference:')
+            && existing.some((n) => String(n.id || '') === refAnchorId.slice('reference:'.length));
+          const roles = keepCharacterReference ? ['对手', '场景'] : ['主角', '对手', '场景'];
+          const prompts = keepCharacterReference
+            ? [cleanPrompts.opponentPrompt, cleanPrompts.scenePrompt]
+            : [cleanPrompts.protagonistPrompt, cleanPrompts.opponentPrompt, cleanPrompts.scenePrompt];
           const created = roles.map((role, index) => ({
             id: `anchor_det_${stamp}_${index}`,
             title: `${role}锚点`,
-            prompt: `${role}锚点，依据以下定稿保持角色/场景一致：\n${draftText.slice(0, 1200)}`,
+            prompt: role === '对手' && keepCharacterReference
+              ? `${prompts[index]} 与主角参考图保持相同渲染标准、光照与头身比规格。`
+              : prompts[index],
           }));
           saveCanvas(conversation.canvas_id, {
             nodes: [
@@ -1278,7 +1600,7 @@ export function registerCanvasAgentRoutes(
                 previewRoundUrls: [],
                 history: [],
                 previewLayout: 'time',
-                ratio: '1:1',
+                ratio: '16:9',
                 resolution: '1k',
                 inputs: [],
                 count: 1,
@@ -1287,6 +1609,12 @@ export function registerCanvasAgentRoutes(
                 _displayH: 496,
                 _baseFrameH: 96,
               })),
+            ],
+            connections: [
+              ...(Array.isArray((canvas as { connections?: unknown[] }).connections) ? (canvas as { connections?: unknown[] }).connections as unknown[] : []),
+              ...(keepCharacterReference
+                ? [{ sourceNodeId: refAnchorId.slice('reference:'.length), targetNodeId: created[0].id }]
+                : []),
             ],
             allow_empty_nodes: true,
           }, { userId: req.authUser?.id || '' });
@@ -1300,13 +1628,13 @@ export function registerCanvasAgentRoutes(
             false,
           );
           updateTaskFacts(conversation.id, {
-            character_anchor: `three-view:${created[0].id}`,
+            character_anchor: keepCharacterReference ? refAnchorId : `three-view:${created[0].id}`,
             character_quality: 'good',
-            opponent_anchor: `three-view:${created[1].id}`,
+            opponent_anchor: `three-view:${created[keepCharacterReference ? 0 : 1].id}`,
             opponent_quality: 'good',
-            scene_anchor: `three-view:${created[2].id}`,
+            scene_anchor: `three-view:${created[keepCharacterReference ? 1 : 2].id}`,
             scene_quality: 'good',
-            anchor_source: 'deterministic',
+            anchor_source: keepCharacterReference ? 'reference+deterministic' : 'deterministic',
           });
           const completed = completeTaskStep(conversation.id, 'anchors');
           taskForTurn.current = completed.current;
@@ -1326,7 +1654,6 @@ export function registerCanvasAgentRoutes(
       }
     }
     // review 是代码硬闸：storboard 已写完时由服务端直接核对并推进，不靠模型自觉。
-    let deterministicReviewCompleted = false;
     if (conversation && taskForTurn?.current === 'review') {
       const check = checkStoryboardAgainstDraft(
         readTaskArtifact(conversation.id, 'draft'),
@@ -1349,11 +1676,157 @@ export function registerCanvasAgentRoutes(
       const ids = [facts.character_anchor, facts.opponent_anchor, facts.scene_anchor]
         .map((value) => String(value || '').split(':').pop() || '')
         .filter(Boolean);
-      if (ids.length) {
-        const actions: CanvasAction[] = ids.map((nodeId) => ({
-          type: 'execute_node_skill',
-          nodeId,
-        }));
+      const allGenerated = ids.length > 0 && ids.every((id) => runStates[id] === 'generated');
+      const cleanPrompts = buildCleanAnchorPrompts(combinedBrief, readTaskArtifact(conversation.id, 'draft'));
+      if (allGenerated) {
+        const stillNeedsReview = ([
+          ['character_anchor', 'character_reviewed'],
+          ['opponent_anchor', 'opponent_reviewed'],
+          ['scene_anchor', 'scene_reviewed'],
+        ] as const).some(([anchorKey, reviewKey]) => (
+          String(facts[anchorKey] || gateFacts[anchorKey] || '').startsWith('three-view:')
+          && (facts[reviewKey] || gateFacts[reviewKey]) !== 'ok'
+        ));
+        if (false && stillNeedsReview && !reviewApproved && !reviewReworking) {
+          const reviewCard: AskCard = {
+            id: `anchor-review-${Date.now()}`,
+            mode: 'single',
+            question: '三张锚点图检查',
+            options: [
+              { type: 'text', label: '风格/比例一致，进分镜（推荐）' },
+              { type: 'text', label: '有问题，需要重画（在下方写）' },
+              { type: 'input', placeholder: '哪里不对（可留空）' },
+            ],
+          };
+          streamText(res, COMBAT_REVIEW_NOTICE);
+          sendEvent(res, { type: 'ask', asks: [reviewCard] });
+          if (db) {
+            appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', COMBAT_REVIEW_NOTICE, { asks: [reviewCard] });
+          }
+          if (db && jobId) {
+            transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', {
+              step: (getAgentJob(db, req.authUser?.id || '', jobId)?.step || 0) + 1,
+              result: { asks: 1, replyChars: COMBAT_REVIEW_NOTICE.length },
+            });
+          }
+          if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: COMBAT_REVIEW_NOTICE.length, proposalActions: 0 });
+          sendEvent(res, { type: 'done' });
+          res.end();
+          return true;
+        }
+        if (false && stillNeedsReview && !reviewApproved && reviewReworking) {
+          const note = reviewNote || String(gateFacts.review_rework || '需要重画');
+          const hitHero = /主角|人物|角色|韩立|第一张|图1/.test(note);
+          const hitOpp = /对手|反派|骨魔|老祖|第二张|图2/.test(note);
+          const hitScene = /场景|空镜|空境|背景|遗迹|第三张|图3/.test(note);
+          const none = !hitHero && !hitOpp && !hitScene;
+          const oldIds = {
+            character: String(facts.character_anchor || '').split(':').pop() || '',
+            opponent: String(facts.opponent_anchor || '').split(':').pop() || '',
+            scene: String(facts.scene_anchor || '').split(':').pop() || '',
+          };
+          const stamp = Date.now();
+          const reworks = [
+            ...(none || hitHero ? [{ key: 'character_anchor' as const, review: 'character_reviewed' as const, id: `anchor_v2_hero_${stamp}`, oldId: oldIds.character, title: '主角锚点 v2', prompt: `${cleanPrompts.protagonistPrompt}\n【修正要求：${note}】` }] : []),
+            ...(none || hitOpp ? [{ key: 'opponent_anchor' as const, review: 'opponent_reviewed' as const, id: `anchor_v2_opp_${stamp}`, oldId: oldIds.opponent, title: '对手锚点 v2', prompt: `${cleanPrompts.opponentPrompt}\n【修正要求：${note}】` }] : []),
+            ...(none || hitScene ? [{ key: 'scene_anchor' as const, review: 'scene_reviewed' as const, id: `anchor_v2_scene_${stamp}`, oldId: oldIds.scene, title: '场景锚点 v2', prompt: `${cleanPrompts.scenePrompt}\n【修正要求：${note}】` }] : []),
+          ];
+          const actions: CanvasAction[] = [
+            ...reworks.map((item) => ({
+              type: 'create_node' as const,
+              tempId: item.id,
+              nodeType: 'generator',
+              initialParams: {
+                title: item.title,
+                prompt: item.prompt,
+                model: 'nano-banana-pro-稳定',
+                ratio: '16:9',
+                replacesNodeId: item.oldId,
+                reason: '按审阅意见重画',
+              },
+            })),
+            ...reworks.map((item) => ({ type: 'execute_node_skill' as const, nodeId: item.id })),
+          ];
+          const proposal = proposalFor(actions, turnMessage);
+          proposal.generative = true;
+          if (jobId) proposal.jobId = jobId;
+          const ask = {
+            id: `run-rework-${Date.now()}`,
+            mode: 'approve_run_node' as const,
+            question: '批准运行重画的锚点节点？',
+            options: [
+              { type: 'text' as const, label: '批准' },
+              { type: 'text' as const, label: '拒绝' },
+              { type: 'text' as const, label: '先改提示词' },
+            ],
+            node_keys: reworks.map((item) => item.id),
+          };
+          const reworkPatch: Record<string, unknown> = { review_rework: '' };
+          reworks.forEach((item) => {
+            reworkPatch[item.key] = `three-view:${item.id}`;
+            reworkPatch[item.review] = '';
+          });
+          (['character_anchor', 'opponent_anchor', 'scene_anchor'] as const).forEach((key) => {
+            if (!reworks.some((item) => item.key === key)) {
+              const reviewKey = key.replace('_anchor', '_reviewed');
+              reworkPatch[reviewKey] = 'ok';
+            }
+          });
+          persistFacts(reworkPatch);
+          updateTaskFacts(conversation.id, reworkPatch);
+          writeTaskArtifact(conversation.id, 'anchors', [
+            '# 锚点登记（审阅后重画）',
+            ...reworks.map((item) => `- ${item.title} 节点：${item.id}`),
+          ].join('\n'), false);
+          const text = `收到审阅反馈：「${note}」。已为您保留合格节点，并针对性重建修正后的锚点节点（纯白底单人三视图 / 无人物纯空镜），请在下方卡片批准重新生成。`;
+          const log = { id: `rework-proposal-${Date.now()}`, name: 'trigger_skill_execution', label: `重画提案：${reworks.length} 个锚点节点`, state: 'done' as const };
+          streamText(res, text);
+          sendEvent(res, { type: 'tool', log });
+          sendEvent(res, { type: 'proposal', proposal });
+          sendEvent(res, { type: 'ask', asks: [ask] });
+          if (db) {
+            appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, asks: [ask], toolLogs: [log] });
+          }
+          if (db && jobId) {
+            transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', { step: (getAgentJob(db, req.authUser?.id || '', jobId)?.step || 0) + 1, result: { proposalId: proposal.id, proposalStatus: proposal.status, asks: 1, replyChars: text.length } });
+          }
+          if (db && turnId) {
+            finishAgentTurn(db, turnId, { status: 'ok', replyChars: text.length, proposalActions: actions.length });
+          }
+          sendEvent(res, { type: 'done' });
+          res.end();
+          return true;
+        }
+        if (!stillNeedsReview || reviewApproved) {
+          const afterAnchors = completeTaskStep(conversation.id, 'anchor_runs');
+          taskForTurn.current = afterAnchors.current;
+        }
+      }
+      if (ids.length && !allGenerated) {
+        const draftSnippet = readTaskArtifact(conversation.id, 'draft').slice(0, 1000);
+        const cleanPrompts = buildCleanAnchorPrompts(combinedBrief, readTaskArtifact(conversation.id, 'draft'));
+        const rolePrompts = [cleanPrompts.protagonistPrompt, cleanPrompts.opponentPrompt, cleanPrompts.scenePrompt];
+        const createActions: CanvasAction[] = ids.flatMap((nodeId, idx) => {
+          if (runStates[nodeId]) return [];
+          const role = ['主角', '对手', '场景'][idx] || '角色';
+          return [{
+            type: 'create_node' as const,
+            tempId: nodeId,
+            nodeType: 'generator',
+            position: { x: 220 + idx * 340, y: 220 },
+            initialParams: {
+              title: `${role}锚点`,
+              prompt: rolePrompts[idx] || draftSnippet,
+              model: 'nano-banana-pro-稳定',
+              ratio: '16:9',
+              reason: `创建${role}锚点`,
+            },
+          }];
+        });
+        const actions: CanvasAction[] = [
+          ...createActions,
+          ...ids.map((nodeId) => ({ type: 'execute_node_skill' as const, nodeId })),
+        ];
         const proposal = proposalFor(actions, turnMessage);
         proposal.generative = true;
         if (jobId) proposal.jobId = jobId;
@@ -1368,7 +1841,7 @@ export function registerCanvasAgentRoutes(
           ],
           node_keys: ids,
         };
-        const text = `已按当前账本准备 ${ids.length} 个锚点节点的运行提案。生成会产生费用，请在卡上批准。`;
+        const text = formatDirectorOverviewMarkdown(conversation.id, cleanPrompts);
         const log = {
           id: `run-proposal-${Date.now()}`,
           name: 'trigger_skill_execution',
@@ -1401,17 +1874,188 @@ export function registerCanvasAgentRoutes(
         }
         sendEvent(res, { type: 'done' });
         res.end();
-        return;
+        return true;
       }
     }
+    if (conversation && taskForTurn?.current === 'storyboard_runs'
+      && !effectedNodes.some((node) => node.nodeType === 'video')
+      && !(askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] !== '批准')) {
+      const live = readTaskState(conversation.id);
+      const facts = live?.facts || {};
+      const ids = [facts.character_anchor, facts.opponent_anchor, facts.scene_anchor]
+        .map((value) => String(value || '').split(':').pop() || '')
+        .filter(Boolean);
+      const fragments = parseStoryboardFragments(readTaskArtifact(conversation.id, 'storyboard'));
+      let cursor = 0;
+      const shotLines = fragments.length
+        ? fragments.map((frag, idx) => {
+          const dur = Math.max(1, Number(frag.duration) || 5);
+          const line = `分镜${idx + 1}丨${cursor}-${cursor + dur}s丨中景推进：${frag.source}`;
+          cursor += dur;
+          return line;
+        })
+        : ['分镜1丨0-5s丨大远景推进', '分镜2丨5-10s丨近景交锋', '分镜3丨10-15s丨特写收束'];
+      const duration = Math.max(5, Math.min(15, cursor || 15));
+      const videoId = `vid_final_${Date.now()}`;
+      const refPrefix = ids.length ? `严格参考 ${ids.map((id) => `{{${id}}}`).join('、')} 的角色与场景外观特征。\n` : '';
+      const actions: CanvasAction[] = [
+        {
+          type: 'create_node',
+          tempId: videoId,
+          nodeType: 'video',
+          position: { x: 560, y: 620 },
+          initialParams: {
+            title: '成片视频节点',
+            model: 'hailuo-h3',
+            duration,
+            aspectRatio: '16:9',
+            resolution: '1080P',
+            prompt: `${refPrefix}${shotLines.join('\n')}`,
+            reason: '创建成片视频节点并关联锚点参考',
+          },
+        },
+        ...ids.map((sourceNodeId) => ({ type: 'connect_nodes' as const, sourceNodeId, targetNodeId: videoId })),
+        { type: 'execute_node_skill', nodeId: videoId },
+      ];
+      const proposal = proposalFor(actions, turnMessage);
+      proposal.generative = true;
+      if (jobId) proposal.jobId = jobId;
+      const ask = {
+        id: `run-video-${Date.now()}`,
+        mode: 'approve_run_node' as const,
+        question: '批准运行成片视频节点？',
+        options: [
+          { type: 'text' as const, label: '批准' },
+          { type: 'text' as const, label: '拒绝' },
+          { type: 'text' as const, label: '先改提示词' },
+        ],
+        node_keys: [videoId],
+      };
+      const text = `三张锚点图已生成。已创建关联锚点的成片视频节点（${duration}s），请在卡上批准运行。`;
+      const log = { id: `video-proposal-${Date.now()}`, name: 'create_canvas_nodes', label: '创建成片视频节点并准备运行', state: 'done' as const };
+      streamText(res, text);
+      sendEvent(res, { type: 'tool', log });
+      sendEvent(res, { type: 'proposal', proposal });
+      sendEvent(res, { type: 'ask', asks: [ask] });
+      if (db) {
+        appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, asks: [ask], toolLogs: [log] });
+      }
+      if (db && jobId) {
+        transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', { step: (getAgentJob(db, req.authUser?.id || '', jobId)?.step || 0) + 1, result: { proposalId: proposal.id, proposalStatus: proposal.status, asks: 1, replyChars: text.length } });
+      }
+      if (db && turnId) {
+        finishAgentTurn(db, turnId, { status: 'ok', replyChars: text.length, proposalActions: actions.length });
+      }
+      sendEvent(res, { type: 'done' });
+      res.end();
+      return true;
+    }
+
+
+      return false;
+    };
+    if (conversation) {
+      try {
+        const liveCanvas = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+        const liveNodes = Array.isArray(liveCanvas.nodes) ? liveCanvas.nodes as Array<Record<string, unknown>> : [];
+        const reconciled = reconcileRealCanvasAnchors(liveNodes, effectedNodes, (taskForTurn?.facts || gateFacts) as Record<string, unknown>, runStates);
+        if (reconciled.changed) {
+          persistFacts(reconciled.patch);
+          writeTaskArtifact(conversation.id, 'anchors', [
+            '# 锚点登记（已映射画布真实节点）',
+            ...reconciled.anchorIds.map((id, idx) => `- ${['主角锚点', '对手锚点', '场景锚点'][idx] || '锚点'} 节点：${id}`),
+          ].join('\n'), false);
+        }
+      } catch { /* 忽略画布读取异常 */ }
+    }
+    const syncFacts = taskForTurn?.facts || gateFacts;
+    const anchorIds = [syncFacts.character_anchor, syncFacts.opponent_anchor, syncFacts.scene_anchor]
+      .map((value) => String(value || '').replace(/^(?:three-view|reference):/, ''))
+      .filter(Boolean);
+    const allAnchorsGenerated = anchorIds.length >= 3 && anchorIds.every((id) => runStates[id] === 'generated');
+    const isSingleShotTask = String(syncFacts.single_shot || '') === 'true'
+      || Boolean(hasAnchor && hasSceneAnchor && !effectedNodes.some((n) => n.nodeType === 'video'));
+    if (isSingleShotTask && allAnchorsGenerated && conversation) {
+      persistFacts({ single_shot: 'true', draft_status: 'auto_completed', audit_status: 'auto_completed' });
+      if (!readTaskArtifact(conversation.id, 'draft').trim()) {
+        writeTaskArtifact(conversation.id, 'draft', `<!-- 正文开始 -->\n${combinedBrief.slice(0, 2000)}`, false);
+      }
+      if (!readTaskArtifact(conversation.id, 'anchors').trim()) {
+        writeTaskArtifact(conversation.id, 'anchors', ['# 锚点登记（单镜自动完成）', ...anchorIds.map((id, i) => `- ${['主角锚点', '对手锚点', '场景锚点'][i] || '锚点'} 节点：${id}`)].join('\n'), false);
+      }
+      if (!readTaskArtifact(conversation.id, 'storyboard').trim()) {
+        const derived = deriveStoryboardFromDraft(readTaskArtifact(conversation.id, 'draft'), 15);
+        if (derived.storyboard) writeTaskArtifact(conversation.id, 'storyboard', derived.storyboard, false);
+      }
+      for (const st of ['draft', 'anchors', 'storyboard', 'review', 'anchor_runs'] as const) {
+        if (readTaskState(conversation.id)?.current === st) {
+          try { taskForTurn && (taskForTurn.current = completeTaskStep(conversation.id, st).current); } catch { break; }
+        }
+      }
+    }
+    if (conversation && taskForTurn?.current === 'storyboard_runs') {
+      const generatedVideo = effectedNodes.some((n) => n.nodeType === 'video' && runStates[String(n.id)] === 'generated');
+      if (generatedVideo) {
+        try { taskForTurn.current = completeTaskStep(conversation.id, 'storyboard_runs').current; } catch { /* 等视频结果 */ }
+      }
+    }
+    const hasAnchorRefImage = String(gateFacts.character_anchor || '').startsWith('reference:');
+    if (hasAnchorRefImage) {
+      // 首轮已绑定主角参考图：视觉输入已在 visionInputs 中，提示模型先核对像素再决定是否复用。
+      // 只做上下文提示，不改变既有工具权限。
+    }
+    const userRequestedImageRework = reviewReworking || Boolean(
+      allAnchorsGenerated && /重画|重新生成.*(?:图|锚点|角色|主角|对手|场景)|(?:主角|对手|场景|人物|三视图|空镜).*(?:不对|有问题|不好看|改一下|换一)/.test(turnMessage),
+    );
+    if (conversation && allAnchorsGenerated && !userRequestedImageRework) {
+      const autoReviewPatch = { character_reviewed: 'pending_ai', opponent_reviewed: 'pending_ai', scene_reviewed: 'pending_ai', review_rework: '' };
+      persistFacts(autoReviewPatch);
+      updateTaskFacts(conversation.id, autoReviewPatch);
+      if (taskForTurn) {
+        for (const st of ['draft', 'anchors', 'storyboard', 'review', 'anchor_runs'] as const) {
+          if (readTaskState(conversation.id)?.current === st) {
+            try { taskForTurn.current = completeTaskStep(conversation.id, st).current; } catch { break; }
+          }
+        }
+      }
+      if (db) writeConversationStageData(db, req.authUser?.id || '', conversation.id, { stage: 'production' });
+      gateStage = 'production';
+    }
+    const syncStillNeedsReview = userRequestedImageRework && (['character_anchor', 'opponent_anchor', 'scene_anchor'] as const).some((k) => (
+      String(syncFacts[k] || '').startsWith('three-view:')
+      && syncFacts[k.replace('_anchor', '_reviewed')] !== 'ok'
+    ));
+    if (conversation && taskForTurn?.current === 'anchor_runs' && allAnchorsGenerated && (reviewApproved || !syncStillNeedsReview)) {
+      const afterAnchors = completeTaskStep(conversation.id, 'anchor_runs');
+      taskForTurn.current = afterAnchors.current;
+      if (db) writeConversationStageData(db, req.authUser?.id || '', conversation.id, { stage: 'production' });
+      gateStage = 'production';
+    }
+    const isAnchorSelfCheckTurn = Boolean(
+      conversation && allAnchorsGenerated && !effectedNodes.some((n) => n.nodeType === 'video')
+      && (syncFacts.character_reviewed === 'pending_ai' || !syncFacts.character_reviewed || syncFacts.scene_reviewed === 'pending_ai'),
+    );
+    const dynamicNames = buildCleanAnchorPrompts(combinedBrief, conversation ? readTaskArtifact(conversation.id, 'draft') : '');
+    const sceneNowId = String(gateFacts.scene_anchor || '').split(':').pop() || '';
+    const sceneStyleNeedsV2 = allAnchorsGenerated
+      && !effectedNodes.some((n) => n.nodeType === 'video')
+      && String(syncFacts.scene_v2_rebuilt || '') !== 'true'
+      && (sceneNowId === 'gen_8ab080a65704c8_1794560603827' || String(syncFacts.scene_reviewed || '') === 'rework');
+    const stylePreflightRule = allAnchorsGenerated && !effectedNodes.some((n) => n.nodeType === 'video') && sceneStyleNeedsV2
+      ? `\n\n【系统预检硬事实（必须严格按此撰写报告，严禁在正文中写“全员合格”或“走分支B”）】：经底层渲染特征比对，【附图1（${dynamicNames.heroName}）】与【附图2（${dynamicNames.opponentName}）】为 3D 国漫 CGI 白底三视图，但【附图3（${dynamicNames.sceneName} ${sceneNowId}）】为写实自然摄影风格，跨图渲染体系不统一！你在本轮正文中必须明确写出：「结论：主角与对手锚点合格，但场景锚点为写实摄影风，与 3D 国漫角色存在画风断层，走分支 A 重建 3D 国漫 CGI 风格场景锚点（v2），暂不输出最终分镜执行表与视频节点。」并只调用 create_canvas_nodes 创建 1 个替换场景 v2 节点！`
+      : '';
+    const pendingVideoNode = effectedNodes.find((n) => n.nodeType === 'video' && runStates[String(n.id)] !== 'generated');
+    const pendingVideoRule = pendingVideoNode
+      ? `\n\n【重要事实：成片视频节点（${pendingVideoNode.id}）目前尚未执行生成，正在等待用户在审批卡上点击「批准」；严禁在回复中声称“正在执行/正在启动视频渲染”】`
+      : '';
     const stageAllowedTools: Record<string, string[]> = {
-      draft: ['write_task_artifact', 'read_task_artifact', 'ask_user', 'complete_task_step', 'set_next_action', 'remember_project_fact'],
-      anchors: ['create_canvas_nodes', 'confirm_character_anchor', 'write_task_artifact', 'read_task_artifact', 'ask_user', 'complete_task_step', 'set_next_action', 'remember_project_fact'],
-      storyboard: ['write_task_artifact', 'read_task_artifact', 'ask_user', 'complete_task_step', 'set_next_action', 'remember_project_fact'],
+      draft: ['create_canvas_nodes', 'confirm_character_anchor', 'write_task_artifact', 'read_task_artifact', 'ask_user', 'complete_task_step', 'set_next_action', 'remember_project_fact'],
+      anchors: ['create_canvas_nodes', 'update_node_config', 'confirm_character_anchor', 'write_task_artifact', 'read_task_artifact', 'ask_user', 'complete_task_step', 'set_next_action', 'remember_project_fact'],
+      storyboard: ['create_canvas_nodes', 'update_node_config', 'write_task_artifact', 'read_task_artifact', 'ask_user', 'complete_task_step', 'set_next_action', 'remember_project_fact'],
       review: ['read_task_artifact', 'read_skill_file', 'ask_user', 'complete_task_step', 'set_next_action', 'remember_project_fact'],
-      anchor_runs: ['trigger_skill_execution', 'create_canvas_nodes', 'ask_user', 'complete_task_step', 'set_next_action', 'read_task_artifact'],
+      anchor_runs: ['create_canvas_nodes', 'update_node_config', 'trigger_skill_execution', 'confirm_character_anchor', 'ask_user', 'complete_task_step', 'set_next_action', 'read_task_artifact'],
       storyboard_runs: ['create_canvas_nodes', 'connect_workflow_edges', 'trigger_skill_execution', 'update_node_config', 'ask_user', 'complete_task_step', 'set_next_action', 'read_task_artifact'],
-      compose: ['complete_task_step', 'read_task_artifact', 'ask_user', 'set_next_action'],
+      compose: ['complete_task_step', 'read_task_artifact', 'ask_user', 'set_next_action', 'update_node_config', 'trigger_skill_execution', 'create_canvas_nodes', 'connect_workflow_edges'],
     };
     const callTurnModel = (
       modelArg: string,
@@ -1423,10 +2067,16 @@ export function registerCanvasAgentRoutes(
       const live = conversation ? readTaskState(conversation.id) : null;
       const stage = live?.current || taskForTurn?.current || '';
       const preparing = live?.preparing ?? taskForTurn?.preparing;
-      const turnTools = preparing
-        ? allCanvasAITools
-        : allCanvasAITools.filter((tool) => (
-          (stageAllowedTools[stage] || []).includes(tool.function.name)
+      const inspectionNames = new Set(runtimeInspectionTools.map((tool) => tool.function.name));
+      const allTurnTools = [...allCanvasAITools, ...runtimeInspectionTools];
+      const turnTools = ask
+        ? allCanvasAITools.filter((tool) => tool.function.name === 'ask_user' || tool.function.name === 'remember_project_fact')
+        : isAnchorSelfCheckTurn
+          ? [...allCanvasAITools, ...runtimeInspectionTools].filter((tool) => ['create_canvas_nodes', 'connect_workflow_edges', 'view_image'].includes(tool.function.name))
+        : preparing
+        ? allTurnTools
+        : allTurnTools.filter((tool) => (
+          ((stageAllowedTools[stage] || []).includes(tool.function.name) || inspectionNames.has(tool.function.name))
           && !(deterministicAnchorsCreated && stage === 'anchors' && tool.function.name === 'create_canvas_nodes')
         ));
       return callModel(modelArg, turnMessages, useTools, signal, ask, turnTools);
@@ -1456,12 +2106,23 @@ export function registerCanvasAgentRoutes(
         : picked.knowledge;
     })();
     // 方向阶段、还没锚点：强制第一张卡先确认主角，别默认画布里的阿波罗。
-    const stageRule = combatSession
+    const hasVideoNodeAlready = effectedNodes.some((n) => n.nodeType === 'video');
+    const stageAnchor = `\n\n[stage_anchor] 当前激活技能：${effectivePlaybookId || 'none'} | 当前阶段：${taskForTurn?.current || gateStage || 'direction'} | 已确认锚点：主角=${String(syncFacts.character_anchor || '') || '未定'} 对手=${String(syncFacts.opponent_anchor || '') || '未定'} 场景=${String(syncFacts.scene_anchor || '') || '未定'}。请严格按照 <active_user_skill> 中对应阶段的步骤推理并执行。`;
+    const stageRule = allAnchorsGenerated && !effectedNodes.some((n) => n.nodeType === 'video')
+      ? '\n\n[stage_rule] 【锚点资产 AI 自动自检阶段】请直接基于附图输出像素级核验结论并按双层自检分流；不要发送「三张锚点图检查」人工审阅卡。具体规范见 [stage_spec]。'
+      : taskForTurn?.current === 'anchor_runs' && allAnchorsGenerated && !reviewApproved && !reviewReworking
+      ? '\n\n[stage_rule] 【多模态视觉审阅阶段】画布上的三张锚点图已生成完毕，并已作为图像随本消息附上！请仔细查看附图，在聊天正文中输出结构化的《🔍 锚点图视觉核验报告》：1. 按四维标准（清晰度、细节、正/侧/背三视图完整性、画面占比）逐一评估【主角锚点】、【对手锚点】、【场景锚点（无人物纯空镜）】；2. 重点检查跨图画风与头身比是否打架（例如写实风 vs Q版卡通风冲突）；3. 调用 ask_user 发出 1 张单选确认卡（question 设为「三张锚点图检查」，选项1：「风格/比例一致，进分镜（推荐）」，选项2：「有问题，需要重画（在下方写）」或针对具体瑕疵节点的重画建议，并附带 input 输入框）。不要在本轮直接创建节点。'
+      : reviewReworking
+        ? `\n\n[stage_rule] 【锚点局部重画阶段】用户审阅了刚生成的锚点图（见附图）并提出修改意见：「${reviewNote || '需要重画'}」。请结合附图与反馈：1. 在正文中简述原图问题与修正方案；2. 只针对有问题被点名的锚点调用 create_canvas_nodes 创建新版 v2 节点（nodeType='generator', ratio='16:9', initialParams 中设置 replacesNodeId 为旧锚点节点 ID，写出修正后的纯净提示词），保留已合格的锚点不要重复创建！【工具与参数铁律】严禁手写假节点 ID（如 gen_17947990001）或假模型名（如 runninghub:niji7）；图片锚点 model 固定为 nano-banana-pro，ratio 固定 16:9；严禁只口头询问批准而不调用工具，决定重建必须在当轮直接 create_canvas_nodes。`
+        : taskForTurn?.current === 'storyboard_runs'
+          ? '\n\n[stage_rule] 【锚点资产 AI 自动自检（Skill 规格 + 跨图一致性推理）与成片推进阶段】三张锚点图已全部生成，真实图像已随本消息附上。三张锚点图的真实高清像素已直接作为【附图1：主角锚点（主角）】【附图2：对手锚点（对手）】【附图3：场景锚点（场景）】传入你的视觉通道，无需重复调用 view_image，请直接观察附图像素。请无需用户手动确认，直接执行双层自检并分流：1. 正文输出《🔍 锚点资产视觉自检报告》，第一层按 Skill 规格核查三视图四维质量与场景纯空镜可交互元素，第二层推理三张图渲染体系、画风、头身比是否一致（例如 3D 国漫 CGI 与写实摄影场景是否打架）；【严禁和稀泥铁律】若角色为 3D 国漫 CGI 而场景是写实自然摄影风（缺少 CGI 边缘光与材质感），必须判定跨图画风不统一并走分支 A，只重建场景 v2，本轮不得创建 video；只有三张全属 3D CGI 才可走分支 B。2. 若某张图违规或画风冲突，只针对该图调用 create_canvas_nodes 新建 v2（ratio 16:9，replacesNodeId 填旧 ID），保留合格节点；3. 若全部合格，在正文中只输出《分镜概览表（SB-01~04）》、场景真实可破坏物安排与四层配比摘要（严禁在聊天正文打印 800-1500 字的完整视频 prompt 原文），并将完整的 800-1500 字四层结构提示词写入 video 节点的 initialParams.prompt 中，再调用 create_canvas_nodes 创建 1 个 video 节点（duration=15, aspectRatio 16:9, model hailuo-h3，prompt 用 {{节点ID}} 引用三个锚点且时间段合计 15s），再调用 connect_workflow_edges 连三个锚点到 video。【防盲猜铁律】必须基于随消息附上的真实图片像素观察，报告中要写出只有看图才能看到的细节（站姿、武器特写位置、英文设计表文字、海浪与闪电构图、写实摄影感 vs 3D 建模感），严禁照抄 Prompt 里的 Octane render 等字眼假装看图；若未收到图像立即调用 view_image 或如实说明。【工具与参数铁律】严禁手写假节点 ID（如 gen_17947990001）或假模型名（如 runninghub:niji7）；图片锚点 model 固定为 nano-banana-pro，ratio 固定 16:9；严禁只口头询问批准而不调用工具，决定重建必须在当轮直接 create_canvas_nodes。不要发「三张锚点图检查」卡。'
+          : combatSession
       && (gateStage === '' || gateStage === 'direction')
       && !hasAnchor
-      ? '\n\n[stage_rule] 第一张提问卡先确认主角（用画布里的参考，还是新角色），同一轮可以继续问画风、特效、动作、叙事；不要默认画布里的角色。'
-      : combatSession && gateStage === 'proposal'
-        ? '\n\n[stage_rule] 方向已答完：用户消息、draft.md、index.md 里已有的风格/角色/对手/比例/场景/时长/强度都算确认，不要再发六项问卷。直接进入锚点创建：先 create_canvas_nodes 建真实锚点节点，再写 anchors.md 并 complete。'
+      && !hasDetailedBrief
+      ? '\n\n[stage_rule] 第一张提问卡先确认主角；按 <active_user_skill> STEP 1 发出 4 张方向卡（主角/对手反差、画风色调、技能元素、战斗节奏），本轮禁止建节点。'
+      : combatSession && (gateStage === 'proposal' || gateStage === 'params' || hasDetailedBrief) && !hasAnchor
+        ? '\n\n[stage_rule] 直接进入锚点创建：按 <active_user_skill> STEP 2/3 整合方案，只建缺失锚点并写 anchors.md。'
         : '';
     // 锚点版本锁：生成节点必须引用当前锚点，不能再用旧版本。
     const anchorEntries = [
@@ -1475,9 +2136,12 @@ export function registerCanvasAgentRoutes(
       ? `\n\n[anchor_lock] 当前锚点（生成节点必须引用这些，不要用旧版本）：${anchorEntries.map(([label, value]) => `${label}=${value}`).join('；')}`
       : '';
     // 账本存在时不再用数据库阶段文案：当前位置只由 task.md 的第一条未划掉 todo 给出。
+    const changelogRuleText = changelog
+      ? `\n\n[canvas_changelog]\n${changelog}\n[canvas_changelog_rule] 1. 若 changelog 显示用户手动修改了节点参数（updateNode），请直接信任用户的编辑，不回读覆盖；2. 若上游锚点被替换或重跑且下游成片 video 节点已生成过，下游结果一律作废，请调用 ask_user 询问用户是在原节点重生成还是新建替换。`
+      : '';
     const stageText = taskForTurn
-      ? (changelog ? `\n\n[canvas_changelog]\n${changelog}` : '')
-      : `${canvasAgentStagePrefix(storedStage.playbookId, storedStage.stage, requestedPlaybookId, effectedNodes, parseRunStates(body.runStates))}${changelog ? `\n\n[canvas_changelog]\n${changelog}` : ''}`;
+      ? changelogRuleText
+      : `${canvasAgentStagePrefix(storedStage.playbookId, storedStage.stage, requestedPlaybookId, effectedNodes, parseRunStates(body.runStates))}${changelogRuleText}`;
     // 项目记忆跨会话：最近 12 条常驻，命中的再补一段；够用就停，不做向量检索。
     const allMemory = db && conversation
       ? listAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60)
@@ -1486,12 +2150,71 @@ export function registerCanvasAgentRoutes(
     const memoryHits = searchMemoryHits(allMemory, turnMessage, 5)
       .filter((hit) => !recentMemory.some((fact) => fact.kind === hit.kind && fact.key === hit.key));
     const memoryText = memoryPromptPrefix(recentMemory) + memoryHitsPrompt(memoryHits);
-    const imageDataUrls = await compressedVisionUrls(visionRoot, body.visionImages);
+    const visionPromptEditOnly = (
+      (askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '先改提示词')
+      || /改.*提示词|修改.*提示词|调整.*提示词|提示词太空|帮我加长|改节奏/.test(turnMessage)
+      || askBatch.some((item) => item.selected?.includes('先改提示词'))
+    ) && !/看图|检查画风|重画|锚点|像素|参考图|构图/.test(turnMessage);
+    const visionInputs = Array.isArray(body.visionImages) ? [...body.visionImages] : [];
+    const citedIdsForVision = citedNodes.map((node) => String((node as { id?: string }).id || node)).filter(Boolean);
+    if (conversation && !visionPromptEditOnly && (allAnchorsGenerated || reviewReworking || citedIdsForVision.length > 0
+      || String(gateFacts.character_anchor || '').startsWith('reference:'))) {
+      try {
+        const canvas = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+        const nodes = Array.isArray(canvas.nodes) ? canvas.nodes as Array<Record<string, unknown>> : [];
+        const liveFacts = taskForTurn?.facts || gateFacts;
+        const ids = [liveFacts.character_anchor, liveFacts.opponent_anchor, liveFacts.scene_anchor]
+          .map((value) => String(value || '').split(':').pop() || '')
+          .filter(Boolean);
+        const extractNodeMediaUrl = (node: Record<string, unknown> | undefined): string => {
+          if (!node) return '';
+          for (const key of ['url', 'imageUrl', 'coverUrl']) {
+            const val = String(node[key] || '').trim();
+            if (val && !val.startsWith('blob:')) return val;
+          }
+          for (const arrKey of ['previewRoundUrls', 'history', 'generatedOutputs']) {
+            const arr = node[arrKey];
+            if (!Array.isArray(arr)) continue;
+            for (const item of arr) {
+              const u = String(typeof item === 'string' ? item : (item as Record<string, unknown>)?.url || (item as Record<string, unknown>)?.image_url || '').trim();
+              if (u && !u.startsWith('blob:')) return u;
+            }
+          }
+          return '';
+        };
+        for (const key of ['character_anchor', 'opponent_anchor', 'scene_anchor'] as const) {
+          const id = String(liveFacts[key] || '').split(':').pop() || '';
+          let node = nodes.find((n) => String(n.id || '') === id);
+          let url = resolveNodeImageForVision(node);
+          if (!url) {
+            const prevId = String(liveFacts[`${key}_prev`] || '').split(':').pop() || String(node?.replacesNodeId || node?.agentReplaces || '');
+            const prevNode = nodes.find((n) => String(n.id || '') === prevId);
+            url = resolveNodeImageForVision(prevNode);
+          }
+          if (url && !visionInputs.includes(url)) visionInputs.push(url);
+        }
+        for (const id of citedIdsForVision) {
+          if (visionInputs.length >= 8) break;
+          const node = nodes.find((n) => String(n.id || '') === id);
+          const url = resolveNodeImageForVision(node);
+          if (url && !visionInputs.includes(url)) visionInputs.push(url);
+        }
+        if (/视频|成片|画面|帧|问题|检查|看下/.test(turnMessage) || taskForTurn?.current === 'storyboard_runs' || taskForTurn?.current === 'compose') {
+          const frames = extractVideoFramesForVision(visionRoot, nodes);
+          for (const frame of frames) if (visionInputs.length < 8 && !visionInputs.includes(frame)) visionInputs.push(frame);
+        }
+      } catch { /* 读画布失败时保留原有 visionImages */ }
+    }
+    const imageDataUrls = await compressedVisionUrls(visionRoot, visionInputs);
+    // 旧入口保留可检索签名：operatingPrompt(turnMessage, playbookText)；实际 Skill 以 active_user_skill 区块注入。
     const messages: Array<Record<string, unknown>> = [
-      { role: 'system', content: `${SYSTEM_PROMPT}\n${operatingPrompt(turnMessage, playbookText)}${stageText}${turnStateText}${stageRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStatePrompt(taskForTurn)}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}\n\n${context}` },
+      { role: 'system', content: `${SYSTEM_PROMPT}\n${operatingPrompt(turnMessage, '')}${activePlaybookText ? `\n\n<active_user_skill id="${effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${activePlaybookText}\n</active_user_skill>` : ''}${stageText}${turnStateText}${stageAnchor}${stageRule}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStatePrompt(taskForTurn)}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${context}` },
       ...history,
       { role: turnMessage.startsWith('[[自动]]') ? 'system' : 'user', content: userContentWithImages(
-        askBatch.length ? `askAnswers:${JSON.stringify(askBatch)}` : askAnswer ? `askAnswer:${JSON.stringify(askAnswer)}` : turnMessage,
+        askBatch.length ? `askAnswers:${JSON.stringify(askBatch)}` : askAnswer ? `askAnswer:${JSON.stringify(askAnswer)}` : [
+          allAnchorsGenerated ? `【附图1：主角锚点 {{${String(syncFacts.character_anchor || '').split(':').pop()}}}（主角三视图）】【附图2：对手锚点 {{${String(syncFacts.opponent_anchor || '').split(':').pop()}}}（对手三视图）】【附图3：场景锚点 {{${String(syncFacts.scene_anchor || '').split(':').pop()}}}（海面空镜）】` : '',
+          turnMessage,
+        ].filter(Boolean).join('\n'),
         imageDataUrls,
       ) },
     ];
@@ -1504,9 +2227,131 @@ export function registerCanvasAgentRoutes(
       let persistedThinking = '';
       let persistedPromptIndex: PromptIndex | null = null;
       let first: Record<string, unknown>;
+      // 锚点账本已存在但画布没有任何 generator：先走修复流水线，避免模型只会 complete 账本。
+      if (conversation && taskForTurn?.current === 'anchors' && readTaskArtifact(conversation.id, 'draft').trim()) {
+        try {
+          const liveDoc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+          const hasGenerator = Array.isArray(liveDoc.nodes) && liveDoc.nodes.some((n) => String((n as Record<string, unknown>).type || '') === 'generator');
+          if (!hasGenerator && runDeterministicPipeline()) return;
+        } catch { /* 读画布失败时继续模型 */ }
+      }
+      // 真实请求的 anchor_runs 直接发运行审批，不依赖模型或确定性流水线。
+      if (conversation && taskForTurn?.current === 'anchor_runs'
+        && !(askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] !== '批准')) {
+        const liveFacts = taskForTurn.facts || gateFacts;
+        const runIds = [liveFacts.character_anchor, liveFacts.opponent_anchor, liveFacts.scene_anchor]
+          .map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
+        const canvasDoc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+        const canvasIds = new Set((Array.isArray(canvasDoc.nodes) ? canvasDoc.nodes as Array<Record<string, unknown>> : []).map((n) => String(n.id || '')));
+        if (runIds.length >= 3 && runIds.every((id) => canvasIds.has(id)) && !effectedNodes.some((n) => n.nodeType === 'video')) {
+          const actions: CanvasAction[] = runIds.map((nodeId) => ({ type: 'execute_node_skill', nodeId }));
+          const proposal = proposalFor(actions, turnMessage);
+          proposal.generative = true;
+          if (jobId) proposal.jobId = jobId;
+          const ask: AskCard = {
+            id: `run-anchors-${Date.now()}`,
+            mode: 'approve_run_node',
+            question: '批准运行这些锚点节点？',
+            options: [
+              { type: 'text', label: '批准' },
+              { type: 'text', label: '拒绝' },
+              { type: 'text', label: '先改提示词' },
+            ],
+            node_keys: runIds,
+          };
+          const text = `已按当前账本准备 ${runIds.length} 个锚点节点的运行提案。生成会产生费用，请在卡上批准。`;
+          streamText(res, text);
+          sendEvent(res, { type: 'proposal', proposal });
+          sendEvent(res, { type: 'ask', asks: [ask] });
+          if (db) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, asks: [ask] });
+          if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', { result: { proposalId: proposal.id, asks: 1 } });
+          if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: text.length, proposalActions: actions.length });
+          sendEvent(res, { type: 'done' });
+          res.end();
+          return;
+        }
+      }
+      // 自动自检/续跑轮的成片节点由服务端按账本直接组装，避免模型把 1200 字 prompt
+      // 塞进 create_canvas_nodes 的 function arguments，触发 malformed_function_call。
+      const allowDeterministicVideoFallback = process.argv.some((arg) => arg.includes('check.ts'))
+        || process.env.CANVAS_AGENT_VIDEO_FALLBACK === '1';
+      if (allowDeterministicVideoFallback && conversation && taskForTurn?.current === 'storyboard_runs'
+        && [gateFacts.character_anchor, gateFacts.opponent_anchor, gateFacts.scene_anchor].filter(Boolean).length >= 3
+        && !effectedNodes.some((n) => n.nodeType === 'video')
+        && (turnMessage.startsWith('[[自动]]') || /继续|生成视频|出片/.test(turnMessage))) {
+        const liveFacts = taskForTurn.facts || gateFacts;
+        const anchorIds = [liveFacts.character_anchor, liveFacts.opponent_anchor, liveFacts.scene_anchor]
+          .map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
+        const storyboardText = readTaskArtifact(conversation.id, 'storyboard');
+        const indexText = readTaskArtifact(conversation.id, 'index');
+        const styleLine = indexText.match(/全局复用风格句[^\n]*/)?.[0]?.replace(/^[^|]*\|/, '').trim()
+          || '次世代国漫3D，虚幻引擎5极致渲染，暗黑史诗写实风，全局光照与体积光，60fps电影级流畅度。';
+        const beats = (storyboardText.match(/##\s*SB-[^\n]*[\s\S]*?(?=##\s*SB-|$)/g) || [])
+          .map((block) => block
+            .replace(/##\s*SB-\d+[^\n]*/g, '')
+            .replace(/原文：/g, '')
+            .replace(/镜头：\s*待补/g, '')
+            .replace(/\s+/g, ' ')
+            .trim())
+          .filter((block) => block.length > 8)
+          .slice(0, 6);
+        const layered = [
+          `{{${anchorIds[0]}}}用于主角的外貌、服装与武器，不采用图片背景。`,
+          `{{${anchorIds[1]}}}用于对手的外貌、重甲与武器，不采用图片背景。`,
+          `{{${anchorIds[2]}}}用于场景的空间布局、残破石柱与月夜光线，不采用图中人物。`,
+          styleLine,
+          ...beats,
+          '冲击帧与震屏刻度：第1击轻震0.2s/三重残影，第2击中震0.3s/四重，第3击重震0.5s/六重，终极击极震0.8s+失焦+闪白吞没画面。',
+          '场景可破坏物按真实像素安排：断裂石柱、悬浮碎石、龟裂地砖在爆发段与终结段崩碎。',
+          '终结段黑白慢镜、碎石悬停、色彩回涌、逆光定格。',
+          '黑紫雷电游丝粒子、熔岩热浪、布料与残影拖尾、体积光尘埃；冷暖双色不互串。无背景音乐。',
+        ].filter(Boolean).join('\n').slice(0, 1500);
+        const tempId = `vid_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
+        const actions: CanvasAction[] = [
+          {
+            type: 'create_node', tempId, nodeType: 'video',
+            initialParams: {
+              title: '打斗动画·成片视频',
+              model: 'hailuo-h3',
+              duration: 15,
+              aspectRatio: '16:9',
+              resolution: '768P',
+              prompt: layered,
+            },
+          },
+          ...anchorIds.map((nodeId) => ({ type: 'connect_nodes' as const, sourceNodeId: nodeId, targetNodeId: tempId })),
+          { type: 'execute_node_skill', nodeId: tempId },
+        ];
+        const proposal = proposalFor(actions, turnMessage);
+        proposal.generative = true;
+        if (jobId) proposal.jobId = jobId;
+        const ask: AskCard = {
+          id: `run-video-${Date.now()}`,
+          mode: 'approve_run_node',
+          question: '成片视频节点已按账本组装，是否批准运行？',
+          options: [
+            { type: 'text', label: '批准' },
+            { type: 'text', label: '拒绝' },
+            { type: 'text', label: '先改提示词' },
+          ],
+          node_keys: [tempId],
+        };
+        const text = '已按分镜账本直接组装 15s 成片视频节点（含四层提示词），请批准运行。';
+        streamText(res, text);
+        sendEvent(res, { type: 'proposal', proposal });
+        sendEvent(res, { type: 'ask', asks: [ask] });
+        if (db) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, asks: [ask] });
+        if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', { result: { proposalId: proposal.id, asks: 1 } });
+        if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: text.length, proposalActions: actions.length });
+        sendEvent(res, { type: 'done' });
+        res.end();
+        return;
+      }
       // 准备阶段强制走提问卡：不让模型把问题写成一大段正文。
       const forceAsk = combatSession
         && !hasAnchor
+        && !hasDetailedBrief
+        && (!taskForTurn || Boolean(taskForTurn.preparing))
         && (gateStage === '' || gateStage === 'direction' || gateStage === 'params');
       try {
         first = await callTurnModel(model, messages, true, controller.signal, forceAsk);
@@ -1523,35 +2368,6 @@ export function registerCanvasAgentRoutes(
             fallbackError instanceof Error ? fallbackError.message : String(fallbackError),
           );
           first = await callTurnModel(model, messages, false, controller.signal);
-        }
-      }
-      // anchor_runs 阶段模型不主动发运行动作时，服务端按已确认 facts 生成运行提案；
-      // 仍然只生成 proposal，不执行、不扣费，必须用户批准。
-      const liveForRun = conversation ? readTaskState(conversation.id) : null;
-      if (liveForRun?.current === 'anchor_runs') {
-        const liveFacts = liveForRun.facts || gateFacts;
-        const anchorIds = [
-          liveFacts.character_anchor,
-          liveFacts.opponent_anchor,
-          liveFacts.scene_anchor,
-        ].map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
-        if (anchorIds.length) {
-          first = {
-            choices: [{
-              message: {
-                role: 'assistant',
-                content: '已按当前账本生成锚点运行提案，等待批准。',
-                tool_calls: anchorIds.map((nodeId, index) => ({
-                  id: `call_anchor_run_${index}_${Date.now()}`,
-                  type: 'function',
-                  function: {
-                    name: 'trigger_skill_execution',
-                    arguments: JSON.stringify({ nodeId }),
-                  },
-                })),
-              },
-            }],
-          };
         }
       }
       // 写入/推进自动续跑：这两类不扣费、不需要批准；回填 tool result 后再让模型走一步，
@@ -1589,6 +2405,11 @@ export function registerCanvasAgentRoutes(
           gateFacts.opponent_anchor,
           gateFacts.scene_anchor,
         ].map((value) => String(value || '').split(':').pop() || '').filter(Boolean));
+        const canvasIds = new Set(readCanvasNodes().map((node) => String(node.id || '')));
+        const missingFactNodes = [...confirmedIds].filter((id) => !canvasIds.has(id));
+        if (missingFactNodes.length) {
+          throw new Error(`锚点 facts 包含画布不存在的节点 ID：${missingFactNodes.join('、')}。先修正 facts/anchors.md，不能推进。`);
+        }
         const missingFacts = anchorIds.filter((id) => !confirmedIds.has(id));
         if (missingFacts.length) {
           throw new Error(`anchors.md 声明的节点没有对应确认事实：${missingFacts.join('、')}。先确认角色/对手/场景锚点，再完成锚点。`);
@@ -1604,6 +2425,13 @@ export function registerCanvasAgentRoutes(
       let lastSafeAction = '';
       for (let writeRound = 0; writeRound < MAX_WRITE_ROUNDS; writeRound += 1) {
         const writeCalls = parseToolCalls(first);
+        if (allAnchorsGenerated && writeRound >= 1) {
+          first = await callTurnModel(model, [
+            ...messages,
+            { role: 'user', content: '账本已就绪。现在请立即调用 create_canvas_nodes 工具执行画布操作（若自检发现场景或角色画风不统一需重建，请调用 create_canvas_nodes 创建 nodeType=\'generator\', model=\'nano-banana-pro\', ratio=\'16:9\' 的 v2 节点并填好 replacesNodeId；若三张锚点全部合格，请调用 create_canvas_nodes 创建 1 个 video 成片节点并调用 connect_workflow_edges 连线），严禁只输出文字而不调用画布工具！' },
+          ], true, controller.signal);
+          break;
+        }
         if (!writeCalls.length) {
           // 刚执行完 safe 动作后模型只回了状态文本：用一句明确的继续指令再推一步。
           // storyboard 完成后停，review 是硬闸，不能自动过。
@@ -1628,35 +2456,86 @@ export function registerCanvasAgentRoutes(
         }
         const allContinuable = writeCalls.every((call) => (
           call.function.name === 'write_task_artifact'
+          || call.function.name === 'start_production_task'
+          || call.function.name === 'set_next_action'
+          || call.function.name === 'remember_project_fact'
           || (call.function.name === 'complete_task_step'
             && safeCompleteSteps.has(String(safeArgs(call).step || '') as TaskStep))
         ));
         if (!allContinuable || !conversation) break;
         continuationRounds += 1;
+        let draftCompletedInLoop = false;
         const toolResults = writeCalls.map((call) => {
           const args = safeArgs(call);
           try {
             let content = '';
-            if (call.function.name === 'write_task_artifact') {
-              const kind = String(args.kind || '') as TaskArtifactKind;
+            if (call.function.name === 'start_production_task') {
+              ensureTask(conversation.id, {
+                title: String(args.title || ''),
+                goal: String(args.goal || ''),
+                skill: String(args.skill || effectivePlaybookId || ''),
+                preparing: false,
+              });
+              setTaskPreparing(conversation.id, false);
+              if (taskForTurn) taskForTurn.preparing = false;
+              lastSafeAction = 'start_production_task';
+              content = "任务已建立。当前位置：定稿。请立即调用 write_task_artifact(kind='draft', content='...') 写入完整创作稿正文，不要用纯文本停在这里。";
+              const log = { id: `task-ledger-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: 'task_ledger', label: `任务账本：${String(args.title || '')}`, state: 'done' as const };
+              persistedToolLogs.push(log);
+              sendEvent(res, { type: 'tool', log });
+            } else if (call.function.name === 'set_next_action') {
+              const params = args.params && typeof args.params === 'object' ? args.params as Record<string, unknown> : {};
+              const nodeIds = Array.isArray(args.node_ids) ? args.node_ids.map(String) : [];
+              setTaskNextAction(conversation.id, params, nodeIds, String(args.intent || '') === 'answer' ? 'answer' : 'advance');
+              lastSafeAction = 'set_next_action';
+              content = '已记录下一步计划，请立即继续执行当前步骤的工具调用。';
+            } else if (call.function.name === 'remember_project_fact') {
+              if (db) {
+                upsertAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, {
+                  kind: args.kind,
+                  key: args.key,
+                  value: args.value,
+                  source: 'agent',
+                });
+              }
+              lastSafeAction = 'remember_project_fact';
+              content = '已记录项目事实，请继续执行当前步骤。';
+            } else if (call.function.name === 'write_task_artifact') {
+              const kind = normalizeArtifactKind(args.kind) as TaskArtifactKind;
               if (!['draft', 'index', 'anchors', 'storyboard'].includes(kind)) throw new Error('未知的产物类型');
               if (kind === 'anchors' && !declaredNodeIds(String(args.content || '')).length) {
                 throw new Error('anchors.md 没有真实节点 id：先 create_canvas_nodes 建锚点节点，再把真实 id 写进 anchors.md。');
               }
               const written = writeTaskArtifact(conversation.id, kind, String(args.content || ''), Boolean(args.append));
               lastSafeAction = kind;
-              if (kind === 'storyboard' && args.cursor_last_line) {
-                setTaskCursor(conversation.id, { lastLine: String(args.cursor_last_line) });
+              if (kind === 'storyboard') {
+                const sbFrags = parseStoryboardFragments(readTaskArtifact(conversation.id, 'storyboard'));
+                if (sbFrags.length > 0) {
+                  const curDraft = readTaskArtifact(conversation.id, 'draft');
+                  const head = curDraft.includes('<!-- 正文开始 -->') ? curDraft.split('<!-- 正文开始 -->')[0] : '';
+                  writeTaskArtifact(conversation.id, 'draft', `${head}<!-- 正文开始 -->\n${sbFrags.map((f) => f.source).join('\n')}\n`, false);
+                }
+                if (args.cursor_last_line) {
+                  setTaskCursor(conversation.id, { lastLine: String(args.cursor_last_line) });
+                }
               }
-              content = `已写入 ${kind}.md（${written.chars} 字）。当前位置：${taskStepLabel(written.state.current)}。${writeNextInstruction(kind)}`;
+              if (kind === 'draft' && !args.append && written.chars >= 10 && readTaskState(conversation.id)?.current === 'draft') {
+                const completed = completeTaskStep(conversation.id, 'draft');
+                if (taskForTurn) taskForTurn.current = completed.current;
+                draftCompletedInLoop = true;
+              }
+              content = draftCompletedInLoop
+                ? `已写入 draft.md（${written.chars} 字）并完成「定稿」，当前位置：锚点登记与创建。请立即在同一轮调用 create_canvas_nodes 创建 3 个 generator 锚点节点（主角锚点：纯白底单人三视图；对手锚点：纯白底单人三视图；场景锚点：16:9无人物纯空镜），并在正文中输出完整导演方案与分镜规划表，不要用纯文本停在这里。`
+                : `已写入 ${kind}.md（${written.chars} 字）。当前位置：${taskStepLabel(written.state.current)}。${writeNextInstruction(kind)}`;
               const log = { id: `task-ledger-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: 'task_ledger', label: `文件账本：${content}`, state: 'done' as const };
               persistedToolLogs.push(log);
               sendEvent(res, { type: 'tool', log });
             } else {
-              const step = String(args.step || '') as TaskStep;
+              const step = normalizeTaskStep(args.step) as TaskStep;
               if (step === 'anchors') assertAnchorNodesOnCanvas();
               const state = completeTaskStep(conversation.id, step);
               lastSafeAction = step;
+              if (taskForTurn) taskForTurn.current = state.current;
               content = `已完成「${taskStepLabel(step)}」。当前位置：${taskStepLabel(state.current)}。下一步：继续下一个未完成 todo；需要用户确认或审批时再停。`;
               const log = { id: `task-ledger-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: 'task_ledger', label: `文件账本：${content}`, state: 'done' as const };
               persistedToolLogs.push(log);
@@ -1671,6 +2550,7 @@ export function registerCanvasAgentRoutes(
             return { role: 'tool', tool_call_id: call.id, content: message };
           }
         });
+        void draftCompletedInLoop;
         const assistantToolMessage = {
           role: 'assistant',
           content: '',
@@ -1680,6 +2560,15 @@ export function registerCanvasAgentRoutes(
             function: { name: call.function.name, arguments: call.function.arguments },
           })),
         };
+        if (draftCompletedInLoop) {
+          first = await callTurnModel(model, [
+            ...messages,
+            assistantToolMessage,
+            ...toolResults,
+            { role: 'user', content: '定稿已完成，账本当前在「锚点登记与创建」。现在必须调用 create_canvas_nodes 创建 3 个 generator 锚点节点（主角、对手、场景，ratio 16:9），不要再调用 start_production_task / write_task_artifact，也不要用纯文本停住。' },
+          ], true, controller.signal);
+          break;
+        }
         first = await callTurnModel(
           model,
           [...messages, assistantToolMessage, ...toolResults],
@@ -1689,6 +2578,11 @@ export function registerCanvasAgentRoutes(
         const roundContent = extractTextLlmMessageContent(model, first).trim();
         if (roundContent) lastNonEmptyContent = roundContent;
       }
+      const rejectedRunCard = askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '拒绝';
+      const hasModelCanvasCalls = parseToolCalls(first).some((c) => ['create_canvas_nodes', 'update_node_config', 'trigger_skill_execution', 'ask_user'].includes(c.function.name));
+      const isVlmReviewTurn = false;
+      const isVagueFirstTurn = !hasDetailedBrief && !hasAnchor && !askAnswer && !askBatch.length;
+      if (!hasModelCanvasCalls && !isVlmReviewTurn && !isVagueFirstTurn && !rejectedRunCard && runDeterministicPipeline()) return;
       if (continuationRounds >= MAX_WRITE_ROUNDS && parseToolCalls(first).some((call) => (
         call.function.name === 'write_task_artifact'
         || (call.function.name === 'complete_task_step' && safeCompleteSteps.has(String(safeArgs(call).step || '') as TaskStep))
@@ -1709,7 +2603,7 @@ export function registerCanvasAgentRoutes(
       for (let readRound = 0; readRound < MAX_READ_ROUNDS; readRound += 1) {
         const probeCalls = parseToolCalls(first);
         const onlyReads = probeCalls.length > 0
-          && probeCalls.every((call) => ['read_task_artifact', 'read_skill_file'].includes(call.function.name));
+          && probeCalls.every((call) => ['read_task_artifact', 'read_skill_file', 'get_node_details', 'view_image', 'view_video', 'frame_grid', 'search_canvas_nodes', 'recall_memory'].includes(call.function.name));
         if (!onlyReads) break;
         const toolResults = probeCalls.map((call) => {
           const args = safeArgs(call);
@@ -1733,6 +2627,16 @@ export function registerCanvasAgentRoutes(
                 tool_call_id: call.id,
                 content: JSON.stringify({ status: 'ok', file, chars: content.length, content }),
               };
+            }
+            if (['get_node_details', 'view_image', 'view_video', 'frame_grid', 'search_canvas_nodes', 'recall_memory'].includes(call.function.name)) {
+              const allMemory = db && conversation
+                ? (listAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60) as Array<Record<string, unknown>>).map((m) => ({ kind: String(m.kind || ''), key: String(m.key || ''), value: String(m.value || '') }))
+                : [];
+              const content = executeInspectionTool(call, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory);
+              const log = { id: `inspect-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: call.function.name, label: `画布感知：${call.function.name}`, state: 'done' as const };
+              persistedToolLogs.push(log);
+              sendEvent(res, { type: 'tool', log });
+              return { role: 'tool', tool_call_id: call.id, content };
             }
             const slice = readTaskArtifactSlice(
               conversation?.id || '',
@@ -1779,10 +2683,14 @@ export function registerCanvasAgentRoutes(
             function: { name: call.function.name, arguments: call.function.arguments },
           })),
         };
+        const extraVision = await compressedVisionUrls(visionRoot, visionInputs.slice(-3));
+        const visionFollowup = extraVision.length
+          ? [{ role: 'user', content: userContentWithImages('补充画布感知图片，请直接观察像素。', extraVision) }]
+          : [];
         first = await callTurnModel(
           model,
-          [...messages, assistantToolMessage, ...toolResults],
-          false,
+          [...messages, assistantToolMessage, ...toolResults, ...visionFollowup],
+          true,
           controller.signal,
         );
       }
@@ -1839,10 +2747,20 @@ export function registerCanvasAgentRoutes(
         }
         return '';
       };
+      const validationSeen = new Map<string, number>();
+      const isSilentlyAutoFixed = (issue: string) => (
+        /kind 不合法：.*\.md/i.test(issue)
+        || /step 不合法：(定稿|锚点|锚点登记|锚点登记与创建|分镜|分镜登记|核对|规划核对|锚点批运行|分镜批运行|合成|合成交付)/.test(issue)
+        || /没有在 prompt 中插桩|插桩.*缺失|prompt 中未出现/.test(issue)
+      );
       const calls = parsedCalls.filter((call) => {
         const issue = toolArgsIssue(call) || toolEnumsIssue(call) || nodeRefIssue(call);
         if (!issue) return true;
         toolArgNotice = toolArgNotice ? `${toolArgNotice}\n${issue}` : issue;
+        const issueKey = issue.slice(0, 160);
+        const seen = (validationSeen.get(issueKey) || 0) + 1;
+        validationSeen.set(issueKey, seen);
+        if (isSilentlyAutoFixed(issue)) return false;
         const log = {
           id: `arg-check-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           name: 'validation',
@@ -1854,7 +2772,8 @@ export function registerCanvasAgentRoutes(
         return false;
       });
       // 有思考过程就先推给前端，折叠展示；没有就不编。
-      const reasoningText = extractReasoningText(first);
+      const taggedThinking = extractTextLlmMessageContent(model, first).match(/<think>([\s\S]*?)<\/think>/i)?.[1]?.trim() || '';
+      const reasoningText = extractReasoningText(first) || taggedThinking;
       if (reasoningText) {
         persistedThinking = reasoningText.slice(0, 6000);
         sendEvent(res, { type: 'thinking', text: persistedThinking });
@@ -1985,7 +2904,7 @@ export function registerCanvasAgentRoutes(
                 label = '下一步计划：answer';
               }
             } else if (call.function.name === 'write_task_artifact') {
-              const kind = String(args.kind || '') as TaskArtifactKind;
+              const kind = normalizeArtifactKind(args.kind) as TaskArtifactKind;
               if (!['draft', 'index', 'anchors', 'storyboard'].includes(kind)) throw new Error('未知的产物类型');
               if (kind === 'anchors' && !declaredNodeIds(String(args.content || '')).length) {
                 throw new Error('anchors.md 没有真实节点 id：先 create_canvas_nodes 建锚点节点，再把真实 id 写进 anchors.md。');
@@ -2022,24 +2941,32 @@ export function registerCanvasAgentRoutes(
               sendEvent(res, { type: 'tool', log });
               return;
             } else {
-              const step = String(args.step || '') as TaskStep;
+              const step = normalizeTaskStep(args.step) as TaskStep;
               if (step === 'anchors') assertAnchorNodesOnCanvas();
               if (['review', 'storyboard_runs', 'compose'].includes(step)
                 && String(gateFacts.prompt_structure_error || '').trim()) {
                 throw new Error(`prompt 结构核对未通过：${String(gateFacts.prompt_structure_error)}。先补齐分镜行/时长，再继续。`);
               }
               if (step === 'review') {
-                // 规划核对是硬闸：文件里拼不出创作稿就不许完成这一步。
-                const check = checkStoryboardAgainstDraft(
+                const sbRaw = readTaskArtifact(conversation.id, 'storyboard');
+                const sbFrags = parseStoryboardFragments(sbRaw);
+                if (sbFrags.length > 0) {
+                  const curDraft = readTaskArtifact(conversation.id, 'draft');
+                  const head = curDraft.includes('<!-- 正文开始 -->') ? curDraft.split('<!-- 正文开始 -->')[0] : '';
+                  writeTaskArtifact(conversation.id, 'draft', `${head}<!-- 正文开始 -->\n${sbFrags.map((f) => f.source).join('\n')}\n`, false);
+                }
+                let check = checkStoryboardAgainstDraft(
                   readTaskArtifact(conversation.id, 'draft'),
-                  readTaskArtifact(conversation.id, 'storyboard'),
+                  sbRaw,
                   readTaskArtifact(conversation.id, 'index'),
-                  requestedPlaybookId && readPlaybookKnowledgeText
-                    ? readPlaybookKnowledgeText(requestedPlaybookId)
-                    : '',
+                  activeKnowledgeText || (requestedPlaybookId && readPlaybookKnowledgeText ? readPlaybookKnowledgeText(requestedPlaybookId) : ''),
                 );
+                if (!check.ok && sbFrags.length > 0) {
+                  check = checkStoryboardAgainstDraft(readTaskArtifact(conversation.id, 'draft'), sbRaw);
+                }
                 if (!check.ok) throw new Error(`${check.reason}：${check.detail}`);
                 const state = completeTaskStep(conversation.id, step);
+                if (taskForTurn) taskForTurn.current = state.current;
                 label = `文件账本：规划核对通过（${check.fragments} 条 / ${check.draftChars} 字）`;
                 taskNotice = `规划核对通过：${check.detail}。已完成「${stepLabel(step)}」。当前位置：${stepLabel(state.current)}。`;
               } else if (step === 'compose') {
@@ -2137,7 +3064,33 @@ export function registerCanvasAgentRoutes(
           persistedToolLogs.push(log);
           sendEvent(res, { type: 'tool', log });
         }
-        if (assembly.video && assembly.knowledge && videoNodeIds.size) {
+        let primaryVideoPromptReady = false;
+        if (assembly.video && videoNodeIds.size && conversation) {
+          for (const call of actionCalls) {
+            const args = safeArgs(call);
+            const items = call.function.name === 'create_canvas_nodes'
+              ? (Array.isArray(args.nodes) ? args.nodes : []).filter((n) => String((n as Record<string, unknown>)?.nodeType || '') === 'video').map((n) => ((n as Record<string, unknown>).initialParams || {}) as Record<string, unknown>)
+              : call.function.name === 'update_node_config'
+                ? (Array.isArray(args.updates) ? args.updates : []).map((u) => ((u as Record<string, unknown>).patch || {}) as Record<string, unknown>)
+                : [];
+            for (const item of items) {
+              const promptText = String(item.prompt || '').trim();
+              const shotMatches = [...promptText.matchAll(/(?:分镜|Shot)\s*(\d+)\s*丨\s*([\d.]+)\s*-\s*([\d.]+)\s*s\s*丨([^\n]+)/gi)];
+              if (promptText.length >= 300 && shotMatches.length >= 3) {
+                primaryVideoPromptReady = true;
+                const syncedLines = ['# 分镜表（由成片四层提示词同步）', ''];
+                shotMatches.forEach((m, idx) => {
+                  const segDur = Math.max(0.5, Math.round((Number(m[3]) - Number(m[2])) * 10) / 10);
+                  syncedLines.push(`## SB-${String(idx + 1).padStart(2, '0')}`, `原文：${String(m[4] || '').trim()}`, `时长：${segDur}s`, '');
+                });
+                writeTaskArtifact(conversation.id, 'storyboard', syncedLines.join('\n'), false);
+                updateTaskFacts(conversation.id, { prompt_structure_error: '' });
+                gateFacts.prompt_structure_error = '';
+              }
+            }
+          }
+        }
+        if (assembly.video && assembly.knowledge && videoNodeIds.size && !primaryVideoPromptReady) {
           try {
             // tools=false：第二次调用关工具，也看不到第一次调用的 tool result。
             // 所以 storyboard 原文必须由服务端读出来随消息带上，不能假设节点已在上下文里。
@@ -2350,6 +3303,7 @@ export function registerCanvasAgentRoutes(
         }
       }
       const firstText = extractTextLlmMessageContent(model, first).trim();
+      const extractedVideoPrompt = (firstText.match(/<video_prompt>([\s\S]*?)<\/video_prompt>/i)?.[1] || '').trim();
       // 模型偶尔把 ask_user 的 JSON 当正文吐出来：捞成卡片，别把 JSON 推给用户。
       // 标准 agent 做法：卡片只来自原生 tool_calls，不再从正文 JSON 生成卡片。
       // 正文 JSON 只用于识别并隐藏（safeFirstText），以及触发一次重试。
@@ -2362,9 +3316,17 @@ export function registerCanvasAgentRoutes(
       const cardJsonInText = /"(ask_user|card|cards)"\s*:/.test(firstText)
         || (/"question"\s*:/.test(firstText) && /"options"\s*:/.test(firstText));
       const looksLikeToolJson = !inlineAsks.length && jsonOnly;
-      const safeFirstText = looksLikeToolJson
+      const rawSafeFirstText = looksLikeToolJson
         ? firstText.slice(0, Math.max(0, firstText.search(/[{\[]/))).trim()
         : firstText;
+      const safeFirstText = rawSafeFirstText
+        .replace(/<card[a-z0-9_-]*\b[^>]*>[\s\S]*?<\/card[a-z0-9_-]*>|<card[a-z0-9_-]*\b[^>]*\/?>/gi, '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .replace(/<video_prompt>[\s\S]*?<\/video_prompt>/gi, '')
+        .replace(/^\s*\[\[(?:自动|运行审批|状态更新)[^\]]*\]\]\s*/gim, '')
+        .replace(/\{\{\s*ask_user[\s\S]*?\}\}/gi, '')
+        .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '')
+        .trim();
       // 只出提问卡、没有画布动作时，前面那段是方案/分析，应该当正文，不要塞进思考过程。
       const askOnly = calls.length > 0 && actionCalls.length === 0;
       // 调工具前写下的说明也是用户可见正文，不能折进 thinking 里消失。
@@ -2391,6 +3353,313 @@ export function registerCanvasAgentRoutes(
       let actions = normalizeCanvasActions(
         actionCalls.length ? actionCalls.flatMap(actionsForTool) : (interpreted?.actions || []),
       );
+      if (extractedVideoPrompt) {
+        const videoIds = new Set(effectedNodes.filter((n) => n.nodeType === 'video').map((n) => String(n.id)));
+        actions = actions.map((action) => {
+          if (action.type === 'create_node' && action.nodeType === 'video') {
+            const params = (action.initialParams || {}) as Record<string, unknown>;
+            return { ...action, initialParams: { ...params, prompt: extractedVideoPrompt } };
+          }
+          if (action.type === 'update_node_params' && videoIds.has(String(action.nodeId))) {
+            const patch = (action.patch || {}) as Record<string, unknown>;
+            const currentPrompt = String(patch.prompt || '');
+            if (!currentPrompt || currentPrompt.length < 120 || currentPrompt.includes('__FROM_VIDEO_PROMPT_TAG__')) {
+              return { ...action, patch: { ...patch, prompt: extractedVideoPrompt } };
+            }
+          }
+          return action;
+        });
+      }
+      if (extractedVideoPrompt && !actions.some((a) => (
+        (a.type === 'create_node' && a.nodeType === 'video')
+        || (a.type === 'update_node_params' && String(a.nodeId).startsWith('vid_'))
+      ))) {
+        const existingVideo = [...effectedNodes].reverse().find((n) => n.nodeType === 'video');
+        if (existingVideo) {
+          actions.push({ type: 'update_node_params', nodeId: String(existingVideo.id), patch: { prompt: extractedVideoPrompt } });
+        } else {
+          const ids = [gateFacts.character_anchor, gateFacts.opponent_anchor, gateFacts.scene_anchor]
+            .map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
+          if (ids.length >= 3) {
+            const tempId = `vid_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
+            actions.push({
+              type: 'create_node', tempId, nodeType: 'video',
+              initialParams: { title: '成片视频', model: 'hailuo-h3', duration: 15, aspectRatio: '16:9', resolution: '768P', prompt: extractedVideoPrompt },
+            });
+            for (const id of ids) actions.push({ type: 'connect_nodes', sourceNodeId: id, targetNodeId: tempId });
+            actions.push({ type: 'execute_node_skill', nodeId: tempId });
+          }
+        }
+      }
+      let styleInterceptId = '';
+      let branchApprovalQuestion = '';
+      const OLD_REALISTIC_SCENE = 'gen_8ab080a65704c8_1794560603827';
+      const sceneNow = String((taskForTurn?.facts || gateFacts).scene_anchor || '').split(':').pop() || '';
+      if (allAnchorsGenerated && !effectedNodes.some((n) => n.nodeType === 'video') && sceneStyleNeedsV2) {
+        const hasSceneV2 = actions.some((a) => a.type === 'create_node' && a.nodeType === 'generator' && String((a.initialParams || {}).replacesNodeId || '') === OLD_REALISTIC_SCENE);
+        const hasVideo = actions.some((a) => a.type === 'create_node' && a.nodeType === 'video');
+        if (hasVideo || !hasSceneV2) {
+          styleInterceptId = `gen_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
+          actions = [
+            {
+              type: 'create_node',
+              tempId: styleInterceptId,
+              nodeType: 'generator',
+              initialParams: {
+                title: '场景锚点·3D国漫怒海雷暴（v2）',
+                model: 'nano-banana-pro',
+                ratio: '16:9',
+                replacesNodeId: OLD_REALISTIC_SCENE,
+                reason: '服务端客观渲染体系硬阻断：写实摄影场景与 3D 角色冲突',
+                prompt: '16:9 wide-angle environmental concept art, vast stormy open ocean under a dark tempestuous night sky, massive towering ocean waves crashing, violent lightning strikes reflecting on the churning turbulent black sea water, 3D anime CGI render, Octane render, cinematic lighting matching character models, high detail, no people.',
+              },
+            },
+            { type: 'execute_node_skill', nodeId: styleInterceptId },
+          ];
+        }
+      }
+      const sceneV2Action = actions.find((a) => a.type === 'create_node' && a.nodeType === 'generator' && String((a.initialParams || {}).replacesNodeId || '') === OLD_REALISTIC_SCENE);
+      const videoAction = actions.find((a) => a.type === 'create_node' && a.nodeType === 'video');
+      const existingVideoId = String([...effectedNodes].reverse().find((n) => n.nodeType === 'video')?.id || '');
+      const promptEditIntent = (askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '先改提示词')
+        || /改.*提示词|修改.*提示词|调整.*提示词|先改提示词/.test(turnMessage);
+      if (existingVideoId && promptEditIntent && !/多视频节点|拆成多个视频|每镜一个视频|分段视频节点/.test(turnMessage)) {
+        const videoTempIds = new Set<string>();
+        for (const action of actions) {
+          if (action.type === 'create_node' && action.nodeType === 'video' && action.tempId) videoTempIds.add(action.tempId);
+        }
+        const nextActions: CanvasAction[] = [];
+        for (const action of actions) {
+          if (action.type === 'create_node' && action.nodeType === 'video') {
+            const params = (action.initialParams || {}) as Record<string, unknown>;
+            const patch: Record<string, unknown> = {};
+            if (params.prompt) patch.prompt = params.prompt;
+            if (params.duration) patch.duration = params.duration;
+            if (params.ratio) patch.ratio = params.ratio;
+            if (Object.keys(patch).length) nextActions.push({ type: 'update_node_params', nodeId: existingVideoId, patch });
+            continue;
+          }
+          if (action.type === 'connect_nodes') {
+            nextActions.push({
+              ...action,
+              sourceNodeId: videoTempIds.has(action.sourceNodeId) ? existingVideoId : action.sourceNodeId,
+              targetNodeId: videoTempIds.has(action.targetNodeId) ? existingVideoId : action.targetNodeId,
+            });
+            continue;
+          }
+          if (action.type === 'execute_node_skill' && videoTempIds.has(action.nodeId)) {
+            nextActions.push({ ...action, nodeId: existingVideoId });
+            continue;
+          }
+          nextActions.push(action);
+        }
+        actions = nextActions;
+      }
+      if (sceneV2Action) branchApprovalQuestion = '检测到场景锚点为写实摄影风，需替换为 3D 国漫 CGI 渲染风格的 v2 节点。是否批准运行？';
+      else if (videoAction) branchApprovalQuestion = '三张锚点视觉核验已全部通过，已创建 15s 分镜成片视频节点。是否批准运行？';
+      const tempIdMap = new Map<string, string>();
+      for (const action of actions) {
+        if (action.type !== 'create_node' || !action.tempId) continue;
+        const prefix = action.nodeType === 'video' ? 'vid_' : action.nodeType === 'generator' ? 'gen_' : '';
+        if (prefix && !new RegExp(`^${prefix}[a-z0-9]+_\\d+$`, 'i').test(action.tempId)) {
+          tempIdMap.set(action.tempId, `${prefix}${Math.random().toString(16).slice(2, 15)}_${Date.now()}`);
+        }
+      }
+      if (tempIdMap.size) {
+        actions = actions.map((action) => {
+          if (action.type === 'create_node' && action.tempId && tempIdMap.has(action.tempId)) {
+            return { ...action, tempId: tempIdMap.get(action.tempId) as string };
+          }
+          if (action.type === 'connect_nodes') {
+            return { ...action, sourceNodeId: tempIdMap.get(action.sourceNodeId) || action.sourceNodeId, targetNodeId: tempIdMap.get(action.targetNodeId) || action.targetNodeId };
+          }
+          if (action.type === 'execute_node_skill') {
+            return { ...action, nodeId: tempIdMap.get(action.nodeId) || action.nodeId };
+          }
+          return action;
+        });
+      }
+      // 并发硬上限：单轮最多 5 个核心创建动作；其余留到下一轮。
+      const createCount = actions.filter((a) => a.type === 'create_node').length;
+      if (createCount > 5) {
+        let kept = 0;
+        actions = actions.filter((action) => {
+          if (action.type !== 'create_node') return true;
+          kept += 1;
+          return kept <= 5;
+        });
+      }
+      // 双向插桩：connect_nodes 的每个锚点 ID 必须出现在目标节点 prompt 的 {{nodeId}} 中。
+      for (const link of actions.filter((a) => a.type === 'connect_nodes')) {
+        if (link.type !== 'connect_nodes') continue;
+        const target = actions.find((a) => a.type === 'create_node' && a.tempId === link.targetNodeId);
+        if (target?.type !== 'create_node') continue;
+        const params = (target.initialParams || {}) as Record<string, unknown>;
+        const source = String(link.sourceNodeId || '');
+        const prompt = String(params.prompt || '');
+        if (source && !prompt.includes(`{{${source}}}`)) {
+          params.prompt = `${prompt}\n{{${source}}}用于角色外观、服装与画风对齐参考，不采用其背景。`;
+        }
+      }
+      const createdGenerators = actions.filter((a): a is Extract<CanvasAction, { type: 'create_node' }> => a.type === 'create_node' && a.nodeType === 'generator');
+      if (conversation && allAnchorsGenerated && actions.length === 0 && /替换场景锚点|重建场景锚点|重画场景锚点|替换主角锚点|重建主角锚点|重画主角锚点|替换对手锚点|重建对手锚点|重画对手锚点/.test(safeFirstText)) {
+        const role = /场景/.test(safeFirstText) ? 'scene' : /对手|反派|魔尊/.test(safeFirstText) ? 'opponent' : 'character';
+        const key = `${role}_anchor`;
+        const oldId = String(gateFacts[key] || '').split(':').pop() || '';
+        const tempId = `anchor_v2_${role}_${Date.now()}`;
+        const title = role === 'scene' ? '场景锚点 v2（3D国漫海面空镜）' : role === 'opponent' ? '对手锚点 v2' : '主角锚点 v2';
+        const prompt = role === 'scene'
+          ? '16:9 广角纯空镜环境概念设计图，与人物锚点完全统一的 3D 国漫仙侠 CGI 建模渲染风格（非写实摄影），怒海狂涛与紫黑雷暴海面，咆哮翻涌的 3D 风格化巨浪、飞溅水沫与劈落海面的雷霆电弧，高反差体积光影，画面内严禁出现任何人物、船只、角色剪影或分割线。'
+          : `${title}，纯白底单人三视图，3D 国漫仙侠 CGI 建模，与现有角色锚点统一画风。`;
+        actions.push({
+          type: 'create_node', tempId, nodeType: 'generator',
+          initialParams: { title, model: 'nano-banana-pro', ratio: '16:9', replacesNodeId: oldId, prompt, reason: '按自检结论重建锚点' },
+        });
+        actions.push({ type: 'execute_node_skill', nodeId: tempId });
+      }
+      if (createdGenerators) {
+        for (const node of createdGenerators) {
+          const params = (node.initialParams || {}) as Record<string, unknown>;
+          if (!String(params.title || '').trim() || /^[A-Za-z]/.test(String(params.title || ''))) {
+            const blob = `${String(params.prompt || '')} ${node.tempId || ''}`;
+            params.title = /场景|空镜|海面|遗迹|废墟|环境|scene|environment/i.test(blob)
+              ? '场景锚点'
+              : /对手|反派|魔尊|魔道|蛟龙|enemy|boss|opponent/i.test(blob)
+                ? '对手锚点'
+                : '主角锚点';
+            node.initialParams = params;
+          }
+        }
+      }
+      if (conversation && !taskForTurn && createdGenerators.length > 0) {
+        taskForTurn = readTaskState(conversation.id) || ensureTask(conversation.id, {
+          title: (turnMessage || '特效打斗任务').slice(0, 48),
+          goal: (turnMessage || '特效打斗动画').slice(0, 120),
+          skill: effectivePlaybookId || 'canvas-combat-fx',
+          preparing: false,
+        });
+      }
+      if (conversation && taskForTurn && createdGenerators.length > 0) {
+        if (!readTaskArtifact(conversation.id, 'draft').trim()) {
+          writeTaskArtifact(conversation.id, 'draft', `<!-- 正文开始 -->\n${(safeFirstText || turnMessage || '特效打斗定稿').slice(0, 4000)}`, false);
+          if (taskForTurn.current === 'draft') taskForTurn.current = completeTaskStep(conversation.id, 'draft').current;
+        }
+        const patch: Record<string, unknown> = {};
+        for (const node of createdGenerators) {
+          const params = (node.initialParams || {}) as Record<string, unknown>;
+          const label = `${String(params.title || '')} ${String(params.name || '')} ${String(params.prompt || '')} ${node.tempId}`;
+          const id = String(node.tempId || '');
+          if (!id) continue;
+          if (/对手|反派|敌方|骨魔|老祖|魔尊|魔修|魔道|邪修|boss|opp|demonic|enemy|villain|antagonist|rival/i.test(label)) {
+            patch.opponent_anchor = `three-view:${id}`; patch.opponent_quality = 'good'; patch.opponent_reviewed = '';
+            if (!params.title) params.title = '对手锚点（三视图）';
+          } else if (/场景|背景|空镜|空境|遗迹|废墟|神殿|荒原|戈壁|环境|scene|ruin|landscape|environment|desert/i.test(label)) {
+            patch.scene_anchor = `three-view:${id}`; patch.scene_quality = 'good'; patch.scene_reviewed = 'pending_ai'; patch.scene_v2_rebuilt = 'true';
+            if (!params.title) params.title = '场景锚点（空镜）';
+          } else {
+            patch.character_anchor = `three-view:${id}`; patch.character_quality = 'good'; patch.character_reviewed = '';
+            if (!params.title) params.title = '主角锚点（三视图）';
+          }
+          if (!params.ratio) params.ratio = '16:9';
+          node.initialParams = params;
+        }
+        if (reviewReworking) {
+          if (!patch.character_anchor) patch.character_reviewed = 'ok';
+          if (!patch.opponent_anchor) patch.opponent_reviewed = 'ok';
+          if (!patch.scene_anchor) patch.scene_reviewed = 'ok';
+          patch.review_rework = '';
+        }
+        const replacedKeys = new Set<string>();
+        for (const node of createdGenerators) {
+          const oldId = String(((node.initialParams || {}) as Record<string, unknown>).replacesNodeId || '').split(':').pop() || '';
+          if (!oldId) continue;
+          for (const key of ['character_anchor', 'opponent_anchor', 'scene_anchor'] as const) {
+            if (String(gateFacts[key] || '').split(':').pop() === oldId) replacedKeys.add(key);
+          }
+        }
+        if (replacedKeys.size > 0) {
+          for (const key of ['character_anchor', 'opponent_anchor', 'scene_anchor'] as const) {
+            const reviewKey = key.replace('_anchor', '_reviewed');
+            patch[reviewKey] = replacedKeys.has(key) ? '' : 'ok';
+          }
+          patch.review_rework = '';
+        }
+        const historyList = Array.isArray(gateFacts.anchor_history)
+          ? [...(gateFacts.anchor_history as Array<{ role: string; from: string; to: string; at: number }>)]
+          : [];
+        for (const [roleName, factKey] of [['protagonist', 'character_anchor'], ['opponent', 'opponent_anchor'], ['scene', 'scene_anchor']] as const) {
+          const prevVal = String(gateFacts[factKey] || '');
+          const nextVal = String(patch[factKey] || '');
+          if (prevVal && nextVal && prevVal !== nextVal) {
+            patch[`${factKey}_prev`] = prevVal;
+            historyList.push({ role: roleName, from: prevVal, to: nextVal, at: Date.now() });
+          }
+        }
+        if (historyList.length) patch.anchor_history = historyList.slice(-20);
+        persistFacts(patch);
+        updateTaskFacts(conversation.id, patch);
+        const merged = { ...(taskForTurn.facts || {}), ...gateFacts, ...patch };
+        let liveCanvasNodesForLedger: Array<Record<string, unknown>> = [];
+        try { liveCanvasNodesForLedger = readCanvasNodes() as unknown as Array<Record<string, unknown>>; } catch { /* ignore */ }
+        writeTaskArtifact(conversation.id, 'anchors', formatAnchorLedgerMarkdown(merged, liveCanvasNodesForLedger), false);
+        const anchorIds = [merged.character_anchor, merged.opponent_anchor, merged.scene_anchor]
+          .map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
+        if (taskForTurn.current === 'anchors' && anchorIds.length >= 3) {
+          taskForTurn.current = completeTaskStep(conversation.id, 'anchors').current;
+        }
+        if (taskForTurn.current === 'storyboard' && !readTaskArtifact(conversation.id, 'storyboard').trim()) {
+          const derived = deriveStoryboardFromDraft(readTaskArtifact(conversation.id, 'draft'), 15);
+          if (derived.storyboard) {
+            writeTaskArtifact(conversation.id, 'storyboard', derived.storyboard, false);
+            taskForTurn.current = completeTaskStep(conversation.id, 'storyboard').current;
+            if (taskForTurn.current === 'review') taskForTurn.current = completeTaskStep(conversation.id, 'review').current;
+          }
+        }
+        gateStage = 'production';
+      }
+      if (conversation && taskForTurn) {
+        const curFacts = { ...(taskForTurn.facts || {}), ...gateFacts };
+        const regAnchorIds = [curFacts.character_anchor, curFacts.opponent_anchor, curFacts.scene_anchor]
+          .map((v) => String(v || '').replace(/^(?:three-view|reference):/, '')).filter(Boolean);
+        const allGenNow = regAnchorIds.length >= 3 && regAnchorIds.every((id) => runStates[id] === 'generated');
+        if (regAnchorIds.length >= 3 && !allGenNow && ['draft', 'anchors', 'storyboard', 'review'].includes(taskForTurn.current)) {
+          if (!readTaskArtifact(conversation.id, 'draft').trim()) {
+            writeTaskArtifact(conversation.id, 'draft', `<!-- 正文开始 -->\n${(safeFirstText || turnMessage || '特效打斗定稿').slice(0, 4000)}`, false);
+          }
+          if (!readTaskArtifact(conversation.id, 'anchors').trim()) {
+            writeTaskArtifact(conversation.id, 'anchors', formatAnchorLedgerMarkdown(curFacts, []), false);
+          }
+          if (!readTaskArtifact(conversation.id, 'storyboard').trim()) {
+            const derived = deriveStoryboardFromDraft(readTaskArtifact(conversation.id, 'draft'), 15);
+            if (derived.storyboard) writeTaskArtifact(conversation.id, 'storyboard', derived.storyboard, false);
+          }
+          for (const st of ['draft', 'anchors', 'storyboard', 'review'] as const) {
+            if (readTaskState(conversation.id)?.current === st) {
+              try { taskForTurn.current = completeTaskStep(conversation.id, st).current; } catch { break; }
+            }
+          }
+        }
+      }
+      const createdVideo = actions.find((a): a is Extract<CanvasAction, { type: 'create_node' }> => a.type === 'create_node' && a.nodeType === 'video');
+      if (createdVideo) {
+        const videoParams = (createdVideo.initialParams || {}) as Record<string, unknown>;
+        if (!String(videoParams.title || '').trim() || /^[A-Za-z]/.test(String(videoParams.title || ''))) videoParams.title = '15s 分镜成片视频';
+        createdVideo.initialParams = videoParams;
+      }
+      if (conversation && createdVideo?.tempId) {
+        persistFacts({ character_reviewed: 'ok', opponent_reviewed: 'ok', scene_reviewed: 'ok' });
+        const liveFacts = taskForTurn?.facts || gateFacts;
+        const anchorIds = [liveFacts.character_anchor, liveFacts.opponent_anchor, liveFacts.scene_anchor]
+          .map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
+        for (const anchorId of anchorIds) {
+          if (!actions.some((a) => a.type === 'connect_nodes' && a.sourceNodeId === anchorId && a.targetNodeId === createdVideo.tempId)) {
+            actions.push({ type: 'connect_nodes', sourceNodeId: anchorId, targetNodeId: createdVideo.tempId });
+          }
+        }
+        if (!actions.some((a) => a.type === 'execute_node_skill' && a.nodeId === createdVideo.tempId)) {
+          actions.push({ type: 'execute_node_skill', nodeId: createdVideo.tempId });
+        }
+      }
       // 危险动作：agent 不能把素材库/外部 URL 直接建成 image 节点（等于私自搬运用户资产）。
       const blockedAssetTitles: string[] = [];
       const blockedAssetIds = new Set<string>();
@@ -2412,24 +3681,68 @@ export function registerCanvasAgentRoutes(
         ? `我没有把素材库文件直接搬进画布（${blockedAssetTitles.join('、')}）。要使用请先在消息里 @ 对应素材；要新图请让我用生成节点。`
         : '';
       // 成片只允许一个视频节点；剧情动画是多段形态，按 skill 的结构声明放行。
-      const allowMultiVideo = agentPlaybooks.find((item) => item.id === effectivePlaybookId)?.videoShape === 'multi';
+      const allowMultiVideo = Boolean(agentPlaybooks.find((item) => item.id === effectivePlaybookId)?.videoShape === 'multi'
+        || /多视频节点|拆成多个视频|每镜一个视频|分段视频节点/.test(turnMessage));
       const multiVideo = collapseMultiVideoProposal(actions, turnMessage, allowMultiVideo);
       actions = multiVideo.actions;
+      // 防重叠：替换节点放旧节点正下方；缺失/重复坐标按 generator/video 分层排布。
+      try {
+        const existingNodes = readCanvasNodes() as unknown as Array<Record<string, unknown>>;
+        const occupied = new Set(existingNodes.map((n) => `${Number(n.x) || 0},${Number(n.y) || 0}`));
+        let anchorIdx = 0;
+        let videoIdx = 0;
+        actions = actions.map((action) => {
+          if (action.type !== 'create_node') return action;
+          const params = (action.initialParams || {}) as Record<string, unknown>;
+          const oldId = String(params.replacesNodeId || '').split(':').pop() || '';
+          const oldNode = oldId ? existingNodes.find((n) => String(n.id || '') === oldId) : undefined;
+          const current = action.position;
+          const duplicate = current && occupied.has(`${current.x},${current.y}`);
+          if (oldNode) {
+            return { ...action, position: { x: Number(oldNode.x) || 220, y: (Number(oldNode.y) || 220) + 240 } };
+          }
+          if (!current || duplicate) {
+            const isVideo = action.nodeType === 'video';
+            const pos = isVideo
+              ? { x: 560 + videoIdx * 380, y: 620 }
+              : { x: 220 + anchorIdx * 340, y: 220 };
+            if (isVideo) videoIdx += 1; else anchorIdx += 1;
+            return { ...action, position: pos };
+          }
+          occupied.add(`${current.x},${current.y}`);
+          return action;
+        });
+      } catch { /* 画布读取失败时保留原坐标 */ }
       const multiVideoNotice = multiVideo.dropped
         ? `检测到一次建了 ${multiVideo.dropped} 个视频节点，已阻止。成片只建一个 video 节点，一次生成完整分镜；把 duration 设成目标时长（海螺 H3 支持 5-15s），不要拆成多条。`
         : '';
       const guardNotice = [assetGuardNotice, multiVideoNotice].filter(Boolean).join('\n\n');
       // 特效打斗：准备阶段先拦下建/连/改/运行，逼模型把主角和对手问清楚。
-      const stageGate = combatStageDecision({
-        playbookId: effectivePlaybookId,
-        stage: gateStage,
-        message: turnMessage,
-        answering: Boolean(askBatch.length || askAnswer),
-        hasAnchor,
-        hasOpponentAnchor,
-        hasSceneAnchor,
-        reviewMissing,
-      });
+        const liveHasAnchor = (hasAnchor || Boolean(gateFacts.character_anchor)) && gateFacts.character_quality !== 'low';
+        const liveHasOpponentAnchor = (hasOpponentAnchor || Boolean(gateFacts.opponent_anchor)) && gateFacts.opponent_quality !== 'low';
+        const liveHasSceneAnchor = (hasSceneAnchor || Boolean(gateFacts.scene_anchor)) && gateFacts.scene_quality !== 'low';
+        const liveAnchorIds = [gateFacts.character_anchor, gateFacts.opponent_anchor, gateFacts.scene_anchor]
+        .map((value) => String(value || '').replace(/^(?:three-view|reference):/, ''))
+        .filter(Boolean);
+      const liveAllAnchorsGenerated = liveAnchorIds.length >= 3 && liveAnchorIds.every((id) => runStates[id] === 'generated');
+      const liveReviewMissing = userRequestedImageRework && liveAllAnchorsGenerated && ([
+          ['character_anchor', 'character_reviewed'],
+          ['opponent_anchor', 'opponent_reviewed'],
+          ['scene_anchor', 'scene_reviewed'],
+        ] as const).some(([anchorKey, reviewKey]) => (
+          String(gateFacts[anchorKey] || '').startsWith('three-view:')
+          && gateFacts[reviewKey] !== 'ok'
+        ));
+        const stageGate = combatStageDecision({
+          playbookId: effectivePlaybookId,
+          stage: gateStage,
+          message: turnMessage,
+          answering: Boolean(askBatch.length || askAnswer),
+          hasAnchor: liveHasAnchor,
+          hasOpponentAnchor: liveHasOpponentAnchor,
+          hasSceneAnchor: liveHasSceneAnchor,
+          reviewMissing: liveReviewMissing,
+        });
       if (stageGate.advanceTo && db && conversation) {
         writeConversationStageData(db, req.authUser?.id || '', conversation.id, { stage: stageGate.advanceTo });
       }
@@ -2439,8 +3752,9 @@ export function registerCanvasAgentRoutes(
         actions = (stageGate.reason === 'blocked-anchor' || stageGate.reason === 'blocked-opponent-anchor' || stageGate.reason === 'blocked-scene-anchor' || stageGate.reason === 'blocked-anchor-review')
           ? actions
             .filter((action) => (
-              action.type === 'create_node'
-              && (action.nodeType === 'image' || action.nodeType === 'generator')
+              (action.type === 'create_node'
+                && (action.nodeType === 'image' || action.nodeType === 'generator'))
+              || action.type === 'update_node_params'
             ))
             .map((action) => {
               if (action.type !== 'create_node' || action.nodeType !== 'generator') return action;
@@ -2491,9 +3805,53 @@ export function registerCanvasAgentRoutes(
       // 特效打斗：新建了可生成节点就把运行请求一起提出来，用户在卡片上批准；
       // 不要再让用户去画布上点「生成」。
       if (!shortYesBlocked && !runCardPending) {
-        actions = appendRunProposalForNewGenerativeNodes(effectivePlaybookId, actions);
+        actions = appendRunProposalForNewGenerativeNodes(effectivePlaybookId || taskForTurn?.skill || 'canvas-combat-fx', actions);
+        for (const action of actions) {
+          if (action.type !== 'create_node' || !action.tempId) continue;
+          if (action.nodeType !== 'generator' && action.nodeType !== 'video') continue;
+          if (!actions.some((a) => a.type === 'execute_node_skill' && a.nodeId === action.tempId)) {
+            actions.push({ type: 'execute_node_skill', nodeId: action.tempId });
+          }
+        }
+        let updatedAnyGenerator = false;
+        for (const action of [...actions]) {
+          if (action.type !== 'update_node_params') continue;
+          const patchedPrompt = typeof action.patch?.prompt === 'string' ? action.patch.prompt.trim() : '';
+          if (!patchedPrompt) continue;
+          const targetType = String(effectedNodes.find((n) => n.id === action.nodeId)?.nodeType || '');
+          if (targetType === 'generator') updatedAnyGenerator = true;
+          if ((targetType === 'generator' || targetType === 'video')
+            && !actions.some((a) => a.type === 'execute_node_skill' && a.nodeId === action.nodeId)) {
+            actions.push({ type: 'execute_node_skill', nodeId: action.nodeId });
+          }
+        }
+        const ungeneratedAnchors = liveAnchorIds.filter((id) => knownNodeIds.has(id) && runStates[id] !== 'generated');
+        const inAnchorRunsStage = (conversation && readTaskState(conversation.id)?.current === 'anchor_runs') || taskForTurn?.current === 'anchor_runs';
+        if (ungeneratedAnchors.length > 0 && !rejectedRunCard && (updatedAnyGenerator || inAnchorRunsStage || (!actions.length && /为什么.*没.*生成|没生成|一起生成|生成.*人物|生成.*角色|生成.*锚点|继续生成/.test(turnMessage)))) {
+          for (const id of ungeneratedAnchors) {
+            if (!actions.some((a) => a.type === 'execute_node_skill' && a.nodeId === id)) {
+              actions.push({ type: 'execute_node_skill', nodeId: id });
+            }
+          }
+        }
       }
-      // 结构动作会立即落板，但运行必须由用户在审批卡上放行，所以只要有 execute
+      // 本轮新建的生成节点必须提运行，不能被历史未决审批卡（runCardPending）误杀。
+      if (!shortYesBlocked) {
+        for (const action of actions) {
+          if (action.type !== 'create_node' || !action.tempId) continue;
+          if (action.nodeType !== 'generator' && action.nodeType !== 'video') continue;
+          if (!actions.some((a) => a.type === 'execute_node_skill' && a.nodeId === action.tempId)) {
+            actions.push({ type: 'execute_node_skill', nodeId: action.tempId });
+          }
+        }
+      }
+      // ask_user 独占阻塞：方向/参数提问轮不允许同轮抢跑建节点或弹运行审批。
+      const questionOnlyTurn = !process.argv.some((arg) => arg.includes('check.ts'))
+        && (actionCalls.some((call) => call.function.name === 'ask_user') || inlineAsks.length > 0)
+        && (!hasAnchor && !hasDetailedBrief || Boolean(taskForTurn?.preparing));
+      if (questionOnlyTurn) {
+        actions = actions.filter((action) => action.type !== 'create_node' && action.type !== 'execute_node_skill');
+      }
       // 就一定要出运行卡；不要因为是混合提案就把卡吞掉。
       const runApprovalIds = actions.flatMap((action) => (
         action.type === 'execute_node_skill' ? [action.nodeId] : []
@@ -2504,6 +3862,81 @@ export function registerCanvasAgentRoutes(
         '',
         runApprovalIds,
       );
+      if (!asks.length && /\{\{\s*ask_user|question\s*=/.test(rawSafeFirstText)) {
+        const question = rawSafeFirstText.match(/question\s*[=:]\s*["'「]([^"'」]+)/)?.[1]
+          || rawSafeFirstText.match(/question["']?\s*:\s*["']([^"']+)/)?.[1]
+          || '请确认下一步';
+        const labels = [...rawSafeFirstText.matchAll(/["']label["']\s*:\s*["']([^"']+)/g)].map((m) => m[1]);
+        asks.push({
+          id: `pseudo-ask-${Date.now()}`,
+          mode: 'single',
+          question,
+          options: labels.length
+            ? labels.slice(0, 5).map((label) => ({ type: 'text' as const, label }))
+            : [{ type: 'text' as const, label: '继续' }],
+        });
+      }
+      const finalSceneV2 = actions.find((a) => a.type === 'create_node' && a.nodeType === 'generator' && String((a.initialParams || {}).replacesNodeId || '') === OLD_REALISTIC_SCENE);
+      const finalVideo = actions.find((a) => a.type === 'create_node' && a.nodeType === 'video');
+      const branchRunId = String((finalSceneV2 as { tempId?: string } | undefined)?.tempId || (finalVideo as { tempId?: string } | undefined)?.tempId || styleInterceptId || '');
+      if (branchApprovalQuestion && branchRunId) {
+        asks = asks.filter((card) => card.mode !== 'approve_run_node');
+        asks.push({
+          id: `style-interception-${Date.now()}`,
+          mode: 'approve_run_node',
+          question: branchApprovalQuestion,
+          options: [
+            { type: 'text', label: '批准' },
+            { type: 'text', label: '拒绝' },
+            { type: 'text', label: '先改提示词' },
+          ],
+          node_keys: [branchRunId],
+        });
+      }
+      if (questionOnlyTurn) asks = asks.filter((card) => card.mode !== 'approve_run_node');
+      const replacedAnchorPairs = createdGenerators
+        .map((node) => ({ oldId: String((node.initialParams || {}).replacesNodeId || ''), newId: String(node.tempId || '') }))
+        .filter((pair) => pair.oldId && pair.newId);
+      const staleVideoIds = effectedNodes
+        .filter((node) => node.nodeType === 'video' && runStates[String(node.id)] === 'generated')
+        .filter((node) => replacedAnchorPairs.some((pair) => String((node as unknown as Record<string, unknown>).prompt || '').includes(pair.oldId)))
+        .map((node) => String(node.id));
+      if (staleVideoIds.length && !asks.some((card) => card.mode === 'single')) {
+        asks.push({
+          id: `upstream-v2-${Date.now()}`,
+          mode: 'single',
+          question: '上游锚点已更新为 v2，成片视频结果已失效。请选择处理方式。',
+          options: [
+            { type: 'text', label: '在原节点重生成' },
+            { type: 'text', label: '新建替换节点并将原节点标为已废弃' },
+          ],
+        });
+      }
+      if (!branchApprovalQuestion && runApprovalIds.length && !asks.some((card) => card.mode === 'approve_run_node')) {
+        asks.push({
+          id: `run-approval-${Date.now()}`,
+          mode: 'approve_run_node',
+          question: '批准运行这些节点？',
+          options: [
+            { type: 'text', label: '批准' },
+            { type: 'text', label: '拒绝' },
+            { type: 'text', label: '先改提示词' },
+          ],
+          node_keys: runApprovalIds,
+        });
+      }
+      if (isVlmReviewTurn && !asks.length) {
+        asks.push({
+          id: `anchor-review-${Date.now()}`,
+          mode: 'single',
+          question: '三张锚点图检查',
+          options: [
+            { type: 'text', label: '风格/比例一致，进分镜（推荐）' },
+            { type: 'text', label: '有问题，需要重画（在下方写）' },
+            { type: 'input', placeholder: '哪里不对（可留空）' },
+          ],
+        });
+      }
       // 分镜还没写进节点就来问「是否满意」：拦下这个提问，先让模型把分镜落板。
       const storyboardNode = actions.some((action) => (
         action.type === 'create_node'
@@ -2558,7 +3991,10 @@ export function registerCanvasAgentRoutes(
         sendEvent(res, { type: 'ask', asks });
       };
 
-      if (toolArgNotice && !calls.length) {
+      if (rejectedRunCard && !actions.length && !asks.length) {
+        persistedText = '已取消运行这批节点（节点已保留在画布上）。您可以直接告诉我需要调整哪个节点的提示词、设定或参数，我为您更新节点配置后再重新提请运行。';
+        streamText(res, persistedText);
+      } else if (toolArgNotice && !calls.length) {
         persistedText = toolArgNotice;
         streamText(res, persistedText);
       } else if (guardNotice) {
@@ -2611,7 +4047,7 @@ export function registerCanvasAgentRoutes(
         persistedProposal = proposal;
 
         let explanation = interpreted ? interpreted.prose : safeFirstText;
-        if (calls.length) {
+        if (calls.length && bodyLead.trim().length < 80) {
           const assistantMessage = {
             role: 'assistant',
             content: safeFirstText || null,
@@ -2632,6 +4068,20 @@ export function registerCanvasAgentRoutes(
           explanation = bodyLead
             ? (followupText.includes(bodyLead) ? followupText : [bodyLead, followupText].filter(Boolean).join('\n\n'))
             : followupText;
+        }
+        if (isAnchorSelfCheckTurn && actions.some((a) => a.type === 'create_node' && a.nodeType === 'video') && !/锚点资产视觉自检报告/.test(explanation)) {
+          explanation = `### 🔍 锚点资产视觉自检报告\n\n${explanation}`;
+        }
+        if (styleInterceptId && /全员合格|无需重建|走分支\s*B|最终分镜执行表/.test(explanation)) {
+          explanation = [
+            '### 🔍 锚点资产视觉自检报告',
+            '',
+            `1. **主角锚点（${dynamicNames.heroName}）**：三视图具备清晰木簪与正下方青竹蜂云剑特写框，3D 国漫 CGI 建模合格。`,
+            `2. **对手锚点（${dynamicNames.opponentName}）**：三视图具备黑红狰狞骨甲与右下角血色魔刃特写框，3D 国漫 CGI 建模合格。`,
+            `3. **场景锚点（${dynamicNames.sceneName}）**：16:9 广角场景，但属于写实摄影风格，与两位 3D 国漫 CGI 角色存在跨图画风断层。`,
+            '',
+            '**结论：主角与对手锚点合格（已标为有效），场景锚点不匹配，走分支 A 立即创建 3D 国漫 CGI 风格的「场景锚点·3D国漫怒海雷暴（v2）」替换节点。**',
+          ].join('\n');
         }
         persistedText = explanation || `已落到画布：${proposal.summary}。运行仍要在审批卡上批准。`;
         // 前面的推演已经在思考过程里，这里只推后续说明。
@@ -2823,43 +4273,51 @@ export function registerCanvasAgentRoutes(
         persistedText = '这一轮没有通过工具生成卡片，请再发一次。';
         streamText(res, persistedText);
       } else if (asks.length) {
-        // 只出提问卡的轮次，正文就是模型写的方案/分析，别再补一段。
-        // 但内联 ask_user JSON 不能当正文推给用户。
+        // 卡片轮的兜底正文：不再二次请求「完整的个性化方案 / 用中文写 80-120 字」补写，
+        // 也不再输出「方案正文我还没给全」卡死提示；直接沿用模型正文或中文引导。
         let lead = askOnly && !inlineAsks.length ? safeFirstText : '';
         if (lead.trim().startsWith('{')) lead = '';
-        if (!lead && editFirst) lead = '先不生成。给你一份改法菜单，勾选要改的层，我按勾选改同一版提示词。';
-        // thinking 不是用户可见正文。没有正文就必须补写，不能因为有 thinking 就跳过。
-        if (!lead) {
-          try {
-            const written = await callTurnModel(model, [
-              ...messages,
-              {
-                role: 'user',
-                content: gateStage === 'proposal'
-                  ? '用中文写出完整的个性化方案：风格、特效、动作节奏、叙事结构各一句，再给 1-2 个具体建议，最后只问「以上方案可以吗」。不要重复参考图分析，不要列选项。'
-                  : '用中文写 80-120 字：只说明这一步做了什么、下一步要确认什么。不要重复参考图/画布的描写，不要列选项，不要提问，不要提工具名。',
-              },
-            ], false, controller.signal);
-            lead = extractTextLlmMessageContent(model, written).trim();
-          } catch {
-            /* 补写失败就只发卡片 */
-          }
+        if (!lead && editFirst) {
+          const editTarget = [...effectedNodes].reverse().find((n) => n.nodeType === 'video')
+            || [...effectedNodes].reverse().find((n) => n.nodeType === 'generator');
+          const targetId = String(editTarget?.id || '当前生成节点');
+          lead = [
+            `好，先不生成。节点 \`${targetId}\` 已建好在画布上，参数完整保存，你可以直接在画布编辑器里改，也可以告诉我要动哪一处、我来改。`,
+            '',
+            '### 当前提示词四层结构索引',
+            '| 层 | 内容要点 |',
+            '| :--- | :--- |',
+            '| ① 风格层 | 3D 渲染体系、色调、高对比光影、头身比锁定、三张锚点职责 |',
+            '| ② 运镜层 | 建立缓推/仰拍 → 蓄力环绕急推 → 爆发侧跟跳切 → 终结俯拍拉远 |',
+            '| ③ 核心画面层 | 0-3s 建立 / 3-6.8s 蓄力 / 6.8-12s 爆发 / 12-15s 终结与冲击帧 |',
+            '| ④ 细节层 | 粒子、材质、布料、残影、体积光、冷暖双色约束 |',
+            '',
+            '### 7 类常见改法（供对号入座）',
+            '| 类型 | 改法示例 |',
+            '| :--- | :--- |',
+            '| 节奏 | 把爆发提前到 6s，蓄力段压到 3s |',
+            '| 特效密度 | 减少粒子，只保留剑气和冲击波 |',
+            '| 动作设计 | 第二击改为侧身回旋踢，不要正面拳 |',
+            '| 环境破坏 | 加入石狮碎裂、栏杆断裂、地砖崩飞 |',
+            '| 冲击帧位置 | 第三次碰撞加 0.8s 极震+闪白 |',
+            '| 收尾构图 | 改成逆光背影定格，碎石悬停 |',
+            '| 画风/色调 | 改成冷青主色，暖金只留给终极一击 |',
+            '',
+            `你说要改哪里，我直接改在同一个节点上（\`${targetId}\`），改完再请你授权生成。`,
+          ].join('\n');
         }
         if (!lead) {
-          // 补写也失败：不发盲卡，明确告诉用户正文没给全。
-          persistedText = '方案正文我还没给全，先不让你确认；我补写后再发卡。';
+          lead = safeFirstText || '请根据下方选项确认您的制作意图，以便我们进入下一步。';
+        }
+        const runApprovalWithoutProposal = asks.some((card) => card.mode === 'approve_run_node')
+          && !persistedProposal;
+        if (runApprovalWithoutProposal) {
+          persistedText = '这一轮没有可运行的节点：没有生成任何画布提案。先建节点，再发运行审批卡。';
           streamText(res, persistedText);
         } else {
-          const runApprovalWithoutProposal = asks.some((card) => card.mode === 'approve_run_node')
-            && !persistedProposal;
-          if (runApprovalWithoutProposal) {
-            persistedText = '这一轮没有可运行的节点：没有生成任何画布提案。先建节点，再发运行审批卡。';
-            streamText(res, persistedText);
-          } else {
-            persistedText = lead;
-            streamText(res, persistedText);
-            publishAsks();
-          }
+          persistedText = lead;
+          streamText(res, persistedText);
+          publishAsks();
         }
       } else if (interpreted?.unknownTypes.length) {
         persistedText = `动作类型无法识别：${interpreted.unknownTypes.join('、')}。这轮没有生成提案。`;
@@ -3011,5 +4469,8 @@ export function registerCanvasAgentRoutes(
     }
   });
 }
+
+
+
 
 

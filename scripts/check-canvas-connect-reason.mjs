@@ -49,7 +49,9 @@ assert.equal(source.split(orderNote).length - 1, 2);
 const canConnectCalls = source.match(/canConnect\(/g) || [];
 const canConnectDefs = source.match(/function canConnect\(/g) || [];
 assert.equal(canConnectDefs.length, 1);
-assert.equal(canConnectCalls.length - canConnectDefs.length, 28);
+// 28 → 30：图层拆分新增 2 处（原图 → 图层节点、图层节点 → 合并图）都带 canConnect 守卫
+// 30 → 32：图层扩展再增 2 处（图层节点 → 单层拆出图片、图层节点 → 识别文字文本节点）
+assert.equal(canConnectCalls.length - canConnectDefs.length, 32);
 assert.equal((source.match(/canvasAgentConnectRejectReason\(/g) || []).length, 2);
 assert.equal(source.includes('Invalid canvas connection'), false);
 assert.equal(

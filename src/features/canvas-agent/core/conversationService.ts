@@ -61,6 +61,7 @@ export async function persistProposalOutcome(
     stage?: number;
     effectedNodes?: EffectedNode[];
     changelog?: string;
+    idMap?: Record<string, string>;
   },
 ): Promise<number> {
   const data = await requestJson<{ updated: number }>(

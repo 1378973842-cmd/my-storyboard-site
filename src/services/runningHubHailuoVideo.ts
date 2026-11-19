@@ -2,7 +2,6 @@
  * RunningHub MiniMax 海螺 H3：multimodal-to-video
  * POST /openapi/v2/minimax/hailuo-h3/multimodal-to-video
  */
-import { FormData } from "undici";
 import { readUploadsBytes } from "./ossStore.js";
 import { compressImageForGeminiVision } from "./canvasReplicaAgentBridge.js";
 import {

@@ -76,9 +76,47 @@ import {
 } from './novelViewDepth.js';
 import { estimateNovelViewDepth, novelViewDepthModelLabel, shortNovelViewDepthError } from './novelViewDepthEstimate.js';
 import { createNovelViewOrbitView } from './novelViewOrbitView.js';
+import {
+    LAYER_GROUP_TYPE,
+    LAYER_DECOMPOSE_DEFAULTS,
+    applyDecomposeResult,
+    bindLayerDecomposeMenu,
+    bindLayerGroupNode,
+    layerDecomposeMenuHtml,
+    imageDecomposeBarHtml,
+    DECOMPOSE_INLINE_DEFAULTS,
+    mapCropRectToSource,
+    layerGroupNodeSize,
+    layerNodeTitle,
+    normalizePsAnchor,
+    psAnchorForLayerRect,
+    psdImportPlan,
+    inspectPsdHeader,
+    computePngCropPlan,
+    imageDataToPngBlob,
+    exportPsAnchorPngBlob,
+    exportPsAnchorPsdBlob,
+    downloadBlobFile,
+    resolveLayerRect,
+    renderLayerGroupBodyHtml,
+    submitLayerDecompose,
+    waitForLayerDecompose,
+} from './layerGroupNode.ts';
 let canvasRoot = null;
 function apiFetch(url, options = {}) {
     return fetch(url, { credentials: 'same-origin', ...options });
+}
+/** 给任意 Promise 加超时：网络/OSS 卡死时不能静默挂起（PSD 导入必须要么成功要么报错） */
+function withTimeout(promise, ms, label = 'operation') {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            reject(new Error(`${label} timed out after ${ms}ms`));
+        }, ms);
+        Promise.resolve(promise).then(
+            value => { clearTimeout(timer); resolve(value); },
+            error => { clearTimeout(timer); reject(error); }
+        );
+    });
 }
 const ossDisplayUrlCache = new Map();
 const ossDisplayUrlInflight = new Map();
@@ -1394,6 +1432,8 @@ function markIntentionalStructureDelete(){
 /** 最近一次已知落盘的节点数，用于阻止误写空 nodes */
 let lastKnownSavedNodeCount = 0;
 let savingCanvasNow = false;
+/** 单飞锁：同一时刻最多一个 PUT /api/canvases 在途，后续写自动并队 */
+let canvasSaveInFlight = false;
 let saveCanvasAgain = false;
 let applyingRemoteCanvas = false;
 /** openCanvas 拉详情期间禁止保存，避免用空/半截内存覆盖磁盘 */
@@ -1407,7 +1447,7 @@ let remoteSyncInterval = null;
 let remoteSyncBusy = false;
 let lastCanvasUpdatedAt = 0;
 let models = {gpt:'gpt-image-2', nano:'nano-banana-pro'};
-let imageModels = ['gpt-image-2', 'gpt-image-2-稳定', 'gpt-image-2.5', 'nano-banana-pro', 'nano-banana-2', 'nano-banana-2.1'];
+let imageModels = ['gpt-image-2', 'gpt-image-2-稳定', 'gpt-image-2.5', 'nano-banana-pro', 'nano-banana-2', 'nano-banana-2.1', 'seedream-5.5'];
 const BATCH_POSTER_BASE_PROMPT = '【标题文字规则 — 结构锁定 / 视觉随主题 / 分层配色】必须完全保留参考海报上所有标题的字面文案（逐字一致，不得增删改字、不得翻译、不得改大小写或标点）；必须完全保留标题在画面中的位置、行数、对齐方式与排版层级（不得移动、合并或拆分标题区域）；必须重新设计标题的字体风格与配色，使其与下方场景主题的世界观和主色系统一；同一海报内主标题、促销高亮词/数字（FREE/TRILLION/BONUS/JACKPOT/%/纯数字）、副文案（如 up to）、CTA 按钮文字须使用不同配色层级，至少 3 种可区分的填充/发光色，禁止所有标题区块同一渐变色；含数字或 FREE 类促销词须用最高对比度高亮色；禁止照搬参考图标题的字体外观与颜色；参考图仅用于标题文案与排版参考，不复制参考图的背景、角色或整体配色。\n\n博弈游戏美术风格，老虎机手游广告，2D美式卡通风格，粗黑的闭合轮廓线，矢量插画，平涂赛璐璐风格，高饱和度，鲜艳的色彩，高对比度。\n\n场景：{theme_prompt}\n\n{title_style}';
 const BATCH_POSTER_PLAN_B_SCENE_BASE = '博弈游戏美术风格，老虎机手游广告，2D美式卡通风格，粗黑的闭合轮廓线，矢量插画，平涂赛璐璐风格，高饱和度，鲜艳的色彩，高对比度。';
 const BATCH_POSTER_DEFAULT_TITLE_STYLE_LAYERS = {
@@ -5966,6 +6006,17 @@ function serializableCanvasNode(node){
     delete copy._stageSlots;
     delete copy._lightboxFocusUrl;
     delete copy._previewObjectUrl;
+    // 图层合并是前端瞬时态：落盘会让重开后卡在「合并中…」
+    delete copy.merging;
+    delete copy.mergeError;
+    // 导出同理：PSD/PNG 包是纯前端瞬时任务
+    delete copy.exporting;
+    delete copy.exportError;
+    // 拆层运行态同理：刷新后不应继续显示排队/运行中
+    if(copy.type === 'layerGroup' && (copy.runStatus === 'queued' || copy.runStatus === 'running')){
+        copy.runStatus = 'failed';
+        copy.error = copy.error || '拆层任务中断（页面已刷新）';
+    }
     // 上传中的占位节点 url 是本地 blob:，禁止落盘，否则刷新后成死链
     if(copy.url && String(copy.url).startsWith('blob:')) delete copy.url;
     if(Array.isArray(copy.history)){
@@ -6016,7 +6067,7 @@ function mergeCanvasLogLists(localList, remoteList){
 let canvasSaveConflictRetries = 0;
 async function saveCanvas(){
     if(!canvas || applyingRemoteCanvas || openingCanvas) return;
-    if(savingCanvasNow){
+    if(savingCanvasNow || canvasSaveInFlight){
         saveCanvasAgain = true;
         return;
     }
@@ -6045,6 +6096,7 @@ async function saveCanvas(){
         return;
     }
     savingCanvasNow = true;
+        canvasSaveInFlight = true;
     saveCanvasAgain = false;
     try {
         let saveBody = '';
@@ -6086,6 +6138,12 @@ async function saveCanvas(){
         }
         if(res.status === 409){
             const data = await res.json().catch(() => ({}));
+            // 单标签页也可能出现一次 409：那是「保存进行中又收到远端新版本」的恢复周期，
+            // 这里只做一次诊断留痕，随后采用远端 rev 重试（不会连续报错）。
+            console.warn('[canvas-save] 409 conflict, adopting remote rev', {
+                canvasId: savedId,
+                retries: canvasSaveConflictRetries,
+            });
             const remote = data.detail?.canvas || data.canvas;
             const remoteUpdated = Number(data.detail?.updated_at || data.updated_at || remote?.updated_at || 0);
             // 禁止「抬版本号后用本地残缺稿强盖」。冲突时：本地结构为准，仅就地充实内容后重试。
@@ -6166,6 +6224,7 @@ async function saveCanvas(){
         }
     } finally {
         savingCanvasNow = false;
+        canvasSaveInFlight = false;
         if(saveCanvasAgain && canvas?.id === savedId && !applyingRemoteCanvas && !openingCanvas){
             saveCanvasAgain = false;
             localCanvasDirty = true;
@@ -8400,12 +8459,27 @@ function addGroupNode(point){
     return addNode({id:uid('grp'), type:'group', x:p.x, y:p.y, w:300, h:220, items:[]});
 }
 function pickMediaForNode(nodeId){
+    const node = nodes.find(n => n.id === nodeId);
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = 'image/*,video/*,audio/*';
+    // .psd：Windows 下 type 可能为空，accept 里必须显式带上扩展名
+    input.accept = 'image/*,video/*,audio/*,.psd,application/vnd.adobe.photoshop';
     input.multiple = true;
     input.onchange = () => {
-        if(input.files?.length) fillImageNode(nodeId, input.files, {group:input.files.length > 1});
+        if(!input.files?.length) return;
+        const list = [...input.files];
+        const psdFiles = list.filter(isPsdUploadFile);
+        if(psdFiles.length){
+            const point = node
+                ? {x: Number(node.x || 0) + Number(node.w || 320) + 48, y: Number(node.y || 0)}
+                : lastMouseBoard;
+            void importFilesSmart(psdFiles, point);
+            const rest = list.filter(f => !isPsdUploadFile(f));
+            if(!rest.length) return;
+            fillImageNode(nodeId, rest, {group:rest.length > 1});
+            return;
+        }
+        fillImageNode(nodeId, list, {group:list.length > 1});
     };
     input.click();
 }
@@ -10446,15 +10520,25 @@ function bindImageBatchUpload(body, batch){
     const btn = body.querySelector('.image-batch-upload-btn');
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = 'image/*';
+    input.accept = 'image/*,.psd,application/vnd.adobe.photoshop';
     input.multiple = true;
     input.style.display = 'none';
     body.appendChild(input);
     const pick = () => input.click();
     const handleFiles = async fileList => {
         if(!fileList?.length) return;
+        const list = [...fileList];
+        const psdFiles = list.filter(isPsdUploadFile);
+        if(psdFiles.length){
+            const at = {x: Number(batch.x || 0) + Number(batch.w || 320) + 48, y: Number(batch.y || 0)};
+            await importFilesSmart(psdFiles, at);
+            const rest = list.filter(f => !isPsdUploadFile(f));
+            if(!rest.length) return;
+            await uploadImagesToImageBatch(batch.id, rest);
+            return;
+        }
         try {
-            await uploadImagesToImageBatch(batch.id, fileList);
+            await uploadImagesToImageBatch(batch.id, list);
         } catch(err) {
             softAlert(err?.message || (langIsEn() ? 'Upload failed' : '上传失败'));
         } finally {
@@ -11192,6 +11276,8 @@ function mediaKindForUpload(file){
 function isSupportedUploadFile(file){
     const type = String(file?.type || '').toLowerCase();
     const name = String(file?.name || '').toLowerCase();
+    // psd：浏览器 type 可能是 image/vnd.adobe.photoshop，也可能为空 → 用扩展名兜底
+    if(/\.psd$/.test(name) || type === 'image/vnd.adobe.photoshop' || type === 'image/x-photoshop') return true;
     return type.startsWith('image/') || type.startsWith('video/') || type.startsWith('audio/')
         || /\.(png|jpe?g|webp|gif|bmp|avif|mp4|webm|mov|m4v|avi|mkv|mp3|wav|m4a|aac|ogg|flac)(\?|$)/.test(name);
 }
@@ -11351,6 +11437,21 @@ function isLocalImageDropValue(value){
 }
 function imageFilesFromDataTransfer(dataTransfer){
     return [...(dataTransfer?.files || [])].filter(isSupportedUploadFile);
+}
+/** 拖拽中的 .psd 探测：dragover 阶段 files 可能为空，只能靠 items.getAsFile() 的文件名 */
+function hasPsdDropHint(dataTransfer){
+    const files = [...(dataTransfer?.files || [])];
+    if(files.some(isPsdUploadFile)) return true;
+    return [...(dataTransfer?.items || [])].some(item => {
+        if(item?.kind !== 'file') return false;
+        let file = null;
+        try { file = item.getAsFile?.() || null; } catch(_) { file = null; }
+        return isPsdUploadFile(file);
+    });
+}
+/** 任意文件拖入（type 未知时的兜底：让 dragover 也 preventDefault，否则 drop 根本不会派发） */
+function hasFileDropItems(dataTransfer){
+    return [...(dataTransfer?.items || [])].some(item => item?.kind === 'file');
 }
 function localImagePathsFromDataTransfer(dataTransfer){
     return uniqueValues(dropTextCandidates(dataTransfer).filter(isLocalImageDropValue));
@@ -11549,10 +11650,434 @@ async function uploadMediaFiles(files, point, onlyImages=false, opts={}){
     return created;
 }
 async function uploadImages(files, point){
-    return uploadMediaFiles(files, point, false);
+    return importFilesSmart(files, point, {group:false});
 }
 async function uploadImageGroup(files, point){
-    return uploadMediaFiles(files, point, false, {group:true});
+    return importFilesSmart(files, point, {group:true});
+}
+
+/* ---------------- PS 原位往返：导入（PSD / 裁边 PNG） ---------------- */
+
+function isPsdUploadFile(file){
+    const name = String(file?.name || '').toLowerCase();
+    const type = String(file?.type || '').toLowerCase();
+    return /\.psd$/.test(name) || type === 'image/vnd.adobe.photoshop' || type === 'image/x-photoshop';
+}
+
+/** 透明 PNG 自动裁边：返回裁剪后的 File + psAnchor；不明显/全透明/失败则原样返回 */
+async function preparePngAnchorFile(file){
+    const type = String(file?.type || '').toLowerCase();
+    const name = String(file?.name || '');
+    if(type !== 'image/png' && !/\.png$/i.test(name)) return null;
+    let objectUrl = '';
+    try{
+        objectUrl = URL.createObjectURL(file);
+        const img = await new Promise((resolve, reject) => {
+            const im = new Image();
+            im.onload = () => resolve(im);
+            im.onerror = () => reject(new Error('png decode failed'));
+            im.src = objectUrl;
+        });
+        const w = Number(img.naturalWidth || 0);
+        const h = Number(img.naturalHeight || 0);
+        if(w < 64 || h < 64) return null;
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d', {willReadFrequently:true});
+        if(!ctx) return null;
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        const data = ctx.getImageData(0, 0, w, h).data;
+        const plan = computePngCropPlan(w, h, (x, y) => data[(y * w + x) * 4 + 3]);
+        if(!plan) return null;
+        const cropped = document.createElement('canvas');
+        cropped.width = plan.width;
+        cropped.height = plan.height;
+        const cctx = cropped.getContext('2d');
+        if(!cctx) return null;
+        cctx.drawImage(img, plan.left, plan.top, plan.width, plan.height, 0, 0, plan.width, plan.height);
+        const blob = await new Promise(resolve => cropped.toBlob(resolve, 'image/png'));
+        if(!blob) return null;
+        const croppedName = `${name.replace(/\.png$/i, '') || 'image'}_crop.png`;
+        return {
+            file: new File([blob], croppedName, {type:'image/png'}),
+            anchor: {
+                masterWidth: w,
+                masterHeight: h,
+                left: plan.left,
+                top: plan.top,
+                width: plan.width,
+                height: plan.height,
+            },
+        };
+    }catch(_){
+        return null;
+    }finally{
+        if(objectUrl) URL.revokeObjectURL(objectUrl);
+    }
+}
+
+/** 统一导入入口：.psd 走 PSD 解析，图片走透明 PNG 裁边 + 常规上传 */
+async function importFilesSmart(files, point, opts={}){
+    const list = [...(files || [])];
+    if(!list.length) return [];
+    const en = langIsEn();
+    console.info('[PSD-DROP-TRACE] importFilesSmart', {
+        files: list.map(f => `${f.name}|${f.type || '(empty)'}|${f.size}`),
+        point: point ? {x: point.x, y: point.y} : null,
+    });
+    const psdFiles = list.filter(isPsdUploadFile);
+    if(psdFiles.length){
+        setStatus(en ? `Parsing PSD layers… (${psdFiles.length})` : `正在解析 PSD 图层…（${psdFiles.length} 个文件）`);
+        for(const psd of psdFiles){
+            try {
+                await withTimeout(importPsdFile(psd, point), 180000, en ? 'PSD import' : 'PSD 导入');
+            } catch(err) {
+                console.error('[PSD] import timeout/failure', psd?.name, err);
+                showErrorModal(
+                    `${en ? 'PSD import failed: ' : 'PSD 导入失败：'}${String(err?.message || err).slice(0, 200)}`,
+                    en ? 'PSD import failed' : 'PSD 导入失败'
+                );
+            }
+        }
+        setStatus('Ready');
+    }
+    const rest = list.filter(f => !isPsdUploadFile(f));
+    if(!rest.length) return [];
+    const prepared = [];
+    for(const file of rest){
+        if(mediaKindForUpload(file) === 'image'){
+            const crop = await preparePngAnchorFile(file);
+            if(crop){
+                crop.file._psAnchor = crop.anchor;
+                prepared.push(crop.file);
+                continue;
+            }
+        }
+        prepared.push(file);
+    }
+    const created = await uploadMediaFiles(prepared, point, false, opts);
+    // created 里前 N 个一定是图片占位，与 imageFiles 顺序一致
+    if(Array.isArray(created)){
+        let cursor = 0;
+        for(const file of prepared){
+            if(mediaKindForUpload(file) !== 'image') continue;
+            const node = created[cursor];
+            cursor += 1;
+            if(node && file?._psAnchor && !node.psAnchor) node.psAnchor = {...file._psAnchor};
+        }
+    }
+    return created;
+}
+
+/** 不支持的 PSD 格式 → 可操作的中文/英文提示 */
+function psdHeaderErrorText(header, en){
+    if(header.reason === 'psb'){
+        return en
+            ? 'This is a PSB (large document). ag-psd only supports .psd — save it as PSD (8-bit RGB) in Photoshop and drag it in again.'
+            : '这是 PSB 大文档，浏览器端只支持 .psd。请在 Photoshop 里另存为 PSD（RGB 8 位/通道）后再拖入。';
+    }
+    if(header.reason === 'colorMode'){
+        return en
+            ? `Unsupported color mode: ${header.colorModeName}. Convert the document to RGB (8 bits/channel) in Photoshop (Image → Mode → RGB Color) and retry.`
+            : `不支持的颜色模式：${header.colorModeName}。请在 Photoshop 里转成「RGB 颜色 / 8 位通道」（图像 → 模式 → RGB 颜色）后再导入。`;
+    }
+    if(header.reason === 'depth'){
+        return en
+            ? `Unsupported bit depth: ${header.depth} bits/channel. Convert to 8 bits/channel (Image → Mode → 8 Bits/Channel) and retry.`
+            : `不支持的位深：${header.depth} 位/通道。请先在 Photoshop 里转为「8 位/通道」（图像 → 模式 → 8 位/通道）再导入。`;
+    }
+    return en
+        ? 'This file is not a valid PSD (missing 8BPS signature). Re-save it from Photoshop and try again.'
+        : '这个文件不是有效的 PSD（缺少 8BPS 签名）。请在 Photoshop 里重新另存为 PSD 后再试。';
+}
+
+/** 导入 PSD：1 层 → 图片节点；≥2 层 → LayerGroup（局部悬浮层不标 isBase） */
+async function importPsdFile(file, point){
+    const en = langIsEn();
+    try{
+        const buffer = await file.arrayBuffer();
+        const header = inspectPsdHeader(buffer);
+        console.info('[PSD] header', {
+            file: file?.name,
+            size: buffer.byteLength,
+            ...header,
+        });
+        if(!header.ok){
+            showErrorModal(psdHeaderErrorText(header, en), en ? 'PSD not supported' : 'PSD 格式不支持');
+            return null;
+        }
+        setStatus(en ? 'Reading PSD document…' : '正在读取 PSD 文档…');
+        const { readPsd } = await import('ag-psd');
+        let psd;
+        try{
+            psd = readPsd(buffer, { useImageData: true, skipThumbnail: true });
+        }catch(err){
+            console.error('[PSD] readPsd failed', err);
+            showErrorModal(
+                `${en ? 'Failed to parse PSD: ' : 'PSD 解析失败：'}${String(err?.message || err).slice(0, 200)}\n${
+                    en
+                        ? 'If the file is CMYK / 16-bit / PSB, convert it to RGB 8-bit PSD and retry.'
+                        : '若文件是 CMYK / 16 位通道 / PSB，请先转成 RGB 8 位 PSD 再试。'
+                }`,
+                en ? 'PSD parse failed' : 'PSD 解析失败'
+            );
+            return null;
+        }
+        const children = Array.isArray(psd?.children) ? psd.children : [];
+        console.info('[PSD] parsed', {
+            width: psd?.width,
+            height: psd?.height,
+            colorMode: psd?.colorMode,
+            bitsPerChannel: psd?.bitsPerChannel,
+            children: children.length,
+            hasComposite: Boolean(psd?.imageData || psd?.canvas),
+        });
+        const plan = psdImportPlan(psd);
+        console.info('[PSD] plan', plan ? {
+            master: `${plan.masterWidth}x${plan.masterHeight}`,
+            single: plan.single,
+            hasFullBase: plan.hasFullBase,
+            entered: children.length,
+            kept: plan.layers.length,
+            layers: plan.layers.map(layer => `${layer.name} @${layer.left},${layer.top} ${layer.width}x${layer.height}${layer.hidden ? ' (hidden)' : ''}`),
+            skipped: plan.skipped,
+        } : {
+            entered: children.length,
+            kept: 0,
+            skipped: (psd?.children || []).map(child => ({
+                name: String(child?.name || '(unnamed)'),
+                hasImageData: Boolean(child?.imageData),
+                left: child?.left, top: child?.top, right: child?.right, bottom: child?.bottom,
+            })),
+        });
+        if(!plan){
+            const hasComposite = Boolean(psd?.imageData || psd?.canvas);
+            showErrorModal(
+                hasComposite
+                    ? en
+                        ? 'Only the merged composite was found — individual layer pixels are missing. In Photoshop enable “Maximize Compatibility” when saving, or rasterize text/shape/smart-object layers, then import again.'
+                        : '只读到了合并后的整幅画面，各图层的像素数据缺失。请在 Photoshop 保存时勾选「最大兼容性」，或先把文字/形状/智能对象图层栅格化，再重新导入。'
+                    : en
+                        ? 'No editable pixel layers found. Enable “Maximize Compatibility” when saving the PSD, or rasterize text/vector/smart-object layers, then import again.'
+                        : '没有读取到有效的像素图层。请在 PS 保存时开启「最大兼容性」，或将文字/矢量/智能对象图层栅格化后重新导入。',
+                en ? 'No pixel layers in PSD' : 'PSD 里没有像素图层'
+            );
+            return null;
+        }
+        const uploaded = [];
+        for(let i = 0; i < plan.layers.length; i += 1){
+            const layer = plan.layers[i];
+            const step = `${i + 1}/${plan.layers.length}`;
+            setStatus(
+                en
+                    ? `Uploading PSD layer ${step}…`
+                    : `正在上传 PSD 图层 ${step}…`
+            );
+            console.info('[PSD] upload start', {
+                step,
+                name: layer.name,
+                width: layer.width,
+                height: layer.height,
+                hidden: layer.hidden,
+            });
+            let blob;
+            try {
+                blob = await withTimeout(
+                    imageDataToPngBlob(layer.imageData),
+                    30000,
+                    en ? 'PSD layer PNG encode' : 'PSD 图层转 PNG'
+                );
+            } catch(err) {
+                console.error('[PSD] png encode failed', layer.name, err);
+                showErrorModal(
+                    `${en ? 'Failed to encode layer “' : '图层「'}${layer.name}${en ? '” to PNG: ' : '」转 PNG 失败：'}${String(err?.message || err).slice(0, 200)}`,
+                    en ? 'PSD layer encode failed' : 'PSD 图层转码失败'
+                );
+                return null;
+            }
+            console.info('[PSD] png blob', {
+                step,
+                name: layer.name,
+                bytes: blob.size,
+                type: blob.type,
+            });
+            const safeName = (String(layer.name || 'layer').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40) || 'layer') + '.png';
+            let file = null;
+            try {
+                file = await withTimeout(
+                    uploadOneViaServer(blob, safeName),
+                    45000,
+                    en ? 'PSD layer upload' : 'PSD 图层上传'
+                );
+            } catch(err) {
+                console.warn('[PSD] server upload failed, falling back to direct upload', err);
+            }
+            if(!file?.url){
+                try {
+                    const list = await withTimeout(
+                        uploadFilesToCanvas([new File([blob], safeName, {type:'image/png'})]),
+                        45000,
+                        en ? 'PSD layer upload (fallback)' : 'PSD 图层上传（兜底）'
+                    );
+                    file = list?.[0] || null;
+                } catch(err) {
+                    console.error('[PSD] fallback upload failed', err);
+                }
+            }
+            if(!file?.url){
+                console.error('[PSD] upload returned empty url', layer.name);
+                showErrorModal(
+                    en
+                        ? `Layer “${layer.name}” was parsed (${layer.width}×${layer.height}) but uploading returned no image URL. Check the network / upload service, then retry.`
+                        : `图层「${layer.name}」（${layer.width}×${layer.height}）已解析，但上传没有返回图片地址。请检查网络或上传服务后重试。`,
+                    en ? 'PSD layer upload failed' : 'PSD 图层上传失败'
+                );
+                return null;
+            }
+            console.info('[PSD] upload done', {
+                step,
+                name: layer.name,
+                url: file.url,
+                width: layer.width,
+                height: layer.height,
+            });
+            uploaded.push({...layer, url: file.url, fileName: file.name || safeName});
+        }
+        if(!uploaded.length){
+            showErrorModal(
+                en
+                    ? 'PSD layers were parsed but uploading failed (no URL returned). Check the network / upload service and retry.'
+                    : 'PSD 图层已解析，但上传没有返回可用的图片地址。请检查网络或上传服务后重试。',
+                en ? 'PSD upload failed' : 'PSD 图层上传失败'
+            );
+            return null;
+        }
+        console.info('[PSD] uploaded layers', uploaded.map(layer => layer.url));
+        const base = (point && Number.isFinite(Number(point.x)) && Number.isFinite(Number(point.y)))
+            ? point
+            : (lastMouseBoard || defaultPoint(0, 0));
+        const safeBase = (base && Number.isFinite(Number(base.x)) && Number.isFinite(Number(base.y)))
+            ? base
+            : defaultPoint(0, 0);
+        console.info('[PSD] spawn at', {
+            point: safeBase,
+            viewport: {x: viewport?.x, y: viewport?.y, scale: viewport?.scale},
+        });
+        const masterAnchor = {
+            masterWidth: plan.masterWidth,
+            masterHeight: plan.masterHeight,
+            left: 0,
+            top: 0,
+            width: plan.masterWidth,
+            height: plan.masterHeight,
+        };
+        const psdName = String(file?.name || 'psd').replace(/\.psd$/i, '') || 'psd';
+        if(plan.single){
+            const only = uploaded[0];
+            const node = {
+                id: uid('img'),
+                type: 'image',
+                x: Math.round(safeBase.x),
+                y: Math.round(safeBase.y),
+                url: only.url,
+                name: only.fileName,
+                mediaKind: 'image',
+                psAnchor: {...masterAnchor, left: only.left, top: only.top, width: only.width, height: only.height, layerName: only.name},
+            };
+            const fit = canvasFitByMinEdge(only.width, only.height, CANVAS_MEDIA_MIN_EDGE);
+            node.w = fit.w;
+            node.h = fit.h;
+            node._displayW = fit.w;
+            node._displayH = fit.h;
+            console.info('[PSD] spawn node', {id: node.id, type: 'image', x: node.x, y: node.y, w: node.w, h: node.h});
+            pushUndo();
+            nodes.push(node);
+            commitStructureDomPatch({addedIds:[node.id]});
+            applyNodeSelection(node.id);
+            scheduleSave();
+            setStatus(en ? 'PSD imported (single layer)' : 'PSD 已导入（单层）');
+            return node;
+        }
+        const layers = uploaded.map((layer, index) => {
+            const isBase = index === 0 && plan.hasFullBase;
+            return {
+                id: `layer_${index}`,
+                zIndex: index,
+                name: layer.name,
+                description: '',
+                recognizedText: '',
+                imageUrl: layer.url,
+                isBase,
+                locked: isBase,
+                visible: !layer.hidden,
+                imgW: layer.width,
+                imgH: layer.height,
+                rect: {
+                    x: layer.left / plan.masterWidth,
+                    y: layer.top / plan.masterHeight,
+                    w: layer.width / plan.masterWidth,
+                    h: layer.height / plan.masterHeight,
+                },
+                rectAuto: false,
+                boundingBox: {
+                    absolute: [layer.left, layer.top, layer.left + layer.width, layer.top + layer.height],
+                    absoluteFormat: 'ltrb',
+                },
+            };
+        });
+        const size = layerGroupNodeSize(plan.masterWidth, plan.masterHeight);
+        const group = {
+            id: uid('layer'),
+            type: LAYER_GROUP_TYPE,
+            x: Math.round(safeBase.x),
+            y: Math.round(safeBase.y),
+            w: size.w,
+            h: size.h,
+            floatTitle: `${psdName}_${en ? 'layers' : '图层'}`,
+            sourceName: psdName,
+            sourceNodeId: '',
+            sourceUrl: '',
+            sourceWidth: plan.masterWidth,
+            sourceHeight: plan.masterHeight,
+            baseWidth: plan.masterWidth,
+            baseHeight: plan.masterHeight,
+            exportSizeMode: 'model',
+            psAnchor: masterAnchor,
+            runStatus: 'done',
+            layersDrawerOpen: false,
+            layers,
+            selectedLayerId: layers[0]?.id || '',
+        };
+        console.info('[PSD] spawn node', {
+            id: group.id,
+            type: LAYER_GROUP_TYPE,
+            x: group.x,
+            y: group.y,
+            w: group.w,
+            h: group.h,
+            layers: layers.length,
+        });
+        pushUndo();
+        nodes.push(group);
+        commitStructureDomPatch({addedIds:[group.id]});
+        applyNodeSelection(group.id);
+        scheduleSave();
+        setStatus(
+            en
+                ? `PSD imported: ${layers.length} layers`
+                : `PSD 已导入：${layers.length} 个图层`
+        );
+        return group;
+    }catch(err){
+        console.error('[PSD] import failed', err);
+        showErrorModal(
+            `${en ? 'PSD import failed: ' : 'PSD 导入失败：'}${String(err?.message || err || '').slice(0, 200)}`,
+            en ? 'PSD import failed' : 'PSD 导入失败'
+        );
+        return null;
+    }
 }
 async function waitForVideoFrameReady(video){
     const notReadyMsg = langIsEn() ? 'Video is not ready yet. Play it briefly and try again.' : '视频尚未就绪，请先播放后再截取。';
@@ -11677,15 +12202,25 @@ function bindFrameStackUpload(body, node){
     const empty = body.querySelector('.frame-stack-empty');
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = 'image/*';
+    input.accept = 'image/*,.psd,application/vnd.adobe.photoshop';
     input.multiple = true;
     input.style.display = 'none';
     body.appendChild(input);
     const pick = () => input.click();
     const handleFiles = async fileList => {
         if(!fileList?.length) return;
+        const list = [...fileList];
+        const psdFiles = list.filter(isPsdUploadFile);
+        if(psdFiles.length){
+            const at = {x: Number(node.x || 0) + Number(node.w || 320) + 48, y: Number(node.y || 0)};
+            await importFilesSmart(psdFiles, at);
+            const rest = list.filter(f => !isPsdUploadFile(f));
+            if(!rest.length) return;
+            await uploadImagesToStackNode(node.id, rest);
+            return;
+        }
         try {
-            await uploadImagesToStackNode(node.id, fileList);
+            await uploadImagesToStackNode(node.id, list);
         } catch(err) {
             softAlert(err?.message || (langIsEn() ? 'Upload failed' : '上传失败'));
         } finally {
@@ -12902,6 +13437,23 @@ function clearImageNodeDropState(e, highlightEl){
     dropOverlay.classList.remove('active');
 }
 async function handleImageNodeDropEvent(e, nodeId, highlightEl){
+    // 拖入 .psd 不是「换这张图」：按新节点导入成图层组，落在该节点右侧
+    const nodeDroppedFiles = imageFilesFromDataTransfer(e.dataTransfer);
+    if(nodeDroppedFiles.some(isPsdUploadFile)){
+        e.__psdDropHandled = true;
+        clearImageNodeDropState(e, highlightEl);
+        const anchorNode = nodes.find(n => n.id === nodeId);
+        const point = anchorNode
+            ? {x: Number(anchorNode.x || 0) + Number(anchorNode.w || 320) + 48, y: Number(anchorNode.y || 0)}
+            : screenToWorld(e.clientX, e.clientY);
+        try {
+            await importFilesSmart(nodeDroppedFiles.filter(isPsdUploadFile), point);
+        } catch(err) {
+            setStatus('Ready');
+            showErrorModal(err?.message || (langIsEn() ? 'PSD import failed' : 'PSD 导入失败'), langIsEn() ? 'PSD import failed' : 'PSD 导入失败');
+        }
+        return;
+    }
     const batch = nodes.find(g => g.type === 'imageBatch' && (g.items || []).includes(nodeId));
     if(batch){
         if(isActiveOutputImageDrag(e.dataTransfer)){
@@ -14903,7 +15455,14 @@ function imageEditorOutputNode(sourceNode){
 }
 function addGeneratedImageNode(file, sourceNode, suffix, offsetX=0, extra={}){
     const p = imageEditorOutputPoint(sourceNode, offsetX);
-    const next = {id:uid('img'), type:'image', x:p.x, y:p.y, url:file.url, name:file.name || suffix, ...extra};
+    // 图生图 / 修图派生：上游主参考带 PS 锚点时，结果节点继承同一母画布位置
+    const inheritedAnchor = extra?.psAnchor
+        ? null
+        : normalizePsAnchor(sourceNode?.psAnchor);
+    const next = {
+        id:uid('img'), type:'image', x:p.x, y:p.y, url:file.url, name:file.name || suffix, ...extra,
+        ...(inheritedAnchor ? {psAnchor: inheritedAnchor} : {}),
+    };
     nodes.push(next);
     selected.clear();
     selected.add(next.id);
@@ -16617,8 +17176,9 @@ function refreshNodes(ids=[]){
 }
 /** 运行态徽章 HTML（与 renderNode 一致） */
 function nodeRunStatusHtml(node){
-    const showStatus = ['generator','msgen','llm','rh','replicaAgent','imageRepairAgent','batchPosterAgent','nineGridAgent','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','deepWhiteShotAgent','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','videoReverse'].includes(node.type) && node.runStatus
-        && node.runStatus !== 'idle';
+    const showStatus = ['generator','msgen','llm','rh','replicaAgent','imageRepairAgent','batchPosterAgent','nineGridAgent','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','deepWhiteShotAgent','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','videoReverse','layerGroup'].includes(node.type) && node.runStatus
+        && node.runStatus !== 'idle'
+        && !(node.type === LAYER_GROUP_TYPE && node.runStatus === 'done');
     if(!showStatus) return '';
     const label = { queued:'排队中', running:'运行中', done:'完成', failed:'失败' }[node.runStatus] || '';
     return `<span class="node-run-status ${node.runStatus}"><span class="dot"></span>${escapeHtml(label)}${node._cascadeIdx?' '+node._cascadeIdx:''}</span>`;
@@ -16794,7 +17354,8 @@ const NODE_TYPE_ICON = {
     imageBatch:'images', frameStack:'images', llm:'brain', replicaAgent:'copy',
     imageRepairAgent:'wrench', batchPosterAgent:'layout-grid', nineGridAgent:'grid-3x3',
     slotsLoopVideoAgent:'clapperboard', mxShellPromptAgent:'film', mxShellPolishAgent:'wand-sparkles', mxShellPromptView:'file-text', textOutput:'file-output', deepWhiteShotAgent:'clapperboard', deepWhiteShotView:'book-open', screenwritingAgent:'pen-line', viewpointAgent:'camera', pixarAdScriptAgent:'sparkles', videoReverse:'rewind',
-    rh:'cloud', msgen:'sparkles', video:'video', output:'layout-grid'
+    rh:'cloud', msgen:'sparkles', video:'video', output:'layout-grid',
+    layerGroup:'layers'
 };
 function renderNode(node){
     normalizeApiNodeLayout(node);
@@ -16839,10 +17400,11 @@ function renderNode(node){
         else openGeneratorNodeMenu(node.id, e.clientX, e.clientY);
     };
     const title = node.type === 'image' ? 'Image' : node.type === 'prompt' ? tr('canvas.textNode') : node.type === 'loop' ? tr('canvas.loopNode') : node.type === 'promptGroup' ? (langIsEn() ? 'Prompt group' : '提示词组') : node.type === 'group' ? (langIsEn() ? 'New group' : '新建组') : node.type === 'output' ? 'Output' : node.type === 'imageBatch' ? (langIsEn() ? 'Image group' : '图片组') : node.type === 'frameStack' ? (langIsEn() ? 'Frame Stack' : '截帧集') : node.type === 'llm' ? 'LLM' : node.type === 'replicaAgent' ? '复刻 Agent' : node.type === 'imageRepairAgent' ? (langIsEn() ? 'Repair Agent' : '修图 Agent') : node.type === 'batchPosterAgent' ? 'Batch Poster Agent' : node.type === 'nineGridAgent' ? (langIsEn() ? 'Nine Grid Agent' : '九宫格 Agent') : node.type === 'slotsLoopVideoAgent' ? (langIsEn() ? 'Slots Loop Video Agent' : 'Slots 循环视频 Agent') : node.type === 'mxShellPromptAgent' ? (langIsEn() ? 'Mx-Shell Prompt Agent' : 'Mx-Shell 提示词 Agent') : node.type === 'mxShellPolishAgent' ? (langIsEn() ? 'Mx-Shell Polish Agent' : 'Mx-Shell 润色 Agent') : node.type === 'textOutput' ? textOutputKindLabel(node.kind) : node.type === 'mxShellPromptView' ? textOutputKindLabel('mxShell') : node.type === 'deepWhiteShotAgent' ? (langIsEn() ? 'DeepWhite Shot Agent' : 'DeepWhite 导演分镜 Agent') : node.type === 'deepWhiteShotView' ? textOutputKindLabel('deepWhite') : node.type === 'viewpointAgent' ? (langIsEn() ? 'Viewpoint Agent' : '视角 Agent') : node.type === 'screenwritingAgent' ? (langIsEn() ? 'Screenwriting Agent' : '编剧 Agent') : node.type === 'pixarAdScriptAgent' ? (langIsEn() ? 'Story Anim Storyboard Agent' : '故事动画分镜 Agent') : node.type === 'videoReverse' ? '视频反推' : node.type === 'rh' ? 'RunningHub' : node.type === 'msgen' ? tr('canvas.modelscopeGenerate') : node.type === 'video' ? tr('canvas.videoGenerateNode') : tr('canvas.apiGenerate');
-    const displayTitle = node.type === 'image' && node.url ? nodeTitleForMedia(node) : title;
+    const displayTitle = node.type === 'layerGroup' ? layerGroupTitle(node) : node.type === 'image' && node.url ? nodeTitleForMedia(node) : title;
     // 运行状态徽章：含单节点失败与级联失败
-    const showStatus = ['generator','msgen','llm','rh','replicaAgent','imageRepairAgent','batchPosterAgent','nineGridAgent','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','deepWhiteShotAgent','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','videoReverse'].includes(node.type) && node.runStatus
-        && node.runStatus !== 'idle';
+    const showStatus = ['generator','msgen','llm','rh','replicaAgent','imageRepairAgent','batchPosterAgent','nineGridAgent','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','deepWhiteShotAgent','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','videoReverse','layerGroup'].includes(node.type) && node.runStatus
+        && node.runStatus !== 'idle'
+        && !(node.type === LAYER_GROUP_TYPE && node.runStatus === 'done');
     const statusHtml = showStatus ? (() => {
         const label = { queued:'排队中', running:'运行中', done:'完成', failed:'失败' }[node.runStatus] || '';
         return `<span class="node-run-status ${node.runStatus}"><span class="dot"></span>${escapeHtml(label)}${node._cascadeIdx?' '+node._cascadeIdx:''}</span>`;
@@ -17153,6 +17715,11 @@ function renderNode(node){
     if(node.type === 'msgen') body.appendChild(renderMsGenBody(node));
     if(node.type === 'video') body.appendChild(renderVideoBody(node));
     if(node.type === 'rh') body.appendChild(renderRhBody(node));
+    if(node.type === 'layerGroup') {
+        body.classList.add('layer-group-body');
+        body.innerHTML = renderLayerGroupBodyHtml(node, {en: langIsEn()});
+        bindLayerGroupNode(body, node, layerGroupHost());
+    }
     mountAgentResultStage(body, node);
     if(node.type === 'output') {
         const pendingHtml = (node._pending || []).map(p => outputPendingHtml(p)).join('');
@@ -17230,9 +17797,9 @@ function renderNode(node){
         if(!isNodeDragSurface(e.target)) return;
         startNodeDrag(e, node);
     };
-    const canInput = ['generator','output','llm','prompt','msgen','video','rh','replicaAgent','imageRepairAgent','batchPosterAgent','nineGridAgent','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','deepWhiteShotAgent','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','textOutput','videoReverse','frameStack','loop','imageBatch'].includes(node.type);
+    const canInput = ['generator','output','llm','prompt','msgen','video','rh','replicaAgent','imageRepairAgent','batchPosterAgent','nineGridAgent','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','deepWhiteShotAgent','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','textOutput','videoReverse','frameStack','loop','imageBatch','layerGroup'].includes(node.type);
     // 框组只做视觉框选，无左右端口；连线走框内节点自身
-    const canOutput = ['image','prompt','loop','promptGroup','generator','llm','msgen','video','rh','replicaAgent','imageRepairAgent','videoReverse','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','textOutput','mxShellPromptView','deepWhiteShotAgent','deepWhiteShotView','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','frameStack','imageBatch'].includes(node.type);
+    const canOutput = ['image','prompt','loop','promptGroup','generator','llm','msgen','video','rh','replicaAgent','imageRepairAgent','videoReverse','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','textOutput','mxShellPromptView','deepWhiteShotAgent','deepWhiteShotView','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','frameStack','imageBatch','layerGroup'].includes(node.type);
     // 图片组内子图：连线走组节点，子图两侧不显示端口圆点
     const hidePorts = node.type === 'image' && Boolean(imageBatchOwningImage(node.id));
     if(hidePorts) el.classList.add('in-image-batch');
@@ -17678,6 +18245,7 @@ function defaultNodeSize(type){
     if(type === 'frameStack') return {w:460, h:0};
     if(type === 'imageBatch') return {w:GROUP_DEFAULT_W, h:GROUP_DEFAULT_H_IMAGE_BATCH};
     if(type === 'promptGroup') return {w:GROUP_DEFAULT_W, h:GROUP_DEFAULT_H_PROMPT_GROUP};
+    if(type === LAYER_GROUP_TYPE) return layerGroupNodeSize(0, 0);
     return {w:260, h:0};
 }
 function loopCount(node){
@@ -26167,6 +26735,8 @@ function removeImageActionBar(){
     closeImageNovelViewMenu();
     closeVideoCaptureMenu();
     closeCanvasPinSwatchRail();
+    closeLayerDecomposeMenu();
+    closePsInplaceMenu();
     imageActionBarEl?.remove();
     imageActionBarEl = null;
     imageActionBarNodeId = null;
@@ -26553,6 +27123,8 @@ function bindImageActionBar(host, target){
     });
     bindImageNovelViewMenu(host, target);
     bindImageRepaintMenu(host, target);
+    bindLayerDecomposeEntry(host, target);
+    bindPsInplaceEntry(host, target);
     host.querySelector('[data-action="edit"]')?.addEventListener('click', e => {
         e.stopPropagation();
         openVideoTrimDock(node);
@@ -28009,6 +28581,780 @@ function bindImageNovelViewMenu(host, target){
         });
     });
 }
+/* ---------------- AI 图层拆分（layerGroup 节点） ---------------- */
+
+function layerGroupTitle(node){
+    const custom = String(node?.floatTitle || '').trim();
+    if(custom) return custom;
+    const name = String(node?.name || '').trim();
+    if(name) return name;
+    return langIsEn() ? 'Layer group' : '图层组';
+}
+
+function layerDecomposeOptionsOf(node){
+    const raw = node?.decomposeOptions || {};
+    return {
+        prompt: String(raw.prompt || ''),
+        maxImages: Math.max(2, Math.min(100, Number(raw.maxImages) || LAYER_DECOMPOSE_DEFAULTS.maxImages)),
+        resolution: raw.resolution || LAYER_DECOMPOSE_DEFAULTS.resolution,
+        textRecognition: Boolean(raw.textRecognition),
+        outputFormat: 'png',
+    };
+}
+
+/** 动作条上的「图层拆分」入口（仅普通图片节点）：按钮 + 轻量配置气泡 */
+function layerDecomposeEntryHtml(node){
+    const en = langIsEn();
+    const options = layerDecomposeOptionsOf(node);
+    return `<span class="image-action-layer-wrap">
+            <button type="button" class="image-action-bar-btn" data-action="layer-decompose" aria-haspopup="dialog" aria-expanded="false" title="${escapeAttr(en ? 'Split into layers (AI)' : '图层拆分（AI）')}" aria-label="layer-decompose"><i data-lucide="layers"></i></button>
+            ${layerDecomposeMenuHtml(options, en)}
+        </span>`;
+}
+
+let layerDecomposeMenuEl = null;
+let layerDecomposeDismissWired = false;
+
+function closeLayerDecomposeMenu(){
+    const menu = layerDecomposeMenuEl;
+    layerDecomposeMenuEl = null;
+    if(!menu) return;
+    const wrap = menu.closest?.('.image-action-layer-wrap');
+    wrap?.classList.remove('is-open');
+    wrap?.querySelector?.('[data-action="layer-decompose"]')?.setAttribute('aria-expanded', 'false');
+    menu.hidden = true;
+    menu.classList.remove('is-open');
+}
+
+function openLayerDecomposeMenu(wrap){
+    const menu = wrap?.querySelector('.layer-decompose-menu');
+    const btn = wrap?.querySelector('[data-action="layer-decompose"]');
+    if(!menu || !btn) return;
+    if(layerDecomposeMenuEl && layerDecomposeMenuEl !== menu) closeLayerDecomposeMenu();
+    closeImageRepaintMenu();
+    closeImageNovelViewMenu();
+    layerDecomposeMenuEl = menu;
+    wrap.classList.add('is-open');
+    btn.setAttribute('aria-expanded', 'true');
+    menu.hidden = false;
+    menu.classList.add('is-open');
+    refreshIcons(menu);
+}
+
+function ensureLayerDecomposeOutsideDismiss(){
+    if(layerDecomposeDismissWired) return;
+    layerDecomposeDismissWired = true;
+    document.addEventListener('mousedown', e => {
+        if(!layerDecomposeMenuEl) return;
+        if(e.target?.closest?.('.image-action-layer-wrap')) return;
+        closeLayerDecomposeMenu();
+    }, true);
+    document.addEventListener('keydown', e => {
+        if(e.key !== 'Escape' || !layerDecomposeMenuEl) return;
+        closeLayerDecomposeMenu();
+    }, true);
+}
+
+/* ---------------- 图片节点：内联拆分胶囊栏（纯内存视图态） ---------------- */
+let imageDecomposeState = null;
+function imageDecomposeEl(nodeId){
+    return nodesEl?.querySelector(`.node[data-id="${CSS.escape(nodeId)}"]`) || null;
+}
+function closeImageDecompose(){
+    imageDecomposeState = null;
+    document.querySelectorAll('.lg-dec-host, .lg-dec-crop').forEach(el => el.remove());
+}
+function refreshImageDecomposeBar(){
+    document.querySelectorAll('.lg-dec-host, .lg-dec-crop').forEach(el => el.remove());
+    const state = imageDecomposeState;
+    if(!state) return;
+    const nodeEl = imageDecomposeEl(state.nodeId);
+    const node = nodes.find(n => n.id === state.nodeId);
+    if(!nodeEl || !node) { imageDecomposeState = null; return; }
+    const host = document.createElement('div');
+    host.className = 'lg-dec-host';
+    host.setAttribute('data-lg-dec-for', node.id);
+    host.innerHTML = imageDecomposeBarHtml(state, langIsEn());
+    nodeEl.appendChild(host);
+    bindImageDecomposeHost(host, node, state);
+    if(state.mode === 'box') mountImageCropBox(nodeEl, node, state);
+    refreshIcons(host);
+}
+function bindImageDecomposeHost(host, node, state){
+    for(const type of ['pointerdown','mousedown','click','input']){
+        host.addEventListener(type, e => e.stopPropagation());
+    }
+    host.querySelectorAll('[data-dec-mode]').forEach(btn => {
+        btn.addEventListener('click', e => {
+            e.stopPropagation();
+            const mode = btn.getAttribute('data-dec-mode');
+            if(!['smart','box','desc'].includes(mode)) return;
+            state.mode = mode;
+            refreshImageDecomposeBar();
+        });
+    });
+    const textBox = host.querySelector('[data-dec-text]');
+    if(textBox) textBox.addEventListener('change', () => { state.textRecognition = Boolean(textBox.checked); });
+    const resSel = host.querySelector('[data-dec-res]');
+    if(resSel) resSel.addEventListener('change', () => { state.resolution = resSel.value; });
+    const countSel = host.querySelector('[data-dec-count]');
+    if(countSel) countSel.addEventListener('change', () => { state.maxImages = Number(countSel.value) || 10; });
+    const promptEl = host.querySelector('[data-dec-prompt]');
+    if(promptEl) promptEl.addEventListener('input', () => { state.prompt = promptEl.value; });
+    const confirmBtn = host.querySelector('[data-dec-confirm]');
+    if(confirmBtn) confirmBtn.addEventListener('click', e => { e.stopPropagation(); void confirmImageDecompose(node, state); });
+}
+function mountImageCropBox(nodeEl, node, state){
+    const wrap = nodeEl.querySelector('.image-preview-wrap') || nodeEl;
+    const crop = state.crop;
+    const el = document.createElement('div');
+    el.className = 'lg-dec-crop';
+    el.setAttribute('data-lg-crop-for', node.id);
+    el.innerHTML = `<div class="lg-dec-mask"></div><div class="lg-dec-box" style="left:${crop.x*100}%;top:${crop.y*100}%;width:${crop.w*100}%;height:${crop.h*100}%">${['nw','n','ne','e','se','s','sw','w'].map(h=>`<span class="lg-dec-handle" data-dec-handle="${h}" data-handle="${h}"></span>`).join('')}</div>`;
+    wrap.appendChild(el);
+    const box = el.querySelector('.lg-dec-box');
+    const rect = () => ({ w: wrap.clientWidth || 1, h: wrap.clientHeight || 1 });
+    let drag = null;
+    const start = (event, kind, handle) => {
+        event.preventDefault();
+        event.stopPropagation();
+        drag = { kind, handle, startX: event.clientX, startY: event.clientY, crop: {...state.crop}, size: rect() };
+        window.addEventListener('pointermove', move, true);
+        window.addEventListener('pointerup', stop, true);
+        window.addEventListener('pointercancel', stop, true);
+    };
+    const move = (event) => {
+        if(!drag) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const dx = (event.clientX - drag.startX) / drag.size.w;
+        const dy = (event.clientY - drag.startY) / drag.size.h;
+        const next = {...drag.crop};
+        if(drag.kind === 'move'){
+            next.x = Math.min(1 - next.w, Math.max(0, drag.crop.x + dx));
+            next.y = Math.min(1 - next.h, Math.max(0, drag.crop.y + dy));
+        } else {
+            const h = drag.handle;
+            if(h.includes('w')) { const nx = Math.min(drag.crop.x + drag.crop.w - 0.05, Math.max(0, drag.crop.x + dx)); next.w = drag.crop.w + (drag.crop.x - nx); next.x = nx; }
+            if(h.includes('e')) { next.w = Math.min(1 - drag.crop.x, Math.max(0.05, drag.crop.w + dx)); }
+            if(h.includes('n')) { const ny = Math.min(drag.crop.y + drag.crop.h - 0.05, Math.max(0, drag.crop.y + dy)); next.h = drag.crop.h + (drag.crop.y - ny); next.y = ny; }
+            if(h.includes('s')) { next.h = Math.min(1 - drag.crop.y, Math.max(0.05, drag.crop.h + dy)); }
+        }
+        state.crop = next;
+        box.style.left = `${next.x*100}%`;
+        box.style.top = `${next.y*100}%`;
+        box.style.width = `${next.w*100}%`;
+        box.style.height = `${next.h*100}%`;
+    };
+    const stop = () => {
+        drag = null;
+        window.removeEventListener('pointermove', move, true);
+        window.removeEventListener('pointerup', stop, true);
+        window.removeEventListener('pointercancel', stop, true);
+    };
+    box.addEventListener('pointerdown', e => { if(e.target.closest('[data-dec-handle]')) return; start(e, 'move'); });
+    el.querySelectorAll('[data-dec-handle]').forEach(h => h.addEventListener('pointerdown', e => start(e, 'resize', h.getAttribute('data-dec-handle'))));
+}
+async function runCroppedDecompose(node, state){
+    const img = await new Promise((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = () => reject(new Error(langIsEn() ? 'Failed to load image' : '图片加载失败'));
+        im.src = node.url;
+    });
+    const srcW = img.naturalWidth || img.width || 0;
+    const srcH = img.naturalHeight || img.height || 0;
+    if(!srcW || !srcH) throw new Error(langIsEn() ? 'Image size unavailable' : '无法获取图片尺寸');
+    const cx = Math.round(state.crop.x * srcW);
+    const cy = Math.round(state.crop.y * srcH);
+    const cw = Math.max(1, Math.round(state.crop.w * srcW));
+    const ch = Math.max(1, Math.round(state.crop.h * srcH));
+    const canvas = document.createElement('canvas');
+    canvas.width = cw;
+    canvas.height = ch;
+    canvas.getContext('2d').drawImage(img, cx, cy, cw, ch, 0, 0, cw, ch);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    if(!blob) throw new Error(langIsEn() ? 'Crop failed' : '裁剪失败');
+    const uploaded = await uploadFilesToCanvas([new File([blob], 'layer_crop.png', {type:'image/png'})]);
+    const croppedUrl = uploaded?.[0]?.url;
+    if(!croppedUrl) throw new Error(langIsEn() ? 'Crop upload failed' : '裁剪图上传失败');
+    const submitted = await submitLayerDecompose(croppedUrl, {
+        resolution: state.resolution,
+        maxImages: state.maxImages,
+        textRecognition: state.textRecognition,
+    });
+    const data = await waitForLayerDecompose(submitted.taskId, {});
+    const tmp = {id:'tmp', type:LAYER_GROUP_TYPE, layers:[]};
+    applyDecomposeResult(tmp, data, langIsEn());
+    const fg = (tmp.layers || []).filter(layer => !layer.isBase).map((layer, index) => ({
+        ...layer,
+        id: `layer_${index + 1}`,
+        zIndex: index + 1,
+        isBase: false,
+        locked: false,
+        visible: true,
+        rect: mapCropRectToSource(layer.rect || {x:0,y:0,w:1,h:1}, state.crop),
+        rectAuto: false,
+        boundingBox: undefined,
+    }));
+    return { srcW, srcH, fg };
+}
+function spawnCroppedLayerGroup(node, srcW, srcH, fg){
+    const point = imageEditorOutputPoint(node, 0);
+    const size = layerGroupNodeSize(srcW, srcH);
+    const sourceName = String(node.floatTitle || node.name || '').replace(/\.[^.]+$/, '').trim();
+    const baseLayer = {
+        id: 'layer_0', zIndex: 0, name: langIsEn() ? 'Background' : '背景',
+        imageUrl: node.url, isBase: true, locked: true, visible: true,
+        imgW: srcW, imgH: srcH, rect: {x:0,y:0,w:1,h:1}, rectAuto: false,
+    };
+    const group = {
+        id: uid('layer'), type: LAYER_GROUP_TYPE,
+        x: Math.round(point.x), y: Math.round(point.y), w: size.w, h: size.h,
+        floatTitle: `${sourceName || 'image'}_${langIsEn() ? 'layers' : '图层'}`,
+        sourceNodeId: node.id, sourceUrl: node.url, sourceName,
+        sourceWidth: srcW, sourceHeight: srcH, baseWidth: srcW, baseHeight: srcH,
+        exportSizeMode: 'model', psAnchor: normalizePsAnchor(node.psAnchor) || undefined,
+        runStatus: 'done', layersDrawerOpen: false, layers: [], selectedLayerId: '',
+    };
+    group.layers = [baseLayer, ...fg];
+    group.selectedLayerId = fg[0]?.id || baseLayer.id;
+    pushUndo();
+    nodes.push(group);
+    commitStructureDomPatch({addedIds:[group.id]});
+    applyNodeSelection(group.id);
+    scheduleSave();
+    return group;
+}
+async function confirmImageDecompose(node, state){
+    if(state.busy) return;
+    if(state.mode === 'desc'){
+        const desc = String(state.prompt || '').trim();
+        if(!desc){
+            softAlert(langIsEn() ? 'Describe the element you want to extract' : '请先输入想拆出的元素描述');
+            return;
+        }
+        if(desc.length > 2000){
+            softAlert(langIsEn() ? 'Description too long (max 2000 chars)' : '描述过长（最多 2000 字符）');
+            return;
+        }
+    }
+    state.busy = true;
+    refreshImageDecomposeBar();
+    setStatus(langIsEn() ? 'Splitting layers…' : '正在拆分图层…');
+    try {
+        if(state.mode === 'box'){
+            const { srcW, srcH, fg } = await runCroppedDecompose(node, state);
+            spawnCroppedLayerGroup(node, srcW, srcH, fg);
+        } else {
+            await runLayerDecompose(node, {
+                resolution: state.resolution,
+                maxImages: state.maxImages,
+                textRecognition: state.textRecognition,
+                ...(state.mode === 'desc' ? { prompt: String(state.prompt).trim() } : {}),
+            });
+        }
+        closeImageDecompose();
+        scheduleSave();
+    } catch(err) {
+        state.busy = false;
+        refreshImageDecomposeBar();
+        softAlert(`${langIsEn() ? 'Split failed: ' : '拆分失败：'}${String(err?.message || err).slice(0, 200)}`);
+    }
+}
+function bindLayerDecomposeEntry(host, target){
+    const wrap = host?.querySelector?.('.image-action-layer-wrap');
+    const node = target?.node;
+    if(!wrap || !node) return;
+    ensureLayerDecomposeOutsideDismiss();
+    const btn = wrap.querySelector('[data-action="layer-decompose"]');
+    const menu = wrap.querySelector('.layer-decompose-menu');
+    if(!btn || !menu || menu.dataset.lgBound === '1') return;
+    menu.dataset.lgBound = '1';
+    wrap.addEventListener('pointerdown', e => e.stopPropagation());
+    btn.addEventListener('click', e => {
+        e.stopPropagation();
+        // 内联拆分胶囊栏：替代旧的弹出菜单
+        if(imageDecomposeState?.nodeId === node.id){
+            closeImageDecompose();
+            return;
+        }
+        closeLayerDecomposeMenu();
+        imageDecomposeState = {
+            nodeId: node.id,
+            ...DECOMPOSE_INLINE_DEFAULTS,
+            crop: { ...DECOMPOSE_INLINE_DEFAULTS.crop },
+            busy: false,
+        };
+        refreshImageDecomposeBar();
+    });
+    bindLayerDecomposeMenu(menu, options => {
+        closeLayerDecomposeMenu();
+        void runLayerDecompose(node, options, null);
+    });
+    refreshIcons(menu);
+}
+
+/** 图层节点回写：只合并字段并安排保存（不整板重画） */
+function patchLayerGroupNode(nodeId, fields){
+    const target = nodes.find(n => n.id === nodeId);
+    if(!target || !fields) return null;
+    Object.assign(target, fields);
+    scheduleSave();
+    return target;
+}
+
+async function uploadLayerMergeBlob(blob, name){
+    const fileName = String(name || 'layers_merged.png');
+    const file = new File([blob], fileName, {type: blob.type || 'image/png'});
+    const uploaded = await uploadFilesToCanvas([file]);
+    const first = uploaded?.[0];
+    if(!first?.url) return null;
+    return {url: first.url, name: first.name || fileName};
+}
+
+/** 合并结果：在图层节点右侧生成普通图片节点并连线 */
+function spawnLayerMergedImageNode(sourceNode, url, name, width, height){
+    const src = nodes.find(n => n.id === sourceNode?.id);
+    if(!src || !url) return null;
+    const next = addGeneratedImageNode({url, name: name || 'layers_merged.png'}, src, '_layers', imageEditSpawnOffsetX(src));
+    if(!next) return null;
+    next.floatTitle = String(name || 'layers_merged.png');
+    const fit = canvasFitByMinEdge(width || 1, height || 1, CANVAS_MEDIA_MIN_EDGE);
+    if(fit.w > 0 && fit.h > 0){
+        next.w = fit.w;
+        next.h = fit.h;
+        next._displayW = fit.w;
+        next._displayH = fit.h;
+    }
+    if(canConnect(src.id, next.id) && !connections.some(c => c.from === src.id && c.to === next.id)){
+        connections.push({id:uid('c'), from:src.id, to:next.id});
+    }
+    refreshNodes([src.id, next.id]);
+    scheduleSave();
+    return next;
+}
+
+/** 拆层调用上下文：画布状态读写全部经此回调交给引擎 */
+function layerGroupHost(){
+    return {
+        en: langIsEn(),
+        patch(nodeId, fields){
+            patchLayerGroupNode(nodeId, fields);
+        },
+        rerender(nodeId){
+            refreshNodes([nodeId]);
+        },
+        save(){
+            scheduleSave();
+        },
+        icons(el){
+            refreshIcons(el || canvasRoot);
+        },
+        alert(message){
+            softAlert(message);
+        },
+        upload(blob, name){
+            return uploadLayerMergeBlob(blob, name);
+        },
+        createMergedImage({nodeId, url, name, width, height}){
+            const src = nodes.find(n => n.id === nodeId);
+            if(!src) return;
+            spawnLayerMergedImageNode(src, url, name, width, height);
+        },
+        copyText(value){
+            return copyTextToClipboard(value).then(ok => {
+                setStatus(ok ? (langIsEn() ? 'Text copied' : '已复制识别文字') : (langIsEn() ? 'Copy failed' : '复制失败'));
+                return ok;
+            });
+        },
+        status(value){
+            setStatus(value);
+        },
+        retryDecompose(nodeId){
+            retryLayerDecompose(nodeId);
+        },
+        extractLayer(nodeId, layerId){
+            extractLayerImageNode(nodeId, layerId);
+        },
+        createTextNode(nodeId, layerId){
+            createTextNodeFromLayerText(nodeId, layerId);
+        },
+    };
+}
+
+/** 原图名：拆出节点 / 导出命名统一用它 */
+function layerGroupSourceName(node){
+    const explicit = String(node?.sourceName || '').trim();
+    if(explicit) return explicit;
+    const source = nodes.find(n => n.id === node?.sourceNodeId);
+    const fromSource = String(source?.floatTitle || source?.name || '').trim();
+    if(fromSource) return fromSource;
+    return String(node?.floatTitle || node?.name || '')
+        .replace(/_?(图层|layers)$/i, '')
+        .trim();
+}
+
+/** 「原始像素」档位：异步量一次上游原图真实宽高并写入节点（缺省时才补） */
+function fillLayerGroupSourceSize(nodeId, url){
+    const raw = String(url || '').trim();
+    if(!nodeId || !raw || raw.startsWith('blob:')) return;
+    void getImageDimensions(raw).then(dims => {
+        const live = nodes.find(n => n.id === nodeId);
+        if(!live || !dims?.width || !dims?.height) return;
+        if(Number(live.sourceWidth) === dims.width && Number(live.sourceHeight) === dims.height) return;
+        live.sourceWidth = dims.width;
+        live.sourceHeight = dims.height;
+        // 只有尺寸确实与模型底图不同时，底栏才会出现切换胶囊
+        refreshNodes([live.id]);
+        scheduleSave();
+    }).catch(() => { /* 取不到就保持默认「模型」档位 */ });
+}
+
+/** 单层拆出为独立图片节点：直接用已转存的高清 URL（保留原尺寸与 Alpha） */
+/** 单层拆出为独立图片节点：直接用已转存的高清 URL（保留原尺寸与 Alpha） */
+function layerExtractPsAnchor(group, layer){
+    const groupAnchor = normalizePsAnchor(group?.psAnchor);
+    if(!groupAnchor) return null;
+    const frameW = Number(group?.baseWidth || 0) || groupAnchor.width;
+    const frameH = Number(group?.baseHeight || 0) || groupAnchor.height;
+    const layerRect = layer?.isBase
+        ? {x:0, y:0, w:1, h:1}
+        : resolveLayerRect(layer, Math.max(1, frameW), Math.max(1, frameH));
+    return psAnchorForLayerRect(groupAnchor, layerRect, layer?.name);
+}
+
+function extractLayerImageNode(groupNodeId, layerId){
+    const group = nodes.find(n => n.id === groupNodeId);
+    const layer = (group?.layers || []).find(l => l.id === layerId);
+    const url = String(layer?.imageUrl || '').trim();
+    if(!group || !layer || !url){
+        softAlert(langIsEn() ? 'This layer has no image URL' : '该图层没有可用的图片地址');
+        return null;
+    }
+    const title = layerNodeTitle(layerGroupSourceName(group), layer, langIsEn());
+    const point = imageEditorOutputPoint(group, 0);
+    const inheritedAnchor = layerExtractPsAnchor(group, layer);
+    const next = {
+        id: uid('img'),
+        type: 'image',
+        x: Math.round(point.x),
+        y: Math.round(point.y),
+        url,
+        name: title,
+        floatTitle: title,
+    };
+    // 拆出的单层继续带着它在 PS 母画布里的精确位置
+    if(inheritedAnchor) next.psAnchor = inheritedAnchor;
+    const fit = canvasFitByMinEdge(
+        Number(layer.imgW || 0) || 1,
+        Number(layer.imgH || 0) || 1,
+        CANVAS_MEDIA_MIN_EDGE
+    );
+    next.w = fit.w;
+    next.h = fit.h;
+    next._displayW = fit.w;
+    next._displayH = fit.h;
+    pushUndo();
+    nodes.push(next);
+    if(canConnect(group.id, next.id) && !connections.some(c => c.from === group.id && c.to === next.id)){
+        connections.push({id: uid('c'), from: group.id, to: next.id});
+    }
+    commitStructureDomPatch({ addedIds: [next.id], refreshIds: [group.id] });
+    scheduleSave();
+    applyNodeSelection(next.id);
+    setStatus(langIsEn() ? `Extracted layer: ${title}` : `已拆出图层：${title}`);
+    // 没有记录尺寸时异步量一次，保证节点按原图比例显示
+    if(!Number(layer.imgW || 0) || !Number(layer.imgH || 0)){
+        void getImageDimensions(url).then(dims => {
+            const live = nodes.find(n => n.id === next.id);
+            if(!live || !dims?.width || !dims?.height) return;
+            const patch = canvasFitByMinEdge(dims.width, dims.height, CANVAS_MEDIA_MIN_EDGE);
+            live.w = patch.w;
+            live.h = patch.h;
+            live._displayW = patch.w;
+            live._displayH = patch.h;
+            layer.imgW = dims.width;
+            layer.imgH = dims.height;
+            refreshNodes([live.id, group.id]);
+            scheduleSave();
+        }).catch(() => {});
+    }
+    return next;
+}
+
+/** 识别文字 → 独立文本节点（连线到图层容器） */
+function createTextNodeFromLayerText(groupNodeId, layerId){
+    const group = nodes.find(n => n.id === groupNodeId);
+    const layer = (group?.layers || []).find(l => l.id === layerId);
+    const value = String(layer?.recognizedText || '').trim();
+    if(!group || !layer || !value){
+        softAlert(langIsEn() ? 'No recognized text on this layer' : '该图层没有识别文字');
+        return null;
+    }
+    const point = imageEditorOutputPoint(group, 0);
+    pushUndo();
+    const created = addPromptNode(point);
+    if(!created) return null;
+    applyTextNodeStageContent(created, value);
+    created.floatTitle = layerNodeTitle(layerGroupSourceName(group), layer, langIsEn());
+    if(canConnect(group.id, created.id) && !connections.some(c => c.from === group.id && c.to === created.id)){
+        connections.push({id: uid('c'), from: group.id, to: created.id});
+    }
+    refreshNodes([group.id, created.id]);
+    scheduleSave();
+    applyNodeSelection(created.id);
+    setStatus(langIsEn() ? 'Recognized text moved to a text node' : '识别文字已提取为文本节点');
+    return created;
+}
+
+/** 新建「拆层中」节点：原节点右侧连线，先显示排队/运行态 */
+function spawnLayerGroupNode(sourceNode, options){
+    if(!ensureCanvas() || !sourceNode) return null;
+    const point = imageEditorOutputPoint(sourceNode, 0);
+    const size = layerGroupNodeSize(0, 0);
+    // 新建容器默认收起右侧面板（纯内存视图态）
+    const sourceName = String(sourceNode.floatTitle || sourceNode.name || '')
+        .replace(/\.[^.]+$/, '')
+        .trim();
+    const node = {
+        id: uid('layer'),
+        type: LAYER_GROUP_TYPE,
+        x: Math.round(point.x),
+        y: Math.round(point.y),
+        w: size.w,
+        h: size.h,
+        name: '',
+        floatTitle: langIsEn() ? `${sourceName || 'image'} layers` : `${sourceName || '图片'}_图层`,
+        sourceNodeId: sourceNode.id,
+        sourceUrl: String(sourceNode.url || ''),
+        sourceName: sourceName || '',
+        sourceWidth: 0,
+        sourceHeight: 0,
+        exportSizeMode: 'model',
+        // PS 原位：上游图片带锚点时整组继承，导出时可回原位置
+        psAnchor: normalizePsAnchor(sourceNode?.psAnchor) || undefined,
+        runStatus: 'queued',
+        layersDrawerOpen: false,
+        error: '',
+        layers: [],
+        baseWidth: 0,
+        baseHeight: 0,
+        selectedLayerId: '',
+        decomposeOptions: {...options},
+    };
+    pushUndo();
+    nodes.push(node);
+    if(canConnect(sourceNode.id, node.id) && !connections.some(c => c.from === sourceNode.id && c.to === node.id)){
+        connections.push({id:uid('c'), from:sourceNode.id, to:node.id});
+    }
+    commitStructureDomPatch({ addedIds: [node.id], refreshIds: [sourceNode.id] });
+    scheduleSave();
+    const freshEl = nodesEl?.querySelector(`.node[data-id="${CSS.escape(node.id)}"]`);
+    if(freshEl) freshEl.classList.add('node-just-added');
+    applyNodeSelection(node.id);
+    // 「原始像素」档位需要真实原图尺寸：异步补齐（取不到就不显示切换胶囊）
+    fillLayerGroupSourceSize(node.id, node.sourceUrl);
+    return node;
+}
+
+/** 正在拆层的节点 id：防连点重复提交（拆层按张计费，绝不能重复扣） */
+const layerDecomposeJobs = new Set();
+
+/** 提交拆层任务：后端立即返回 taskId，前端每 2.5s 轮询真实上游状态 */
+async function runLayerDecompose(sourceNode, options, existingNode = null){
+    if(!sourceNode?.url){
+        softAlert(langIsEn() ? 'This image has no URL to split' : '该图片没有可拆分的地址');
+        return;
+    }
+    if(sourceNode.url.startsWith('blob:')){
+        softAlert(langIsEn() ? 'Wait for the upload to finish' : '图片还在上传，请稍后再拆分');
+        return;
+    }
+    if(existingNode && layerDecomposeJobs.has(existingNode.id)){
+        softAlert(langIsEn() ? 'Already splitting…' : '正在拆分中，请稍候…');
+        return;
+    }
+    const loading = existingNode || spawnLayerGroupNode(sourceNode, options);
+    if(!loading) return;
+    if(layerDecomposeJobs.has(loading.id)){
+        softAlert(langIsEn() ? 'Already splitting…' : '正在拆分中，请稍候…');
+        return;
+    }
+    layerDecomposeJobs.add(loading.id);
+    if(existingNode){
+        Object.assign(existingNode, {
+            runStatus: 'queued',
+            error: '',
+            decomposeOptions: {...options},
+        });
+        refreshNodes([existingNode.id]);
+        scheduleSave();
+    }
+    const targetId = loading.id;
+    const liveNode = () => nodes.find(n => n.id === targetId) || null;
+    const syncRunStatus = (status) => {
+        const live = liveNode();
+        if(!live) return;
+        const next = status === 'RUNNING' ? 'running' : status === 'QUEUED' ? 'queued' : '';
+        if(!next || live.runStatus === next) return;
+        live.runStatus = next;
+        refreshNodes([targetId]);
+    };
+    try {
+        const submitted = await submitLayerDecompose(sourceNode.url, options);
+        if(!liveNode()) return;
+        syncRunStatus(String(submitted.status || 'QUEUED').toUpperCase());
+        const data = await waitForLayerDecompose(submitted.taskId, {
+            onStatus(status){ syncRunStatus(status); },
+            isCancelled(){ return !liveNode(); },
+        });
+        const live = liveNode();
+        if(!live) return;
+        applyDecomposeResult(live, data, langIsEn());
+        const size = layerGroupNodeSize(live.baseWidth, live.baseHeight);
+        live.w = size.w;
+        live.h = size.h;
+        refreshNodes([targetId]);
+        scheduleSave();
+        // 拆层期间原图可能才刚可解码：成功后再补一次原图尺寸
+        if(!Number(live.sourceWidth) || !Number(live.sourceHeight)){
+            fillLayerGroupSourceSize(targetId, sourceNode.url);
+        }
+        const count = (live.layers || []).length;
+        setStatus(langIsEn() ? `Split into ${count} layers` : `已拆出 ${count} 个图层`);
+    } catch (err) {
+        const live = liveNode();
+        // 节点已被删除 / 用户主动取消：不再弹错，也不再写回状态
+        if(!live) return;
+        const message = String(err?.message || err || '').slice(0, 400);
+        if(message === '已取消') return;
+        live.runStatus = 'failed';
+        live.error = message;
+        refreshNodes([targetId]);
+        scheduleSave();
+        softAlert(`${langIsEn() ? 'Layer decomposition failed: ' : '图层拆分失败：'}${message}`);
+    } finally {
+        layerDecomposeJobs.delete(targetId);
+    }
+}
+
+function retryLayerDecompose(nodeId){
+    const node = nodes.find(n => n.id === nodeId);
+    if(!node) return;
+    const source = nodes.find(n => n.id === node.sourceNodeId) || null;
+    const imageUrl = String(node.sourceUrl || source?.url || '').trim();
+    if(!imageUrl){
+        softAlert(langIsEn() ? 'Source image is gone' : '原图已不存在，无法重试');
+        return;
+    }
+    const options = layerDecomposeOptionsOf(node);
+    const pseudoSource = source || {id: node.sourceNodeId || '', url: imageUrl, x: node.x, y: node.y, w: 260, h: 260};
+    void runLayerDecompose(pseudoSource, options, node);
+}
+
+/** 图片节点上的「PS 原位」标记 + 两个零成本导出动作（仅当带 psAnchor） */
+function psInplaceEntryHtml(node){
+    const anchor = normalizePsAnchor(node?.psAnchor);
+    if(!anchor) return '';
+    const en = langIsEn();
+    const sizeLabel = `${anchor.width}×${anchor.height} @ ${anchor.left},${anchor.top}`;
+    return `<span class="image-action-ps-wrap">
+            <button type="button" class="image-action-bar-btn ps-inplace-btn" data-action="ps-inplace" aria-haspopup="menu" aria-expanded="false" title="${escapeAttr(
+                en ? `Back to PS position (${sizeLabel})` : `回原 PS 位置（${sizeLabel}）`
+            )}" aria-label="ps-inplace"><i data-lucide="move"></i><span class="ps-inplace-label">PS</span></button>
+            <div class="ps-inplace-menu" role="menu" hidden>
+                <div class="ps-inplace-head">${escapeHtml(
+                    en ? 'Back to PS position' : '回原 PS 位置'
+                )}<span>${escapeHtml(sizeLabel)}</span></div>
+                <button type="button" role="menuitem" data-ps-export="png">${escapeHtml(
+                    en ? 'Transparent PNG (.png)' : '导出原位透明 PNG（.png）'
+                )}</button>
+                <button type="button" role="menuitem" data-ps-export="psd">${escapeHtml(
+                    en ? 'Single-layer PSD (.psd)' : '导出原位单层 PSD（.psd）'
+                )}</button>
+            </div>
+        </span>`;
+}
+
+let psInplaceMenuEl = null;
+let psInplaceDismissWired = false;
+
+function closePsInplaceMenu(){
+    const menu = psInplaceMenuEl;
+    psInplaceMenuEl = null;
+    if(!menu) return;
+    const wrap = menu.closest?.('.image-action-ps-wrap');
+    wrap?.classList.remove('is-open');
+    wrap?.querySelector?.('[data-action="ps-inplace"]')?.setAttribute('aria-expanded', 'false');
+    menu.hidden = true;
+    menu.classList.remove('is-open');
+}
+
+function ensurePsInplaceDismiss(){
+    if(psInplaceDismissWired) return;
+    psInplaceDismissWired = true;
+    document.addEventListener('mousedown', e => {
+        if(!psInplaceMenuEl) return;
+        if(e.target?.closest?.('.image-action-ps-wrap')) return;
+        closePsInplaceMenu();
+    }, true);
+    document.addEventListener('keydown', e => {
+        if(e.key !== 'Escape' || !psInplaceMenuEl) return;
+        closePsInplaceMenu();
+    }, true);
+}
+
+async function runPsInplaceExport(node, kind){
+    const anchor = normalizePsAnchor(node?.psAnchor);
+    const url = String(node?.url || '').trim();
+    if(!anchor || !url) return;
+    const en = langIsEn();
+    try{
+        setStatus(en ? 'Exporting in place…' : '正在按原位导出…');
+        const blob = kind === 'psd'
+            ? await exportPsAnchorPsdBlob(url, anchor, node?.name || anchor.layerName || 'layer')
+            : await exportPsAnchorPngBlob(url, anchor);
+        const base = String(node?.floatTitle || node?.name || 'image').replace(/\.[^.]+$/, '');
+        downloadBlobFile(blob, `${base}_ps${kind === 'psd' ? '.psd' : '.png'}`);
+        setStatus(en ? 'In-place export ready' : '原位导出完成');
+    }catch(err){
+        softAlert(`${en ? 'In-place export failed: ' : '原位导出失败：'}${String(err?.message || err).slice(0, 200)}`);
+    }
+}
+
+function bindPsInplaceEntry(host, target){
+    const wrap = host?.querySelector?.('.image-action-ps-wrap');
+    const node = target?.node;
+    if(!wrap || !node) return;
+    ensurePsInplaceDismiss();
+    const menu = wrap.querySelector('.ps-inplace-menu');
+    const btn = wrap.querySelector('[data-action="ps-inplace"]');
+    if(!menu || !btn) return;
+    wrap.addEventListener('pointerdown', e => e.stopPropagation());
+    btn.addEventListener('click', e => {
+        e.stopPropagation();
+        if(!menu.hidden && psInplaceMenuEl === menu){
+            closePsInplaceMenu();
+            return;
+        }
+        if(psInplaceMenuEl && psInplaceMenuEl !== menu) closePsInplaceMenu();
+        psInplaceMenuEl = menu;
+        menu.hidden = false;
+        menu.classList.add('is-open');
+        wrap.classList.add('is-open');
+        btn.setAttribute('aria-expanded', 'true');
+    });
+    menu.querySelectorAll('[data-ps-export]').forEach(item => {
+        item.addEventListener('click', e => {
+            e.stopPropagation();
+            const kind = item.getAttribute('data-ps-export') === 'psd' ? 'psd' : 'png';
+            closePsInplaceMenu();
+            void runPsInplaceExport(node, kind);
+        });
+    });
+}
+
 function imageActionBarHtmlForTarget(target){
     const en = langIsEn();
     const pinBtn = canvasPinActionBtnHtml(target?.node);
@@ -28072,6 +29418,8 @@ function imageActionBarHtmlForTarget(target){
             ${repaintMenu}
             <button type="button" class="image-action-bar-btn" data-action="brush" title="${escapeAttr(en ? 'Brush' : '画笔')}" aria-label="brush"><i data-lucide="paintbrush"></i></button>
             <button type="button" class="image-action-bar-btn" data-action="rotate" title="${escapeAttr(en ? 'Rotate & mirror' : '旋转与镜像')}" aria-label="rotate"><i data-lucide="rotate-3d"></i></button>
+            ${target?.kind === 'image' ? layerDecomposeEntryHtml(target.node) : ''}
+            ${target?.kind === 'image' ? psInplaceEntryHtml(target.node) : ''}
             <span class="image-action-bar-sep" aria-hidden="true"></span>
             ${pinBtn}
             <button type="button" class="image-action-bar-btn" data-action="save-library" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}" aria-label="save-library"><i data-lucide="folder-plus"></i></button>
@@ -35332,6 +36680,21 @@ async function buildGeneratorTaskPayload(gen, prompt, refs){
         canvas_id: canvas?.id || '',
         node_id: gen?.id || '',
     };
+    if(String(resolveImageModel(gen.model || '')).trim() === 'seedream-5.5'){
+        const refList = (refs || []).filter(ref => ref?.url);
+        if(!refList.length){
+            throw new Error(langIsEn()
+                ? 'Seedream 5.5 image-to-image needs at least 1 reference image'
+                : 'Seedream 5.5 图生图模型需至少连接 1 张参考图');
+        }
+        if(refList.length > 10){
+            throw new Error(langIsEn()
+                ? 'Seedream 5.5 supports at most 10 reference images'
+                : 'Seedream 5.5 最多支持 10 张参考图');
+        }
+        payload.canvas_background = gen.seedreamBackground || 'auto';
+        payload.canvas_resolution = gen.resolution || '1.5k';
+    }
     const quality = normalizedImageQuality(gen.quality);
     if(quality) payload.quality = quality;
     if(isMidjourneyV81Model(gen.model)){
@@ -42496,6 +43859,15 @@ function canConnect(fromId, toId){
         }
         return false;
     }
+    // 图层拆分：原图 / 出图结果 → 图层容器；图层容器 → 合并图 / 参考图下游
+    if(to.type === 'layerGroup'){
+        return from.type === 'image' || from.type === 'output' || CANVAS_GENERATOR_TYPES.includes(from.type);
+    }
+    if(from.type === 'layerGroup'){
+        if(to.type === 'image' || to.type === 'output' || to.type === 'imageBatch' || to.type === 'frameStack') return true;
+        if(to.type === 'prompt' || to.type === 'llm' || to.type === 'loop') return true;
+        return CANVAS_GENERATOR_TYPES.includes(to.type) && !wouldCreateGeneratorCycle(fromId, toId);
+    }
     // 图片再编辑：原图 → 新图片节点
     if(from.type === 'image' && to.type === 'image') return true;
     if(to.type === 'loop'){
@@ -43977,7 +45349,45 @@ on(board, 'mousedown', e => {
     closeCreateMenu();
     closeSelectionMenu();
 });
-on(board, 'auxclick', e => {
+/** 点击「节点以外」时收起改图态：标注/编辑面板随之关闭，图层悬浮工具栏恢复可见 */
+/** 点击「非交互区域」时收起图层容器的选中态/改图态（纯内存重绘，不写库） */
+const LG_SELECT_KEEP = '.lg-layer, .lg-layer-toolbar, .lg-edit-panel, .lg-annot, .lg-panel, .lg-float-tools, .lg-focus, .lg-dec-host, .lg-dec-crop';
+function closeLayerEditOutside(target){
+    const affected = nodes.filter(n => n.type === LAYER_GROUP_TYPE
+        && (String(n.editLayerId || '').trim() || String(n.selectedLayerId || '').trim()));
+    if(!affected.length) return false;
+    let changed = false;
+    for(const node of affected){
+        const el = nodesEl?.querySelector(`.node[data-id="${CSS.escape(node.id)}"]`);
+        const inside = Boolean(el && target instanceof Node && el.contains(target));
+        if(inside){
+            const keepEl = target instanceof Element ? target.closest(LG_SELECT_KEEP) : null;
+            // 点击图层框/工具栏/改图面板/右侧列表等交互区：保持当前选中与编辑态
+            if(keepEl && el.contains(keepEl)) continue;
+        }
+        if(node.editLayerId){
+            node.editLayerId = '';
+            node.editAnnotations = [];
+            node.editAnnotRedo = [];
+            node.editPrompt = '';
+            node.editBusy = false;
+        }
+        if(node.selectedLayerId) node.selectedLayerId = '';
+        changed = true;
+    }
+    if(changed) refreshNodes(affected.map(n => n.id));
+    return changed;
+}
+on(document, 'pointerdown', e => {
+    // document 捕获阶段：无论点在画布内空白、节点标题/底部留白还是画布外，都能即时收起
+    closeLayerEditOutside(e.target);
+    if(!e.target.closest?.('.layerGroup-node')) closeLayerDecomposeMenu();
+    if(imageDecomposeState){
+        const insideBar = e.target.closest?.('.lg-dec-host, .lg-dec-crop');
+        const nodeEl = imageDecomposeEl(imageDecomposeState.nodeId);
+        if(!insideBar && !(nodeEl && nodeEl.contains(e.target))) closeImageDecompose();
+    }
+}, { capture: true });on(board, 'auxclick', e => {
     if(e.button === 1) e.preventDefault();
 });
 // 捕获阶段先吃掉 Ctrl/Cmd+滚轮，避免生成节点/浮动控制台 stopPropagation 后浏览器缩放整个页面
@@ -44009,6 +45419,14 @@ on(board, "wheel", e => {
     scheduleViewportSave();
 }, { passive: false });
 on(board, 'dragover', e => {
+    // 文件拖拽（含 Windows 下 type 为空的 .psd）优先放行：必须 preventDefault，否则 drop 不派发
+    if(hasPsdDropHint(e.dataTransfer) || hasFileDrag(e.dataTransfer)){
+        e.preventDefault();
+        try { e.dataTransfer.dropEffect = 'copy'; } catch(_) {}
+        dropOverlay.classList.add('active');
+        dropOverlay.classList.remove('output-copy-drag');
+        return;
+    }
     if(e.target.closest?.('.image-node')){
         dropOverlay.classList.remove('active', 'output-copy-drag');
         return;
@@ -44021,7 +45439,7 @@ on(board, 'dragover', e => {
         dropOverlay.classList.remove('active');
         return;
     }
-    if(hasImageDropData(e.dataTransfer) || isActiveOutputImageDrag(e.dataTransfer)){
+    if(hasImageDropData(e.dataTransfer) || hasPsdDropHint(e.dataTransfer) || hasFileDropItems(e.dataTransfer) || isActiveOutputImageDrag(e.dataTransfer)){
         e.preventDefault();
         if(isActiveOutputImageDrag(e.dataTransfer)){
             const pgEl = e.target.closest?.('.promptGroup-node');
@@ -44084,6 +45502,29 @@ on(board, 'drop', async e => {
         return;
     }
     setCanvasOutputDragActive(false);
+    // .psd 必须在这里显式截走：Windows 下 file.type 常为空/octet-stream，
+    // 而节点上的「换图」逻辑会把 PSD 当图片吞掉 → 必须在节点判定之前处理
+    const droppedFiles = imageFilesFromDataTransfer(e.dataTransfer);
+    let psdDropped = droppedFiles.filter(isPsdUploadFile);
+    if(!psdDropped.length && hasPsdDropHint(e.dataTransfer)){
+        // dragover 期间拿不到 files 的浏览器：drop 时再从 items 里取一次
+        const recovered = await uploadFilesFromDataTransfer(e.dataTransfer);
+        if(recovered.some(isPsdUploadFile)){
+            psdDropped = recovered.filter(isPsdUploadFile);
+            droppedFiles.splice(0, droppedFiles.length, ...recovered);
+        }
+    }
+    if(psdDropped.length){
+        internalDrag = false;
+        e.__psdDropHandled = true;
+        try {
+            await importFilesSmart(droppedFiles, screenToWorld(e.clientX, e.clientY));
+        } catch(err) {
+            setStatus('Ready');
+            showErrorModal(err?.message || (langIsEn() ? 'PSD import failed' : 'PSD 导入失败'), langIsEn() ? 'PSD import failed' : 'PSD 导入失败');
+        }
+        return;
+    }
     if(e.target.closest?.('.image-node')) return;
     if(isCanvasInputDrag(e.dataTransfer)) {
         internalDrag = false;
@@ -44104,6 +45545,90 @@ on(window, 'dragend', () => {
     endOutputDragSession();
     setCanvasOutputDragActive(false);
 });
+
+/* ---------------- 文件/PSD 拖入：window 捕获阶段诊断 + 兜底 ----------------
+ * Windows 下拖 .psd：dragover 阶段 dataTransfer.files 为空、item.type 为 ""、
+ * item.getAsFile() 常为 null —— 任何依赖 image/* 或文件名的判断都会漏。
+ * 这里只要判定是「文件拖拽」就无条件 preventDefault（drop 才会派发），
+ * 并在 drop 时若 board 侧没处理，走 window 兜底导入，避免整条链路静默失败。
+ */
+let psdDropTraceAt = 0;
+function psdTraceDescribe(el){
+    if(!el || !el.tagName) return 'unknown';
+    const id = el.id ? `#${el.id}` : '';
+    const cls = typeof el.className === 'string' && el.className.trim()
+        ? '.' + el.className.trim().split(/\s+/).slice(0, 3).join('.')
+        : '';
+    return `${String(el.tagName).toLowerCase()}${id}${cls}`;
+}
+function psdTraceFileInfo(file){
+    return file ? `${file.name}|${file.type || '(empty)'}|${file.size}` : null;
+}
+function psdTraceItemInfo(item){
+    let file = null;
+    try { file = item?.getAsFile?.() || null; } catch(_) { file = null; }
+    return {kind: String(item?.kind || ''), type: String(item?.type || ''), file: psdTraceFileInfo(file)};
+}
+function hasFileDrag(dataTransfer){
+    if(!dataTransfer) return false;
+    const types = [...(dataTransfer.types || [])];
+    if(types.includes('Files') || types.includes('application/x-moz-file')) return true;
+    return [...(dataTransfer.items || [])].some(item => item?.kind === 'file');
+}
+function tracePsdDrop(e, phase){
+    const now = Date.now();
+    // dragover 会高频触发，节流到 400ms 一条，避免刷屏
+    if(phase === 'dragover' && now - psdDropTraceAt < 400) return;
+    psdDropTraceAt = now;
+    const dt = e.dataTransfer;
+    const files = [...(dt?.files || [])];
+    const items = [...(dt?.items || [])];
+    console.info('[PSD-DROP-TRACE]', {
+        phase,
+        target: psdTraceDescribe(e.target),
+        defaultPrevented: e.defaultPrevented,
+        types: [...(dt?.types || [])],
+        files: files.map(psdTraceFileInfo),
+        items: items.map(psdTraceItemInfo),
+    });
+}
+function safeDropPoint(e){
+    try {
+        if(canvas && typeof screenToWorld === 'function'){
+            const point = screenToWorld(e.clientX, e.clientY);
+            if(point && Number.isFinite(point.x) && Number.isFinite(point.y)) return point;
+        }
+    } catch(_) {}
+    return lastMouseBoard || defaultPoint(0, 0);
+}
+on(window, 'dragenter', e => {
+    if(!hasFileDrag(e.dataTransfer)) return;
+    tracePsdDrop(e, 'dragenter');
+}, true);
+on(window, 'dragover', e => {
+    if(!hasFileDrag(e.dataTransfer)) return;
+    // 无条件放行：不能依赖 image/* 或文件名（Windows 下 PSD 两者都拿不到）
+    if(!e.defaultPrevented) e.preventDefault();
+    try { e.dataTransfer.dropEffect = 'copy'; } catch(_) {}
+    if(dropOverlay) dropOverlay.classList.add('active');
+    tracePsdDrop(e, 'dragover');
+}, true);
+on(window, 'dragleave', e => {
+    if(e.relatedTarget === null && dropOverlay) dropOverlay.classList.remove('active');
+}, true);
+on(window, 'drop', e => {
+    const files = [...(e.dataTransfer?.files || [])];
+    if(files.length) tracePsdDrop(e, 'drop');
+    if(dropOverlay) dropOverlay.classList.remove('active');
+    const psdFiles = files.filter(isPsdUploadFile);
+    if(!psdFiles.length) return;
+    // capture 先于 board 的 bubble：等本次事件派发完，board 没处理才兜底
+    setTimeout(() => {
+        if(e.__psdDropHandled) return;
+        console.warn('[PSD-DROP-TRACE] board 未处理该 drop，走 window 兜底导入', psdFiles.map(f => f.name));
+        void importFilesSmart(files, safeDropPoint(e));
+    }, 0);
+}, true);
 on(window, 'drop', () => {
     dropOverlay.classList.remove('active', 'output-copy-drag');
     clearPromptGroupOutputDropHighlights();
@@ -44112,8 +45637,15 @@ on(window, 'drop', () => {
 });
 on(window, 'paste', e => {
     if(!canvas) return;
-    const files = [...(e.clipboardData?.items || [])].filter(x => x.kind === 'file' && /^(image|video|audio)\//.test(String(x.type || ''))).map(x => x.getAsFile());
-    if(!files.length) return;
+    const pastedFiles = [...(e.clipboardData?.items || [])]
+        .filter(x => x.kind === 'file')
+        .map(x => {
+            let file = null;
+            try { file = x.getAsFile?.() || null; } catch(_) { file = null; }
+            return file;
+        })
+        .filter(file => file && (/^(image|video|audio)\//.test(String(file.type || '')) || isPsdUploadFile(file)));
+    if(!pastedFiles.length) return;
     e.preventDefault();
     lastImagePasteAt = Date.now();
     // 粘贴落点 = 鼠标停放的画布世界坐标（board mousemove 持续刷新 lastMouseBoard）
@@ -44121,10 +45653,15 @@ on(window, 'paste', e => {
         ? screenToWorld(e.clientX, e.clientY)
         : lastMouseBoard;
     if(point && (e.clientX || e.clientY)) lastMouseBoard = point;
+    if(pastedFiles.some(isPsdUploadFile)){
+        // PSD 粘贴不能走「填空图」路径，否则会被当图片吞掉
+        void importFilesSmart(pastedFiles, point);
+        return;
+    }
     const blank = [...selected].map(id => nodes.find(n => n.id === id)).find(n => n?.type === 'image' && !n.url);
-    if(blank) fillImageNode(blank.id, files);
-    else if(files.length > 1) uploadImageGroup(files, point);
-    else uploadImages(files, point);
+    if(blank) fillImageNode(blank.id, pastedFiles);
+    else if(pastedFiles.length > 1) uploadImageGroup(pastedFiles, point);
+    else uploadImages(pastedFiles, point);
 });
 on(window, 'keydown', e => {
     if(!canvas) return;
@@ -44331,6 +45868,8 @@ function hasImageDropData(dataTransfer){
     if(!dataTransfer) return false;
     if(isActiveOutputImageDrag(dataTransfer)) return false;
     if(isCanvasInputDrag(dataTransfer)) return false;
+    // .psd：Windows 下 type 空 / octet-stream，扩展名判定必须优先
+    if(hasPsdDropHint(dataTransfer)) return true;
     if(imageFilesFromDataTransfer(dataTransfer).length) return true;
     if(hasImageFiles(dataTransfer.items)) return true;
     const types = dropDataTypes(dataTransfer);

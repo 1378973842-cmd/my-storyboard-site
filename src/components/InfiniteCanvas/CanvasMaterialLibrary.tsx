@@ -758,7 +758,7 @@ export const CanvasMaterialLibrary = memo(function CanvasMaterialLibrary({
                           }}
                         >
                           <div className="canvas-material-library-item-media">
-                            <img src={item.url} alt="" loading="lazy" draggable={false} />
+                            <img src={item.url || undefined} alt="" loading="lazy" draggable={false} />
                             {renderMediaHoverActions(item.url, item.name || 'image')}
                           </div>
                           <div className="canvas-material-library-item-meta">
@@ -983,7 +983,7 @@ export const CanvasMaterialLibrary = memo(function CanvasMaterialLibrary({
                           }}
                         >
                           <div className="canvas-material-library-item-media">
-                            <img src={item.thumbnail_path || url} alt="" loading="lazy" draggable={false} />
+                            <img src={item.thumbnail_path || url || undefined} alt="" loading="lazy" draggable={false} />
                             {renderMediaHoverActions(url, item.model || 'favorite')}
                           </div>
                           <div className="canvas-material-library-item-meta">

@@ -34,6 +34,22 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+function optionDisplayWidth(text: string): number {
+  return [...text].reduce((sum, ch) => sum + (/[\u4e00-\u9fa5]/.test(ch) ? 2 : 1), 0);
+}
+
+function clampOptionLabel(label: string): string {
+  if (optionDisplayWidth(label) <= 70) return label;
+  const stripped = label.replace(/[（(][^）)]*[）)]\s*$/, '').trim();
+  const source = stripped || label;
+  let out = '';
+  for (const ch of source) {
+    if (optionDisplayWidth(out + ch) > 68) break;
+    out += ch;
+  }
+  return `${out.trim()}…`;
+}
+
 function optionList(value: unknown): AskOption[] {
   if (!Array.isArray(value)) return [];
   const options: AskOption[] = [];
@@ -49,7 +65,7 @@ function optionList(value: unknown): AskOption[] {
     const label = String(raw.label || raw.text || '').trim()
       || (type === 'text' ? String(raw.value || '').trim() : '');
     if (label) {
-      options.push({ type: 'text', label });
+      options.push({ type: 'text', label: clampOptionLabel(label) });
     } else if (placeholder) {
       options.push({ type: 'input', placeholder });
     }

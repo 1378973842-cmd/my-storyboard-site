@@ -585,10 +585,13 @@ export function AgentFloatingPanel({
   ), []);
   /** 审批卡发出时记下的节点集与内容。只在这一次会话的内存里，刷新即失效。 */
   const runScopeRef = useRef<Map<string, RunScope>>(new Map());
+  const lastIdMapRef = useRef<Record<string, string>>({});
   const askHistoryRef = useRef<ChatTurn[]>([]);
   const askedRef = useRef(new Set<string>());
   // 批准后正在生成的节点：全部出结果后自动发一条系统通知，让模型接着往下走。
   const autoWatchRef = useRef(new Set<string>());
+  const autoWakeupRef = useRef(false);
+  const wokenBatchSignaturesRef = useRef(new Set<string>());
   // 从提案层兜底：只要这轮建了可生成节点，就盯到它们出结果为止
   // （不依赖审批卡上的 id，避免临时 id/换版本时漏通知）。
   const anchorWatchRef = useRef(false);
@@ -633,7 +636,6 @@ export function AgentFloatingPanel({
   useEffect(() => {
     setProposalOpen({});
     setLocalRunCards({});
-    runScopeRef.current.clear();
   }, [conversationId]);
 
   /**
@@ -803,6 +805,8 @@ export function AgentFloatingPanel({
     sessionPlaybookRef.current = '';
     askHistoryRef.current = [];
     askedRef.current = new Set();
+    runScopeRef.current.clear();
+    lastIdMapRef.current = {};
     setAskAnswers({});
     setConversationId('');
     setTitle('探索创作方向');
@@ -822,6 +826,8 @@ export function AgentFloatingPanel({
 
   const showConversation = useCallback(async (id: string) => {
     const data = await loadAgentConversation(id);
+    runScopeRef.current.clear();
+    lastIdMapRef.current = {};
     conversationIdRef.current = data.conversation.id;
     citedNodesRef.current = Array.isArray(data.citedNodes) ? data.citedNodes : [];
     effectedRef.current = Array.isArray(data.effectedNodes) ? data.effectedNodes : [];
@@ -877,6 +883,14 @@ export function AgentFloatingPanel({
         return proposal ? [{ ...proposalOnReopen(proposal), messageId: message.id }] : [];
       }),
     );
+    data.messages.forEach((message) => {
+      if (message.role !== 'assistant' || !Array.isArray(message.metadata?.asks)) return;
+      message.metadata.asks.forEach((card) => {
+        if (card.mode === 'approve_run_node' && !restoredAnswers[`${message.id}:${card.id}`]) {
+          rememberRunScope(message.id, card);
+        }
+      });
+    });
     setToolLogs(
       data.messages.flatMap((message) =>
         Array.isArray(message.metadata?.toolLogs) ? message.metadata.toolLogs : [],
@@ -953,6 +967,7 @@ export function AgentFloatingPanel({
 
   const applyProposal = useCallback(
     async (proposal: ActionProposal) => {
+      if (proposal.status !== 'pending') return;
       const approval = runApprovalRef.current;
       runApprovalRef.current = null;
       const released = new Set(approval || []);
@@ -1038,6 +1053,24 @@ export function AgentFloatingPanel({
       if (outcome !== 'rejected' && outcome.choices.length) setImpactChoice(outcome.choices);
       if (!approval && outcome !== 'rejected' && outcome.idMap) {
         const idMap = outcome.idMap;
+        lastIdMapRef.current = { ...lastIdMapRef.current, ...idMap };
+        const currentProposal = proposalsRef.current.find((item) => item.id === proposal.id);
+        if (currentProposal) {
+          void persistProposalOutcome(proposal.id, {
+            ...diskProposalOutcome(currentProposal),
+            idMap,
+          }).catch(() => { /* idMap 写回失败不阻断落板 */ });
+        }
+        replaceProposals((items) => items.map((item) => (
+          item.id !== proposal.id ? item : {
+            ...item,
+            actions: item.actions.map((act) => (
+              act.type === 'execute_node_skill' && idMap[act.nodeId]
+                ? { ...act, nodeId: idMap[act.nodeId] }
+                : act
+            )),
+          }
+        )));
         setMessages((items) => items.map((item) => !item.asks ? item : {
           ...item,
           asks: item.asks.map((card) => {
@@ -1050,7 +1083,7 @@ export function AgentFloatingPanel({
         }));
       }
     },
-    [jobIdOfProposal, rememberRunScope, updateProposal],
+    [jobIdOfProposal, rememberRunScope, replaceProposals, updateProposal],
   );
   const applyRef = useRef(applyProposal);
   applyRef.current = applyProposal;
@@ -1157,10 +1190,16 @@ export function AgentFloatingPanel({
           ? { ...item, thinking: `${item.thinking || ''}${event.text}` }
           : item)));
       } else if (event.type === 'ask') {
+        const idMap = lastIdMapRef.current;
+        const mappedAsks = event.asks.map((card) => (
+          card.mode === 'approve_run_node' && card.node_keys
+            ? { ...card, node_keys: card.node_keys.map((id) => idMap[id] || id) }
+            : card
+        ));
         setMessages((items) => items.map((item) => (
-          item.id === assistantId ? { ...item, asks: event.asks } : item
+          item.id === assistantId ? { ...item, asks: mappedAsks } : item
         )));
-        event.asks.forEach((card) => {
+        mappedAsks.forEach((card) => {
           if (card.mode === 'approve_run_node') rememberRunScope(assistantId, card);
         });
       } else if (event.type === 'proposal') {
@@ -1291,7 +1330,7 @@ export function AgentFloatingPanel({
       } finally {
         if (abortRef.current === controller) abortRef.current = null;
         setStreaming(false);
-        void refreshConversations(snapshot.canvasId).catch(() => { /* keep current chat visible */ });
+        void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* keep current chat visible */ });
       }
     },
     [
@@ -1357,10 +1396,15 @@ export function AgentFloatingPanel({
       // 让下一轮真的能看到生成结果：把这些节点加进本次会话引用，
       // visionImages 会带上它们，模型才能做画风/比例自查。
       citedNodesRef.current = [...new Set([...citedNodesRef.current, ...done])];
+      const batchSignature = [...done].sort().join(',');
+      if (batchSignature && wokenBatchSignaturesRef.current.has(batchSignature)) return;
+      if (autoWakeupRef.current) return;
+      autoWakeupRef.current = true;
+      if (batchSignature) wokenBatchSignaturesRef.current.add(batchSignature);
       void sendText(
-        `[[自动]] ${parts.join('；')}。请检查结果并让用户确认，或继续下一步；不要重复之前的分析。`,
+        `[[自动]] ${parts.join('；')}。已批准并完成锚点图生成，请直接进行像素级视觉自检并推进下一步；不要重复之前的分析。`,
         messages,
-      );
+      ).finally(() => { autoWakeupRef.current = false; });
     }, 3000);
     return () => window.clearInterval(timer);
   }, [askAnswers, messages, sendText, streaming]);
@@ -1371,7 +1415,9 @@ export function AgentFloatingPanel({
     askedRef.current.add(key);
     setAskAnswers((current) => ({ ...current, [key]: answer }));
     const card = messages.find((item) => item.id === messageId)?.asks?.find((item) => item.id === answer.cardId);
-    const cardNodeKeys = [...(card?.node_keys || [])].filter(Boolean);
+    const cardNodeKeys = [...(card?.node_keys || [])]
+      .map((id) => lastIdMapRef.current[id] || id)
+      .filter(Boolean);
     let runNodes = answer.mode === 'approve_run_node' && answer.selected[0] === '批准'
       ? cardNodeKeys
       : [];
@@ -1381,6 +1427,10 @@ export function AgentFloatingPanel({
     let effectiveAnswer = answer;
     if (answer.mode === 'approve_run_node') {
       const approvalSnapshot = getCanvasSnapshot();
+      if (runNodes.length && !runScopeRef.current.get(key)) {
+        const allExist = runNodes.every((id) => approvalSnapshot.nodes.some((n) => n.id === id));
+        if (allExist && card) rememberRunScope(messageId, { ...card, node_keys: runNodes });
+      }
       const live = runNodes.length
         ? runScopeMatches(
           runScopeRef.current.get(key),
@@ -1447,12 +1497,14 @@ export function AgentFloatingPanel({
     startedAt.current = Date.now();
     const controller = new AbortController();
     abortRef.current = controller;
-    const snapshot = getCanvasSnapshot();
     void (async () => {
       if (runNodes.length) {
         const pending = proposalsRef.current.find((proposal) => (
           proposal.status === 'pending'
-          && proposal.actions.some((action) => action.type === 'execute_node_skill' && runNodes.includes(action.nodeId))
+          && proposal.actions.some((action) => (
+            action.type === 'execute_node_skill'
+            && (runNodes.includes(action.nodeId) || runNodes.includes(lastIdMapRef.current[action.nodeId] || ''))
+          ))
         ));
         if (pending) {
           runApprovalRef.current = runNodes;
@@ -1469,11 +1521,21 @@ export function AgentFloatingPanel({
           );
         }
       }
+      const latestSnapshot = getCanvasSnapshot();
+      if (runNodes.length) {
+        const generatedNow = runNodes.filter((id) => (
+          mediaRunState(latestSnapshot.nodes.find((n) => n.id === id)) === 'generated'
+        ));
+        if (generatedNow.length) {
+          citedNodesRef.current = [...new Set([...citedNodesRef.current, ...generatedNow])];
+          generatedNow.forEach((id) => autoWatchRef.current.delete(id));
+        }
+      }
       await streamCanvasAgent({
         message: '',
         askAnswer: effectiveAnswer,
         messages: [...messages, ...prior],
-        snapshot,
+        snapshot: latestSnapshot,
         conversationId: conversationId || undefined,
         playbookId: sessionPlaybookRef.current || playbookId || undefined,
         mode: modeRef.current,
@@ -1484,12 +1546,14 @@ export function AgentFloatingPanel({
     })().catch((streamError) => {
       if (!controller.signal.aborted) {
         setError(streamError instanceof Error ? streamError.message : String(streamError));
+        const cid = conversationIdRef.current;
+        if (cid) void showConversation(cid).catch(() => { /* 恢复失败保留当前视图 */ });
       }
       finishTurn(assistantMessage.id);
     }).finally(() => {
       if (abortRef.current === controller) abortRef.current = null;
       setStreaming(false);
-      void refreshConversations(snapshot.canvasId).catch(() => { /* keep current chat visible */ });
+      void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* keep current chat visible */ });
     });
   }, [
     askAnswers,
@@ -1548,12 +1612,14 @@ export function AgentFloatingPanel({
     }).catch((streamError) => {
       if (!controller.signal.aborted) {
         setError(streamError instanceof Error ? streamError.message : String(streamError));
+        const cid = conversationIdRef.current;
+        if (cid) void showConversation(cid).catch(() => { /* 恢复失败保留当前视图 */ });
       }
       finishTurn(assistantMessage.id);
     }).finally(() => {
       if (abortRef.current === controller) abortRef.current = null;
       setStreaming(false);
-      void refreshConversations(snapshot.canvasId).catch(() => { /* keep current chat visible */ });
+      void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* keep current chat visible */ });
     });
   }, [
     conversationId,

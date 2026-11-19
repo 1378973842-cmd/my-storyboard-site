@@ -135,6 +135,16 @@ function extractPreviewUrl(doc: CanvasDocument): string {
   }
   if (urls.length) return urls[0];
 
+  // 图层容器：优先底图（拆层结果只有图层节点时也能出封面）
+  for (const node of nodes) {
+    if (node.type !== "layerGroup" || !Array.isArray(node.layers)) continue;
+    const layerList = node.layers as Record<string, unknown>[];
+    const base = layerList.find((layer) => layer?.isBase || Number(layer?.zIndex) === 0);
+    push(base?.imageUrl);
+    if (!base && layerList.length) push(layerList[0]?.imageUrl);
+  }
+  if (urls.length) return urls[0];
+
   for (const node of nodes) {
     if (node.type === "frameStack" && Array.isArray(node.images)) {
       for (const img of node.images as Record<string, unknown>[]) push(img?.url);

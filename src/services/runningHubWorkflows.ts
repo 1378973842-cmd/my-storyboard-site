@@ -2,7 +2,6 @@ import type { Express, Request, RequestHandler } from "express";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import path from "path";
 import { v4 as uuidv4 } from "uuid";
-import { FormData } from "undici";
 import { formatRhApiError } from "../lib/runningHubAdmin.js";
 import { parseUploadsPath, readUploadsBytes } from "./ossStore.js";
 

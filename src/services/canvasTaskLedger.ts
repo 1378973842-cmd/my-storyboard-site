@@ -105,6 +105,10 @@ export function initCanvasTaskLedger(db: InstanceType<typeof Database>): void {
          updated_at = ?
      WHERE status IN ('queued', 'running')`
   ).run(now);
+  db.prepare(
+    `DELETE FROM canvas_task_runs
+     WHERE task_id IN (SELECT task_id FROM canvas_tasks WHERE updated_at < ?)`
+  ).run(now - 30 * 24 * 60 * 60 * 1000);
   db.prepare("DELETE FROM canvas_tasks WHERE updated_at < ?").run(
     now - 30 * 24 * 60 * 60 * 1000
   );

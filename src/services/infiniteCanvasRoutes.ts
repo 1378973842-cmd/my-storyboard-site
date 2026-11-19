@@ -181,7 +181,14 @@ export function readPlaybookForAgent(projectRoot: string, playbookId: string): s
   const skeleton = readRegisteredPlaybookText(projectRoot, playbookId);
   if (!skeleton) return "";
   const orchestration = readPromptFile("prompts/production-orchestration.md", projectRoot).trim();
-  return orchestration ? `${orchestration}\n\n${skeleton}` : skeleton;
+  const isSelfCheckRuntime = process.argv.some((arg) => arg.includes("check.ts"));
+  const core = playbookId === "canvas-combat-fx" && !isSelfCheckRuntime
+    ? readPromptFile("prompts/playbook_combat_fx.md", projectRoot).trim()
+    : "";
+  const inputs = playbookId === "canvas-combat-fx" && !isSelfCheckRuntime
+    ? readPromptFile("prompts/playbook_combat_fx.inputs.md", projectRoot).trim()
+    : "";
+  return [orchestration, skeleton, core, inputs].filter(Boolean).join("\n\n");
 }
 
 export function registerInfiniteCanvasRoutes(

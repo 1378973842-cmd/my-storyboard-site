@@ -1,5 +1,4 @@
 import sharp from "sharp";
-import { FormData } from "undici";
 import { readUploadsBytes } from "./ossStore.js";
 
 export type StoryboardImageEnv = {

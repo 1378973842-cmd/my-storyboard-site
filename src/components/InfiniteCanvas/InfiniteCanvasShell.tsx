@@ -886,8 +886,8 @@ export const InfiniteCanvasShell = memo(function InfiniteCanvasShell({
                           </div>
                           <div id="outputCompareRefPicker" className="output-compare-ref-picker" hidden></div>
                       </div>
-                      <img id="outputLightboxImg" className="output-single-img" src="" alt="output preview" />
-                      <video id="outputLightboxVideo" className="output-single-video" src="" controls playsInline disablePictureInPicture controlsList="nodownload noplaybackrate noremoteplayback" style={{ display: "none" }}></video>
+                      <img id="outputLightboxImg" className="output-single-img" alt="output preview" />
+                      <video id="outputLightboxVideo" className="output-single-video" controls playsInline disablePictureInPicture controlsList="nodownload noplaybackrate noremoteplayback" style={{ display: "none" }}></video>
                       <div className="output-preview-bar">
                           <div id="outputResolution" className="output-resolution">--</div>
                           <div className="output-preview-actions">

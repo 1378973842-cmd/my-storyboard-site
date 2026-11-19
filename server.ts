@@ -35,6 +35,7 @@ import {
   runStoryboardRunningHubJob,
 } from "./src/services/runningHubStoryboardImage.js";
 import {
+  attachAuthUser,
   bootstrapAdminUser,
   createRequireAuth,
   createRequireAdmin,
@@ -74,6 +75,8 @@ import {
   registerProtectedUploadRoutes,
   publicStaticExceptUploads,
 } from "./src/services/protectedUploads.js";
+import { registerLayerDecomposeRoutes } from "./src/services/layerDecomposeRoutes.js";
+import { registerLayerEditRoutes } from "./src/services/layerEditRoutes.js";
 
 /** 从当前脚本所在目录向上查找 .env（不依赖 process.cwd，避免从别的目录启动时读不到配置） */
 function loadEnvFromProject(): void {
@@ -764,6 +767,19 @@ async function startServer() {
   registerStudioVoiceBoardRoutes(app, db, requireAuth, requireAdmin, projectRoot);
   registerHomeCarouselRoutes(app, db, requireAdmin, projectRoot);
   registerCanvasGenerationsRoutes(app, db, projectRoot);
+  // AI 图层拆分（RunningHub Seedream 5.5 layer-decomposition）+ 24h 结果转存
+  registerLayerDecomposeRoutes(app, {
+    projectRoot,
+    db,
+    requireGate: requireAuth,
+    // <img src> 无法带自定义 Header：只解析 Cookie 中的登录态，不满足也不拦
+    attachUser: (req, _res, next) => {
+      attachAuthUser(db, req);
+      next();
+    },
+  });
+  // 单层 AI 改图（Seedream 5.5 image-to-image）：提交/查询分离，避免长轮询被网关掐断
+  registerLayerEditRoutes(app, { projectRoot, db, requireGate: requireAuth });
   registerPlatformErrorsRoutes(app, db);
   registerGalleryWorksRoutes(app, db, projectRoot);
 

@@ -26,6 +26,14 @@ import {
   runStoryboardRunningHubNiji7Job,
 } from "./runningHubStoryboardImage.js";
 import {
+  buildSeedreamGeneratorBody,
+  getLayerDecomposeEnv,
+  mapCanvasResolutionToSeedream,
+  resolveLayerEditImageUrls,
+  submitLayerEditTask,
+  waitForSeedreamTask,
+} from "./runningHubLayerEdit.js";
+import {
   initCanvasTaskLedger,
   readCanvasTask,
   saveCanvasTask,
@@ -67,6 +75,8 @@ export type CanvasOnlineImagePayload = {
   nine_grid_agent?: boolean;
   /** 扩图：透明通道单图走 RunningHub gpt-image-2 i2i（透明区=待生成） */
   expand_outpaint?: boolean;
+  /** Seedream 5.5 背景：auto / transparent / opaque */
+  canvas_background?: string;
   /** 写入成片库 / 归属用 */
   canvas_id?: string;
   node_id?: string;
@@ -431,6 +441,26 @@ async function executeCanvasGeneration(
     ? gpt2AspectRatioFromPayload(payload)
     : canvasRatioToAspectRatio(payload);
   const rhEnv = getStoryboardImageEnv();
+  if (model === "seedream-5.5") {
+    const rhEnv = getLayerDecomposeEnv();
+    if (!rhEnv) throw new Error("未配置 RUNNINGHUB_API_KEY，无法使用 Seedream 5.5");
+    if (!imageUrls.length) {
+      throw new Error("Seedream 5.5 图生图模型需至少连接 1 张参考图");
+    }
+    const publicRefs = await resolveLayerEditImageUrls(imageUrls, deps.projectRoot, rhEnv);
+    const body = buildSeedreamGeneratorBody({
+      prompt: enrichedPrompt,
+      imageUrls: publicRefs,
+      resolution: mapCanvasResolutionToSeedream(payload.canvas_resolution),
+      background: payload.canvas_background,
+    });
+    const submitted = await submitLayerEditTask(rhEnv, body);
+    const final = await waitForSeedreamTask(rhEnv, submitted.taskId);
+    if (final.status !== "SUCCESS") throw new Error(final.error || "Seedream 5.5 生成失败");
+    const localUrl = await deps.persistImage(final.resultUrl, { ...persistMeta, model });
+    console.log("[canvas-image/seedream]", { taskId: submitted.taskId, url: localUrl });
+    return { images: [localUrl], url: localUrl };
+  }
   console.log("[canvas-image/route]", {
     model,
     refs: imageUrls.length,

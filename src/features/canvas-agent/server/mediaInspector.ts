@@ -1,0 +1,246 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, readFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import type { AIToolDefinition } from '../types.js';
+
+type NodeLike = Record<string, unknown>;
+
+const idOf = (value: unknown) => String(value || '').replace(/^(?:three-view|reference):/, '');
+
+export function reconcileRealCanvasAnchors(
+  canvasNodes: NodeLike[],
+  _effectedNodes: unknown,
+  currentFacts: Record<string, unknown>,
+  _runStates: Record<string, unknown>,
+) {
+  const patch: Record<string, unknown> = {};
+  const anchorIds: string[] = [];
+  const roles = [
+    ['character_anchor', /主角|韩立|角色|hero|protagonist/i],
+    ['opponent_anchor', /对手|反派|骨魔|老祖|魔尊|邪修|boss|opp/i],
+    ['scene_anchor', /场景|空镜|空境|背景|遗迹|废墟|神殿|环境|scene/i],
+  ] as const;
+  const existing = new Set(canvasNodes.map((n) => String(n.id || '')));
+  let changed = false;
+  for (const [key, re] of roles) {
+    const oldId = idOf(currentFacts[key]);
+    if (oldId && existing.has(oldId)) {
+      anchorIds.push(oldId);
+      continue;
+    }
+    const hit = canvasNodes.find((n) => {
+      if (!['generator', 'image'].includes(String(n.type || n.nodeType || ''))) return false;
+      return re.test(`${String(n.title || '')} ${String(n.name || '')} ${String(n.prompt || '')}`);
+    });
+    const realId = String(hit?.id || '');
+    if (realId) {
+      patch[key] = `three-view:${realId}`;
+      anchorIds.push(realId);
+      changed = true;
+    } else if (oldId) {
+      anchorIds.push(oldId);
+    }
+  }
+  if (anchorIds.length < 3) {
+    const generators = canvasNodes.filter((n) => ['generator', 'image'].includes(String(n.type || n.nodeType || '')));
+    const generated = generators.filter((n) => (
+      n.runStatus === 'done'
+      || (Array.isArray(n.previewRoundUrls) && n.previewRoundUrls.length > 0)
+      || (Array.isArray(n.history) && n.history.length > 0)
+      || (Array.isArray(n.generatedOutputs) && n.generatedOutputs.length > 0)
+    ));
+    const recent = (generated.length >= 3 ? generated : generators).slice(-3);
+    if (recent.length >= 3) {
+      anchorIds.length = 0;
+      recent.forEach((node, idx) => {
+        const realId = String(node.id || '');
+        if (!realId) return;
+        anchorIds.push(realId);
+        const key = (['character_anchor', 'opponent_anchor', 'scene_anchor'] as const)[idx];
+        patch[key] = `three-view:${realId}`;
+        changed = true;
+      });
+    }
+  }
+  if (!changed) return { patch: {}, anchorIds, changed: false };
+  return { patch, anchorIds, changed: true };
+}
+
+export function extractVideoFramesForVision(visionRoot: string, canvasNodes: NodeLike[]): string[] {
+  const videos = canvasNodes.filter((n) => String(n.type || '') === 'video');
+  const latest = videos.reverse().find((n) => {
+    const url = String(n.url || n.videoUrl || (Array.isArray(n.generatedOutputs) ? n.generatedOutputs[0] : '') || '');
+    return /^\/uploads\//.test(url) && /\.(mp4|webm|mov)(?:$|\?)/i.test(url);
+  });
+  if (!latest) return [];
+  const url = String(latest.url || latest.videoUrl || (Array.isArray(latest.generatedOutputs) ? latest.generatedOutputs[0] : '') || '');
+  const file = join(visionRoot, '..', url.replace(/^\/uploads\//, 'uploads/'));
+  const outDir = join(visionRoot, 'agent-frames');
+  try { mkdirSync(outDir, { recursive: true }); } catch { return []; }
+  const frames: string[] = [];
+  for (let i = 0; i < 4; i += 1) {
+    const name = `frame-${Date.now()}-${i}.jpg`;
+    try {
+      execFileSync('ffmpeg', ['-y', '-ss', String(i * 2.5), '-i', file, '-frames:v', '1', '-q:v', '3', join(outDir, name)], { timeout: 8000, stdio: 'ignore' });
+      frames.push(`/uploads/agent-frames/${name}`);
+    } catch { /* ffmpeg 不可用时跳过 */ }
+  }
+  return frames;
+}
+
+function findImageUrl(value: unknown, depth = 0): string {
+  if (depth > 6 || value == null) return '';
+  if (typeof value === 'string') {
+    return /^(?:data:image\/|https?:\/\/|\/uploads\/)/.test(value) && !value.startsWith('blob:') ? value : '';
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) { const hit = findImageUrl(item, depth + 1); if (hit) return hit; }
+    return '';
+  }
+  if (typeof value === 'object') {
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (/url|image|preview|cover|output|result|data|history|generated/i.test(key)) {
+        const hit = findImageUrl(item, depth + 1);
+        if (hit) return hit;
+      }
+    }
+  }
+  return '';
+}
+
+export function resolveNodeImageForVision(node: Record<string, unknown> | undefined): string {
+  const url = findImageUrl(node);
+  if (!url || url.startsWith('data:image/')) return url;
+  if (/^https?:\/\//.test(url) && !/localhost|127\.0\.0\.1/.test(url)) return url;
+  const rel = url.replace(/^https?:\/\/[^/]+/, '').replace(/^\//, '');
+  const candidates = [rel, `public/${rel}`, `data/${rel}`, join(process.cwd(), 'public', rel), join(process.cwd(), 'data', rel)];
+  for (const candidate of candidates) {
+    try {
+      if (!existsSync(candidate)) continue;
+      const buf = readFileSync(candidate);
+      const mime = /\.png$/i.test(candidate) ? 'image/png' : /\.webp$/i.test(candidate) ? 'image/webp' : 'image/jpeg';
+      return `data:${mime};base64,${buf.toString('base64')}`;
+    } catch { /* try next */ }
+  }
+  return url;
+}
+
+export const runtimeInspectionTools: AIToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'get_node_details',
+      description: '读取画布节点实时参数（模型、时长、比例、prompt、运行状态、错误、产物地址）。',
+      parameters: { type: 'object', properties: { nodeIds: { type: 'array', items: { type: 'string' } } } },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'view_image',
+      description: '查看图片/生成器节点的产物，并把图片加入多模态视觉上下文。',
+      parameters: { type: 'object', properties: { nodeIds: { type: 'array', items: { type: 'string' } } }, required: ['nodeIds'] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'view_video',
+      description: '查看视频节点状态与输出地址，并抽取关键帧加入视觉上下文。',
+      parameters: { type: 'object', properties: { nodeIds: { type: 'array', items: { type: 'string' } } }, required: ['nodeIds'] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'frame_grid',
+      description: '对视频节点按 every_sec 抽取关键帧，返回带秒数时间戳的帧序列。',
+      parameters: { type: 'object', properties: { node_key: { type: 'string' }, nodeId: { type: 'string' }, every_sec: { type: 'number' } } },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_canvas_nodes',
+      description: '按标题/提示词/ID、nodeType 或 lifecycle 搜索画布节点。',
+      parameters: { type: 'object', properties: { query: { type: 'string' }, nodeType: { type: 'string' }, lifecycle: { type: 'string' } } },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'recall_memory',
+      description: '按 query 检索项目跨轮记忆事实与已确认参数。',
+      parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+    },
+  },
+];
+
+export function formatAnchorLedgerMarkdown(facts: Record<string, unknown>, canvasNodes: Array<Record<string, unknown>>): string {
+  const roles = [['主角', 'character_anchor'], ['对手', 'opponent_anchor'], ['场景', 'scene_anchor']] as const;
+  const lines = ['# 锚点集账本', ''];
+  for (const [label, key] of roles) {
+    const id = String(facts[key] || '').replace(/^(?:three-view|reference):/, '');
+    const node = canvasNodes.find((n) => String(n.id || '') === id);
+    lines.push(`- ${label}锚点 节点：${id || '未创建'}（${id && node ? '已生效' : '已创建'}）`);
+  }
+  const history = Array.isArray(facts.anchor_history) ? facts.anchor_history : [];
+  if (history.length) {
+    lines.push('', '## 变更记录');
+    for (const item of history as Array<Record<string, unknown>>) {
+      lines.push(`- ${String(item.role || '锚点')}：旧版 ${String(item.from || item.oldId || '')}（已废弃） -> 新版 ${String(item.to || item.newId || '')}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+export function executeInspectionTool(
+  call: { function: { name: string; arguments: string } },
+  canvasNodes: NodeLike[],
+  visionInputs: string[],
+  visionRoot: string,
+  memoryItems: Array<{ kind: string; key: string; value: string }> = [],
+): string {
+  let args: Record<string, unknown> = {};
+  try { args = JSON.parse(call.function.arguments || '{}'); } catch { /* ignore */ }
+  const nodeIds = Array.isArray(args.nodeIds) ? args.nodeIds.map(String) : [];
+  const selected = nodeIds.length ? canvasNodes.filter((n) => nodeIds.includes(String(n.id || ''))) : canvasNodes;
+  const summary = selected.map((n) => ({
+    id: n.id, type: n.type, title: n.title, model: n.model, duration: n.duration,
+    ratio: n.ratio, resolution: n.resolution, prompt: n.prompt, runStatus: n.runStatus,
+    agentLastError: n.agentLastError, url: n.url, agentParamClamped: n.agentParamClamped,
+  }));
+  if (call.function.name === 'view_image') {
+    for (const n of selected) {
+      const url = resolveNodeImageForVision(n);
+      if (url && !visionInputs.includes(url)) visionInputs.push(url);
+    }
+  }
+  if (call.function.name === 'frame_grid' || call.function.name === 'view_video') {
+    for (const n of selected) {
+      const url = String(n.url || n.videoUrl || (Array.isArray(n.generatedOutputs) ? n.generatedOutputs[0] : '') || '');
+      if (url && !visionInputs.includes(url)) visionInputs.push(url);
+    }
+    const frames = extractVideoFramesForVision(visionRoot, selected);
+    for (const f of frames) if (!visionInputs.includes(f)) visionInputs.push(f);
+    return JSON.stringify({ nodes: summary, frames, frameTimestamps: frames.map((_, i) => `${(i * 2.5).toFixed(1)}s`) });
+  }
+  if (call.function.name === 'search_canvas_nodes') {
+    const query = String(args.query || '').toLowerCase();
+    const nodeType = String(args.nodeType || '');
+    const lifecycle = String(args.lifecycle || '');
+    const results = canvasNodes.filter((n) => {
+      const blob = `${String(n.id || '')} ${String(n.title || '')} ${String(n.prompt || '')}`.toLowerCase();
+      const url = String(n.url || n.videoUrl || (Array.isArray(n.generatedOutputs) ? n.generatedOutputs[0] : '') || '');
+      const state = n.agentLastError || n.runStatus === 'failed' || n.agentLifecycle === 'discarded'
+        ? 'discarded' : url && !n.agentStale ? 'effective' : 'created';
+      return (!query || blob.includes(query)) && (!nodeType || String(n.type || '') === nodeType) && (!lifecycle || state === lifecycle);
+    }).map((n) => ({ id: n.id, type: n.type, title: n.title, lifecycle: n.agentLastError || n.runStatus === 'failed' ? 'discarded' : 'created', url: n.url }));
+    return JSON.stringify({ results });
+  }
+  if (call.function.name === 'recall_memory') {
+    const query = String(args.query || '').toLowerCase();
+    return JSON.stringify({ memories: memoryItems.filter((m) => `${m.kind} ${m.key} ${m.value}`.toLowerCase().includes(query)) });
+  }
+  return JSON.stringify({ nodes: summary });
+}
