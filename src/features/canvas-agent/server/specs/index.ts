@@ -210,6 +210,11 @@ export function getComposeSpec(): string {
     '## 成片验收',
     '对源片与成片各抽同一秒正向帧（first_frame_index=round(t×fps)），用 `view_image(detail="high")` 并排核验；小字/手/脸用 crop。结论回填账本。',
     '',
+    '## 本地 FFmpeg 后期工具',
+    '- `extract_video_frames`：抽 last/first/index 帧，落成真实参考图节点；尾帧续拍先用它，不要靠肉眼描述尾帧。',
+    '- `composite_video`：本地免费拼接/尾段切片/多轨混音，不弹付费审批；返回真实 videoUrl 与 nodeId。',
+    '- 音频水位：videoVolume 默认 1.0；纯配音/MV 显式传 0；旁白 1.0；BGM 0.25~0.35；原声+旁白原声 0.15~0.25。',
+    '',
     '## 收尾',
     '用户要求微调时调用 update_node_config，重跑时调用 trigger_skill_execution 或新建替换节点；满意后调用 complete_task_step(step="compose") 收尾。',
   ].join('\n');

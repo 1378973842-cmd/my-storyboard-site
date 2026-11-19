@@ -680,6 +680,7 @@ export function AgentFloatingPanel({
   const [localRunCards, setLocalRunCards] = useState<Record<string, AskCard>>({});
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const pendingCancelMarkerRef = useRef(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
@@ -1313,6 +1314,8 @@ export function AgentFloatingPanel({
         ...askHistoryRef.current,
       ];
       if (feedback) updateProposal(feedback.id, { feedbackDeliveredAt: Date.now() });
+      const pendingCancelMarker = pendingCancelMarkerRef.current;
+      pendingCancelMarkerRef.current = false;
       try {
         await streamCanvasAgent({
           message: text,
@@ -1324,6 +1327,7 @@ export function AgentFloatingPanel({
           citedNodeIds: citedNodesRef.current,
           ...(continueJobId ? { continueJobId } : {}),
           ...(regenerate ? { regenerate: true } : {}),
+          ...(pendingCancelMarker ? { cancelMarker: { reason: 'user' } } : {}),
           signal: controller.signal,
           onEvent: (event) => handleAgentEvent(assistantMessage.id, event),
         });
@@ -1826,6 +1830,7 @@ export function AgentFloatingPanel({
     const wasStreaming = Boolean(abortRef.current);
     abortRef.current?.abort();
     abortRef.current = null;
+    pendingCancelMarkerRef.current = true;
     setStreaming(false);
     // 取消要留痕：下一轮读得到，才不会按被取消的旧计划默默续跑。
     if (wasStreaming && conversationIdRef.current) {

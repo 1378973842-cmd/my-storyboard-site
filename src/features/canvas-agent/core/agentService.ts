@@ -19,6 +19,7 @@ export type AgentStreamRequest = {
   askAnswers?: AgentChatMessage['askAnswers'];
   continueJobId?: string;
   regenerate?: boolean;
+  cancelMarker?: { reason: 'user' };
   signal?: AbortSignal;
   onEvent: (event: CanvasAgentStreamEvent) => void;
 };
@@ -56,6 +57,7 @@ export async function streamCanvasAgent(request: AgentStreamRequest): Promise<vo
         : request.askAnswer ? { askAnswer: request.askAnswer } : {}),
       ...(request.continueJobId ? { continueJobId: request.continueJobId } : {}),
       ...(request.regenerate ? { regenerate: true } : {}),
+      ...(request.cancelMarker ? { cancelMarker: request.cancelMarker } : {}),
     }),
     signal: request.signal,
   });

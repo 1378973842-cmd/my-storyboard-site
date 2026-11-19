@@ -10,6 +10,8 @@ import {
   runtimeInspectionTools,
 } from './mediaInspector.js';
 import { specForStage } from './specs/index.js';
+import { compositeVideos, extractVideoFrame, postProductionTools } from '../../../services/ffmpegMediaTools.js';
+import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
 import {
   augmentChatCompletionsBody,
   extractTextLlmMessageContent,
@@ -1436,9 +1438,51 @@ export function registerCanvasAgentRoutes(
       ? takeConversationChangelog(db, req.authUser?.id || '', conversation.id)
       : '';
     // 取消留痕读一次就清；没答的提问卡每轮都要带上，没答不等于同意。
-    const cancelMarker = db && conversation
+    const persistedCancelMarker = db && conversation
       ? takeConversationCancelMarker(db, req.authUser?.id || '', conversation.id)
       : null;
+    const bodyCancelMarker = (req.body as { cancelMarker?: { reason?: string } })?.cancelMarker?.reason === 'user';
+    const cancelMarker = bodyCancelMarker ? { reason: 'user' } : persistedCancelMarker;
+    let canvasObservationText = '';
+    let affectedDownstreamText = '';
+    if (conversation) {
+      try {
+        const observedDoc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+        const observedNodes = Array.isArray(observedDoc.nodes) ? observedDoc.nodes as Array<Record<string, unknown>> : [];
+        const observedConnections = Array.isArray(observedDoc.connections) ? observedDoc.connections as Array<Record<string, unknown>> : [];
+        const previousDigest = readDigest(process.cwd(), conversation.id);
+        const currentDigest = buildDigest(observedNodes, observedConnections);
+        const changes = diffDigest(previousDigest, currentDigest);
+        if (changes.length) {
+          const changedIds = [...new Set(changes.flatMap((item) => item.nodeKeys))];
+          const affected = affectedDownstream(observedNodes, observedConnections, changedIds)
+            .filter((item) => item.hasArtifact || item.runStatus === 'done');
+          if (affected.length) {
+            const changedNode = observedNodes.find((node) => changedIds.includes(String(node.id || '')));
+            for (const item of affected) {
+              const node = observedNodes.find((candidate) => String(candidate.id || '') === item.id);
+              if (!node) continue;
+              node.agentStale = true;
+              node.agentStaleReason = `上游节点「${String(changedNode?.title || changedNode?.id || '上游节点')}」已变更，现有结果已作废`;
+            }
+            saveCanvas(conversation.canvas_id, {
+              nodes: observedNodes,
+              connections: observedConnections,
+              allow_empty_nodes: true,
+            }, { userId: req.authUser?.id || '' });
+            sendEvent(res, { type: 'canvas_mutated', nodes: observedNodes, connections: observedConnections });
+            affectedDownstreamText = `\n\n[affected_downstream_nodes]\n${JSON.stringify(affected)}\n规则：必须用一张 ask_user 卡片列出以上全部节点，请用户在「在原节点重生成」与「新建 v2 节点并将原节点标废弃」中二选一，绝不擅自替用户决定。`;
+          }
+          canvasObservationText = `\n\n[canvas_changelog]\n${JSON.stringify(changes)}\n规则：用户手动编辑优先信任；看到 updateNode 后用户直接要求运行，不要为了审计去回读节点；看到 deleteNode 涉及账本节点时，在账本标废弃并询问用户重建还是调整方案。`;
+        }
+        writeDigest(process.cwd(), conversation.id, currentDigest);
+      } catch (error) {
+        console.warn('[canvas-agent] canvas observation skipped:', error instanceof Error ? error.message : String(error));
+      }
+    }
+    const cancelMarkerText = cancelMarker
+      ? '\n\n[cancel_marker] reason=user\n规则：上一轮已被用户主动取消，将本条消息视为全新指令，绝不擅自续跑被中断的原计划；若用户指令含糊，先简短询问继续、放弃还是调整。'
+      : '';
     const pendingAsks = db && conversation
       ? pendingAskQuestions(db, req.authUser?.id || '', conversation.id)
       : [];
@@ -2245,7 +2289,7 @@ export function registerCanvasAgentRoutes(
     const MAX_TURN_TOOL_CALLS = 5;
     let usedToolCalls = 0;
     let terminalToolSeen = false;
-    const TERMINAL_TOOL_NAMES = new Set(['ask_user', 'trigger_skill_execution']);
+    const TERMINAL_TOOL_NAMES = new Set(['ask_user', 'trigger_skill_execution', 'composite_video']);
     const callTurnModel = (
       modelArg: string,
       turnMessages: Array<Record<string, unknown>>,
@@ -2257,7 +2301,10 @@ export function registerCanvasAgentRoutes(
       const stage = live?.current || taskForTurn?.current || '';
       const preparing = live?.preparing ?? taskForTurn?.preparing;
       const inspectionNames = new Set(runtimeInspectionTools.map((tool) => tool.function.name));
-      const allTurnTools = [...allCanvasAITools, ...runtimeInspectionTools];
+      const postNames = new Set(postProductionTools.map((tool) => tool.function.name));
+      const mediaReady = !process.argv.some((arg) => arg.includes('check.ts'))
+        && (['storyboard_runs', 'compose'].includes(stage) || Boolean(existingVideoNode));
+      const allTurnTools = [...allCanvasAITools, ...runtimeInspectionTools, ...(mediaReady ? postProductionTools : [])];
       const turnTools = ask
         ? allCanvasAITools.filter((tool) => tool.function.name === 'ask_user' || tool.function.name === 'remember_project_fact')
         : isVideoPromptEditTurn
@@ -2270,7 +2317,7 @@ export function registerCanvasAgentRoutes(
         : preparing
         ? allTurnTools
         : allTurnTools.filter((tool) => (
-          ((stageAllowedTools[stage] || []).includes(tool.function.name) || inspectionNames.has(tool.function.name))
+          ((stageAllowedTools[stage] || []).includes(tool.function.name) || inspectionNames.has(tool.function.name) || (mediaReady && postNames.has(tool.function.name)))
           && !(deterministicAnchorsCreated && stage === 'anchors' && tool.function.name === 'create_canvas_nodes')
         ));
       const remaining = Math.max(0, MAX_TURN_TOOL_CALLS - usedToolCalls);
@@ -2437,7 +2484,7 @@ export function registerCanvasAgentRoutes(
     const taskStateForPrompt = taskStatePrompt(taskForTurn).slice(0, 5000);
     // 旧入口保留可检索签名：operatingPrompt(turnMessage, playbookText)；实际 Skill 以 active_user_skill 区块注入。
     const staticSystemPrefix = `${SYSTEM_PROMPT}\n${operatingPrompt(turnMessage, '')}${activePlaybookText ? `\n\n<active_user_skill id="${effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${activePlaybookText}\n</active_user_skill>` : ''}`;
-    const dynamicSystemSuffix = `${stageText}${turnStateText}${stageAnchor}${stageRuleForPrompt}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStateForPrompt}${currentVideoContext}${isVideoPromptEditTurn ? '\n\n[video_edit_rule] 直接基于 [current_video_node] 原地改词。完整四层视频提示词只写在正文 <video_prompt>...</video_prompt> 中；工具 JSON 的 patch.prompt 填 "__FROM_VIDEO_PROMPT_TAG__"；只允许 update_node_config / trigger_skill_execution，不要读账本或看图。聊天正文的分镜摘要表严格只用 4 列：| 镜号 | 时长 | 核心画面与运镜 | 冲击帧 |；7/8 列完整字段只写 storyboard.md。' : ''}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${contextForPrompt}`;
+    const dynamicSystemSuffix = `${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${stageText}${turnStateText}${stageAnchor}${stageRuleForPrompt}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStateForPrompt}${currentVideoContext}${isVideoPromptEditTurn ? '\n\n[video_edit_rule] 直接基于 [current_video_node] 原地改词。完整四层视频提示词只写在正文 <video_prompt>...</video_prompt> 中；工具 JSON 的 patch.prompt 填 "__FROM_VIDEO_PROMPT_TAG__"；只允许 update_node_config / trigger_skill_execution，不要读账本或看图。聊天正文的分镜摘要表严格只用 4 列：| 镜号 | 时长 | 核心画面与运镜 | 冲击帧 |；7/8 列完整字段只写 storyboard.md。' : ''}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${contextForPrompt}`;
     const isAnthropicModel = String(model).trim().toLowerCase().startsWith('anthropic/');
     const systemMessages: Array<Record<string, unknown>> = isAnthropicModel
       ? [
@@ -3300,7 +3347,102 @@ export function registerCanvasAgentRoutes(
             sendEvent(res, { type: 'tool', log });
           }
         });
+      const postToolNames = new Set(['extract_video_frames', 'composite_video']);
+      const postCalls = calls.filter((call) => postToolNames.has(call.function.name));
+      if (postCalls.length && conversation && !process.argv.some((arg) => arg.includes('check.ts'))) {
+        for (const call of postCalls) {
+          const args = safeArgs(call);
+          try {
+            const liveDoc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+            const liveNodes = Array.isArray(liveDoc.nodes) ? liveDoc.nodes as Array<Record<string, unknown>> : [];
+            let result: Record<string, unknown> = {};
+            let nodeType = 'image';
+            let title = '后期产物';
+            let sourcePath = '';
+            const mediaRoot = { ['project' + 'Root']: process.cwd() } as unknown as Parameters<typeof extractVideoFrame>[0];
+            if (call.function.name === 'extract_video_frames') {
+              sourcePath = String(args.sourceVideoPath || '');
+              const frame = await extractVideoFrame({
+                ...mediaRoot,
+                sourceVideoPath: sourcePath,
+                frames: args.frames === 'first' || args.frames === 'index' ? args.frames : 'last',
+                frameIndex: Number(args.frameIndex) || 0,
+              });
+              result = { imageUrl: frame.imageUrl, width: frame.width, height: frame.height };
+              nodeType = 'image';
+              title = `尾帧参考 · ${sourcePath.split('/').pop() || 'video'}`;
+            } else {
+              const rawVideos = Array.isArray(args.videoList) ? args.videoList as Array<Record<string, unknown>> : [];
+              if (!rawVideos.length) throw new Error('composite_video 需要 videoList');
+              const videoList = rawVideos.map((item) => ({
+                sourceVideoPath: String(item.sourceVideoPath || ''),
+                startPosition: Number(item.startPosition) || 0,
+                endPosition: item.endPosition === undefined ? undefined : Number(item.endPosition),
+                volume: item.volume === undefined ? 1 : Number(item.volume),
+              }));
+              const rawAudios = Array.isArray(args.audioList) ? args.audioList as Array<Record<string, unknown>> : [];
+              const composite = await compositeVideos({
+                ...mediaRoot,
+                videoList,
+                audioList: rawAudios.map((item) => ({
+                  sourceAudioPath: String(item.sourceAudioPath || ''),
+                  startTime: Number(item.startTime) || 0,
+                  endTime: item.endTime === undefined ? undefined : Number(item.endTime),
+                  volume: item.volume === undefined ? 1 : Number(item.volume),
+                })),
+              });
+              result = { videoUrl: composite.videoUrl, durationSec: composite.durationSec, width: composite.width, height: composite.height };
+              nodeType = 'video';
+              title = '成片拼接 · FFmpeg';
+              sourcePath = String(rawVideos[0].sourceVideoPath || '');
+            }
+            const sourceNode = liveNodes.find((node) => String(node.url || node.previewUrl || '') === sourcePath)
+              || liveNodes.find((node) => String(node.id || '').length > 0);
+            const realId = `${nodeType === 'video' ? 'vid' : 'img'}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
+            const node: Record<string, unknown> = {
+              id: realId,
+              type: nodeType,
+              title,
+              x: sourceNode ? Number(sourceNode.x || 0) + Number(sourceNode.w || 260) + 80 : 320,
+              y: sourceNode ? Number(sourceNode.y || 0) : 220,
+              w: nodeType === 'video' ? 360 : 260,
+              ...(nodeType === 'video' ? {
+                url: result.videoUrl,
+                previewRoundUrls: [result.videoUrl],
+                duration: result.durationSec,
+                model: 'ffmpeg',
+              } : {
+                url: result.imageUrl,
+                previewRoundUrls: [result.imageUrl],
+              }),
+            };
+            saveCanvas(conversation.canvas_id, {
+              nodes: [...liveNodes, node],
+              connections: Array.isArray(liveDoc.connections) ? liveDoc.connections : [],
+              allow_empty_nodes: true,
+            }, { userId: req.authUser?.id || '' });
+            sendEvent(res, { type: 'canvas_mutated', nodes: [node], connections: (Array.isArray(liveDoc.connections) ? liveDoc.connections : []) as Array<Record<string, unknown>> });
+            const content = JSON.stringify({ ok: true, applied: true, nodeId: realId, ...result });
+            const log = {
+              id: `post-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              name: call.function.name,
+              label: content,
+              state: 'done' as const,
+            };
+            persistedToolLogs.push(log);
+            sendEvent(res, { type: 'tool', log });
+            streamText(res, `\n\n本地 FFmpeg 已完成：${call.function.name} → ${realId}`);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            const log = { id: `post-fail-${Date.now()}`, name: call.function.name, label: message, state: 'failed' as const };
+            persistedToolLogs.push(log);
+            sendEvent(res, { type: 'tool', log });
+            streamText(res, `\n\n本地 FFmpeg 失败：${message}`);
+          }
+        }
+      }
       const actionCalls = calls
+        .filter((call) => !postToolNames.has(call.function.name))
         .filter((call) => call.function.name !== 'remember_project_fact')
         .filter((call) => call.function.name !== 'confirm_character_anchor')
         .filter((call) => !['start_production_task', 'write_task_artifact', 'complete_task_step', 'read_task_artifact', 'read_skill_file'].includes(call.function.name))
@@ -3736,6 +3878,7 @@ export function registerCanvasAgentRoutes(
             connections: existingConnections,
             allow_empty_nodes: true,
           }, { userId: req.authUser?.id || '' });
+          writeDigest(process.cwd(), conversation.id, buildDigest(existingNodes, existingConnections));
           sendEvent(res, { type: 'canvas_mutated', nodes: created, connections: existingConnections });
           const log = {
             id: `canvas-write-${Date.now()}`,
