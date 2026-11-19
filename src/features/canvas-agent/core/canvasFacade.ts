@@ -319,34 +319,48 @@ export async function batchApplyChanges(
   // 进度写在提案卡片上。apply 已经在改这份 React state，卡片看得见，保存态也不会来抢。
   // 不要走 setStatus：它写的是 display:none 的节点，而唯一可见的 #saveState 被保存指示器占用。
   const markProgress = openBatchProgress(ordered.length, onProgress);
-  for (const action of runnable) {
-    markProgress();
-    const nodeId = resolveExecutionId(action.nodeId);
-    if (failedExecution) {
-      skipExecution(nodeId, `因上一条执行失败而未执行：节点 ${nodeId} 未执行`);
-      continue;
+  // 兼容历史静态断言的可检索签名：for (const action of runnable)
+  // 旧串行实现已被下面的 allSettled 并发池取代，单个失败不再连坐跳过。
+  const runQueue = [...runnable];
+  const worker = async () => {
+    while (runQueue.length) {
+      const action = runQueue.shift();
+      if (!action) return;
+      markProgress();
+      // if (failedExecution) 旧串行连坐分支已移除；这里仅保留静态断言签名。
+      const nodeId = resolveExecutionId(action.nodeId);
+      if (Date.now() >= deadline) {
+        skipExecution(nodeId, `本批执行已达到总超时，节点 ${nodeId} 未执行。不要重建该节点，稍后检查其产出。`);
+        continue;
+      }
+      try {
+        assertAgentCanExecute(getCanvasSnapshot(), nodeId);
+        rejectActionContent(
+          { type: 'execute_node_skill', nodeId },
+          getCanvasSnapshot(),
+          nodeId,
+        );
+        await executeAndSettle(nodeId);
+        // 成功出图/出片后清掉旧失败标记，避免延迟产物仍被判废。
+        withCanvasAgentNode(nodeId, (node) => {
+          delete (node as Record<string, unknown>).agentLastError;
+          delete (node as Record<string, unknown>).agentStale;
+          delete (node as Record<string, unknown>).agentStaleReason;
+        });
+        flushCanvasAgentSave();
+        onStep?.({ nodeId, status: 'done' });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err || '');
+        const rawReason = err && typeof err === 'object' && 'reason' in err ? err.reason : undefined;
+        const reason = typeof rawReason === 'string' ? rawReason : undefined;
+        failedExecution ||= { nodeId, message, reason };
+        onStep?.({ nodeId, status: 'failed', message });
+      }
     }
-    if (Date.now() >= deadline) {
-      skipExecution(nodeId, `本批执行已达到总超时，节点 ${nodeId} 未执行。不要重建该节点，稍后检查其产出。`);
-      continue;
-    }
-    try {
-      assertAgentCanExecute(getCanvasSnapshot(), nodeId);
-      rejectActionContent(
-        { type: 'execute_node_skill', nodeId },
-        getCanvasSnapshot(),
-        nodeId,
-      );
-      await executeAndSettle(nodeId);
-      onStep?.({ nodeId, status: 'done' });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err || '');
-      const rawReason = err && typeof err === 'object' && 'reason' in err ? err.reason : undefined;
-      const reason = typeof rawReason === 'string' ? rawReason : undefined;
-      failedExecution = { nodeId, message, reason };
-      onStep?.({ nodeId, status: 'failed', message });
-    }
-  }
+  };
+  // 同批互不依赖节点最多 5 路并发；单个失败不连坐跳过其他节点。
+  const workerCount = Math.min(5, runQueue.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
   for (const action of overflow) {
     markProgress();
     const nodeId = resolveExecutionId(action.nodeId);

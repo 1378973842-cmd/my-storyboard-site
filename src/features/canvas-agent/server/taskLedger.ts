@@ -412,8 +412,25 @@ export function completeTaskStep(
   return state;
 }
 
-export function setTaskCursor(
+export function reopenTaskStep(
   conversationId: string,
+  step: TaskStep,
+): TaskState {
+  const state = ensureTask(conversationId, {});
+  const target = state.todos.find((item) => item.step === step);
+  if (!target) throw new Error('未知的步骤');
+  target.done = false;
+  delete target.at;
+  state.preparing = false;
+  state.current = currentOf(state.todos);
+  applyNextActionForCurrent(state);
+  state.updatedAt = Date.now();
+  atomicWrite(statePath(conversationId), JSON.stringify(state, null, 2));
+  atomicWrite(path.join(taskDir(conversationId), 'task.md'), renderTaskMarkdown(state));
+  return state;
+}
+
+export function setTaskCursor(  conversationId: string,
   cursor: { lastLine?: string; registered?: number; file?: string },
 ): TaskState {
   const state = ensureTask(conversationId, {});

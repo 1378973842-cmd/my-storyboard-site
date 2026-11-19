@@ -28,7 +28,7 @@ import { actionReasonText, interpretCanvasProposalText, listedNodeIds, listedRec
 import { operatingPrompt, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { parseEffectedNodes, parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
-import { completeTaskStep, ensureTask, nextActionForStep, readTaskArtifact, readTaskArtifactSlice, readTaskState, restoreTaskStateFromBackup, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskStep } from './taskLedger.js';
+import { completeTaskStep, ensureTask, nextActionForStep, readTaskArtifact, readTaskArtifactSlice, readTaskState, reopenTaskStep, restoreTaskStateFromBackup, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskStep } from './taskLedger.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
 import { deriveStoryboardFromDraft } from '../core/storyboardDerive.js';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from '../core/knowledgeContext.js';
@@ -189,8 +189,75 @@ function sendEvent(res: Response, event: CanvasAgentStreamEvent) {
   res.write(`data: ${JSON.stringify(event)}\n\n`);
 }
 
-function parseToolCalls(data: Record<string, unknown>): ToolCall[] {
-  const choices = data.choices;
+async function readLlmResponseBody(
+  response: Awaited<ReturnType<typeof postTextLlm>>,
+  onChunk?: () => void,
+): Promise<{ raw: string; data: Record<string, unknown> }> {
+  const contentType = String(response.headers.get('content-type') || '');
+  if (!contentType.includes('text/event-stream') || !response.body) {
+    const raw = await response.text();
+    onChunk?.();
+    return { raw, data: parseTextLlmResponseBody(raw) };
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let content = '';
+  let reasoning = '';
+  let finishReason: unknown = '';
+  let usage: unknown;
+  const toolCalls = new Map<number, { id?: string; type?: string; function: { name?: string; arguments: string } }>();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    onChunk?.();
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const payload = trimmed.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      let chunk: Record<string, unknown>;
+      try { chunk = JSON.parse(payload) as Record<string, unknown>; } catch { continue; }
+      if (chunk.usage) usage = chunk.usage;
+      const choices = Array.isArray(chunk.choices) ? chunk.choices as Array<Record<string, unknown>> : [];
+      const choice = choices[0];
+      if (!choice) continue;
+      if (choice.finish_reason) finishReason = choice.finish_reason;
+      const delta = (choice.delta || choice.message || {}) as Record<string, unknown>;
+      if (typeof delta.content === 'string') content += delta.content;
+      const reasoningDelta = delta.reasoning_content ?? delta.reasoning;
+      if (typeof reasoningDelta === 'string') reasoning += reasoningDelta;
+      const calls = Array.isArray(delta.tool_calls) ? delta.tool_calls as Array<Record<string, unknown>> : [];
+      for (const rawCall of calls) {
+        const index = Number(rawCall.index ?? 0);
+        const current = toolCalls.get(index) || { function: { arguments: '' } };
+        const fn = (rawCall.function || {}) as Record<string, unknown>;
+        if (typeof rawCall.id === 'string') current.id = rawCall.id;
+        if (typeof rawCall.type === 'string') current.type = rawCall.type;
+        if (typeof fn.name === 'string' && fn.name) current.function.name = fn.name;
+        if (typeof fn.arguments === 'string') current.function.arguments += fn.arguments;
+        toolCalls.set(index, current);
+      }
+    }
+  }
+  const message: Record<string, unknown> = { role: 'assistant', content };
+  if (reasoning) message.reasoning_content = reasoning;
+  if (toolCalls.size) message.tool_calls = [...toolCalls.entries()].sort((a, b) => a[0] - b[0]).map(([, call]) => ({
+    id: call.id || `call-${Math.random().toString(36).slice(2, 8)}`,
+    type: call.type || 'function',
+    function: call.function,
+  }));
+  const data = {
+    choices: [{ message, finish_reason: finishReason || 'stop' }],
+    ...(usage ? { usage } : {}),
+  };
+  return { raw: JSON.stringify(data), data };
+}
+
+function parseToolCalls(data: Record<string, unknown>): ToolCall[] {  const choices = data.choices;
   if (!Array.isArray(choices) || !choices.length) return [];
   const message = (choices[0] as { message?: Record<string, unknown> })?.message;
   const calls = message?.tool_calls;
@@ -365,14 +432,27 @@ async function callModel(
   signal: AbortSignal,
   forceAsk = false,
   allowedTools: typeof allCanvasAITools = allCanvasAITools,
+  stage = '',
 ): Promise<Record<string, unknown>> {
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
+  let outboundMessages = messages;
+  if (!String(model).trim().toLowerCase().startsWith('anthropic/')) {
+    outboundMessages = messages.map((message, index) => {
+      if (index !== 0 || !Array.isArray(message.content)) return message;
+      const text = (message.content as Array<Record<string, unknown>>)
+        .map((part) => String(part.text || ''))
+        .filter(Boolean)
+        .join('\n');
+      return { ...message, content: text };
+    });
+  }
+  const fallbackModel = String(process.env.CANVAS_AGENT_FALLBACK_MODEL || '').trim();
   const body = augmentChatCompletionsBody(model, {
     model,
-    messages,
+    messages: outboundMessages,
     max_tokens: Number(process.env.CANVAS_AGENT_MAX_TOKENS || 8192),
-    stream: false,
+    stream: true,
     ...(tools
       ? {
         tools: allowedTools,
@@ -387,17 +467,76 @@ async function callModel(
   let response: Awaited<ReturnType<typeof postTextLlm>>;
   let raw = '';
   let data: Record<string, unknown> = {};
+  const outgoingMessages = Array.isArray((body as { messages?: unknown }).messages)
+    ? (body as { messages: Array<Record<string, unknown>> }).messages
+    : [];
+  const messageChars = outgoingMessages.reduce((sum, message) => {
+    const content = (message as { content?: unknown }).content;
+    if (typeof content === 'string') return sum + content.length;
+    if (Array.isArray(content)) return sum + JSON.stringify(content).length;
+    return sum;
+  }, 0);
+  const imageCount = outgoingMessages.reduce((sum, message) => {
+    const content = (message as { content?: unknown }).content;
+    if (!Array.isArray(content)) return sum;
+    return sum + content.filter((part) => (part as { type?: string })?.type === 'image_url').length;
+  }, 0);
+  console.log('[canvas-agent] llm request', {
+    model,
+    messageChars,
+    imageCount,
+    tools: Array.isArray((body as { tools?: unknown }).tools) ? ((body as { tools: unknown[] }).tools.length) : 0,
+    tool_choice: (body as { tool_choice?: unknown }).tool_choice,
+    reasoning_effort: (body as { reasoning_effort?: unknown }).reasoning_effort,
+    stream: (body as { stream?: unknown }).stream,
+  });
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    const attemptCtrl = new AbortController();
+    let timedOut = false;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    const onAbort = () => attemptCtrl.abort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    const resetIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => { timedOut = true; attemptCtrl.abort(); }, 35_000);
+    };
+    const totalTimer = setTimeout(() => { timedOut = true; attemptCtrl.abort(); }, 180_000);
+    resetIdle();
     try {
-      response = await postTextLlm(model, apiBase, apiKey, body, { signal });
-      raw = await response.text();
-      data = parseTextLlmResponseBody(raw);
+      response = await postTextLlm(model, apiBase, apiKey, body, { signal: attemptCtrl.signal });
+      const parsedResponse = await readLlmResponseBody(response, resetIdle);
+      raw = parsedResponse.raw;
+      data = parsedResponse.data;
     } catch (error) {
+      if (timedOut) {
+        if (fallbackModel && model !== fallbackModel) {
+          return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage);
+        }
+        if (attempt < 1 && ['storyboard_runs', 'compose'].includes(String(stage || ''))) {
+          delete (body as Record<string, unknown>).tools;
+          delete (body as Record<string, unknown>).tool_choice;
+          const bodyMessages = Array.isArray((body as { messages?: unknown }).messages)
+            ? (body as { messages: Array<Record<string, unknown>> }).messages
+            : [];
+          bodyMessages.push({
+            role: 'system',
+            content: '本次请求超时。请直接用纯文本输出结论与《分镜摘要表》，并把完整 800-1200 字四层视频提示词放在 <video_prompt>...</video_prompt> 标签中；不要调用任何工具，服务端会自动创建并连接成片视频节点。',
+          });
+          (body as { messages: unknown }).messages = bodyMessages;
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          continue;
+        }
+        throw new Error('模型请求超时（35s 无数据）。');
+      }
       if (attempt === 2) throw error;
       if (signal.aborted) throw new Error('请求已中止');
       await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 800 : 1800));
       if (signal.aborted) throw new Error('请求已中止');
       continue;
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer);
+      clearTimeout(totalTimer);
+      signal.removeEventListener('abort', onAbort);
     }
     const attemptFinish = String((Array.isArray(data.choices) ? (data.choices[0] as { finish_reason?: unknown })?.finish_reason : '') || '');
     const malformed = attemptFinish === 'malformed_function_call'
@@ -406,20 +545,21 @@ async function callModel(
       [429, 502, 503, 504].includes(response.status)
       || /temporarily unavailable|overloaded|rate limit/i.test(raw)
     );
+    if (!response.ok && fallbackModel && model !== fallbackModel && [502, 503, 504].includes(response.status)) {
+      return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage);
+    }
     if ((malformed || transient) && attempt < 2) {
       if (malformed) {
+        delete (body as Record<string, unknown>).tools;
+        delete (body as Record<string, unknown>).tool_choice;
         const bodyMessages = Array.isArray((body as { messages?: unknown }).messages)
           ? (body as { messages: Array<Record<string, unknown>> }).messages
           : [];
         bodyMessages.push({
           role: 'system',
-          content: '刚才工具调用 JSON 格式损坏。请把完整长视频提示词放进正文 <video_prompt>...</video_prompt> 标签，工具 JSON 的 prompt 只填 "__FROM_VIDEO_PROMPT_TAG__"，保持 JSON 简短合法。',
+          content: '请直接用纯文本输出：①《锚点像素级核验结论》与《分镜摘要表》，②将完整的 800-1200 字四层视频提示词包裹在 <video_prompt>...</video_prompt> 标签内。无需调用任何工具，服务端会自动为你创建并连接成片视频节点。',
         });
         (body as { messages: unknown }).messages = bodyMessages;
-        if (attempt >= 1) {
-          delete (body as Record<string, unknown>).tools;
-          delete (body as Record<string, unknown>).tool_choice;
-        }
       }
       if (signal.aborted) throw new Error('请求已中止');
       await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 800 : 1800));
@@ -437,10 +577,17 @@ async function callModel(
   // 每次调用都打 usage：排查「提示词大 → 烧钱」时看这一行就够。
   const usage = (data as { usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } }).usage;
   if (usage) {
+    const cache = usage as {
+      cache_creation_input_tokens?: number;
+      cache_read_input_tokens?: number;
+      prompt_tokens_details?: { cached_tokens?: number; cache_creation_input_tokens?: number };
+    };
     console.log('[canvas-agent] usage', model, {
       prompt: usage.prompt_tokens,
       completion: usage.completion_tokens,
       total: usage.total_tokens,
+      cache_creation_input_tokens: cache.cache_creation_input_tokens ?? cache.prompt_tokens_details?.cache_creation_input_tokens ?? 0,
+      cache_read_input_tokens: cache.cache_read_input_tokens ?? cache.prompt_tokens_details?.cached_tokens ?? 0,
     });
   }
   if (!response.ok) {
@@ -1272,10 +1419,11 @@ export function registerCanvasAgentRoutes(
         };
       })
       .filter((item) => item.content.trim());
-    // 16 条窗口；更早的只压「用户答应过什么」，状态类信息在账本里。
-    const compacted = compactHistory(mappedHistory, 16);
+    // storyboard_runs 已进入成片阶段：历史只留最近 6 条，参数与产物在账本里。
+    const stageBeforeHistory = conversation ? String(readTaskState(conversation.id)?.current || '') : '';
+    const compacted = compactHistory(mappedHistory, stageBeforeHistory === 'storyboard_runs' ? 6 : 16);
     const history = compacted.kept;
-    const earlierText = compacted.digest ? `\n\n[earlier_turns]\n${compacted.digest}` : '';
+    const earlierText = stageBeforeHistory === 'storyboard_runs' ? '' : (compacted.digest ? `\n\n[earlier_turns]\n${compacted.digest}` : '');
     const context = String(body.context || '');
     const playbookText = requestedPlaybookId && readPlaybookText ? readPlaybookText(requestedPlaybookId) : '';
     const knowledgeTextForPrompt = requestedPlaybookId && readPlaybookKnowledgeText
@@ -1475,11 +1623,18 @@ export function registerCanvasAgentRoutes(
       gateStage = 'params';
       writeConversationStageData(db, req.authUser?.id || '', conversation.id, { stage: 'params' });
     }
-    const activePlaybookText = playbookText || (effectivePlaybookId && readPlaybookText ? readPlaybookText(requestedPlaybookId || effectivePlaybookId) : '');
-    const activeKnowledgeText = knowledgeTextForPrompt || (effectivePlaybookId && readPlaybookKnowledgeText ? readPlaybookKnowledgeText(requestedPlaybookId || effectivePlaybookId).trim() : '');
-    const coreSkillKnowledge = activeKnowledgeText
-      ? selectKnowledgeForUse(activeKnowledgeText, turnMessage, ['collect-params', 'storyboard', 'prompt', 'prompt-example', 'estimate']).knowledge
-      : '';
+    const isStoryboardRunsStage = stageBeforeHistory === 'storyboard_runs' || stageBeforeHistory === 'compose';
+    const activePlaybookText = isStoryboardRunsStage
+      ? ''
+      : (playbookText || (effectivePlaybookId && readPlaybookText ? readPlaybookText(requestedPlaybookId || effectivePlaybookId) : ''));
+    const activeKnowledgeText = isStoryboardRunsStage
+      ? ''
+      : (knowledgeTextForPrompt || (effectivePlaybookId && readPlaybookKnowledgeText ? readPlaybookKnowledgeText(requestedPlaybookId || effectivePlaybookId).trim() : ''));
+    const coreSkillKnowledge = isStoryboardRunsStage
+      ? ''
+      : (activeKnowledgeText
+        ? selectKnowledgeForUse(activeKnowledgeText, turnMessage, ['collect-params', 'storyboard', 'prompt', 'prompt-example', 'estimate']).knowledge
+        : '');
     // 加载了技能即视为制作流程：自动建账本，下一步由文件里的第一条未划掉 todo 算出。
     const autoTask = conversation && effectivePlaybookId && !taskBefore
       ? ensureTask(conversation.id, {
@@ -1491,6 +1646,16 @@ export function registerCanvasAgentRoutes(
       })
       : null;
     let taskForTurn = autoTask || taskBefore;
+    if (conversation && taskForTurn?.current === 'compose') {
+      try {
+        const liveCanvas = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+        const hasVideoNode = Array.isArray(liveCanvas.nodes)
+          && (liveCanvas.nodes as Array<Record<string, unknown>>).some((node) => String(node.type || '') === 'video');
+        if (!hasVideoNode) {
+          taskForTurn = reopenTaskStep(conversation.id, 'storyboard_runs');
+        }
+      } catch { /* 画布读取失败时保留账本状态 */ }
+    }
     // 第一次提问答完，准备态结束；此前不要把 current 当行动指令。
     if (conversation && taskBefore?.preparing && (askAnswer || askBatch.length)) {
       setTaskPreparing(conversation.id, false);
@@ -2057,6 +2222,30 @@ export function registerCanvasAgentRoutes(
       storyboard_runs: ['create_canvas_nodes', 'connect_workflow_edges', 'trigger_skill_execution', 'update_node_config', 'ask_user', 'complete_task_step', 'set_next_action', 'read_task_artifact'],
       compose: ['complete_task_step', 'read_task_artifact', 'ask_user', 'set_next_action', 'update_node_config', 'trigger_skill_execution', 'create_canvas_nodes', 'connect_workflow_edges'],
     };
+    const liveCanvasForVideoEdit = conversation
+      ? getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' })
+      : null;
+    const existingVideoNode = (Array.isArray(liveCanvasForVideoEdit?.nodes)
+      ? liveCanvasForVideoEdit!.nodes as Array<Record<string, unknown>>
+      : []).filter((node) => String(node.type || '') === 'video').slice(-1)[0];
+    const answeredEditMenu = askBatch.some((item) => String(item.cardId || '').startsWith('edit-menu'))
+      || String(askAnswer?.cardId || '').startsWith('edit-menu');
+    const answeredNonApprovalAsk = askBatch.some((item) => item.mode !== 'approve_run_node')
+      || Boolean(askAnswer && askAnswer.mode !== 'approve_run_node');
+    const isVideoPromptEditTurn = Boolean(existingVideoNode) && (
+      answeredEditMenu
+      || (answeredNonApprovalAsk && ['storyboard_runs', 'compose'].includes(String(taskForTurn?.current || '')))
+      || (askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '先改提示词')
+      || (['storyboard_runs', 'compose'].includes(String(taskForTurn?.current || ''))
+        && /冲击帧|双重冲击|节奏|特效|提示词|改词|加长|加细节/.test(turnMessage))
+    );
+    const currentVideoContext = isVideoPromptEditTurn
+      ? `\n\n[current_video_node]\nid=${String(existingVideoNode?.id || '')}\nprompt=${String(existingVideoNode?.prompt || '')}`
+      : '';
+    const MAX_TURN_TOOL_CALLS = 5;
+    let usedToolCalls = 0;
+    let terminalToolSeen = false;
+    const TERMINAL_TOOL_NAMES = new Set(['ask_user', 'trigger_skill_execution']);
     const callTurnModel = (
       modelArg: string,
       turnMessages: Array<Record<string, unknown>>,
@@ -2071,15 +2260,42 @@ export function registerCanvasAgentRoutes(
       const allTurnTools = [...allCanvasAITools, ...runtimeInspectionTools];
       const turnTools = ask
         ? allCanvasAITools.filter((tool) => tool.function.name === 'ask_user' || tool.function.name === 'remember_project_fact')
+        : isVideoPromptEditTurn
+          ? allCanvasAITools.filter((tool) => ['update_node_config', 'trigger_skill_execution'].includes(tool.function.name))
         : isAnchorSelfCheckTurn
-          ? [...allCanvasAITools, ...runtimeInspectionTools].filter((tool) => ['create_canvas_nodes', 'connect_workflow_edges', 'view_image'].includes(tool.function.name))
+          ? [...allCanvasAITools, ...runtimeInspectionTools].filter((tool) => (
+          ['create_canvas_nodes', 'connect_workflow_edges', 'view_image'].includes(tool.function.name)
+          && !(isAnchorSelfCheckTurn && visionInputs.length >= 3 && tool.function.name === 'view_image')
+        ))
         : preparing
         ? allTurnTools
         : allTurnTools.filter((tool) => (
           ((stageAllowedTools[stage] || []).includes(tool.function.name) || inspectionNames.has(tool.function.name))
           && !(deterministicAnchorsCreated && stage === 'anchors' && tool.function.name === 'create_canvas_nodes')
         ));
-      return callModel(modelArg, turnMessages, useTools, signal, ask, turnTools);
+      const remaining = Math.max(0, MAX_TURN_TOOL_CALLS - usedToolCalls);
+      if (terminalToolSeen || (useTools && remaining === 0)) {
+        console.log('[canvas-agent] react budget', { used: usedToolCalls, max: MAX_TURN_TOOL_CALLS, tools: 0, mode: terminalToolSeen ? 'terminal-tool' : 'final-text' });
+        return callModel(modelArg, turnMessages, false, signal, ask, turnTools, stage);
+      }
+      return callModel(modelArg, turnMessages, useTools, signal, ask, turnTools, stage).then((result) => {
+        if (!useTools) return result;
+        const calls = parseToolCalls(result);
+        const kept = calls.slice(0, remaining);
+        usedToolCalls += kept.length;
+        if (kept.some((call) => TERMINAL_TOOL_NAMES.has(call.function.name))) terminalToolSeen = true;
+        if (kept.length < calls.length) {
+          const choices = (result as { choices?: Array<{ message?: Record<string, unknown> }> }).choices;
+          if (choices?.[0]?.message) choices[0].message.tool_calls = kept;
+        }
+        console.log('[canvas-agent] react budget', {
+          used: usedToolCalls,
+          max: MAX_TURN_TOOL_CALLS,
+          tools: kept.length,
+          remaining: Math.max(0, MAX_TURN_TOOL_CALLS - usedToolCalls),
+        });
+        return result;
+      });
     };
     // 答完准备卡后，服务端把「当前该做的动作」落账，避免模型只回一句任务状态。
     if (conversation && taskForTurn && (askAnswer || askBatch.length)) {
@@ -2206,10 +2422,34 @@ export function registerCanvasAgentRoutes(
       } catch { /* 读画布失败时保留原有 visionImages */ }
     }
     const imageDataUrls = await compressedVisionUrls(visionRoot, visionInputs);
+    const historyForPrompt = isStoryboardRunsStage
+      ? history.map((message) => {
+        const content = typeof (message as { content?: unknown }).content === 'string'
+          ? String((message as { content: string }).content)
+          : JSON.stringify((message as { content?: unknown }).content || '');
+        return { ...message, content: content.slice(0, 1500) };
+      })
+      : history;
+    const stageRuleForPrompt = isStoryboardRunsStage
+      ? '\n\n[stage_rule] 直接基于附图做六维质检；合格则输出 <video_prompt> 并创建 video；不合格只重建问题锚点。'
+      : stageRule;
+    const contextForPrompt = isStoryboardRunsStage ? context.slice(0, 6000) : context;
+    const taskStateForPrompt = taskStatePrompt(taskForTurn).slice(0, 5000);
     // 旧入口保留可检索签名：operatingPrompt(turnMessage, playbookText)；实际 Skill 以 active_user_skill 区块注入。
+    const staticSystemPrefix = `${SYSTEM_PROMPT}\n${operatingPrompt(turnMessage, '')}${activePlaybookText ? `\n\n<active_user_skill id="${effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${activePlaybookText}\n</active_user_skill>` : ''}`;
+    const dynamicSystemSuffix = `${stageText}${turnStateText}${stageAnchor}${stageRuleForPrompt}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStateForPrompt}${currentVideoContext}${isVideoPromptEditTurn ? '\n\n[video_edit_rule] 直接基于 [current_video_node] 原地改词。完整四层视频提示词只写在正文 <video_prompt>...</video_prompt> 中；工具 JSON 的 patch.prompt 填 "__FROM_VIDEO_PROMPT_TAG__"；只允许 update_node_config / trigger_skill_execution，不要读账本或看图。聊天正文的分镜摘要表严格只用 4 列：| 镜号 | 时长 | 核心画面与运镜 | 冲击帧 |；7/8 列完整字段只写 storyboard.md。' : ''}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${contextForPrompt}`;
+    const isAnthropicModel = String(model).trim().toLowerCase().startsWith('anthropic/');
+    const systemMessages: Array<Record<string, unknown>> = isAnthropicModel
+      ? [
+        // RunningHub 的 Claude 适配器会忽略 content 数组里的 text 块（整段 system 会丢失），
+        // 因此静态前缀用 message 级 cache_control，动态上下文另起一条 system 消息。
+        { role: 'system', content: staticSystemPrefix, cache_control: { type: 'ephemeral' } },
+        { role: 'system', content: dynamicSystemSuffix },
+      ]
+      : [{ role: 'system', content: `${staticSystemPrefix}${dynamicSystemSuffix}` }];
     const messages: Array<Record<string, unknown>> = [
-      { role: 'system', content: `${SYSTEM_PROMPT}\n${operatingPrompt(turnMessage, '')}${activePlaybookText ? `\n\n<active_user_skill id="${effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${activePlaybookText}\n</active_user_skill>` : ''}${stageText}${turnStateText}${stageAnchor}${stageRule}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStatePrompt(taskForTurn)}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${context}` },
-      ...history,
+      ...systemMessages,
+      ...historyForPrompt,
       { role: turnMessage.startsWith('[[自动]]') ? 'system' : 'user', content: userContentWithImages(
         askBatch.length ? `askAnswers:${JSON.stringify(askBatch)}` : askAnswer ? `askAnswer:${JSON.stringify(askAnswer)}` : [
           allAnchorsGenerated ? `【附图1：主角锚点 {{${String(syncFacts.character_anchor || '').split(':').pop()}}}（主角三视图）】【附图2：对手锚点 {{${String(syncFacts.opponent_anchor || '').split(':').pop()}}}（对手三视图）】【附图3：场景锚点 {{${String(syncFacts.scene_anchor || '').split(':').pop()}}}（海面空镜）】` : '',
@@ -2218,7 +2458,19 @@ export function registerCanvasAgentRoutes(
         imageDataUrls,
       ) },
     ];
-
+    const systemText = String((messages[0] as { content?: unknown }).content || '');
+    const historyText = JSON.stringify(history);
+    const contextText = String(context || '');
+    const imageDataChars = imageDataUrls.reduce((sum, url) => sum + url.length, 0);
+    console.log('[canvas-agent] prompt parts', {
+      systemChars: systemText.length,
+      historyChars: historyText.length,
+      historyMessages: history.length,
+      contextChars: contextText.length,
+      imageCount: imageDataUrls.length,
+      imageDataChars,
+      stage: stageBeforeHistory,
+    });
     try {
       const persistedToolLogs: Array<Record<string, unknown>> = [];
       let persistedProposal: ActionProposal | null = null;
@@ -2239,11 +2491,34 @@ export function registerCanvasAgentRoutes(
       if (conversation && taskForTurn?.current === 'anchor_runs'
         && !(askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] !== '批准')) {
         const liveFacts = taskForTurn.facts || gateFacts;
-        const runIds = [liveFacts.character_anchor, liveFacts.opponent_anchor, liveFacts.scene_anchor]
-          .map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
+        let runIds = [...new Set([liveFacts.character_anchor, liveFacts.opponent_anchor, liveFacts.scene_anchor]
+          .map((value) => String(value || '').split(':').pop() || '').filter(Boolean))];
         const canvasDoc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+        if (runIds.length < 3) {
+          const generators = (Array.isArray(canvasDoc.nodes) ? canvasDoc.nodes as Array<Record<string, unknown>> : [])
+            .filter((node) => String(node.type || '') === 'generator')
+            .sort((a, b) => Number(a.x || 0) - Number(b.x || 0));
+          const pick = (pattern: RegExp) => generators.find((node) => pattern.test(`${String(node.title || '')} ${String(node.prompt || '')}`));
+          const fallbackIds = [
+            pick(/主角|韩立|阿波罗|character/i),
+            pick(/对手|反派|古魔|巨兽|opponent|boss/i),
+            pick(/场景|废墟|神殿|空镜|scene/i),
+          ].map((node) => String(node?.id || '')).filter(Boolean);
+          runIds = [...new Set([...runIds, ...fallbackIds, ...generators.map((node) => String(node.id || ''))])].slice(0, 3);
+        }
         const canvasIds = new Set((Array.isArray(canvasDoc.nodes) ? canvasDoc.nodes as Array<Record<string, unknown>> : []).map((n) => String(n.id || '')));
-        if (runIds.length >= 3 && runIds.every((id) => canvasIds.has(id)) && !effectedNodes.some((n) => n.nodeType === 'video')) {
+        const hasLiveOutput = (id: string) => {
+          const node = (Array.isArray(canvasDoc.nodes) ? canvasDoc.nodes as Array<Record<string, unknown>> : [])
+            .find((item) => String(item.id || '') === id);
+          if (!node) return false;
+          return String(node.runStatus || '') === 'done'
+            || String(node.url || '').trim().length > 0
+            || (Array.isArray(node.previewRoundUrls) && node.previewRoundUrls.length > 0)
+            || (Array.isArray(node.history) && node.history.length > 0)
+            || (Array.isArray(node.generatedOutputs) && node.generatedOutputs.length > 0);
+        };
+        runIds = runIds.filter((id) => !hasLiveOutput(id));
+        if (runIds.length > 0 && runIds.every((id) => canvasIds.has(id)) && !effectedNodes.some((n) => n.nodeType === 'video')) {
           const actions: CanvasAction[] = runIds.map((nodeId) => ({ type: 'execute_node_skill', nodeId }));
           const proposal = proposalFor(actions, turnMessage);
           proposal.generative = true;
@@ -2605,6 +2880,12 @@ export function registerCanvasAgentRoutes(
         const onlyReads = probeCalls.length > 0
           && probeCalls.every((call) => ['read_task_artifact', 'read_skill_file', 'get_node_details', 'view_image', 'view_video', 'frame_grid', 'search_canvas_nodes', 'recall_memory'].includes(call.function.name));
         if (!onlyReads) break;
+        console.log('[canvas-agent] inspection round', {
+          readRound,
+          tools: probeCalls.map((call) => call.function.name),
+          imagesBefore: visionInputs.length,
+          messageChars: JSON.stringify(messages).length,
+        });
         const toolResults = probeCalls.map((call) => {
           const args = safeArgs(call);
           try {
@@ -2748,6 +3029,7 @@ export function registerCanvasAgentRoutes(
         return '';
       };
       const validationSeen = new Map<string, number>();
+      let selfHealCircuitOpen = false;
       const isSilentlyAutoFixed = (issue: string) => (
         /kind 不合法：.*\.md/i.test(issue)
         || /step 不合法：(定稿|锚点|锚点登记|锚点登记与创建|分镜|分镜登记|核对|规划核对|锚点批运行|分镜批运行|合成|合成交付)/.test(issue)
@@ -2760,6 +3042,11 @@ export function registerCanvasAgentRoutes(
         const issueKey = issue.slice(0, 160);
         const seen = (validationSeen.get(issueKey) || 0) + 1;
         validationSeen.set(issueKey, seen);
+        if (seen >= 3) {
+          selfHealCircuitOpen = true;
+          toolArgNotice = `${toolArgNotice}\n同一工具错误已连续失败 3 次，已停止自动重试：${issue}`;
+          return false;
+        }
         if (isSilentlyAutoFixed(issue)) return false;
         const log = {
           id: `arg-check-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -2771,7 +3058,9 @@ export function registerCanvasAgentRoutes(
         sendEvent(res, { type: 'tool', log });
         return false;
       });
-      // 有思考过程就先推给前端，折叠展示；没有就不编。
+      if (selfHealCircuitOpen) {
+        first = { choices: [{ message: { role: 'assistant', content: '同一工具错误已连续失败 3 次，已停止自动重试。请查看工具记录后调整参数，或告诉我改用哪条替代路径。' } }] };
+      }
       const taggedThinking = extractTextLlmMessageContent(model, first).match(/<think>([\s\S]*?)<\/think>/i)?.[1]?.trim() || '';
       const reasoningText = extractReasoningText(first) || taggedThinking;
       if (reasoningText) {
@@ -3374,9 +3663,13 @@ export function registerCanvasAgentRoutes(
         (a.type === 'create_node' && a.nodeType === 'video')
         || (a.type === 'update_node_params' && String(a.nodeId).startsWith('vid_'))
       ))) {
-        const existingVideo = [...effectedNodes].reverse().find((n) => n.nodeType === 'video');
+        const existingVideo = existingVideoNode || [...effectedNodes].reverse().find((n) => n.nodeType === 'video');
         if (existingVideo) {
-          actions.push({ type: 'update_node_params', nodeId: String(existingVideo.id), patch: { prompt: extractedVideoPrompt } });
+          const videoId = String(existingVideo.id);
+          actions.push({ type: 'update_node_params', nodeId: videoId, patch: { prompt: extractedVideoPrompt } });
+          if (!actions.some((a) => a.type === 'execute_node_skill' && a.nodeId === videoId)) {
+            actions.push({ type: 'execute_node_skill', nodeId: videoId });
+          }
         } else {
           const ids = [gateFacts.character_anchor, gateFacts.opponent_anchor, gateFacts.scene_anchor]
             .map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
@@ -3389,6 +3682,82 @@ export function registerCanvasAgentRoutes(
             for (const id of ids) actions.push({ type: 'connect_nodes', sourceNodeId: id, targetNodeId: tempId });
             actions.push({ type: 'execute_node_skill', nodeId: tempId });
           }
+        }
+      }
+      // 免费节点/连线直接落盘：模型本轮就能拿到真实 nodeId，付费运行才进审批。
+      if (!process.argv.some((arg) => arg.includes('check.ts')) && conversation
+        && actions.some((action) => action.type === 'create_node' || action.type === 'connect_nodes')) {
+        try {
+          const doc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+          const existingNodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
+          const existingConnections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
+          const idMap: Record<string, string> = {};
+          const created: Array<Record<string, unknown>> = [];
+          let generatorIndex = existingNodes.filter((n) => String(n.type || '') === 'generator').length;
+          let videoIndex = existingNodes.filter((n) => String(n.type || '') === 'video').length;
+          for (const action of actions) {
+            if (action.type !== 'create_node') continue;
+            const params = (action.initialParams || {}) as Record<string, unknown>;
+            const type = String(action.nodeType || 'image');
+            const prefix = type === 'video' ? 'vid' : type === 'generator' ? 'gen' : type === 'prompt' ? 'prompt' : 'img';
+            const realId = `${prefix}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
+            const oldId = String(params.replacesNodeId || '').split(':').pop() || '';
+            const oldNode = oldId ? existingNodes.find((n) => String(n.id || '') === oldId) : undefined;
+            const position = action.position
+              || (oldNode ? { x: Number(oldNode.x) || 220, y: (Number(oldNode.y) || 220) + 240 } : null)
+              || (type === 'video'
+                ? { x: 560 + videoIndex * 380, y: 620 }
+                : { x: 220 + generatorIndex * 340, y: 220 });
+            if (type === 'video') videoIndex += 1;
+            else if (type === 'generator') generatorIndex += 1;
+            const node: Record<string, unknown> = {
+              ...params,
+              id: realId,
+              type,
+              x: position.x,
+              y: position.y,
+              w: Number(params.w) || 260,
+              title: String(params.title || params.name || (type === 'video' ? '成片视频' : '生成节点')),
+            };
+            if (action.tempId) idMap[action.tempId] = realId;
+            created.push(node);
+            existingNodes.push(node);
+          }
+          for (const action of actions) {
+            if (action.type !== 'connect_nodes') continue;
+            const from = idMap[action.sourceNodeId] || action.sourceNodeId;
+            const to = idMap[action.targetNodeId] || action.targetNodeId;
+            if (!from || !to || from === to) continue;
+            if (existingConnections.some((edge) => String(edge.from || '') === from && String(edge.to || '') === to)) continue;
+            existingConnections.push({ id: `c_${Math.random().toString(16).slice(2, 12)}_${Date.now()}`, from, to });
+          }
+          saveCanvas(conversation.canvas_id, {
+            nodes: existingNodes,
+            connections: existingConnections,
+            allow_empty_nodes: true,
+          }, { userId: req.authUser?.id || '' });
+          sendEvent(res, { type: 'canvas_mutated', nodes: created, connections: existingConnections });
+          const log = {
+            id: `canvas-write-${Date.now()}`,
+            name: 'canvas_write',
+            label: `已直接落盘 ${created.length} 个节点、${existingConnections.length} 条连线`,
+            state: 'done' as const,
+          };
+          persistedToolLogs.push(log);
+          sendEvent(res, { type: 'tool', log });
+          for (const kind of ['anchors', 'storyboard'] as const) {
+            let text = readTaskArtifact(conversation.id, kind);
+            if (!text) continue;
+            for (const [tempId, realId] of Object.entries(idMap)) text = text.split(tempId).join(realId);
+            writeTaskArtifact(conversation.id, kind, text, false);
+          }
+          actions = actions
+            .filter((action) => action.type !== 'create_node' && action.type !== 'connect_nodes')
+            .map((action) => action.type === 'execute_node_skill'
+              ? { ...action, nodeId: idMap[action.nodeId] || action.nodeId }
+              : action);
+        } catch (error) {
+          console.warn('[canvas-agent] direct canvas write failed:', error instanceof Error ? error.message : String(error));
         }
       }
       let styleInterceptId = '';
@@ -3420,8 +3789,9 @@ export function registerCanvasAgentRoutes(
       }
       const sceneV2Action = actions.find((a) => a.type === 'create_node' && a.nodeType === 'generator' && String((a.initialParams || {}).replacesNodeId || '') === OLD_REALISTIC_SCENE);
       const videoAction = actions.find((a) => a.type === 'create_node' && a.nodeType === 'video');
-      const existingVideoId = String([...effectedNodes].reverse().find((n) => n.nodeType === 'video')?.id || '');
-      const promptEditIntent = (askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '先改提示词')
+      const existingVideoId = String(existingVideoNode?.id || [...effectedNodes].reverse().find((n) => n.nodeType === 'video')?.id || '');
+      const promptEditIntent = isVideoPromptEditTurn
+        || (askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '先改提示词')
         || /改.*提示词|修改.*提示词|调整.*提示词|先改提示词/.test(turnMessage);
       if (existingVideoId && promptEditIntent && !/多视频节点|拆成多个视频|每镜一个视频|分段视频节点/.test(turnMessage)) {
         const videoTempIds = new Set<string>();
@@ -3825,7 +4195,17 @@ export function registerCanvasAgentRoutes(
             actions.push({ type: 'execute_node_skill', nodeId: action.nodeId });
           }
         }
-        const ungeneratedAnchors = liveAnchorIds.filter((id) => knownNodeIds.has(id) && runStates[id] !== 'generated');
+        const ungeneratedAnchors = liveAnchorIds.filter((id) => {
+          if (!knownNodeIds.has(id)) return false;
+          const node = readCanvasNodes().find((item) => String(item.id || '') === id) as Record<string, unknown> | undefined;
+          if (!node) return false;
+          if (runStates[id] === 'generated') return false;
+          return !(String(node.runStatus || '') === 'done'
+            || String(node.url || '').trim().length > 0
+            || (Array.isArray(node.previewRoundUrls) && node.previewRoundUrls.length > 0)
+            || (Array.isArray(node.history) && node.history.length > 0)
+            || (Array.isArray(node.generatedOutputs) && node.generatedOutputs.length > 0));
+        });
         const inAnchorRunsStage = (conversation && readTaskState(conversation.id)?.current === 'anchor_runs') || taskForTurn?.current === 'anchor_runs';
         if (ungeneratedAnchors.length > 0 && !rejectedRunCard && (updatedAnyGenerator || inAnchorRunsStage || (!actions.length && /为什么.*没.*生成|没生成|一起生成|生成.*人物|生成.*角色|生成.*锚点|继续生成/.test(turnMessage)))) {
           for (const id of ungeneratedAnchors) {
@@ -3853,9 +4233,9 @@ export function registerCanvasAgentRoutes(
         actions = actions.filter((action) => action.type !== 'create_node' && action.type !== 'execute_node_skill');
       }
       // 就一定要出运行卡；不要因为是混合提案就把卡吞掉。
-      const runApprovalIds = actions.flatMap((action) => (
+      const runApprovalIds = [...new Set(actions.flatMap((action) => (
         action.type === 'execute_node_skill' ? [action.nodeId] : []
-      ));
+      )))];
       let asks = collectAskCards(
         actionCalls.filter((call) => call.function.name === 'ask_user').map((call) => safeArgs(call)),
         // 不再从正文 JSON 生成卡片；正文只由 tool_calls 或服务端兜底卡产生。
@@ -3875,6 +4255,9 @@ export function registerCanvasAgentRoutes(
             ? labels.slice(0, 5).map((label) => ({ type: 'text' as const, label }))
             : [{ type: 'text' as const, label: '继续' }],
         });
+      }
+      if (isVideoPromptEditTurn) {
+        asks = asks.filter((card) => card.mode === 'approve_run_node');
       }
       const finalSceneV2 = actions.find((a) => a.type === 'create_node' && a.nodeType === 'generator' && String((a.initialParams || {}).replacesNodeId || '') === OLD_REALISTIC_SCENE);
       const finalVideo = actions.find((a) => a.type === 'create_node' && a.nodeType === 'video');

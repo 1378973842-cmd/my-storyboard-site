@@ -89,6 +89,10 @@ export function applyCanvasAgentActions(
   createdNodeIds: string[];
   idMap: Record<string, string>;
 };
+export function applyServerCanvasMutation(mutation: {
+  nodes?: Array<Record<string, unknown>>;
+  connections?: Array<Record<string, unknown>>;
+}): void;
 export function executeCanvasAgentNodeSkill(nodeId: string): Promise<unknown>;
 export function withCanvasAgentNode(
   nodeId: string,

@@ -37482,6 +37482,28 @@ if (typeof window !== 'undefined') bindCanvasAgentAssetCache();
  * Canvas Agent 写桥：一个 proposal 只留一个 undo 快照，失败则整批回滚。
  * feature 层不得越过 canvasFacade 直接调用。
  */
+/** 服务端已直写节点/连线：按真实 nodeId 增量合入本地画布，不再重写 ID。 */
+export function applyServerCanvasMutation(mutation = {}){
+    const incomingNodes = Array.isArray(mutation.nodes) ? mutation.nodes : [];
+    const incomingConnections = Array.isArray(mutation.connections) ? mutation.connections : [];
+    if(!incomingNodes.length && !incomingConnections.length) return;
+    for(const raw of incomingNodes){
+        if(!raw || !raw.id) continue;
+        const existing = nodes.find(node => node.id === raw.id);
+        if(existing) Object.assign(existing, raw);
+        else nodes.push({ ...raw });
+    }
+    for(const edge of incomingConnections){
+        const from = String(edge?.from || edge?.sourceNodeId || '');
+        const to = String(edge?.to || edge?.targetNodeId || '');
+        if(!from || !to || connections.some(item => item.from === from && item.to === to)) continue;
+        connections.push({ id: edge.id || uid('c'), from, to });
+    }
+    sanitizeConnections();
+    render({force:true});
+    scheduleSave();
+}
+
 export function applyCanvasAgentActions(rawActions=[], session){
     if(!canvas) throw new Error('Canvas is not open');
     const actions = Array.isArray(rawActions) ? rawActions : [];

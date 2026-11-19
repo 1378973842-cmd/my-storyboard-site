@@ -239,4 +239,5 @@ export type CanvasAgentStreamEvent =
   | { type: 'proposal'; proposal: ActionProposal }
   | { type: 'done' }
   | { type: 'error'; error: string }
-  | { type: 'ask'; asks: AskCard[] };
+  | { type: 'ask'; asks: AskCard[] }
+  | { type: 'canvas_mutated'; nodes: Array<Record<string, unknown>>; connections: Array<Record<string, unknown>> };

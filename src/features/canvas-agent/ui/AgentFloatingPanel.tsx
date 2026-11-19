@@ -39,7 +39,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { isInfiniteCanvasEditorOpen, flushCanvasAgentSave, withCanvasAgentNode } from '../../../lib/infiniteCanvas/canvasEngine.js';
+import { isInfiniteCanvasEditorOpen, flushCanvasAgentSave, withCanvasAgentNode, applyServerCanvasMutation } from '../../../lib/infiniteCanvas/canvasEngine.js';
 import { CANVAS_GENERATOR_TYPES, batchApplyChanges, getCanvasSnapshot, nodeLabelsFor } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
 import { referenceClampLabels, mentionTitleToStore, referenceCapsuleLabel } from '../core/referencePrompt';
@@ -1202,6 +1202,11 @@ export function AgentFloatingPanel({
         mappedAsks.forEach((card) => {
           if (card.mode === 'approve_run_node') rememberRunScope(assistantId, card);
         });
+      } else if (event.type === 'canvas_mutated') {
+        applyServerCanvasMutation({
+          nodes: event.nodes,
+          connections: event.connections,
+        });
       } else if (event.type === 'proposal') {
         if (jobIdRef.current) proposalJobRef.current.set(event.proposal.id, jobIdRef.current);
         replaceProposals((items) => [...items, { ...event.proposal, messageId: assistantId }]);
@@ -1396,13 +1401,24 @@ export function AgentFloatingPanel({
       // 让下一轮真的能看到生成结果：把这些节点加进本次会话引用，
       // visionImages 会带上它们，模型才能做画风/比例自查。
       citedNodesRef.current = [...new Set([...citedNodesRef.current, ...done])];
-      const batchSignature = [...done].sort().join(',');
+      const batchSignature = [...targets].sort().join(',');
       if (batchSignature && wokenBatchSignaturesRef.current.has(batchSignature)) return;
+      const pendingApproval = [...messages].reverse().find((message) => (
+        message.role === 'assistant'
+        && message.asks?.some((card) => (
+          card.mode === 'approve_run_node'
+          && !askAnswers[`${message.id}:${card.id}`]
+        ))
+      ));
+      if (pendingApproval && done.length === 0) return;
       if (autoWakeupRef.current) return;
       autoWakeupRef.current = true;
       if (batchSignature) wokenBatchSignaturesRef.current.add(batchSignature);
+      const suffix = failed.length
+        ? ''
+        : '。已批准并完成锚点图生成，请直接进行像素级视觉自检并推进下一步；不要重复之前的分析。';
       void sendText(
-        `[[自动]] ${parts.join('；')}。已批准并完成锚点图生成，请直接进行像素级视觉自检并推进下一步；不要重复之前的分析。`,
+        `[[自动]] ${parts.join('；')}${suffix}`,
         messages,
       ).finally(() => { autoWakeupRef.current = false; });
     }, 3000);

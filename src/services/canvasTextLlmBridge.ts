@@ -1,5 +1,7 @@
 import { Resolver } from "node:dns/promises";
 import { Agent, fetch as undiciFetch } from "undici";
+import { postAnthropicMessages } from "./anthropicMessagesAdapter.js";
+
 import { createFakeTextLlmResponse } from "./fakeTextLlmProvider.js";
 
 /** RunningHub OpenAI-compatible text LLM (glm-*, google/*, qwen/*, ...); supports multimodal via image_url content parts */
@@ -114,16 +116,19 @@ export function augmentChatCompletionsBody(
     out.stream = false;
   }
   if (!isRunningHubChatModel(model)) return out;
-  const effort =
-    String(process.env.RUNNINGHUB_LLM_REASONING_EFFORT || "none").trim() || "none";
+  const envEffort =
+    String(process.env.RUNNINGHUB_LLM_REASONING_EFFORT || "").trim().toLowerCase();
   const requested = body.reasoning_effort !== undefined
     ? String(body.reasoning_effort).trim()
-    : effort;
-  // Google 系把 reasoning_effort=none 映射成 MINIMAL，而 gemini-3.7 不支持这个档位；
-  // 不传就按模型默认思考，medium/high 可用。
+    : envEffort;
+  // Google 系默认深思考会把单轮拖到数分钟；未显式要求 medium/high 时降到 low。
   if (String(model).trim().toLowerCase().startsWith("google/")) {
-    if (requested && requested.toLowerCase() !== "none") out.reasoning_effort = requested;
-  } else {
+    const normalized = requested.toLowerCase();
+    out.reasoning_effort = normalized === "medium" || normalized === "high" ? normalized : "low";
+  } else if (String(model).trim().toLowerCase().startsWith("anthropic/")) {
+    // Claude 不接受 reasoning_effort，传了会触发参数错误。
+    delete out.reasoning_effort;
+  } else if (requested) {
     out.reasoning_effort = requested;
   }
   Object.assign(out, {
@@ -398,6 +403,9 @@ export async function postTextLlm(
     );
   }
   const url = textLlmEndpointUrl(model, apiBase);
+  if (String(model).trim().toLowerCase().startsWith("anthropic/")) {
+    return postAnthropicMessages(apiBase, apiKey, body, init);
+  }
   const payload = buildTextLlmRequestBody(model, body);
   const requestInit: RequestInit = {
     method: "POST",
