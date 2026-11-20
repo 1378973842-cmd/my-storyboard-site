@@ -2574,7 +2574,7 @@ export function registerCanvasAgentRoutes(
       ...historyForPrompt,
       { role: turnMessage.startsWith('[[自动]]') ? 'system' : 'user', content: userContentWithImages(
         askBatch.length ? `askAnswers:${JSON.stringify(askBatch)}` : askAnswer ? `askAnswer:${JSON.stringify(askAnswer)}` : [
-          allAnchorsGenerated ? `【附图1：主角锚点 {{${String(syncFacts.character_anchor || '').split(':').pop()}}}（主角三视图）】【附图2：对手锚点 {{${String(syncFacts.opponent_anchor || '').split(':').pop()}}}（对手三视图）】【附图3：场景锚点 {{${String(syncFacts.scene_anchor || '').split(':').pop()}}}（海面空镜）】` : '',
+          allAnchorsGenerated ? `【附图1：主角锚点 {{${String(syncFacts.character_anchor || '').split(':').pop()}}}（主角三视图）】【附图2：对手锚点 {{${String(syncFacts.opponent_anchor || '').split(':').pop()}}}（对手三视图）】【附图3：场景锚点 {{${String(syncFacts.scene_anchor || '').split(':').pop()}}}（场景空镜）】` : '',
           turnMessage,
         ].filter(Boolean).join('\n'),
         imageDataUrls,
@@ -2878,6 +2878,7 @@ export function registerCanvasAgentRoutes(
             })),
           };
           const results: Array<Record<string, unknown>> = [];
+          const visionBefore = visionInputs.length;
           for (const call of reactCalls) {
             const args = safeArgs(call);
             try {
@@ -2912,9 +2913,11 @@ export function registerCanvasAgentRoutes(
                 const isAppend = args.mode === 'append' || Boolean(args.append);
                 const written = writeTaskArtifact(conversation!.id, kind, String(args.content || ''), isAppend);
                 if (kind === 'draft' && !isAppend && written.chars >= 10 && readTaskState(conversation!.id)?.current === 'draft') {
-                  completeTaskStep(conversation!.id, 'draft');
+                  const completed = completeTaskStep(conversation!.id, 'draft');
+                  if (taskForTurn) taskForTurn.current = completed.current;
                 }
                 content = JSON.stringify({ ok: true, kind, path: `${kind}.md`, chars: written.chars, mode: isAppend ? 'append' : 'overwrite' });
+                sendEvent(res, { type: 'artifacts_updated', conversationId: conversation!.id });
                 const log = { id: `task-ledger-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: 'task_ledger', label: `文件账本：已写入 ${kind}.md（${written.chars} 字）`, state: 'done' as const };
                 persistedToolLogs.push(log);
                 sendEvent(res, { type: 'tool', log });
@@ -2922,34 +2925,58 @@ export function registerCanvasAgentRoutes(
                 const step = normalizeTaskStep(args.step) as TaskStep;
                 if (step === 'anchors') assertAnchorNodesOnCanvas();
                 const state = completeTaskStep(conversation!.id, step);
+                if (taskForTurn) taskForTurn.current = state.current;
                 content = JSON.stringify({ ok: true, step, current: state.current });
+                const log = { id: `task-step-${Date.now()}`, name: 'complete_task_step', label: `完成步骤：${step}`, state: 'done' as const };
+                persistedToolLogs.push(log);
+                sendEvent(res, { type: 'tool', log });
               } else if (call.function.name === 'read_task_artifact') {
                 const slice = readTaskArtifactSlice(conversation!.id, String(args.kind || ''), args.offset, args.length);
                 content = JSON.stringify({ status: 'ok', ...slice });
+                const log = { id: `read-${Date.now()}`, name: 'read_task_artifact', label: `读回 ${slice.kind}（${slice.offset}-${slice.nextOffset}/${slice.total} 字）`, state: 'done' as const };
+                persistedToolLogs.push(log);
+                sendEvent(res, { type: 'tool', log });
               } else if (call.function.name === 'read_skill_file') {
                 const file = String(args.file || '');
                 const text = readSkillFile && requestedPlaybookId ? readSkillFile(requestedPlaybookId, file) : '';
                 if (!text) throw new Error('read_skill_file 当前不可用：没有加载技能知识文件。');
                 content = JSON.stringify({ status: 'ok', file, chars: text.length, content: text });
+                const log = { id: `read-skill-${Date.now()}`, name: 'read_skill_file', label: `读知识文件：${file}（${text.length} 字）`, state: 'done' as const };
+                persistedToolLogs.push(log);
+                sendEvent(res, { type: 'tool', log });
               } else {
                 const allMemory = db && conversation
                   ? (listAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60) as Array<Record<string, unknown>>).map((m) => ({ kind: String(m.kind || ''), key: String(m.key || ''), value: String(m.value || '') }))
                   : [];
                 content = executeInspectionTool(call, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory);
+                const log = { id: `inspect-${Date.now()}`, name: call.function.name, label: `画布感知：${call.function.name}`, state: 'done' as const };
+                persistedToolLogs.push(log);
+                sendEvent(res, { type: 'tool', log });
+              }
+              if (call.function.name !== 'write_task_artifact' && call.function.name !== 'complete_task_step'
+                && call.function.name !== 'read_task_artifact' && call.function.name !== 'read_skill_file'
+                && !['get_node_details', 'view_image', 'view_video', 'frame_grid', 'search_canvas_nodes', 'recall_memory'].includes(call.function.name)) {
+                const log = { id: `tool-${Date.now()}`, name: call.function.name, label: `工具：${call.function.name}`, state: 'done' as const };
+                persistedToolLogs.push(log);
+                sendEvent(res, { type: 'tool', log });
               }
               results.push({ role: 'tool', tool_call_id: call.id, content });
             } catch (error) {
               results.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify({ status: 'error', error: error instanceof Error ? error.message : String(error) }) });
             }
           }
-          const extraVision = await compressedVisionUrls(
-            visionRoot,
-            visionInputs.slice(-3),
-            reactCalls.some((call) => call.function.name === 'view_image' && safeArgs(call).detail === 'high') ? 1536 : 1024,
-          );
-          const visionFollowup = extraVision.length
-            ? [{ role: 'user', content: userContentWithImages('补充画布感知图片，请直接观察像素。', extraVision) }]
-            : [];
+          let visionFollowup: Array<Record<string, unknown>> = [];
+          if (reactCalls.some((call) => ['view_image', 'view_video', 'frame_grid'].includes(call.function.name))
+            && visionInputs.length > visionBefore) {
+            const extraVision = await compressedVisionUrls(
+              visionRoot,
+              visionInputs.slice(-3),
+              reactCalls.some((call) => call.function.name === 'view_image' && safeArgs(call).detail === 'high') ? 1536 : 1024,
+            );
+            visionFollowup = extraVision.length
+              ? [{ role: 'user', content: userContentWithImages('补充画布感知图片，请直接观察像素。', extraVision) }]
+              : [];
+          }
           messages.push(assistantToolMessage, ...results, ...visionFollowup);
           first = await callTurnModel(model, messages, true, controller.signal);
           const roundContent = extractTextLlmMessageContent(model, first).trim();
@@ -4168,98 +4195,6 @@ export function registerCanvasAgentRoutes(
           }
         }
       }
-      // 免费节点/连线直接落盘：模型本轮就能拿到真实 nodeId，付费运行才进审批。
-      if (!process.argv.some((arg) => arg.includes('check.ts')) && conversation
-        && actions.some((action) => action.type === 'create_node' || action.type === 'connect_nodes' || action.type === 'update_node_params')) {
-        try {
-          const doc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
-          const existingNodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
-          const existingConnections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
-          const idMap: Record<string, string> = {};
-          const created: Array<Record<string, unknown>> = [];
-          const updated: Array<Record<string, unknown>> = [];
-          let generatorIndex = existingNodes.filter((n) => String(n.type || '') === 'generator').length;
-          let videoIndex = existingNodes.filter((n) => String(n.type || '') === 'video').length;
-          for (const action of actions) {
-            if (action.type !== 'create_node') continue;
-            const params = (action.initialParams || {}) as Record<string, unknown>;
-            const type = String(action.nodeType || 'image');
-            const prefix = type === 'video' ? 'vid' : type === 'generator' ? 'gen' : type === 'prompt' ? 'prompt' : 'img';
-            const realId = `${prefix}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
-            const oldId = String(params.replacesNodeId || '').split(':').pop() || '';
-            const oldNode = oldId ? existingNodes.find((n) => String(n.id || '') === oldId) : undefined;
-            const position = action.position
-              || (oldNode ? { x: Number(oldNode.x) || 220, y: (Number(oldNode.y) || 220) + 240 } : null)
-              || (type === 'video'
-                ? { x: 560 + videoIndex * 380, y: 620 }
-                : { x: 220 + generatorIndex * 340, y: 220 });
-            if (type === 'video') videoIndex += 1;
-            else if (type === 'generator') generatorIndex += 1;
-            const node: Record<string, unknown> = {
-              ...params,
-              id: realId,
-              type,
-              x: position.x,
-              y: position.y,
-              w: Number(params.w) || 260,
-              title: String(params.title || params.name || (type === 'video' ? '成片视频' : '生成节点')),
-            };
-            if (type === 'generator' && !String(node.model || '').trim()) {
-              node.model = 'nano-banana-pro-稳定';
-            }
-            if (action.tempId) idMap[action.tempId] = realId;
-            created.push(node);
-            existingNodes.push(node);
-          }
-          for (const action of actions) {
-            if (action.type !== 'connect_nodes') continue;
-            const from = idMap[action.sourceNodeId] || action.sourceNodeId;
-            const to = idMap[action.targetNodeId] || action.targetNodeId;
-            if (!from || !to || from === to) continue;
-            if (existingConnections.some((edge) => String(edge.from || '') === from && String(edge.to || '') === to)) continue;
-            existingConnections.push({ id: `c_${Math.random().toString(16).slice(2, 12)}_${Date.now()}`, from, to });
-          }
-          for (const action of actions) {
-            if (action.type !== 'update_node_params') continue;
-            const target = existingNodes.find((node) => String(node.id || '') === action.nodeId);
-            if (!target) continue;
-            const patch = { ...(action.patch || {}) } as Record<string, unknown>;
-            delete patch.id;
-            delete patch.type;
-            delete patch.nodeId;
-            Object.assign(target, patch);
-            updated.push(target);
-          }
-          saveCanvas(conversation.canvas_id, {
-            nodes: existingNodes,
-            connections: existingConnections,
-            allow_empty_nodes: true,
-          }, { userId: req.authUser?.id || '' });
-          writeDigest(process.cwd(), conversation.id, buildDigest(existingNodes, existingConnections));
-          sendEvent(res, { type: 'canvas_mutated', nodes: [...created, ...updated], connections: existingConnections });
-          const log = {
-            id: `canvas-write-${Date.now()}`,
-            name: 'canvas_write',
-            label: `已直接落盘 ${created.length} 个节点、${updated.length} 个更新、${existingConnections.length} 条连线`,
-            state: 'done' as const,
-          };
-          persistedToolLogs.push(log);
-          sendEvent(res, { type: 'tool', log });
-          for (const kind of ['anchors', 'storyboard'] as const) {
-            let text = readTaskArtifact(conversation.id, kind);
-            if (!text) continue;
-            for (const [tempId, realId] of Object.entries(idMap)) text = text.split(tempId).join(realId);
-            writeTaskArtifact(conversation.id, kind, text, false);
-          }
-          actions = actions
-            .filter((action) => action.type !== 'create_node' && action.type !== 'connect_nodes' && action.type !== 'update_node_params')
-            .map((action) => action.type === 'execute_node_skill'
-              ? { ...action, nodeId: idMap[action.nodeId] || action.nodeId }
-              : action);
-        } catch (error) {
-          console.warn('[canvas-agent] direct canvas write failed:', error instanceof Error ? error.message : String(error));
-        }
-      }
       let styleInterceptId = '';
       let branchApprovalQuestion = '';
       const OLD_REALISTIC_SCENE = 'gen_8ab080a65704c8_1794560603827';
@@ -4377,7 +4312,7 @@ export function registerCanvasAgentRoutes(
         const key = `${role}_anchor`;
         const oldId = String(gateFacts[key] || '').split(':').pop() || '';
         const tempId = `anchor_v2_${role}_${Date.now()}`;
-        const title = role === 'scene' ? '场景锚点 v2（3D国漫海面空镜）' : role === 'opponent' ? '对手锚点 v2' : '主角锚点 v2';
+        const title = role === 'scene' ? '场景锚点 v2（3D国漫场景空镜）' : role === 'opponent' ? '对手锚点 v2' : '主角锚点 v2';
         const prompt = role === 'scene'
           ? '16:9 广角纯空镜环境概念设计图，与人物锚点完全统一的 3D 国漫仙侠 CGI 建模渲染风格（非写实摄影），怒海狂涛与紫黑雷暴海面，咆哮翻涌的 3D 风格化巨浪、飞溅水沫与劈落海面的雷霆电弧，高反差体积光影，画面内严禁出现任何人物、船只、角色剪影或分割线。'
           : `${title}，纯白底单人三视图，3D 国漫仙侠 CGI 建模，与现有角色锚点统一画风。`;
@@ -4737,6 +4672,110 @@ export function registerCanvasAgentRoutes(
         actions = actions.filter((action) => action.type !== 'create_node' && action.type !== 'execute_node_skill');
       }
       // 就一定要出运行卡；不要因为是混合提案就把卡吞掉。
+      // 免费节点/连线直接落盘：模型本轮就能拿到真实 nodeId，付费运行才进审批。
+      if (!process.argv.some((arg) => arg.includes('check.ts')) && conversation
+        && actions.some((action) => action.type === 'create_node' || action.type === 'connect_nodes' || action.type === 'update_node_params')) {
+        try {
+          const doc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+          const existingNodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
+          const existingConnections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
+          const idMap: Record<string, string> = {};
+          const created: Array<Record<string, unknown>> = [];
+          const updated: Array<Record<string, unknown>> = [];
+          let generatorIndex = existingNodes.filter((n) => String(n.type || '') === 'generator').length;
+          let videoIndex = existingNodes.filter((n) => String(n.type || '') === 'video').length;
+          for (const action of actions) {
+            if (action.type !== 'create_node') continue;
+            const params = (action.initialParams || {}) as Record<string, unknown>;
+            const type = String(action.nodeType || 'image');
+            const prefix = type === 'video' ? 'vid' : type === 'generator' ? 'gen' : type === 'prompt' ? 'prompt' : 'img';
+            const realId = `${prefix}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
+            const oldId = String(params.replacesNodeId || '').split(':').pop() || '';
+            const oldNode = oldId ? existingNodes.find((n) => String(n.id || '') === oldId) : undefined;
+            const position = action.position
+              || (oldNode ? { x: Number(oldNode.x) || 220, y: (Number(oldNode.y) || 220) + 240 } : null)
+              || (type === 'video'
+                ? { x: 560 + videoIndex * 380, y: 620 }
+                : { x: 220 + generatorIndex * 340, y: 220 });
+            if (type === 'video') videoIndex += 1;
+            else if (type === 'generator') generatorIndex += 1;
+            const node: Record<string, unknown> = {
+              ...params,
+              id: realId,
+              type,
+              x: position.x,
+              y: position.y,
+              w: Number(params.w) || 260,
+              title: String(params.title || params.name || (type === 'video' ? '成片视频' : '生成节点')),
+            };
+            if (type === 'generator' && !String(node.model || '').trim()) {
+              node.model = 'nano-banana-pro-稳定';
+            }
+            if (action.tempId) idMap[action.tempId] = realId;
+            created.push(node);
+            existingNodes.push(node);
+          }
+          for (const action of actions) {
+            if (action.type !== 'connect_nodes') continue;
+            const from = idMap[action.sourceNodeId] || action.sourceNodeId;
+            const to = idMap[action.targetNodeId] || action.targetNodeId;
+            if (!from || !to || from === to) continue;
+            if (existingConnections.some((edge) => String(edge.from || '') === from && String(edge.to || '') === to)) continue;
+            existingConnections.push({ id: `c_${Math.random().toString(16).slice(2, 12)}_${Date.now()}`, from, to });
+          }
+          for (const action of actions) {
+            if (action.type !== 'update_node_params') continue;
+            const target = existingNodes.find((node) => String(node.id || '') === action.nodeId);
+            if (!target) continue;
+            const patch = { ...(action.patch || {}) } as Record<string, unknown>;
+            delete patch.id;
+            delete patch.type;
+            delete patch.nodeId;
+            Object.assign(target, patch);
+            updated.push(target);
+          }
+          saveCanvas(conversation.canvas_id, {
+            nodes: existingNodes,
+            connections: existingConnections,
+            allow_empty_nodes: true,
+          }, { userId: req.authUser?.id || '' });
+          writeDigest(process.cwd(), conversation.id, buildDigest(existingNodes, existingConnections));
+          sendEvent(res, { type: 'canvas_mutated', nodes: [...created, ...updated], connections: existingConnections });
+          const log = {
+            id: `canvas-write-${Date.now()}`,
+            name: 'canvas_write',
+            label: `已直接落盘 ${created.length} 个节点、${updated.length} 个更新、${existingConnections.length} 条连线`,
+            state: 'done' as const,
+          };
+          persistedToolLogs.push(log);
+          sendEvent(res, { type: 'tool', log });
+          for (const kind of ['anchors', 'storyboard'] as const) {
+            let text = readTaskArtifact(conversation.id, kind);
+            if (!text) continue;
+            for (const [tempId, realId] of Object.entries(idMap)) text = text.split(tempId).join(realId);
+            writeTaskArtifact(conversation.id, kind, text, false);
+          }
+          const directFacts = taskForTurn?.facts || gateFacts;
+          const directFactPatch: Record<string, unknown> = {};
+          for (const key of ['character_anchor', 'opponent_anchor', 'scene_anchor'] as const) {
+            const oldId = String(directFacts[key] || '').split(':').pop() || '';
+            const realId = idMap[oldId];
+            if (realId) directFactPatch[key] = `three-view:${realId}`;
+          }
+          if (Object.keys(directFactPatch).length) {
+            updateTaskFacts(conversation.id, directFactPatch);
+            if (db) persistFacts(directFactPatch);
+            if (taskForTurn) taskForTurn.facts = { ...(taskForTurn.facts || {}), ...directFactPatch };
+          }
+          actions = actions
+            .filter((action) => action.type !== 'create_node' && action.type !== 'connect_nodes' && action.type !== 'update_node_params')
+            .map((action) => action.type === 'execute_node_skill'
+              ? { ...action, nodeId: idMap[action.nodeId] || action.nodeId }
+              : action);
+        } catch (error) {
+          console.warn('[canvas-agent] direct canvas write failed:', error instanceof Error ? error.message : String(error));
+        }
+      }
       const runApprovalIds = [...new Set(actions.flatMap((action) => (
         action.type === 'execute_node_skill' ? [action.nodeId] : []
       )))];
