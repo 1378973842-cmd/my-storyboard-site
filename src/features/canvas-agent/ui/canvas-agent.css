@@ -2142,3 +2142,27 @@ details.canvas-agent-turn-label[open] > summary::after {
   font-size: 12px;
   text-align: center;
 }
+
+.canvas-agent-header-actions { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; min-width: 0; }
+.canvas-agent-header-actions .canvas-agent-artifacts-toggle { flex: 0 1 auto; min-width: 0; max-width: 150px; padding: 5px 7px; }
+.canvas-agent-header-actions .canvas-agent-artifacts-toggle span { overflow: hidden; text-overflow: ellipsis; }
+.canvas-agent-header-actions .canvas-agent-artifacts-toggle.is-active { color: #ffb866; background: rgba(255, 184, 102, 0.16); }
+.canvas-agent-inline-artifacts { display: flex; flex-direction: column; gap: 6px; margin: 10px 0 2px; }
+.canvas-agent-inline-artifacts-title { color: #a8a29e; font-size: 10px; letter-spacing: 0.02em; }
+.canvas-agent-inline-artifact {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 11px;
+  color: #e5e2e1;
+  text-align: left;
+  background: rgba(255, 255, 255, 0.045);
+  border: 0;
+  border-radius: 12px;
+  cursor: pointer;
+}
+.canvas-agent-inline-artifact:hover { background: rgba(255, 184, 102, 0.1); }
+.canvas-agent-inline-artifact svg { width: 16px; height: 16px; color: #ffb866; flex: 0 0 16px; }
+.canvas-agent-inline-artifact span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.canvas-agent-inline-artifact small { margin-left: auto; color: #7d7873; font-size: 10px; white-space: nowrap; }

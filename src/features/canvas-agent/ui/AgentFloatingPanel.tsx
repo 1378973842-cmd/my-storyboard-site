@@ -880,6 +880,7 @@ export function AgentFloatingPanel({
           createdAt: message.created_at,
           elapsedMs: Number(message.metadata?.elapsedMs) || undefined,
           thinking: typeof message.metadata?.thinking === 'string' ? message.metadata.thinking : undefined,
+          toolLogs: Array.isArray(message.metadata?.toolLogs) ? message.metadata.toolLogs : undefined,
           asks: Array.isArray(message.metadata?.asks) ? message.metadata.asks : undefined,
         }];
       }),
@@ -1253,6 +1254,9 @@ export function AgentFloatingPanel({
             ? items.map((item) => (item.id === event.log.id ? event.log : item))
             : [...items, event.log];
         });
+        setMessages((items) => items.map((item) => (item.id === assistantId
+          ? { ...item, toolLogs: [...(item.toolLogs || []).filter((log) => log.id !== event.log.id), event.log] }
+          : item)));
       } else if (event.type === 'error') {
         setError(event.error);
         // 模型侧失败（比如余额不足）时别再挂「这一轮还在进行中」。
@@ -2266,6 +2270,34 @@ export function AgentFloatingPanel({
                       </table>
                     </details>
                   ) : null}
+                  {message.role === 'assistant' && (() => {
+                    const labels: Record<string, string> = { draft: '创作稿', anchors: '锚点集', storyboard: '分镜表', index: '分镜索引' };
+                    const cards = (message.toolLogs || [])
+                      .filter((log) => log.state === 'done' && /已写入\s+[a-z]+\.md/.test(log.label))
+                      .map((log) => {
+                        const match = /已写入\s+([a-z]+)\.md(?:（(\d+) 字）)?/.exec(log.label);
+                        const kind = match?.[1] || 'draft';
+                        return { path: `${kind}.md`, label: labels[kind] || `${kind}.md`, chars: match?.[2] || '' };
+                      });
+                    if (!cards.length) return null;
+                    return (
+                      <div className="canvas-agent-inline-artifacts">
+                        <div className="canvas-agent-inline-artifacts-title">创作文本已保存</div>
+                        {cards.map((card) => (
+                          <button
+                            key={card.path}
+                            type="button"
+                            className="canvas-agent-inline-artifact"
+                            onClick={() => { setArtifactPath(card.path); setArtifactsOpen(true); }}
+                          >
+                            <FileText aria-hidden="true" />
+                            <span>{card.label} · {card.path}</span>
+                            {card.chars ? <small>{card.chars} 字</small> : null}
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
                   {message.role === 'assistant' && message.thinking ? (
                     <ThinkingFold text={message.thinking}>
                       <AssistantMarkdown text={replaceNodeTokens(message.thinking, getCanvasSnapshot().nodes)} />

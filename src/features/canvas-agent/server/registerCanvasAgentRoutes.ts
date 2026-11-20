@@ -2729,9 +2729,12 @@ export function registerCanvasAgentRoutes(
       const MAX_WRITE_ROUNDS = 4;
       const safeCompleteSteps = new Set<TaskStep>(['draft', 'anchors', 'storyboard']);
       const taskStepLabel = (step: TaskStep) => TASK_STEPS.find((item) => item.step === step)?.label || step;
-      const writeNextInstruction = (kind: TaskArtifactKind) => kind === 'anchors'
-        ? '下一步必须先 create_canvas_nodes 建真实锚点节点，不要先 complete_task_step(\'anchors\')；建完后把真实节点 id 写回 anchors.md，再完成。'
-        : `如果该产物已完成，立刻调用 complete_task_step('${kind}')；不要用纯文本停在这里。`;
+      const writeNextInstruction = (kind: TaskArtifactKind) => {
+        const currentStep = (conversation ? readTaskState(conversation.id)?.current : taskForTurn?.current) || 'draft';
+        if (kind === 'anchors') return '下一步必须先 create_canvas_nodes 建真实锚点节点，不要先 complete_task_step(\'anchors\')；建完后把真实节点 id 写回 anchors.md，再完成。';
+        if (kind === 'index') return `index.md 已写入；当前任务步骤是「${taskStepLabel(currentStep)}」。如需完成当前步骤，调用 complete_task_step('${currentStep}')；不要用纯文本停在这里。`;
+        return `如果该产物已完成，立刻调用 complete_task_step('${currentStep}')；不要用纯文本停在这里。`;
+      };
       const readCanvasNodes = (): CanvasNodeLike[] => {
         if (!conversation) throw new Error('没有会话，无法校验画布节点。');
         try {
@@ -3292,6 +3295,7 @@ export function registerCanvasAgentRoutes(
                 appendContent,
                 appendMode,
               );
+              lastSafeAction = kind;
               if (args.cursor_last_line !== undefined || args.cursor_registered !== undefined) {
                 setTaskCursor(conversation.id, {
                   lastLine: String(args.cursor_last_line || ''),
@@ -4580,7 +4584,20 @@ export function registerCanvasAgentRoutes(
         persistedText = batchNotice;
         streamText(res, persistedText);
       } else if (taskNotice && !actions.length && !asks.length) {
-        persistedText = taskNotice;
+        const savedMatch = /已写入\s+([a-z]+)\.md/.exec(taskNotice);
+        persistedText = savedMatch
+          ? `已保存 ${savedMatch[1]}.md。需要继续下一步时，直接回复「继续」。`
+          : '已保存当前进度。需要继续下一步时，直接回复「继续」。';
+        if (usedToolCalls < MAX_TURN_TOOL_CALLS && !terminalToolSeen) {
+          try {
+            const followUp = await callTurnModel(model, [
+              ...messages,
+              { role: 'user', content: '请用一句干净的人话向用户总结本轮进度，并说明下一步；不要输出任何工具名、函数名或内部指令。' },
+            ], false, controller.signal);
+            const followText = extractTextLlmMessageContent(model, followUp).trim();
+            if (followText) persistedText = followText;
+          } catch { /* 保持干净兜底 */ }
+        }
         streamText(res, persistedText);
       } else if (shortYesBlocked) {
         persistedText = runCardPending

@@ -184,6 +184,7 @@ export type AgentChatMessage = {
   asks?: AskCard[];
   /** 模型的思考过程（取不到就没有）。 */
   thinking?: string;
+  toolLogs?: AgentToolLog[];
 };
 
 export type AgentToolLog = {
