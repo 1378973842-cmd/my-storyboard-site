@@ -18,6 +18,7 @@ import {
   Check,
   ChevronDown,
   Copy,
+  FileText,
   Hand,
   Film,
   Image as ImageIcon,
@@ -605,6 +606,9 @@ export function AgentFloatingPanel({
   const [playbookId, setPlaybookId] = useState('');
   playbookIdRef.current = playbookId;
   const [messages, setMessages] = useState<ChatTurn[]>([]);
+  const [artifactFiles, setArtifactFiles] = useState<Array<{ path: string; name: string; label: string; updatedAt: number; size: number; content: string }>>([]);
+  const [artifactsOpen, setArtifactsOpen] = useState(false);
+  const [artifactPath, setArtifactPath] = useState('');
   const [proposals, setProposals] = useState<ActionProposal[]>([]);
   const proposalsRef = useRef<ActionProposal[]>([]);
   const writeQueueRef = useRef<Set<string>>(new Set());
@@ -1159,6 +1163,26 @@ export function AgentFloatingPanel({
     void applyRef.current(proposal);
   }, [discardProposal, jobIdOfProposal, localRunCards]);
 
+  const refreshArtifacts = useCallback(async () => {
+    if (!conversationId) {
+      setArtifactFiles([]);
+      return;
+    }
+    try {
+      const response = await fetch(`/api/canvas-agent/conversations/${encodeURIComponent(conversationId)}/artifacts`, {
+        credentials: 'same-origin',
+      });
+      const data = await response.json() as { files?: typeof artifactFiles };
+      setArtifactFiles(Array.isArray(data.files) ? data.files : []);
+    } catch {
+      setArtifactFiles([]);
+    }
+  }, [conversationId]);
+
+  useEffect(() => {
+    if (artifactsOpen) void refreshArtifacts();
+  }, [artifactsOpen, conversationId, refreshArtifacts]);
+
   const finishTurn = useCallback((assistantId: string) => {
     const elapsedMs = Math.max(0, Date.now() - startedAt.current);
     setMessages((items) =>
@@ -1208,6 +1232,8 @@ export function AgentFloatingPanel({
           nodes: event.nodes,
           connections: event.connections,
         });
+      } else if (event.type === 'artifacts_updated') {
+        void refreshArtifacts();
       } else if (event.type === 'proposal') {
         if (jobIdRef.current) proposalJobRef.current.set(event.proposal.id, jobIdRef.current);
         replaceProposals((items) => [...items, { ...event.proposal, messageId: assistantId }]);
@@ -2080,6 +2106,19 @@ export function AgentFloatingPanel({
               <div className="canvas-agent-header-actions">
                 <button
                   type="button"
+                  className="canvas-agent-artifacts-toggle"
+                  aria-label="创作文本"
+                  title="创作文本（只读账本）"
+                  onClick={() => {
+                    setArtifactsOpen(true);
+                    setArtifactPath((current) => current || artifactFiles[0]?.path || '');
+                  }}
+                >
+                  <FileText aria-hidden="true" />
+                  <span>创作文本{artifactFiles.length ? ` (${artifactFiles.length})` : ''}</span>
+                </button>
+                <button
+                  type="button"
                   className="canvas-agent-dock-toggle"
                   aria-label={floating ? '停靠在右侧' : '切换为浮窗'}
                   title={floating ? '停靠在右侧' : '切换为浮窗'}
@@ -2769,6 +2808,56 @@ export function AgentFloatingPanel({
                 </div>
               ) : null}
             </footer>
+            {artifactsOpen ? (() => {
+              const selected = artifactFiles.find((file) => file.path === artifactPath) || artifactFiles[0];
+              return (
+                <div className="canvas-agent-artifacts-drawer" role="dialog" aria-label="创作文本">
+                  <div className="canvas-agent-artifacts-head">
+                    <div>
+                      <strong>创作文本</strong>
+                      <small>只读账本 · 如需修改内容，请直接在对话中告知 Agent</small>
+                    </div>
+                    <div className="canvas-agent-artifacts-actions">
+                      <button
+                        type="button"
+                        onClick={() => { if (selected) void navigator.clipboard?.writeText(selected.content); }}
+                        title="复制全文"
+                      >
+                        <Copy aria-hidden="true" />
+                        复制全文
+                      </button>
+                      <button type="button" aria-label="关闭创作文本" onClick={() => setArtifactsOpen(false)}>
+                        <X aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                  {artifactFiles.length ? (
+                    <div className="canvas-agent-artifacts-body">
+                      <nav className="canvas-agent-artifacts-nav">
+                        {artifactFiles.map((file) => (
+                          <button
+                            key={file.path}
+                            type="button"
+                            className={file.path === (selected?.path || '') ? 'is-active' : ''}
+                            onClick={() => setArtifactPath(file.path)}
+                          >
+                            <span>{file.label}</span>
+                            <small>{new Date(file.updatedAt).toLocaleString('zh-CN')}</small>
+                          </button>
+                        ))}
+                      </nav>
+                      <article className="canvas-agent-artifacts-content">
+                        <AssistantMarkdown text={selected?.content || ''} />
+                      </article>
+                    </div>
+                  ) : (
+                    <div className="canvas-agent-artifacts-empty">
+                      当前会话尚未生成创作账本，进入制作流程后将自动记录。
+                    </div>
+                  )}
+                </div>
+              );
+            })() : null}
           </motion.aside>
         ) : (
           <motion.button

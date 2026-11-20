@@ -346,6 +346,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
           kind: { type: 'string', enum: ['draft', 'index', 'anchors', 'storyboard'] },
           content: { type: 'string' },
           append: { type: 'boolean' },
+          mode: { type: 'string', enum: ['overwrite', 'append'] },
           cursor_last_line: { type: 'string' },
           cursor_registered: { type: 'number' },
         },

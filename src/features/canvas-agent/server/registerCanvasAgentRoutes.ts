@@ -30,7 +30,7 @@ import { actionReasonText, interpretCanvasProposalText, listedNodeIds, listedRec
 import { operatingPrompt, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { parseEffectedNodes, parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
-import { completeTaskStep, ensureTask, nextActionForStep, readTaskArtifact, readTaskArtifactSlice, readTaskState, reopenTaskStep, restoreTaskStateFromBackup, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskStep } from './taskLedger.js';
+import { completeTaskStep, ensureTask, listTaskArtifacts, nextActionForStep, readTaskArtifact, readTaskArtifactSlice, readTaskState, reopenTaskStep, restoreTaskStateFromBackup, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskStep } from './taskLedger.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
 import { deriveStoryboardFromDraft } from '../core/storyboardDerive.js';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from '../core/knowledgeContext.js';
@@ -765,6 +765,19 @@ export function registerCanvasAgentRoutes(
       return res.json({
         conversations: listCanvasAgentConversations(db, req.authUser?.id || '', canvasId),
       });
+    });
+    app.get('/api/canvas-agent/conversations/:conversationId/artifacts', ...protectedRoute, (req, res) => {
+      const conversationId = String(req.params.conversationId || '').trim();
+      if (!/^[a-zA-Z0-9_-]{6,80}$/.test(conversationId) || conversationId.includes('..')) {
+        return res.status(400).json({ ok: false, error: '会话 id 不合法' });
+      }
+      const conversation = getOwnedCanvasAgentConversation(db, req.authUser?.id || '', conversationId);
+      if (!conversation) return res.status(404).json({ ok: false, error: 'Agent 会话不存在' });
+      try {
+        return res.json({ ok: true, files: listTaskArtifacts(conversation.id) });
+      } catch (error) {
+        return res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+      }
     });
     app.post('/api/canvas-agent/conversations', ...protectedRoute, (req, res) => {
       const canvasId = String(req.body?.canvas_id || '').trim().slice(0, 120);
@@ -3245,11 +3258,16 @@ export function registerCanvasAgentRoutes(
               if (kind === 'anchors' && !declaredNodeIds(String(args.content || '')).length) {
                 throw new Error('anchors.md 没有真实节点 id：先 create_canvas_nodes 建锚点节点，再把真实 id 写进 anchors.md。');
               }
+              const appendMode = args.mode === 'append' || Boolean(args.append);
+              const rawContent = String(args.content || '');
+              const appendContent = appendMode && readTaskArtifact(conversation.id, kind).trim()
+                ? `\n\n## 修订记录 v${new Date().toISOString().slice(0, 10)} · ${new Date().toISOString().slice(11, 16)}\n\n触发原因：用户在对话中要求修订。\n\n${rawContent}`
+                : rawContent;
               const written = writeTaskArtifact(
                 conversation.id,
                 kind,
-                String(args.content || ''),
-                Boolean(args.append),
+                appendContent,
+                appendMode,
               );
               if (args.cursor_last_line !== undefined || args.cursor_registered !== undefined) {
                 setTaskCursor(conversation.id, {
@@ -3259,6 +3277,7 @@ export function registerCanvasAgentRoutes(
               }
               label = `文件账本：已写入 ${kind}.md（${written.chars} 字）`;
               taskNotice = `已写入 ${kind}.md（${written.chars} 字）。当前位置：${stepLabel(written.state.current)}。${writeNextInstruction(kind)}`;
+              sendEvent(res, { type: 'artifacts_updated', conversationId: conversation.id });
             } else if (call.function.name === 'read_task_artifact' || call.function.name === 'read_skill_file') {
               // 读回和写/推进同批时，不把整轮打死：先执行写/推进，读回留到下一批。
               // 读回循环已经把纯读批次读完；这里跳过的只是同批里多出来的读。

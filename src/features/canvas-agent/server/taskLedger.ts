@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync, copyFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync, copyFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { checkStoryboardAgainstDraft } from '../core/planCheck.js';
 
@@ -277,6 +277,49 @@ export function readTaskArtifact(
   } catch (error) {
     throw new Error(`读取 ${ARTIFACT_FILES[kind]} 失败：${file} 无法读取（${error instanceof Error ? error.message : String(error)}）。`);
   }
+}
+
+export type TaskArtifactFile = {
+  path: string;
+  name: string;
+  label: string;
+  updatedAt: number;
+  size: number;
+  content: string;
+};
+
+export function listTaskArtifacts(conversationId: string): TaskArtifactFile[] {
+  const dir = taskDir(conversationId);
+  if (!existsSync(dir)) return [];
+  const labels: Record<string, string> = {
+    'draft.md': '创作稿',
+    'anchors.md': '锚点集',
+    'storyboard.md': '分镜表',
+    'index.md': '分镜索引',
+  };
+  const files: TaskArtifactFile[] = [];
+  const walk = (current: string, relative: string) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const rel = relative ? `${relative}/${entry.name}` : entry.name;
+      const abs = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(abs, rel);
+        continue;
+      }
+      if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue;
+      const stat = statSync(abs);
+      files.push({
+        path: rel,
+        name: entry.name,
+        label: labels[rel] || rel,
+        updatedAt: stat.mtimeMs,
+        size: stat.size,
+        content: readFileSync(abs, 'utf8'),
+      });
+    }
+  };
+  walk(dir, '');
+  return files.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export type TaskArtifactSlice = {
