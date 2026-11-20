@@ -40,7 +40,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { isInfiniteCanvasEditorOpen, flushCanvasAgentSave, withCanvasAgentNode, applyServerCanvasMutation } from '../../../lib/infiniteCanvas/canvasEngine.js';
+import { isInfiniteCanvasEditorOpen, flushCanvasAgentSave, withCanvasAgentNode, applyServerCanvasMutation, setHideDeprecatedNodes } from '../../../lib/infiniteCanvas/canvasEngine.js';
 import { CANVAS_GENERATOR_TYPES, batchApplyChanges, getCanvasSnapshot, nodeLabelsFor } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
 import { referenceClampLabels, mentionTitleToStore, referenceCapsuleLabel } from '../core/referencePrompt';
@@ -609,6 +609,8 @@ export function AgentFloatingPanel({
   const [artifactFiles, setArtifactFiles] = useState<Array<{ path: string; name: string; label: string; updatedAt: number; size: number; content: string }>>([]);
   const [artifactsOpen, setArtifactsOpen] = useState(false);
   const [artifactPath, setArtifactPath] = useState('');
+  const [hideDeprecated, setHideDeprecated] = useState(false);
+  const [deprecatedCount, setDeprecatedCount] = useState(0);
   const [proposals, setProposals] = useState<ActionProposal[]>([]);
   const proposalsRef = useRef<ActionProposal[]>([]);
   const writeQueueRef = useRef<Set<string>>(new Set());
@@ -2104,6 +2106,21 @@ export function AgentFloatingPanel({
                 </div>
               ) : null}
               <div className="canvas-agent-header-actions">
+                <button
+                  type="button"
+                  className={`canvas-agent-artifacts-toggle${hideDeprecated ? ' is-active' : ''}`}
+                  aria-label="隐藏已废弃节点"
+                  title="隐藏已废弃节点（纯视图过滤，不删除数据）"
+                  onClick={() => {
+                    const next = !hideDeprecated;
+                    const count = setHideDeprecatedNodes(next);
+                    setHideDeprecated(next);
+                    setDeprecatedCount(count);
+                  }}
+                >
+                  <FileText aria-hidden="true" />
+                  <span>{hideDeprecated ? `已隐藏废弃 (${deprecatedCount})` : '隐藏已废弃'}</span>
+                </button>
                 <button
                   type="button"
                   className="canvas-agent-artifacts-toggle"

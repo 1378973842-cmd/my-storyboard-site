@@ -37482,6 +37482,31 @@ if (typeof window !== 'undefined') bindCanvasAgentAssetCache();
  * Canvas Agent 写桥：一个 proposal 只留一个 undo 快照，失败则整批回滚。
  * feature 层不得越过 canvasFacade 直接调用。
  */
+export function setHideDeprecatedNodes(hidden){
+    const replaced = new Set();
+    for(const node of nodes){
+        for(const key of ['replacesNodeId', 'agentReplaces', 'replacedNodeId']){
+            const value = String(node?.[key] || '').trim();
+            if(value) replaced.add(value);
+        }
+    }
+    const deprecated = new Set(nodes.filter(node => (
+        node.agentDeprecated === true
+        || node.agentLifecycle === 'discarded'
+        || node.deprecated === true
+        || replaced.has(node.id)
+    )).map(node => String(node.id)));
+    nodesEl?.querySelectorAll('.node[data-id]').forEach(el => {
+        el.style.display = hidden && deprecated.has(el.dataset.id) ? 'none' : '';
+    });
+    linksEl?.querySelectorAll('path[data-connection-id]').forEach(path => {
+        const connection = connections.find(item => item.id === path.dataset.connectionId);
+        const shouldHide = hidden && connection && (deprecated.has(String(connection.from)) || deprecated.has(String(connection.to)));
+        path.style.display = shouldHide ? 'none' : '';
+    });
+    return deprecated.size;
+}
+
 /** 服务端已直写节点/连线：按真实 nodeId 增量合入本地画布，不再重写 ID。 */
 export function applyServerCanvasMutation(mutation = {}){
     const incomingNodes = Array.isArray(mutation.nodes) ? mutation.nodes : [];

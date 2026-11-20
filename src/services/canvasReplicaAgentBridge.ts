@@ -226,12 +226,12 @@ const GEMINI_VISION_JPEG_QUALITY = Math.min(
 
 /** 缩小并转 JPEG，避免 Comfly/Gemini 因 1.6MB+ PNG base64 或拉取大图超时 */
 /** 缩小并转 JPEG，避免 Comfly/Gemini 因 1.6MB+ PNG base64 或拉取大图超时 */
-export async function compressImageForGeminiVision(input: Buffer): Promise<Buffer> {
+export async function compressImageForGeminiVision(input: Buffer, maxEdge = 1024): Promise<Buffer> {
   return sharp(input)
     .rotate()
     .resize({
-      width: GEMINI_VISION_MAX_EDGE,
-      height: GEMINI_VISION_MAX_EDGE,
+      width: Math.max(256, Number(maxEdge) || 1024),
+      height: Math.max(256, Number(maxEdge) || 1024),
       fit: "inside",
       withoutEnlargement: true,
     })

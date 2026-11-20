@@ -609,7 +609,7 @@ function streamText(
   chunks.forEach((chunk) => sendEvent(res, { type: 'delta', text: chunk }));
 }
 
-async function compressedVisionUrls(root: string, listed: unknown): Promise<string[]> {
+async function compressedVisionUrls(root: string, listed: unknown, maxEdge = 1024): Promise<string[]> {
   if (!root || !Array.isArray(listed)) return [];
   const out: string[] = [];
   const cache = visionCompressedCache;
@@ -617,13 +617,14 @@ async function compressedVisionUrls(root: string, listed: unknown): Promise<stri
     if (out.length >= VISION_IMAGE_CAP) break;
     const url = String(item || '').trim();
     if (!url || url.startsWith('blob:')) continue;
-    const cached = cache.get(url);
+    const cacheKey = `${url}#${maxEdge}`;
+    const cached = cache.get(cacheKey);
     if (cached) { out.push(cached); continue; }
     try {
       const raw = await readImageBufferForGemini(root, url);
-      const jpeg = await compressImageForGeminiVision(raw);
+      const jpeg = await compressImageForGeminiVision(raw, maxEdge);
       const dataUrl = `data:image/jpeg;base64,${jpeg.toString('base64')}`;
-      cache.set(url, dataUrl);
+      cache.set(cacheKey, dataUrl);
       if (cache.size > 32) cache.delete(cache.keys().next().value as string);
       out.push(dataUrl);
       console.log('[canvas-agent] vision image', {
@@ -2482,7 +2483,8 @@ export function registerCanvasAgentRoutes(
       } catch { /* 读画布失败时保留原有 visionImages */ }
     }
     const imageDataUrls = await compressedVisionUrls(visionRoot, visionInputs);
-    const historyForPrompt = isStoryboardRunsStage
+    const compactThreshold = Math.max(4, Number(process.env.CANVAS_AGENT_COMPACT_THRESHOLD) || 20);
+    let historyForPrompt = isStoryboardRunsStage
       ? history.map((message) => {
         const content = typeof (message as { content?: unknown }).content === 'string'
           ? String((message as { content: string }).content)
@@ -2490,6 +2492,23 @@ export function registerCanvasAgentRoutes(
         return { ...message, content: content.slice(0, 1500) };
       })
       : history;
+    let compactSummaryText = '';
+    if (history.length > compactThreshold) {
+      const older = history.slice(0, Math.max(0, history.length - 12));
+      const recent = history.slice(Math.max(0, history.length - 12));
+      const compactLine = (message: Record<string, unknown>) => {
+        const raw = typeof message.content === 'string' ? message.content : JSON.stringify(message.content || '');
+        const withoutImages = raw
+          .replace(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/g, '[图片已省略]')
+          .replace(/https?:\/\/[^\s"')\]]+/g, '[链接]')
+          .replace(/\s+/g, ' ')
+          .slice(0, 300);
+        const ids = [...raw.matchAll(/\b(?:gen|vid|img|prompt)_[A-Za-z0-9_]+/g)].map((match) => match[0]);
+        return `${String(message.role || 'user')}: ${withoutImages}${ids.length ? ` [nodeIds: ${[...new Set(ids)].slice(0, 8).join(', ')}]` : ''}`;
+      };
+      compactSummaryText = older.map(compactLine).join('\n');
+      historyForPrompt = recent;
+    }
     const stageRuleForPrompt = isStoryboardRunsStage
       ? '\n\n[stage_rule] 直接基于附图做六维质检；合格则输出 <video_prompt> 并创建 video；不合格只重建问题锚点。'
       : stageRule;
@@ -2497,7 +2516,7 @@ export function registerCanvasAgentRoutes(
     const taskStateForPrompt = taskStatePrompt(taskForTurn).slice(0, 5000);
     // 旧入口保留可检索签名：operatingPrompt(turnMessage, playbookText)；实际 Skill 以 active_user_skill 区块注入。
     const staticSystemPrefix = `${SYSTEM_PROMPT}\n${operatingPrompt(turnMessage, '')}${activePlaybookText ? `\n\n<active_user_skill id="${effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${activePlaybookText}\n</active_user_skill>` : ''}`;
-    const dynamicSystemSuffix = `${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${stageText}${turnStateText}${stageAnchor}${stageRuleForPrompt}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStateForPrompt}${currentVideoContext}${isVideoPromptEditTurn ? '\n\n[video_edit_rule] 直接基于 [current_video_node] 原地改词。完整四层视频提示词只写在正文 <video_prompt>...</video_prompt> 中；工具 JSON 的 patch.prompt 填 "__FROM_VIDEO_PROMPT_TAG__"；只允许 update_node_config / trigger_skill_execution，不要读账本或看图。聊天正文的分镜摘要表严格只用 4 列：| 镜号 | 时长 | 核心画面与运镜 | 冲击帧 |；7/8 列完整字段只写 storyboard.md。' : ''}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${contextForPrompt}`;
+    const dynamicSystemSuffix = `${compactSummaryText ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值。真值优先级：账本文件（anchors.md / storyboard.md） > task > 摘要。如需确认节点状态、引用关系或参数，必须先回读 task 与账本文件，不得凭摘要猜测。\n[compact_summary]\n${compactSummaryText}` : ''}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${stageText}${turnStateText}${stageAnchor}${stageRuleForPrompt}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStateForPrompt}${currentVideoContext}${isVideoPromptEditTurn ? '\n\n[video_edit_rule] 直接基于 [current_video_node] 原地改词。完整四层视频提示词只写在正文 <video_prompt>...</video_prompt> 中；工具 JSON 的 patch.prompt 填 "__FROM_VIDEO_PROMPT_TAG__"；只允许 update_node_config / trigger_skill_execution，不要读账本或看图。聊天正文的分镜摘要表严格只用 4 列：| 镜号 | 时长 | 核心画面与运镜 | 冲击帧 |；7/8 列完整字段只写 storyboard.md。' : ''}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${contextForPrompt}`;
     const isAnthropicModel = String(model).trim().toLowerCase().startsWith('anthropic/');
     const systemMessages: Array<Record<string, unknown>> = isAnthropicModel
       ? [
@@ -3024,7 +3043,11 @@ export function registerCanvasAgentRoutes(
             function: { name: call.function.name, arguments: call.function.arguments },
           })),
         };
-        const extraVision = await compressedVisionUrls(visionRoot, visionInputs.slice(-3));
+        const extraVision = await compressedVisionUrls(
+          visionRoot,
+          visionInputs.slice(-3),
+          probeCalls.some((call) => call.function.name === 'view_image' && safeArgs(call).detail === 'high') ? 1536 : 1024,
+        );
         const visionFollowup = extraVision.length
           ? [{ role: 'user', content: userContentWithImages('补充画布感知图片，请直接观察像素。', extraVision) }]
           : [];
@@ -3417,31 +3440,36 @@ export function registerCanvasAgentRoutes(
             }
             const sourceNode = liveNodes.find((node) => String(node.url || node.previewUrl || '') === sourcePath)
               || liveNodes.find((node) => String(node.id || '').length > 0);
-            const realId = `${nodeType === 'video' ? 'vid' : 'img'}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
-            const node: Record<string, unknown> = {
+            const reuseNodeId = String(args.reuseNodeId || '');
+            const reuseNode = liveNodes.find((node) => String(node.id || '') === reuseNodeId);
+            const realId = reuseNode ? reuseNodeId : `${nodeType === 'video' ? 'vid' : 'img'}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
+            const node: Record<string, unknown> = reuseNode || {
               id: realId,
               type: nodeType,
               title,
               x: sourceNode ? Number(sourceNode.x || 0) + Number(sourceNode.w || 260) + 80 : 320,
               y: sourceNode ? Number(sourceNode.y || 0) : 220,
               w: nodeType === 'video' ? 360 : 260,
-              ...(nodeType === 'video' ? {
-                url: result.videoUrl,
-                previewRoundUrls: [result.videoUrl],
-                duration: result.durationSec,
-                model: 'ffmpeg',
-              } : {
-                url: result.imageUrl,
-                previewRoundUrls: [result.imageUrl],
-              }),
             };
+            Object.assign(node, nodeType === 'video' ? {
+              type: 'video',
+              url: result.videoUrl,
+              previewRoundUrls: [result.videoUrl],
+              duration: result.durationSec,
+              model: 'ffmpeg',
+              runStatus: 'done',
+            } : {
+              type: 'image',
+              url: result.imageUrl,
+              previewRoundUrls: [result.imageUrl],
+            });
             saveCanvas(conversation.canvas_id, {
-              nodes: [...liveNodes, node],
+              nodes: reuseNode ? liveNodes : [...liveNodes, node],
               connections: Array.isArray(liveDoc.connections) ? liveDoc.connections : [],
               allow_empty_nodes: true,
             }, { userId: req.authUser?.id || '' });
             sendEvent(res, { type: 'canvas_mutated', nodes: [node], connections: (Array.isArray(liveDoc.connections) ? liveDoc.connections : []) as Array<Record<string, unknown>> });
-            const content = JSON.stringify({ ok: true, applied: true, nodeId: realId, ...result });
+            const content = JSON.stringify({ ok: true, applied: true, reused: Boolean(reuseNode), nodeId: realId, ...result });
             const log = {
               id: `post-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               name: call.function.name,

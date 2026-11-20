@@ -260,6 +260,7 @@ export const postProductionTools = [
               required: ['sourceVideoPath'],
             },
           },
+          reuseNodeId: { type: 'string', description: 'Existing video node id to update in place instead of creating a new node' },
           audioList: {
             type: 'array',
             items: {

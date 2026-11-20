@@ -89,6 +89,7 @@ export function applyCanvasAgentActions(
   createdNodeIds: string[];
   idMap: Record<string, string>;
 };
+export function setHideDeprecatedNodes(hidden: boolean): number;
 export function applyServerCanvasMutation(mutation: {
   nodes?: Array<Record<string, unknown>>;
   connections?: Array<Record<string, unknown>>;

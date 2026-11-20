@@ -138,8 +138,15 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'view_image',
-      description: '查看图片/生成器节点的产物，并把图片加入多模态视觉上下文。',
-      parameters: { type: 'object', properties: { nodeIds: { type: 'array', items: { type: 'string' } } }, required: ['nodeIds'] },
+      description: '查看 1~6 个图片/生成器节点的产物，并把图片加入多模态视觉上下文。detail=high 用于文字/手部/面部细节。',
+      parameters: {
+        type: 'object',
+        properties: {
+          nodeIds: { type: 'array', items: { type: 'string' } },
+          detail: { type: 'string', enum: ['normal', 'high'] },
+        },
+        required: ['nodeIds'],
+      },
     },
   },
   {
@@ -203,7 +210,7 @@ export function executeInspectionTool(
 ): string {
   let args: Record<string, unknown> = {};
   try { args = JSON.parse(call.function.arguments || '{}'); } catch { /* ignore */ }
-  const nodeIds = Array.isArray(args.nodeIds) ? args.nodeIds.map(String) : [];
+  const nodeIds = Array.isArray(args.nodeIds) ? args.nodeIds.map(String).slice(0, 6) : [];
   const selected = nodeIds.length ? canvasNodes.filter((n) => nodeIds.includes(String(n.id || ''))) : canvasNodes;
   const summary = selected.map((n) => ({
     id: n.id, type: n.type, title: n.title, model: n.model, duration: n.duration,
