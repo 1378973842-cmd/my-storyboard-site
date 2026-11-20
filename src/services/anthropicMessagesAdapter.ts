@@ -149,6 +149,7 @@ function mapStopReason(reason: unknown): string {
   const value = String(reason || '');
   if (value === 'tool_use') return 'tool_calls';
   if (value === 'max_tokens') return 'length';
+  if (value === 'refusal') return 'refusal';
   return 'stop';
 }
 

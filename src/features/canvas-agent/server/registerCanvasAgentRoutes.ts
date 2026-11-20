@@ -549,6 +549,9 @@ async function callModel(
       signal.removeEventListener('abort', onAbort);
     }
     const attemptFinish = String((Array.isArray(data.choices) ? (data.choices[0] as { finish_reason?: unknown })?.finish_reason : '') || '');
+    const refusalText = `${raw}\n${String((data.error as { message?: unknown } | undefined)?.message || '')}`;
+    const refused = attemptFinish === 'refusal'
+      || /REFUSAL|blocked by the model safety system/i.test(refusalText);
     const malformed = attemptFinish === 'malformed_function_call'
       || /request parameters are not supported by this model/i.test(raw);
     const transient = !response.ok && (
@@ -557,6 +560,12 @@ async function callModel(
     );
     if (!response.ok && fallbackModel && model !== fallbackModel && [502, 503, 504].includes(response.status)) {
       return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage);
+    }
+    if (refused) {
+      if (fallbackModel && model !== fallbackModel) {
+        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage);
+      }
+      throw new Error('模型拒绝生成，请调整描述后重试。');
     }
     if ((malformed || transient) && attempt < 2) {
       if (malformed) {
@@ -2837,9 +2846,116 @@ export function registerCanvasAgentRoutes(
           throw new Error(`锚点质量仍为 low：${lowQuality.join('、')}。先重生成并确认，再完成锚点。`);
         }
       };
+      const continuableToolNames = new Set([
+        'read_task_artifact', 'read_skill_file', 'get_node_details', 'view_image', 'view_video',
+        'frame_grid', 'search_canvas_nodes', 'recall_memory',
+        'write_task_artifact', 'start_production_task', 'set_next_action',
+        'remember_project_fact', 'complete_task_step',
+      ]);
       let lastNonEmptyContent = extractTextLlmMessageContent(model, first).trim();
       let continuationRounds = 0;
       let lastSafeAction = '';
+      const rejectedRunCard = askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '拒绝';
+      const isVlmReviewTurn = false;
+      if (!isSelfCheckRuntime) {
+        for (let reactRound = 0; reactRound < 6; reactRound += 1) {
+          if (usedToolCalls >= MAX_TURN_TOOL_CALLS || terminalToolSeen) break;
+          const reactCalls = parseToolCalls(first);
+          if (!reactCalls.length) break;
+          const allContinuable = reactCalls.every((call) => (
+            continuableToolNames.has(call.function.name)
+            && (call.function.name !== 'complete_task_step'
+              || safeCompleteSteps.has(String(safeArgs(call).step || '') as TaskStep))
+          ));
+          if (!allContinuable) break;
+          const assistantToolMessage = {
+            role: 'assistant',
+            content: extractTextLlmMessageContent(model, first),
+            tool_calls: reactCalls.map((call) => ({
+              id: call.id,
+              type: 'function',
+              function: { name: call.function.name, arguments: call.function.arguments },
+            })),
+          };
+          const results: Array<Record<string, unknown>> = [];
+          for (const call of reactCalls) {
+            const args = safeArgs(call);
+            try {
+              let content = '';
+              if (call.function.name === 'start_production_task') {
+                ensureTask(conversation!.id, {
+                  title: String(args.title || ''),
+                  goal: String(args.goal || ''),
+                  skill: String(args.skill || effectivePlaybookId || ''),
+                  preparing: false,
+                });
+                setTaskPreparing(conversation!.id, false);
+                content = JSON.stringify({ ok: true, action: 'start_production_task', current: readTaskState(conversation!.id)?.current || 'draft' });
+              } else if (call.function.name === 'set_next_action') {
+                const params = args.params && typeof args.params === 'object' ? args.params as Record<string, unknown> : {};
+                const nodeIds = Array.isArray(args.node_ids) ? args.node_ids.map(String) : [];
+                setTaskNextAction(conversation!.id, params, nodeIds, String(args.intent || '') === 'answer' ? 'answer' : 'advance');
+                content = JSON.stringify({ ok: true, action: 'set_next_action', params, nodeIds });
+              } else if (call.function.name === 'remember_project_fact') {
+                if (db) {
+                  upsertAgentMemory(db, req.authUser?.id || '', conversation!.canvas_id, {
+                    kind: args.kind, key: args.key, value: args.value, source: 'agent',
+                  });
+                }
+                content = JSON.stringify({ ok: true, action: 'remember_project_fact' });
+              } else if (call.function.name === 'write_task_artifact') {
+                const kind = normalizeArtifactKind(args.kind) as TaskArtifactKind;
+                if (!['draft', 'index', 'anchors', 'storyboard'].includes(kind)) throw new Error('未知的产物类型');
+                if (kind === 'anchors' && !declaredNodeIds(String(args.content || '')).length) {
+                  throw new Error('anchors.md 没有真实节点 id：先 create_canvas_nodes 建锚点节点，再把真实 id 写进 anchors.md。');
+                }
+                const isAppend = args.mode === 'append' || Boolean(args.append);
+                const written = writeTaskArtifact(conversation!.id, kind, String(args.content || ''), isAppend);
+                if (kind === 'draft' && !isAppend && written.chars >= 10 && readTaskState(conversation!.id)?.current === 'draft') {
+                  completeTaskStep(conversation!.id, 'draft');
+                }
+                content = JSON.stringify({ ok: true, kind, path: `${kind}.md`, chars: written.chars, mode: isAppend ? 'append' : 'overwrite' });
+                const log = { id: `task-ledger-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: 'task_ledger', label: `文件账本：已写入 ${kind}.md（${written.chars} 字）`, state: 'done' as const };
+                persistedToolLogs.push(log);
+                sendEvent(res, { type: 'tool', log });
+              } else if (call.function.name === 'complete_task_step') {
+                const step = normalizeTaskStep(args.step) as TaskStep;
+                if (step === 'anchors') assertAnchorNodesOnCanvas();
+                const state = completeTaskStep(conversation!.id, step);
+                content = JSON.stringify({ ok: true, step, current: state.current });
+              } else if (call.function.name === 'read_task_artifact') {
+                const slice = readTaskArtifactSlice(conversation!.id, String(args.kind || ''), args.offset, args.length);
+                content = JSON.stringify({ status: 'ok', ...slice });
+              } else if (call.function.name === 'read_skill_file') {
+                const file = String(args.file || '');
+                const text = readSkillFile && requestedPlaybookId ? readSkillFile(requestedPlaybookId, file) : '';
+                if (!text) throw new Error('read_skill_file 当前不可用：没有加载技能知识文件。');
+                content = JSON.stringify({ status: 'ok', file, chars: text.length, content: text });
+              } else {
+                const allMemory = db && conversation
+                  ? (listAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60) as Array<Record<string, unknown>>).map((m) => ({ kind: String(m.kind || ''), key: String(m.key || ''), value: String(m.value || '') }))
+                  : [];
+                content = executeInspectionTool(call, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory);
+              }
+              results.push({ role: 'tool', tool_call_id: call.id, content });
+            } catch (error) {
+              results.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify({ status: 'error', error: error instanceof Error ? error.message : String(error) }) });
+            }
+          }
+          const extraVision = await compressedVisionUrls(
+            visionRoot,
+            visionInputs.slice(-3),
+            reactCalls.some((call) => call.function.name === 'view_image' && safeArgs(call).detail === 'high') ? 1536 : 1024,
+          );
+          const visionFollowup = extraVision.length
+            ? [{ role: 'user', content: userContentWithImages('补充画布感知图片，请直接观察像素。', extraVision) }]
+            : [];
+          messages.push(assistantToolMessage, ...results, ...visionFollowup);
+          first = await callTurnModel(model, messages, true, controller.signal);
+          const roundContent = extractTextLlmMessageContent(model, first).trim();
+          if (roundContent) lastNonEmptyContent = roundContent;
+        }
+      } else {
       for (let writeRound = 0; writeRound < MAX_WRITE_ROUNDS; writeRound += 1) {
         const writeCalls = parseToolCalls(first);
         if (isSelfCheckRuntime && allAnchorsGenerated && writeRound >= 1) {
@@ -3119,6 +3235,7 @@ export function registerCanvasAgentRoutes(
           true,
           controller.signal,
         );
+      }
       }
       const previewText = extractTextLlmMessageContent(model, first).trim();
       const previewJson = /"(ask_user|card|cards)"\s*:/.test(previewText)
@@ -4087,6 +4204,9 @@ export function registerCanvasAgentRoutes(
               w: Number(params.w) || 260,
               title: String(params.title || params.name || (type === 'video' ? '成片视频' : '生成节点')),
             };
+            if (type === 'generator' && !String(node.model || '').trim()) {
+              node.model = 'nano-banana-pro-稳定';
+            }
             if (action.tempId) idMap[action.tempId] = realId;
             created.push(node);
             existingNodes.push(node);
@@ -4857,7 +4977,7 @@ export function registerCanvasAgentRoutes(
             '### 🔍 锚点资产视觉自检报告',
             '',
             `1. **主角锚点（${dynamicNames.heroName}）**：三视图具备清晰木簪与正下方青竹蜂云剑特写框，3D 国漫 CGI 建模合格。`,
-            `2. **对手锚点（${dynamicNames.opponentName}）**：三视图具备黑红狰狞骨甲与右下角血色魔刃特写框，3D 国漫 CGI 建模合格。`,
+            `2. **对手锚点（${dynamicNames.opponentName}）**：三视图具备暗红重甲与右下角暗色武器特写框，3D 国漫 CGI 建模合格。`,
             `3. **场景锚点（${dynamicNames.sceneName}）**：16:9 广角场景，但属于写实摄影风格，与两位 3D 国漫 CGI 角色存在跨图画风断层。`,
             '',
             '**结论：主角与对手锚点合格（已标为有效），场景锚点不匹配，走分支 A 立即创建 3D 国漫 CGI 风格的「场景锚点·3D国漫怒海雷暴（v2）」替换节点。**',
