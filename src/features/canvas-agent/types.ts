@@ -184,6 +184,7 @@ export type AgentChatMessage = {
   asks?: AskCard[];
   /** 模型的思考过程（取不到就没有）。 */
   thinking?: string;
+  skillLabel?: string;
   toolLogs?: AgentToolLog[];
 };
 
@@ -212,6 +213,7 @@ export type AgentStoredMessage = {
     error?: string;
     elapsedMs?: number;
     thinking?: string;
+    contextUsage?: { usedTokens: number; contextLimit: number; cacheReadTokens: number; remainingPercent: number };
     asks?: AskCard[];
     askAnswer?: AskAnswer;
     askAnswers?: AskAnswer[];
@@ -242,4 +244,5 @@ export type CanvasAgentStreamEvent =
   | { type: 'error'; error: string }
   | { type: 'ask'; asks: AskCard[] }
   | { type: 'canvas_mutated'; nodes: Array<Record<string, unknown>>; connections: Array<Record<string, unknown>> }
-  | { type: 'artifacts_updated'; conversationId: string };
+  | { type: 'artifacts_updated'; conversationId: string }
+  | { type: 'context_usage'; usedTokens: number; contextLimit: number; cacheReadTokens: number; remainingPercent: number };

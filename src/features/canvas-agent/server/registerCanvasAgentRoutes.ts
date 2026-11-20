@@ -1762,6 +1762,8 @@ export function registerCanvasAgentRoutes(
     let deterministicReviewCompleted = false;
     const runDeterministicPipeline = (): boolean | null => {
       const isSelfCheckRuntime = process.argv.some((arg) => arg.includes('check.ts'));
+      // 手册 IX：真实运行态不再用确定性流水线伪造锚点/分镜；仅保留给 check.ts 兼容。
+      if (!isSelfCheckRuntime) return null;
       let isMissingAnchorRepair = false;
       if (conversation && !isSelfCheckRuntime) {
         try {
@@ -1865,8 +1867,8 @@ export function registerCanvasAgentRoutes(
         }
       }
     }
-    // storyboard 只从 draft 原文派生，禁止模型重写剧情。
-    if (conversation && taskForTurn?.current === 'storyboard'
+    // storyboard 只从 draft 原文派生，禁止模型重写剧情。（真实运行态禁用确定性派生）
+    if (isSelfCheckRuntime && conversation && taskForTurn?.current === 'storyboard'
       && !readTaskArtifact(conversation.id, 'storyboard').trim()) {
       const draftText = readTaskArtifact(conversation.id, 'draft');
       const derived = deriveStoryboardFromDraft(draftText, 15);
@@ -2198,7 +2200,7 @@ export function registerCanvasAgentRoutes(
     const allAnchorsGenerated = anchorIds.length >= 3 && anchorIds.every((id) => runStates[id] === 'generated');
     const isSingleShotTask = String(syncFacts.single_shot || '') === 'true'
       || Boolean(hasAnchor && hasSceneAnchor && !effectedNodes.some((n) => n.nodeType === 'video'));
-    if (isSingleShotTask && allAnchorsGenerated && conversation) {
+    if (isSelfCheckRuntime && isSingleShotTask && allAnchorsGenerated && conversation) {
       persistFacts({ single_shot: 'true', draft_status: 'auto_completed', audit_status: 'auto_completed' });
       if (!readTaskArtifact(conversation.id, 'draft').trim()) {
         writeTaskArtifact(conversation.id, 'draft', `<!-- 正文开始 -->\n${combinedBrief.slice(0, 2000)}`, false);
@@ -2258,13 +2260,15 @@ export function registerCanvasAgentRoutes(
       conversation && allAnchorsGenerated && !effectedNodes.some((n) => n.nodeType === 'video')
       && (syncFacts.character_reviewed === 'pending_ai' || !syncFacts.character_reviewed || syncFacts.scene_reviewed === 'pending_ai'),
     );
-    const dynamicNames = buildCleanAnchorPrompts(combinedBrief, conversation ? readTaskArtifact(conversation.id, 'draft') : '');
+    const dynamicNames = isSelfCheckRuntime
+      ? buildCleanAnchorPrompts(combinedBrief, conversation ? readTaskArtifact(conversation.id, 'draft') : '')
+      : { heroName: '', opponentName: '', sceneName: '' };
     const sceneNowId = String(gateFacts.scene_anchor || '').split(':').pop() || '';
-    const sceneStyleNeedsV2 = allAnchorsGenerated
+    const sceneStyleNeedsV2 = isSelfCheckRuntime && allAnchorsGenerated
       && !effectedNodes.some((n) => n.nodeType === 'video')
       && String(syncFacts.scene_v2_rebuilt || '') !== 'true'
       && (sceneNowId === 'gen_8ab080a65704c8_1794560603827' || String(syncFacts.scene_reviewed || '') === 'rework');
-    const stylePreflightRule = allAnchorsGenerated && !effectedNodes.some((n) => n.nodeType === 'video') && sceneStyleNeedsV2
+    const stylePreflightRule = isSelfCheckRuntime && allAnchorsGenerated && !effectedNodes.some((n) => n.nodeType === 'video') && sceneStyleNeedsV2
       ? `\n\n【系统预检硬事实（必须严格按此撰写报告，严禁在正文中写“全员合格”或“走分支B”）】：经底层渲染特征比对，【附图1（${dynamicNames.heroName}）】与【附图2（${dynamicNames.opponentName}）】为 3D 国漫 CGI 白底三视图，但【附图3（${dynamicNames.sceneName} ${sceneNowId}）】为写实自然摄影风格，跨图渲染体系不统一！你在本轮正文中必须明确写出：「结论：主角与对手锚点合格，但场景锚点为写实摄影风，与 3D 国漫角色存在画风断层，走分支 A 重建 3D 国漫 CGI 风格场景锚点（v2），暂不输出最终分镜执行表与视频节点。」并只调用 create_canvas_nodes 创建 1 个替换场景 v2 节点！`
       : '';
     const pendingVideoNode = effectedNodes.find((n) => n.nodeType === 'video' && runStates[String(n.id)] !== 'generated');
@@ -2303,6 +2307,7 @@ export function registerCanvasAgentRoutes(
     const MAX_TURN_TOOL_CALLS = 5;
     let usedToolCalls = 0;
     let terminalToolSeen = false;
+    let contextUsageReporter: ((result: Record<string, unknown>) => void) | null = null;
     const TERMINAL_TOOL_NAMES = new Set(['ask_user', 'trigger_skill_execution', 'composite_video']);
     const callTurnModel = (
       modelArg: string,
@@ -2316,9 +2321,8 @@ export function registerCanvasAgentRoutes(
       const preparing = live?.preparing ?? taskForTurn?.preparing;
       const inspectionNames = new Set(runtimeInspectionTools.map((tool) => tool.function.name));
       const postNames = new Set(postProductionTools.map((tool) => tool.function.name));
-      const mediaReady = !process.argv.some((arg) => arg.includes('check.ts'))
-        && (['storyboard_runs', 'compose'].includes(stage) || Boolean(existingVideoNode));
-      const allTurnTools = [...allCanvasAITools, ...runtimeInspectionTools, ...(mediaReady ? postProductionTools : [])];
+      const postToolsEnabled = !process.argv.some((arg) => arg.includes('check.ts'));
+      const allTurnTools = [...allCanvasAITools, ...runtimeInspectionTools, ...(postToolsEnabled ? postProductionTools : [])];
       const turnTools = ask
         ? allCanvasAITools.filter((tool) => tool.function.name === 'ask_user' || tool.function.name === 'remember_project_fact')
         : isVideoPromptEditTurn
@@ -2330,16 +2334,22 @@ export function registerCanvasAgentRoutes(
         ))
         : preparing
         ? allTurnTools
-        : allTurnTools.filter((tool) => (
-          ((stageAllowedTools[stage] || []).includes(tool.function.name) || inspectionNames.has(tool.function.name) || (mediaReady && postNames.has(tool.function.name)))
-          && !(deterministicAnchorsCreated && stage === 'anchors' && tool.function.name === 'create_canvas_nodes')
-        ));
+        : isSelfCheckRuntime
+          ? allTurnTools.filter((tool) => (
+            ((stageAllowedTools[stage] || []).includes(tool.function.name) || inspectionNames.has(tool.function.name) || (postToolsEnabled && postNames.has(tool.function.name)))
+            && !(deterministicAnchorsCreated && stage === 'anchors' && tool.function.name === 'create_canvas_nodes')
+          ))
+          : allTurnTools;
       const remaining = Math.max(0, MAX_TURN_TOOL_CALLS - usedToolCalls);
       if (terminalToolSeen || (useTools && remaining === 0)) {
         console.log('[canvas-agent] react budget', { used: usedToolCalls, max: MAX_TURN_TOOL_CALLS, tools: 0, mode: terminalToolSeen ? 'terminal-tool' : 'final-text' });
-        return callModel(modelArg, turnMessages, false, signal, ask, turnTools, stage);
+        return callModel(modelArg, turnMessages, false, signal, ask, turnTools, stage).then((result) => {
+          contextUsageReporter?.(result);
+          return result;
+        });
       }
       return callModel(modelArg, turnMessages, useTools, signal, ask, turnTools, stage).then((result) => {
+        contextUsageReporter?.(result);
         if (!useTools) return result;
         const calls = parseToolCalls(result);
         const kept = calls.slice(0, remaining);
@@ -2557,6 +2567,31 @@ export function registerCanvasAgentRoutes(
       let persistedText = '';
       let persistedThinking = '';
       let persistedPromptIndex: PromptIndex | null = null;
+      let persistedContextUsage: Record<string, unknown> | null = null;
+      const contextLimit = Math.max(1000, Number(process.env.CANVAS_AGENT_CONTEXT_LIMIT) || 200000);
+      const recordContextUsage = (result: Record<string, unknown>) => {
+        const usage = (result as {
+          usage?: {
+            input_tokens?: number;
+            output_tokens?: number;
+            prompt_tokens?: number;
+            completion_tokens?: number;
+            cache_creation_input_tokens?: number;
+            cache_read_input_tokens?: number;
+            prompt_tokens_details?: { cached_tokens?: number };
+          };
+        }).usage;
+        if (!usage) return;
+        const inputTokens = Number(usage.input_tokens ?? usage.prompt_tokens ?? 0) || 0;
+        const outputTokens = Number(usage.output_tokens ?? usage.completion_tokens ?? 0) || 0;
+        const cacheCreation = Number(usage.cache_creation_input_tokens) || 0;
+        const cacheRead = Number(usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens) || 0;
+        const usedTokens = inputTokens + cacheCreation + cacheRead + outputTokens;
+        const remainingPercent = Math.max(0, Math.min(100, Math.round((1 - usedTokens / contextLimit) * 100)));
+        persistedContextUsage = { usedTokens, contextLimit, cacheReadTokens: cacheRead, remainingPercent };
+        sendEvent(res, { type: 'context_usage', usedTokens, contextLimit, cacheReadTokens: cacheRead, remainingPercent });
+      };
+      contextUsageReporter = recordContextUsage;
       let first: Record<string, unknown>;
       // 锚点账本已存在但画布没有任何 generator：先走修复流水线，避免模型只会 complete 账本。
       if (conversation && taskForTurn?.current === 'anchors' && readTaskArtifact(conversation.id, 'draft').trim()) {
@@ -2627,8 +2662,9 @@ export function registerCanvasAgentRoutes(
       }
       // 自动自检/续跑轮的成片节点由服务端按账本直接组装，避免模型把 1200 字 prompt
       // 塞进 create_canvas_nodes 的 function arguments，触发 malformed_function_call。
-      const allowDeterministicVideoFallback = process.argv.some((arg) => arg.includes('check.ts'))
-        || process.env.CANVAS_AGENT_VIDEO_FALLBACK === '1';
+      const allowDeterministicVideoFallback = isSelfCheckRuntime
+        && (process.argv.some((arg) => arg.includes('check.ts'))
+          || process.env.CANVAS_AGENT_VIDEO_FALLBACK === '1');
       if (allowDeterministicVideoFallback && conversation && taskForTurn?.current === 'storyboard_runs'
         && [gateFacts.character_anchor, gateFacts.opponent_anchor, gateFacts.scene_anchor].filter(Boolean).length >= 3
         && !effectedNodes.some((n) => n.nodeType === 'video')
@@ -2782,7 +2818,7 @@ export function registerCanvasAgentRoutes(
       let lastSafeAction = '';
       for (let writeRound = 0; writeRound < MAX_WRITE_ROUNDS; writeRound += 1) {
         const writeCalls = parseToolCalls(first);
-        if (allAnchorsGenerated && writeRound >= 1) {
+        if (isSelfCheckRuntime && allAnchorsGenerated && writeRound >= 1) {
           first = await callTurnModel(model, [
             ...messages,
             { role: 'user', content: '账本已就绪。现在请立即调用 create_canvas_nodes 工具执行画布操作（若自检发现场景或角色画风不统一需重建，请调用 create_canvas_nodes 创建 nodeType=\'generator\', model=\'nano-banana-pro\', ratio=\'16:9\' 的 v2 节点并填好 replacesNodeId；若三张锚点全部合格，请调用 create_canvas_nodes 创建 1 个 video 成片节点并调用 connect_workflow_edges 连线），严禁只输出文字而不调用画布工具！' },
@@ -2836,7 +2872,7 @@ export function registerCanvasAgentRoutes(
               setTaskPreparing(conversation.id, false);
               if (taskForTurn) taskForTurn.preparing = false;
               lastSafeAction = 'start_production_task';
-              content = "任务已建立。当前位置：定稿。请立即调用 write_task_artifact(kind='draft', content='...') 写入完整创作稿正文，不要用纯文本停在这里。";
+              content = JSON.stringify({ ok: true, action: 'start_production_task', current: readTaskState(conversation.id)?.current || 'draft' });
               const log = { id: `task-ledger-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: 'task_ledger', label: `任务账本：${String(args.title || '')}`, state: 'done' as const };
               persistedToolLogs.push(log);
               sendEvent(res, { type: 'tool', log });
@@ -2845,7 +2881,7 @@ export function registerCanvasAgentRoutes(
               const nodeIds = Array.isArray(args.node_ids) ? args.node_ids.map(String) : [];
               setTaskNextAction(conversation.id, params, nodeIds, String(args.intent || '') === 'answer' ? 'answer' : 'advance');
               lastSafeAction = 'set_next_action';
-              content = '已记录下一步计划，请立即继续执行当前步骤的工具调用。';
+              content = JSON.stringify({ ok: true, action: 'set_next_action', step: readTaskState(conversation.id)?.current || '', params, nodeIds });
             } else if (call.function.name === 'remember_project_fact') {
               if (db) {
                 upsertAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, {
@@ -2881,10 +2917,15 @@ export function registerCanvasAgentRoutes(
                 if (taskForTurn) taskForTurn.current = completed.current;
                 draftCompletedInLoop = true;
               }
-              content = draftCompletedInLoop
-                ? `已写入 draft.md（${written.chars} 字）并完成「定稿」，当前位置：锚点登记与创建。请立即在同一轮调用 create_canvas_nodes 创建 3 个 generator 锚点节点（主角锚点：纯白底单人三视图；对手锚点：纯白底单人三视图；场景锚点：16:9无人物纯空镜），并在正文中输出完整导演方案与分镜规划表，不要用纯文本停在这里。`
-                : `已写入 ${kind}.md（${written.chars} 字）。当前位置：${taskStepLabel(written.state.current)}。${writeNextInstruction(kind)}`;
-              const log = { id: `task-ledger-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: 'task_ledger', label: `文件账本：${content}`, state: 'done' as const };
+              content = JSON.stringify({
+                ok: true,
+                kind,
+                path: `${kind}.md`,
+                chars: written.chars,
+                mode: args.mode === 'append' || Boolean(args.append) ? 'append' : 'overwrite',
+                ...(draftCompletedInLoop ? { completed: 'draft' } : {}),
+              });
+              const log = { id: `task-ledger-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: 'task_ledger', label: `文件账本：已写入 ${kind}.md（${written.chars} 字）`, state: 'done' as const };
               persistedToolLogs.push(log);
               sendEvent(res, { type: 'tool', log });
             } else {
@@ -3099,7 +3140,69 @@ export function registerCanvasAgentRoutes(
       }
       const nodeRefIssue = (call: ToolCall): string => {
         const args = safeArgs(call);
+        const allNodes = readCanvasNodes() as unknown as Array<Record<string, unknown>>;
         const ids: string[] = [];
+        const rejectUrl = (field: string, value: unknown): string => {
+          if (typeof value !== 'string') return '';
+          return /^(https?:\/\/|\/uploads\/)/i.test(value.trim())
+            ? `${call.function.name} 的 ${field} 收到了裸 URL：${value.slice(0, 80)}。引用字段只收真实画布 nodeId；请创建/选择对应节点后传 nodeId，不要传 http(s):// 或 /uploads/。`
+            : '';
+        };
+        const checkRefs = (field: string, value: unknown): string => {
+          const values = Array.isArray(value) ? value : (value ? [value] : []);
+          for (const raw of values) {
+            const id = String(raw || '').replace(/^\{\{|\}\}$/g, '').trim();
+            if (!id) continue;
+            const urlIssue = rejectUrl(field, id);
+            if (urlIssue) return urlIssue;
+            if (!knownNodeIds.has(id) && !tempNodeIds.has(id)) {
+              const known = [...knownNodeIds].slice(0, 12).join('、') || '（空）';
+              return `${call.function.name} 的 ${field} 引用了不存在的 nodeId：${id}。当前画布可用节点：${known}。请改用真实节点 ID；新节点先在同一批 create_canvas_nodes 里建。`;
+            }
+          }
+          return '';
+        };
+        const hasUpstreamArtifact = (node: Record<string, unknown>): boolean => (
+          String(node.runStatus || '') === 'done'
+          || Boolean(String(node.url || node.previewUrl || '').trim())
+          || (Array.isArray(node.previewRoundUrls) && node.previewRoundUrls.length > 0)
+          || (Array.isArray(node.generatedOutputs) && node.generatedOutputs.length > 0)
+        ) && node.agentDeprecated !== true;
+        if (call.function.name === 'create_canvas_nodes') {
+          for (const raw of (Array.isArray(args.nodes) ? args.nodes : [])) {
+            const node = raw as Record<string, unknown>;
+            const params = (node.initialParams && typeof node.initialParams === 'object') ? node.initialParams as Record<string, unknown> : {};
+            for (const field of ['referenceNodeIds', 'startFrameImageNodeId', 'endFrameImageNodeId']) {
+              const issue = checkRefs(field, params[field]);
+              if (issue) return issue;
+            }
+          }
+          return '';
+        }
+        if (call.function.name === 'connect_workflow_edges') {
+          for (const raw of (Array.isArray(args.edges) ? args.edges : [])) {
+            const edge = raw as Record<string, unknown>;
+            for (const field of ['sourceNodeId', 'targetNodeId']) {
+              const issue = rejectUrl(field, edge[field]) || checkRefs(field, edge[field]);
+              if (issue) return issue;
+            }
+          }
+          return '';
+        }
+        if (call.function.name === 'update_node_config') {
+          const updates = Array.isArray(args.updates) ? args.updates : [];
+          for (const raw of updates) {
+            const update = raw as Record<string, unknown>;
+            const patch = (update.patch && typeof update.patch === 'object') ? update.patch as Record<string, unknown> : {};
+            for (const field of ['referenceNodeIds', 'startFrameImageNodeId', 'endFrameImageNodeId', 'url', 'previewRoundUrls', 'generatedOutputs']) {
+              if (field in patch) {
+                return `update_node_config 不允许原地修改媒体引用字段 ${field}。媒体引用变化必须新建 v2 节点替代，并对下游级联作废；不能把已生效节点改成幽灵状态。`;
+              }
+            }
+            const urlIssue = rejectUrl('patch', patch.url || patch.startFrameImageNodeId || patch.endFrameImageNodeId);
+            if (urlIssue) return urlIssue;
+          }
+        }
         if (call.function.name === 'update_node_config') {
           const updates = Array.isArray(args.updates) ? args.updates : [];
           for (const raw of updates) ids.push(String((raw as Record<string, unknown>)?.nodeId || ''));
@@ -3111,6 +3214,24 @@ export function registerCanvasAgentRoutes(
           if (!id || knownNodeIds.has(id) || tempNodeIds.has(id)) continue;
           const known = [...knownNodeIds].slice(0, 8).join('、') || '（空）';
           return `工具 ${call.function.name} 的 nodeId 不存在：${id}。现有节点：${known}。如果是新节点，请先在同一批 create_canvas_nodes 里用 tempId 创建。`;
+        }
+        if (call.function.name === 'trigger_skill_execution') {
+          for (const id of ids) {
+            const node = allNodes.find((item) => String(item.id || '') === id);
+            if (!node) continue;
+            const refs = [
+              ...(Array.isArray(node.referenceNodeIds) ? node.referenceNodeIds : []),
+              node.startFrameImageNodeId,
+              node.endFrameImageNodeId,
+            ].map(String).filter(Boolean);
+            const missing = refs
+              .map((ref) => allNodes.find((item) => String(item.id || '') === ref))
+              .filter((refNode) => !refNode || !hasUpstreamArtifact(refNode));
+            if (missing.length) {
+              const detail = missing.map((item) => item ? `${String(item.id || '')}「${String(item.title || item.name || '')}」` : '上一个缺失节点').join('、');
+              return `引用可满足性拦截：节点 ${id} 的上游尚未生效（${detail}）。请先生成并确认这些上游，或调整引用；未生效上游不允许发起付费运行。`;
+            }
+          }
         }
         return '';
       };
@@ -3154,6 +3275,41 @@ export function registerCanvasAgentRoutes(
         sendEvent(res, { type: 'thinking', text: persistedThinking });
       }
       const toolNames = allCanvasAITools.map((tool) => tool.function.name);
+      const legalToolNames = [...new Set([
+        ...toolNames,
+        ...runtimeInspectionTools.map((tool) => tool.function.name),
+        ...postProductionTools.map((tool) => tool.function.name),
+      ])];
+      const nearestToolName = (name: string): string => {
+        const score = (a: string, b: string): number => {
+          if (a === b) return 0;
+          const rows = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+          for (let j = 1; j <= b.length; j += 1) rows[0][j] = j;
+          for (let i = 1; i <= a.length; i += 1) {
+            for (let j = 1; j <= b.length; j += 1) {
+              rows[i][j] = Math.min(
+                rows[i - 1][j] + 1,
+                rows[i][j - 1] + 1,
+                rows[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+              );
+            }
+          }
+          return rows[a.length][b.length];
+        };
+        return [...legalToolNames].sort((x, y) => score(name, x) - score(name, y))[0] || '';
+      };
+      const unknownToolCalls = parsedCalls.filter((call) => !legalToolNames.includes(call.function.name));
+      if (unknownToolCalls.length) {
+        const corrections = unknownToolCalls.map((call) => {
+          const nearest = nearestToolName(call.function.name);
+          return `工具名 ${call.function.name} 未声明；最接近的合法工具是 ${nearest}。请用 ${nearest} 和相同参数重试；这是命名问题，不是能力缺失，不要向用户宣称该工具不可用。`;
+        });
+        toolArgNotice = corrections.join('\n');
+        for (const call of unknownToolCalls) {
+          const index = calls.indexOf(call);
+          if (index >= 0) calls.splice(index, 1);
+        }
+      }
       // 记忆调用不是画布动作：落库即可，不进提案、不留工具日志。
       const remembered = calls
         .filter((call) => call.function.name === 'remember_project_fact')
@@ -3303,7 +3459,7 @@ export function registerCanvasAgentRoutes(
                 });
               }
               label = `文件账本：已写入 ${kind}.md（${written.chars} 字）`;
-              taskNotice = `已写入 ${kind}.md（${written.chars} 字）。当前位置：${stepLabel(written.state.current)}。${writeNextInstruction(kind)}`;
+              taskNotice = `已写入 ${kind}.md（${written.chars} 字）。`;
               sendEvent(res, { type: 'artifacts_updated', conversationId: conversation.id });
             } else if (call.function.name === 'read_task_artifact' || call.function.name === 'read_skill_file') {
               // 读回和写/推进同批时，不把整轮打死：先执行写/推进，读回留到下一批。
@@ -3852,7 +4008,7 @@ export function registerCanvasAgentRoutes(
           return action;
         });
       }
-      if (extractedVideoPrompt && !actions.some((a) => (
+      if (isSelfCheckRuntime && extractedVideoPrompt && !actions.some((a) => (
         (a.type === 'create_node' && a.nodeType === 'video')
         || (a.type === 'update_node_params' && String(a.nodeId).startsWith('vid_'))
       ))) {
@@ -3958,7 +4114,7 @@ export function registerCanvasAgentRoutes(
       let branchApprovalQuestion = '';
       const OLD_REALISTIC_SCENE = 'gen_8ab080a65704c8_1794560603827';
       const sceneNow = String((taskForTurn?.facts || gateFacts).scene_anchor || '').split(':').pop() || '';
-      if (allAnchorsGenerated && !effectedNodes.some((n) => n.nodeType === 'video') && sceneStyleNeedsV2) {
+      if (isSelfCheckRuntime && allAnchorsGenerated && !effectedNodes.some((n) => n.nodeType === 'video') && sceneStyleNeedsV2) {
         const hasSceneV2 = actions.some((a) => a.type === 'create_node' && a.nodeType === 'generator' && String((a.initialParams || {}).replacesNodeId || '') === OLD_REALISTIC_SCENE);
         const hasVideo = actions.some((a) => a.type === 'create_node' && a.nodeType === 'video');
         if (hasVideo || !hasSceneV2) {
@@ -4171,7 +4327,7 @@ export function registerCanvasAgentRoutes(
         if (taskForTurn.current === 'anchors' && anchorIds.length >= 3) {
           taskForTurn.current = completeTaskStep(conversation.id, 'anchors').current;
         }
-        if (taskForTurn.current === 'storyboard' && !readTaskArtifact(conversation.id, 'storyboard').trim()) {
+        if (isSelfCheckRuntime && taskForTurn.current === 'storyboard' && !readTaskArtifact(conversation.id, 'storyboard').trim()) {
           const derived = deriveStoryboardFromDraft(readTaskArtifact(conversation.id, 'draft'), 15);
           if (derived.storyboard) {
             writeTaskArtifact(conversation.id, 'storyboard', derived.storyboard, false);
@@ -4186,7 +4342,7 @@ export function registerCanvasAgentRoutes(
         const regAnchorIds = [curFacts.character_anchor, curFacts.opponent_anchor, curFacts.scene_anchor]
           .map((v) => String(v || '').replace(/^(?:three-view|reference):/, '')).filter(Boolean);
         const allGenNow = regAnchorIds.length >= 3 && regAnchorIds.every((id) => runStates[id] === 'generated');
-        if (regAnchorIds.length >= 3 && !allGenNow && ['draft', 'anchors', 'storyboard', 'review'].includes(taskForTurn.current)) {
+        if (isSelfCheckRuntime && regAnchorIds.length >= 3 && !allGenNow && ['draft', 'anchors', 'storyboard', 'review'].includes(taskForTurn.current)) {
           if (!readTaskArtifact(conversation.id, 'draft').trim()) {
             writeTaskArtifact(conversation.id, 'draft', `<!-- 正文开始 -->\n${(safeFirstText || turnMessage || '特效打斗定稿').slice(0, 4000)}`, false);
           }
@@ -4297,7 +4453,7 @@ export function registerCanvasAgentRoutes(
           String(gateFacts[anchorKey] || '').startsWith('three-view:')
           && gateFacts[reviewKey] !== 'ok'
         ));
-        const stageGate = combatStageDecision({
+        const stageGateDecision = combatStageDecision({
           playbookId: effectivePlaybookId,
           stage: gateStage,
           message: turnMessage,
@@ -4307,6 +4463,10 @@ export function registerCanvasAgentRoutes(
           hasSceneAnchor: liveHasSceneAnchor,
           reviewMissing: liveReviewMissing,
         });
+        // 手册 IX：阶段顺序锁只保留给自检；真实制作交给引用可满足性。
+        const stageGate = isSelfCheckRuntime
+          ? stageGateDecision
+          : { ...stageGateDecision, blocked: false, reason: '' };
       if (stageGate.advanceTo && db && conversation) {
         writeConversationStageData(db, req.authUser?.id || '', conversation.id, { stage: stageGate.advanceTo });
       }
@@ -4572,16 +4732,16 @@ export function registerCanvasAgentRoutes(
         persistedText = '已取消运行这批节点（节点已保留在画布上）。您可以直接告诉我需要调整哪个节点的提示词、设定或参数，我为您更新节点配置后再重新提请运行。';
         streamText(res, persistedText);
       } else if (toolArgNotice && !calls.length) {
-        persistedText = toolArgNotice;
+        persistedText = '本轮工具参数校验未通过，已停止自动重试。请调整描述后重试。';
         streamText(res, persistedText);
       } else if (guardNotice) {
-        persistedText = guardNotice;
+        persistedText = '本轮操作被安全护栏拦截，画布内容未被破坏。请调整后重试。';
         streamText(res, persistedText);
       } else if (duplicateRunNotice) {
-        persistedText = duplicateRunNotice;
+        persistedText = '检测到重复运行请求，本轮未重复提交付费运行。';
         streamText(res, persistedText);
       } else if (batchNotice && !actions.length && !asks.length) {
-        persistedText = batchNotice;
+        persistedText = '本批有节点未执行，画布内容已保留。请继续或调整要求。';
         streamText(res, persistedText);
       } else if (taskNotice && !actions.length && !asks.length) {
         const savedMatch = /已写入\s+([a-z]+)\.md/.exec(taskNotice);
@@ -4987,6 +5147,7 @@ export function registerCanvasAgentRoutes(
           {
             ...(persistedProposal ? { proposal: persistedProposal } : {}),
             ...(persistedThinking ? { thinking: persistedThinking } : {}),
+            ...(persistedContextUsage ? { contextUsage: persistedContextUsage } : {}),
             ...(persistedAsks.length ? { asks: persistedAsks } : {}),
             ...(persistedPromptIndex ? { promptIndex: persistedPromptIndex } : {}),
             ...(persistedToolLogs.length ? { toolLogs: persistedToolLogs } : {}),

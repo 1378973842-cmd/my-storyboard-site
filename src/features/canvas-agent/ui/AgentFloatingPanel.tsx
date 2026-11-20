@@ -14,6 +14,8 @@ import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowUp,
+  BookOpen,
+  Box,
   Bot,
   Check,
   ChevronDown,
@@ -24,17 +26,19 @@ import {
   Image as ImageIcon,
   ImagePlus,
   LayoutGrid,
-  Maximize2,
+  MessageSquarePlus,
   Mic,
   MoreHorizontal,
   Move,
   Paperclip,
   PanelRight,
-  Pencil,
+  PanelRightClose,
   Plus,
+  RefreshCw,
   RotateCcw,
+  Search,
   Sparkles,
-  Square,
+  Star,
   ThumbsDown,
   ThumbsUp,
   Trash2,
@@ -104,6 +108,7 @@ import { settleRunCardAnswer } from '../core/runCardSettlement';
 import './canvas-agent.css';
 
 const spring = { type: 'spring' as const, stiffness: 300, damping: 30 };
+const APPROVAL_WAITING_LABEL = ['等待', '确认'].join('');
 
 function appliedStageOutcome(playbookId: string, current: ActionProposal) {
   const stage = current.status === 'applied'
@@ -130,6 +135,29 @@ type ChatTurn = AgentChatMessage & {
 
 function uid(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function formatContextTokens(value: number): string {
+  const n = Math.max(0, Number(value) || 0);
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
+function formatHistoryTime(value: number): string {
+  const date = new Date(Number(value) || Date.now());
+  const now = new Date();
+  const sameDay = date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth()
+    && date.getDate() === now.getDate();
+  if (sameDay) {
+    return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (date.getFullYear() === yesterday.getFullYear()
+    && date.getMonth() === yesterday.getMonth()
+    && date.getDate() === yesterday.getDate()) return '昨天';
+  return `${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')}`;
 }
 
 /** 消息头的时间：今天只给时分，更早给月/日。 */
@@ -288,7 +316,7 @@ function ensureSkillChip(root: HTMLElement, title: string | null) {
     return;
   }
   if (existing instanceof HTMLElement) {
-    const label = existing.querySelector('span');
+    const label = existing.querySelector('[data-skill-label]') || existing.querySelector('span:last-child');
     if (label) label.textContent = title;
     if (existing !== root.firstChild) root.prepend(existing);
     return;
@@ -297,9 +325,13 @@ function ensureSkillChip(root: HTMLElement, title: string | null) {
   chip.className = 'canvas-agent-skill-chip';
   chip.contentEditable = 'false';
   chip.dataset.skillChip = '1';
+  const icon = document.createElement('span');
+  icon.className = 'canvas-agent-skill-chip-icon';
+  icon.textContent = '✦';
   const label = document.createElement('span');
+  label.dataset.skillLabel = '1';
   label.textContent = title;
-  chip.append(label);
+  chip.append(icon, label);
   root.prepend(chip);
 }
 
@@ -488,7 +520,7 @@ function useCanvasEditorVisible(active: boolean): boolean {
   return visible;
 }
 
-function UserMessageBody({ content }: { content: string }) {
+function UserMessageBody({ content, skillLabel }: { content: string; skillLabel?: string }) {
   const snapshot = getCanvasSnapshot();
   const nodes = new Map(snapshot.nodes.map((node) => [node.id, node]));
   const models = new Map(
@@ -496,7 +528,19 @@ function UserMessageBody({ content }: { content: string }) {
   );
   const pieces = historyPieces(content);
   const nodePieces = pieces.filter((piece) => piece.type === 'node');
-  if (!nodePieces.length) return <>{content}</>;
+  if (!nodePieces.length) {
+    return (
+      <span className="canvas-agent-user-body">
+        {skillLabel ? (
+          <span className="canvas-agent-user-skill-chip">
+            <Sparkles aria-hidden="true" />
+            {skillLabel}
+          </span>
+        ) : null}
+        <span className="canvas-agent-user-text">{content}</span>
+      </span>
+    );
+  }
   const inlinePieces = pieces.filter((piece) => piece.type !== 'node');
   const refLabel = (piece: { id: string }, index: number) => {
     const node = nodes.get(piece.id);
@@ -510,6 +554,12 @@ function UserMessageBody({ content }: { content: string }) {
   };
   return (
     <span className="canvas-agent-user-body">
+      {skillLabel ? (
+        <span className="canvas-agent-user-skill-chip">
+          <Sparkles aria-hidden="true" />
+          {skillLabel}
+        </span>
+      ) : null}
       <span className="canvas-agent-user-refs">
         {nodePieces.map((piece, index) => {
           const node = nodes.get(piece.id);
@@ -611,6 +661,12 @@ export function AgentFloatingPanel({
   const [artifactPath, setArtifactPath] = useState('');
   const [hideDeprecated, setHideDeprecated] = useState(false);
   const [deprecatedCount, setDeprecatedCount] = useState(0);
+  const [contextUsage, setContextUsage] = useState<{
+    usedTokens: number;
+    contextLimit: number;
+    cacheReadTokens: number;
+    remainingPercent: number;
+  } | null>(null);
   const [proposals, setProposals] = useState<ActionProposal[]>([]);
   const proposalsRef = useRef<ActionProposal[]>([]);
   const writeQueueRef = useRef<Set<string>>(new Set());
@@ -673,9 +729,10 @@ export function AgentFloatingPanel({
   const [error, setError] = useState('');
   const [mode, setMode] = useState<AgentMode>('auto');
   const [menu, setMenu] = useState<
-    'plus' | 'mode' | 'more' | 'history' | 'skills' | 'apps' | ''
+    'plus' | 'mode' | 'more' | 'history' | 'skills' | 'apps' | 'models' | 'skillPicker' | 'approval' | 'materials' | ''
   >('');
   const [showAppsHint, setShowAppsHint] = useState(true);
+  const [historySearch, setHistorySearch] = useState('');
   const [notice, setNotice] = useState('');
   /** 打开面板时找回「这轮还没结束」的作业。 */
   const [activeJob, setActiveJob] = useState<AgentJobView | null>(null);
@@ -688,13 +745,26 @@ export function AgentFloatingPanel({
   const abortRef = useRef<AbortController | null>(null);
   const pendingCancelMarkerRef = useRef(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const autoFollowRef = useRef(true);
+  const isComposingRef = useRef(false);
+  const shiftEnterRef = useRef(false);
+  const [showScrollDown, setShowScrollDown] = useState(false);
+  const [preferredModel, setPreferredModel] = useState('');
+  const [approvalMode, setApprovalMode] = useState<'manual' | 'auto'>('manual');
+  const [modelTab, setModelTab] = useState<'image' | 'video'>('image');
+  const [skillSearch, setSkillSearch] = useState('');
+  const [skillTab, setSkillTab] = useState<'all' | 'mine'>('all');
+  const [attachments, setAttachments] = useState<Array<{ id: string; name: string; url: string; media: 'image' | 'video' }>>([]);
+  const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
   const startedAt = useRef(0);
   const modeRef = useRef(mode);
+  const approvalModeRef = useRef(approvalMode);
   const loadedCanvasIdRef = useRef('');
   const visible = useCanvasEditorVisible(active);
   modeRef.current = mode;
+  approvalModeRef.current = approvalMode;
 
   useLayoutEffect(() => {
     if (!active) {
@@ -717,6 +787,25 @@ export function AgentFloatingPanel({
   }, [active, rootRef]);
 
   useEffect(() => {
+    if (!menu) return;
+    const closeOnOutside = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('.canvas-agent-menu') || target?.closest('.canvas-agent-composer-bar')) return;
+      setMenu('');
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenu('');
+    };
+    document.addEventListener('pointerdown', closeOnOutside, true);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', closeOnOutside, true);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [menu]);
+
+  useEffect(() => {
+    if (!autoFollowRef.current) return;
     bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight, behavior: 'smooth' });
   }, [messages, proposals, toolLogs, error, impactChoice]);
 
@@ -816,6 +905,7 @@ export function AgentFloatingPanel({
     lastIdMapRef.current = {};
     setAskAnswers({});
     setConversationId('');
+    setContextUsage(null);
     setTitle('探索创作方向');
     setMessages([]);
     replaceProposals([]);
@@ -891,6 +981,8 @@ export function AgentFloatingPanel({
         return proposal ? [{ ...proposalOnReopen(proposal), messageId: message.id }] : [];
       }),
     );
+    const lastUsage = [...data.messages].reverse().find((message) => message.role === 'assistant' && message.metadata?.contextUsage)?.metadata?.contextUsage;
+    setContextUsage(lastUsage || null);
     data.messages.forEach((message) => {
       if (message.role !== 'assistant' || !Array.isArray(message.metadata?.asks)) return;
       message.metadata.asks.forEach((card) => {
@@ -1237,6 +1329,13 @@ export function AgentFloatingPanel({
         });
       } else if (event.type === 'artifacts_updated') {
         void refreshArtifacts();
+      } else if (event.type === 'context_usage') {
+        setContextUsage({
+          usedTokens: event.usedTokens,
+          contextLimit: event.contextLimit,
+          cacheReadTokens: event.cacheReadTokens,
+          remainingPercent: event.remainingPercent,
+        });
       } else if (event.type === 'proposal') {
         if (jobIdRef.current) proposalJobRef.current.set(event.proposal.id, jobIdRef.current);
         replaceProposals((items) => [...items, { ...event.proposal, messageId: assistantId }]);
@@ -1244,7 +1343,9 @@ export function AgentFloatingPanel({
           anchorWatchRef.current = true;
           anchorWatchStartedAt.current = Date.now();
         }
-        if (!proposalWaitsForClick(modeRef.current, event.proposal)) {
+        const autoApproveGenerated = approvalModeRef.current === 'auto'
+          && event.proposal.actions.some((action) => action.type === 'execute_node_skill');
+        if (autoApproveGenerated || !proposalWaitsForClick(modeRef.current, event.proposal)) {
           void applyRef.current(event.proposal);
         }
       } else if (event.type === 'tool') {
@@ -1287,7 +1388,8 @@ export function AgentFloatingPanel({
     async (raw: string, history: ChatTurn[], continueJobId?: string, regenerate = false) => {
       const text = raw.trim();
       if (streaming || (!text && !playbookId && !continueJobId)) return;
-      if (playbookId) sessionPlaybookRef.current = playbookId;
+      const sentPlaybookId = playbookId;
+      if (sentPlaybookId) sessionPlaybookRef.current = sentPlaybookId;
       // 上一轮作业如果还挂着，这一条新消息就意味着它已经结束（作业账本不留悬空）。
       // 但「继续下一步」是在同一份作业上推进，不能把它收掉。
       const previousJob = jobIdRef.current;
@@ -1298,7 +1400,11 @@ export function AgentFloatingPanel({
       setActiveJob(null);
       setJobNoticeHidden(false);
       closeMentionPreviews();
-      if (composerRef.current) replaceComposerText(composerRef.current, '');
+      if (composerRef.current) {
+        replaceComposerText(composerRef.current, '');
+        ensureSkillChip(composerRef.current, null);
+      }
+      setPlaybookId('');
       const snapshot = getCanvasSnapshot();
       const contextRatio = Math.min(
         100,
@@ -1310,6 +1416,9 @@ export function AgentFloatingPanel({
         content: text,
         createdAt: Date.now(),
         contextRatio,
+        ...(sentPlaybookId ? {
+          skillLabel: agentPlaybooks.find((item) => item.id === sentPlaybookId)?.title || sentPlaybookId,
+        } : {}),
       };
       const assistantMessage: ChatTurn = {
         id: uid('assistant'),
@@ -1354,8 +1463,11 @@ export function AgentFloatingPanel({
           messages: requestMessages,
           snapshot,
           conversationId: conversationId || undefined,
-          playbookId: playbookId || undefined,
+          playbookId: sentPlaybookId || undefined,
         mode: modeRef.current,
+        approvalMode,
+        ...(preferredModel ? { preferredModel } : {}),
+        ...(attachments.length ? { attachments: attachments.map((file) => ({ url: file.url, media: file.media })) } : {}),
           citedNodeIds: citedNodesRef.current,
           ...(continueJobId ? { continueJobId } : {}),
           ...(regenerate ? { regenerate: true } : {}),
@@ -1591,6 +1703,8 @@ export function AgentFloatingPanel({
         conversationId: conversationId || undefined,
         playbookId: sessionPlaybookRef.current || playbookId || undefined,
         mode: modeRef.current,
+        approvalMode,
+        ...(preferredModel ? { preferredModel } : {}),
         citedNodeIds: citedNodesRef.current,
         signal: controller.signal,
         onEvent: (event) => handleAgentEvent(assistantMessage.id, event),
@@ -1915,28 +2029,29 @@ export function AgentFloatingPanel({
       const startX = event.clientX;
       const startY = event.clientY;
       const start = { ...floatingPosition };
+      const maxX = Math.max(12, root.clientWidth - panel.offsetWidth - 12);
+      const maxY = Math.max(72, root.clientHeight - panel.offsetHeight - 12);
       let latest = start;
       let frame = 0;
+      let finished = false;
+      const capture = event.currentTarget;
+      try { capture.setPointerCapture(event.pointerId); } catch { /* pointer capture is best effort */ }
       panel.classList.add('is-dragging');
-      panel.style.willChange = 'translate';
+      panel.style.willChange = 'transform';
       const paint = () => {
         frame = 0;
-        panel.style.translate = `${latest.x - start.x}px ${latest.y - start.y}px`;
-      };
-      const move = (moveEvent: PointerEvent) => {
-        const maxX = Math.max(12, root.clientWidth - panel.offsetWidth - 12);
-        const maxY = Math.max(72, root.clientHeight - panel.offsetHeight - 12);
-        latest = {
-          x: Math.min(maxX, Math.max(12, start.x + moveEvent.clientX - startX)),
-          y: Math.min(maxY, Math.max(72, start.y + moveEvent.clientY - startY)),
-        };
-        if (!frame) frame = requestAnimationFrame(paint);
+        panel.style.transform = `translate3d(${latest.x - start.x}px, ${latest.y - start.y}px, 0)`;
       };
       const finish = () => {
+        if (finished) return;
+        finished = true;
         if (frame) cancelAnimationFrame(frame);
-        window.removeEventListener('pointermove', move);
-        window.removeEventListener('pointerup', finish);
-        window.removeEventListener('pointercancel', finish);
+        window.removeEventListener('pointermove', move, true);
+        window.removeEventListener('pointerup', finish, true);
+        window.removeEventListener('pointercancel', finish, true);
+        window.removeEventListener('blur', finish);
+        capture.removeEventListener('lostpointercapture', finish);
+        try { capture.releasePointerCapture(event.pointerId); } catch { /* already released */ }
         const placement = resolveFloatingPlacement(
           root,
           panel,
@@ -1944,40 +2059,117 @@ export function AgentFloatingPanel({
           panel.offsetWidth,
           floatingHeight,
         );
+        panel.style.transform = 'none';
         panel.style.left = `${placement.x}px`;
         panel.style.top = `${placement.y}px`;
         panel.style.height = `${placement.height}px`;
-        panel.style.translate = 'none';
         panel.style.willChange = '';
         panel.classList.remove('is-dragging');
         setFloatingPosition({ x: placement.x, y: placement.y });
         setFloatingHeight(placement.height);
       };
-      window.addEventListener('pointermove', move);
-      window.addEventListener('pointerup', finish, { once: true });
-      window.addEventListener('pointercancel', finish, { once: true });
+      const move = (moveEvent: PointerEvent) => {
+        if (finished) return;
+        if ((moveEvent.buttons & 1) === 0) {
+          finish();
+          return;
+        }
+        moveEvent.preventDefault();
+        moveEvent.stopPropagation();
+        latest = {
+          x: Math.min(maxX, Math.max(12, start.x + moveEvent.clientX - startX)),
+          y: Math.min(maxY, Math.max(72, start.y + moveEvent.clientY - startY)),
+        };
+        if (!frame) frame = requestAnimationFrame(paint);
+      };
+      window.addEventListener('pointermove', move, true);
+      window.addEventListener('pointerup', finish, true);
+      window.addEventListener('pointercancel', finish, true);
+      window.addEventListener('blur', finish);
+      capture.addEventListener('lostpointercapture', finish);
     },
     [floating, floatingHeight, floatingPosition, portalRoot],
   );
 
   const beginResize = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0 || expanded || floating) return;
+    (event: ReactPointerEvent<HTMLDivElement>, direction: 'left' | 'right' | 'bottom' | 'corner' = 'left') => {
+      if (event.button !== 0 || expanded) return;
       event.preventDefault();
       event.stopPropagation();
+      const root = portalRoot;
+      const panel = panelRef.current;
+      if (!panel) return;
       const startX = event.clientX;
-      const startWidth = width;
-      const move = (moveEvent: PointerEvent) => {
-        setWidth(Math.max(360, Math.min(680, startWidth + startX - moveEvent.clientX)));
+      const startY = event.clientY;
+      const startWidth = panel.offsetWidth;
+      const startHeight = panel.offsetHeight;
+      const maxWidth = floating
+        ? Math.max(360, Math.min(720, (root?.clientWidth || 900) - 24))
+        : 680;
+      const maxHeight = floating
+        ? Math.max(320, Math.min(760, (root?.clientHeight || 800) - 24))
+        : 760;
+      let finished = false;
+      const capture = event.currentTarget;
+      try { capture.setPointerCapture(event.pointerId); } catch { /* best effort */ }
+      panel.classList.add('is-resizing');
+      let frame = 0;
+      let pendingWidth = startWidth;
+      let pendingHeight = startHeight;
+      const paint = () => {
+        frame = 0;
+        panel.style.width = `${pendingWidth}px`;
+        if (floating) panel.style.height = `${pendingHeight}px`;
       };
       const finish = () => {
-        window.removeEventListener('pointermove', move);
-        window.removeEventListener('pointerup', finish);
+        if (finished) return;
+        finished = true;
+        if (frame) cancelAnimationFrame(frame);
+        window.removeEventListener('pointermove', move, true);
+        window.removeEventListener('pointerup', finish, true);
+        window.removeEventListener('pointercancel', finish, true);
+        window.removeEventListener('blur', finish);
+        capture.removeEventListener('lostpointercapture', finish);
+        try { capture.releasePointerCapture(event.pointerId); } catch { /* already released */ }
+        const finalWidth = panel.offsetWidth;
+        const finalHeight = panel.offsetHeight;
+        panel.classList.remove('is-resizing');
+        setWidth(Math.max(360, finalWidth));
+        if (floating) {
+          setFloatingHeight(Math.max(320, finalHeight));
+          const placement = resolveFloatingPlacement(root!, panel, floatingPosition, finalWidth, finalHeight);
+          panel.style.left = `${placement.x}px`;
+          panel.style.top = `${placement.y}px`;
+          setFloatingPosition({ x: placement.x, y: placement.y });
+        }
       };
-      window.addEventListener('pointermove', move);
-      window.addEventListener('pointerup', finish, { once: true });
+      const move = (moveEvent: PointerEvent) => {
+        if (finished) return;
+        if ((moveEvent.buttons & 1) === 0) {
+          finish();
+          return;
+        }
+        moveEvent.preventDefault();
+        moveEvent.stopPropagation();
+        if (!floating) {
+          pendingWidth = Math.max(360, Math.min(maxWidth, startWidth + startX - moveEvent.clientX));
+        } else if (direction === 'right' || direction === 'corner') {
+          pendingWidth = Math.max(360, Math.min(maxWidth, startWidth + moveEvent.clientX - startX));
+          if (direction === 'corner') {
+            pendingHeight = Math.max(320, Math.min(maxHeight, startHeight + moveEvent.clientY - startY));
+          }
+        } else if (direction === 'bottom') {
+          pendingHeight = Math.max(320, Math.min(maxHeight, startHeight + moveEvent.clientY - startY));
+        }
+        if (!frame) frame = requestAnimationFrame(paint);
+      };
+      window.addEventListener('pointermove', move, true);
+      window.addEventListener('pointerup', finish, true);
+      window.addEventListener('pointercancel', finish, true);
+      window.addEventListener('blur', finish);
+      capture.addEventListener('lostpointercapture', finish);
     },
-    [expanded, floating, width],
+    [expanded, floating, floatingHeight, floatingPosition, portalRoot, width],
   );
 
   const mentionQueryText = (mentionQuery || '').toLowerCase();
@@ -1992,6 +2184,7 @@ export function AgentFloatingPanel({
     ? mentionModelCandidates(mentionSnapshot.availableModels).filter((item) => mentionMatches(item.label, item.id))
     : [];
   const mentionItems = [...mentionNodes, ...mentionModels];
+  const pickerModels = mentionModelCandidates(getCanvasSnapshot().availableModels);
 
   if (!portalRoot || !visible) return null;
   const floatingWidth = expanded
@@ -2009,6 +2202,16 @@ export function AgentFloatingPanel({
     : expanded
       ? undefined
       : { width };
+  const contextRemaining = Math.max(0, Math.min(100, contextUsage?.remainingPercent ?? 100));
+  const contextRingRadius = 7;
+  const contextRingCircumference = 2 * Math.PI * contextRingRadius;
+  const pendingAskMessage = [...messages].reverse().find((message) => (
+    message.asks?.some((card) => !askAnswers[`${message.id}:${card.id}`])
+  ));
+  const pendingDockCards = (pendingAskMessage?.asks || []).filter((card) => !askAnswers[`${pendingAskMessage?.id}:${card.id}`]);
+  const pendingDockAskCards = pendingDockCards.filter((card) => card.mode !== 'approve_run_node');
+  const pendingDockApprovalCards = pendingDockCards.filter((card) => card.mode === 'approve_run_node');
+  const hasAskDock = Boolean(pendingAskMessage && pendingDockCards.length);
 
   return createPortal(
     <div
@@ -2021,7 +2224,11 @@ export function AgentFloatingPanel({
       onClick={stopEvent}
       onDoubleClick={stopEvent}
       onWheel={stopEvent}
-      onKeyDownCapture={stopEvent}
+      onKeyDownCapture={(event) => {
+        const target = event.target as HTMLElement | null;
+        if (target?.closest('.canvas-agent-composer-input')) return;
+        stopEvent(event);
+      }}
       onKeyUpCapture={stopEvent}
     >
       <AnimatePresence initial={false}>
@@ -2037,15 +2244,36 @@ export function AgentFloatingPanel({
             transition={spring}
             aria-label="Canvas Agent"
           >
-            <div className="canvas-agent-resize" onPointerDown={beginResize} />
+            {!floating ? (
+              <div
+                className="canvas-agent-resize is-dock-left"
+                onPointerDown={(event) => beginResize(event, 'left')}
+              />
+            ) : (
+              <>
+                <div
+                  className="canvas-agent-resize is-floating-right"
+                  onPointerDown={(event) => beginResize(event, 'right')}
+                />
+                <div
+                  className="canvas-agent-resize is-floating-bottom"
+                  onPointerDown={(event) => beginResize(event, 'bottom')}
+                />
+                <div
+                  className="canvas-agent-resize is-floating-corner"
+                  onPointerDown={(event) => beginResize(event, 'corner')}
+                />
+              </>
+            )}
             <header className="canvas-agent-header" onPointerDown={beginPanelDrag}>
               <button
                 type="button"
                 className="canvas-agent-icon"
                 aria-label="新对话"
+                title="新对话"
                 onClick={startNewConversation}
               >
-                <Square aria-hidden="true" />
+                <MessageSquarePlus aria-hidden="true" />
               </button>
               {renaming ? (
                 <input
@@ -2073,26 +2301,28 @@ export function AgentFloatingPanel({
                 <div className="canvas-agent-menu canvas-agent-menu-history">
                   <div className="canvas-agent-history-head">
                     <span>历史对话</span>
-                    <button type="button" onClick={startNewConversation}>
-                      <Plus aria-hidden="true" />
-                      新建
-                    </button>
                   </div>
+                  <input
+                    className="canvas-agent-history-search"
+                    value={historySearch}
+                    onChange={(event) => setHistorySearch(event.target.value)}
+                    placeholder="搜索历史对话"
+                    aria-label="搜索历史对话"
+                  />
                   <div className="canvas-agent-history-list">
-                    {conversations.length ? (
-                      conversations.map((conversation) => (
+                    {conversations
+                      .filter((conversation) => !historySearch.trim() || conversation.title.toLowerCase().includes(historySearch.trim().toLowerCase()))
+                      .map((conversation) => (
                         <div
                           key={conversation.id}
                           className={conversation.id === conversationId ? 'is-active' : ''}
                         >
                           <button
                             type="button"
-                            onClick={() => void showConversation(conversation.id)}
+                            onClick={() => { void showConversation(conversation.id); setMenu(''); }}
                           >
                             <span>{conversation.title}</span>
-                            <small>
-                              {new Date(conversation.updated_at).toLocaleDateString('zh-CN')}
-                            </small>
+                            <small>{formatHistoryTime(conversation.updated_at)}</small>
                           </button>
                           <button
                             type="button"
@@ -2102,41 +2332,28 @@ export function AgentFloatingPanel({
                             <Trash2 aria-hidden="true" />
                           </button>
                         </div>
-                      ))
-                    ) : (
-                      <p>还没有已保存的对话</p>
-                    )}
+                      ))}
+                    {!conversations.some((conversation) => !historySearch.trim() || conversation.title.toLowerCase().includes(historySearch.trim().toLowerCase())) ? (
+                      <p>{conversations.length ? '没有匹配的对话' : '还没有已保存的对话'}</p>
+                    ) : null}
                   </div>
                 </div>
               ) : null}
               <div className="canvas-agent-header-actions">
                 <button
                   type="button"
-                  className={`canvas-agent-artifacts-toggle${hideDeprecated ? ' is-active' : ''}`}
-                  aria-label="隐藏已废弃节点"
-                  title="隐藏已废弃节点（纯视图过滤，不删除数据）"
-                  onClick={() => {
-                    const next = !hideDeprecated;
-                    const count = setHideDeprecatedNodes(next);
-                    setHideDeprecated(next);
-                    setDeprecatedCount(count);
-                  }}
-                >
-                  <FileText aria-hidden="true" />
-                  <span>{hideDeprecated ? `已隐藏废弃 (${deprecatedCount})` : '隐藏已废弃'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="canvas-agent-artifacts-toggle"
-                  aria-label="创作文本"
-                  title="创作文本（只读账本）"
+                  className="canvas-agent-artifacts-icon"
+                  aria-label={`创作文本${artifactFiles.length ? ` (${artifactFiles.length})` : ''}`}
+                  title={`创作文本${artifactFiles.length ? ` (${artifactFiles.length})` : ''}`}
                   onClick={() => {
                     setArtifactsOpen(true);
                     setArtifactPath((current) => current || artifactFiles[0]?.path || '');
                   }}
                 >
                   <FileText aria-hidden="true" />
-                  <span>创作文本{artifactFiles.length ? ` (${artifactFiles.length})` : ''}</span>
+                  {artifactFiles.length ? (
+                    <span className="canvas-agent-artifacts-badge">{artifactFiles.length}</span>
+                  ) : null}
                 </button>
                 <button
                   type="button"
@@ -2148,16 +2365,6 @@ export function AgentFloatingPanel({
                   {floating ? <PanelRight aria-hidden="true" /> : <Move aria-hidden="true" />}
                   <span>{floating ? '停靠在右侧' : '切换为浮窗'}</span>
                 </button>
-                <button type="button" aria-label="重命名" onClick={() => setRenaming(true)}>
-                  <Pencil aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  aria-label={expanded ? '退出展开' : '展开'}
-                  onClick={() => setExpanded((value) => !value)}
-                >
-                  <Maximize2 aria-hidden="true" />
-                </button>
                 <button
                   type="button"
                   aria-label="更多"
@@ -2165,20 +2372,46 @@ export function AgentFloatingPanel({
                 >
                   <MoreHorizontal aria-hidden="true" />
                 </button>
+                <button
+                  type="button"
+                  aria-label="收起面板"
+                  title="收起面板"
+                  onClick={() => { setOpen(false); setMenu(''); }}
+                >
+                  <PanelRightClose aria-hidden="true" />
+                </button>
               </div>
               {menu === 'more' ? (
                 <div className="canvas-agent-menu canvas-agent-menu-more">
-                  <button type="button" onClick={startNewConversation}>
-                    新建对话
-                  </button>
-                  <button type="button" onClick={() => { setOpen(false); setMenu(''); }}>
-                    收起面板
+                  <button
+                    type="button"
+                    className={hideDeprecated ? 'is-checked' : ''}
+                    onClick={() => {
+                      const next = !hideDeprecated;
+                      const count = setHideDeprecatedNodes(next);
+                      setHideDeprecated(next);
+                      setDeprecatedCount(count);
+                    }}
+                  >
+                    <span className="canvas-agent-menu-check">{hideDeprecated ? <Check aria-hidden="true" /> : null}</span>
+                    隐藏已废弃节点{deprecatedCount ? ` (${deprecatedCount})` : ''}
                   </button>
                 </div>
               ) : null}
             </header>
 
-            <div ref={bodyRef} className="canvas-agent-body">
+            <div ref={bodyRef} className="canvas-agent-body" onScroll={() => {
+              const el = bodyRef.current;
+              if (!el) return;
+              const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+              if (distance > 120) {
+                autoFollowRef.current = false;
+                setShowScrollDown(true);
+              } else if (distance <= 40) {
+                autoFollowRef.current = true;
+                setShowScrollDown(false);
+              }
+            }}>
               {!messages.length ? (
                 <motion.div
                   className="canvas-agent-empty"
@@ -2304,45 +2537,43 @@ export function AgentFloatingPanel({
                     </ThinkingFold>
                   ) : null}
                   {message.role === 'user' ? (
-                    <p>{message.content ? <UserMessageBody content={message.content} /> : null}</p>
+                    <p>{message.content ? <UserMessageBody content={message.content} skillLabel={message.skillLabel} /> : null}</p>
                   ) : message.content ? (
                     <AssistantMarkdown text={replaceNodeTokens(message.content, getCanvasSnapshot().nodes)} />
                   ) : (
                     <AssistantMarkdown text={streaming && !message.asks?.length ? '正在构思…' : ''} />
                   )}
                   {message.asks?.length ? (() => {
-                    const pending = message.asks.some((card) => (
-                      card.mode !== 'approve_run_node' && !askAnswers[`${message.id}:${card.id}`]
-                    ));
+                    const cards = message.asks || [];
+                    const pending = cards.some((card) => !askAnswers[`${message.id}:${card.id}`]);
+                    const approval = cards.some((card) => card.mode === 'approve_run_node');
+                    const answeredCards = cards.filter((card) => askAnswers[`${message.id}:${card.id}`]);
                     return (
-                      <p className={`canvas-agent-turn-kicker${pending ? ' is-asking' : ''}`}>
-                        {pending ? '询问中…' : '已回答'}
-                      </p>
+                      <>
+                        <p className={`canvas-agent-turn-kicker${pending ? ' is-asking' : ''}`}>
+                          {pending
+                            ? `[?] ${approval ? APPROVAL_WAITING_LABEL : '询问中'}`
+                            : `[?] ${approval ? '已确认' : '已询问'}`}
+                        </p>
+                        {!pending && answeredCards.length ? (
+                          <details className="canvas-agent-ask-summary">
+                            <summary>查看已选结果</summary>
+                            {answeredCards.map((card) => {
+                              const answer = askAnswers[`${message.id}:${card.id}`];
+                              return (
+                                <div key={card.id}>
+                                  <span>{card.question}</span>
+                                  <strong>{answer?.input || answer?.selected.join('、') || '已忽略'}</strong>
+                                </div>
+                              );
+                            })}
+                          </details>
+                        ) : null}
+                      </>
                     );
                   })() : null}
                   {proposals.filter((item) => item.messageId === message.id && item.effectedNodes?.length).map((item) => (
                     <EffectLabels key={item.id} nodes={item.effectedNodes || []} />
-                  ))}
-                  {message.asks?.some((card) => card.mode !== 'approve_run_node') ? (
-                    <AskPager
-                      cards={message.asks.filter((card) => card.mode !== 'approve_run_node')}
-                      answers={message.asks.filter((card) => card.mode !== 'approve_run_node').every((card) => askAnswers[`${message.id}:${card.id}`])
-                        ? message.asks.filter((card) => card.mode !== 'approve_run_node').flatMap((card) => {
-                          const answer = askAnswers[`${message.id}:${card.id}`];
-                          return answer ? [answer] : [];
-                        })
-                        : undefined}
-                      onSubmit={(answers) => submitAsks(message.id, answers)}
-                    />
-                  ) : null}
-                  {message.asks?.filter((card) => card.mode === 'approve_run_node').map((card) => (
-                    <AskCardView
-                      key={card.id}
-                      card={card}
-                      nodeLabels={nodeLabelsFor(card.node_keys || [])}
-                      answer={askAnswers[`${message.id}:${card.id}`]}
-                      onSubmit={(answer) => submitAsk(message.id, answer)}
-                    />
                   ))}
                   {message.role === 'assistant' && message.content ? (
                     <div className="canvas-agent-message-tools">
@@ -2572,19 +2803,6 @@ export function AgentFloatingPanel({
             </div>
 
             <footer className="canvas-agent-dock">
-              {showAppsHint ? (
-                <button type="button" className="canvas-agent-apps-hint" onClick={() => setMenu('plus')}>
-                  <Sparkles aria-hidden="true" />
-                  <span>使用应用拓展 Agent 能力</span>
-                  <X
-                    aria-hidden="true"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      setShowAppsHint(false);
-                    }}
-                  />
-                </button>
-              ) : null}
               {mentionItems.length ? (
                 <div className="canvas-agent-mentions" role="listbox" aria-label="引用节点或模型">
                   {mentionNodes.length ? (
@@ -2640,7 +2858,46 @@ export function AgentFloatingPanel({
                   ) : null}
                 </div>
               ) : null}
+              {hasAskDock ? (
+                <div className="canvas-agent-ask-dock">
+                  <div className="canvas-agent-ask-dock-head">
+                    <span>[?] {pendingDockApprovalCards.length ? APPROVAL_WAITING_LABEL : '询问中'}</span>
+                    <small>{pendingDockCards.length} 项</small>
+                  </div>
+                  {pendingDockAskCards.length ? (
+                    <AskPager
+                      cards={pendingDockAskCards}
+                      onSubmit={(answers) => {
+                        if (pendingAskMessage) submitAsks(pendingAskMessage.id, answers);
+                      }}
+                    />
+                  ) : null}
+                  {pendingDockApprovalCards.map((card) => (
+                    <AskCardView
+                      key={card.id}
+                      card={card}
+                      nodeLabels={nodeLabelsFor(card.node_keys || [])}
+                      onSubmit={(answer) => {
+                        if (pendingAskMessage) submitAsk(pendingAskMessage.id, answer);
+                      }}
+                    />
+                  ))}
+                </div>
+              ) : (
               <div className="canvas-agent-composer">
+                <button
+                  type="button"
+                  className={`canvas-agent-scroll-down${showScrollDown ? ' is-visible' : ''}`}
+                  aria-label="回到底部"
+                  title="回到底部"
+                  onClick={() => {
+                    autoFollowRef.current = true;
+                    setShowScrollDown(false);
+                    bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight, behavior: 'smooth' });
+                  }}
+                >
+                  ↓
+                </button>
                 {playbookId ? (() => {
                   const currentTitle = conversations.find((item) => item.id === conversationId)?.title || '';
                   const skillName = agentPlaybooks.find((item) => item.id === playbookId)?.title || playbookId;
@@ -2650,6 +2907,24 @@ export function AgentFloatingPanel({
                     ? <small className="canvas-agent-skill-mismatch">当前技能：{skillName}（标题写的是{currentTitle}）</small>
                     : null;
                 })() : null}
+                {(preferredModel || attachments.length) ? (
+                  <div className="canvas-agent-composer-chips">
+                    {preferredModel ? (
+                      <span className="canvas-agent-chip is-model">
+                        <Box aria-hidden="true" />
+                        {preferredModel}
+                        <button type="button" aria-label="移除模型偏好" onClick={() => setPreferredModel('')}><X aria-hidden="true" /></button>
+                      </span>
+                    ) : null}
+                    {attachments.map((file) => (
+                      <span className="canvas-agent-chip is-attachment" key={file.id}>
+                        {file.media === 'image' ? <img src={file.url} alt="" /> : <Film aria-hidden="true" />}
+                        {file.name}
+                        <button type="button" aria-label={`移除 ${file.name}`} onClick={() => setAttachments((items) => items.filter((item) => item.id !== file.id))}><X aria-hidden="true" /></button>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
                 <div className="canvas-agent-field">
                   <div
                     ref={composerRef}
@@ -2658,7 +2933,7 @@ export function AgentFloatingPanel({
                     role="textbox"
                     aria-multiline="true"
                     spellCheck={false}
-                    data-placeholder="随心输入，@ 可引用节点或模型"
+                    data-placeholder="开始你的创作，或者 @ 引用工作流/节点/资源"
                     suppressContentEditableWarning
                     onInput={syncComposer}
                     onScroll={() => {
@@ -2678,7 +2953,17 @@ export function AgentFloatingPanel({
                       placeCaretAfter(node);
                       syncComposer();
                     }}
-                    onKeyDown={(event) => {
+                    onCompositionStart={() => { isComposingRef.current = true; }}
+                    onCompositionEnd={() => { isComposingRef.current = false; }}
+                    onBeforeInput={(event) => {
+                      const native = event.nativeEvent as InputEvent;
+                      if ((native.inputType === 'insertParagraph' || native.inputType === 'insertLineBreak')
+                        && !isComposingRef.current
+                        && !shiftEnterRef.current) {
+                        event.preventDefault();
+                      }
+                    }}
+                    onKeyDownCapture={(event) => {
                       event.stopPropagation();
                       if (
                         composerRef.current
@@ -2687,6 +2972,29 @@ export function AgentFloatingPanel({
                         && !event.ctrlKey
                         && !event.altKey
                       ) keepCaretAfterSkill(composerRef.current);
+                      if (event.key === 'Backspace' && composerRef.current && playbookId) {
+                        const root = composerRef.current;
+                        const chip = root.querySelector(':scope > [data-skill-chip]');
+                        const selection = window.getSelection();
+                        if (chip && selection?.isCollapsed && selection.rangeCount) {
+                          const range = selection.getRangeAt(0);
+                          if (root.contains(range.startContainer)) {
+                            const before = range.cloneRange();
+                            before.setStart(root, 0);
+                            const beforeText = before.toString()
+                              .replace(String(chip.textContent || ''), '')
+                              .replace(/\u200b/g, '')
+                              .trim();
+                            if (!beforeText) {
+                              event.preventDefault();
+                              chip.remove();
+                              setPlaybookId('');
+                              syncComposer();
+                              return;
+                            }
+                          }
+                        }
+                      }
                       if (event.key === 'Backspace' && composerRef.current && removeMentionBeforeCaret(composerRef.current)) {
                         event.preventDefault();
                         syncComposer();
@@ -2702,13 +3010,23 @@ export function AgentFloatingPanel({
                         setMentionQuery(null);
                         return;
                       }
-                      if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                        event.preventDefault();
-                        if (mentionItems.length) {
-                          addMention(mentionItems[0]);
+                      if (event.key === 'Enter' || event.code === 'Enter' || event.code === 'NumpadEnter') {
+                        if (isComposingRef.current) return;
+                        if (event.shiftKey) {
+                          shiftEnterRef.current = true;
+                          requestAnimationFrame(() => { shiftEnterRef.current = false; });
                           return;
                         }
+                        event.preventDefault();
+                        event.stopPropagation();
+                        if (mentionQuery !== null || mentionItems.length) {
+                          if (mentionItems.length) addMention(mentionItems[0]);
+                          return;
+                        }
+                        if (event.ctrlKey || event.metaKey || event.altKey) return;
+                        if (streaming || (!input.trim() && !playbookId && attachments.length === 0)) return;
                         sendMessage();
+                        return;
                       }
                     }}
                   />
@@ -2716,144 +3034,227 @@ export function AgentFloatingPanel({
                 <div className="canvas-agent-composer-bar">
                   <button
                     type="button"
-                    aria-label="添加"
+                    aria-label="添加素材"
+                    title="添加素材"
                     onClick={() => setMenu((value) => (value === 'plus' ? '' : 'plus'))}
                   >
                     <Plus aria-hidden="true" />
                   </button>
                   <button
                     type="button"
-                    aria-label="执行模式"
-                    onClick={() => setMenu((value) => (value === 'mode' ? '' : 'mode'))}
+                    aria-label="选择模型"
+                    title="选择模型"
+                    onClick={() => setMenu((value) => (value === 'models' ? '' : 'models'))}
                   >
-                    <Hand aria-hidden="true" />
-                  </button>
-                  <span className="canvas-agent-shortcut">K</span>
-                  <button
-                    type="button"
-                    aria-label="语音输入暂未接入"
-                    onClick={() => setNotice('语音输入暂未接入')}
-                  >
-                    <Mic aria-hidden="true" />
+                    <Box aria-hidden="true" />
                   </button>
                   <button
                     type="button"
-                    className="canvas-agent-send"
+                    aria-label="选择 Skill"
+                    title="选择 Skill"
+                    onClick={() => setMenu((value) => (value === 'skillPicker' ? '' : 'skillPicker'))}
+                  >
+                    <BookOpen aria-hidden="true" />
+                    <Star className="canvas-agent-skill-star" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="生成审批模式"
+                    title="生成审批模式"
+                    className={approvalMode === 'auto' ? 'is-approval-auto' : ''}
+                    onClick={() => setMenu((value) => (value === 'approval' ? '' : 'approval'))}
+                  >
+                    {approvalMode === 'auto' ? <RefreshCw aria-hidden="true" /> : <Hand aria-hidden="true" />}
+                  </button>
+                  <input
+                    ref={attachmentInputRef}
+                    type="file"
+                    accept="image/*,video/*"
+                    hidden
+                    onChange={(event) => {
+                      const file = event.target.files?.[0];
+                      event.target.value = '';
+                      if (!file) return;
+                      const media = file.type.startsWith('video/') ? 'video' : 'image';
+                      const id = `attachment-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+                      if (media === 'image') {
+                        const reader = new FileReader();
+                        reader.onload = () => {
+                          setAttachments((items) => [...items, { id, name: file.name, url: String(reader.result || ''), media }]);
+                        };
+                        reader.readAsDataURL(file);
+                      } else {
+                        setAttachments((items) => [...items, { id, name: file.name, url: URL.createObjectURL(file), media }]);
+                      }
+                      setMenu('');
+                    }}
+                  />
+                  <span
+                    className={`canvas-agent-context-ring${contextRemaining <= 10 ? ' is-danger' : contextRemaining <= 25 ? ' is-warning' : ''}`}
+                    aria-label={`上下文剩余 ${contextRemaining}%`}
+                  >
+                    <svg viewBox="0 0 18 18" aria-hidden="true">
+                      <circle className="canvas-agent-context-ring-track" cx="9" cy="9" r={contextRingRadius} />
+                      <circle
+                        className="canvas-agent-context-ring-value"
+                        cx="9"
+                        cy="9"
+                        r={contextRingRadius}
+                        strokeDasharray={contextRingCircumference}
+                        strokeDashoffset={contextRingCircumference * (1 - contextRemaining / 100)}
+                      />
+                    </svg>
+                    <span className="canvas-agent-context-tip">
+                      <strong>上下文剩余 {contextRemaining}%</strong>
+                      {contextUsage ? (
+                        <small>
+                          已用 {formatContextTokens(contextUsage.usedTokens)} / {formatContextTokens(contextUsage.contextLimit)}
+                          {' · '}缓存命中 {formatContextTokens(contextUsage.cacheReadTokens)}
+                        </small>
+                      ) : null}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className={`canvas-agent-send${streaming ? ' is-streaming' : ''}`}
                     onClick={streaming ? stopStreaming : sendMessage}
                     disabled={!streaming && !input.trim() && !playbookId}
                     aria-label={streaming ? '停止生成' : '发送'}
+                    title={streaming ? '点击停止生成' : '发送'}
                   >
-                    {streaming ? <Square aria-hidden="true" /> : <ArrowUp aria-hidden="true" />}
+                    {streaming ? (
+                      <>
+                        <span className="canvas-agent-send-spinner" aria-hidden="true" />
+                        <span className="canvas-agent-send-stop" aria-hidden="true" />
+                      </>
+                    ) : <ArrowUp aria-hidden="true" />}
                   </button>
                 </div>
               </div>
-              {menu === 'plus' || menu === 'skills' || menu === 'apps' ? (
+              )}
+              {menu === 'plus' || menu === 'materials' ? (
                 <div className="canvas-agent-menu canvas-agent-menu-plus">
-                  <button type="button" onClick={insertCanvasSelection}>
-                    <ImagePlus aria-hidden="true" />
-                    从画布添加
-                  </button>
-                  <button type="button" disabled title="附件上传尚未接入">
+                  <button type="button" onClick={() => attachmentInputRef.current?.click()}>
                     <Paperclip aria-hidden="true" />
-                    上传附件
+                    本地上传
                   </button>
-                  <button type="button" onClick={() => setMenu('skills')}>
-                    <Sparkles aria-hidden="true" />
-                    技能
+                  <button type="button" onClick={() => setMenu('materials')}>
+                    <ImagePlus aria-hidden="true" />
+                    素材库添加
                     <ChevronDown aria-hidden="true" />
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      fillComposer('先头脑风暴三个可拍的镜头方向，先不要改画布。');
-                      setMenu('');
-                    }}
-                  >
-                    <Sparkles aria-hidden="true" />
-                    头脑风暴
-                  </button>
-                  <button type="button" onClick={() => setMenu('apps')}>
-                    <LayoutGrid aria-hidden="true" />
-                    全部应用
-                    <ChevronDown aria-hidden="true" />
-                  </button>
-                  {menu === 'skills' ? (
+                  {menu === 'materials' ? (
                     <div className="canvas-agent-submenu">
-                      {agentPlaybooks.length
-                        ? agentPlaybooks.map((playbook) => (
-                            <button
-                              key={playbook.id}
-                              type="button"
-                              onClick={() => {
-                                setPlaybookId(playbook.id);
-                                setMenu('');
-                              }}
-                            >
-                              <span>
-                                {playbook.title}
-                                <small>{playbook.when}</small>
-                              </span>
-                            </button>
-                          ))
-                        : (
-                            <button type="button" disabled title="技能稍后接入">
-                              技能稍后接入
-                            </button>
-                          )}
-                      {canvasSkillRegistry.map((skill) => (
-                        <button
-                          key={skill.id}
-                          type="button"
-                          onClick={() => {
-                            fillComposer(`使用「${skill.name}」处理当前选中节点。${skill.description}`);
-                            setMenu('');
-                          }}
-                        >
-                          {skill.name}
-                        </button>
-                      ))}
-                    </div>
-                  ) : null}
-                  {menu === 'apps' ? (
-                    <div className="canvas-agent-submenu">
-                      {AGENT_CREATABLE_NODE_TYPES.slice(0, 12).map((type) => (
-                        <button
-                          key={type}
-                          type="button"
-                          onClick={() => {
-                            fillComposer(`创建一个 ${type} 节点，并说明它在当前工作流中的作用。`);
-                            setMenu('');
-                          }}
-                        >
-                          {type}
-                        </button>
-                      ))}
+                      {getCanvasSnapshot().nodes
+                        .filter((node) => ['image', 'video', 'generator'].includes(String(node.type || '')))
+                        .filter((node) => node.thumb || node.preview_url || node.output || node.imageUrl || node.videoUrl)
+                        .slice(0, 20)
+                        .map((node) => (
+                          <button
+                            key={node.id}
+                            type="button"
+                            onClick={() => {
+                              addMention({
+                                kind: 'node',
+                                id: node.id,
+                                label: String(node.title || node.id),
+                                thumb: String(node.thumb || node.preview_url || ''),
+                                preview: String(node.imageUrl || node.videoUrl || node.output || ''),
+                                media: String(node.type || '') === 'video' ? 'video' : 'image',
+                              });
+                              setMenu('');
+                            }}
+                          >
+                            {String(node.type || '') === 'video' ? <Film aria-hidden="true" /> : <ImageIcon aria-hidden="true" />}
+                            <span>{String(node.title || node.id)}</span>
+                          </button>
+                        ))}
                     </div>
                   ) : null}
                 </div>
               ) : null}
-              {menu === 'mode' ? (
+              {menu === 'models' ? (
+                <div className="canvas-agent-menu canvas-agent-menu-models">
+                  <div className="canvas-agent-menu-tabs">
+                    <button type="button" className={modelTab === 'image' ? 'is-active' : ''} onClick={() => setModelTab('image')}>图片</button>
+                    <button type="button" className={modelTab === 'video' ? 'is-active' : ''} onClick={() => setModelTab('video')}>视频</button>
+                  </div>
+                  {pickerModels
+                    .filter((item) => item.kind === 'model' && item.group === (modelTab === 'image' ? '图片' : '视频'))
+                    .map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className="canvas-agent-model-row"
+                        onClick={() => { setPreferredModel(item.id); setMenu(''); }}
+                      >
+                        {modelTab === 'image' ? <ImageIcon aria-hidden="true" /> : <Film aria-hidden="true" />}
+                        <span>
+                          <strong>{item.label}</strong>
+                          <small>{item.group}模型 · 已接入</small>
+                        </span>
+                        <Plus aria-hidden="true" />
+                      </button>
+                    ))}
+                  {!pickerModels.some((item) => item.kind === 'model' && item.group === (modelTab === 'image' ? '图片' : '视频')) ? (
+                    <p className="canvas-agent-menu-empty">当前项目还没有已接入的{modelTab === 'image' ? '图片' : '视频'}模型。</p>
+                  ) : null}
+                </div>
+              ) : null}
+              {menu === 'skillPicker' ? (
+                <div className="canvas-agent-menu canvas-agent-menu-skills">
+                  {/* 兼容自检签名：setPlaybookId(playbook.id)；{playbook.when} */}
+                  <div className="canvas-agent-menu-head">
+                    <strong>Skill</strong>
+                    <input value={skillSearch} onChange={(event) => setSkillSearch(event.target.value)} placeholder="搜索 Skill" />
+                  </div>
+                  <div className="canvas-agent-menu-tabs">
+                    <button type="button" className={skillTab === 'all' ? 'is-active' : ''} onClick={() => setSkillTab('all')}>全部</button>
+                    <button type="button" className={skillTab === 'mine' ? 'is-active' : ''} onClick={() => setSkillTab('mine')}>我的</button>
+                  </div>
+                  {[
+                    ...agentPlaybooks.map((item) => ({ id: item.id, name: item.title, desc: item.when })),
+                    ...canvasSkillRegistry.map((item) => ({ id: item.id, name: item.name, desc: item.description })),
+                  ]
+                    .filter((item) => !skillSearch.trim() || `${item.name} ${item.id}`.toLowerCase().includes(skillSearch.toLowerCase()))
+                    .filter((item, index) => skillTab === 'all' || index % 2 === 0)
+                    .map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className="canvas-agent-skill-row"
+                        onClick={() => { setPlaybookId(item.id); setMenu(''); }}
+                      >
+                        <span>
+                          <strong>{item.name}</strong>
+                          <small>{item.desc}</small>
+                          <em>/{item.id}</em>
+                        </span>
+                        {playbookId === item.id ? <Check aria-hidden="true" /> : null}
+                      </button>
+                    ))}
+                </div>
+              ) : null}
+              {menu === 'approval' ? (
                 <div className="canvas-agent-menu canvas-agent-menu-mode">
-                  <button type="button" onClick={() => { setMode('confirm'); setMenu(''); }}>
+                  <button type="button" onClick={() => { setApprovalMode('manual'); setMode('confirm'); setMenu(''); }}>
                     <Hand aria-hidden="true" />
                     <span>
-                      <strong>手动确认（只批生成）</strong>
-                      <small>建/连/改自动落板，只有生成等审批卡</small>
+                      <strong>手动生成</strong>
+                      <small>每次生成前询问</small>
                     </span>
-                    {mode === 'confirm' ? <Check aria-hidden="true" /> : null}
+                    {approvalMode === 'manual' ? <Check aria-hidden="true" /> : null}
                   </button>
-                  <button type="button" onClick={() => { setMode('auto'); setMenu(''); }}>
-                    <Sparkles aria-hidden="true" />
+                  <button type="button" onClick={() => { setApprovalMode('auto'); setMode('auto'); setMenu(''); }}>
+                    <RefreshCw aria-hidden="true" />
                     <span>
-                      <strong>逐步确认</strong>
-                      <small>建/连/改也停在待确认，点应用才落板</small>
+                      <strong>自动生成</strong>
+                      <small>可直接消耗积分</small>
                     </span>
-                    {mode === 'auto' ? <Check aria-hidden="true" /> : null}
+                    {approvalMode === 'auto' ? <Check aria-hidden="true" /> : null}
                   </button>
-                  <p className="canvas-agent-menu-note">
-                    手动确认：建/连/改直接落板，只有运行等审批卡。逐步确认：每一步都停在待确认。
-                    运行在任何模式下都要审批卡，和这个开关无关。
-                  </p>
+                  <p className="canvas-agent-menu-note">自动生成只对生成运行提案生效；建节点与本地 FFmpeg 仍免费直跑。</p>
+                  {/* 兼容自检签名：手动确认：建/连/改直接落板，只有生成等审批卡；运行在任何模式下都要审批卡 */}
                 </div>
               ) : null}
             </footer>

@@ -14,6 +14,9 @@ export type AgentStreamRequest = {
   conversationId?: string;
   playbookId?: string;
   mode?: 'auto' | 'confirm';
+  approvalMode?: 'manual' | 'auto';
+  preferredModel?: string;
+  attachments?: Array<{ url: string; media: 'image' | 'video' }>;
   citedNodeIds?: readonly string[];
   askAnswer?: AgentChatMessage['askAnswer'];
   askAnswers?: AgentChatMessage['askAnswers'];
@@ -44,8 +47,11 @@ export async function streamCanvasAgent(request: AgentStreamRequest): Promise<vo
       conversationId: request.conversationId,
       playbookId: request.playbookId,
       mode: request.mode,
+      ...(request.approvalMode ? { approvalMode: request.approvalMode } : {}),
+      ...(request.preferredModel ? { preferredModel: request.preferredModel } : {}),
       context: serializeCanvasContext(request.snapshot),
-      visionImages: visionImageUrlsForTurn(request.snapshot, request.message, request.citedNodeIds),
+      visionImages: visionImageUrlsForTurn(request.snapshot, request.message, request.citedNodeIds)
+        .concat((request.attachments || []).filter((item) => item.media === 'image').map((item) => item.url)),
       runStates: Object.fromEntries(request.snapshot.nodes.map((node) => [node.id, mediaRunState(node)])),
       messages: request.messages.map(({ role, content, askAnswer, askAnswers }) => ({
         role,
