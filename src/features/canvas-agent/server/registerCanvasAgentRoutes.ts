@@ -403,6 +403,14 @@ function toolLogLabel(name: string): string {
   return name.replace(/_/g, ' ');
 }
 
+function classifyAnchorRole(label: string, prompt = ''): 'protagonist' | 'opponent' | 'scene' | '' {
+  const text = `${label} ${prompt}`;
+  if (/场景|空镜|背景|废墟|神殿|庭院|环境/i.test(text)) return 'scene';
+  if (/对手|反派|敌方|魔尊|邪修|boss/i.test(text)) return 'opponent';
+  if (/三视图|主角|角色/i.test(text)) return 'protagonist';
+  return '';
+}
+
 function proposalFor(actions: CanvasAction[], userMessage: string): ActionProposal {
   const creates = actions.filter((action) => action.type === 'create_node').length;
   const updates = actions.filter((action) => action.type === 'update_node_params').length;
@@ -864,18 +872,22 @@ export function registerCanvasAgentRoutes(
         if (cid && readTaskState(cid)) {
           const anchorFactPatch: Record<string, unknown> = {};
           const anchorLines: string[] = [];
+          const assignedAnchorIds = new Set<string>();
           for (const item of landedEffected) {
             if (item.nodeType !== 'generator' && item.nodeType !== 'image') continue;
             const label = String(item.label || '');
-            if (/对手|反派|敌方|魔尊|邪修|boss/i.test(label)) {
+            const role = classifyAnchorRole(label);
+            if (!role || assignedAnchorIds.has(item.id)) continue;
+            assignedAnchorIds.add(item.id);
+            if (role === 'opponent') {
               anchorFactPatch.opponent_anchor = `three-view:${item.id}`;
               anchorFactPatch.opponent_quality = 'good';
               anchorLines.push(`- 对手锚点 节点：${item.id}`);
-            } else if (/场景|背景|废墟|神殿|庭院|环境/.test(label)) {
+            } else if (role === 'scene') {
               anchorFactPatch.scene_anchor = `three-view:${item.id}`;
               anchorFactPatch.scene_quality = 'good';
               anchorLines.push(`- 场景锚点 节点：${item.id}`);
-            } else if (/三视图|主角|角色/.test(label)) {
+            } else {
               anchorFactPatch.character_anchor = `three-view:${item.id}`;
               anchorFactPatch.character_quality = 'good';
               anchorLines.push(`- 主角锚点 节点：${item.id}`);
@@ -1530,14 +1542,24 @@ export function registerCanvasAgentRoutes(
     const runStates = parseRunStates(body.runStates);
     // 生成完成通知里带节点 id/type：按标题把三视图/对手/场景补成锚点，
     // 别因为模型没调 confirm_character_anchor 又把同一张卡问一遍。
+    const anchorRoleFor = (label: string, prompt = ''): 'protagonist' | 'opponent' | 'scene' | '' => {
+      const text = `${label} ${prompt}`;
+      if (/场景|空镜|背景|废墟|神殿|庭院|环境/i.test(text)) return 'scene';
+      if (/对手|反派|敌方|魔尊|邪修|boss/i.test(text)) return 'opponent';
+      if (/三视图|主角|角色/i.test(text)) return 'protagonist';
+      return '';
+    };
     const autoAnchors: { protagonist?: string; opponent?: string; scene?: string } = {};
+    const autoAnchorIds = new Set<string>();
     if (turnMessage.startsWith('[[自动]]')) {
       for (const match of turnMessage.matchAll(/已生成：(.+?)（id=([\w-]+)，type=([\w-]+)）/g)) {
         const [, title, nodeId, nodeType] = match;
         if (nodeType !== 'generator' && nodeType !== 'image') continue;
-        if (/对手|反派|敌方|魔尊|邪修|boss/i.test(title)) autoAnchors.opponent ||= `three-view:${nodeId}`;
-        else if (/场景|背景|废墟|神殿|庭院|环境/.test(title)) autoAnchors.scene ||= `three-view:${nodeId}`;
-        else if (/三视图|主角|角色/.test(title)) autoAnchors.protagonist ||= `three-view:${nodeId}`;
+        if (autoAnchorIds.has(nodeId)) continue;
+        const role = anchorRoleFor(title);
+        if (!role) continue;
+        autoAnchorIds.add(nodeId);
+        autoAnchors[role] ||= `three-view:${nodeId}`;
       }
     }
     const detectedAnchors: { protagonist?: string; opponent?: string; scene?: string } = { ...autoAnchors };
@@ -1545,10 +1567,12 @@ export function registerCanvasAgentRoutes(
       if (runStates[node.id] !== 'generated') continue;
       const type = String(node.nodeType || '');
       if (type !== 'generator' && type !== 'image') continue;
+      if (autoAnchorIds.has(node.id)) continue;
       const label = String(node.label || '');
-      if (/对手|反派|敌方|魔尊|邪修|boss/i.test(label)) detectedAnchors.opponent ||= `three-view:${node.id}`;
-      else if (/场景|背景|废墟|神殿|庭院|环境/.test(label)) detectedAnchors.scene ||= `three-view:${node.id}`;
-      else if (/三视图|主角|角色/.test(label)) detectedAnchors.protagonist ||= `three-view:${node.id}`;
+      const role = anchorRoleFor(label);
+      if (!role) continue;
+      autoAnchorIds.add(node.id);
+      detectedAnchors[role] ||= `three-view:${node.id}`;
     }
     if (Object.keys(detectedAnchors).length && db && conversation) {
       persistFacts({
@@ -4029,13 +4053,14 @@ export function registerCanvasAgentRoutes(
       }
       // 免费节点/连线直接落盘：模型本轮就能拿到真实 nodeId，付费运行才进审批。
       if (!process.argv.some((arg) => arg.includes('check.ts')) && conversation
-        && actions.some((action) => action.type === 'create_node' || action.type === 'connect_nodes')) {
+        && actions.some((action) => action.type === 'create_node' || action.type === 'connect_nodes' || action.type === 'update_node_params')) {
         try {
           const doc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
           const existingNodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
           const existingConnections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
           const idMap: Record<string, string> = {};
           const created: Array<Record<string, unknown>> = [];
+          const updated: Array<Record<string, unknown>> = [];
           let generatorIndex = existingNodes.filter((n) => String(n.type || '') === 'generator').length;
           let videoIndex = existingNodes.filter((n) => String(n.type || '') === 'video').length;
           for (const action of actions) {
@@ -4074,17 +4099,28 @@ export function registerCanvasAgentRoutes(
             if (existingConnections.some((edge) => String(edge.from || '') === from && String(edge.to || '') === to)) continue;
             existingConnections.push({ id: `c_${Math.random().toString(16).slice(2, 12)}_${Date.now()}`, from, to });
           }
+          for (const action of actions) {
+            if (action.type !== 'update_node_params') continue;
+            const target = existingNodes.find((node) => String(node.id || '') === action.nodeId);
+            if (!target) continue;
+            const patch = { ...(action.patch || {}) } as Record<string, unknown>;
+            delete patch.id;
+            delete patch.type;
+            delete patch.nodeId;
+            Object.assign(target, patch);
+            updated.push(target);
+          }
           saveCanvas(conversation.canvas_id, {
             nodes: existingNodes,
             connections: existingConnections,
             allow_empty_nodes: true,
           }, { userId: req.authUser?.id || '' });
           writeDigest(process.cwd(), conversation.id, buildDigest(existingNodes, existingConnections));
-          sendEvent(res, { type: 'canvas_mutated', nodes: created, connections: existingConnections });
+          sendEvent(res, { type: 'canvas_mutated', nodes: [...created, ...updated], connections: existingConnections });
           const log = {
             id: `canvas-write-${Date.now()}`,
             name: 'canvas_write',
-            label: `已直接落盘 ${created.length} 个节点、${existingConnections.length} 条连线`,
+            label: `已直接落盘 ${created.length} 个节点、${updated.length} 个更新、${existingConnections.length} 条连线`,
             state: 'done' as const,
           };
           persistedToolLogs.push(log);
@@ -4096,7 +4132,7 @@ export function registerCanvasAgentRoutes(
             writeTaskArtifact(conversation.id, kind, text, false);
           }
           actions = actions
-            .filter((action) => action.type !== 'create_node' && action.type !== 'connect_nodes')
+            .filter((action) => action.type !== 'create_node' && action.type !== 'connect_nodes' && action.type !== 'update_node_params')
             .map((action) => action.type === 'execute_node_skill'
               ? { ...action, nodeId: idMap[action.nodeId] || action.nodeId }
               : action);

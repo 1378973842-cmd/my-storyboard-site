@@ -8,9 +8,13 @@ export type CanvasNodeLike = {
 };
 
 export function declaredNodeIds(artifactText: string): string[] {
-  const ids = [...String(artifactText || '').matchAll(/节点[：:]\s*([A-Za-z0-9_-]+)/g)]
-    .map((match) => String(match[1] || '').trim())
-    .filter(Boolean);
+  const text = String(artifactText || '');
+  const ids = [
+    ...text.matchAll(/\b(?:gen|vid|img|prompt)_[a-zA-Z0-9]{6,}_\d{10,}\b/g),
+    ...text.matchAll(/节点[：:]\s*([A-Za-z0-9_-]+)/g),
+  ]
+    .map((match) => String(match[1] || match[0] || '').trim())
+    .filter((id) => /^(?:gen|vid|img|prompt)_[a-zA-Z0-9]{6,}_\d{10,}$/.test(id) || /^[A-Za-z0-9_-]{6,}$/.test(id));
   return [...new Set(ids)];
 }
 
