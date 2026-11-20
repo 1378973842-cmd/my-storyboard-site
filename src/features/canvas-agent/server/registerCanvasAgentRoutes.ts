@@ -2323,23 +2323,23 @@ export function registerCanvasAgentRoutes(
       const postNames = new Set(postProductionTools.map((tool) => tool.function.name));
       const postToolsEnabled = !process.argv.some((arg) => arg.includes('check.ts'));
       const allTurnTools = [...allCanvasAITools, ...runtimeInspectionTools, ...(postToolsEnabled ? postProductionTools : [])];
-      const turnTools = ask
-        ? allCanvasAITools.filter((tool) => tool.function.name === 'ask_user' || tool.function.name === 'remember_project_fact')
-        : isVideoPromptEditTurn
-          ? allCanvasAITools.filter((tool) => ['update_node_config', 'trigger_skill_execution'].includes(tool.function.name))
-        : isAnchorSelfCheckTurn
-          ? [...allCanvasAITools, ...runtimeInspectionTools].filter((tool) => (
-          ['create_canvas_nodes', 'connect_workflow_edges', 'view_image'].includes(tool.function.name)
-          && !(isAnchorSelfCheckTurn && visionInputs.length >= 3 && tool.function.name === 'view_image')
-        ))
-        : preparing
+      const turnTools = !isSelfCheckRuntime
         ? allTurnTools
-        : isSelfCheckRuntime
-          ? allTurnTools.filter((tool) => (
+        : ask
+          ? allCanvasAITools.filter((tool) => tool.function.name === 'ask_user' || tool.function.name === 'remember_project_fact')
+          : isVideoPromptEditTurn
+            ? allCanvasAITools.filter((tool) => ['update_node_config', 'trigger_skill_execution'].includes(tool.function.name))
+          : isAnchorSelfCheckTurn
+            ? [...allCanvasAITools, ...runtimeInspectionTools].filter((tool) => (
+            ['create_canvas_nodes', 'connect_workflow_edges', 'view_image'].includes(tool.function.name)
+            && !(isAnchorSelfCheckTurn && visionInputs.length >= 3 && tool.function.name === 'view_image')
+          ))
+          : preparing
+          ? allTurnTools
+          : allTurnTools.filter((tool) => (
             ((stageAllowedTools[stage] || []).includes(tool.function.name) || inspectionNames.has(tool.function.name) || (postToolsEnabled && postNames.has(tool.function.name)))
             && !(deterministicAnchorsCreated && stage === 'anchors' && tool.function.name === 'create_canvas_nodes')
-          ))
-          : allTurnTools;
+          ));
       const remaining = Math.max(0, MAX_TURN_TOOL_CALLS - usedToolCalls);
       if (terminalToolSeen || (useTools && remaining === 0)) {
         console.log('[canvas-agent] react budget', { used: usedToolCalls, max: MAX_TURN_TOOL_CALLS, tools: 0, mode: terminalToolSeen ? 'terminal-tool' : 'final-text' });
@@ -2899,7 +2899,8 @@ export function registerCanvasAgentRoutes(
               if (kind === 'anchors' && !declaredNodeIds(String(args.content || '')).length) {
                 throw new Error('anchors.md 没有真实节点 id：先 create_canvas_nodes 建锚点节点，再把真实 id 写进 anchors.md。');
               }
-              const written = writeTaskArtifact(conversation.id, kind, String(args.content || ''), Boolean(args.append));
+              const isAppend = args.mode === 'append' || Boolean(args.append);
+              const written = writeTaskArtifact(conversation.id, kind, String(args.content || ''), isAppend);
               lastSafeAction = kind;
               if (kind === 'storyboard') {
                 const sbFrags = parseStoryboardFragments(readTaskArtifact(conversation.id, 'storyboard'));
@@ -2922,7 +2923,7 @@ export function registerCanvasAgentRoutes(
                 kind,
                 path: `${kind}.md`,
                 chars: written.chars,
-                mode: args.mode === 'append' || Boolean(args.append) ? 'append' : 'overwrite',
+                mode: isAppend ? 'append' : 'overwrite',
                 ...(draftCompletedInLoop ? { completed: 'draft' } : {}),
               });
               const log = { id: `task-ledger-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: 'task_ledger', label: `文件账本：已写入 ${kind}.md（${written.chars} 字）`, state: 'done' as const };
@@ -2958,21 +2959,13 @@ export function registerCanvasAgentRoutes(
             function: { name: call.function.name, arguments: call.function.arguments },
           })),
         };
-        if (draftCompletedInLoop) {
-          first = await callTurnModel(model, [
-            ...messages,
-            assistantToolMessage,
-            ...toolResults,
-            { role: 'user', content: '定稿已完成，账本当前在「锚点登记与创建」。现在必须调用 create_canvas_nodes 创建 3 个 generator 锚点节点（主角、对手、场景，ratio 16:9），不要再调用 start_production_task / write_task_artifact，也不要用纯文本停住。' },
-          ], true, controller.signal);
+        messages.push(assistantToolMessage, ...toolResults);
+        if (isSelfCheckRuntime && draftCompletedInLoop) {
+          messages.push({ role: 'user', content: '定稿已完成，账本当前在「锚点登记与创建」。现在必须调用 create_canvas_nodes 创建 3 个 generator 锚点节点（主角、对手、场景，ratio 16:9），不要再调用 start_production_task / write_task_artifact，也不要用纯文本停住。' });
+          first = await callTurnModel(model, messages, true, controller.signal);
           break;
         }
-        first = await callTurnModel(
-          model,
-          [...messages, assistantToolMessage, ...toolResults],
-          true,
-          controller.signal,
-        );
+        first = await callTurnModel(model, messages, true, controller.signal);
         const roundContent = extractTextLlmMessageContent(model, first).trim();
         if (roundContent) lastNonEmptyContent = roundContent;
       }
@@ -3095,9 +3088,10 @@ export function registerCanvasAgentRoutes(
         const visionFollowup = extraVision.length
           ? [{ role: 'user', content: userContentWithImages('补充画布感知图片，请直接观察像素。', extraVision) }]
           : [];
+        messages.push(assistantToolMessage, ...toolResults, ...visionFollowup);
         first = await callTurnModel(
           model,
-          [...messages, assistantToolMessage, ...toolResults, ...visionFollowup],
+          messages,
           true,
           controller.signal,
         );
