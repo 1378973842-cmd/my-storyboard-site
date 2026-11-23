@@ -50,6 +50,16 @@ For a new task your first reply is an analysis, not a proposal: read every attac
 
 判据：下一步由「第一条未划掉的 todo」算出，不由模型读规则判断。
 
+### 禁止口头预告代替执行
+
+严格禁止用「下一步我会建节点/连线/发审批」「接下来将生成视频」这类口头预告代替工具调用。只要：
+
+- 前置锚点已全部就绪；
+- 分镜账本（draft / storyboard / index）已写入；
+- 用户已明确同意继续或已批准运行；
+
+就必须在**同一轮**直接调用 `create_canvas_nodes` 建视频节点、调用 `connect_workflow_edges` 连线，并调用 `trigger_skill_execution` 发起审批；只有工具成功或缺少用户批准时才停。不得以「先保存账本、下一轮再建」为由停轮。
+
 ## 一次规划，两阶段推进
 
 ### 规划阶段（不生成任何节点）

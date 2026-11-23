@@ -2427,6 +2427,10 @@ export function registerCanvasAgentRoutes(
       ? `\n\n[current_video_node]\nid=${String(existingVideoNode?.id || '')}\nprompt=${String(existingVideoNode?.prompt || '')}`
       : '';
     const MAX_TURN_TOOL_CALLS = 5;
+    const READ_ONLY_TOOL_NAMES = new Set([
+      'read_task_artifact', 'read_skill_file', 'get_node_details', 'view_image',
+      'view_video', 'frame_grid', 'search_canvas_nodes', 'recall_memory',
+    ]);
     let usedToolCalls = 0;
     let terminalToolSeen = false;
     let contextUsageReporter: ((result: Record<string, unknown>) => void) | null = null;
@@ -2475,7 +2479,9 @@ export function registerCanvasAgentRoutes(
         if (!useTools) return result;
         const calls = parseToolCalls(result);
         const kept = calls;
-        usedToolCalls += 1;
+        const readOnlyRound = kept.length > 0
+          && kept.every((call) => READ_ONLY_TOOL_NAMES.has(call.function.name));
+        if (!readOnlyRound) usedToolCalls += 1;
         if (kept.some((call) => TERMINAL_TOOL_NAMES.has(call.function.name))) terminalToolSeen = true;
         if (kept.length < calls.length) {
           const choices = (result as { choices?: Array<{ message?: Record<string, unknown> }> }).choices;
@@ -5087,9 +5093,12 @@ export function registerCanvasAgentRoutes(
         streamText(res, persistedText);
       } else if (taskNotice && !actions.length && !asks.length) {
         const savedMatch = /已写入\s+([a-z]+)\.md/.exec(taskNotice);
-        persistedText = savedMatch
-          ? `已保存 ${savedMatch[1]}.md。需要继续下一步时，直接回复「继续」。`
-          : '已保存当前进度。需要继续下一步时，直接回复「继续」。';
+        const previousBody = lastNonEmptyContent.trim().startsWith('{') ? '' : lastNonEmptyContent.trim();
+        persistedText = budgetClosingText
+          || previousBody
+          || (savedMatch
+            ? `已保存 ${savedMatch[1]}.md。需要继续下一步时，直接回复「继续」。`
+            : '已保存当前进度。需要继续下一步时，直接回复「继续」。');
         if (usedToolCalls < MAX_TURN_TOOL_CALLS && !terminalToolSeen) {
           try {
             const followUp = await callTurnModel(model, [
