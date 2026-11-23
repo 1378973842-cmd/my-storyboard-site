@@ -411,6 +411,95 @@ function classifyAnchorRole(label: string, prompt = ''): 'protagonist' | 'oppone
   return '';
 }
 
+const LAYOUT_GAP_X = 120;
+const LAYOUT_GAP_Y = 80;
+const LAYOUT_SAFE = 48;
+const LAYOUT_TOP = 220;
+const LAYOUT_COL_ANCHOR = 120;
+const LAYOUT_COL_VIDEO = 1122;
+const LAYOUT_COL_POST = 2124;
+
+function estimateNodeSize(node: Record<string, unknown>): { w: number; h: number } {
+  const displayW = Number(node._displayW);
+  const displayH = Number(node._displayH);
+  if (Number.isFinite(displayW) && displayW >= 160 && Number.isFinite(displayH) && displayH >= 120) {
+    return { w: displayW, h: displayH };
+  }
+  const type = String(node.type || node.nodeType || 'image');
+  if (type === 'video') return { w: 882, h: 496 };
+  if (type === 'prompt') return { w: 320, h: 240 };
+  const ratio = String(node.ratio || node.aspectRatio || (node.initialParams as Record<string, unknown> | undefined)?.ratio || '16:9');
+  if (/9\s*:\s*16/.test(ratio)) return { w: 496, h: 882 };
+  if (/1\s*:\s*1/.test(ratio)) return { w: 600, h: 600 };
+  return { w: 882, h: 496 };
+}
+
+function resolveCleanNodePosition(
+  node: Record<string, unknown>,
+  existingNodes: Array<Record<string, unknown>>,
+  connections: Array<Record<string, unknown>>,
+): { x: number; y: number } {
+  const type = String(node.type || node.nodeType || 'image');
+  const size = estimateNodeSize(node);
+  const findNode = (id: string) => existingNodes.find((item) => String(item.id || '') === id);
+  const oldId = String(node.replacesNodeId || '').split(':').pop() || '';
+  const oldNode = oldId ? findNode(oldId) : undefined;
+  const tempId = String(node.tempId || node.id || '');
+  const incoming = connections.filter((edge) => String(edge.to || edge.targetNodeId || '') === tempId);
+  const upstream = incoming
+    .map((edge) => findNode(String(edge.from || edge.sourceNodeId || '')))
+    .filter((item): item is Record<string, unknown> => Boolean(item));
+  const sourceVideo = upstream.find((item) => String(item.type || '') === 'video');
+  const producer = String(node.producedBy || node.toolName || node.agentTool || node.title || '');
+  const isPost = /extract_video_frames|composite_video|后期|成片|合成/i.test(producer);
+  let x: number;
+  let y: number;
+
+  if (oldNode) {
+    x = Number(oldNode.x) || LAYOUT_COL_ANCHOR;
+    y = (Number(oldNode.y) || LAYOUT_TOP) + estimateNodeSize(oldNode).h + LAYOUT_GAP_Y;
+  } else if (sourceVideo && (type === 'image' || type === 'video' || isPost)) {
+    x = (Number(sourceVideo.x) || LAYOUT_COL_VIDEO) + estimateNodeSize(sourceVideo).w + LAYOUT_GAP_X;
+    y = Number(sourceVideo.y) || LAYOUT_TOP;
+  } else if (type === 'video') {
+    x = LAYOUT_COL_VIDEO;
+    if (upstream.length) {
+      const centers = upstream.map((item) => (Number(item.y) || LAYOUT_TOP) + estimateNodeSize(item).h / 2);
+      y = centers.reduce((sum, value) => sum + value, 0) / centers.length - size.h / 2;
+    } else {
+      const sameColumn = existingNodes.filter((item) => String(item.type || '') === 'video' && Number(item.x) === LAYOUT_COL_VIDEO);
+      y = sameColumn.length
+        ? Math.max(...sameColumn.map((item) => (Number(item.y) || LAYOUT_TOP) + estimateNodeSize(item).h)) + LAYOUT_GAP_Y
+        : LAYOUT_TOP + 300;
+    }
+  } else {
+    x = LAYOUT_COL_ANCHOR;
+    const sameColumn = existingNodes.filter((item) => {
+      const itemType = String(item.type || '');
+      return ['generator', 'image', 'prompt'].includes(itemType) && Number(item.x) === LAYOUT_COL_ANCHOR;
+    });
+    y = sameColumn.length
+      ? Math.max(...sameColumn.map((item) => (Number(item.y) || LAYOUT_TOP) + estimateNodeSize(item).h)) + LAYOUT_GAP_Y
+      : LAYOUT_TOP;
+  }
+
+  const overlaps = (candidateX: number, candidateY: number) => existingNodes.find((item) => {
+    const otherX = Number(item.x) || 0;
+    const otherY = Number(item.y) || 0;
+    const other = estimateNodeSize(item);
+    return candidateX < otherX + other.w + LAYOUT_SAFE
+      && candidateX + size.w + LAYOUT_SAFE > otherX
+      && candidateY < otherY + other.h + LAYOUT_SAFE
+      && candidateY + size.h + LAYOUT_SAFE > otherY;
+  });
+  let collided = overlaps(x, y);
+  for (let guard = 0; collided && guard < 100; guard += 1) {
+    y = (Number(collided.y) || LAYOUT_TOP) + estimateNodeSize(collided).h + LAYOUT_GAP_Y;
+    collided = overlaps(x, y);
+  }
+  return { x, y };
+}
+
 function proposalFor(actions: CanvasAction[], userMessage: string): ActionProposal {
   const creates = actions.filter((action) => action.type === 'create_node').length;
   const updates = actions.filter((action) => action.type === 'update_node_params').length;
@@ -2600,6 +2689,7 @@ export function registerCanvasAgentRoutes(
       let persistedText = '';
       let persistedThinking = '';
       let persistedPromptIndex: PromptIndex | null = null;
+    let directWriteSummary = '';
       let persistedContextUsage: Record<string, unknown> | null = null;
       const contextLimit = Math.max(1000, Number(process.env.CANVAS_AGENT_CONTEXT_LIMIT) || 200000);
       const recordContextUsage = (result: Record<string, unknown>) => {
@@ -3385,7 +3475,8 @@ export function registerCanvasAgentRoutes(
               ...(Array.isArray(node.referenceNodeIds) ? node.referenceNodeIds : []),
               node.startFrameImageNodeId,
               node.endFrameImageNodeId,
-            ].map(String).filter(Boolean);
+            ].filter((v) => v !== undefined && v !== null && String(v).trim() !== '' && String(v) !== 'undefined')
+              .map((v) => String(v).trim());
             const missing = refs
               .map((ref) => allNodes.find((item) => String(item.id || '') === ref))
               .filter((refNode) => !refNode || !hasUpstreamArtifact(refNode));
@@ -3430,7 +3521,7 @@ export function registerCanvasAgentRoutes(
       if (selfHealCircuitOpen) {
         first = { choices: [{ message: { role: 'assistant', content: '同一工具错误已连续失败 3 次，已停止自动重试。请查看工具记录后调整参数，或告诉我改用哪条替代路径。' } }] };
       }
-      const taggedThinking = extractTextLlmMessageContent(model, first).match(/<think>([\s\S]*?)<\/think>/i)?.[1]?.trim() || '';
+      const taggedThinking = extractTextLlmMessageContent(model, first).match(/<think(?:ing)?>([\s\S]*?)<\/think(?:ing)?>/i)?.[1]?.trim() || '';
       const reasoningText = extractReasoningText(first) || taggedThinking;
       if (reasoningText) {
         persistedThinking = reasoningText.slice(0, 6000);
@@ -4121,7 +4212,7 @@ export function registerCanvasAgentRoutes(
         : firstText;
       const safeFirstText = rawSafeFirstText
         .replace(/<card[a-z0-9_-]*\b[^>]*>[\s\S]*?<\/card[a-z0-9_-]*>|<card[a-z0-9_-]*\b[^>]*\/?>/gi, '')
-        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
         .replace(/<video_prompt>[\s\S]*?<\/video_prompt>/gi, '')
         .replace(/^\s*\[\[(?:自动|运行审批|状态更新)[^\]]*\]\]\s*/gim, '')
         .replace(/\{\{\s*ask_user[\s\S]*?\}\}/gi, '')
@@ -4684,30 +4775,42 @@ export function registerCanvasAgentRoutes(
           const updated: Array<Record<string, unknown>> = [];
           let generatorIndex = existingNodes.filter((n) => String(n.type || '') === 'generator').length;
           let videoIndex = existingNodes.filter((n) => String(n.type || '') === 'video').length;
+          const layoutConnections = [
+            ...existingConnections.map((edge) => ({ from: edge.from, to: edge.to })),
+            ...actions
+              .filter((action) => action.type === 'connect_nodes')
+              .map((action) => ({
+                from: idMap[action.sourceNodeId] || action.sourceNodeId,
+                to: idMap[action.targetNodeId] || action.targetNodeId,
+              })),
+          ];
           for (const action of actions) {
             if (action.type !== 'create_node') continue;
             const params = (action.initialParams || {}) as Record<string, unknown>;
             const type = String(action.nodeType || 'image');
             const prefix = type === 'video' ? 'vid' : type === 'generator' ? 'gen' : type === 'prompt' ? 'prompt' : 'img';
             const realId = `${prefix}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
-            const oldId = String(params.replacesNodeId || '').split(':').pop() || '';
-            const oldNode = oldId ? existingNodes.find((n) => String(n.id || '') === oldId) : undefined;
-            const position = action.position
-              || (oldNode ? { x: Number(oldNode.x) || 220, y: (Number(oldNode.y) || 220) + 240 } : null)
-              || (type === 'video'
-                ? { x: 560 + videoIndex * 380, y: 620 }
-                : { x: 220 + generatorIndex * 340, y: 220 });
-            if (type === 'video') videoIndex += 1;
-            else if (type === 'generator') generatorIndex += 1;
             const node: Record<string, unknown> = {
               ...params,
               id: realId,
               type,
-              x: position.x,
-              y: position.y,
+              tempId: String(action.tempId || ''),
               w: Number(params.w) || 260,
               title: String(params.title || params.name || (type === 'video' ? '成片视频' : '生成节点')),
             };
+            const oldId = String(params.replacesNodeId || '').split(':').pop() || '';
+            const oldNode = oldId ? existingNodes.find((n) => String(n.id || '') === oldId) : undefined;
+            const position = !isSelfCheckRuntime
+              ? resolveCleanNodePosition(node, existingNodes, layoutConnections)
+              : (action.position
+                || (oldNode ? { x: Number(oldNode.x) || 220, y: (Number(oldNode.y) || 220) + 240 } : null)
+                || (type === 'video'
+                  ? { x: 560 + videoIndex * 380, y: 620 }
+                  : { x: 220 + generatorIndex * 340, y: 220 }));
+            if (type === 'video') videoIndex += 1;
+            else if (type === 'generator') generatorIndex += 1;
+            node.x = position.x;
+            node.y = position.y;
             if (type === 'generator' && !String(node.model || '').trim()) {
               node.model = 'nano-banana-pro-稳定';
             }
@@ -4741,6 +4844,11 @@ export function registerCanvasAgentRoutes(
           }, { userId: req.authUser?.id || '' });
           writeDigest(process.cwd(), conversation.id, buildDigest(existingNodes, existingConnections));
           sendEvent(res, { type: 'canvas_mutated', nodes: [...created, ...updated], connections: existingConnections });
+          directWriteSummary = [
+            created.length ? `已直接创建 ${created.length} 个节点` : '',
+            updated.length ? `已直接更新 ${updated.length} 个节点配置` : '',
+            existingConnections.length ? `已直接连接 ${existingConnections.length} 条连线` : '',
+          ].filter(Boolean).join('；') || '已直接写入画布';
           const log = {
             id: `canvas-write-${Date.now()}`,
             name: 'canvas_write',
@@ -5265,7 +5373,7 @@ export function registerCanvasAgentRoutes(
         persistedText = safeFirstText || `记下了：${remembered.map((item) => item.key).join('、')}。`;
         if (!calls.length) streamText(res, persistedText);
       } else {
-        persistedText = safeFirstText || '我暂时没有生成可执行的画布建议，请换一种方式描述目标。';
+        persistedText = safeFirstText || directWriteSummary || '我暂时没有生成可执行的画布建议，请换一种方式描述目标。';
         if (!calls.length) streamText(res, persistedText);
       }
       // 准备阶段的服务端兜底：模型只建任务、没发 ask_user 时，必须补一张卡。
