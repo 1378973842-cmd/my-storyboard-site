@@ -1305,6 +1305,7 @@ export function AgentFloatingPanel({
 
   const handleAgentEvent = useCallback(
     (assistantId: string, event: CanvasAgentStreamEvent) => {
+      if (event.type === 'meta' || event.type === 'delta' || event.type === 'done') setError('');
       if (event.type === 'meta') {
         if (event.conversationId) {
           conversationIdRef.current = event.conversationId;

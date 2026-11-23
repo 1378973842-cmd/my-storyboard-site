@@ -4245,6 +4245,7 @@ export function registerCanvasAgentRoutes(
         .replace(/<card[a-z0-9_-]*\b[^>]*>[\s\S]*?<\/card[a-z0-9_-]*>|<card[a-z0-9_-]*\b[^>]*\/?>/gi, '')
         .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
         .replace(/<video_prompt>[\s\S]*?<\/video_prompt>/gi, '')
+        .replace(/<video_prompt>[\s\S]*$/gi, '')
         .replace(/^\s*\[\[(?:自动|运行审批|状态更新)[^\]]*\]\]\s*/gim, '')
         .replace(/\{\{\s*ask_user[\s\S]*?\}\}/gi, '')
         .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '')
@@ -4291,6 +4292,44 @@ export function registerCanvasAgentRoutes(
           }
           return action;
         });
+      }
+      // 所有 live 运行绘制的节点都在这里兜底解析占位符，绝不把 __FROM... 写进画布。
+      let unresolvedVideoPromptTag = false;
+      const sanitizedActions: CanvasAction[] = [];
+      for (const action of actions) {
+        if (action.type === 'create_node') {
+          const params = (action.initialParams || {}) as Record<string, unknown>;
+          const prompt = String(params.prompt || '');
+          if (!prompt.includes('__FROM_VIDEO_PROMPT_TAG__')) {
+            sanitizedActions.push(action);
+            continue;
+          }
+          if (!extractedVideoPrompt) {
+            unresolvedVideoPromptTag = true;
+            continue;
+          }
+          sanitizedActions.push({ ...action, initialParams: { ...params, prompt: prompt.split('__FROM_VIDEO_PROMPT_TAG__').join(extractedVideoPrompt) } });
+          continue;
+        }
+        if (action.type === 'update_node_params') {
+          const patch = (action.patch || {}) as Record<string, unknown>;
+          const prompt = String(patch.prompt || '');
+          if (!prompt.includes('__FROM_VIDEO_PROMPT_TAG__')) {
+            sanitizedActions.push(action);
+            continue;
+          }
+          if (!extractedVideoPrompt) {
+            unresolvedVideoPromptTag = true;
+            continue;
+          }
+          sanitizedActions.push({ ...action, patch: { ...patch, prompt: prompt.split('__FROM_VIDEO_PROMPT_TAG__').join(extractedVideoPrompt) } });
+          continue;
+        }
+        sanitizedActions.push(action);
+      }
+      actions = sanitizedActions;
+      if (unresolvedVideoPromptTag) {
+        toolArgNotice = '视频提示词占位符未解析：本轮回复缺少 <video_prompt>...</video_prompt> 内容。请重新输出完整视频提示词，或直接把完整视频提示词填进节点 prompt；占位符不会落盘。';
       }
       if (isSelfCheckRuntime && extractedVideoPrompt && !actions.some((a) => (
         (a.type === 'create_node' && a.nodeType === 'video')

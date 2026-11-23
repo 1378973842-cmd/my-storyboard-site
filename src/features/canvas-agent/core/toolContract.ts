@@ -24,7 +24,7 @@ const CORE_CONTRACTS: ToolContract[] = [
     mutatesCanvas: true,
     requiresApproval: false,
     idempotent: false,
-    resultStatus: 'queued_for_user_approval',
+    resultStatus: 'direct_write_scheduled',
   },
   {
     name: 'connect_workflow_edges',
@@ -32,7 +32,7 @@ const CORE_CONTRACTS: ToolContract[] = [
     mutatesCanvas: true,
     requiresApproval: false,
     idempotent: true,
-    resultStatus: 'queued_for_user_approval',
+    resultStatus: 'direct_write_scheduled',
   },
   {
     name: 'update_node_config',
@@ -40,7 +40,7 @@ const CORE_CONTRACTS: ToolContract[] = [
     mutatesCanvas: true,
     requiresApproval: false,
     idempotent: false,
-    resultStatus: 'queued_for_user_approval',
+    resultStatus: 'direct_write_scheduled',
   },
   {
     name: 'trigger_skill_execution',
