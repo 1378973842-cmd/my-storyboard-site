@@ -4863,16 +4863,36 @@ export function registerCanvasAgentRoutes(
             for (const [tempId, realId] of Object.entries(idMap)) text = text.split(tempId).join(realId);
             writeTaskArtifact(conversation.id, kind, text, false);
           }
-          const directFacts = taskForTurn?.facts || gateFacts;
+          const directFacts = readTaskState(conversation.id)?.facts || taskForTurn?.facts || gateFacts;
           const directFactPatch: Record<string, unknown> = {};
-          for (const key of ['character_anchor', 'opponent_anchor', 'scene_anchor'] as const) {
-            const oldId = String(directFacts[key] || '').split(':').pop() || '';
-            const realId = idMap[oldId];
-            if (realId) directFactPatch[key] = `three-view:${realId}`;
+          const replaceTempIds = (value: string) => {
+            let next = value;
+            for (const [tempId, realId] of Object.entries(idMap)) next = next.split(tempId).join(realId);
+            return next;
+          };
+          for (const [key, value] of Object.entries(directFacts || {})) {
+            if (typeof value === 'string') {
+              const next = replaceTempIds(value);
+              if (next !== value) directFactPatch[key] = next;
+            } else if (key === 'anchor_history' && Array.isArray(value)) {
+              const history = value.map((item) => {
+                if (!item || typeof item !== 'object') return item;
+                const record = item as Record<string, unknown>;
+                return {
+                  ...record,
+                  ...(typeof record.from === 'string' ? { from: replaceTempIds(record.from) } : {}),
+                  ...(typeof record.to === 'string' ? { to: replaceTempIds(record.to) } : {}),
+                };
+              });
+              if (JSON.stringify(history) !== JSON.stringify(value)) directFactPatch[key] = history;
+            }
           }
           if (Object.keys(directFactPatch).length) {
             updateTaskFacts(conversation.id, directFactPatch);
-            if (db) persistFacts(directFactPatch);
+            if (db) {
+              persistFacts(directFactPatch);
+              writeConversationStageData(db, req.authUser?.id || '', conversation.id, { facts: directFactPatch });
+            }
             if (taskForTurn) taskForTurn.facts = { ...(taskForTurn.facts || {}), ...directFactPatch };
           }
           actions = actions
@@ -5371,6 +5391,16 @@ export function registerCanvasAgentRoutes(
         streamText(res, persistedText);
       } else if (remembered.length) {
         persistedText = safeFirstText || `记下了：${remembered.map((item) => item.key).join('、')}。`;
+        if (!calls.length) streamText(res, persistedText);
+      } else if (/\[\[自动\]\]/.test(turnMessage) && /生成失败/.test(turnMessage)
+        && !safeFirstText && !asks.length) {
+        const failedNode = effectedNodes.find((node) => (
+          String((node as unknown as Record<string, unknown>).agentLastError || '').trim()
+          || runStates[String(node.id)] === 'failed'
+        )) as unknown as Record<string, unknown> | undefined;
+        const reason = String(failedNode?.agentLastError || '').trim()
+          || (runStates[String(failedNode?.id || '')] === 'failed' ? '上游生成任务失败' : '上游网络波动或成品下载失败（fetch failed）');
+        persistedText = `本轮生成失败：${reason}。请点击重试，或新建 v3 节点重新生成。`;
         if (!calls.length) streamText(res, persistedText);
       } else {
         persistedText = safeFirstText || directWriteSummary || '我暂时没有生成可执行的画布建议，请换一种方式描述目标。';

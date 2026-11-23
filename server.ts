@@ -382,8 +382,9 @@ async function persistAiImageToLocalStorage(
     buffer = Buffer.from(m[2].replace(/\s/g, ""), "base64");
   } else if (/^https?:\/\//i.test(input)) {
     const maxBytes = Number(process.env.UPSTREAM_IMAGE_PROXY_MAX_BYTES || 50 * 1024 * 1024);
-    const timeoutMs = Number(process.env.UPSTREAM_IMAGE_PROXY_TIMEOUT_MS || 120000);
+    const timeoutMs = Number(process.env.UPSTREAM_IMAGE_PROXY_TIMEOUT_MS || 30000);
     const maxAttempts = 3;
+    const retryDelays = [800, 2000, 4000];
     let lastErr: Error | null = null;
     let downloaded: Buffer | undefined;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -416,13 +417,16 @@ async function persistAiImageToLocalStorage(
         break;
       } catch (e) {
         lastErr = e instanceof Error ? e : new Error(String(e));
-        if (lastErr.message === "__PERSIST_EMPTY_BODY__" && attempt < maxAttempts) {
-          console.warn("[persist-image] upstream body empty, retrying", {
+        if (attempt < maxAttempts) {
+          const delay = retryDelays[attempt - 1] || 4000;
+          console.warn("[persist-image] upstream download failed, retrying", {
             attempt,
             maxAttempts,
+            delay,
+            error: lastErr.message,
             url: input.slice(0, 160),
           });
-          await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
+          await new Promise((resolve) => setTimeout(resolve, delay));
           continue;
         }
         if (lastErr.message === "__PERSIST_EMPTY_BODY__") {

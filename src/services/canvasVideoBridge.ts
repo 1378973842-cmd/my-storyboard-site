@@ -127,6 +127,45 @@ function collectUrls(list: CanvasVideoPayload["images"]): string[] {
   return out;
 }
 
+async function fetchVideoWithRetry(
+  input: string,
+  timeoutMs: number,
+): Promise<{ buffer: Buffer; contentType: string }> {
+  const maxAttempts = 3;
+  const retryDelays = [800, 2000, 4000];
+  let lastErr: Error | null = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new Error("VIDEO_PERSIST_FETCH_TIMEOUT")), timeoutMs);
+    try {
+      const res = await fetch(input, { signal: ctrl.signal });
+      if (!res.ok) throw new Error(`下载视频失败 (${res.status})`);
+      const contentType = (res.headers.get("content-type") || "").toLowerCase();
+      const arr = await res.arrayBuffer();
+      if (arr.byteLength <= 0) throw new Error("上游视频为空");
+      return { buffer: Buffer.from(arr), contentType };
+    } catch (e) {
+      lastErr = e instanceof Error ? e : new Error(String(e));
+      if (attempt < maxAttempts) {
+        const delay = retryDelays[attempt - 1] || 4000;
+        console.warn("[canvas-video] upstream download failed, retrying", {
+          attempt,
+          maxAttempts,
+          delay,
+          error: lastErr.message,
+          url: input.slice(0, 160),
+        });
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        continue;
+      }
+      throw lastErr;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr || new Error("下载视频失败");
+}
+
 async function persistRemoteVideo(url: string, projectRoot: string): Promise<string> {
   const input = String(url || "").trim();
   if (!input) throw new Error("空视频 URL");
@@ -136,53 +175,42 @@ async function persistRemoteVideo(url: string, projectRoot: string): Promise<str
   mkdirSync(uploadsDir, { recursive: true });
 
   const maxBytes = Number(process.env.UPSTREAM_VIDEO_PROXY_MAX_BYTES || 200 * 1024 * 1024);
-  const timeoutMs = Number(process.env.UPSTREAM_VIDEO_PROXY_TIMEOUT_MS || 300000);
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(input, { signal: ctrl.signal });
-    if (!res.ok) throw new Error(`下载视频失败 (${res.status})`);
-    const ct = (res.headers.get("content-type") || "").toLowerCase();
-    const arr = await res.arrayBuffer();
-    if (arr.byteLength <= 0) throw new Error("上游视频为空");
-    if (arr.byteLength > maxBytes) {
-      throw new Error(`视频过大（上限 ${(maxBytes / (1024 * 1024)).toFixed(0)} MB）`);
-    }
-    let ext = ".mp4";
-    try {
-      const pathname = new URL(input).pathname.toLowerCase();
-      if (pathname.endsWith(".webm")) ext = ".webm";
-      else if (pathname.endsWith(".mov")) ext = ".mov";
-      else if (pathname.endsWith(".mp4")) ext = ".mp4";
-    } catch {
-      /* ignore */
-    }
-    if (ct.includes("webm")) ext = ".webm";
-    else if (ct.includes("quicktime") || ct.includes("mov")) ext = ".mov";
-
-    const filename = `video_${uuidv4().replace(/-/g, "").slice(0, 16)}${ext}`;
-    const url = `/uploads/canvas/${filename}`;
-    const abs = path.join(uploadsDir, filename);
-    const buffer = Buffer.from(arr);
-    // OSS 私有读：启用时优先写入 OSS，本地仍写一份兜底
-    try {
-      const oss = await import("./ossStore.js");
-      if (oss.isOssEnabled()) {
-        await oss.uploadBufferToOss({
-          key: oss.mapUploadsPathToKey(url),
-          buffer,
-          mime: ct || "video/mp4",
-          meta: { kind: "canvas-video" },
-        });
-      }
-    } catch (e) {
-      console.warn("[canvas-video] OSS 上传失败，保留本地", (e as Error)?.message);
-    }
-    writeFileSync(abs, buffer);
-    return url;
-  } finally {
-    clearTimeout(timer);
+  const timeoutMs = Number(process.env.UPSTREAM_VIDEO_PROXY_TIMEOUT_MS || 30000);
+  const { buffer, contentType: ct } = await fetchVideoWithRetry(input, timeoutMs);
+  if (buffer.byteLength > maxBytes) {
+    throw new Error(`视频过大（上限 ${(maxBytes / (1024 * 1024)).toFixed(0)} MB）`);
   }
+  let ext = ".mp4";
+  try {
+    const pathname = new URL(input).pathname.toLowerCase();
+    if (pathname.endsWith(".webm")) ext = ".webm";
+    else if (pathname.endsWith(".mov")) ext = ".mov";
+    else if (pathname.endsWith(".mp4")) ext = ".mp4";
+  } catch {
+    /* ignore */
+  }
+  if (ct.includes("webm")) ext = ".webm";
+  else if (ct.includes("quicktime") || ct.includes("mov")) ext = ".mov";
+
+  const filename = `video_${uuidv4().replace(/-/g, "").slice(0, 16)}${ext}`;
+  const webPath = `/uploads/canvas/${filename}`;
+  const abs = path.join(uploadsDir, filename);
+  // OSS 私有读：启用时优先写入 OSS，本地仍写一份兜底
+  try {
+    const oss = await import("./ossStore.js");
+    if (oss.isOssEnabled()) {
+      await oss.uploadBufferToOss({
+        key: oss.mapUploadsPathToKey(webPath),
+        buffer,
+        mime: ct || "video/mp4",
+        meta: { kind: "canvas-video" },
+      });
+    }
+  } catch (e) {
+    console.warn("[canvas-video] OSS 上传失败，保留本地", (e as Error)?.message);
+  }
+  writeFileSync(abs, buffer);
+  return webPath;
 }
 
 function validateVideoPayload(payload: CanvasVideoPayload): { prompt: string; model: string } {
