@@ -127,8 +127,9 @@ export async function runProposalApply<T>(
     persist: (current: ActionProposal) => Promise<number>;
     queue: ProposalWriteQueue;
   },
+  allowRetry = false,
 ): Promise<{ choices: T[]; idMap?: Record<string, string> } | 'rejected'> {
-  if (proposal.status !== 'pending') return 'rejected';
+  if (proposal.status !== 'pending' && !(allowRetry && proposal.status === 'exec_failed')) return 'rejected';
   deps.update(proposal.id, { status: 'applying', error: '' });
   let choices: T[] = [];
   let idMap: Record<string, string> | undefined;

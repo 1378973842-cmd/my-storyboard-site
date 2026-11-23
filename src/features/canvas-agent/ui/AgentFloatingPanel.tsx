@@ -647,6 +647,7 @@ export function AgentFloatingPanel({
   // （不依赖审批卡上的 id，避免临时 id/换版本时漏通知）。
   const anchorWatchRef = useRef(false);
   const anchorWatchStartedAt = useRef(0);
+  const anchorWatchBaselineRef = useRef<Set<string>>(new Set());
   const [askAnswers, setAskAnswers] = useState<Record<string, AskAnswer>>({});
   const [anchorHistory, setAnchorHistory] = useState<Array<{ role: string; from: string; to: string; at: number }>>([]);
   const [promptIndexes, setPromptIndexes] = useState<Record<string, PromptIndex>>({});
@@ -1067,7 +1068,9 @@ export function AgentFloatingPanel({
 
   const applyProposal = useCallback(
     async (proposal: ActionProposal) => {
-      if (proposal.status !== 'pending') return;
+      if (proposal.status !== 'pending' && proposal.status !== 'exec_failed') return;
+      const retryingFailed = proposal.status === 'exec_failed';
+      if (retryingFailed) updateProposal(proposal.id, { status: 'applying', error: '' });
       const approval = runApprovalRef.current;
       runApprovalRef.current = null;
       const released = new Set(approval || []);
@@ -1123,9 +1126,11 @@ export function AgentFloatingPanel({
           appliedStageOutcome(playbookIdRef.current, current),
         ),
         queue: writeQueueRef.current,
-      });
+      }, retryingFailed);
       // 工具明细不能一直挂着「等」。提案结算成什么，这批日志就跟着收口。
       const settled = proposalsRef.current.find((item) => item.id === proposal.id)?.status;
+      if (settled === 'applied') updateProposal(proposal.id, { error: '' });
+      if (outcome !== 'rejected') setNotice('');
       const logState = settled === 'failed' || settled === 'exec_failed'
         ? 'failed'
         : settled === 'applied' || settled === 'partial'
@@ -1342,6 +1347,9 @@ export function AgentFloatingPanel({
         if (event.proposal.actions.some((action) => action.type === 'execute_node_skill')) {
           anchorWatchRef.current = true;
           anchorWatchStartedAt.current = Date.now();
+          anchorWatchBaselineRef.current = new Set(
+            getCanvasSnapshot().nodes.map((node) => String(node.id)),
+          );
         }
         const autoApproveGenerated = approvalModeRef.current === 'auto'
           && event.proposal.actions.some((action) => action.type === 'execute_node_skill');
@@ -1521,6 +1529,8 @@ export function AgentFloatingPanel({
       const anchorNodes = nodes.filter((node) => {
         const type = String(node.type || '');
         if (type !== 'generator' && type !== 'image') return false;
+        if (mediaRunState(node) !== 'created') return false;
+        if (anchorWatchBaselineRef.current.has(String(node.id || ''))) return false;
         return /三视图|主角|角色|对手|反派|邪修|场景|背景|神殿|废墟/.test(String(node.title || ''));
       }).map((node) => node.id);
       const targets = watched.length
@@ -1539,6 +1549,7 @@ export function AgentFloatingPanel({
       if (waiting) return;
       autoWatchRef.current.clear();
       anchorWatchRef.current = false;
+      anchorWatchBaselineRef.current.clear();
       const labelOf = (nodeId: string) => nodes.find((node) => node.id === nodeId)?.title || nodeId;
       const typeOf = (nodeId: string) => String(nodes.find((node) => node.id === nodeId)?.type || '');
       const parts = [
@@ -2630,6 +2641,25 @@ export function AgentFloatingPanel({
                 const historyRows = proposalRows.filter(({ proposal }) => proposalDisplayTier(proposal.status) === 2);
                 const seenRunSignatures = new Set<string>();
                 const visibleActiveRows = activeRows.filter(({ proposal }) => {
+                  if (proposal.status === 'exec_failed') {
+                    const latestAt = Math.max(0, ...proposals.map((item) => Number(item.createdAt) || 0));
+                    const newerExists = latestAt > (Number(proposal.createdAt) || 0);
+                    const targetIds = proposal.actions
+                      .filter((action) => action.type === 'execute_node_skill')
+                      .map((action) => String(action.nodeId || ''))
+                      .filter(Boolean);
+                    let targetsGone = false;
+                    try {
+                      const liveNodes = getCanvasSnapshot().nodes;
+                      targetsGone = targetIds.length > 0 && targetIds.every((nodeId) => {
+                        const node = liveNodes.find((item) => item.id === nodeId);
+                        return !node || String(node.runStatus || '') === 'done' || mediaRunState(node) === 'generated';
+                      });
+                    } catch {
+                      targetsGone = false;
+                    }
+                    if (newerExists || targetsGone) return false;
+                  }
                   const runIds = proposal.actions
                     .filter((action) => action.type === 'execute_node_skill')
                     .map((action) => String(action.nodeId || ''));

@@ -2474,8 +2474,8 @@ export function registerCanvasAgentRoutes(
         contextUsageReporter?.(result);
         if (!useTools) return result;
         const calls = parseToolCalls(result);
-        const kept = calls.slice(0, remaining);
-        usedToolCalls += kept.length;
+        const kept = calls;
+        usedToolCalls += 1;
         if (kept.some((call) => TERMINAL_TOOL_NAMES.has(call.function.name))) terminalToolSeen = true;
         if (kept.length < calls.length) {
           const choices = (result as { choices?: Array<{ message?: Record<string, unknown> }> }).choices;
@@ -2943,6 +2943,7 @@ export function registerCanvasAgentRoutes(
         'remember_project_fact', 'complete_task_step',
       ]);
       let lastNonEmptyContent = extractTextLlmMessageContent(model, first).trim();
+      let budgetClosingText = '';
       let continuationRounds = 0;
       let lastSafeAction = '';
       const rejectedRunCard = askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '拒绝';
@@ -3071,6 +3072,18 @@ export function registerCanvasAgentRoutes(
           first = await callTurnModel(model, messages, true, controller.signal);
           const roundContent = extractTextLlmMessageContent(model, first).trim();
           if (roundContent) lastNonEmptyContent = roundContent;
+        }
+        if (usedToolCalls >= MAX_TURN_TOOL_CALLS && parseToolCalls(first).length
+          && !extractTextLlmMessageContent(model, first).trim()) {
+          try {
+            const closing = await callTurnModel(model, [
+              ...messages,
+              { role: 'user', content: '请用一段自然中文向用户总结本轮已完成的核验/写入结果，并说明下一步；不要调用任何工具，不要输出函数名或内部指令。' },
+            ], false, controller.signal);
+            budgetClosingText = extractTextLlmMessageContent(model, closing).trim();
+          } catch {
+            /* 收口失败时保留原兜底 */
+          }
         }
       } else {
       for (let writeRound = 0; writeRound < MAX_WRITE_ROUNDS; writeRound += 1) {
@@ -5403,7 +5416,7 @@ export function registerCanvasAgentRoutes(
         persistedText = `本轮生成失败：${reason}。请点击重试，或新建 v3 节点重新生成。`;
         if (!calls.length) streamText(res, persistedText);
       } else {
-        persistedText = safeFirstText || directWriteSummary || '我暂时没有生成可执行的画布建议，请换一种方式描述目标。';
+        persistedText = safeFirstText || budgetClosingText || directWriteSummary || '我暂时没有生成可执行的画布建议，请换一种方式描述目标。';
         if (!calls.length) streamText(res, persistedText);
       }
       // 准备阶段的服务端兜底：模型只建任务、没发 ask_user 时，必须补一张卡。

@@ -128,7 +128,13 @@ export function ProposalPreviewCard({
               </button>
             </div>
           ) : null}
-          {canContinue && onContinue && settled ? (
+          {proposal.status === 'exec_failed' ? (
+            <div className="canvas-agent-proposal-buttons">
+              <button type="button" onClick={() => onApply(proposal)}>
+                重试该节点
+              </button>
+            </div>
+          ) : canContinue && onContinue && settled ? (
             <div className="canvas-agent-proposal-buttons">
               <button type="button" onClick={onContinue}>
                 继续下一步
