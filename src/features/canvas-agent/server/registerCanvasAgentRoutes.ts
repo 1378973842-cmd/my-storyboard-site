@@ -867,7 +867,7 @@ export function registerCanvasAgentRoutes(
       return res.json({ ok: true, summary: plan.summary });
     });
     app.get('/api/canvas-agent/conversations', ...protectedRoute, (req, res) => {
-      const canvasId = String(req.query.canvas_id || '').trim().slice(0, 120);
+      const canvasId = String(req.query.canvasId || req.query.canvas_id || '').trim().slice(0, 120);
       if (!canvasId) return res.status(400).json({ error: '缺少 canvas_id' });
       return res.json({
         conversations: listCanvasAgentConversations(db, req.authUser?.id || '', canvasId),
@@ -887,7 +887,7 @@ export function registerCanvasAgentRoutes(
       }
     });
     app.post('/api/canvas-agent/conversations', ...protectedRoute, (req, res) => {
-      const canvasId = String(req.body?.canvas_id || '').trim().slice(0, 120);
+      const canvasId = String(req.body?.canvasId || req.body?.canvas_id || '').trim().slice(0, 120);
       if (!canvasId) return res.status(400).json({ error: '缺少 canvas_id' });
       const conversation = createCanvasAgentConversation(
         db,

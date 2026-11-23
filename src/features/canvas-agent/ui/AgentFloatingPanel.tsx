@@ -652,6 +652,7 @@ export function AgentFloatingPanel({
   const [anchorHistory, setAnchorHistory] = useState<Array<{ role: string; from: string; to: string; at: number }>>([]);
   const [promptIndexes, setPromptIndexes] = useState<Record<string, PromptIndex>>({});
   const [conversations, setConversations] = useState<AgentConversation[]>([]);
+  const [activeCanvasId, setActiveCanvasId] = useState('');
   const [renaming, setRenaming] = useState(false);
   const [input, setInput] = useState('');
   const [playbookId, setPlaybookId] = useState('');
@@ -910,6 +911,7 @@ export function AgentFloatingPanel({
     setTitle('探索创作方向');
     setMessages([]);
     replaceProposals([]);
+    setConversations([]);
     setToolLogs([]);
     setError('');
     setNotice('');
@@ -1014,7 +1016,18 @@ export function AgentFloatingPanel({
 
   useEffect(() => {
     if (!visible) return;
-    const canvasId = getCanvasSnapshot().canvasId;
+    const syncCanvasId = () => {
+      const next = getCanvasSnapshot().canvasId || '';
+      setActiveCanvasId((current) => (current === next ? current : next));
+    };
+    syncCanvasId();
+    const timer = window.setInterval(syncCanvasId, 750);
+    return () => window.clearInterval(timer);
+  }, [visible]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const canvasId = activeCanvasId || getCanvasSnapshot().canvasId;
     if (!canvasId || loadedCanvasIdRef.current === canvasId) return;
     loadedCanvasIdRef.current = canvasId;
     clearConversationView();
@@ -1024,7 +1037,7 @@ export function AgentFloatingPanel({
         loadedCanvasIdRef.current = '';
         setError(loadError instanceof Error ? loadError.message : String(loadError));
       });
-  }, [clearConversationView, refreshConversations, showConversation, visible]);
+  }, [activeCanvasId, clearConversationView, refreshConversations, showConversation, visible]);
 
   const startNewConversation = useCallback(() => {
     clearConversationView();
