@@ -296,6 +296,7 @@ export function listTaskArtifacts(conversationId: string): TaskArtifactFile[] {
     'anchors.md': '锚点集',
     'storyboard.md': '分镜表',
     'index.md': '分镜索引',
+    'task.md': '任务总览',
   };
   const files: TaskArtifactFile[] = [];
   const walk = (current: string, relative: string) => {

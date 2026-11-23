@@ -1,9 +1,14 @@
 import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { mkdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AIToolDefinition } from '../types.js';
 
 type NodeLike = Record<string, unknown>;
+
+const require = createRequire(import.meta.url);
+const ffmpegStatic = require('ffmpeg-static') as string | null;
+const FFMPEG = process.env.FFMPEG_PATH || ffmpegStatic || 'ffmpeg';
 
 const idOf = (value: unknown) => String(value || '').replace(/^(?:three-view|reference):/, '');
 
@@ -15,51 +20,54 @@ export function reconcileRealCanvasAnchors(
 ) {
   const patch: Record<string, unknown> = {};
   const anchorIds: string[] = [];
+  const usedIds = new Set<string>();
   const roles = [
     ['character_anchor', /主角|韩立|角色|hero|protagonist/i],
     ['opponent_anchor', /对手|反派|骨魔|老祖|魔尊|邪修|boss|opp/i],
     ['scene_anchor', /场景|空镜|空境|背景|遗迹|废墟|神殿|环境|scene/i],
   ] as const;
   const existing = new Set(canvasNodes.map((n) => String(n.id || '')));
+  const isAnchorNode = (n: NodeLike) => ['generator', 'image'].includes(String(n.type || n.nodeType || ''));
   let changed = false;
   for (const [key, re] of roles) {
     const oldId = idOf(currentFacts[key]);
-    if (oldId && existing.has(oldId)) {
+    if (oldId && existing.has(oldId) && !usedIds.has(oldId)) {
+      usedIds.add(oldId);
       anchorIds.push(oldId);
       continue;
     }
-    const hit = canvasNodes.find((n) => {
-      if (!['generator', 'image'].includes(String(n.type || n.nodeType || ''))) return false;
-      return re.test(`${String(n.title || '')} ${String(n.name || '')} ${String(n.prompt || '')}`);
-    });
+    const candidates = canvasNodes.filter(isAnchorNode);
+    const titleHit = candidates.find((n) => !usedIds.has(String(n.id || '')) && re.test(`${String(n.title || '')} ${String(n.name || '')}`));
+    const hit = titleHit || candidates.find((n) => !usedIds.has(String(n.id || '')) && re.test(String(n.prompt || '')));
     const realId = String(hit?.id || '');
-    if (realId) {
+    if (realId && !usedIds.has(realId)) {
+      usedIds.add(realId);
       patch[key] = `three-view:${realId}`;
       anchorIds.push(realId);
       changed = true;
-    } else if (oldId) {
+    } else if (oldId && !usedIds.has(oldId)) {
+      usedIds.add(oldId);
       anchorIds.push(oldId);
     }
   }
   if (anchorIds.length < 3) {
-    const generators = canvasNodes.filter((n) => ['generator', 'image'].includes(String(n.type || n.nodeType || '')));
+    const generators = canvasNodes.filter((n) => isAnchorNode(n) && !usedIds.has(String(n.id || '')));
     const generated = generators.filter((n) => (
       n.runStatus === 'done'
       || (Array.isArray(n.previewRoundUrls) && n.previewRoundUrls.length > 0)
       || (Array.isArray(n.history) && n.history.length > 0)
       || (Array.isArray(n.generatedOutputs) && n.generatedOutputs.length > 0)
     ));
-    const recent = (generated.length >= 3 ? generated : generators).slice(-3);
-    if (recent.length >= 3) {
-      anchorIds.length = 0;
-      recent.forEach((node, idx) => {
-        const realId = String(node.id || '');
-        if (!realId) return;
-        anchorIds.push(realId);
-        const key = (['character_anchor', 'opponent_anchor', 'scene_anchor'] as const)[idx];
-        patch[key] = `three-view:${realId}`;
-        changed = true;
-      });
+    const recent = (generated.length >= 3 ? generated : generators).slice(-3).reverse();
+    const emptyRoles = roles.filter(([key]) => !patch[key]);
+    for (const [key] of emptyRoles) {
+      const node = recent.find((item) => !usedIds.has(String(item.id || '')));
+      const realId = String(node?.id || '');
+      if (!realId) break;
+      usedIds.add(realId);
+      anchorIds.push(realId);
+      patch[key] = `three-view:${realId}`;
+      changed = true;
     }
   }
   if (!changed) return { patch: {}, anchorIds, changed: false };
@@ -81,7 +89,7 @@ export function extractVideoFramesForVision(visionRoot: string, canvasNodes: Nod
   for (let i = 0; i < 4; i += 1) {
     const name = `frame-${Date.now()}-${i}.jpg`;
     try {
-      execFileSync('ffmpeg', ['-y', '-ss', String(i * 2.5), '-i', file, '-frames:v', '1', '-q:v', '3', join(outDir, name)], { timeout: 8000, stdio: 'ignore' });
+      execFileSync(FFMPEG, ['-y', '-ss', String(i * 2.5), '-i', file, '-frames:v', '1', '-q:v', '3', join(outDir, name)], { timeout: 8000, stdio: 'ignore' });
       frames.push(`/uploads/agent-frames/${name}`);
     } catch { /* ffmpeg 不可用时跳过 */ }
   }
@@ -224,10 +232,6 @@ export function executeInspectionTool(
     }
   }
   if (call.function.name === 'frame_grid' || call.function.name === 'view_video') {
-    for (const n of selected) {
-      const url = String(n.url || n.videoUrl || (Array.isArray(n.generatedOutputs) ? n.generatedOutputs[0] : '') || '');
-      if (url && !visionInputs.includes(url)) visionInputs.push(url);
-    }
     const frames = extractVideoFramesForVision(visionRoot, selected);
     for (const f of frames) if (!visionInputs.includes(f)) visionInputs.push(f);
     return JSON.stringify({ nodes: summary, frames, frameTimestamps: frames.map((_, i) => `${(i * 2.5).toFixed(1)}s`) });
