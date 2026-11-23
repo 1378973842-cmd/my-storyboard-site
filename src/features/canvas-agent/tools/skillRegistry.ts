@@ -255,6 +255,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
               {
                 mode: { type: 'string', enum: ['single', 'multiple'] },
                 question: { type: 'string' },
+                context: { type: 'string', description: 'Optional natural-language lead-in shown above the question.' },
                 options: {
                   type: 'array',
                   items: objectSchema(

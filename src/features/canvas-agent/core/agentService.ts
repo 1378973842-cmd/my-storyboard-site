@@ -36,6 +36,11 @@ function parseEvent(raw: string): CanvasAgentStreamEvent | null {
 }
 
 export async function streamCanvasAgent(request: AgentStreamRequest): Promise<void> {
+  // 只允许本轮消息中明确引用的节点带图；历史轮次的 citedNodeIds 不得延续成大图上下文。
+  request = {
+    ...request,
+    citedNodeIds: (request.citedNodeIds || []).filter((id) => request.message.includes(id)),
+  };
   const response = await fetch('/api/canvas-agent/chat', {
     method: 'POST',
     credentials: 'same-origin',

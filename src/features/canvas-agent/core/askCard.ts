@@ -15,6 +15,7 @@ export type AskCard = {
   options: AskOption[];
   node_key?: string;
   node_keys?: string[];
+  context?: string;
 };
 
 export type AskAnswer = {
@@ -83,6 +84,7 @@ function oneCard(value: unknown, index: number): AskCard | null {
     .replace(/以下(?=[^。！？]*(?:方案|方向|分镜))/, '以上');
   if (!question) return null;
   const nodeKey = String(raw.node_key || '').trim();
+  const context = String(raw.context || raw.lead || raw.导语 || '').trim();
   const nodeKeys = Array.isArray(raw.node_keys)
     ? [...new Set(raw.node_keys.map((item) => String(item || '').trim()).filter(Boolean))]
     : [];
@@ -100,6 +102,7 @@ function oneCard(value: unknown, index: number): AskCard | null {
       ],
       node_keys: nodeKeys,
       ...(nodeKey ? { node_key: nodeKey } : {}),
+      ...(context ? { context } : {}),
     };
   }
   const options = optionList(raw.options);
@@ -111,6 +114,7 @@ function oneCard(value: unknown, index: number): AskCard | null {
     options,
     ...(nodeKey ? { node_key: nodeKey } : {}),
     ...(nodeKeys.length ? { node_keys: nodeKeys } : {}),
+    ...(context ? { context } : {}),
   };
 }
 

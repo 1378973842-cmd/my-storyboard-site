@@ -30,6 +30,7 @@ export function AskCardView({
   return (
     <section className={`canvas-agent-ask is-${card.mode}`} aria-label={card.question}>
       <h4>{card.question}</h4>
+      {card.context ? <p className="canvas-agent-ask-context">{card.context}</p> : null}
       {card.node_keys?.length ? (
         <p className="canvas-agent-ask-nodes" title={card.node_keys.join(' ')}>
           {card.node_keys.map((id) => nodeLabels?.[id] || id).join('、')}

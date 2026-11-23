@@ -597,7 +597,7 @@ async function callModel(
     signal.addEventListener('abort', onAbort, { once: true });
     const resetIdle = () => {
       if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => { timedOut = true; attemptCtrl.abort(); }, 35_000);
+      idleTimer = setTimeout(() => { timedOut = true; attemptCtrl.abort(); }, 60_000);
     };
     const totalTimer = setTimeout(() => { timedOut = true; attemptCtrl.abort(); }, 180_000);
     resetIdle();
@@ -625,7 +625,7 @@ async function callModel(
           await new Promise((resolve) => setTimeout(resolve, 800));
           continue;
         }
-        throw new Error('模型请求超时（35s 无数据）。');
+        throw new Error('模型请求超时（60s 无数据）。');
       }
       if (attempt === 2) throw error;
       if (signal.aborted) throw new Error('请求已中止');
@@ -2949,7 +2949,13 @@ export function registerCanvasAgentRoutes(
       const rejectedRunCard = askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '拒绝';
       const isVlmReviewTurn = false;
       if (!isSelfCheckRuntime) {
+        let activeVisionMessage: Record<string, unknown> | null = null;
         for (let reactRound = 0; reactRound < 6; reactRound += 1) {
+          if (activeVisionMessage) {
+            const visionIndex = messages.indexOf(activeVisionMessage);
+            if (visionIndex >= 0) messages.splice(visionIndex, 1);
+            activeVisionMessage = null;
+          }
           if (usedToolCalls >= MAX_TURN_TOOL_CALLS || terminalToolSeen) break;
           const reactCalls = parseToolCalls(first);
           if (!reactCalls.length) break;
@@ -3061,12 +3067,13 @@ export function registerCanvasAgentRoutes(
             && visionInputs.length > visionBefore) {
             const extraVision = await compressedVisionUrls(
               visionRoot,
-              visionInputs.slice(-3),
+              visionInputs.slice(visionBefore),
               reactCalls.some((call) => call.function.name === 'view_image' && safeArgs(call).detail === 'high') ? 1536 : 1024,
             );
             visionFollowup = extraVision.length
               ? [{ role: 'user', content: userContentWithImages('补充画布感知图片，请直接观察像素。', extraVision) }]
               : [];
+            if (visionFollowup.length) activeVisionMessage = visionFollowup[0];
           }
           messages.push(assistantToolMessage, ...results, ...visionFollowup);
           first = await callTurnModel(model, messages, true, controller.signal);
@@ -3076,6 +3083,11 @@ export function registerCanvasAgentRoutes(
         if (usedToolCalls >= MAX_TURN_TOOL_CALLS && parseToolCalls(first).length
           && !extractTextLlmMessageContent(model, first).trim()) {
           try {
+            if (activeVisionMessage) {
+              const visionIndex = messages.indexOf(activeVisionMessage);
+              if (visionIndex >= 0) messages.splice(visionIndex, 1);
+              activeVisionMessage = null;
+            }
             const closing = await callTurnModel(model, [
               ...messages,
               { role: 'user', content: '请用一段自然中文向用户总结本轮已完成的核验/写入结果，并说明下一步；不要调用任何工具，不要输出函数名或内部指令。' },
@@ -5387,7 +5399,9 @@ export function registerCanvasAgentRoutes(
           ].join('\n');
         }
         if (!lead) {
-          lead = safeFirstText || '请根据下方选项确认您的制作意图，以便我们进入下一步。';
+          const askContext = asks.map((card) => String(card.context || '').trim()).find(Boolean) || '';
+          const previousBody = lastNonEmptyContent.trim().startsWith('{') ? '' : lastNonEmptyContent.trim();
+          lead = safeFirstText || askContext || previousBody || '请根据下方选项确认您的制作意图，以便我们进入下一步。';
         }
         const runApprovalWithoutProposal = asks.some((card) => card.mode === 'approve_run_node')
           && !persistedProposal;

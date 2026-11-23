@@ -1593,8 +1593,20 @@ export function AgentFloatingPanel({
     const cardNodeKeys = [...(card?.node_keys || [])]
       .map((id) => lastIdMapRef.current[id] || id)
       .filter(Boolean);
+    const cardProposal = proposalsRef.current.find((proposal) => (
+      proposal.messageId === messageId
+      && proposal.status === 'pending'
+      && proposal.actions.some((action) => (
+        action.type === 'execute_node_skill'
+        && (!cardNodeKeys.length || cardNodeKeys.includes(action.nodeId))
+      ))
+    ));
+    const proposalRunIds = (cardProposal?.actions || [])
+      .filter((action) => action.type === 'execute_node_skill')
+      .map((action) => String(action.nodeId || ''))
+      .filter(Boolean);
     let runNodes = answer.mode === 'approve_run_node' && answer.selected[0] === '批准'
-      ? cardNodeKeys
+      ? [...new Set([...cardNodeKeys, ...proposalRunIds])]
       : [];
     // 批准的对象是「那一刻看到的内容」。卡上的节点集或内容在批准前变过，这张卡就作废，
     // 不跑、也不假装批过。过期/拒绝都要结算提案，并且把答复发出去：
@@ -1640,6 +1652,7 @@ export function AgentFloatingPanel({
         setAskAnswers((current) => ({ ...current, [key]: effectiveAnswer }));
       } else {
         setNotice('已批准，开始生成…');
+        autoWatchRef.current.clear();
         runNodes.forEach((nodeId) => autoWatchRef.current.add(nodeId));
       }
     }

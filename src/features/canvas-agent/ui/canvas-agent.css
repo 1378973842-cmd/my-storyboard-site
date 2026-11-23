@@ -1337,6 +1337,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
 }
 
 .canvas-agent-ask-nodes,
+.canvas-agent-ask-context,
 .canvas-agent-ask-answer {
   margin: 8px 0 0;
   color: #a8a3a1;
