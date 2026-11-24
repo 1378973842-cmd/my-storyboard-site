@@ -591,15 +591,17 @@ async function callModel(
   });
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const attemptCtrl = new AbortController();
+    const attemptStartedAt = Date.now();
     let timedOut = false;
+    let timeoutKind = '';
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
     const onAbort = () => attemptCtrl.abort();
     signal.addEventListener('abort', onAbort, { once: true });
     const resetIdle = () => {
       if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => { timedOut = true; attemptCtrl.abort(); }, 60_000);
+      idleTimer = setTimeout(() => { timedOut = true; timeoutKind = 'idle'; attemptCtrl.abort(); }, 120_000);
     };
-    const totalTimer = setTimeout(() => { timedOut = true; attemptCtrl.abort(); }, 180_000);
+    const totalTimer = setTimeout(() => { timedOut = true; timeoutKind = 'total'; attemptCtrl.abort(); }, 240_000);
     resetIdle();
     try {
       response = await postTextLlm(model, apiBase, apiKey, body, { signal: attemptCtrl.signal });
@@ -608,7 +610,15 @@ async function callModel(
       data = parsedResponse.data;
     } catch (error) {
       if (timedOut) {
-        if (fallbackModel && model !== fallbackModel) {
+        const hasFallback = Boolean(fallbackModel && model !== fallbackModel);
+        console.warn('[canvas-agent] llm timeout', {
+          model,
+          timeoutKind,
+          waitedSec: Math.round((Date.now() - attemptStartedAt) / 1000),
+          receivedThinking: /thinking|reasoning/i.test(raw),
+          failover: hasFallback ? fallbackModel : 'none',
+        });
+        if (hasFallback) {
           return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage);
         }
         if (attempt < 1 && ['storyboard_runs', 'compose'].includes(String(stage || ''))) {
@@ -625,7 +635,7 @@ async function callModel(
           await new Promise((resolve) => setTimeout(resolve, 800));
           continue;
         }
-        throw new Error('模型请求超时（60s 无数据）。');
+        throw new Error('模型请求超时（120s 无数据 / 240s 总时长）。');
       }
       if (attempt === 2) throw error;
       if (signal.aborted) throw new Error('请求已中止');
@@ -1494,6 +1504,12 @@ export function registerCanvasAgentRoutes(
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) res.write(': keepalive\n\n');
+    }, 15_000);
+    const stopHeartbeat = () => clearInterval(heartbeat);
+    res.on('close', stopHeartbeat);
+    res.on('finish', stopHeartbeat);
 
     const model = String(body.model || process.env.TEXT_MODEL || 'gemini-3.5-flash').trim();
     const turnId = db && conversation
