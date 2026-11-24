@@ -501,4 +501,12 @@ export const agentPlaybooks: AgentPlaybook[] = [
       { path: 'prompts/mx-shell-prompt/references/camera-moves.md', when: 'video create/update', needsRead: false, use: 'prompt' },
     ],
   },
+  {
+    id: 'basic-video-production',
+    title: '通用视频制作编排',
+    when: '需要多次生成并保持一致、或用户明确要求制作流程/锚点/分镜资产时，按需加载',
+    path: 'prompts/production-orchestration.md',
+    videoShape: 'multi',
+    knowledgeFiles: [],
+  },
 ];

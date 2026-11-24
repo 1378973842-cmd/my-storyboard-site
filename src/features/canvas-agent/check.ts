@@ -1728,7 +1728,7 @@ assert.equal(
   withPlaybookBody,
   intakePrompt.replace('Playbooks loaded: none.', 'Playbooks loaded: 正文甲.'),
 );
-assert.equal(agentPlaybooks.length, 3);
+assert.equal(agentPlaybooks.length, 4);
 assert.equal(agentPlaybooks[0]?.id, 'canvas-video-piece');
 assert.equal(agentPlaybooks[0]?.title, '剧情动画');
 assert.equal(agentPlaybooks[0]?.when, '用户要多段剧情片时（每段 25–40 秒，分 2–3 段，主角跨段存活）');
@@ -1747,6 +1747,7 @@ const combatMain = readRegisteredPlaybookText(process.cwd(), 'canvas-combat-fx')
 assert.match(combatMain, /playbook_combat_fx\.storyboard-spec\.md/);
 const combatStoryboardSpec = readPlaybookSkillFile(process.cwd(), 'canvas-combat-fx', 'playbook_combat_fx.storyboard-spec.md');
 assert.match(combatStoryboardSpec, /分镜格式与配比/);
+assert.match(readRegisteredPlaybookText(process.cwd(), 'basic-video-production'), /Continue vs Stop/);
 assert.throws(() => readPlaybookSkillFile(process.cwd(), 'canvas-combat-fx', '../package.json'));
 // 自动唤醒纯函数：3 个直写锚点 running → done，必须只唤醒一次。
 const wakeNodes = ['a', 'b', 'c'].map((id) => ({ id, type: 'generator', title: id, runStatus: 'running' })) as never[];

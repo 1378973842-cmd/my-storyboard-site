@@ -1794,7 +1794,10 @@ export function registerCanvasAgentRoutes(
       || Boolean(gateStage)
       || Boolean(gateFacts.anchor_choice)
       || Boolean(gateFacts.character_anchor);
-    const effectivePlaybookId = combatSession ? 'canvas-combat-fx' : (requestedPlaybookId || storedStage.playbookId || taskBefore?.skill || '');
+    const storedSkill = String(storedStage.playbookId || taskBefore?.skill || '');
+    const effectivePlaybookId = combatSession
+      ? 'canvas-combat-fx'
+      : (requestedPlaybookId || (taskBefore ? storedSkill : (isSelfCheckRuntime ? storedSkill : '')) || '');
     if (db && conversation && effectivePlaybookId) {
       try {
         writeConversationStageData(db, req.authUser?.id || '', conversation.id, { playbookId: effectivePlaybookId });
@@ -1832,7 +1835,8 @@ export function registerCanvasAgentRoutes(
         ? selectKnowledgeForUse(activeKnowledgeText, turnMessage, ['collect-params', 'storyboard', 'prompt', 'prompt-example', 'estimate']).knowledge
         : '');
     // 加载了技能即视为制作流程：自动建账本，下一步由文件里的第一条未划掉 todo 算出。
-    const autoTask = conversation && effectivePlaybookId && !taskBefore
+    const selectedPlaybook = agentPlaybooks.find((item) => item.id === effectivePlaybookId);
+    const autoTask = conversation && effectivePlaybookId && selectedPlaybook?.videoShape && !taskBefore
       ? ensureTask(conversation.id, {
         title: turnMessage.replace(/^\[\[自动\]\]\s*/, '').slice(0, 40) || '制作任务',
         goal: turnMessage.slice(0, 2000),
@@ -2674,7 +2678,12 @@ export function registerCanvasAgentRoutes(
     const availableSkillsXml = `<available_skills>\n${agentPlaybooks.map((item) => (
       `  <skill><name>${escapeSkillXml(item.id)}</name><description>${escapeSkillXml(item.when)}</description></skill>`
     )).join('\n')}\n</available_skills>`;
-    const staticSystemPrefix = `${SYSTEM_PROMPT}\n${operatingPrompt(turnMessage, '')}${isSelfCheckRuntime && activePlaybookText ? `\n\n<active_user_skill id="${effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${activePlaybookText}\n</active_user_skill>` : (isSelfCheckRuntime ? '' : `\n\n${availableSkillsXml}`)}`;
+    const channelRules = `## 常驻判据（所有请求）
+1. 直接做（默认）：对话、咨询、纯提示词优化、单图/海报，或 1–2 次工具调用即可交付的请求 → 不立制作 task、不建 anchors.md / storyboard.md，直接响应或执行。
+2. 视频制作：需要多次生成并保持一致，或用户明确要求制作流程/锚点/分镜资产 → 动工前先 load_skill('basic-video-production') 加载编排；若用户还点名垂类技能（如 canvas-combat-fx），再继续 load_skill 叠加。
+3. 非视频/纯提示词边界：默认在聊天正文输出；用户 @ 画布节点默认只做只读查看（get_node_details），不擅自写回；写回已生效节点前必须先说明会作废哪些下游结果并获确认，更新时保留原有 {{node_key}} 插桩。
+4. 横向裁决与工具契约免疫：创作规则冲突以用户 Skill 为准；视频制作流程的账本载体以编排为准；工具契约（插桩、引用字段、按批运行审批、防重/占位符硬锁）免疫任何 Skill 覆盖；技能作用域仅限当前请求/阶段，不跨轮粘滞。`;
+    const staticSystemPrefix = `${SYSTEM_PROMPT}\n${operatingPrompt(turnMessage, '')}\n\n${channelRules}${isSelfCheckRuntime && activePlaybookText ? `\n\n<active_user_skill id="${effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${activePlaybookText}\n</active_user_skill>` : (isSelfCheckRuntime ? '' : `\n\n${availableSkillsXml}`)}`;
     const selectedSkillHint = !isSelfCheckRuntime && requestedPlaybookId
       ? `\n\n[user_selected_skill]\n用户本轮显式指定使用技能 \`${requestedPlaybookId}\`。请先调用 load_skill 读取主规范，再按主规范列出的 relative_path 调 read_skill_file 读取当前阶段子规范。`
       : '';
