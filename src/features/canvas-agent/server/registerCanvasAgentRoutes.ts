@@ -2959,6 +2959,7 @@ export function registerCanvasAgentRoutes(
       ]);
       let lastNonEmptyContent = extractTextLlmMessageContent(model, first).trim();
       let budgetClosingText = '';
+      let executedToolThisTurn = false;
       let continuationRounds = 0;
       let lastSafeAction = '';
       const rejectedRunCard = askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '拒绝';
@@ -3111,12 +3112,18 @@ export function registerCanvasAgentRoutes(
             if (visionFollowup.length) activeVisionMessage = visionFollowup[0];
           }
           messages.push(assistantToolMessage, ...results, ...visionFollowup);
+          executedToolThisTurn = true;
           first = await callTurnModel(model, messages, true, controller.signal);
           const roundContent = extractTextLlmMessageContent(model, first).trim();
           if (roundContent) lastNonEmptyContent = roundContent;
         }
-        if (usedToolCalls >= MAX_TURN_TOOL_CALLS && parseToolCalls(first).length
-          && !extractTextLlmMessageContent(model, first).trim()) {
+        const finalVisibleText = extractTextLlmMessageContent(model, first)
+          .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
+          .replace(/<video_prompt>[\s\S]*?<\/video_prompt>/gi, '')
+          .replace(/<video_prompt>[\s\S]*$/gi, '')
+          .trim();
+        const finalHasAskCard = parseToolCalls(first).some((call) => call.function.name === 'ask_user');
+        if (executedToolThisTurn && !finalVisibleText && !finalHasAskCard) {
           try {
             if (activeVisionMessage) {
               const visionIndex = messages.indexOf(activeVisionMessage);
@@ -5536,7 +5543,14 @@ export function registerCanvasAgentRoutes(
         persistedText = `本轮生成失败：${reason}。请点击重试，或新建 v3 节点重新生成。`;
         if (!calls.length) streamText(res, persistedText);
       } else {
-        persistedText = safeFirstText || budgetClosingText || directWriteSummary || '我暂时没有生成可执行的画布建议，请换一种方式描述目标。';
+        const executedSummary = persistedToolLogs
+          .filter((log) => log.state === 'done')
+          .map((log) => String(log.label || '').replace(/^文件账本：/, ''))
+          .filter((label) => /已写入|已直接|完成步骤|已加载/.test(label))
+          .slice(-3)
+          .join('；');
+        persistedText = safeFirstText || budgetClosingText || directWriteSummary || executedSummary
+          || '我暂时没有生成可执行的画布建议，请换一种方式描述目标。';
         if (!calls.length) streamText(res, persistedText);
       }
       // 准备阶段的服务端兜底：模型只建任务、没发 ask_user 时，必须补一张卡。
