@@ -1030,6 +1030,7 @@ export function AgentFloatingPanel({
     const canvasId = activeCanvasId || getCanvasSnapshot().canvasId;
     if (!canvasId || loadedCanvasIdRef.current === canvasId) return;
     loadedCanvasIdRef.current = canvasId;
+    autoWatchRef.current.clear();
     clearConversationView();
     void refreshConversations(canvasId)
       .then((items) => items[0] && showConversation(items[0].id))
@@ -1527,13 +1528,11 @@ export function AgentFloatingPanel({
     const timer = window.setInterval(() => {
       if ((!autoWatchRef.current.size && !anchorWatchRef.current) || streaming) return;
       // 还有没答完的提问卡时别插一条自动通知，否则会把新一轮回复怼到用户答题中间。
-      const waitingForAnswer = messages.some((message) => (
-        message.role === 'assistant'
-        && (message.asks || []).some((card) => (
-          card.mode !== 'approve_run_node'
-          && !askAnswers[`${message.id}:${card.id}`]
-        ))
-      ));
+      const latestAssistant = [...messages].reverse().find((message) => message.role === 'assistant');
+      const waitingForAnswer = Boolean(latestAssistant?.asks?.some((card) => (
+        card.mode !== 'approve_run_node'
+        && !askAnswers[`${latestAssistant.id}:${card.id}`]
+      )));
       if (waitingForAnswer) return;
       const nodes = getCanvasSnapshot().nodes;
       const watched = [...autoWatchRef.current].filter((nodeId) => (

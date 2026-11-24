@@ -2881,7 +2881,8 @@ export function registerCanvasAgentRoutes(
         && (!taskForTurn || Boolean(taskForTurn.preparing))
         && (gateStage === '' || gateStage === 'direction' || gateStage === 'params');
       try {
-        first = await callTurnModel(model, messages, true, controller.signal, forceAsk);
+        const deferAskForSkillLoad = !isSelfCheckRuntime && (!effectivePlaybookId || Boolean(requestedPlaybookId));
+        first = await callTurnModel(model, messages, true, controller.signal, forceAsk && !deferAskForSkillLoad);
       } catch (toolCallError) {
         console.warn(
           '[canvas-agent] forced ask_user unavailable, retrying auto tools:',
@@ -3085,6 +3086,7 @@ export function registerCanvasAgentRoutes(
               }
               if (call.function.name !== 'write_task_artifact' && call.function.name !== 'complete_task_step'
                 && call.function.name !== 'read_task_artifact' && call.function.name !== 'read_skill_file'
+                && call.function.name !== 'load_skill'
                 && !['get_node_details', 'view_image', 'view_video', 'frame_grid', 'search_canvas_nodes', 'recall_memory'].includes(call.function.name)) {
                 const log = { id: `tool-${Date.now()}`, name: call.function.name, label: `工具：${call.function.name}`, state: 'done' as const };
                 persistedToolLogs.push(log);

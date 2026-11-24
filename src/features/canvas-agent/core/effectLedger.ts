@@ -9,7 +9,7 @@ export type EffectedNode = {
   label?: string;
 };
 
-const MEDIA_OUTPUT_KEYS = ['url', 'imageUrl', 'videoUrl', 'generatedOutputs', 'history'] as const;
+const MEDIA_OUTPUT_KEYS = ['url', 'imageUrl', 'videoUrl', 'mediaUrl', 'resultUrl', 'src', 'generatedOutputs', 'history'] as const;
 
 function readable(value: unknown): string {
   const text = typeof value === 'string' ? value.trim() : '';
@@ -171,7 +171,9 @@ export function mediaRunState(node: CanvasNodeSnapshot | undefined): MediaRunSta
     ? String((raw as { message?: unknown }).message || '').trim()
     : '';
   if (message || String(node.runError || '').trim()) return 'failed';
-  if (mediaOutputUrls(node).length) return 'generated';
+  const runStatus = String(node.runStatus || '').toLowerCase();
+  if (runStatus === 'error' || runStatus === 'failed') return 'failed';
+  if (runStatus === 'done' || mediaOutputUrls(node).length) return 'generated';
   return 'created';
 }
 
