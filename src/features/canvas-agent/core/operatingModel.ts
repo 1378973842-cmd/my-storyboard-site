@@ -143,6 +143,12 @@ export function downstreamChoices(snapshot: CanvasSnapshot, actions: CanvasActio
 export function assertAgentCanExecute(snapshot: CanvasSnapshot, nodeId: string): void {
   const node = snapshot.nodes.find((item) => item.id === nodeId);
   if (!node) return;
+  if (String(node.runStatus || '') === 'running') {
+    throw Object.assign(
+      new Error(`节点 ${nodeLabel(node)} 正在运行，已拒绝重复提交，避免双倍扣费。`),
+      { code: 'NODE_ALREADY_RUNNING', status: 409 },
+    );
+  }
   if (nodeLifecycle(node) === 'discarded') {
     throw new Error(`节点 ${nodeLabel(node)} 已失败或废弃，不能在原节点重试。请新建替换。`);
   }

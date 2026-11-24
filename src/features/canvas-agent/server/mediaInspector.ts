@@ -74,7 +74,11 @@ export function reconcileRealCanvasAnchors(
   return { patch, anchorIds, changed: true };
 }
 
-export function extractVideoFramesForVision(visionRoot: string, canvasNodes: NodeLike[]): string[] {
+export function extractVideoFramesForVision(
+  visionRoot: string,
+  canvasNodes: NodeLike[],
+  options: { startSec?: number; endSec?: number; atSec?: number[] } = {},
+): string[] {
   const videos = canvasNodes.filter((n) => String(n.type || '') === 'video');
   const latest = videos.reverse().find((n) => {
     const url = String(n.url || n.videoUrl || (Array.isArray(n.generatedOutputs) ? n.generatedOutputs[0] : '') || '');
@@ -85,14 +89,31 @@ export function extractVideoFramesForVision(visionRoot: string, canvasNodes: Nod
   const file = join(visionRoot, '..', url.replace(/^\/uploads\//, 'uploads/'));
   const outDir = join(visionRoot, 'agent-frames');
   try { mkdirSync(outDir, { recursive: true }); } catch { return []; }
+
+  const atSec = Array.isArray(options.atSec)
+    ? options.atSec.map(Number).filter((value) => Number.isFinite(value) && value >= 0).slice(0, 8)
+    : [];
+  const startSec = Number.isFinite(Number(options.startSec)) ? Math.max(0, Number(options.startSec)) : NaN;
+  const endSec = Number.isFinite(Number(options.endSec)) ? Math.max(0, Number(options.endSec)) : NaN;
+  let times: number[];
+  if (atSec.length) {
+    times = [...new Set(atSec)];
+  } else if (Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec) {
+    const span = endSec - startSec;
+    times = Array.from({ length: 6 }, (_, index) => startSec + (span * index) / 5);
+  } else {
+    times = [0, 2.5, 5, 7.5];
+  }
+  times = times.slice(0, 8);
+
   const frames: string[] = [];
-  for (let i = 0; i < 4; i += 1) {
+  times.forEach((sec, i) => {
     const name = `frame-${Date.now()}-${i}.jpg`;
     try {
-      execFileSync(FFMPEG, ['-y', '-ss', String(i * 2.5), '-i', file, '-frames:v', '1', '-q:v', '3', join(outDir, name)], { timeout: 8000, stdio: 'ignore' });
+      execFileSync(FFMPEG, ['-y', '-ss', String(sec), '-i', file, '-frames:v', '1', '-q:v', '3', join(outDir, name)], { timeout: 8000, stdio: 'ignore' });
       frames.push(`/uploads/agent-frames/${name}`);
     } catch { /* ffmpeg 不可用时跳过 */ }
-  }
+  });
   return frames;
 }
 
@@ -161,8 +182,17 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'view_video',
-      description: '查看视频节点状态与输出地址，并抽取关键帧加入视觉上下文。',
-      parameters: { type: 'object', properties: { nodeIds: { type: 'array', items: { type: 'string' } } }, required: ['nodeIds'] },
+      description: '查看视频节点状态与输出地址，并抽取关键帧加入视觉上下文。可选 atSec 定点抽帧，或 startSec/endSec 节拍窄窗高密度抽帧。',
+      parameters: {
+        type: 'object',
+        properties: {
+          nodeIds: { type: 'array', items: { type: 'string' } },
+          startSec: { type: 'number' },
+          endSec: { type: 'number' },
+          atSec: { type: 'array', items: { type: 'number' } },
+        },
+        required: ['nodeIds'],
+      },
     },
   },
   {
@@ -232,9 +262,23 @@ export function executeInspectionTool(
     }
   }
   if (call.function.name === 'frame_grid' || call.function.name === 'view_video') {
-    const frames = extractVideoFramesForVision(visionRoot, selected);
+    const frames = extractVideoFramesForVision(visionRoot, selected, {
+      startSec: Number(args.startSec),
+      endSec: Number(args.endSec),
+      atSec: Array.isArray(args.atSec) ? args.atSec.map(Number) : undefined,
+    });
     for (const f of frames) if (!visionInputs.includes(f)) visionInputs.push(f);
-    return JSON.stringify({ nodes: summary, frames, frameTimestamps: frames.map((_, i) => `${(i * 2.5).toFixed(1)}s`) });
+    const atSec = Array.isArray(args.atSec)
+      ? args.atSec.map(Number).filter((value) => Number.isFinite(value)).slice(0, 8)
+      : [];
+    const start = Number(args.startSec);
+    const end = Number(args.endSec);
+    const times = atSec.length
+      ? atSec
+      : (Number.isFinite(start) && Number.isFinite(end) && end > start
+        ? Array.from({ length: frames.length }, (_, i) => start + ((end - start) * i) / Math.max(1, frames.length - 1))
+        : frames.map((_, i) => i * 2.5));
+    return JSON.stringify({ nodes: summary, frames, frameTimestamps: times.map((sec) => `${sec.toFixed(1)}s`) });
   }
   if (call.function.name === 'search_canvas_nodes') {
     const query = String(args.query || '').toLowerCase();

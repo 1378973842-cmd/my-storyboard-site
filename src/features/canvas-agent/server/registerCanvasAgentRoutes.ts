@@ -3501,6 +3501,14 @@ export function registerCanvasAgentRoutes(
         if (call.function.name === 'trigger_skill_execution') {
           for (const id of ids) {
             const node = allNodes.find((item) => String(item.id || '') === id);
+            if (node && String(node.runStatus || '') === 'running') {
+              return `节点 ${id} 正在运行，已拒绝重复提交，避免双倍扣费。`;
+            }
+          }
+        }
+        if (call.function.name === 'trigger_skill_execution') {
+          for (const id of ids) {
+            const node = allNodes.find((item) => String(item.id || '') === id);
             if (!node) continue;
             const refs = [
               ...(Array.isArray(node.referenceNodeIds) ? node.referenceNodeIds : []),
