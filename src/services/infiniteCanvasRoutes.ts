@@ -161,6 +161,9 @@ export function readPlaybookSkillFile(projectRoot: string, playbookId: string, f
       ? [item.knowledgePath]
       : [];
   const file = String(fileInput || "").trim();
+  if (!file || file.includes("..") || path.isAbsolute(file)) {
+    throw new Error("read_skill_file 的路径不合法：只接受主规范列出的 relative_path。");
+  }
   const target = paths.find((entry) => (
     entry === file
     || path.basename(entry) === file

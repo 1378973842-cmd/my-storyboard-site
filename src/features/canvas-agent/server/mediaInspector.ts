@@ -166,6 +166,18 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
   {
     type: 'function',
     function: {
+      name: 'load_skill',
+      description: '按 available_skills 中的精确 name 加载该 Skill 的主入口规范；返回正文会列出可继续 read_skill_file 的 relative_path。',
+      parameters: {
+        type: 'object',
+        properties: { name: { type: 'string' } },
+        required: ['name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'view_image',
       description: '查看 1~6 个图片/生成器节点的产物，并把图片加入多模态视觉上下文。detail=high 用于文字/手部/面部细节。',
       parameters: {

@@ -36,3 +36,16 @@
 - After anchor images are generated, inspect them before the storyboard: compare proportions and rendering style with the user's existing character images. If the styles clash, say so plainly and propose the fix with a recommendation; do not silently proceed.
 - When a new three-view replaces an old one, mark the old node deprecated, create a v2, record a change log, and ask for authorization again.
 - 承接链不实现：不做尾帧抽取、不做剪尾；跨镜一致性只靠锚点引用。
+
+## 支持文档（load_skill 后按需读取）
+
+主规范列出的 relative_path，使用 `read_skill_file({ skill_name: "canvas-combat-fx", relative_path })`：
+
+- `playbook_combat_fx.inputs.md`
+- `playbook_combat_fx.duration.md`
+- `production-storyboard-spec.md`
+- `playbook_combat_fx.storyboard-spec.md`
+- `playbook_combat_fx.knowledge.md`
+- `playbook_combat_fx.techniques.md`
+- `playbook_combat_fx.troubleshooting.md`
+- `mx-shell-prompt/references/camera-moves.md`

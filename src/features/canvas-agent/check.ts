@@ -1742,6 +1742,11 @@ assert.equal(agentPlaybooks[2]?.path, 'prompts/playbook_combat_fx.skeleton.md');
 assert.equal(agentPlaybooks[2]?.knowledgePath, 'prompts/playbook_combat_fx.knowledge.md');
 assert.ok((agentPlaybooks[2]?.knowledgeFiles?.length || 0) >= 6);
 assert.ok(agentPlaybooks[2]?.knowledgeFiles?.some((item) => item.path.endsWith('camera-moves.md')));
+const combatMain = readRegisteredPlaybookText(process.cwd(), 'canvas-combat-fx');
+assert.match(combatMain, /playbook_combat_fx\.storyboard-spec\.md/);
+const combatStoryboardSpec = readPlaybookSkillFile(process.cwd(), 'canvas-combat-fx', 'playbook_combat_fx.storyboard-spec.md');
+assert.match(combatStoryboardSpec, /分镜格式与配比/);
+assert.throws(() => readPlaybookSkillFile(process.cwd(), 'canvas-combat-fx', '../package.json'));
 // 打斗阶段闸：方向 → 参数 → 分镜，之前不许建节点；角色锚点没确认也不放行
 assert.equal(
   combatStageDecision({ playbookId: 'canvas-combat-fx', stage: '', message: '给我设计一个打斗动画', answering: false, hasAnchor: false }).blocked,

@@ -421,12 +421,14 @@ export const coreCanvasTools: AIToolDefinition[] = [
     function: {
       name: 'read_skill_file',
       description:
-        'Read one knowledge file of the current skill in full (no paging). Use when you need detail the auto-selected knowledge did not include. Pass a file path or basename from the load table; unknown files return the legal list.',
+        'Read one supporting document of a skill in full (no paging). Use skill_name plus relative_path listed by load_skill. Legacy file parameter is accepted only for the current skill.',
       parameters: objectSchema(
         {
+          skill_name: { type: 'string' },
+          relative_path: { type: 'string' },
           file: { type: 'string' },
         },
-        ['file'],
+        [],
       ),
     },
   },
