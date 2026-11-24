@@ -285,6 +285,15 @@ function normalizeReferenceImageForUpstream(url: string): string {
  * 分镜文案里常见的 @资产N_、@图N_ 前缀易被生图模型判为无效或触发策略，导致 422。
  * 过长提示也可能被拒。
  */
+function upstreamPromptIssue(prompt: unknown): string {
+  const text = String(prompt || "").trim();
+  if (!text) return "节点提示词为空，已拦截提交避免无效扣费";
+  if (text.includes("__FROM_VIDEO_PROMPT_TAG__")) {
+    return "节点提示词包含未解析占位符，已拦截提交避免无效扣费";
+  }
+  return "";
+}
+
 function sanitizeImagePromptForGemini(prompt: string): string {
   let s = String(prompt || "").trim();
   s = s.replace(/@资产\s*\d+\s*_[^：:\n\r]+[：:]\s*/gi, "");
@@ -1309,6 +1318,8 @@ ${pixarInstruction}
   // Step 2: Generate Image (RunningHub storyboard 或 Third-party 回退)
   app.post("/api/generate-image", requireAuth, async (req, res) => {
     const { prompt, image_size, aspect_ratio, references, scope } = req.body;
+    const promptIssue = upstreamPromptIssue(prompt);
+    if (promptIssue) return res.status(400).json({ error: promptIssue });
     console.log("Received image generation request:", { prompt, image_size, aspect_ratio, scope });
 
     const rhEnv = getStoryboardImageEnv();
@@ -1902,6 +1913,8 @@ ${pixarInstruction}
   // Step 2.1: Edit Image (Third-party API)
   app.post("/api/edit-image", requireAuth, async (req, res) => {
     const { prompt, target_image, references, images, image_size, aspect_ratio, model, response_format, mask, expand_outpaint } = req.body;
+    const promptIssue = upstreamPromptIssue(prompt);
+    if (promptIssue) return res.status(400).json({ error: promptIssue });
     console.log("Received image edit request:", {
       prompt_preview: typeof prompt === "string" ? prompt.slice(0, 80) : "",
       has_target: typeof target_image === "string" && target_image.length > 0,

@@ -416,7 +416,14 @@ async function executeCanvasGeneration(
   payload: CanvasOnlineImagePayload,
   deps: CanvasImageBridgeDeps
 ): Promise<{ images: string[]; url: string }> {
-  const prompt = String(payload.prompt || "").trim() || "Edit the reference images.";
+  const rawPrompt = String(payload.prompt || "").trim();
+  if (!rawPrompt) {
+    throw Object.assign(new Error("节点提示词为空，已拦截提交避免无效扣费"), { status: 400 });
+  }
+  if (rawPrompt.includes("__FROM_VIDEO_PROMPT_TAG__")) {
+    throw Object.assign(new Error("节点提示词包含未解析占位符，已拦截提交避免无效扣费"), { status: 400 });
+  }
+  const prompt = rawPrompt;
   const model = String(payload.model || "").trim();
   const persistMeta = persistMetaFromPayload(req, payload);
   const rawRefs = payload.reference_images || [];
@@ -466,6 +473,8 @@ async function executeCanvasGeneration(
     refs: imageUrls.length,
     nine_grid_agent: Boolean(payload.nine_grid_agent),
     provider_id: payload.provider_id,
+    promptChars: enrichedPrompt.length,
+    promptPreview: enrichedPrompt.slice(0, 40),
   });
 
   if (isNiji7Model(model)) {
@@ -768,7 +777,8 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
       const result = await executeCanvasGeneration(req, payload, deps);
       return res.json({ images: result.images, url: result.url, model: payload.model });
     } catch (e) {
-      return res.status(500).json({ error: e instanceof Error ? e.message : "生图失败" });
+      const status = Number((e as { status?: unknown }).status) || 500;
+      return res.status(status).json({ error: e instanceof Error ? e.message : "生图失败" });
     }
   });
 }

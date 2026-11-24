@@ -217,6 +217,12 @@ function validateVideoPayload(payload: CanvasVideoPayload): { prompt: string; mo
   const prompt = String(payload.prompt || "").trim();
   const model = String(payload.model || "").trim();
   if (!prompt) throw Object.assign(new Error("缺少 prompt"), { status: 400 });
+  if (prompt.includes("__FROM_VIDEO_PROMPT_TAG__")) {
+    throw Object.assign(
+      new Error("节点提示词包含未解析占位符，已拦截提交避免无效扣费"),
+      { status: 400 },
+    );
+  }
   if (!isHailuoH3Model(model) && !isSparkVideo20Model(model)) {
     throw Object.assign(
       new Error(
@@ -266,6 +272,8 @@ async function executeCanvasVideoJob(
     duration: payload.duration,
     ratio: payload.aspect_ratio,
     generateAudio: payload.generate_audio,
+    promptChars: prompt.length,
+    promptPreview: prompt.slice(0, 40),
   });
 
   const upstreamUrl = spark
