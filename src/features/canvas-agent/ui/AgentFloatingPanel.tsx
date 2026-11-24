@@ -1590,7 +1590,7 @@ export function AgentFloatingPanel({
       if (batchSignature) wokenBatchSignaturesRef.current.add(batchSignature);
       const suffix = decision.failed.length
         ? ''
-        : '。已批准并完成锚点图生成，请直接进行像素级视觉自检并推进下一步；不要重复之前的分析。';
+        : '。已批准并完成节点生成，请直接做像素级视觉自检；若全部通过，禁止只用文字预告下一步，请在同一轮继续调用工具登记 anchors.md、写完 storyboard.md 并创建视频节点、连接锚点并发起视频运行审批。';
       void sendText(
         `[[自动]] ${parts.join('；')}${suffix}`,
         messages,

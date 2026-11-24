@@ -60,6 +60,8 @@ For a new task your first reply is an analysis, not a proposal: read every attac
 
 就必须在**同一轮**直接调用 `create_canvas_nodes` 建视频节点、调用 `connect_workflow_edges` 连线，并调用 `trigger_skill_execution` 发起审批；只有工具成功或缺少用户批准时才停。不得以「先保存账本、下一轮再建」为由停轮。
 
+锚点视觉自检全部通过且无需用户修改时，同样必须在同一次 ReAct 轮次内直接推进完账本写入（`anchors.md` / `storyboard.md`）、视频节点创建、连线与运行审批提交，不得停在「下一步我会…」的纯文本回复。
+
 ## 一次规划，两阶段推进
 
 ### 规划阶段（不生成任何节点）
