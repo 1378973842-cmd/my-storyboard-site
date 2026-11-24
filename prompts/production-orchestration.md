@@ -361,3 +361,8 @@ count 不是段内镜头数。它是同一条提示词再生成几条（1–8，
 2. 严禁凭记忆执行流程：规范正文仍在当前上下文时直接使用，不重复调用；进入新阶段、用户点名新技能、或上下文出现 `compact_summary` 压缩提醒时，必须立刻重读主规范与当前阶段子规范。
 3. 用户技能规则优先于通用编排；但不得缩减中间账本落盘：`draft.md`、`anchors.md`、`storyboard.md` 必须照常写入。
 4. 只读加载不占动作预算；加载/重读后仍按账本与引用可满足性推进，不以“已经读过”为理由跳过核对。
+
+## 支持文档（load_skill 后按需读取）
+
+- `production-storyboard-spec.md`
+- `playbook_combat_fx.storyboard-spec.md`

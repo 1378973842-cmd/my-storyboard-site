@@ -507,6 +507,9 @@ export const agentPlaybooks: AgentPlaybook[] = [
     when: '需要多次生成并保持一致、或用户明确要求制作流程/锚点/分镜资产时，按需加载',
     path: 'prompts/production-orchestration.md',
     videoShape: 'multi',
-    knowledgeFiles: [],
+    knowledgeFiles: [
+      { path: 'prompts/production-storyboard-spec.md', when: '本轮写分镜/规划核对', needsRead: false, use: 'storyboard' },
+      { path: 'prompts/playbook_combat_fx.storyboard-spec.md', when: '打斗类分镜或视频提示词', needsRead: false, use: 'storyboard' },
+    ],
   },
 ];

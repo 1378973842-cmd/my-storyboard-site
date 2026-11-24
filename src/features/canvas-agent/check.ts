@@ -1748,6 +1748,7 @@ assert.match(combatMain, /playbook_combat_fx\.storyboard-spec\.md/);
 const combatStoryboardSpec = readPlaybookSkillFile(process.cwd(), 'canvas-combat-fx', 'playbook_combat_fx.storyboard-spec.md');
 assert.match(combatStoryboardSpec, /分镜格式与配比/);
 assert.match(readRegisteredPlaybookText(process.cwd(), 'basic-video-production'), /Continue vs Stop/);
+assert.match(readPlaybookSkillFile(process.cwd(), 'basic-video-production', 'production-storyboard-spec.md'), /分镜|storyboard/i);
 assert.throws(() => readPlaybookSkillFile(process.cwd(), 'canvas-combat-fx', '../package.json'));
 // 自动唤醒纯函数：3 个直写锚点 running → done，必须只唤醒一次。
 const wakeNodes = ['a', 'b', 'c'].map((id) => ({ id, type: 'generator', title: id, runStatus: 'running' })) as never[];
