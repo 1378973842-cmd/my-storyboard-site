@@ -86,6 +86,7 @@ import {
 import { agentPlaybooks, canvasSkillRegistry } from '../tools/skillRegistry';
 import { AGENT_CREATABLE_NODE_TYPES } from '../types';
 import { AskCardView } from './AskCardView';
+import { evaluateAutoWake } from '../core/autoWake';
 import { mediaRunState, mergeEffectedNodes } from '../core/effectLedger';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
@@ -1091,6 +1092,11 @@ export function AgentFloatingPanel({
       const actions = actionsReleasedForApproval(proposal.actions, released);
       if (!actions.length) return;
       const runNodeIds = runNodeIdsOf(actions);
+      if (runNodeIds.length) {
+        autoWatchRef.current.clear();
+        runNodeIds.forEach((nodeId) => autoWatchRef.current.add(nodeId));
+        wokenBatchSignaturesRef.current.delete([...runNodeIds].sort().join(','));
+      }
       // 作业账本：批准即从「等用户」进「执行中」。失败不影响画布操作。
       const proposalJobId = jobIdOfProposal(proposal);
       if (proposalJobId) {
@@ -1546,35 +1552,6 @@ export function AgentFloatingPanel({
         if (anchorWatchBaselineRef.current.has(String(node.id || ''))) return false;
         return /三视图|主角|角色|对手|反派|邪修|场景|背景|神殿|废墟/.test(String(node.title || ''));
       }).map((node) => node.id);
-      const targets = watched.length
-        ? watched
-        : (anchorWatchRef.current && Date.now() - anchorWatchStartedAt.current > 6000 ? anchorNodes : []);
-      if (!targets.length) return;
-      const done: string[] = [];
-      const failed: string[] = [];
-      let waiting = 0;
-      for (const nodeId of targets) {
-        const state = mediaRunState(nodes.find((node) => node.id === nodeId));
-        if (state === 'generated') done.push(nodeId);
-        else if (state === 'failed') failed.push(nodeId);
-        else waiting += 1;
-      }
-      if (waiting) return;
-      autoWatchRef.current.clear();
-      anchorWatchRef.current = false;
-      anchorWatchBaselineRef.current.clear();
-      const labelOf = (nodeId: string) => nodes.find((node) => node.id === nodeId)?.title || nodeId;
-      const typeOf = (nodeId: string) => String(nodes.find((node) => node.id === nodeId)?.type || '');
-      const parts = [
-        ...done.map((nodeId) => `已生成：${labelOf(nodeId)}（id=${nodeId}，type=${typeOf(nodeId)}）`),
-        ...failed.map((nodeId) => `生成失败：${labelOf(nodeId)}`),
-      ];
-      if (!parts.length) return;
-      // 让下一轮真的能看到生成结果：把这些节点加进本次会话引用，
-      // visionImages 会带上它们，模型才能做画风/比例自查。
-      citedNodesRef.current = [...new Set([...citedNodesRef.current, ...done])];
-      const batchSignature = [...targets].sort().join(',');
-      if (batchSignature && wokenBatchSignaturesRef.current.has(batchSignature)) return;
       const pendingApproval = [...messages].reverse().find((message) => (
         message.role === 'assistant'
         && message.asks?.some((card) => (
@@ -1582,11 +1559,36 @@ export function AgentFloatingPanel({
           && !askAnswers[`${message.id}:${card.id}`]
         ))
       ));
-      if (pendingApproval && done.length === 0) return;
-      if (autoWakeupRef.current) return;
+      const fallbackIds = anchorWatchRef.current && Date.now() - anchorWatchStartedAt.current > 6000 ? anchorNodes : [];
+      const wakeCandidates = watched.length ? watched : fallbackIds;
+      const decision = evaluateAutoWake({
+        watchedIds: watched,
+        fallbackIds,
+        nodes,
+        hasPendingQuestion: waitingForAnswer,
+        hasPendingApproval: Boolean(pendingApproval),
+        streaming,
+        wakeInFlight: autoWakeupRef.current,
+        alreadyWoken: wokenBatchSignaturesRef.current.has([...wakeCandidates].sort().join(',')),
+      });
+      if (decision.action !== 'wake') return;
+      autoWatchRef.current.clear();
+      anchorWatchRef.current = false;
+      anchorWatchBaselineRef.current.clear();
+      const labelOf = (nodeId: string) => nodes.find((node) => node.id === nodeId)?.title || nodeId;
+      const typeOf = (nodeId: string) => String(nodes.find((node) => node.id === nodeId)?.type || '');
+      const parts = [
+        ...decision.done.map((nodeId) => `已生成：${labelOf(nodeId)}（id=${nodeId}，type=${typeOf(nodeId)}）`),
+        ...decision.failed.map((nodeId) => `生成失败：${labelOf(nodeId)}`),
+      ];
+      if (!parts.length) return;
+      // 让下一轮真的能看到生成结果：把这些节点加进本次会话引用，
+      // visionImages 会带上它们，模型才能做画风/比例自查。
+      citedNodesRef.current = [...new Set([...citedNodesRef.current, ...decision.done])];
+      const batchSignature = decision.signature;
       autoWakeupRef.current = true;
       if (batchSignature) wokenBatchSignaturesRef.current.add(batchSignature);
-      const suffix = failed.length
+      const suffix = decision.failed.length
         ? ''
         : '。已批准并完成锚点图生成，请直接进行像素级视觉自检并推进下一步；不要重复之前的分析。';
       void sendText(
@@ -1608,7 +1610,6 @@ export function AgentFloatingPanel({
       .filter(Boolean);
     const cardProposal = proposalsRef.current.find((proposal) => (
       proposal.messageId === messageId
-      && proposal.status === 'pending'
       && proposal.actions.some((action) => (
         action.type === 'execute_node_skill'
         && (!cardNodeKeys.length || cardNodeKeys.includes(action.nodeId))
@@ -1667,6 +1668,7 @@ export function AgentFloatingPanel({
         setNotice('已批准，开始生成…');
         autoWatchRef.current.clear();
         runNodes.forEach((nodeId) => autoWatchRef.current.add(nodeId));
+        wokenBatchSignaturesRef.current.delete([...runNodes].sort().join(','));
       }
     }
     // 答卡会发一次新请求；上一轮的作业到这里就算结束，别留成永远「等用户」。
@@ -1729,7 +1731,6 @@ export function AgentFloatingPanel({
         ));
         if (generatedNow.length) {
           citedNodesRef.current = [...new Set([...citedNodesRef.current, ...generatedNow])];
-          generatedNow.forEach((id) => autoWatchRef.current.delete(id));
         }
       }
       await streamCanvasAgent({

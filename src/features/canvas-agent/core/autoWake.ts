@@ -1,0 +1,72 @@
+import type { CanvasNodeSnapshot } from '../types';
+
+export type AutoWakeDecision = {
+  action: 'wake' | 'wait';
+  reason: string;
+  targets: string[];
+  done: string[];
+  failed: string[];
+  waiting: number;
+  signature: string;
+};
+
+export type AutoWakeInput = {
+  watchedIds: readonly string[];
+  fallbackIds?: readonly string[];
+  nodes: readonly CanvasNodeSnapshot[];
+  hasPendingQuestion: boolean;
+  hasPendingApproval: boolean;
+  streaming: boolean;
+  wakeInFlight: boolean;
+  alreadyWoken: boolean;
+};
+
+function mediaState(node: CanvasNodeSnapshot | undefined): 'created' | 'generated' | 'failed' {
+  if (!node) return 'created';
+  const record = node as unknown as Record<string, unknown>;
+  const raw = record.agentLastError;
+  const message = raw && typeof raw === 'object'
+    ? String((raw as { message?: unknown }).message || '').trim()
+    : '';
+  if (message || String(record.runError || '').trim()) return 'failed';
+  const runStatus = String(record.runStatus || '').toLowerCase();
+  if (runStatus === 'error' || runStatus === 'failed') return 'failed';
+  if (runStatus === 'done') return 'generated';
+  const urlKeys = ['url', 'imageUrl', 'videoUrl', 'mediaUrl', 'resultUrl', 'src'] as const;
+  if (urlKeys.some((key) => typeof record[key] === 'string' && String(record[key]).trim())) return 'generated';
+  for (const key of ['generatedOutputs', 'history', 'previewRoundUrls'] as const) {
+    const value = record[key];
+    if (Array.isArray(value) && value.length > 0) return 'generated';
+  }
+  return 'created';
+}
+
+/**
+ * 审批后的自动唤醒决策。纯函数：不读写 React 状态，不触发副作用。
+ * 同一个 batch signature 已唤醒过时返回 wait，避免重复 [[自动]]。
+ */
+export function evaluateAutoWake(input: AutoWakeInput): AutoWakeDecision {
+  const nodeById = new Map(input.nodes.map((node) => [String(node.id || ''), node]));
+  const watched = input.watchedIds.filter((id) => nodeById.has(id));
+  const fallback = (input.fallbackIds || []).filter((id) => nodeById.has(id));
+  const targets = watched.length ? watched : fallback;
+  const signature = [...targets].sort().join(',');
+  if (!targets.length) return { action: 'wait', reason: 'no-targets', targets, done: [], failed: [], waiting: 0, signature };
+  if (input.streaming) return { action: 'wait', reason: 'streaming', targets, done: [], failed: [], waiting: 0, signature };
+  if (input.hasPendingQuestion) return { action: 'wait', reason: 'pending-question', targets, done: [], failed: [], waiting: 0, signature };
+  const done: string[] = [];
+  const failed: string[] = [];
+  let waiting = 0;
+  for (const id of targets) {
+    const state = mediaState(nodeById.get(id));
+    if (state === 'generated') done.push(id);
+    else if (state === 'failed') failed.push(id);
+    else waiting += 1;
+  }
+  if (waiting) return { action: 'wait', reason: 'still-running', targets, done, failed, waiting, signature };
+  if (!done.length && !failed.length) return { action: 'wait', reason: 'no-result', targets, done, failed, waiting, signature };
+  if (input.hasPendingApproval && !done.length) return { action: 'wait', reason: 'pending-approval', targets, done, failed, waiting, signature };
+  if (input.wakeInFlight) return { action: 'wait', reason: 'wake-in-flight', targets, done, failed, waiting, signature };
+  if (input.alreadyWoken) return { action: 'wait', reason: 'already-woken', targets, done, failed, waiting, signature };
+  return { action: 'wake', reason: 'ready', targets, done, failed, waiting, signature };
+}

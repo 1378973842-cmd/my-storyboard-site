@@ -27,6 +27,7 @@ import { turnStatePrefix } from './core/turnState';
 import { checkStoryboardAgainstDraft } from './core/planCheck';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from './core/knowledgeContext';
 import { completeTaskStep, ensureTask, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
+import { evaluateAutoWake } from './core/autoWake';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { AskCardView } from './ui/AskCardView';
 import { AskPager } from './ui/AskPager';
@@ -1747,6 +1748,24 @@ assert.match(combatMain, /playbook_combat_fx\.storyboard-spec\.md/);
 const combatStoryboardSpec = readPlaybookSkillFile(process.cwd(), 'canvas-combat-fx', 'playbook_combat_fx.storyboard-spec.md');
 assert.match(combatStoryboardSpec, /分镜格式与配比/);
 assert.throws(() => readPlaybookSkillFile(process.cwd(), 'canvas-combat-fx', '../package.json'));
+// 自动唤醒纯函数：3 个直写锚点 running → done，必须只唤醒一次。
+const wakeNodes = ['a', 'b', 'c'].map((id) => ({ id, type: 'generator', title: id, runStatus: 'running' })) as never[];
+const wakeInput = {
+  watchedIds: ['a', 'b', 'c'],
+  fallbackIds: [],
+  nodes: wakeNodes,
+  hasPendingQuestion: false,
+  hasPendingApproval: false,
+  streaming: false,
+  wakeInFlight: false,
+  alreadyWoken: false,
+};
+assert.equal(evaluateAutoWake(wakeInput).action, 'wait');
+for (const node of wakeNodes as Array<{ runStatus: string }>) node.runStatus = 'done';
+const wakeReady = evaluateAutoWake(wakeInput);
+assert.equal(wakeReady.action, 'wake');
+assert.deepEqual(wakeReady.done.sort(), ['a', 'b', 'c']);
+assert.equal(evaluateAutoWake({ ...wakeInput, alreadyWoken: true }).action, 'wait');
 // 打斗阶段闸：方向 → 参数 → 分镜，之前不许建节点；角色锚点没确认也不放行
 assert.equal(
   combatStageDecision({ playbookId: 'canvas-combat-fx', stage: '', message: '给我设计一个打斗动画', answering: false, hasAnchor: false }).blocked,
