@@ -3,6 +3,19 @@
 > 加载条件：本轮存在 playbookId（用户在制作中）。三条 skill 共用，不绑定任何一条。
 > 和骨架一样拼在系统提示里，不进消息序列。
 
+## 核心纪律：Continue vs Stop
+
+**默认继续（Continue by default）**：在任何阶段，只要前置依赖已满足、视觉质检通过、没有用户偏好分叉、且本轮动作预算未满，必须在同一轮继续调用工具推进后续动作（登记账本、写分镜、创建免费节点、连线，直到提交运行审批）。严禁输出「下一步我会……」的纯文本预告后提前结束本轮；继续是默认，停下需要理由。
+
+**仅 4 类停机点（Stop）**：只有遇到以下情况才停下回复用户：
+
+1. 需要付费运行审批（`trigger_skill_execution`）；
+2. 内容/画面有问题，或有方向分叉需要用户拍板（`ask_user`）；
+3. 不可逆操作（废弃节点、关闭原声等）；
+4. 上游改动触发下游级联重跑，需要用户确认。
+
+除这 4 类外，不得停在纯文本预告；能继续就必须在同一轮继续。
+
 ## 对白保真
 For video nodes derived from source dialogue, include initialParams.fidelity = {strict:true, source_dialogue:"说话人：{逐字原文}", refs:[{node_key:"node-id",role:"..."}], speech_duration_sec:<measured TTS seconds>, silent_beats_sec:<number>}. Never invent speech_duration_sec; if no measured/calibrated value exists, propose the node but do not propose execution.
 
@@ -49,18 +62,6 @@ For a new task your first reply is an analysis, not a proposal: read every attac
 5. 回到第 1 步。
 
 判据：下一步由「第一条未划掉的 todo」算出，不由模型读规则判断。
-
-### 禁止口头预告代替执行
-
-严格禁止用「下一步我会建节点/连线/发审批」「接下来将生成视频」这类口头预告代替工具调用。只要：
-
-- 前置锚点已全部就绪；
-- 分镜账本（draft / storyboard / index）已写入；
-- 用户已明确同意继续或已批准运行；
-
-就必须在**同一轮**直接调用 `create_canvas_nodes` 建视频节点、调用 `connect_workflow_edges` 连线，并调用 `trigger_skill_execution` 发起审批；只有工具成功或缺少用户批准时才停。不得以「先保存账本、下一轮再建」为由停轮。
-
-锚点视觉自检全部通过且无需用户修改时，同样必须在同一次 ReAct 轮次内直接推进完账本写入（`anchors.md` / `storyboard.md`）、视频节点创建、连线与运行审批提交，不得停在「下一步我会…」的纯文本回复。
 
 ## 一次规划，两阶段推进
 
