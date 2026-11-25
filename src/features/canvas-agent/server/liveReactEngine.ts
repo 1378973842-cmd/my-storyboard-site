@@ -1,0 +1,195 @@
+import {
+  classifyReactTool,
+  isReactBreakTool,
+  REACT_BREAK_TOOL_NAMES,
+  REACT_CONTINUABLE_TOOL_NAMES,
+} from '../core/reactLoopTools.js';
+
+export type LiveToolCall = {
+  id: string;
+  type?: string;
+  function: { name: string; arguments: string };
+};
+
+export type LiveToolOutcome = {
+  content: string;
+  visionAdded?: boolean;
+};
+
+export type LiveReactDeps = {
+  first: Record<string, unknown>;
+  messages: Array<Record<string, unknown>>;
+  callTurnModel: (
+    messages: Array<Record<string, unknown>>,
+    useTools: boolean,
+    signal: AbortSignal,
+  ) => Promise<Record<string, unknown>>;
+  parseToolCalls: (result: Record<string, unknown>) => LiveToolCall[];
+  visibleText: (result: Record<string, unknown>) => string;
+  captureThinking: (result: Record<string, unknown>) => void;
+  executeTool: (call: LiveToolCall) => Promise<LiveToolOutcome>;
+  /** 当前轮是否已有工具日志（用于收口判断）；由 route 侧回传。 */
+  hadToolExecution: () => boolean;
+  /** 摘除上一轮的临时视觉消息，避免跨轮污染。 */
+  stripTransientVision?: () => void;
+  /** 工具回填后追加当轮视觉消息（下一轮开头会由 stripTransientVision 摘除）。 */
+  afterToolRound?: (messages: Array<Record<string, unknown>>) => Promise<void>;
+  closingPrompt: string;
+  signal: AbortSignal;
+  onToolLog?: (call: LiveToolCall, outcome: LiveToolOutcome) => void;
+  maxToolRounds?: number;
+};
+
+export type LiveReactResult = {
+  first: Record<string, unknown>;
+  messages: Array<Record<string, unknown>>;
+  usedActionRounds: number;
+  executedToolThisTurn: boolean;
+  closingText: string;
+  stopReason: 'none' | 'ask' | 'run' | 'budget';
+};
+
+/** 只有用户决策类工具会跳出循环；其余全部由 dispatcher 原地执行。 */
+export const LIVE_STOP_TOOL_NAMES = new Set(['ask_user', 'trigger_skill_execution']);
+
+/** 当前注册的 33 个工具必须全部在这张派发表中有明确归属。 */
+export const LIVE_DISPATCH_TOOL_NAMES = new Set([
+  ...REACT_CONTINUABLE_TOOL_NAMES,
+  ...REACT_BREAK_TOOL_NAMES,
+  'get_node_details',
+  'load_skill',
+  'import_library_asset_node',
+  'view_image',
+  'view_video',
+  'frame_grid',
+  'search_canvas_nodes',
+  'recall_memory',
+  'extract_video_frames',
+  'composite_video',
+  'run_mx_shell_prompt',
+  'run_deepwhite_shot',
+  'run_screenwriting',
+  'run_story_animation',
+  'run_nine_grid',
+  'run_viewpoint',
+  'run_slots_loop_video',
+  'run_batch_poster',
+  'run_replica',
+  'run_image_repair',
+]);
+
+export function isLiveStopTool(name: string): boolean {
+  return LIVE_STOP_TOOL_NAMES.has(name) || name.startsWith('run_');
+}
+
+export function isLiveInlineTool(name: string): boolean {
+  return !isLiveStopTool(name) && LIVE_DISPATCH_TOOL_NAMES.has(name);
+}
+
+/**
+ * 单一 live ReAct 循环。循环只负责：调用模型、把非停机工具交给 dispatcher、
+ * 回填 tool_result、清理临时视觉消息。停机工具不执行，交给外层提案/提问收口。
+ */
+export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReactResult> {
+  let first = deps.first;
+  let usedActionRounds = 0;
+  let executedToolThisTurn = false;
+  let closingText = '';
+  let stopReason: LiveReactResult['stopReason'] = 'none';
+  const maxRounds = Math.max(1, Math.min(12, deps.maxToolRounds ?? 8));
+
+  deps.captureThinking(first);
+
+  for (let round = 0; round < maxRounds; round += 1) {
+    deps.stripTransientVision?.();
+    const calls = deps.parseToolCalls(first);
+    if (!calls.length) break;
+
+    const stopCalls = calls.filter((call) => isLiveStopTool(call.function.name));
+    const inlineCalls = calls.filter((call) => !isLiveStopTool(call.function.name));
+    if (!inlineCalls.length) {
+      stopReason = stopCalls.some((call) => call.function.name === 'ask_user') ? 'ask' : 'run';
+      break;
+    }
+
+    const allReadOnly = inlineCalls.every((call) => {
+      const kind = classifyReactTool(call.function.name);
+      return kind === 'continue' && (
+        call.function.name === 'load_skill'
+        || call.function.name === 'read_skill_file'
+        || call.function.name === 'read_task_artifact'
+        || call.function.name === 'get_node_details'
+        || call.function.name === 'view_image'
+        || call.function.name === 'view_video'
+        || call.function.name === 'frame_grid'
+        || call.function.name === 'search_canvas_nodes'
+        || call.function.name === 'recall_memory'
+      );
+    });
+    if (usedActionRounds >= 5) {
+      stopReason = 'budget';
+      break;
+    }
+
+    const assistantToolMessage: Record<string, unknown> = {
+      role: 'assistant',
+      content: deps.visibleText(first),
+      tool_calls: calls.map((call) => ({
+        id: call.id,
+        type: 'function',
+        function: { name: call.function.name, arguments: call.function.arguments },
+      })),
+    };
+    const results: Array<Record<string, unknown>> = [];
+    let visionAdded = false;
+    for (const call of inlineCalls) {
+      let outcome: LiveToolOutcome;
+      try {
+        outcome = await deps.executeTool(call);
+      } catch (error) {
+        outcome = { content: JSON.stringify({ status: 'error', error: error instanceof Error ? error.message : String(error) }) };
+      }
+      visionAdded = visionAdded || Boolean(outcome.visionAdded);
+      deps.onToolLog?.(call, outcome);
+      results.push({
+        role: 'tool',
+        tool_call_id: call.id,
+        content: outcome.content,
+      });
+    }
+    deps.messages.push(assistantToolMessage, ...results);
+    executedToolThisTurn = true;
+    if (!allReadOnly) usedActionRounds += 1;
+    if (stopCalls.length) {
+      stopReason = stopCalls.some((call) => call.function.name === 'ask_user') ? 'ask' : 'run';
+      break;
+    }
+    if (visionAdded) {
+      // 视觉消息由 route 的 executeTool 注入；下一轮开头或收口前摘除。
+      await deps.afterToolRound?.(deps.messages);
+    }
+    first = await deps.callTurnModel(deps.messages, true, deps.signal);
+    deps.captureThinking(first);
+  }
+
+  deps.stripTransientVision?.();
+  const finalText = deps.visibleText(first).trim();
+  if (executedToolThisTurn && !finalText && stopReason === 'none' && !isReactBreakTool(deps.parseToolCalls(first)[0]?.function.name || '')) {
+    const closing = await deps.callTurnModel(
+      [...deps.messages, { role: 'user', content: deps.closingPrompt }],
+      false,
+      deps.signal,
+    );
+    deps.captureThinking(closing);
+    closingText = deps.visibleText(closing).trim();
+    first = closing;
+  }
+  return {
+    first,
+    messages: deps.messages,
+    usedActionRounds,
+    executedToolThisTurn,
+    closingText,
+    stopReason,
+  };
+}

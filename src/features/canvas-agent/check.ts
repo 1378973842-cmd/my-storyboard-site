@@ -35,6 +35,7 @@ import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES
 import { allCanvasAITools } from './tools/skillRegistry';
 import { runtimeInspectionTools } from './server/mediaInspector';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
+import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { AskCardView } from './ui/AskCardView';
@@ -344,6 +345,8 @@ const allRegisteredTools = [...new Set([
   ...postProductionTools.map((tool) => tool.function.name),
 ])];
 assert.equal(allRegisteredTools.length, 33);
+assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 33);
+assert.deepEqual(allRegisteredTools.filter((name) => !LIVE_DISPATCH_TOOL_NAMES.has(name)), []);
 assert.deepEqual(allRegisteredTools.filter((name) => classifyReactTool(name) === 'unclassified'), []);
 assert.equal(
   REACT_BREAK_TOOL_NAMES.filter((name) => (REACT_CONTINUABLE_TOOL_NAMES as readonly string[]).includes(name)).length,
@@ -359,6 +362,41 @@ for (const name of [
 for (const name of ['load_skill', 'confirm_character_anchor', 'write_task_artifact', 'view_image']) {
   assert.equal(classifyReactTool(name), 'continue', `工具 ${name} 必须留在 ReAct 循环`);
 }
+const liveSequence = ['view_image', 'confirm_character_anchor', 'write_task_artifact', 'create_canvas_nodes', 'connect_workflow_edges', 'trigger_skill_execution'];
+let liveCursor = 0;
+const liveCall = () => {
+  const name = liveSequence[liveCursor++];
+  return name ? {
+    choices: [{ message: { role: 'assistant', content: '', tool_calls: [{ id: `call-${liveCursor}`, type: 'function', function: { name, arguments: '{}' } }] } }],
+  } : { choices: [{ message: { role: 'assistant', content: '完成' } }] };
+};
+const liveExecuted: string[] = [];
+const liveResult = await runLiveReactEngine({
+  first: liveCall(),
+  messages: [],
+  callTurnModel: async () => liveCall(),
+  parseToolCalls: (result) => {
+    const choices = (result as { choices?: Array<{ message?: { tool_calls?: LiveToolCallShape[] } }> }).choices;
+    return choices?.[0]?.message?.tool_calls?.map((call) => ({
+      id: call.id,
+      type: 'function',
+      function: call.function,
+    })) || [];
+  },
+  visibleText: () => '',
+  captureThinking: () => {},
+  executeTool: async (call) => {
+    liveExecuted.push(call.function.name);
+    return { content: JSON.stringify({ ok: true }) };
+  },
+  hadToolExecution: () => true,
+  closingPrompt: '收口',
+  signal: new AbortController().signal,
+});
+assert.deepEqual(liveExecuted, ['view_image', 'confirm_character_anchor', 'write_task_artifact', 'create_canvas_nodes', 'connect_workflow_edges']);
+assert.equal(liveResult.usedActionRounds, 4);
+assert.equal(liveResult.stopReason, 'run');
+type LiveToolCallShape = { id: string; function: { name: string; arguments: string } };
 assert.ok(coreCanvasTools.some((item) => item.function.name === 'confirm_character_anchor'));
 assert.ok(coreCanvasTools.some((item) => item.function.name === 'ask_user'));
 assert.ok(coreCanvasTools.some((item) => item.function.name === 'remember_project_fact'));

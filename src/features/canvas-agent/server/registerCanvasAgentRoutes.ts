@@ -10,6 +10,7 @@ import {
   runtimeInspectionTools,
 } from './mediaInspector.js';
 import { isReactContinuableTool } from '../core/reactLoopTools.js';
+import { runLiveReactEngine } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
 import { compositeVideos, extractVideoFrame, postProductionTools } from '../../../services/ffmpegMediaTools.js';
 import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
@@ -3092,13 +3093,240 @@ export function registerCanvasAgentRoutes(
         }
       };
       let lastNonEmptyContent = extractTextLlmMessageContent(model, first).trim();
+      const executeLiveInlineTool = async (call: ToolCall): Promise<{ content: string; visionAdded?: boolean }> => {
+        const args = safeArgs(call);
+        const name = call.function.name;
+        if (name === 'load_skill') {
+          const skill = agentPlaybooks.find((item) => item.id === String(args.name || ''));
+          const content = skill
+            ? JSON.stringify({ status: 'ok', skill: skill.id, content: readPlaybookText ? readPlaybookText(skill.id) : '' })
+            : JSON.stringify({ status: 'error', error: `未知 skill：${String(args.name || '')}` });
+          return { content };
+        }
+        if (name === 'read_skill_file') {
+          const skillName = String(args.skill_name || requestedPlaybookId || '');
+          const file = String(args.relative_path || args.file || '');
+          const content = JSON.stringify({ status: 'ok', skill: skillName, relative_path: file, content: readSkillFile ? readSkillFile(skillName, file) : '' });
+          return { content };
+        }
+        if (name === 'read_task_artifact') {
+          return { content: JSON.stringify({ status: 'ok', ...readTaskArtifactSlice(conversation!.id, String(args.kind || ''), args.offset, args.length) }) };
+        }
+        if (name === 'start_production_task') {
+          ensureTask(conversation!.id, { title: String(args.title || ''), goal: String(args.goal || ''), skill: String(args.skill || effectivePlaybookId || ''), preparing: false });
+          setTaskPreparing(conversation!.id, false);
+          return { content: JSON.stringify({ ok: true, action: 'start_production_task' }) };
+        }
+        if (name === 'set_next_action') {
+          const params = args.params && typeof args.params === 'object' ? args.params as Record<string, unknown> : {};
+          setTaskNextAction(conversation!.id, params, Array.isArray(args.node_ids) ? args.node_ids.map(String) : [], String(args.intent || '') === 'answer' ? 'answer' : 'advance');
+          return { content: JSON.stringify({ ok: true, action: 'set_next_action' }) };
+        }
+        if (name === 'remember_project_fact') {
+          if (db) upsertAgentMemory(db, req.authUser?.id || '', conversation!.canvas_id, { kind: args.kind, key: args.key, value: args.value, source: 'agent' });
+          return { content: JSON.stringify({ ok: true, action: 'remember_project_fact' }) };
+        }
+        if (name === 'write_task_artifact') {
+          const kind = normalizeArtifactKind(args.kind) as TaskArtifactKind;
+          if (!['draft', 'index', 'anchors', 'storyboard'].includes(kind)) throw new Error('未知的产物类型');
+          const written = writeTaskArtifact(conversation!.id, kind, String(args.content || ''), args.mode === 'append' || Boolean(args.append));
+          sendEvent(res, { type: 'artifacts_updated', conversationId: conversation!.id });
+          return { content: JSON.stringify({ ok: true, kind, path: `${kind}.md`, chars: written.chars }) };
+        }
+        if (name === 'complete_task_step') {
+          const step = normalizeTaskStep(args.step) as TaskStep;
+          if (step === 'anchors') assertAnchorNodesOnCanvas();
+          const state = completeTaskStep(conversation!.id, step);
+          return { content: JSON.stringify({ ok: true, step, current: state.current }) };
+        }
+        if (name === 'confirm_character_anchor') {
+          const anchor = `${String(args.kind || 'reference')}:${String(args.nodeId || '')}`;
+          const role = String(args.role || 'protagonist');
+          const key = role === 'opponent' ? 'opponent_anchor' : role === 'scene' ? 'scene_anchor' : 'character_anchor';
+          const quality = String(args.quality || '');
+          const review = String(args.review || '');
+          const previous = String(gateFacts[key] || '');
+          const facts: Record<string, unknown> = { [key]: anchor, [`${key}_at`]: Date.now() };
+          if (previous && previous !== anchor) {
+            facts[`${key}_prev`] = previous;
+            const history = Array.isArray(gateFacts.anchor_history) ? [...gateFacts.anchor_history as unknown[]] : [];
+            history.push({ role, from: previous, to: anchor, at: Date.now() });
+            facts.anchor_history = history.slice(-20);
+            sendEvent(res, { type: 'anchors', history: history.slice(-20) as Array<{ role: string; from: string; to: string; at: number }> });
+          }
+          if (quality === 'low') facts[key.replace('_anchor', '_quality')] = 'low';
+          else if (quality === 'good' || args.kind === 'three-view') facts[key.replace('_anchor', '_quality')] = 'good';
+          if (args.kind === 'three-view' && (review === 'ok' || review === 'rework')) {
+            facts[`${key}_reviewed`] = review;
+            facts[role === 'opponent' ? 'opponent_reviewed' : role === 'scene' ? 'scene_reviewed' : 'character_reviewed'] = review;
+          }
+          persistFacts(facts);
+          return { content: JSON.stringify({ ok: true, role, anchor, reviewed: review }) };
+        }
+        if (name === 'import_library_asset_node') {
+          const assetId = validateLibraryAssetId(args.assetId);
+          const library = getAssetLibrary({ userId: req.authUser?.id || '' });
+          const asset = library.categories.flatMap((category) => category.items).find((item) => item.id === assetId);
+          if (!asset) throw new Error(`素材库不存在 assetId：${assetId}。`);
+          const assetUrl = validateLibraryAssetSource(assetId, asset.url).url;
+          const doc = getCanvas(conversation!.canvas_id, true, { userId: req.authUser?.id || '' });
+          const nodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
+          const edges = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
+          const node: Record<string, unknown> = { id: `img_${Date.now()}`, type: 'image', title: String(args.title || asset.name || '素材库参考图'), url: assetUrl, imageUrl: assetUrl, mediaUrl: assetUrl, runStatus: 'done' };
+          const pos = resolveCleanNodePosition(node, nodes, edges);
+          node.x = pos.x; node.y = pos.y;
+          saveCanvas(conversation!.canvas_id, { nodes: [...nodes, node], connections: edges, allow_empty_nodes: true }, { userId: req.authUser?.id || '' });
+          writeDigest(process.cwd(), conversation!.id, buildDigest([...nodes, node], edges));
+          sendEvent(res, { type: 'canvas_mutated', nodes: [node], connections: edges });
+          return { content: JSON.stringify({ ok: true, nodeId: node.id, title: node.title, type: 'image', runStatus: 'done' }) };
+        }
+        if (name === 'create_canvas_nodes' || name === 'connect_workflow_edges' || name === 'update_node_config') {
+          const doc = getCanvas(conversation!.canvas_id, true, { userId: req.authUser?.id || '' });
+          const nodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
+          const edges = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
+          const idMap: Record<string, string> = {};
+          const created: Array<Record<string, unknown>> = [];
+          const updated: Array<Record<string, unknown>> = [];
+          if (name === 'create_canvas_nodes') {
+            for (const raw of Array.isArray(args.nodes) ? args.nodes as Array<Record<string, unknown>> : []) {
+              const params = (raw.initialParams || {}) as Record<string, unknown>;
+              if (String(params.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
+              const type = String(raw.nodeType || 'image');
+              const id = `${type === 'video' ? 'vid' : type === 'generator' ? 'gen' : 'img'}_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+              const node: Record<string, unknown> = { ...params, id, type, title: String(params.title || params.name || '生成节点'), w: Number(params.w) || 260 };
+              const pos = resolveCleanNodePosition(node, nodes, edges);
+              node.x = pos.x; node.y = pos.y;
+              if (raw.tempId) idMap[String(raw.tempId)] = id;
+              created.push(node); nodes.push(node);
+            }
+          } else if (name === 'connect_workflow_edges') {
+            const ids = new Set(nodes.map((node) => String(node.id || '')));
+            for (const raw of Array.isArray(args.edges) ? args.edges as Array<Record<string, unknown>> : []) {
+              const from = idMap[String(raw.sourceNodeId || '')] || String(raw.sourceNodeId || '');
+              const to = idMap[String(raw.targetNodeId || '')] || String(raw.targetNodeId || '');
+              if (!ids.has(from) || !ids.has(to)) throw new Error(`连线节点不存在：${from} → ${to}`);
+              if (!edges.some((edge) => edge.from === from && edge.to === to)) edges.push({ id: `c_${Date.now()}`, from, to });
+            }
+          } else {
+            for (const raw of Array.isArray(args.updates) ? args.updates as Array<Record<string, unknown>> : []) {
+              const target = nodes.find((node) => String(node.id || '') === String(raw.nodeId || ''));
+              if (!target) throw new Error(`节点不存在：${String(raw.nodeId || '')}`);
+              const patch = { ...((raw.patch && typeof raw.patch === 'object' ? raw.patch : {}) as Record<string, unknown>) };
+              if (String(patch.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
+              for (const immutable of ['url', 'imageUrl', 'videoUrl', 'mediaUrl', 'resultUrl', 'generatedOutputs', 'history']) {
+                if (patch[immutable] !== undefined) throw new Error(`不可变媒体引用 ${immutable} 禁止通过 update_node_config 修改`);
+              }
+              delete patch.id; delete patch.type;
+              Object.assign(target, patch); updated.push(target);
+            }
+          }
+          saveCanvas(conversation!.canvas_id, { nodes, connections: edges, allow_empty_nodes: true }, { userId: req.authUser?.id || '' });
+          writeDigest(process.cwd(), conversation!.id, buildDigest(nodes, edges));
+          sendEvent(res, { type: 'canvas_mutated', nodes: [...created, ...updated], connections: edges });
+          if (created.length) {
+            effectedNodes = [...effectedNodes, ...created.map((node) => ({
+              id: String(node.id || ''),
+              nodeType: String(node.type || ''),
+              label: String(node.title || ''),
+            }))];
+          }
+          return { content: JSON.stringify({ ok: true, idMap, createdNodes: created, updatedNodeIds: updated.map((node) => node.id) }) };
+        }
+        if (name === 'extract_video_frames' || name === 'composite_video') {
+          const doc = getCanvas(conversation!.canvas_id, true, { userId: req.authUser?.id || '' });
+          const nodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
+          const edges = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
+          let nodeType = 'image';
+          let title = '后期产物';
+          let media: Record<string, unknown> = {};
+          if (name === 'extract_video_frames') {
+            const frame = await extractVideoFrame({
+              ['project' + 'Root']: process.cwd(),
+              sourceVideoPath: String(args.sourceVideoPath || ''),
+              frames: args.frames === 'first' || args.frames === 'index' ? args.frames : 'last',
+              frameIndex: Number(args.frameIndex) || 0,
+            } as Parameters<typeof extractVideoFrame>[0]);
+            media = { imageUrl: frame.imageUrl, url: frame.imageUrl, width: frame.width, height: frame.height };
+            title = `尾帧参考 · ${String(args.sourceVideoPath || '').split('/').pop() || 'video'}`;
+          } else {
+            const rawVideos = Array.isArray(args.videoList) ? args.videoList as Array<Record<string, unknown>> : [];
+            if (!rawVideos.length) throw new Error('composite_video 需要 videoList');
+            const composite = await compositeVideos({
+              ['project' + 'Root']: process.cwd(),
+              videoList: rawVideos.map((item) => ({
+                sourceVideoPath: String(item.sourceVideoPath || ''),
+                startPosition: Number(item.startPosition) || 0,
+                endPosition: item.endPosition === undefined ? undefined : Number(item.endPosition),
+                volume: item.volume === undefined ? 1 : Number(item.volume),
+              })),
+              audioList: (Array.isArray(args.audioList) ? args.audioList as Array<Record<string, unknown>> : []).map((item) => ({
+                sourceAudioPath: String(item.sourceAudioPath || ''),
+                startTime: Number(item.startTime) || 0,
+                endTime: item.endTime === undefined ? undefined : Number(item.endTime),
+                volume: item.volume === undefined ? 1 : Number(item.volume),
+              })),
+            } as unknown as Parameters<typeof compositeVideos>[0]);
+            nodeType = 'video';
+            title = '成片拼接 · FFmpeg';
+            media = { url: composite.videoUrl, videoUrl: composite.videoUrl, previewRoundUrls: [composite.videoUrl], duration: composite.durationSec, width: composite.width, height: composite.height };
+          }
+          const node: Record<string, unknown> = { id: `${nodeType === 'video' ? 'vid' : 'img'}_${Date.now()}`, type: nodeType, title, runStatus: 'done', model: 'ffmpeg', ...media };
+          const pos = resolveCleanNodePosition(node, nodes, edges);
+          node.x = pos.x; node.y = pos.y;
+          saveCanvas(conversation!.canvas_id, { nodes: [...nodes, node], connections: edges, allow_empty_nodes: true }, { userId: req.authUser?.id || '' });
+          writeDigest(process.cwd(), conversation!.id, buildDigest([...nodes, node], edges));
+          sendEvent(res, { type: 'canvas_mutated', nodes: [node], connections: edges });
+          return { content: JSON.stringify({ ok: true, nodeId: node.id, type: nodeType, ...media }) };
+        }
+        const beforeVision = visionInputs.length;
+        const content = executeInspectionTool(call as unknown as ToolCall, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, []);
+        return { content, visionAdded: visionInputs.length > beforeVision };
+      };
+
       let budgetClosingText = '';
       let executedToolThisTurn = false;
       let continuationRounds = 0;
       let lastSafeAction = '';
       const rejectedRunCard = askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '拒绝';
       const isVlmReviewTurn = false;
+      let liveEngineHandled = false;
       if (!isSelfCheckRuntime) {
+        let liveVisionMessage: Record<string, unknown> | null = null;
+        const liveResult = await runLiveReactEngine({
+          first,
+          messages,
+          callTurnModel: (nextMessages, useTools, signal) => callTurnModel(model, nextMessages, useTools, signal),
+          parseToolCalls,
+          visibleText: (result) => extractTextLlmMessageContent(model, result),
+          captureThinking,
+          executeTool: (call) => executeLiveInlineTool(call as unknown as ToolCall),
+          hadToolExecution: () => executedToolThisTurn,
+          stripTransientVision: () => {
+            if (!liveVisionMessage) return;
+            const index = messages.indexOf(liveVisionMessage);
+            if (index >= 0) messages.splice(index, 1);
+            liveVisionMessage = null;
+          },
+          afterToolRound: async (nextMessages) => {
+            if (!visionInputs.length) return;
+            const urls = await compressedVisionUrls(visionRoot, visionInputs.slice(-3), 1024);
+            if (!urls.length) return;
+            liveVisionMessage = { role: 'user', content: userContentWithImages('补充画布感知图片，请直接观察像素。', urls) };
+            nextMessages.push(liveVisionMessage);
+          },
+          closingPrompt: '请结合本轮已完成的看图、账本写入与节点操作，用中文输出导演级完整汇报：①一句话结论；②节点状态表（节点名 | 状态 | 关键参数 | 引用关系，不粘贴完整长 prompt）；③像素级质检的具体发现，或不超过 8 行的分镜摘要表；④下一步与计费说明（创建/改参免费，运行计费）。不要只写一两句敷衍总结，不要调用任何工具。',
+          signal: controller.signal,
+        });
+        first = liveResult.first;
+        budgetClosingText = liveResult.closingText;
+        executedToolThisTurn = liveResult.executedToolThisTurn;
+        usedToolCalls = liveResult.usedActionRounds;
+        if (liveResult.stopReason === 'ask' || liveResult.stopReason === 'run') terminalToolSeen = true;
+        const liveText = extractTextLlmMessageContent(model, first).trim();
+        if (liveText) lastNonEmptyContent = liveText;
+        liveEngineHandled = true;
+      }
+      if (!isSelfCheckRuntime && !liveEngineHandled) {
         let activeVisionMessage: Record<string, unknown> | null = null;
         for (let reactRound = 0; reactRound < 6; reactRound += 1) {
           if (activeVisionMessage) {
