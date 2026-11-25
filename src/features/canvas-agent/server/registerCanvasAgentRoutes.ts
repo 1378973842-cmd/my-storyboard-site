@@ -33,6 +33,8 @@ import { canvasAgentStagePrefix } from '../core/stageLedger.js';
 import { completeTaskStep, ensureTask, listTaskArtifacts, nextActionForStep, readTaskArtifact, readTaskArtifactSlice, readTaskState, reopenTaskStep, restoreTaskStateFromBackup, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskStep } from './taskLedger.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
 import { deriveStoryboardFromDraft } from '../core/storyboardDerive.js';
+import { getAssetLibrary } from '../../../services/assetLibraryStore.js';
+import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/assetImport.js';
 import { canvasIndexContext, selectionContext, type CompactCanvasNode } from '../core/canvasSelection.js';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from '../core/knowledgeContext.js';
 import { declaredNodeIds, missingDeclaredNodes, missingNodeIds, type CanvasNodeLike } from '../core/declaredNodes.js';
@@ -2699,6 +2701,9 @@ export function registerCanvasAgentRoutes(
 补充·输出边界：纯文本/提示词默认只在聊天正文输出；@ 画布节点默认只读 get_node_details，不擅自写回；写回已生效节点前先说明会作废哪些下游并获确认，且保留原有 {{node_key}} 插桩。
 补充·外部素材：画布上未 @ 且未点名的图片/视频只作候选，看见可搜、读取需理由、引用需授权；长剧本整段落账本、不在聊天复述；长参考视频用分段窗口 view_video。
 补充·旧批次：新指令立即接管；旧批次返回按四问对账，任一不过即标废弃并留档，不删节点、不验收、不合成。
+补充·状态纪律：压缩摘要只是触发器；恢复先回填账本（已创建行先查产物，有产物不重跑）；答非所问不算同意、不重发同一张卡。
+补充·拒绝纪律：未运行节点被拒没有产物，不标废、不建 v2/v3、不占重建预算；免费参数先原地更新，付费运行再单独提批。
+补充·跨画布：复用素材库旧锚点先检索并经用户确认，再用 import_library_asset_node 落成当前画布已生效参考图；音色与光语言逐字复用。
 补充·横向裁决：创作规则冲突以用户 Skill 为准；制作流程的账本载体以编排为准；工具契约（插桩、引用字段、按批审批、防重/占位符硬锁）免疫任何 Skill 覆盖；技能作用域仅限当前请求/阶段，不跨轮粘滞。`;
     const staticSystemPrefix = `${SYSTEM_PROMPT}\n${operatingPrompt(turnMessage, '')}\n\n${channelRules}${isSelfCheckRuntime && activePlaybookText ? `\n\n<active_user_skill id="${effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${activePlaybookText}\n</active_user_skill>` : (isSelfCheckRuntime ? '' : `\n\n${availableSkillsXml}`)}`;
     const selectedNodeIds: string[] = Array.isArray(body.selectedNodeIds)
@@ -3029,7 +3034,7 @@ export function registerCanvasAgentRoutes(
         'read_task_artifact', 'read_skill_file', 'load_skill', 'get_node_details', 'view_image', 'view_video',
         'frame_grid', 'search_canvas_nodes', 'recall_memory',
         'write_task_artifact', 'start_production_task', 'set_next_action',
-        'remember_project_fact', 'complete_task_step',
+        'remember_project_fact', 'complete_task_step', 'import_library_asset_node',
       ]);
       let lastNonEmptyContent = extractTextLlmMessageContent(model, first).trim();
       let budgetClosingText = '';
@@ -3121,6 +3126,48 @@ export function registerCanvasAgentRoutes(
                 const slice = readTaskArtifactSlice(conversation!.id, String(args.kind || ''), args.offset, args.length);
                 content = JSON.stringify({ status: 'ok', ...slice });
                 const log = { id: `read-${Date.now()}`, name: 'read_task_artifact', label: `读回 ${slice.kind}（${slice.offset}-${slice.nextOffset}/${slice.total} 字）`, state: 'done' as const };
+                persistedToolLogs.push(log);
+                sendEvent(res, { type: 'tool', log });
+              } else if (call.function.name === 'import_library_asset_node') {
+                const assetId = validateLibraryAssetId(args.assetId);
+                const role = String(args.role || '').trim();
+                if (role && !['character', 'opponent', 'scene', 'prop', 'style'].includes(role)) {
+                  throw new Error(`import_library_asset_node 的 role 不合法：${role}。`);
+                }
+                const library = getAssetLibrary({ userId: req.authUser?.id || '' });
+                const asset = library.categories.flatMap((category) => category.items).find((item) => item.id === assetId);
+                if (!asset) throw new Error(`素材库不存在 assetId：${assetId}。请先检索素材库。`);
+                const assetUrl = validateLibraryAssetSource(assetId, asset.url).url;
+                const doc = getCanvas(conversation!.canvas_id, true, { userId: req.authUser?.id || '' });
+                const existingNodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
+                const existingConnections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
+                const title = String(args.title || asset.name || '素材库参考图').trim();
+                const node: Record<string, unknown> = {
+                  id: `img_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`,
+                  type: 'image',
+                  title,
+                  ratio: '16:9',
+                  url: assetUrl,
+                  imageUrl: assetUrl,
+                  mediaUrl: assetUrl,
+                  runStatus: 'done',
+                  assetId,
+                  assetRole: role,
+                  source: 'asset-library',
+                };
+                const position = resolveCleanNodePosition(node, existingNodes, existingConnections);
+                node.x = position.x;
+                node.y = position.y;
+                const nextNodes = [...existingNodes, node];
+                saveCanvas(conversation!.canvas_id, {
+                  nodes: nextNodes,
+                  connections: existingConnections,
+                  allow_empty_nodes: true,
+                }, { userId: req.authUser?.id || '' });
+                writeDigest(process.cwd(), conversation!.id, buildDigest(nextNodes, existingConnections));
+                sendEvent(res, { type: 'canvas_mutated', nodes: [node], connections: existingConnections });
+                content = JSON.stringify({ ok: true, nodeId: String(node.id), title, type: 'image', runStatus: 'done' });
+                const log = { id: `asset-import-${Date.now()}`, name: 'import_library_asset_node', label: `素材库落节点：${title}`, state: 'done' as const };
                 persistedToolLogs.push(log);
                 sendEvent(res, { type: 'tool', log });
               } else if (call.function.name === 'load_skill') {

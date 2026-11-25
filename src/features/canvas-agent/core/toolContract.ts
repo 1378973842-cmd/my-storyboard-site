@@ -130,6 +130,14 @@ const CORE_CONTRACTS: ToolContract[] = [
     idempotent: true,
     resultStatus: 'read',
   },
+  {
+    name: 'import_library_asset_node',
+    scope: 'canvas',
+    mutatesCanvas: true,
+    requiresApproval: false,
+    idempotent: false,
+    resultStatus: 'direct_write_scheduled',
+  },
 ];
 
 const BY_NAME = new Map(CORE_CONTRACTS.map((item) => [item.name, item]));

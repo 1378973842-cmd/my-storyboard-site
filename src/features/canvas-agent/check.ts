@@ -27,6 +27,7 @@ import { turnStatePrefix } from './core/turnState';
 import { checkStoryboardAgainstDraft } from './core/planCheck';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from './core/knowledgeContext';
 import { completeTaskStep, ensureTask, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
+import { validateLibraryAssetId, validateLibraryAssetSource } from './core/assetImport';
 import { evaluateAutoWake } from './core/autoWake';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -1779,6 +1780,10 @@ assert.equal(selectionIndex.items[0]?.hasMedia, true);
 assert.equal(Object.hasOwn(selectionIndex.items[0] || {}, 'prompt'), false);
 assert.match(selectionContext(['n1'], selectionIndex.items), /\[canvas_selection\]/);
 assert.match(canvasIndexContext(selectionIndex), /\[canvas_index\]/);
+assert.throws(() => validateLibraryAssetId('https://evil.example/a.png'));
+assert.throws(() => validateLibraryAssetSource('', '/uploads/a.png'));
+assert.throws(() => validateLibraryAssetSource('asset-1', 'https://evil.example/a.png'));
+assert.equal(validateLibraryAssetSource('asset-1', '/uploads/asset-library/a.png').url, '/uploads/asset-library/a.png');
 // 打斗阶段闸：方向 → 参数 → 分镜，之前不许建节点；角色锚点没确认也不放行
 assert.equal(
   combatStageDecision({ playbookId: 'canvas-combat-fx', stage: '', message: '给我设计一个打斗动画', answering: false, hasAnchor: false }).blocked,

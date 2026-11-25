@@ -178,6 +178,22 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
   {
     type: 'function',
     function: {
+      name: 'import_library_asset_node',
+      description: '把当前用户素材库中的已验证图片一键落成当前画布的已生效参考图节点；只接受素材库 assetId，不接受外部 URL。',
+      parameters: {
+        type: 'object',
+        properties: {
+          assetId: { type: 'string' },
+          title: { type: 'string' },
+          role: { type: 'string', enum: ['character', 'opponent', 'scene', 'prop', 'style'] },
+        },
+        required: ['assetId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'view_image',
       description: '查看 1~6 个图片/生成器节点的产物，并把图片加入多模态视觉上下文。detail=high 用于文字/手部/面部细节。',
       parameters: {
