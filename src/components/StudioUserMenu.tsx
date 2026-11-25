@@ -7,6 +7,7 @@ import {
   LogOut,
   Megaphone,
   Plus,
+  Receipt,
   Settings,
   UserRound,
   Users,
@@ -19,6 +20,7 @@ import { useAuthStore } from '../stores/authStore';
 import { logoutSession } from '../lib/authSession';
 import { updateProfile, uploadAvatar } from '../lib/profileApi';
 import { fetchAppVersionInfo } from '../lib/appVersion';
+import { BillingStatsDialog } from './BillingStatsDialog';
 const spring = { type: 'spring' as const, stiffness: 300, damping: 30 };
 
 function avatarInitials(user: AuthUser): string {
@@ -87,6 +89,7 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
 }) => {
   const setUser = useAuthStore((s) => s.setUser);
   const [open, setOpen] = useState(false);
+  const [billingOpen, setBillingOpen] = useState(false);
   const [profileEdit, setProfileEdit] = useState(false);
   const [draftName, setDraftName] = useState(user.display_name);
   const [saving, setSaving] = useState(false);
@@ -392,6 +395,14 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
                         }}
                       />
                     ) : null}
+                    <MenuRow
+                      icon={Receipt}
+                      label="费用统计"
+                      onClick={() => {
+                        close();
+                        setBillingOpen(true);
+                      }}
+                    />
                     {isAdmin ? (
                       <>
                         {onAdminPlatformErrors ? (
@@ -470,6 +481,7 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
             document.body,
           )
         : null}
+      <BillingStatsDialog open={billingOpen} onClose={() => setBillingOpen(false)} />
     </div>
   );
 };

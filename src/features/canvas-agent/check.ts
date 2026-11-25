@@ -29,6 +29,7 @@ import { assembleKnowledgeForTurn, selectKnowledgeForUse } from './core/knowledg
 import { completeTaskStep, ensureTask, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
 import { validateLibraryAssetId, validateLibraryAssetSource } from './core/assetImport';
 import { evaluateAutoWake } from './core/autoWake';
+import { calculateLlmCost } from './core/llmPricing';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { AskCardView } from './ui/AskCardView';
@@ -1784,6 +1785,18 @@ assert.throws(() => validateLibraryAssetId('https://evil.example/a.png'));
 assert.throws(() => validateLibraryAssetSource('', '/uploads/a.png'));
 assert.throws(() => validateLibraryAssetSource('asset-1', 'https://evil.example/a.png'));
 assert.equal(validateLibraryAssetSource('asset-1', '/uploads/asset-library/a.png').url, '/uploads/asset-library/a.png');
+const claudeCost = calculateLlmCost('anthropic/claude-sonnet-5.5', {
+  inputTokens: 1_000_000, cacheCreationTokens: 1_000_000,
+  cacheReadTokens: 1_000_000, outputTokens: 1_000_000,
+});
+assert.equal(claudeCost.costUsd, 22.05);
+assert.equal(claudeCost.cacheSavedUsd, 2.7);
+const qwenCost = calculateLlmCost('qwen/qwen3.7-plus', {
+  inputTokens: 1_000_000, cacheCreationTokens: 1_000_000,
+  cacheReadTokens: 1_000_000, outputTokens: 1_000_000,
+});
+assert.equal(qwenCost.costUsd, 2.08);
+assert.equal(qwenCost.cacheSavedUsd, 0.32);
 // 打斗阶段闸：方向 → 参数 → 分镜，之前不许建节点；角色锚点没确认也不放行
 assert.equal(
   combatStageDecision({ playbookId: 'canvas-combat-fx', stage: '', message: '给我设计一个打斗动画', answering: false, hasAnchor: false }).blocked,

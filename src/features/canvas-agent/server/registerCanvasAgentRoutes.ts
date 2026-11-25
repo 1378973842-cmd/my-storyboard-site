@@ -86,6 +86,7 @@ import {
   updateCanvasAgentProposalOutcome,
   type CanvasAgentConversation,
 } from './conversationStore.js';
+import { initCanvasAgentLlmUsageSchema, queryBillingSummary, recordLlmUsage } from './llmUsageStore.js';
 import {
   appendAgentJobObservation,
   cancelActiveJobsForConversation,
@@ -537,6 +538,7 @@ async function callModel(
   forceAsk = false,
   allowedTools: typeof allCanvasAITools = allCanvasAITools,
   stage = '',
+  onUsage?: (model: string, usage: Record<string, unknown>) => void,
 ): Promise<Record<string, unknown>> {
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
@@ -624,7 +626,7 @@ async function callModel(
           failover: hasFallback ? fallbackModel : 'none',
         });
         if (hasFallback) {
-          return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage);
+          return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage);
         }
         if (attempt < 1 && ['storyboard_runs', 'compose'].includes(String(stage || ''))) {
           delete (body as Record<string, unknown>).tools;
@@ -663,11 +665,11 @@ async function callModel(
       || /temporarily unavailable|overloaded|rate limit/i.test(raw)
     );
     if (!response.ok && fallbackModel && model !== fallbackModel && [502, 503, 504].includes(response.status)) {
-      return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage);
+      return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage);
     }
     if (refused) {
       if (fallbackModel && model !== fallbackModel) {
-        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage);
+        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage);
       }
       throw new Error('模型拒绝生成，请调整描述后重试。');
     }
@@ -712,6 +714,7 @@ async function callModel(
       cache_creation_input_tokens: cache.cache_creation_input_tokens ?? cache.prompt_tokens_details?.cache_creation_input_tokens ?? 0,
       cache_read_input_tokens: cache.cache_read_input_tokens ?? cache.prompt_tokens_details?.cached_tokens ?? 0,
     });
+    onUsage?.(model, usage as unknown as Record<string, unknown>);
   }
   if (!response.ok) {
     const error = data.error as { message?: unknown } | undefined;
@@ -784,6 +787,7 @@ export function registerCanvasAgentRoutes(
 ): void {
   if (db) {
     initCanvasAgentConversationSchema(db);
+    initCanvasAgentLlmUsageSchema(db);
     initCanvasAgentJobSchema(db);
     initCanvasAgentTurnSchema(db);
     initCanvasAgentMemorySchema(db);
@@ -887,6 +891,31 @@ export function registerCanvasAgentRoutes(
       return res.json({
         conversations: listCanvasAgentConversations(db, req.authUser?.id || '', canvasId),
       });
+    });
+    app.get('/api/canvas-agent/billing/summary', ...protectedRoute, (req, res) => {
+      const range = String(req.query.range || '').trim();
+      const startDate = String(req.query.startDate || '').trim();
+      const endDate = String(req.query.endDate || '').trim();
+      const parseLocalDay = (value: string, endExclusive: boolean): number | null => {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+        const date = new Date(`${value}T00:00:00`);
+        if (Number.isNaN(date.getTime())) return null;
+        if (endExclusive) date.setDate(date.getDate() + 1);
+        return date.getTime();
+      };
+      const now = new Date();
+      const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
+      const defaultStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29).getTime();
+      const startAt = range === 'all'
+        ? 0
+        : (startDate ? parseLocalDay(startDate, false) : defaultStart);
+      const endAt = range === 'all'
+        ? tomorrow
+        : (endDate ? parseLocalDay(endDate, true) : tomorrow);
+      if (startAt == null || endAt == null) {
+        return res.status(400).json({ error: '日期格式必须是 YYYY-MM-DD' });
+      }
+      return res.json(queryBillingSummary(db, req.authUser?.id || '', startAt, endAt));
     });
     app.get('/api/canvas-agent/conversations/:conversationId/artifacts', ...protectedRoute, (req, res) => {
       const conversationId = String(req.params.conversationId || '').trim();
@@ -2503,14 +2532,34 @@ export function registerCanvasAgentRoutes(
             && !(deterministicAnchorsCreated && stage === 'anchors' && tool.function.name === 'create_canvas_nodes')
           ));
       const remaining = Math.max(0, MAX_TURN_TOOL_CALLS - usedToolCalls);
+      const onUsage = (usedModel: string, usage: Record<string, unknown>) => {
+        if (!db) return;
+        try {
+          recordLlmUsage(db, {
+            userId: req.authUser?.id || '',
+            canvasId: conversation?.canvas_id || '',
+            conversationId: conversation?.id || '',
+            turnId,
+            model: usedModel,
+            usage: usage as {
+              prompt_tokens?: number;
+              completion_tokens?: number;
+              cache_creation_input_tokens?: number;
+              cache_read_input_tokens?: number;
+            },
+          });
+        } catch (error) {
+          console.warn('[canvas-agent] billing record failed:', error instanceof Error ? error.message : String(error));
+        }
+      };
       if (terminalToolSeen || (useTools && remaining === 0)) {
         console.log('[canvas-agent] react budget', { used: usedToolCalls, max: MAX_TURN_TOOL_CALLS, tools: 0, mode: terminalToolSeen ? 'terminal-tool' : 'final-text' });
-        return callModel(modelArg, turnMessages, false, signal, ask, turnTools, stage).then((result) => {
+        return callModel(modelArg, turnMessages, false, signal, ask, turnTools, stage, onUsage).then((result) => {
           contextUsageReporter?.(result);
           return result;
         });
       }
-      return callModel(modelArg, turnMessages, useTools, signal, ask, turnTools, stage).then((result) => {
+      return callModel(modelArg, turnMessages, useTools, signal, ask, turnTools, stage, onUsage).then((result) => {
         contextUsageReporter?.(result);
         if (!useTools) return result;
         const calls = parseToolCalls(result);
