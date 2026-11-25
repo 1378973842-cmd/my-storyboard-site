@@ -12,6 +12,8 @@ import { fileURLToPath } from "url";
 import {
   registerInfiniteCanvasRoutes,
 } from "./src/services/infiniteCanvasRoutes.js";
+import { isIntegratedMediaModel } from "./src/features/canvas-agent/core/mediaPricing.js";
+import { recordMediaUsage } from "./src/features/canvas-agent/server/llmUsageStore.js";
 import { readUploadsBytes } from "./src/services/ossStore.js";
 import {
   analyzeNineGridReferenceLooks,
@@ -765,10 +767,33 @@ async function startServer() {
 
   const basePersistImage = (url: string) => persistAiImageToLocalStorage(url, projectRoot, db);
   const persistImageWithOwner = createPersistImageHandler(db, basePersistImage);
+  const persistImageWithBilling = async (
+    url: string,
+    meta?: Parameters<typeof persistImageWithOwner>[1],
+  ) => {
+    const localUrl = await persistImageWithOwner(url, meta);
+    try {
+      const model = String(meta?.model || '').trim();
+      if (db && meta?.userId && model && isIntegratedMediaModel(model, 'image')) {
+        recordMediaUsage(db, {
+          userId: meta.userId,
+          canvasId: meta.canvasId,
+          nodeId: meta.nodeId,
+          kind: 'image',
+          model,
+          resolution: String(meta.params?.canvas_resolution || meta.params?.size || ''),
+          count: 1,
+        });
+      }
+    } catch (error) {
+      console.warn('[billing] media image record failed:', error instanceof Error ? error.message : String(error));
+    }
+    return localUrl;
+  };
 
   /** 无限画布：内置存储（data/canvases），无需单独启动 canvas_source Python */
   registerInfiniteCanvasRoutes(app, projectRoot, {
-    persistImage: persistImageWithOwner,
+    persistImage: persistImageWithBilling,
     requireGate: requireAuth,
     requireAdmin,
     db,

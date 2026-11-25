@@ -194,6 +194,7 @@ export async function runHailuoH3VideoJob(opts: {
   ratio?: unknown;
   projectRoot: string;
   onUpstreamTaskId?: (taskId: string) => void;
+  onSuccessPayload?: (payload: unknown) => void;
 }): Promise<string> {
   const prompt = String(opts.prompt || "").trim();
   if (!prompt) throw new Error("缺少视频提示词");
@@ -219,5 +220,6 @@ export async function runHailuoH3VideoJob(opts: {
 
   return submitAndPollRunningHub(env, getHailuoH3SubmitPath(), body, "canvas-video/hailuo-h3", {
     onUpstreamTaskId: opts.onUpstreamTaskId,
+    onSuccessPayload: opts.onSuccessPayload,
   });
 }

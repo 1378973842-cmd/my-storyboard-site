@@ -450,7 +450,7 @@ export async function submitAndPollRunningHub(
   submitPath: string,
   body: Record<string, unknown>,
   logTag: string,
-  hooks?: { onUpstreamTaskId?: (taskId: string) => void }
+  hooks?: { onUpstreamTaskId?: (taskId: string) => void; onSuccessPayload?: (payload: unknown) => void }
 ): Promise<string> {
   const pollMs = Number(process.env.STORYBOARD_IMAGE_POLL_MS || 2000);
   const deadline = Date.now() + Number(process.env.STORYBOARD_IMAGE_TIMEOUT_MS || 1800000);
@@ -477,7 +477,10 @@ export async function submitAndPollRunningHub(
   }
 
   const immediate = extractResultUrl(submitRaw);
-  if (immediate) return immediate;
+  if (immediate) {
+    hooks?.onSuccessPayload?.(submitRaw);
+    return immediate;
+  }
 
   const taskId = extractTaskId(submitRaw);
   if (!taskId) throw new Error(`RunningHub 未返回 taskId：${JSON.stringify(submitRaw).slice(0, 500)}`);
@@ -511,6 +514,7 @@ export async function submitAndPollRunningHub(
     if (isTerminalSuccess(status)) {
       const url = extractResultUrl(qRaw);
       if (!url) throw new Error(`RunningHub 任务成功但未解析到 results[0].url：${JSON.stringify(qRaw).slice(0, 500)}`);
+      hooks?.onSuccessPayload?.(qRaw);
       console.log(`[${logTag}] taskId=${taskId} success`);
       return url;
     }

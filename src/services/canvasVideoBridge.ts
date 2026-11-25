@@ -3,12 +3,14 @@ import type Database from "better-sqlite3";
 import { mkdirSync, writeFileSync } from "fs";
 import path from "path";
 import { v4 as uuidv4 } from "uuid";
-import { HAILUO_H3_MODEL_ID, isHailuoH3Model, runHailuoH3VideoJob } from "./runningHubHailuoVideo.js";
+import { extractUpstreamCost, isIntegratedMediaModel } from "../features/canvas-agent/core/mediaPricing.js";
+import { recordMediaUsage } from "../features/canvas-agent/server/llmUsageStore.js";
 import {
   SEEDANCE_2_MODEL_ID,
   isSparkVideo20Model,
   runSparkVideo20Job,
 } from "./runningHubSparkVideo.js";
+import { HAILUO_H3_MODEL_ID, isHailuoH3Model, runHailuoH3VideoJob } from "./runningHubHailuoVideo.js";
 import {
   initCanvasTaskLedger,
   readCanvasTask,
@@ -263,6 +265,7 @@ async function executeCanvasVideoJob(
   const spark = isSparkVideo20Model(model);
   const resolvedModel = spark ? SEEDANCE_2_MODEL_ID : HAILUO_H3_MODEL_ID;
   const logTag = spark ? "canvas-video/seedance-2.0" : "canvas-video/hailuo-h3";
+  let upstreamCostUsd: number | undefined;
 
   console.log(`[${logTag}]`, {
     images: images.length,
@@ -291,6 +294,10 @@ async function executeCanvasVideoJob(
         seed: payload.seed,
         projectRoot: deps.projectRoot,
         onUpstreamTaskId: hooks?.onUpstreamTaskId,
+        onSuccessPayload: (response) => {
+          const cost = extractUpstreamCost(response);
+          if (cost != null) upstreamCostUsd = cost;
+        },
       })
     : await runHailuoH3VideoJob({
         prompt,
@@ -302,9 +309,31 @@ async function executeCanvasVideoJob(
         ratio: payload.aspect_ratio,
         projectRoot: deps.projectRoot,
         onUpstreamTaskId: hooks?.onUpstreamTaskId,
+        onSuccessPayload: (response) => {
+          const cost = extractUpstreamCost(response);
+          if (cost != null) upstreamCostUsd = cost;
+        },
       });
 
   const localUrl = await persistRemoteVideo(upstreamUrl, deps.projectRoot);
+  try {
+    if (deps.db && payload.canvas_id && isIntegratedMediaModel(resolvedModel, 'video')) {
+      const duration = Number(payload.duration) > 0 ? Number(payload.duration) : 5;
+      recordMediaUsage(deps.db, {
+        userId: String(req.authUser?.id || ''),
+        canvasId: payload.canvas_id,
+        nodeId: payload.node_id,
+        kind: 'video',
+        model: resolvedModel,
+        resolution: payload.resolution,
+        durationSec: duration,
+        count: 1,
+        upstreamCostUsd,
+      });
+    }
+  } catch (error) {
+    console.warn('[billing] media video record failed:', error instanceof Error ? error.message : String(error));
+  }
   deps.onPersisted?.(localUrl, req, {
     prompt,
     model: resolvedModel,

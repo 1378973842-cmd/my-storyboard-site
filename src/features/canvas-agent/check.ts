@@ -30,6 +30,7 @@ import { completeTaskStep, ensureTask, readTaskArtifactSlice, readTaskState, set
 import { validateLibraryAssetId, validateLibraryAssetSource } from './core/assetImport';
 import { evaluateAutoWake } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
+import { calculateMediaCost } from './core/mediaPricing';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { AskCardView } from './ui/AskCardView';
@@ -1797,6 +1798,15 @@ const qwenCost = calculateLlmCost('qwen/qwen3.7-plus', {
 });
 assert.equal(qwenCost.costUsd, 2.08);
 assert.equal(qwenCost.cacheSavedUsd, 0.32);
+const imageCost = calculateMediaCost({ kind: 'image', model: 'nano-banana-pro', resolution: '4k', count: 2 });
+assert.equal(imageCost.costUsd, 0.32);
+assert.equal(imageCost.isEstimated, true);
+const videoCost = calculateMediaCost({ kind: 'video', model: 'seedance-2.0', resolution: '1080p', durationSec: 5 });
+assert.equal(videoCost.costUsd, 0.4);
+assert.equal(videoCost.isEstimated, true);
+const upstreamVideoCost = calculateMediaCost({ kind: 'video', model: 'seedance-2.0', resolution: '1080p', durationSec: 5, upstreamCostUsd: 0.23 });
+assert.equal(upstreamVideoCost.costUsd, 0.23);
+assert.equal(upstreamVideoCost.isEstimated, false);
 // 打斗阶段闸：方向 → 参数 → 分镜，之前不许建节点；角色锚点没确认也不放行
 assert.equal(
   combatStageDecision({ playbookId: 'canvas-combat-fx', stage: '', message: '给我设计一个打斗动画', answering: false, hasAnchor: false }).blocked,

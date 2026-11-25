@@ -106,6 +106,7 @@ export async function runSparkVideo20Job(opts: {
   seed?: unknown;
   projectRoot: string;
   onUpstreamTaskId?: (taskId: string) => void;
+  onSuccessPayload?: (payload: unknown) => void;
 }): Promise<string> {
   const prompt = String(opts.prompt || "").trim();
   if (!prompt) throw new Error("缺少视频提示词");
@@ -140,5 +141,6 @@ export async function runSparkVideo20Job(opts: {
 
   return submitAndPollRunningHub(env, getSparkVideo20SubmitPath(), body, "canvas-video/seedance-2.0", {
     onUpstreamTaskId: opts.onUpstreamTaskId,
+    onSuccessPayload: opts.onSuccessPayload,
   });
 }

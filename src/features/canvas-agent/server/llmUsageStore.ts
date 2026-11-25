@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import { v4 as uuidv4 } from "uuid";
 import { calculateLlmCost, pricingNote, type LlmUsageTokens } from "../core/llmPricing.js";
+import { calculateMediaCost, mediaPricingNote } from "../core/mediaPricing.js";
 
 export type LlmUsageRow = {
   model: string;
@@ -181,6 +182,67 @@ export function recordLlmUsage(
   );
 }
 
+export function initCanvasMediaUsageSchema(db: InstanceType<typeof Database>): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS canvas_media_usage (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      canvas_id TEXT NOT NULL DEFAULT '',
+      node_id TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL,
+      provider TEXT NOT NULL DEFAULT 'runninghub',
+      model TEXT NOT NULL,
+      resolution TEXT NOT NULL DEFAULT '',
+      duration_sec REAL NOT NULL DEFAULT 0,
+      count INTEGER NOT NULL DEFAULT 1,
+      cost_usd REAL NOT NULL DEFAULT 0,
+      is_estimated INTEGER NOT NULL DEFAULT 1,
+      task_id TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_canvas_media_usage_user_created
+      ON canvas_media_usage(user_id, created_at DESC);
+  `);
+}
+
+export function recordMediaUsage(
+  db: InstanceType<typeof Database>,
+  input: {
+    userId: string;
+    canvasId?: string;
+    nodeId?: string;
+    kind: 'image' | 'video';
+    model: string;
+    resolution?: string;
+    durationSec?: number;
+    count?: number;
+    upstreamCostUsd?: number;
+    taskId?: string;
+  },
+): void {
+  const cost = calculateMediaCost(input);
+  db.prepare(
+    `INSERT INTO canvas_media_usage
+      (id, user_id, canvas_id, node_id, kind, provider, model, resolution,
+       duration_sec, count, cost_usd, is_estimated, task_id, created_at)
+     VALUES (?, ?, ?, ?, ?, 'runninghub', ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    uuidv4(),
+    input.userId,
+    input.canvasId || '',
+    input.nodeId || '',
+    input.kind,
+    input.model,
+    input.resolution || '',
+    input.kind === 'video' ? Math.max(0, Number(input.durationSec) || 0) : 0,
+    input.kind === 'image' ? Math.max(1, Math.floor(Number(input.count) || 1)) : 1,
+    cost.costUsd,
+    cost.isEstimated ? 1 : 0,
+    input.taskId || '',
+    Date.now(),
+  );
+}
+
 function localDate(ms: number): string {
   const date = new Date(ms);
   const year = date.getFullYear();
@@ -200,28 +262,41 @@ export type BillingSummary = {
     totalInputTokens: number;
     totalCacheReadTokens: number;
     totalOutputTokens: number;
+    imageCostUsd: number;
+    videoCostUsd: number;
+    imageCount: number;
+    videoCount: number;
+    videoTotalSec: number;
+    grandTotalCostUsd: number;
   };
   byModel: Array<{
     model: string;
+    category: 'llm' | 'image' | 'video';
     calls: number;
-    inputTokens: number;
-    cacheCreationTokens: number;
-    cacheReadTokens: number;
-    outputTokens: number;
+    units: number;
     costUsd: number;
-    cacheSavedUsd: number;
     estimatedCalls: number;
   }>;
   byDate: Array<{
     date: string;
-    calls: number;
-    claudeCostUsd: number;
-    qwenCostUsd: number;
-    otherCostUsd: number;
+    llmCostUsd: number;
+    imageCostUsd: number;
+    videoCostUsd: number;
     totalCostUsd: number;
+    calls: number;
     estimatedCalls: number;
   }>;
   pricingNote: string;
+};
+
+type MediaUsageRow = {
+  kind: 'image' | 'video';
+  model: string;
+  duration_sec: number;
+  count: number;
+  cost_usd: number;
+  is_estimated: number;
+  created_at: number;
 };
 
 export function queryBillingSummary(
@@ -230,20 +305,37 @@ export function queryBillingSummary(
   startAt: number,
   endAt: number,
 ): BillingSummary {
-  const rows = db.prepare(
+  const llmRows = db.prepare(
     `SELECT model, input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens,
             cost_usd, cache_saved_usd, is_estimated, created_at
        FROM canvas_agent_llm_usage
       WHERE user_id = ? AND created_at >= ? AND created_at < ?
       ORDER BY created_at DESC`,
   ).all(userId, startAt, endAt) as LlmUsageRow[];
+  const mediaRows = db.prepare(
+    `SELECT kind, model, duration_sec, count, cost_usd, is_estimated, created_at
+       FROM canvas_media_usage
+      WHERE user_id = ? AND created_at >= ? AND created_at < ?
+      ORDER BY created_at DESC`,
+  ).all(userId, startAt, endAt) as MediaUsageRow[];
   const summary = {
     totalCostUsd: 0, claudeCostUsd: 0, qwenCostUsd: 0, otherCostUsd: 0,
     cacheSavedUsd: 0, totalCalls: 0, totalInputTokens: 0, totalCacheReadTokens: 0, totalOutputTokens: 0,
+    imageCostUsd: 0, videoCostUsd: 0, imageCount: 0, videoCount: 0, videoTotalSec: 0,
+    grandTotalCostUsd: 0,
   };
   const models = new Map<string, BillingSummary['byModel'][number]>();
   const dates = new Map<string, BillingSummary['byDate'][number]>();
-  for (const row of rows) {
+  const dayOf = (ms: number) => {
+    const date = localDate(ms);
+    let day = dates.get(date);
+    if (!day) {
+      day = { date, llmCostUsd: 0, imageCostUsd: 0, videoCostUsd: 0, totalCostUsd: 0, calls: 0, estimatedCalls: 0 };
+      dates.set(date, day);
+    }
+    return day;
+  };
+  for (const row of llmRows) {
     const cost = Number(row.cost_usd) || 0;
     const isClaude = /^anthropic\/claude/i.test(row.model);
     const isQwen = /^qwen\//i.test(row.model);
@@ -256,34 +348,53 @@ export function queryBillingSummary(
     summary.totalInputTokens += Number(row.input_tokens) || 0;
     summary.totalCacheReadTokens += Number(row.cache_read_tokens) || 0;
     summary.totalOutputTokens += Number(row.output_tokens) || 0;
-    const model = models.get(row.model) || {
-      model: row.model, calls: 0, inputTokens: 0, cacheCreationTokens: 0,
-      cacheReadTokens: 0, outputTokens: 0, costUsd: 0, cacheSavedUsd: 0, estimatedCalls: 0,
+    const key = `llm:${row.model}`;
+    const model = models.get(key) || {
+      model: row.model, category: 'llm' as const, calls: 0, units: 0, costUsd: 0, estimatedCalls: 0,
     };
     model.calls += 1;
-    if (Number(row.is_estimated)) model.estimatedCalls += 1;
-    model.inputTokens += Number(row.input_tokens) || 0;
-    model.cacheCreationTokens += Number(row.cache_creation_tokens) || 0;
-    model.cacheReadTokens += Number(row.cache_read_tokens) || 0;
-    model.outputTokens += Number(row.output_tokens) || 0;
+    model.units += (Number(row.input_tokens) || 0) + (Number(row.cache_read_tokens) || 0) + (Number(row.output_tokens) || 0);
     model.costUsd += cost;
-    model.cacheSavedUsd += Number(row.cache_saved_usd) || 0;
-    models.set(row.model, model);
-    const date = localDate(Number(row.created_at) || 0);
-    const day = dates.get(date) || { date, calls: 0, claudeCostUsd: 0, qwenCostUsd: 0, otherCostUsd: 0, totalCostUsd: 0, estimatedCalls: 0 };
+    if (Number(row.is_estimated)) model.estimatedCalls += 1;
+    models.set(key, model);
+    const day = dayOf(Number(row.created_at) || 0);
     day.calls += 1;
-    if (Number(row.is_estimated)) day.estimatedCalls += 1;
+    day.llmCostUsd += cost;
     day.totalCostUsd += cost;
-    if (isClaude) day.claudeCostUsd += cost;
-    else if (isQwen) day.qwenCostUsd += cost;
-    else day.otherCostUsd += cost;
-    dates.set(date, day);
+    if (Number(row.is_estimated)) day.estimatedCalls += 1;
+  }
+  for (const row of mediaRows) {
+    const cost = Number(row.cost_usd) || 0;
+    const count = Math.max(1, Number(row.count) || 1);
+    const duration = Math.max(0, Number(row.duration_sec) || 0);
+    if (row.kind === 'image') {
+      summary.imageCostUsd += cost;
+      summary.imageCount += count;
+    } else {
+      summary.videoCostUsd += cost;
+      summary.videoCount += 1;
+      summary.videoTotalSec += duration;
+    }
+    summary.totalCalls += 1;
+    const key = `${row.kind}:${row.model}`;
+    const model = models.get(key) || {
+      model: row.model, category: row.kind, calls: 0, units: 0, costUsd: 0, estimatedCalls: 0,
+    };
+    model.calls += count;
+    model.units += row.kind === 'image' ? count : duration;
+    model.costUsd += cost;
+    if (Number(row.is_estimated)) model.estimatedCalls += 1;
+    models.set(key, model);
+    const day = dayOf(Number(row.created_at) || 0);
+    day.calls += count;
+    if (row.kind === 'image') day.imageCostUsd += cost;
+    else day.videoCostUsd += cost;
+    day.totalCostUsd += cost;
+    if (Number(row.is_estimated)) day.estimatedCalls += 1;
   }
   const round = (value: number) => Math.round(value * 1e6) / 1e6;
-  for (const item of [...models.values()]) {
-    item.costUsd = round(item.costUsd);
-    item.cacheSavedUsd = round(item.cacheSavedUsd);
-  }
+  summary.grandTotalCostUsd = summary.totalCostUsd + summary.imageCostUsd + summary.videoCostUsd;
+  for (const item of models.values()) item.costUsd = round(item.costUsd);
   return {
     summary: {
       totalCostUsd: round(summary.totalCostUsd),
@@ -295,15 +406,21 @@ export function queryBillingSummary(
       totalInputTokens: summary.totalInputTokens,
       totalCacheReadTokens: summary.totalCacheReadTokens,
       totalOutputTokens: summary.totalOutputTokens,
+      imageCostUsd: round(summary.imageCostUsd),
+      videoCostUsd: round(summary.videoCostUsd),
+      imageCount: summary.imageCount,
+      videoCount: summary.videoCount,
+      videoTotalSec: round(summary.videoTotalSec),
+      grandTotalCostUsd: round(summary.grandTotalCostUsd),
     },
     byModel: [...models.values()].sort((a, b) => b.costUsd - a.costUsd),
     byDate: [...dates.values()].sort((a, b) => b.date.localeCompare(a.date)).map((day) => ({
       ...day,
-      claudeCostUsd: round(day.claudeCostUsd),
-      qwenCostUsd: round(day.qwenCostUsd),
-      otherCostUsd: round(day.otherCostUsd),
+      llmCostUsd: round(day.llmCostUsd),
+      imageCostUsd: round(day.imageCostUsd),
+      videoCostUsd: round(day.videoCostUsd),
       totalCostUsd: round(day.totalCostUsd),
     })),
-    pricingNote: pricingNote(),
+    pricingNote: `${pricingNote()} ${mediaPricingNote()}`,
   };
 }

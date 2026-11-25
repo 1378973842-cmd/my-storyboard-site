@@ -86,7 +86,7 @@ import {
   updateCanvasAgentProposalOutcome,
   type CanvasAgentConversation,
 } from './conversationStore.js';
-import { initCanvasAgentLlmUsageSchema, queryBillingSummary, recordLlmUsage } from './llmUsageStore.js';
+import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, queryBillingSummary, recordLlmUsage } from './llmUsageStore.js';
 import {
   appendAgentJobObservation,
   cancelActiveJobsForConversation,
@@ -790,6 +790,7 @@ export function registerCanvasAgentRoutes(
     initCanvasAgentJobSchema(db);
     initCanvasAgentTurnSchema(db);
     initCanvasAgentLlmUsageSchema(db);
+    initCanvasMediaUsageSchema(db);
     initCanvasAgentMemorySchema(db);
     initCanvasAgentApiKeySchema(db);
     // 双入口：浏览器走 cookie，脚本/MCP 走 Bearer（Agent Key）。
