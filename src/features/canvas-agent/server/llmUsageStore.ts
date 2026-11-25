@@ -10,8 +10,97 @@ export type LlmUsageRow = {
   output_tokens: number;
   cost_usd: number;
   cache_saved_usd: number;
+  is_estimated: number;
   created_at: number;
 };
+
+function backfillEstimatedUsage(db: InstanceType<typeof Database>): void {
+  const days = Math.max(1, Number(process.env.BILLING_BACKFILL_DAYS) || 90);
+  const since = Date.now() - days * 86_400_000;
+  let messages: Array<{
+    id: string;
+    conversation_id: string;
+    content: string;
+    metadata_json: string;
+    created_at: number;
+  }> = [];
+  try {
+    messages = db.prepare(
+      `SELECT id, conversation_id, content, metadata_json, created_at
+         FROM canvas_agent_messages
+        WHERE role = 'assistant' AND created_at >= ?
+          AND metadata_json LIKE '%contextUsage%'
+        ORDER BY created_at ASC`,
+    ).all(since) as typeof messages;
+  } catch {
+    return;
+  }
+  const insert = db.prepare(
+    `INSERT INTO canvas_agent_llm_usage
+      (id, user_id, canvas_id, conversation_id, turn_id, model,
+       input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens,
+       cost_usd, cache_saved_usd, is_estimated, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+  );
+  const conversationStmt = db.prepare(
+    'SELECT user_id, canvas_id FROM canvas_agent_conversations WHERE id = ?',
+  );
+  const turnStmt = db.prepare(
+    `SELECT id, model FROM canvas_agent_turns
+      WHERE conversation_id = ? AND started_at <= ?
+      ORDER BY started_at DESC LIMIT 1`,
+  );
+  const fallbackModel = String(process.env.TEXT_MODEL || 'anthropic/claude-sonnet-5.5');
+  for (const message of messages) {
+    let metadata: Record<string, unknown> = {};
+    try {
+      metadata = JSON.parse(message.metadata_json || '{}') as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const rawUsage = metadata.contextUsage;
+    if (!rawUsage || typeof rawUsage !== 'object') continue;
+    const usage = rawUsage as { usedTokens?: unknown; cacheReadTokens?: unknown };
+    const used = Math.max(0, Number(usage.usedTokens) || 0);
+    const cacheRead = Math.max(0, Number(usage.cacheReadTokens) || 0);
+    if (!used && !cacheRead) continue;
+    const conversation = conversationStmt.get(message.conversation_id) as {
+      user_id?: string;
+      canvas_id?: string;
+    } | undefined;
+    if (!conversation?.user_id) continue;
+    let turn: { id?: string; model?: string } | undefined;
+    try {
+      turn = turnStmt.get(message.conversation_id, message.created_at) as typeof turn;
+    } catch {
+      turn = undefined;
+    }
+    const model = String(turn?.model || fallbackModel);
+    const inputTokens = Math.max(0, used - cacheRead);
+    const outputTokens = Math.ceil(String(message.content || '').length / 4);
+    const cost = calculateLlmCost(model, {
+      inputTokens,
+      cacheCreationTokens: 0,
+      cacheReadTokens: cacheRead,
+      outputTokens,
+    });
+    insert.run(
+      uuidv4(),
+      conversation.user_id,
+      conversation.canvas_id || '',
+      message.conversation_id,
+      turn?.id || '',
+      model,
+      inputTokens,
+      0,
+      cacheRead,
+      outputTokens,
+      cost.costUsd,
+      cost.cacheSavedUsd,
+      message.created_at,
+    );
+  }
+}
 
 export function initCanvasAgentLlmUsageSchema(db: InstanceType<typeof Database>): void {
   db.exec(`
@@ -28,11 +117,18 @@ export function initCanvasAgentLlmUsageSchema(db: InstanceType<typeof Database>)
       output_tokens INTEGER NOT NULL DEFAULT 0,
       cost_usd REAL NOT NULL DEFAULT 0,
       cache_saved_usd REAL NOT NULL DEFAULT 0,
+      is_estimated INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_canvas_agent_llm_usage_user_created
       ON canvas_agent_llm_usage(user_id, created_at DESC);
   `);
+  const columns = db.prepare('PRAGMA table_info(canvas_agent_llm_usage)').all() as Array<{ name?: string }>;
+  if (!columns.some((column) => column.name === 'is_estimated')) {
+    db.exec('ALTER TABLE canvas_agent_llm_usage ADD COLUMN is_estimated INTEGER NOT NULL DEFAULT 0');
+  }
+  const count = db.prepare('SELECT COUNT(*) AS n FROM canvas_agent_llm_usage').get() as { n?: number };
+  if (!Number(count?.n)) backfillEstimatedUsage(db);
 }
 
 export function recordLlmUsage(
@@ -114,6 +210,7 @@ export type BillingSummary = {
     outputTokens: number;
     costUsd: number;
     cacheSavedUsd: number;
+    estimatedCalls: number;
   }>;
   byDate: Array<{
     date: string;
@@ -122,6 +219,7 @@ export type BillingSummary = {
     qwenCostUsd: number;
     otherCostUsd: number;
     totalCostUsd: number;
+    estimatedCalls: number;
   }>;
   pricingNote: string;
 };
@@ -134,7 +232,7 @@ export function queryBillingSummary(
 ): BillingSummary {
   const rows = db.prepare(
     `SELECT model, input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens,
-            cost_usd, cache_saved_usd, created_at
+            cost_usd, cache_saved_usd, is_estimated, created_at
        FROM canvas_agent_llm_usage
       WHERE user_id = ? AND created_at >= ? AND created_at < ?
       ORDER BY created_at DESC`,
@@ -160,9 +258,10 @@ export function queryBillingSummary(
     summary.totalOutputTokens += Number(row.output_tokens) || 0;
     const model = models.get(row.model) || {
       model: row.model, calls: 0, inputTokens: 0, cacheCreationTokens: 0,
-      cacheReadTokens: 0, outputTokens: 0, costUsd: 0, cacheSavedUsd: 0,
+      cacheReadTokens: 0, outputTokens: 0, costUsd: 0, cacheSavedUsd: 0, estimatedCalls: 0,
     };
     model.calls += 1;
+    if (Number(row.is_estimated)) model.estimatedCalls += 1;
     model.inputTokens += Number(row.input_tokens) || 0;
     model.cacheCreationTokens += Number(row.cache_creation_tokens) || 0;
     model.cacheReadTokens += Number(row.cache_read_tokens) || 0;
@@ -171,8 +270,9 @@ export function queryBillingSummary(
     model.cacheSavedUsd += Number(row.cache_saved_usd) || 0;
     models.set(row.model, model);
     const date = localDate(Number(row.created_at) || 0);
-    const day = dates.get(date) || { date, calls: 0, claudeCostUsd: 0, qwenCostUsd: 0, otherCostUsd: 0, totalCostUsd: 0 };
+    const day = dates.get(date) || { date, calls: 0, claudeCostUsd: 0, qwenCostUsd: 0, otherCostUsd: 0, totalCostUsd: 0, estimatedCalls: 0 };
     day.calls += 1;
+    if (Number(row.is_estimated)) day.estimatedCalls += 1;
     day.totalCostUsd += cost;
     if (isClaude) day.claudeCostUsd += cost;
     else if (isQwen) day.qwenCostUsd += cost;

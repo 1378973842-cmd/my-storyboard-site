@@ -11,6 +11,7 @@ type PricingRow = {
   outputTokens: number;
   costUsd: number;
   cacheSavedUsd: number;
+  estimatedCalls: number;
 };
 
 type BillingPayload = {
@@ -33,6 +34,7 @@ type BillingPayload = {
     qwenCostUsd: number;
     otherCostUsd: number;
     totalCostUsd: number;
+    estimatedCalls: number;
   }>;
   pricingNote: string;
 };
@@ -183,7 +185,12 @@ export function BillingStatsDialog({ open, onClose }: { open: boolean; onClose: 
                   <tbody className="text-[#e5e2e1]/65">
                     {data.byModel.length ? data.byModel.map((row) => (
                       <tr key={row.model} className="border-t border-white/[0.04]">
-                        <td className="px-4 py-2.5 text-[#e5e2e1]/85">{row.model}</td>
+                        <td className="px-4 py-2.5 text-[#e5e2e1]/85">
+                          {row.model}
+                          {row.estimatedCalls > 0 ? (
+                            <span className="ml-2 rounded-full bg-[#3a2c1b] px-1.5 py-0.5 text-[9px] text-[#ffb866]/80">估算</span>
+                          ) : null}
+                        </td>
                         <td className="px-3 py-2.5">{row.calls}</td>
                         <td className="px-3 py-2.5">{row.inputTokens.toLocaleString()}</td>
                         <td className="px-3 py-2.5">{row.cacheReadTokens.toLocaleString()}</td>
@@ -210,7 +217,12 @@ export function BillingStatsDialog({ open, onClose }: { open: boolean; onClose: 
                   <tbody className="text-[#e5e2e1]/65">
                     {data.byDate.length ? data.byDate.map((row) => (
                       <tr key={row.date} className="border-t border-white/[0.04]">
-                        <td className="px-4 py-2.5 text-[#e5e2e1]/85">{row.date}</td>
+                        <td className="px-4 py-2.5 text-[#e5e2e1]/85">
+                          {row.date}
+                          {row.estimatedCalls > 0 ? (
+                            <span className="ml-2 rounded-full bg-[#3a2c1b] px-1.5 py-0.5 text-[9px] text-[#ffb866]/80">估算</span>
+                          ) : null}
+                        </td>
                         <td className="px-3 py-2.5">{row.calls}</td>
                         <td className="px-3 py-2.5">{money(row.claudeCostUsd)}</td>
                         <td className="px-3 py-2.5">{money(row.qwenCostUsd)}</td>

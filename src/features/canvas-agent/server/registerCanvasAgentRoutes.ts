@@ -787,9 +787,9 @@ export function registerCanvasAgentRoutes(
 ): void {
   if (db) {
     initCanvasAgentConversationSchema(db);
-    initCanvasAgentLlmUsageSchema(db);
     initCanvasAgentJobSchema(db);
     initCanvasAgentTurnSchema(db);
+    initCanvasAgentLlmUsageSchema(db);
     initCanvasAgentMemorySchema(db);
     initCanvasAgentApiKeySchema(db);
     // 双入口：浏览器走 cookie，脚本/MCP 走 Bearer（Agent Key）。
