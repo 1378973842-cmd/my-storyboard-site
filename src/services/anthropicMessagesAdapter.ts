@@ -208,7 +208,7 @@ export async function postAnthropicMessages(
     body: JSON.stringify(payload),
     signal: init.signal,
   });
-  let requestBody = toAnthropicRequest(body);
+  let requestBody = toAnthropicRequest(body, body.anthropicThinking !== false);
   let response = await send(requestBody);
   if (!response.ok && requestBody.thinking) {
     const errorText = await response.clone().text();

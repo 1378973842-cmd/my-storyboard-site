@@ -25,6 +25,7 @@ export type LiveReactDeps = {
     messages: Array<Record<string, unknown>>,
     useTools: boolean,
     signal: AbortSignal,
+    includeThinking?: boolean,
   ) => Promise<Record<string, unknown>>;
   parseToolCalls: (result: Record<string, unknown>) => LiveToolCall[];
   visibleText: (result: Record<string, unknown>) => string;
@@ -102,7 +103,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   let closingText = '';
   let stopReason: LiveReactResult['stopReason'] = 'none';
   let truncatedRetried = false;
-  const maxRounds = Math.max(1, Math.min(12, deps.maxToolRounds ?? 8));
+  const maxRounds = Math.max(12, Math.min(20, deps.maxToolRounds ?? 12));
 
   deps.captureThinking(first);
 
@@ -147,7 +148,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         || call.function.name === 'recall_memory'
       );
     });
-    if (usedActionRounds >= 5) {
+    if (usedActionRounds >= 8) {
       stopReason = 'budget';
       break;
     }
@@ -214,6 +215,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       [...deps.messages, { role: 'user', content: deps.closingPrompt }],
       false,
       deps.signal,
+      false,
     );
     deps.captureThinking(closing);
     closingText = deps.visibleText(closing).trim();

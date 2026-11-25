@@ -541,6 +541,7 @@ async function callModel(
   allowedTools: typeof allCanvasAITools = allCanvasAITools,
   stage = '',
   onUsage?: (model: string, usage: Record<string, unknown>) => void,
+  includeThinking = true,
 ): Promise<Record<string, unknown>> {
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
@@ -561,6 +562,7 @@ async function callModel(
     messages: outboundMessages,
     max_tokens: Number(process.env.CANVAS_AGENT_MAX_TOKENS || 16384),
     stream: true,
+    ...(!includeThinking ? { anthropicThinking: false } : {}),
     ...(tools
       ? {
         tools: allowedTools,
@@ -628,7 +630,7 @@ async function callModel(
           failover: hasFallback ? fallbackModel : 'none',
         });
         if (hasFallback) {
-          return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage);
+          return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking);
         }
         if (attempt < 1 && ['storyboard_runs', 'compose'].includes(String(stage || ''))) {
           delete (body as Record<string, unknown>).tools;
@@ -667,11 +669,11 @@ async function callModel(
       || /temporarily unavailable|overloaded|rate limit/i.test(raw)
     );
     if (!response.ok && fallbackModel && model !== fallbackModel && [502, 503, 504].includes(response.status)) {
-      return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage);
+      return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking);
     }
     if (refused) {
       if (fallbackModel && model !== fallbackModel) {
-        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage);
+        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking);
       }
       throw new Error('模型拒绝生成，请调整描述后重试。');
     }
@@ -2494,7 +2496,7 @@ export function registerCanvasAgentRoutes(
     const currentVideoContext = isVideoPromptEditTurn
       ? `\n\n[current_video_node]\nid=${String(existingVideoNode?.id || '')}\nprompt=${String(existingVideoNode?.prompt || '')}`
       : '';
-    const MAX_TURN_TOOL_CALLS = 5;
+    const MAX_TURN_TOOL_CALLS = 8;
     const READ_ONLY_TOOL_NAMES = new Set([
       'read_task_artifact', 'read_skill_file', 'load_skill', 'get_node_details', 'view_image',
       'view_video', 'frame_grid', 'search_canvas_nodes', 'recall_memory',
@@ -2509,6 +2511,7 @@ export function registerCanvasAgentRoutes(
       useTools: boolean,
       signal: AbortSignal,
       ask = false,
+      includeThinking = true,
     ) => {
       const live = conversation ? readTaskState(conversation.id) : null;
       const stage = live?.current || taskForTurn?.current || '';
@@ -2557,12 +2560,12 @@ export function registerCanvasAgentRoutes(
       };
       if (terminalToolSeen || (useTools && remaining === 0)) {
         console.log('[canvas-agent] react budget', { used: usedToolCalls, max: MAX_TURN_TOOL_CALLS, tools: 0, mode: terminalToolSeen ? 'terminal-tool' : 'final-text' });
-        return callModel(modelArg, turnMessages, false, signal, ask, turnTools, stage, onUsage).then((result) => {
+        return callModel(modelArg, turnMessages, false, signal, ask, turnTools, stage, onUsage, false).then((result) => {
           contextUsageReporter?.(result);
           return result;
         });
       }
-      return callModel(modelArg, turnMessages, useTools, signal, ask, turnTools, stage, onUsage).then((result) => {
+      return callModel(modelArg, turnMessages, useTools, signal, ask, turnTools, stage, onUsage, includeThinking).then((result) => {
         contextUsageReporter?.(result);
         if (!useTools) return result;
         const calls = parseToolCalls(result);
@@ -3316,7 +3319,7 @@ export function registerCanvasAgentRoutes(
         const liveResult = await runLiveReactEngine({
           first,
           messages,
-          callTurnModel: (nextMessages, useTools, signal) => callTurnModel(model, nextMessages, useTools, signal),
+          callTurnModel: (nextMessages, useTools, signal, includeThinking) => callTurnModel(model, nextMessages, useTools, signal, false, includeThinking),
           parseToolCalls,
           visibleText: (result) => extractTextLlmMessageContent(model, result),
           captureThinking,
@@ -3373,7 +3376,7 @@ export function registerCanvasAgentRoutes(
             persistedToolLogs.push(log);
             sendEvent(res, { type: 'tool', log });
           },
-          closingPrompt: '请结合本轮已完成的看图、账本写入与节点操作，用中文输出导演级完整汇报：①一句话结论；②节点状态表（节点名 | 状态 | 关键参数 | 引用关系，不粘贴完整长 prompt）；③像素级质检的具体发现，或不超过 8 行的分镜摘要表；④下一步与计费说明（创建/改参免费，运行计费）。不要只写一两句敷衍总结，不要调用任何工具。',
+          closingPrompt: '请结合本轮已完成的看图、账本写入与节点操作，用中文输出导演级完整汇报：①一句话结论；②节点状态表（节点名 | 状态 | 关键参数 | 引用关系，不粘贴完整长 prompt）；③像素级质检的具体发现，或不超过 8 行的分镜摘要表；④下一步与计费说明（创建/改参免费，运行计费）。若本轮处理了失败节点的重画/替代（如新建 v2），必须说明失败原因、已采取的补救动作，以及已通过节点的审图结论。不要只写一两句敷衍总结，不要调用任何工具。',
           signal: controller.signal,
         });
         first = liveResult.first;
