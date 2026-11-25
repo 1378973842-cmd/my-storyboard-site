@@ -127,8 +127,8 @@ export function toAnthropicRequest(body: AnyRecord, includeThinking = true): Any
   const configuredBudget = Number(process.env.ANTHROPIC_THINKING_BUDGET ?? 4096);
   const budget = Number.isFinite(configuredBudget) && configuredBudget > 0 ? Math.floor(configuredBudget) : 0;
   const thinkingEnabled = includeThinking && budget > 0;
-  const desiredMaxTokens = Number(body.max_tokens) || 8192;
-  const minMaxTokens = thinkingEnabled ? Math.max(8192, budget + 1) : 4096;
+  const desiredMaxTokens = Number(body.max_tokens) || 16384;
+  const minMaxTokens = thinkingEnabled ? Math.max(16384, budget + 1) : 4096;
   const maxTokens = Math.max(1, Math.min(32768, Math.max(desiredMaxTokens, minMaxTokens)));
   const request: AnyRecord = {
     model: String(body.model || ''),

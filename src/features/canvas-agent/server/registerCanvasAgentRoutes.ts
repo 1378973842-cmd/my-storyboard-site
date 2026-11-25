@@ -559,7 +559,7 @@ async function callModel(
   const body = augmentChatCompletionsBody(model, {
     model,
     messages: outboundMessages,
-    max_tokens: Number(process.env.CANVAS_AGENT_MAX_TOKENS || 8192),
+    max_tokens: Number(process.env.CANVAS_AGENT_MAX_TOKENS || 16384),
     stream: true,
     ...(tools
       ? {

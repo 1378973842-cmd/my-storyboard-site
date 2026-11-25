@@ -101,6 +101,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   let executedToolThisTurn = false;
   let closingText = '';
   let stopReason: LiveReactResult['stopReason'] = 'none';
+  let truncatedRetried = false;
   const maxRounds = Math.max(1, Math.min(12, deps.maxToolRounds ?? 8));
 
   deps.captureThinking(first);
@@ -108,7 +109,22 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   for (let round = 0; round < maxRounds; round += 1) {
     deps.stripTransientVision?.();
     const calls = deps.parseToolCalls(first);
-    if (!calls.length) break;
+    if (!calls.length) {
+      const finishReason = String((first as {
+        choices?: Array<{ finish_reason?: unknown }>;
+      }).choices?.[0]?.finish_reason || '');
+      if (finishReason === 'length' && !truncatedRetried) {
+        truncatedRetried = true;
+        deps.messages.push({
+          role: 'user',
+          content: '上一轮因输出超长被截断，工具调用没有发出。请精简说明文字，直接调用工具完成当前步骤（如先写账本再建节点），不要只输出解释。',
+        });
+        first = await deps.callTurnModel(deps.messages, true, deps.signal);
+        deps.captureThinking(first);
+        continue;
+      }
+      break;
+    }
 
     const stopCalls = calls.filter((call) => isLiveStopTool(call.function.name));
     const inlineCalls = calls.filter((call) => !isLiveStopTool(call.function.name));
