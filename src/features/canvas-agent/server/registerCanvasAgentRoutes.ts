@@ -4070,7 +4070,10 @@ export function registerCanvasAgentRoutes(
           for (const raw of updates) ids.push(String((raw as Record<string, unknown>)?.nodeId || ''));
         } else if (call.function.name === 'trigger_skill_execution') {
           const list = Array.isArray(args.nodeIds) ? args.nodeIds : [];
-          for (const id of list) ids.push(String(id || ''));
+          for (const raw of list) {
+            const id = String(raw || '');
+            ids.push(turnIdMap[id] || id);
+          }
         }
         for (const id of ids) {
           if (!id || knownNodeIds.has(id) || tempNodeIds.has(id)) continue;
@@ -5563,9 +5566,11 @@ export function registerCanvasAgentRoutes(
         }
       }
       if (liveEngineHandled) {
-        actions = actions.map((action) => action.type === 'execute_node_skill'
-          ? { ...action, nodeId: turnIdMap[action.nodeId] || action.nodeId }
-          : action);
+        actions = actions
+          .filter((action) => action.type !== 'create_node' && action.type !== 'connect_nodes' && action.type !== 'update_node_params')
+          .map((action) => action.type === 'execute_node_skill'
+            ? { ...action, nodeId: turnIdMap[action.nodeId] || action.nodeId }
+            : action);
         const hasAsk = actionCalls.some((call) => call.function.name === 'ask_user');
         if (!hasAsk) {
           for (const nodeId of liveCreatedNodeIds) {
