@@ -15,6 +15,8 @@ export type PersistImageMeta = {
   params?: CanvasGenerationParams;
   canvasId?: string;
   nodeId?: string;
+  channel?: 'edit' | 'text-to-image';
+  referenceCount?: number;
   recordGeneration?: boolean;
 };
 

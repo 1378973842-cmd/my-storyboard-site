@@ -3,6 +3,8 @@ export type LlmUsageTokens = {
   cacheCreationTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
+  /** 单次请求的总输入 token（含缓存命中/写入），用于阶梯定价判断。 */
+  totalInputTokens?: number;
 };
 
 export type LlmPricing = {
@@ -19,8 +21,9 @@ export type LlmCost = {
 };
 
 const DEFAULT_PRICING: Record<string, LlmPricing> = {
-  'anthropic/claude': { input: 3.0, cacheWrite: 3.75, cacheRead: 0.30, output: 15.0 },
-  'qwen/': { input: 0.40, cacheWrite: 0.40, cacheRead: 0.08, output: 1.20 },
+  'anthropic/claude': { input: 1.6, cacheWrite: 2.0, cacheRead: 0.08, output: 8.0 },
+  'qwen/': { input: 0.295, cacheWrite: 0.368, cacheRead: 0.03, output: 1.177 },
+  'qwen/#high': { input: 0.883, cacheWrite: 1.103, cacheRead: 0.089, output: 3.53 },
 };
 
 function envPricing(): Record<string, LlmPricing> {
@@ -47,7 +50,7 @@ function envPricing(): Record<string, LlmPricing> {
   }
 }
 
-export function pricingForModel(model: string): LlmPricing {
+export function pricingForModel(model: string, totalInputTokens = 0): LlmPricing {
   const overrides = envPricing();
   const name = String(model || '');
   if (overrides[name]) return overrides[name];
@@ -55,16 +58,19 @@ export function pricingForModel(model: string): LlmPricing {
     if (name.startsWith(key)) return value;
   }
   if (/^anthropic\/claude/i.test(name)) return DEFAULT_PRICING['anthropic/claude'];
-  if (/^qwen\//i.test(name)) return DEFAULT_PRICING['qwen/'];
+  if (/^qwen\//i.test(name)) {
+    return totalInputTokens > 256_000 ? DEFAULT_PRICING['qwen/#high'] : DEFAULT_PRICING['qwen/'];
+  }
   return { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 };
 }
 
 export function calculateLlmCost(model: string, tokens: LlmUsageTokens): LlmCost {
-  const pricing = pricingForModel(model);
   const input = Math.max(0, Number(tokens.inputTokens) || 0);
   const cacheWrite = Math.max(0, Number(tokens.cacheCreationTokens) || 0);
   const cacheRead = Math.max(0, Number(tokens.cacheReadTokens) || 0);
   const output = Math.max(0, Number(tokens.outputTokens) || 0);
+  const totalInputTokens = Math.max(0, Number(tokens.totalInputTokens) || input + cacheWrite + cacheRead);
+  const pricing = pricingForModel(model, totalInputTokens);
   const costUsd = (
     input * pricing.input
     + cacheWrite * pricing.cacheWrite

@@ -328,6 +328,7 @@ async function executeCanvasVideoJob(
         resolution: payload.resolution,
         durationSec: duration,
         count: 1,
+        referenceImages: images.length,
         upstreamCostUsd,
       });
     }

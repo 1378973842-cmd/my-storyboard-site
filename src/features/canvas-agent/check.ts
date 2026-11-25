@@ -1790,20 +1790,32 @@ const claudeCost = calculateLlmCost('anthropic/claude-sonnet-5.5', {
   inputTokens: 1_000_000, cacheCreationTokens: 1_000_000,
   cacheReadTokens: 1_000_000, outputTokens: 1_000_000,
 });
-assert.equal(claudeCost.costUsd, 22.05);
-assert.equal(claudeCost.cacheSavedUsd, 2.7);
+assert.equal(claudeCost.costUsd, 11.68);
+assert.equal(claudeCost.cacheSavedUsd, 1.52);
 const qwenCost = calculateLlmCost('qwen/qwen3.7-plus', {
   inputTokens: 1_000_000, cacheCreationTokens: 1_000_000,
   cacheReadTokens: 1_000_000, outputTokens: 1_000_000,
+  totalInputTokens: 200_000,
 });
-assert.equal(qwenCost.costUsd, 2.08);
-assert.equal(qwenCost.cacheSavedUsd, 0.32);
+assert.equal(qwenCost.costUsd, 1.87);
+assert.equal(qwenCost.cacheSavedUsd, 0.265);
+const qwenHighCost = calculateLlmCost('qwen/qwen3.7-plus', {
+  inputTokens: 1_000_000, cacheCreationTokens: 1_000_000,
+  cacheReadTokens: 1_000_000, outputTokens: 1_000_000,
+  totalInputTokens: 300_000,
+});
+assert.equal(qwenHighCost.costUsd, 5.605);
+assert.equal(qwenHighCost.cacheSavedUsd, 0.794);
 const imageCost = calculateMediaCost({ kind: 'image', model: 'nano-banana-pro', resolution: '4k', count: 2 });
-assert.equal(imageCost.costUsd, 0.32);
+assert.equal(imageCost.costUsd, 0.14);
 assert.equal(imageCost.isEstimated, true);
+const textToImageCost = calculateMediaCost({ kind: 'image', model: 'nano-banana-pro', channel: 'text-to-image' });
+assert.equal(textToImageCost.costUsd, 0.12);
 const videoCost = calculateMediaCost({ kind: 'video', model: 'seedance-2.0', resolution: '1080p', durationSec: 5 });
-assert.equal(videoCost.costUsd, 0.4);
+assert.equal(videoCost.costUsd, 0.5);
 assert.equal(videoCost.isEstimated, true);
+const hailuoCost = calculateMediaCost({ kind: 'video', model: 'hailuo-h3', resolution: '2k', durationSec: 5, referenceImages: 7 });
+assert.equal(hailuoCost.costUsd, 0.68);
 const upstreamVideoCost = calculateMediaCost({ kind: 'video', model: 'seedance-2.0', resolution: '1080p', durationSec: 5, upstreamCostUsd: 0.23 });
 assert.equal(upstreamVideoCost.costUsd, 0.23);
 assert.equal(upstreamVideoCost.isEstimated, false);

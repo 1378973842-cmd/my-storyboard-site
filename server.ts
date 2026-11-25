@@ -783,6 +783,8 @@ async function startServer() {
           model,
           resolution: String(meta.params?.canvas_resolution || meta.params?.size || ''),
           count: 1,
+          channel: meta.channel,
+          referenceImages: meta.referenceCount,
         });
       }
     } catch (error) {

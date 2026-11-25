@@ -334,6 +334,8 @@ export type CanvasImageBridgeDeps = {
       model?: string;
       canvasId?: string;
       nodeId?: string;
+      channel?: "edit" | "text-to-image";
+      referenceCount?: number;
       params?: Record<string, unknown>;
     }
   ) => Promise<string>;
@@ -401,6 +403,8 @@ function persistMetaFromPayload(req: Request, payload: CanvasOnlineImagePayload)
     model: String(payload.model || "").trim(),
     canvasId: String(payload.canvas_id || "").trim(),
     nodeId: String(payload.node_id || "").trim(),
+    channel: (Array.isArray(payload.reference_images) && payload.reference_images.length ? "edit" : "text-to-image") as "edit" | "text-to-image",
+    referenceCount: Array.isArray(payload.reference_images) ? payload.reference_images.length : 0,
     params: {
       size: payload.size,
       canvas_resolution: payload.canvas_resolution,

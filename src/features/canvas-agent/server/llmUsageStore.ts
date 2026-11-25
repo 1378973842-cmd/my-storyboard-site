@@ -84,6 +84,7 @@ function backfillEstimatedUsage(db: InstanceType<typeof Database>): void {
       cacheCreationTokens: 0,
       cacheReadTokens: cacheRead,
       outputTokens,
+      totalInputTokens: used,
     });
     insert.run(
       uuidv4(),
@@ -158,6 +159,7 @@ export function recordLlmUsage(
     cacheCreationTokens: cacheCreation,
     cacheReadTokens: cacheRead,
     outputTokens: output,
+    totalInputTokens: prompt,
   });
   db.prepare(
     `INSERT INTO canvas_agent_llm_usage
@@ -216,6 +218,8 @@ export function recordMediaUsage(
     resolution?: string;
     durationSec?: number;
     count?: number;
+    channel?: 'edit' | 'text-to-image';
+    referenceImages?: number;
     upstreamCostUsd?: number;
     taskId?: string;
   },
