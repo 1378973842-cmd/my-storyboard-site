@@ -3196,7 +3196,7 @@ export function registerCanvasAgentRoutes(
               const params = (raw.initialParams || {}) as Record<string, unknown>;
               if (String(params.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
               const type = String(raw.nodeType || 'image');
-              const id = `${type === 'video' ? 'vid' : type === 'generator' ? 'gen' : 'img'}_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+              const id = `${type === 'video' ? 'vid' : type === 'generator' ? 'gen' : 'img'}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
               const node: Record<string, unknown> = { ...params, id, type, title: String(params.title || params.name || '生成节点'), w: Number(params.w) || 260 };
               if (type === 'generator' && !String(node.model || '').trim()) node.model = 'nano-banana-pro';
               const pos = resolveCleanNodePosition(node, nodes, edges);
@@ -3658,7 +3658,7 @@ export function registerCanvasAgentRoutes(
             /* 收口失败时保留原兜底 */
           }
         }
-      } else {
+      } else if (isSelfCheckRuntime) {
       for (let writeRound = 0; writeRound < MAX_WRITE_ROUNDS; writeRound += 1) {
         const writeCalls = parseToolCalls(first);
         if (isSelfCheckRuntime && allAnchorsGenerated && writeRound >= 1) {
