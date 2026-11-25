@@ -1,3 +1,4 @@
+import { compactCanvasIndex } from './canvasSelection';
 import { serializeCanvasContext, visionImageUrlsForTurn } from './contextSerializer';
 import { mediaRunState } from './effectLedger';
 import type {
@@ -55,6 +56,8 @@ export async function streamCanvasAgent(request: AgentStreamRequest): Promise<vo
       ...(request.approvalMode ? { approvalMode: request.approvalMode } : {}),
       ...(request.preferredModel ? { preferredModel: request.preferredModel } : {}),
       context: serializeCanvasContext(request.snapshot),
+      selectedNodeIds: request.snapshot.selectedNodeIds || [],
+      canvasIndex: compactCanvasIndex(request.snapshot.nodes as unknown as Array<Record<string, unknown>>),
       visionImages: visionImageUrlsForTurn(request.snapshot, request.message, request.citedNodeIds)
         .concat((request.attachments || []).filter((item) => item.media === 'image').map((item) => item.url)),
       runStates: Object.fromEntries(request.snapshot.nodes.map((node) => [node.id, mediaRunState(node)])),

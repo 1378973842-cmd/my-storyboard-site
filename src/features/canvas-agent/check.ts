@@ -28,6 +28,7 @@ import { checkStoryboardAgainstDraft } from './core/planCheck';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from './core/knowledgeContext';
 import { completeTaskStep, ensureTask, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
 import { evaluateAutoWake } from './core/autoWake';
+import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { AskCardView } from './ui/AskCardView';
 import { AskPager } from './ui/AskPager';
@@ -1498,6 +1499,8 @@ assert.match(upstreamGuardServer, /节点提示词包含未解析占位符，已
 assert.match(readFileSync('src/services/canvasSiteImageBridge.ts', 'utf8'), /__FROM_VIDEO_PROMPT_TAG__/);
 assert.match(readFileSync('src/services/canvasVideoBridge.ts', 'utf8'), /__FROM_VIDEO_PROMPT_TAG__/);
 const agentClient = readFileSync('src/features/canvas-agent/core/agentService.ts', 'utf8');
+assert.match(agentClient, /selectedNodeIds:/);
+assert.match(agentClient, /canvasIndex:\s*compactCanvasIndex/);
 assert.match(agentClient, /visionImages:\s*visionImageUrlsForTurn\(request\.snapshot,\s*request\.message,\s*request\.citedNodeIds\)/);
 assert.match(expiredHtml, /canvas-agent-proposal is-expired is-collapsed/);
 assert.match(expiredHtml, /已过期/);
@@ -1768,6 +1771,14 @@ const wakeReady = evaluateAutoWake(wakeInput);
 assert.equal(wakeReady.action, 'wake');
 assert.deepEqual(wakeReady.done.sort(), ['a', 'b', 'c']);
 assert.equal(evaluateAutoWake({ ...wakeInput, alreadyWoken: true }).action, 'wait');
+const selectionIndex = compactCanvasIndex([
+  { id: 'n1', title: '节点一', type: 'generator', runStatus: 'done', prompt: 'secret', generatedOutputs: ['/x.jpg'] },
+  { id: 'n2', title: '节点二', type: 'video', runStatus: 'running', prompt: 'secret' },
+]);
+assert.equal(selectionIndex.items[0]?.hasMedia, true);
+assert.equal(Object.hasOwn(selectionIndex.items[0] || {}, 'prompt'), false);
+assert.match(selectionContext(['n1'], selectionIndex.items), /\[canvas_selection\]/);
+assert.match(canvasIndexContext(selectionIndex), /\[canvas_index\]/);
 // 打斗阶段闸：方向 → 参数 → 分镜，之前不许建节点；角色锚点没确认也不放行
 assert.equal(
   combatStageDecision({ playbookId: 'canvas-combat-fx', stage: '', message: '给我设计一个打斗动画', answering: false, hasAnchor: false }).blocked,

@@ -1,0 +1,64 @@
+export type CompactCanvasNode = {
+  id: string;
+  title: string;
+  type: string;
+  runStatus: string;
+  hasMedia: boolean;
+  agentStale: boolean;
+  replacesNodeId: string;
+};
+
+const MEDIA_KEYS = ['url', 'imageUrl', 'videoUrl', 'mediaUrl', 'resultUrl', 'src'] as const;
+
+function valueOf(node: Record<string, unknown>, key: string): string {
+  const value = node[key];
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+export function hasCanvasMedia(node: Record<string, unknown>): boolean {
+  if (MEDIA_KEYS.some((key) => valueOf(node, key))) return true;
+  for (const key of ['generatedOutputs', 'history', 'previewRoundUrls'] as const) {
+    const value = node[key];
+    if (Array.isArray(value) && value.length > 0) return true;
+  }
+  return false;
+}
+
+export function compactCanvasIndex(
+  nodes: readonly Record<string, unknown>[],
+  limit = 80,
+): { items: CompactCanvasNode[]; total: number; truncated: boolean } {
+  const all = nodes.map((node) => ({
+    id: String(node.id || ''),
+    title: valueOf(node, 'title') || valueOf(node, 'name') || String(node.id || ''),
+    type: String(node.type || node.nodeType || ''),
+    runStatus: String(node.runStatus || ''),
+    hasMedia: hasCanvasMedia(node),
+    agentStale: Boolean(node.agentStale),
+    replacesNodeId: valueOf(node, 'replacesNodeId'),
+  })).filter((node) => node.id);
+  const capped = Math.max(1, Math.min(200, Math.floor(limit)));
+  return { items: all.slice(0, capped), total: all.length, truncated: all.length > capped };
+}
+
+export function selectionContext(
+  selectedNodeIds: readonly string[],
+  index: readonly CompactCanvasNode[],
+): string {
+  const byId = new Map(index.map((node) => [node.id, node]));
+  const selected = [...new Set(selectedNodeIds)].map((id) => byId.get(id) || {
+    id, title: id, type: '', runStatus: '', hasMedia: false, agentStale: false, replacesNodeId: '',
+  });
+  if (!selected.length) return '';
+  return `\n\n[canvas_selection]\n用户当前在画布上鼠标选中的节点（隐式指向，不等于自动同意改写）：\n${JSON.stringify(selected)}\n规则：当用户说「改这个 / 优化这段 / 重跑它」等指代语时，优先定位到选中节点；正文用节点标题说明操作对象，不露原始 ID。需要完整 prompt 时按需调用 get_node_details。`;
+}
+
+export function canvasIndexContext(
+  index: { items: CompactCanvasNode[]; total: number; truncated: boolean },
+): string {
+  if (!index.total) return '';
+  const rule = index.total > 20
+    ? '\n大画布检索顺序：L1 先查账本（draft/anchors/storyboard）→ L2 用 search_canvas_nodes 收窄 → L3 仅对确认要用的单点调用 get_node_details。禁止为“看看画布上有什么”而全量读取 prompt 或批量看图。'
+    : '';
+  return `\n\n[canvas_index]\n共 ${index.total} 个节点${index.truncated ? `，此处只列前 ${index.items.length} 个` : ''}；紧凑索引仅含结构字段，不含 prompt 正文：\n${JSON.stringify(index.items)}${rule}`;
+}

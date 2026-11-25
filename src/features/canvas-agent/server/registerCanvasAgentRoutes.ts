@@ -33,6 +33,7 @@ import { canvasAgentStagePrefix } from '../core/stageLedger.js';
 import { completeTaskStep, ensureTask, listTaskArtifacts, nextActionForStep, readTaskArtifact, readTaskArtifactSlice, readTaskState, reopenTaskStep, restoreTaskStateFromBackup, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskStep } from './taskLedger.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
 import { deriveStoryboardFromDraft } from '../core/storyboardDerive.js';
+import { canvasIndexContext, selectionContext, type CompactCanvasNode } from '../core/canvasSelection.js';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from '../core/knowledgeContext.js';
 import { declaredNodeIds, missingDeclaredNodes, missingNodeIds, type CanvasNodeLike } from '../core/declaredNodes.js';
 import { turnStatePrefix } from '../core/turnState.js';
@@ -150,6 +151,8 @@ type ChatBody = {
   continueJobId?: string;
   /** 重试上一轮：不重复写一条用户消息。 */
   regenerate?: boolean;
+  selectedNodeIds?: unknown;
+  canvasIndex?: unknown;
 };
 
 type ToolCall = {
@@ -2682,7 +2685,6 @@ export function registerCanvasAgentRoutes(
     const stageRuleForPrompt = isStoryboardRunsStage
       ? '\n\n[stage_rule] 直接基于附图做六维质检；合格则输出 <video_prompt> 并创建 video；不合格只重建问题锚点。'
       : stageRule;
-    const contextForPrompt = isStoryboardRunsStage ? context.slice(0, 6000) : context;
     const taskStateForPrompt = taskStatePrompt(taskForTurn).slice(0, 5000);
     // 旧入口保留可检索签名：operatingPrompt(turnMessage, playbookText)；实际 Skill 以 active_user_skill 区块注入。
     const escapeSkillXml = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -2695,12 +2697,46 @@ export function registerCanvasAgentRoutes(
 3. 不触发制作：仅有镜头运动、一次能承载的内容、模型咨询、单图/海报、纯提示词优化 → 保持直接做，不因任何 Skill 自述而升格为制作流程。
 4. 拿不准时：先 load_skill('basic-video-production') 用编排判断；不适用就退回直接做，不瞎猜、不立空 task。
 补充·输出边界：纯文本/提示词默认只在聊天正文输出；@ 画布节点默认只读 get_node_details，不擅自写回；写回已生效节点前先说明会作废哪些下游并获确认，且保留原有 {{node_key}} 插桩。
+补充·外部素材：画布上未 @ 且未点名的图片/视频只作候选，看见可搜、读取需理由、引用需授权；长剧本整段落账本、不在聊天复述；长参考视频用分段窗口 view_video。
+补充·旧批次：新指令立即接管；旧批次返回按四问对账，任一不过即标废弃并留档，不删节点、不验收、不合成。
 补充·横向裁决：创作规则冲突以用户 Skill 为准；制作流程的账本载体以编排为准；工具契约（插桩、引用字段、按批审批、防重/占位符硬锁）免疫任何 Skill 覆盖；技能作用域仅限当前请求/阶段，不跨轮粘滞。`;
     const staticSystemPrefix = `${SYSTEM_PROMPT}\n${operatingPrompt(turnMessage, '')}\n\n${channelRules}${isSelfCheckRuntime && activePlaybookText ? `\n\n<active_user_skill id="${effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${activePlaybookText}\n</active_user_skill>` : (isSelfCheckRuntime ? '' : `\n\n${availableSkillsXml}`)}`;
+    const selectedNodeIds: string[] = Array.isArray(body.selectedNodeIds)
+      ? [...new Set(body.selectedNodeIds.map((id: unknown) => String(id || '').trim()).filter(Boolean))].slice(0, 20)
+      : [];
+    const rawCanvasIndex = body.canvasIndex && typeof body.canvasIndex === 'object'
+      ? body.canvasIndex as { items?: unknown; total?: unknown; truncated?: unknown }
+      : null;
+    const canvasIndexItems: CompactCanvasNode[] = Array.isArray(rawCanvasIndex?.items)
+      ? rawCanvasIndex.items.slice(0, 200).map((item) => {
+        const record = item && typeof item === 'object' ? item as Record<string, unknown> : {};
+        return {
+          id: String(record.id || ''),
+          title: String(record.title || record.id || ''),
+          type: String(record.type || ''),
+          runStatus: String(record.runStatus || ''),
+          hasMedia: Boolean(record.hasMedia),
+          agentStale: Boolean(record.agentStale),
+          replacesNodeId: String(record.replacesNodeId || ''),
+        };
+      }).filter((item) => item.id)
+      : [];
+    const canvasIndex = {
+      items: canvasIndexItems.slice(0, 80),
+      total: Math.max(canvasIndexItems.length, Number(rawCanvasIndex?.total) || 0),
+      truncated: Boolean(rawCanvasIndex?.truncated) || canvasIndexItems.length > 80,
+    };
+    const selectionText = !isSelfCheckRuntime ? selectionContext(selectedNodeIds, canvasIndex.items) : '';
+    const canvasIndexText = !isSelfCheckRuntime ? canvasIndexContext(canvasIndex) : '';
+    const contextForPrompt = isStoryboardRunsStage
+      ? context.slice(0, 6000)
+      : (!isSelfCheckRuntime && canvasIndex.total > 20
+        ? `${context.slice(0, 12000)}\n\n[canvas_context_truncated] 画布节点超过 20 个，已截断上下文；请按 L1 账本 → L2 search_canvas_nodes → L3 get_node_details 按需检索，不要全量扫描。`
+        : context);
     const selectedSkillHint = !isSelfCheckRuntime && requestedPlaybookId
       ? `\n\n[user_selected_skill]\n用户本轮显式指定使用技能 \`${requestedPlaybookId}\`。请先调用 load_skill 读取主规范，再按主规范列出的 relative_path 调 read_skill_file 读取当前阶段子规范。`
       : '';
-    const dynamicSystemSuffix = `${selectedSkillHint}${compactSummaryText ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值。真值优先级：账本文件（anchors.md / storyboard.md） > task > 摘要。如需确认节点状态、引用关系或参数，必须先回读 task 与账本文件，不得凭摘要猜测。\n[compact_summary]\n${compactSummaryText}` : ''}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${stageText}${turnStateText}${stageAnchor}${stageRuleForPrompt}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStateForPrompt}${currentVideoContext}${isVideoPromptEditTurn ? '\n\n[video_edit_rule] 直接基于 [current_video_node] 原地改词。完整四层视频提示词只写在正文 <video_prompt>...</video_prompt> 中；工具 JSON 的 patch.prompt 填 "__FROM_VIDEO_PROMPT_TAG__"；只允许 update_node_config / trigger_skill_execution，不要读账本或看图。聊天正文的分镜摘要表严格只用 4 列：| 镜号 | 时长 | 核心画面与运镜 | 冲击帧 |；7/8 列完整字段只写 storyboard.md。' : ''}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${contextForPrompt}`;
+    const dynamicSystemSuffix = `${selectionText}${canvasIndexText}${selectedSkillHint}${compactSummaryText ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值。真值优先级：账本文件（anchors.md / storyboard.md） > task > 摘要。如需确认节点状态、引用关系或参数，必须先回读 task 与账本文件，不得凭摘要猜测。\n[compact_summary]\n${compactSummaryText}` : ''}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${stageText}${turnStateText}${stageAnchor}${stageRuleForPrompt}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStateForPrompt}${currentVideoContext}${isVideoPromptEditTurn ? '\n\n[video_edit_rule] 直接基于 [current_video_node] 原地改词。完整四层视频提示词只写在正文 <video_prompt>...</video_prompt> 中；工具 JSON 的 patch.prompt 填 "__FROM_VIDEO_PROMPT_TAG__"；只允许 update_node_config / trigger_skill_execution，不要读账本或看图。聊天正文的分镜摘要表严格只用 4 列：| 镜号 | 时长 | 核心画面与运镜 | 冲击帧 |；7/8 列完整字段只写 storyboard.md。' : ''}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${contextForPrompt}`;
     const isAnthropicModel = String(model).trim().toLowerCase().startsWith('anthropic/');
     const systemMessages: Array<Record<string, unknown>> = isAnthropicModel
       ? [
