@@ -2010,7 +2010,7 @@ export function registerCanvasAgentRoutes(
                 y: 220,
                 w: 260,
                 apiProvider: 'runninghub',
-                model: 'nano-banana-pro-稳定',
+                model: 'nano-banana-pro',
                 prompt: item.prompt,
                 previewRoundUrls: [],
                 history: [],
@@ -2154,7 +2154,7 @@ export function registerCanvasAgentRoutes(
               initialParams: {
                 title: item.title,
                 prompt: item.prompt,
-                model: 'nano-banana-pro-稳定',
+                model: 'nano-banana-pro',
                 ratio: '16:9',
                 replacesNodeId: item.oldId,
                 reason: '按审阅意见重画',
@@ -2232,7 +2232,7 @@ export function registerCanvasAgentRoutes(
             initialParams: {
               title: `${role}锚点`,
               prompt: rolePrompts[idx] || draftSnippet,
-              model: 'nano-banana-pro-稳定',
+              model: 'nano-banana-pro',
               ratio: '16:9',
               reason: `创建${role}锚点`,
             },
@@ -3198,7 +3198,7 @@ export function registerCanvasAgentRoutes(
               const type = String(raw.nodeType || 'image');
               const id = `${type === 'video' ? 'vid' : type === 'generator' ? 'gen' : 'img'}_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
               const node: Record<string, unknown> = { ...params, id, type, title: String(params.title || params.name || '生成节点'), w: Number(params.w) || 260 };
-              if (type === 'generator' && !String(node.model || '').trim()) node.model = 'nano-banana-pro-稳定';
+              if (type === 'generator' && !String(node.model || '').trim()) node.model = 'nano-banana-pro';
               const pos = resolveCleanNodePosition(node, nodes, edges);
               node.x = pos.x; node.y = pos.y;
               if (raw.tempId) {
@@ -5473,7 +5473,7 @@ export function registerCanvasAgentRoutes(
             node.x = position.x;
             node.y = position.y;
             if (type === 'generator' && !String(node.model || '').trim()) {
-              node.model = 'nano-banana-pro-稳定';
+              node.model = 'nano-banana-pro';
             }
             if (action.tempId) idMap[action.tempId] = realId;
             created.push(node);
