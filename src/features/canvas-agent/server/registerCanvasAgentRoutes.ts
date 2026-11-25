@@ -9,6 +9,7 @@ import {
   resolveNodeImageForVision,
   runtimeInspectionTools,
 } from './mediaInspector.js';
+import { isReactContinuableTool } from '../core/reactLoopTools.js';
 import { specForStage } from './specs/index.js';
 import { compositeVideos, extractVideoFrame, postProductionTools } from '../../../services/ffmpegMediaTools.js';
 import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
@@ -3090,12 +3091,6 @@ export function registerCanvasAgentRoutes(
           throw new Error(`锚点质量仍为 low：${lowQuality.join('、')}。先重生成并确认，再完成锚点。`);
         }
       };
-      const continuableToolNames = new Set([
-        'read_task_artifact', 'read_skill_file', 'load_skill', 'get_node_details', 'view_image', 'view_video',
-        'frame_grid', 'search_canvas_nodes', 'recall_memory',
-        'write_task_artifact', 'start_production_task', 'set_next_action',
-        'remember_project_fact', 'complete_task_step', 'import_library_asset_node', 'confirm_character_anchor',
-      ]);
       let lastNonEmptyContent = extractTextLlmMessageContent(model, first).trim();
       let budgetClosingText = '';
       let executedToolThisTurn = false;
@@ -3115,7 +3110,7 @@ export function registerCanvasAgentRoutes(
           const reactCalls = parseToolCalls(first);
           if (!reactCalls.length) break;
           const allContinuable = reactCalls.every((call) => (
-            continuableToolNames.has(call.function.name)
+            isReactContinuableTool(call.function.name)
             && (call.function.name !== 'complete_task_step'
               || safeCompleteSteps.has(String(safeArgs(call).step || '') as TaskStep))
           ));

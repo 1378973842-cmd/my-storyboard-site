@@ -31,6 +31,10 @@ import { validateLibraryAssetId, validateLibraryAssetSource } from './core/asset
 import { evaluateAutoWake } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
 import { calculateMediaCost } from './core/mediaPricing';
+import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES } from './core/reactLoopTools';
+import { allCanvasAITools } from './tools/skillRegistry';
+import { runtimeInspectionTools } from './server/mediaInspector';
+import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { AskCardView } from './ui/AskCardView';
@@ -334,6 +338,27 @@ const tool = convertSkillToAITool(canvasSkillRegistry[0]);
 assert.equal(tool.type, 'function');
 assert.match(tool.function.name, /^run_/);
 assert.equal(coreCanvasTools.length, 13);
+const allRegisteredTools = [...new Set([
+  ...allCanvasAITools.map((tool) => tool.function.name),
+  ...runtimeInspectionTools.map((tool) => tool.function.name),
+  ...postProductionTools.map((tool) => tool.function.name),
+])];
+assert.equal(allRegisteredTools.length, 33);
+assert.deepEqual(allRegisteredTools.filter((name) => classifyReactTool(name) === 'unclassified'), []);
+assert.equal(
+  REACT_BREAK_TOOL_NAMES.filter((name) => (REACT_CONTINUABLE_TOOL_NAMES as readonly string[]).includes(name)).length,
+  0,
+);
+for (const name of [
+  'create_canvas_nodes', 'connect_workflow_edges', 'update_node_config',
+  'trigger_skill_execution', 'ask_user', 'extract_video_frames', 'composite_video',
+  'run_mx_shell_prompt', 'run_story_animation',
+]) {
+  assert.equal(classifyReactTool(name), 'break', `工具 ${name} 必须跳出 ReAct 循环`);
+}
+for (const name of ['load_skill', 'confirm_character_anchor', 'write_task_artifact', 'view_image']) {
+  assert.equal(classifyReactTool(name), 'continue', `工具 ${name} 必须留在 ReAct 循环`);
+}
 assert.ok(coreCanvasTools.some((item) => item.function.name === 'confirm_character_anchor'));
 assert.ok(coreCanvasTools.some((item) => item.function.name === 'ask_user'));
 assert.ok(coreCanvasTools.some((item) => item.function.name === 'remember_project_fact'));
