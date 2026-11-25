@@ -3093,9 +3093,12 @@ export function registerCanvasAgentRoutes(
         }
       };
       let lastNonEmptyContent = extractTextLlmMessageContent(model, first).trim();
-      const executeLiveInlineTool = async (call: ToolCall): Promise<{ content: string; visionAdded?: boolean }> => {
+      const turnIdMap: Record<string, string> = {};
+      const liveCreatedNodeIds: string[] = [];
+      const executeLiveInlineTool = async (call: ToolCall): Promise<{ content: string; visionAdded?: boolean; visionStartIndex?: number; highDetail?: boolean }> => {
         const args = safeArgs(call);
         const name = call.function.name;
+        const visionStartIndex = visionInputs.length;
         if (name === 'load_skill') {
           const skill = agentPlaybooks.find((item) => item.id === String(args.name || ''));
           const content = skill
@@ -3140,7 +3143,8 @@ export function registerCanvasAgentRoutes(
           return { content: JSON.stringify({ ok: true, step, current: state.current }) };
         }
         if (name === 'confirm_character_anchor') {
-          const anchor = `${String(args.kind || 'reference')}:${String(args.nodeId || '')}`;
+          const anchorNodeId = turnIdMap[String(args.nodeId || '')] || String(args.nodeId || '');
+          const anchor = `${String(args.kind || 'reference')}:${anchorNodeId}`;
           const role = String(args.role || 'protagonist');
           const key = role === 'opponent' ? 'opponent_anchor' : role === 'scene' ? 'scene_anchor' : 'character_anchor';
           const quality = String(args.quality || '');
@@ -3194,22 +3198,27 @@ export function registerCanvasAgentRoutes(
               const type = String(raw.nodeType || 'image');
               const id = `${type === 'video' ? 'vid' : type === 'generator' ? 'gen' : 'img'}_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
               const node: Record<string, unknown> = { ...params, id, type, title: String(params.title || params.name || '生成节点'), w: Number(params.w) || 260 };
+              if (type === 'generator' && !String(node.model || '').trim()) node.model = 'nano-banana-pro-稳定';
               const pos = resolveCleanNodePosition(node, nodes, edges);
               node.x = pos.x; node.y = pos.y;
-              if (raw.tempId) idMap[String(raw.tempId)] = id;
+              if (raw.tempId) {
+                idMap[String(raw.tempId)] = id;
+                turnIdMap[String(raw.tempId)] = id;
+              }
               created.push(node); nodes.push(node);
+              if (type === 'generator' || type === 'video') liveCreatedNodeIds.push(id);
             }
           } else if (name === 'connect_workflow_edges') {
             const ids = new Set(nodes.map((node) => String(node.id || '')));
             for (const raw of Array.isArray(args.edges) ? args.edges as Array<Record<string, unknown>> : []) {
-              const from = idMap[String(raw.sourceNodeId || '')] || String(raw.sourceNodeId || '');
-              const to = idMap[String(raw.targetNodeId || '')] || String(raw.targetNodeId || '');
+              const from = turnIdMap[String(raw.sourceNodeId || '')] || String(raw.sourceNodeId || '');
+              const to = turnIdMap[String(raw.targetNodeId || '')] || String(raw.targetNodeId || '');
               if (!ids.has(from) || !ids.has(to)) throw new Error(`连线节点不存在：${from} → ${to}`);
               if (!edges.some((edge) => edge.from === from && edge.to === to)) edges.push({ id: `c_${Date.now()}`, from, to });
             }
           } else {
             for (const raw of Array.isArray(args.updates) ? args.updates as Array<Record<string, unknown>> : []) {
-              const target = nodes.find((node) => String(node.id || '') === String(raw.nodeId || ''));
+              const target = nodes.find((node) => String(node.id || '') === (turnIdMap[String(raw.nodeId || '')] || String(raw.nodeId || '')));
               if (!target) throw new Error(`节点不存在：${String(raw.nodeId || '')}`);
               const patch = { ...((raw.patch && typeof raw.patch === 'object' ? raw.patch : {}) as Record<string, unknown>) };
               if (String(patch.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
@@ -3279,8 +3288,20 @@ export function registerCanvasAgentRoutes(
           return { content: JSON.stringify({ ok: true, nodeId: node.id, type: nodeType, ...media }) };
         }
         const beforeVision = visionInputs.length;
-        const content = executeInspectionTool(call as unknown as ToolCall, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, []);
-        return { content, visionAdded: visionInputs.length > beforeVision };
+        const allMemory = db && conversation
+          ? (listAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60) as Array<Record<string, unknown>>).map((memory) => ({
+            kind: String(memory.kind || ''),
+            key: String(memory.key || ''),
+            value: String(memory.value || ''),
+          }))
+          : [];
+        const content = executeInspectionTool(call as unknown as ToolCall, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory);
+        return {
+          content,
+          visionAdded: visionInputs.length > beforeVision,
+          visionStartIndex,
+          highDetail: name === 'view_image' && String(args.detail || '') === 'high',
+        };
       };
 
       let budgetClosingText = '';
@@ -3307,12 +3328,46 @@ export function registerCanvasAgentRoutes(
             if (index >= 0) messages.splice(index, 1);
             liveVisionMessage = null;
           },
-          afterToolRound: async (nextMessages) => {
-            if (!visionInputs.length) return;
-            const urls = await compressedVisionUrls(visionRoot, visionInputs.slice(-3), 1024);
+          afterToolRound: async (nextMessages, context) => {
+            const freshVision = visionInputs.slice(context.visionStartIndex);
+            if (!freshVision.length) return;
+            const urls = await compressedVisionUrls(visionRoot, freshVision, context.highDetail ? 1536 : 1024);
             if (!urls.length) return;
             liveVisionMessage = { role: 'user', content: userContentWithImages('补充画布感知图片，请直接观察像素。', urls) };
             nextMessages.push(liveVisionMessage);
+          },
+          onToolLog: (call, outcome) => {
+            const toolName = call.function.name;
+            const toolArgs = safeArgs(call as unknown as ToolCall);
+            const label = toolName === 'load_skill'
+              ? `加载技能：${String(toolArgs.name || '')}`
+              : toolName === 'read_skill_file'
+                ? `读知识文件：${String(toolArgs.relative_path || toolArgs.file || '')}`
+                : toolName === 'write_task_artifact'
+                  ? `文件账本：已写入 ${String(toolArgs.kind || '')}.md`
+                  : toolName === 'confirm_character_anchor'
+                    ? `锚点确认：${String(toolArgs.role || 'protagonist')}`
+                    : toolName === 'create_canvas_nodes'
+                      ? '已直接落盘节点'
+                      : toolName === 'connect_workflow_edges'
+                        ? '已直接落盘连线'
+                        : toolName === 'update_node_config'
+                          ? '已直接更新节点配置'
+                          : toolName === 'import_library_asset_node'
+                            ? '素材库落节点'
+                            : toolName === 'extract_video_frames'
+                              ? '已抽取视频帧'
+                              : toolName === 'composite_video'
+                                ? '已合成视频'
+                                : `画布感知：${toolName}`;
+            const log = {
+              id: `live-tool-${toolName}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              name: toolName,
+              label,
+              state: outcome.content.includes('"status":"error"') ? 'failed' as const : 'done' as const,
+            };
+            persistedToolLogs.push(log);
+            sendEvent(res, { type: 'tool', log });
           },
           closingPrompt: '请结合本轮已完成的看图、账本写入与节点操作，用中文输出导演级完整汇报：①一句话结论；②节点状态表（节点名 | 状态 | 关键参数 | 引用关系，不粘贴完整长 prompt）；③像素级质检的具体发现，或不超过 8 行的分镜摘要表；④下一步与计费说明（创建/改参免费，运行计费）。不要只写一两句敷衍总结，不要调用任何工具。',
           signal: controller.signal,
@@ -5367,7 +5422,7 @@ export function registerCanvasAgentRoutes(
       }
       // 就一定要出运行卡；不要因为是混合提案就把卡吞掉。
       // 免费节点/连线直接落盘：模型本轮就能拿到真实 nodeId，付费运行才进审批。
-      if (!process.argv.some((arg) => arg.includes('check.ts')) && conversation
+      if (!process.argv.some((arg) => arg.includes('check.ts')) && !liveEngineHandled && conversation
         && actions.some((action) => action.type === 'create_node' || action.type === 'connect_nodes' || action.type === 'update_node_params')) {
         try {
           const doc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
@@ -5505,6 +5560,19 @@ export function registerCanvasAgentRoutes(
               : action);
         } catch (error) {
           console.warn('[canvas-agent] direct canvas write failed:', error instanceof Error ? error.message : String(error));
+        }
+      }
+      if (liveEngineHandled) {
+        actions = actions.map((action) => action.type === 'execute_node_skill'
+          ? { ...action, nodeId: turnIdMap[action.nodeId] || action.nodeId }
+          : action);
+        const hasAsk = actionCalls.some((call) => call.function.name === 'ask_user');
+        if (!hasAsk) {
+          for (const nodeId of liveCreatedNodeIds) {
+            if (!actions.some((action) => action.type === 'execute_node_skill' && action.nodeId === nodeId)) {
+              actions.push({ type: 'execute_node_skill', nodeId });
+            }
+          }
         }
       }
       const runApprovalIds = [...new Set(actions.flatMap((action) => (

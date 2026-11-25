@@ -14,6 +14,8 @@ export type LiveToolCall = {
 export type LiveToolOutcome = {
   content: string;
   visionAdded?: boolean;
+  visionStartIndex?: number;
+  highDetail?: boolean;
 };
 
 export type LiveReactDeps = {
@@ -33,7 +35,10 @@ export type LiveReactDeps = {
   /** 摘除上一轮的临时视觉消息，避免跨轮污染。 */
   stripTransientVision?: () => void;
   /** 工具回填后追加当轮视觉消息（下一轮开头会由 stripTransientVision 摘除）。 */
-  afterToolRound?: (messages: Array<Record<string, unknown>>) => Promise<void>;
+  afterToolRound?: (
+    messages: Array<Record<string, unknown>>,
+    context: { visionStartIndex: number; highDetail: boolean },
+  ) => Promise<void>;
   closingPrompt: string;
   signal: AbortSignal;
   onToolLog?: (call: LiveToolCall, outcome: LiveToolOutcome) => void;
@@ -142,6 +147,8 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     };
     const results: Array<Record<string, unknown>> = [];
     let visionAdded = false;
+    let visionStartIndex = Number.MAX_SAFE_INTEGER;
+    let highDetail = false;
     for (const call of inlineCalls) {
       let outcome: LiveToolOutcome;
       try {
@@ -150,11 +157,20 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         outcome = { content: JSON.stringify({ status: 'error', error: error instanceof Error ? error.message : String(error) }) };
       }
       visionAdded = visionAdded || Boolean(outcome.visionAdded);
+      if (outcome.visionStartIndex != null) visionStartIndex = Math.min(visionStartIndex, outcome.visionStartIndex);
+      highDetail = highDetail || Boolean(outcome.highDetail);
       deps.onToolLog?.(call, outcome);
       results.push({
         role: 'tool',
         tool_call_id: call.id,
         content: outcome.content,
+      });
+    }
+    for (const call of stopCalls) {
+      results.push({
+        role: 'tool',
+        tool_call_id: call.id,
+        content: JSON.stringify({ status: 'pending_user_approval', tool: call.function.name }),
       });
     }
     deps.messages.push(assistantToolMessage, ...results);
@@ -166,7 +182,10 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     }
     if (visionAdded) {
       // 视觉消息由 route 的 executeTool 注入；下一轮开头或收口前摘除。
-      await deps.afterToolRound?.(deps.messages);
+      await deps.afterToolRound?.(deps.messages, {
+        visionStartIndex: Number.isFinite(visionStartIndex) ? visionStartIndex : 0,
+        highDetail,
+      });
     }
     first = await deps.callTurnModel(deps.messages, true, deps.signal);
     deps.captureThinking(first);

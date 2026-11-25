@@ -396,6 +396,41 @@ const liveResult = await runLiveReactEngine({
 assert.deepEqual(liveExecuted, ['view_image', 'confirm_character_anchor', 'write_task_artifact', 'create_canvas_nodes', 'connect_workflow_edges']);
 assert.equal(liveResult.usedActionRounds, 4);
 assert.equal(liveResult.stopReason, 'run');
+const liveToolUses = liveResult.messages.reduce((count, message) => (
+  count + (Array.isArray((message as { tool_calls?: unknown[] }).tool_calls) ? (message as { tool_calls: unknown[] }).tool_calls.length : 0)
+), 0);
+const liveToolResults = liveResult.messages.filter((message) => message.role === 'tool').length;
+assert.equal(liveToolUses, liveToolResults);
+const mixedResult = await runLiveReactEngine({
+  first: {
+    choices: [{ message: { role: 'assistant', content: '', tool_calls: [
+      { id: 'mixed-create', type: 'function', function: { name: 'create_canvas_nodes', arguments: '{}' } },
+      { id: 'mixed-trigger', type: 'function', function: { name: 'trigger_skill_execution', arguments: '{}' } },
+    ] } }],
+  },
+  messages: [],
+  callTurnModel: async () => ({ choices: [{ message: { role: 'assistant', content: '完成' } }] }),
+  parseToolCalls: (result) => {
+    const choices = (result as { choices?: Array<{ message?: { tool_calls?: LiveToolCallShape[] } }> }).choices;
+    return choices?.[0]?.message?.tool_calls?.map((call) => ({ id: call.id, type: 'function', function: call.function })) || [];
+  },
+  visibleText: () => '',
+  captureThinking: () => {},
+  executeTool: async () => ({ content: JSON.stringify({ ok: true }) }),
+  hadToolExecution: () => true,
+  closingPrompt: '收口',
+  signal: new AbortController().signal,
+});
+const mixedUses = mixedResult.messages.reduce((count, message) => (
+  count + (Array.isArray((message as { tool_calls?: unknown[] }).tool_calls) ? (message as { tool_calls: unknown[] }).tool_calls.length : 0)
+), 0);
+const mixedResults = mixedResult.messages.filter((message) => message.role === 'tool').length;
+assert.equal(mixedUses, mixedResults);
+assert.match(JSON.stringify(mixedResult.messages), /pending_user_approval/);
+const liveRouteSource = readFileSync('src/features/canvas-agent/server/registerCanvasAgentRoutes.ts', 'utf8');
+assert.match(liveRouteSource, /const turnIdMap: Record<string, string> = \{\};/);
+assert.match(liveRouteSource, /turnIdMap\[action\.nodeId\] \|\| action\.nodeId/);
+assert.match(liveRouteSource, /!liveEngineHandled && conversation/);
 type LiveToolCallShape = { id: string; function: { name: string; arguments: string } };
 assert.ok(coreCanvasTools.some((item) => item.function.name === 'confirm_character_anchor'));
 assert.ok(coreCanvasTools.some((item) => item.function.name === 'ask_user'));
