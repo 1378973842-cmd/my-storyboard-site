@@ -124,10 +124,12 @@ export function toAnthropicRequest(body: AnyRecord, includeThinking = true): Any
   if (tools.length) {
     tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: { type: 'ephemeral' } };
   }
-  const configuredBudget = Number(process.env.ANTHROPIC_THINKING_BUDGET ?? 1536);
+  const configuredBudget = Number(process.env.ANTHROPIC_THINKING_BUDGET ?? 4096);
   const budget = Number.isFinite(configuredBudget) && configuredBudget > 0 ? Math.floor(configuredBudget) : 0;
   const thinkingEnabled = includeThinking && budget > 0;
-  const maxTokens = Math.max(1, Math.min(8192, Math.max(Number(body.max_tokens) || 4096, thinkingEnabled ? budget + 2048 : 0)));
+  const desiredMaxTokens = Number(body.max_tokens) || 8192;
+  const minMaxTokens = thinkingEnabled ? Math.max(8192, budget + 1) : 4096;
+  const maxTokens = Math.max(1, Math.min(32768, Math.max(desiredMaxTokens, minMaxTokens)));
   const request: AnyRecord = {
     model: String(body.model || ''),
     max_tokens: maxTokens,

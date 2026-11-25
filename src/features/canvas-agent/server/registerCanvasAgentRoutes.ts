@@ -2781,6 +2781,15 @@ export function registerCanvasAgentRoutes(
       let persistedAsks: AskCard[] = [];
       let persistedText = '';
       let persistedThinking = '';
+      const thinkingParts: string[] = [];
+      const captureThinking = (result: unknown) => {
+        const record = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
+        const raw = extractReasoningText(record)
+          || (extractTextLlmMessageContent(model, record).match(/<think(?:ing)?>([\s\S]*?)<\/think(?:ing)?>/i)?.[1] || '');
+        const text = String(raw || '').trim();
+        if (!text || thinkingParts.includes(text)) return;
+        thinkingParts.push(text);
+      };
       let persistedPromptIndex: PromptIndex | null = null;
     let directWriteSummary = '';
       let persistedContextUsage: Record<string, unknown> | null = null;
@@ -2977,6 +2986,7 @@ export function registerCanvasAgentRoutes(
           first = await callTurnModel(model, messages, false, controller.signal);
         }
       }
+      captureThinking(first);
       // 写入/推进自动续跑：这两类不扣费、不需要批准；回填 tool result 后再让模型走一步，
       // 直到它返回纯文本或需要画布/审批的动作。上限 4 轮，和读回循环同族。
       const MAX_WRITE_ROUNDS = 4;
@@ -3235,6 +3245,7 @@ export function registerCanvasAgentRoutes(
           messages.push(assistantToolMessage, ...results, ...visionFollowup);
           executedToolThisTurn = true;
           first = await callTurnModel(model, messages, true, controller.signal);
+          captureThinking(first);
           const roundContent = extractTextLlmMessageContent(model, first).trim();
           if (roundContent) lastNonEmptyContent = roundContent;
         }
@@ -3253,7 +3264,7 @@ export function registerCanvasAgentRoutes(
             }
             const closing = await callTurnModel(model, [
               ...messages,
-              { role: 'user', content: '请用一段自然中文向用户总结本轮已完成的核验/写入结果，并说明下一步；不要调用任何工具，不要输出函数名或内部指令。' },
+              { role: 'user', content: '请结合本轮已完成的看图、账本写入与节点操作，用中文输出导演级完整汇报：①一句话结论；②节点状态表（节点名 | 状态 | 关键参数 | 引用关系，不粘贴完整长 prompt）；③像素级质检的具体发现，或不超过 8 行的分镜摘要表；④下一步与计费说明（创建/改参免费，运行计费）。不要只写一两句敷衍总结，不要调用任何工具，不要输出函数名或内部指令。' },
             ], false, controller.signal);
             budgetClosingText = extractTextLlmMessageContent(model, closing).trim();
           } catch {
@@ -3408,9 +3419,11 @@ export function registerCanvasAgentRoutes(
         if (isSelfCheckRuntime && draftCompletedInLoop) {
           messages.push({ role: 'user', content: '定稿已完成，账本当前在「锚点登记与创建」。现在必须调用 create_canvas_nodes 创建 3 个 generator 锚点节点（主角、对手、场景，ratio 16:9），不要再调用 start_production_task / write_task_artifact，也不要用纯文本停住。' });
           first = await callTurnModel(model, messages, true, controller.signal);
+          captureThinking(first);
           break;
         }
         first = await callTurnModel(model, messages, true, controller.signal);
+        captureThinking(first);
         const roundContent = extractTextLlmMessageContent(model, first).trim();
         if (roundContent) lastNonEmptyContent = roundContent;
       }
@@ -3561,6 +3574,7 @@ export function registerCanvasAgentRoutes(
           true,
           controller.signal,
         );
+        captureThinking(first);
       }
       }
       const previewText = extractTextLlmMessageContent(model, first).trim();
@@ -3739,9 +3753,10 @@ export function registerCanvasAgentRoutes(
         first = { choices: [{ message: { role: 'assistant', content: '同一工具错误已连续失败 3 次，已停止自动重试。请查看工具记录后调整参数，或告诉我改用哪条替代路径。' } }] };
       }
       const taggedThinking = extractTextLlmMessageContent(model, first).match(/<think(?:ing)?>([\s\S]*?)<\/think(?:ing)?>/i)?.[1]?.trim() || '';
-      const reasoningText = extractReasoningText(first) || taggedThinking;
+      const accumulatedThinking = thinkingParts.join('\n\n').trim();
+      const reasoningText = accumulatedThinking || extractReasoningText(first) || taggedThinking;
       if (reasoningText) {
-        persistedThinking = reasoningText.slice(0, 6000);
+        persistedThinking = reasoningText.slice(0, 12000);
         sendEvent(res, { type: 'thinking', text: persistedThinking });
       }
       const toolNames = allCanvasAITools.map((tool) => tool.function.name);
