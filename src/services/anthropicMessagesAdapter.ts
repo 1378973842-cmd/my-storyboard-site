@@ -234,6 +234,12 @@ export async function postAnthropicMessages(
   let cacheCreation = 0;
   let cacheRead = 0;
   let finishReason = 'stop';
+  let sentDone = false;
+  const emitDone = (controller: ReadableStreamDefaultController<Uint8Array>, encoder: TextEncoder) => {
+    if (sentDone) return;
+    sentDone = true;
+    controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+  };
   const toolBlocks = new Map<number, number>();
   let toolSeq = 0;
   const stream = new ReadableStream<Uint8Array>({
@@ -242,7 +248,7 @@ export async function postAnthropicMessages(
       while (true) {
         const { done, value } = await upstream.read();
         if (done) {
-          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          emitDone(controller, encoder);
           controller.close();
           return;
         }
@@ -331,7 +337,7 @@ export async function postAnthropicMessages(
               },
             })));
           } else if (type === 'message_stop') {
-            controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+            emitDone(controller, encoder);
           }
         }
       }

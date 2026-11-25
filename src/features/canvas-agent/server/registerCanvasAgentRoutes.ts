@@ -2464,7 +2464,7 @@ export function registerCanvasAgentRoutes(
       : '';
     const MAX_TURN_TOOL_CALLS = 5;
     const READ_ONLY_TOOL_NAMES = new Set([
-      'read_task_artifact', 'read_skill_file', 'get_node_details', 'view_image',
+      'read_task_artifact', 'read_skill_file', 'load_skill', 'get_node_details', 'view_image',
       'view_video', 'frame_grid', 'search_canvas_nodes', 'recall_memory',
     ]);
     let usedToolCalls = 0;
@@ -2705,7 +2705,7 @@ export function registerCanvasAgentRoutes(
 补充·拒绝纪律：未运行节点被拒没有产物，不标废、不建 v2/v3、不占重建预算；免费参数先原地更新，付费运行再单独提批。
 补充·跨画布：复用素材库旧锚点先检索并经用户确认，再用 import_library_asset_node 落成当前画布已生效参考图；音色与光语言逐字复用。
 补充·横向裁决：创作规则冲突以用户 Skill 为准；制作流程的账本载体以编排为准；工具契约（插桩、引用字段、按批审批、防重/占位符硬锁）免疫任何 Skill 覆盖；技能作用域仅限当前请求/阶段，不跨轮粘滞。`;
-    const staticSystemPrefix = `${SYSTEM_PROMPT}\n${operatingPrompt(turnMessage, '')}\n\n${channelRules}${isSelfCheckRuntime && activePlaybookText ? `\n\n<active_user_skill id="${effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${activePlaybookText}\n</active_user_skill>` : (isSelfCheckRuntime ? '' : `\n\n${availableSkillsXml}`)}`;
+    const staticSystemPrefix = `${SYSTEM_PROMPT}\n${operatingPrompt('', '')}\n\n${channelRules}${isSelfCheckRuntime && activePlaybookText ? `\n\n<active_user_skill id="${effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${activePlaybookText}\n</active_user_skill>` : (isSelfCheckRuntime ? '' : `\n\n${availableSkillsXml}`)}`;
     const selectedNodeIds: string[] = Array.isArray(body.selectedNodeIds)
       ? [...new Set(body.selectedNodeIds.map((id: unknown) => String(id || '').trim()).filter(Boolean))].slice(0, 20)
       : [];
@@ -2741,7 +2741,7 @@ export function registerCanvasAgentRoutes(
     const selectedSkillHint = !isSelfCheckRuntime && requestedPlaybookId
       ? `\n\n[user_selected_skill]\n用户本轮显式指定使用技能 \`${requestedPlaybookId}\`。请先调用 load_skill 读取主规范，再按主规范列出的 relative_path 调 read_skill_file 读取当前阶段子规范。`
       : '';
-    const dynamicSystemSuffix = `${selectionText}${canvasIndexText}${selectedSkillHint}${compactSummaryText ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值。真值优先级：账本文件（anchors.md / storyboard.md） > task > 摘要。如需确认节点状态、引用关系或参数，必须先回读 task 与账本文件，不得凭摘要猜测。\n[compact_summary]\n${compactSummaryText}` : ''}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${stageText}${turnStateText}${stageAnchor}${stageRuleForPrompt}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStateForPrompt}${currentVideoContext}${isVideoPromptEditTurn ? '\n\n[video_edit_rule] 直接基于 [current_video_node] 原地改词。完整四层视频提示词只写在正文 <video_prompt>...</video_prompt> 中；工具 JSON 的 patch.prompt 填 "__FROM_VIDEO_PROMPT_TAG__"；只允许 update_node_config / trigger_skill_execution，不要读账本或看图。聊天正文的分镜摘要表严格只用 4 列：| 镜号 | 时长 | 核心画面与运镜 | 冲击帧 |；7/8 列完整字段只写 storyboard.md。' : ''}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${contextForPrompt}`;
+    const dynamicSystemSuffix = `${selectionText}${canvasIndexText}${selectedSkillHint}${compactSummaryText ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值。真值优先级：账本文件（anchors.md / storyboard.md） > task > 摘要。如需确认节点状态、引用关系或参数，必须先回读 task 与账本文件，不得凭摘要猜测。\n[compact_summary]\n${compactSummaryText}` : ''}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${stageText}${turnStateText}${stageAnchor}${stageRuleForPrompt}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStateForPrompt}${currentVideoContext}${isVideoPromptEditTurn ? '\n\n[video_edit_rule] 直接基于 [current_video_node] 原地改词。完整四层视频提示词直接写入 update_node_config 的 patch.prompt；<video_prompt> 标签仅作为后端兼容兜底。只允许 update_node_config / trigger_skill_execution，不要读账本或看图。聊天正文的分镜摘要表严格只用 4 列：| 镜号 | 时长 | 核心画面与运镜 | 冲击帧 |；7/8 列完整字段只写 storyboard.md。' : ''}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${contextForPrompt}`;
     const isAnthropicModel = String(model).trim().toLowerCase().startsWith('anthropic/');
     const systemMessages: Array<Record<string, unknown>> = isAnthropicModel
       ? [
@@ -2826,8 +2826,8 @@ export function registerCanvasAgentRoutes(
           if (!hasGenerator && runDeterministicPipeline()) return;
         } catch { /* 读画布失败时继续模型 */ }
       }
-      // 真实请求的 anchor_runs 直接发运行审批，不依赖模型或确定性流水线。
-      if (conversation && taskForTurn?.current === 'anchor_runs'
+      // 自检运行态保留 anchor_runs 直发审批兼容；live 由模型按用户意图决定。
+      if (isSelfCheckRuntime && conversation && taskForTurn?.current === 'anchor_runs'
         && !(askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] !== '批准')) {
         const liveFacts = taskForTurn.facts || gateFacts;
         let runIds = [...new Set([liveFacts.character_anchor, liveFacts.opponent_anchor, liveFacts.scene_anchor]
@@ -3255,7 +3255,10 @@ export function registerCanvasAgentRoutes(
           .replace(/<video_prompt>[\s\S]*$/gi, '')
           .trim();
         const finalHasAskCard = parseToolCalls(first).some((call) => call.function.name === 'ask_user');
-        if (executedToolThisTurn && !finalVisibleText && !finalHasAskCard) {
+        const finalHasCanvasAction = parseToolCalls(first).some((call) => (
+          ['create_canvas_nodes', 'connect_workflow_edges', 'update_node_config', 'trigger_skill_execution'].includes(call.function.name)
+        ));
+        if (executedToolThisTurn && !finalVisibleText && !finalHasAskCard && !finalHasCanvasAction) {
           try {
             if (activeVisionMessage) {
               const visionIndex = messages.indexOf(activeVisionMessage);
@@ -3267,6 +3270,7 @@ export function registerCanvasAgentRoutes(
               { role: 'user', content: '请结合本轮已完成的看图、账本写入与节点操作，用中文输出导演级完整汇报：①一句话结论；②节点状态表（节点名 | 状态 | 关键参数 | 引用关系，不粘贴完整长 prompt）；③像素级质检的具体发现，或不超过 8 行的分镜摘要表；④下一步与计费说明（创建/改参免费，运行计费）。不要只写一两句敷衍总结，不要调用任何工具，不要输出函数名或内部指令。' },
             ], false, controller.signal);
             budgetClosingText = extractTextLlmMessageContent(model, closing).trim();
+            captureThinking(closing);
           } catch {
             /* 收口失败时保留原兜底 */
           }
