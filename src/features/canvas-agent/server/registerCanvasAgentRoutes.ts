@@ -3347,7 +3347,11 @@ export function registerCanvasAgentRoutes(
                   ? `文件账本：已写入 ${String(toolArgs.kind || '')}.md`
                   : toolName === 'confirm_character_anchor'
                     ? `锚点确认：${String(toolArgs.role || 'protagonist')}`
-                    : toolName === 'create_canvas_nodes'
+                    : toolName === 'complete_task_step'
+                      ? `任务推进：完成步骤（${String(toolArgs.step || '')}）`
+                      : toolName === 'set_next_action'
+                        ? '下一步计划'
+                        : toolName === 'create_canvas_nodes'
                       ? '已直接落盘节点'
                       : toolName === 'connect_workflow_edges'
                         ? '已直接落盘连线'
@@ -4268,6 +4272,7 @@ export function registerCanvasAgentRoutes(
       calls
         .filter((call) => ['start_production_task', 'set_next_action', 'write_task_artifact', 'complete_task_step', 'read_task_artifact', 'read_skill_file'].includes(call.function.name))
         .forEach((call) => {
+          if (liveEngineHandled) return;
           if (!conversation) return;
           const args = safeArgs(call);
           const stepLabel = (step: TaskStep) => TASK_STEPS.find((item) => item.step === step)?.label || step;
@@ -5762,6 +5767,10 @@ export function registerCanvasAgentRoutes(
         streamText(res, persistedText);
       } else if (actions.length) {
         actionCalls.forEach((call) => {
+          if (liveEngineHandled
+            && call.function.name !== 'ask_user'
+            && call.function.name !== 'trigger_skill_execution'
+            && !call.function.name.startsWith('run_')) return;
           const log = {
             id: call.id,
             name: call.function.name,

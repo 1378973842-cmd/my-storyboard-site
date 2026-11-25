@@ -2543,13 +2543,16 @@ export function AgentFloatingPanel({
                   ) : null}
                   {message.role === 'assistant' && (() => {
                     const labels: Record<string, string> = { draft: '创作稿', anchors: '锚点集', storyboard: '分镜表', index: '分镜索引' };
-                    const cards = (message.toolLogs || [])
+                    const cardsByPath = new Map<string, { path: string; label: string; chars: string }>();
+                    (message.toolLogs || [])
                       .filter((log) => log.state === 'done' && /已写入\s+[a-z]+\.md/.test(log.label))
-                      .map((log) => {
+                      .forEach((log) => {
                         const match = /已写入\s+([a-z]+)\.md(?:（(\d+) 字）)?/.exec(log.label);
                         const kind = match?.[1] || 'draft';
-                        return { path: `${kind}.md`, label: labels[kind] || `${kind}.md`, chars: match?.[2] || '' };
+                        const path = `${kind}.md`;
+                        cardsByPath.set(path, { path, label: labels[kind] || path, chars: match?.[2] || '' });
                       });
+                    const cards = [...cardsByPath.values()];
                     if (!cards.length) return null;
                     return (
                       <div className="canvas-agent-inline-artifacts">
