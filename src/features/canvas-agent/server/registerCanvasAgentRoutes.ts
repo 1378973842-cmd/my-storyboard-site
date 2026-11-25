@@ -3094,7 +3094,7 @@ export function registerCanvasAgentRoutes(
         'read_task_artifact', 'read_skill_file', 'load_skill', 'get_node_details', 'view_image', 'view_video',
         'frame_grid', 'search_canvas_nodes', 'recall_memory',
         'write_task_artifact', 'start_production_task', 'set_next_action',
-        'remember_project_fact', 'complete_task_step', 'import_library_asset_node',
+        'remember_project_fact', 'complete_task_step', 'import_library_asset_node', 'confirm_character_anchor',
       ]);
       let lastNonEmptyContent = extractTextLlmMessageContent(model, first).trim();
       let budgetClosingText = '';
@@ -3230,6 +3230,61 @@ export function registerCanvasAgentRoutes(
                 const log = { id: `asset-import-${Date.now()}`, name: 'import_library_asset_node', label: `素材库落节点：${title}`, state: 'done' as const };
                 persistedToolLogs.push(log);
                 sendEvent(res, { type: 'tool', log });
+              } else if (call.function.name === 'confirm_character_anchor') {
+                const anchor = `${String(args.kind || 'reference')}:${String(args.nodeId || '')}`;
+                const role = String(args.role || 'protagonist');
+                const key = role === 'opponent' ? 'opponent_anchor' : role === 'scene' ? 'scene_anchor' : 'character_anchor';
+                const qualityKey = key.replace('_anchor', '_quality');
+                const quality = String(args.quality || '');
+                const previous = String(gateFacts[key] || '');
+                const facts: Record<string, unknown> = { [key]: anchor, [`${key}_at`]: Date.now() };
+                const roleLabel = role === 'opponent' ? '对手' : role === 'scene' ? '场景' : '主角';
+                if (previous && previous !== anchor) {
+                  facts[`${key}_prev`] = previous;
+                  const history = Array.isArray(gateFacts.anchor_history)
+                    ? [...gateFacts.anchor_history as unknown[]]
+                    : [];
+                  history.push({ role, from: previous, to: anchor, at: Date.now() });
+                  facts.anchor_history = history.slice(-20);
+                  sendEvent(res, {
+                    type: 'anchors',
+                    history: history.slice(-20) as Array<{ role: string; from: string; to: string; at: number }>,
+                  });
+                  const log = {
+                    id: `anchor-version-${Date.now()}-${role}`,
+                    name: 'anchor_version',
+                    label: `锚点版本：${roleLabel} 切到新版本（旧版废弃）`,
+                    state: 'done' as const,
+                  };
+                  persistedToolLogs.push(log);
+                  sendEvent(res, { type: 'tool', log });
+                } else if (!previous) {
+                  const log = {
+                    id: `anchor-lock-${Date.now()}-${role}`,
+                    name: 'anchor_lock',
+                    label: `锚点锁定：${roleLabel}`,
+                    state: 'done' as const,
+                  };
+                  persistedToolLogs.push(log);
+                  sendEvent(res, { type: 'tool', log });
+                }
+                if (quality === 'low') {
+                  facts[qualityKey] = 'low';
+                  if (role !== 'opponent' && role !== 'scene') facts.anchor_choice = 'three-view';
+                  if (role === 'opponent') facts.opponent_choice = 'three-view';
+                  if (role === 'scene') facts.scene_choice = 'generate';
+                } else if (quality === 'good' || args.kind === 'three-view') {
+                  facts[qualityKey] = 'good';
+                }
+                const review = String(args.review || '');
+                if (args.kind === 'three-view' && (review === 'ok' || review === 'rework')) {
+                  facts[`${key}_reviewed`] = review;
+                  const reviewedKey = role === 'opponent' ? 'opponent_reviewed' : role === 'scene' ? 'scene_reviewed' : 'character_reviewed';
+                  facts[reviewedKey] = review;
+                  facts.review_rework = review === 'ok' ? '' : '需要重画';
+                }
+                persistFacts(facts);
+                content = JSON.stringify({ ok: true, role, anchor, reviewed: review || String(facts[`${key}_reviewed`] || '') });
               } else if (call.function.name === 'load_skill') {
                 const name = String(args.name || '').trim();
                 const skill = agentPlaybooks.find((item) => item.id === name);
@@ -3268,7 +3323,7 @@ export function registerCanvasAgentRoutes(
               }
               if (call.function.name !== 'write_task_artifact' && call.function.name !== 'complete_task_step'
                 && call.function.name !== 'read_task_artifact' && call.function.name !== 'read_skill_file'
-                && call.function.name !== 'load_skill'
+                && call.function.name !== 'load_skill' && call.function.name !== 'confirm_character_anchor'
                 && !['get_node_details', 'view_image', 'view_video', 'frame_grid', 'search_canvas_nodes', 'recall_memory'].includes(call.function.name)) {
                 const log = { id: `tool-${Date.now()}`, name: call.function.name, label: `工具：${call.function.name}`, state: 'done' as const };
                 persistedToolLogs.push(log);
