@@ -33,6 +33,7 @@ import { calculateLlmCost } from './core/llmPricing';
 import { calculateMediaCost } from './core/mediaPricing';
 import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES } from './core/reactLoopTools';
 import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup } from './core/turnToolHistory';
+import { markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
 import { allCanvasAITools } from './tools/skillRegistry';
 import { runtimeInspectionTools } from './server/mediaInspector';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
@@ -466,6 +467,40 @@ assert.equal(replayedDuplicateText.filter((message) => message.role === 'tool').
 const orphanOnly = sanitizeTurnToolMessages([{ role: 'tool', tool_call_id: 'x', content: 'x' }]);
 assert.deepEqual(orphanOnly, []);
 assert.equal(isTurnToolMessagesPaired(orphanOnly), true);
+const layoutNodes = [
+  { id: 'anchor-old', type: 'generator', x: 120, y: 220, ratio: '16:9' },
+  { id: 'scene-old', type: 'generator', x: 120, y: 796, ratio: '16:9' },
+];
+const imagePosition = resolveLanePosition({ id: 'anchor-new', type: 'generator', ratio: '16:9' }, layoutNodes, []);
+assert.equal(imagePosition.x, 120);
+assert.ok(imagePosition.y > 220);
+const videoPosition = resolveLanePosition(
+  { id: 'video-new', type: 'video', ratio: '16:9' },
+  layoutNodes,
+  [{ from: 'anchor-old', to: 'video-new' }],
+);
+assert.equal(videoPosition.x, 1122);
+const postPosition = resolveLanePosition(
+  { id: 'post-new', type: 'video', producedBy: 'composite_video', ratio: '16:9' },
+  layoutNodes,
+  [],
+);
+assert.equal(postPosition.x, 2124);
+assert.equal(shouldDeprecateReplacedNode({ id: 'never-ran', runStatus: 'created' }), false);
+assert.equal(shouldDeprecateReplacedNode({ id: 'failed', runStatus: 'failed' }), true);
+assert.equal(shouldDeprecateReplacedNode({ id: 'done', runStatus: 'done' }), true);
+const replacedLayout = [
+  { id: 'old-anchor', type: 'generator', x: 120, y: 220, runStatus: 'done', url: '/uploads/old.jpg', ratio: '16:9' },
+  { id: 'new-anchor', type: 'generator', x: 120, y: 796, ratio: '16:9' },
+];
+const deprecated = markReplacedNodeDeprecated(replacedLayout, 'old-anchor', 'new-anchor');
+assert.equal(deprecated?.deprecated, true);
+assert.equal(deprecated?.supersededBy, 'new-anchor');
+assert.ok(Number(deprecated?.y) > 220);
+const untouched = markReplacedNodeDeprecated([
+  { id: 'old-created', type: 'generator', x: 120, y: 220, runStatus: 'created' },
+], 'old-created', 'new-anchor');
+assert.equal(untouched, null);
 const liveRouteSource = readFileSync('src/features/canvas-agent/server/registerCanvasAgentRoutes.ts', 'utf8');
 assert.match(liveRouteSource, /const turnIdMap: Record<string, string> = \{\};/);
 assert.match(liveRouteSource, /turnIdMap\[action\.nodeId\] \|\| action\.nodeId/);

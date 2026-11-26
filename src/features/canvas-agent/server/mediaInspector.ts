@@ -235,8 +235,16 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'search_canvas_nodes',
-      description: '按标题/提示词/ID、nodeType 或 lifecycle 搜索画布节点。',
-      parameters: { type: 'object', properties: { query: { type: 'string' }, nodeType: { type: 'string' }, lifecycle: { type: 'string' } } },
+      description: '按标题/提示词/ID、nodeType 或 lifecycle 搜索画布节点；默认只返回活跃节点，废弃节点会置后并标注。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          nodeType: { type: 'string' },
+          lifecycle: { type: 'string' },
+          includeDeprecated: { type: 'boolean' },
+        },
+      },
     },
   },
   {
@@ -312,13 +320,25 @@ export function executeInspectionTool(
     const query = String(args.query || '').toLowerCase();
     const nodeType = String(args.nodeType || '');
     const lifecycle = String(args.lifecycle || '');
+    const includeDeprecated = args.includeDeprecated === true || lifecycle === 'discarded';
     const results = canvasNodes.filter((n) => {
+      const deprecated = n.deprecated === true || n.agentLifecycle === 'discarded';
+      if (deprecated && !includeDeprecated) return false;
       const blob = `${String(n.id || '')} ${String(n.title || '')} ${String(n.prompt || '')}`.toLowerCase();
       const url = String(n.url || n.videoUrl || (Array.isArray(n.generatedOutputs) ? n.generatedOutputs[0] : '') || '');
-      const state = n.agentLastError || n.runStatus === 'failed' || n.agentLifecycle === 'discarded'
+      const state = deprecated || n.agentLastError || n.runStatus === 'failed'
         ? 'discarded' : url && !n.agentStale ? 'effective' : 'created';
       return (!query || blob.includes(query)) && (!nodeType || String(n.type || '') === nodeType) && (!lifecycle || state === lifecycle);
-    }).map((n) => ({ id: n.id, type: n.type, title: n.title, lifecycle: n.agentLastError || n.runStatus === 'failed' ? 'discarded' : 'created', url: n.url }));
+    }).sort((a, b) => Number(Boolean(a.deprecated)) - Number(Boolean(b.deprecated)))
+      .map((n) => ({
+        id: n.id,
+        type: n.type,
+        title: n.title,
+        lifecycle: n.deprecated ? 'discarded' : n.agentLastError || n.runStatus === 'failed' ? 'discarded' : 'created',
+        deprecated: n.deprecated === true,
+        supersededBy: String(n.supersededBy || ''),
+        url: n.url,
+      }));
     return JSON.stringify({ results });
   }
   if (call.function.name === 'recall_memory') {

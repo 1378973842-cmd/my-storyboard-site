@@ -6,6 +6,8 @@ export type CompactCanvasNode = {
   hasMedia: boolean;
   agentStale: boolean;
   replacesNodeId: string;
+  deprecated: boolean;
+  supersededBy: string;
 };
 
 const MEDIA_KEYS = ['url', 'imageUrl', 'videoUrl', 'mediaUrl', 'resultUrl', 'src'] as const;
@@ -36,6 +38,8 @@ export function compactCanvasIndex(
     hasMedia: hasCanvasMedia(node),
     agentStale: Boolean(node.agentStale),
     replacesNodeId: valueOf(node, 'replacesNodeId'),
+    deprecated: node.deprecated === true || node.agentLifecycle === 'discarded',
+    supersededBy: valueOf(node, 'supersededBy'),
   })).filter((node) => node.id);
   const capped = Math.max(1, Math.min(200, Math.floor(limit)));
   return { items: all.slice(0, capped), total: all.length, truncated: all.length > capped };
@@ -47,7 +51,7 @@ export function selectionContext(
 ): string {
   const byId = new Map(index.map((node) => [node.id, node]));
   const selected = [...new Set(selectedNodeIds)].map((id) => byId.get(id) || {
-    id, title: id, type: '', runStatus: '', hasMedia: false, agentStale: false, replacesNodeId: '',
+    id, title: id, type: '', runStatus: '', hasMedia: false, agentStale: false, replacesNodeId: '', deprecated: false, supersededBy: '',
   });
   if (!selected.length) return '';
   return `\n\n[canvas_selection]\n用户当前在画布上鼠标选中的节点（隐式指向，不等于自动同意改写）：\n${JSON.stringify(selected)}\n规则：当用户说「改这个 / 优化这段 / 重跑它」等指代语时，优先定位到选中节点；正文用节点标题说明操作对象，不露原始 ID。需要完整 prompt 时按需调用 get_node_details。`;

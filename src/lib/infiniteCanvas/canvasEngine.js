@@ -17369,10 +17369,16 @@ function renderNode(node){
     const hasFixedSize = Boolean(node.h || size.h);
     const inGroup = nodes.some(g => (g.type === 'group' || g.type === 'promptGroup' || g.type === 'imageBatch') && (g.items || []).includes(node.id));
     // 视频反推挂 rh-node：复用 RH sized/scroll 壳，避免底栏被井区 min-height 裁掉
-    el.className = `node ${node.type}-node ${node.type === 'videoReverse' ? 'rh-node ' : ''}${node.type === 'frameStack' ? 'output-node ' : ''}${node.type === 'textOutput' && node.kind === 'mxShell' ? 'is-mxShell ' : ''}${node.type === 'textOutput' && node.kind === 'deepWhite' ? 'is-deepWhite ' : ''}${inGroup ? 'group-member ' : ''}${node.url ? 'has-image' : ''} ${hasFixedSize ? 'sized' : ''} ${selected.has(node.id) ? 'selected' : ''} ${isNodeDisabled(node) ? 'is-disabled' : ''}`;
+    el.className = `node ${node.type}-node ${node.type === 'videoReverse' ? 'rh-node ' : ''}${node.type === 'frameStack' ? 'output-node ' : ''}${node.type === 'textOutput' && node.kind === 'mxShell' ? 'is-mxShell ' : ''}${node.type === 'textOutput' && node.kind === 'deepWhite' ? 'is-deepWhite ' : ''}${inGroup ? 'group-member ' : ''}${node.url ? 'has-image' : ''} ${hasFixedSize ? 'sized' : ''} ${selected.has(node.id) ? 'selected' : ''} ${isNodeDisabled(node) ? 'is-disabled' : ''}${node.deprecated ? ' is-deprecated' : ''}`;
     el.style.left = `${node.x}px`;
     el.style.top = `${node.y}px`;
     el.style.width = `${node.w || size.w}px`;
+    if(node.deprecated){
+        el.style.opacity = '0.45';
+        el.style.filter = 'grayscale(0.65)';
+        el.style.outline = '1px dashed rgba(229,226,225,.28)';
+        el.title = node.supersededBy ? `已废弃，已被 ${node.supersededBy} 替代` : '已废弃';
+    }
     if(node.h || size.h) el.style.height = `${node.h || size.h}px`;
     if(node.type === 'output' || node.type === 'frameStack') syncOutputNodeThumbVars(el, node);
     el.dataset.id = node.id;
@@ -17412,6 +17418,9 @@ function renderNode(node){
     const disabledBadge = isNodeDisabled(node)
         ? `<span class="node-disabled-badge" title="${escapeAttr(tr('canvas.nodeDisableHint'))}">${escapeHtml(tr('canvas.nodeDisabled'))}</span>`
         : '';
+    const deprecatedBadge = node.deprecated
+        ? `<span class="node-disabled-badge" title="${escapeAttr(node.supersededBy ? `已被 ${node.supersededBy} 替代` : '已废弃')}">已废弃</span>`
+        : '';
     const promptGroupHeadToggle = node.type === 'promptGroup' ? promptGroupHeadToggleHtml(node) : '';
     const headIcon = NODE_TYPE_ICON[node.type] || 'zap';
     const rhLiveDot = node.type === 'rh'
@@ -17429,7 +17438,7 @@ function renderNode(node){
         const deleteBtn = el.querySelector('.node-delete-btn');
         if(deleteBtn) deleteBtn.onmousedown = e => e.stopPropagation();
     } else {
-        el.innerHTML = `<div class="node-head"><span class="node-head-icon"><i data-lucide="${headIcon}" class="w-3 h-3"></i></span><span class="node-title">${displayTitle}</span>${rhLiveDot}<div style="display:flex;align-items:center;gap:8px;margin-left:auto">${promptGroupHeadToggle}${disabledBadge}${statusHtml}<button type="button" class="node-delete-btn text-gray-300 hover:text-red-500" aria-label="${escapeAttr(tr('common.delete'))}"><i data-lucide="x" class="w-4 h-4"></i></button></div></div>`;
+        el.innerHTML = `<div class="node-head"><span class="node-head-icon"><i data-lucide="${headIcon}" class="w-3 h-3"></i></span><span class="node-title">${displayTitle}</span>${rhLiveDot}<div style="display:flex;align-items:center;gap:8px;margin-left:auto">${promptGroupHeadToggle}${deprecatedBadge}${disabledBadge}${statusHtml}<button type="button" class="node-delete-btn text-gray-300 hover:text-red-500" aria-label="${escapeAttr(tr('common.delete'))}"><i data-lucide="x" class="w-4 h-4"></i></button></div></div>`;
         const deleteBtn = el.querySelector('.node-delete-btn');
         if(deleteBtn){
             deleteBtn.onmousedown = e => e.stopPropagation();

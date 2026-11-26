@@ -9,6 +9,7 @@ import {
   resolveNodeImageForVision,
   runtimeInspectionTools,
 } from './mediaInspector.js';
+import { markReplacedNodeDeprecated, resolveLanePosition } from '../core/canvasLayout.js';
 import { isReactContinuableTool } from '../core/reactLoopTools.js';
 import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
 import { runLiveReactEngine } from './liveReactEngine.js';
@@ -448,65 +449,7 @@ function resolveCleanNodePosition(
   existingNodes: Array<Record<string, unknown>>,
   connections: Array<Record<string, unknown>>,
 ): { x: number; y: number } {
-  const type = String(node.type || node.nodeType || 'image');
-  const size = estimateNodeSize(node);
-  const findNode = (id: string) => existingNodes.find((item) => String(item.id || '') === id);
-  const oldId = String(node.replacesNodeId || '').split(':').pop() || '';
-  const oldNode = oldId ? findNode(oldId) : undefined;
-  const tempId = String(node.tempId || node.id || '');
-  const incoming = connections.filter((edge) => String(edge.to || edge.targetNodeId || '') === tempId);
-  const upstream = incoming
-    .map((edge) => findNode(String(edge.from || edge.sourceNodeId || '')))
-    .filter((item): item is Record<string, unknown> => Boolean(item));
-  const sourceVideo = upstream.find((item) => String(item.type || '') === 'video');
-  const producer = String(node.producedBy || node.toolName || node.agentTool || node.title || '');
-  const isPost = /extract_video_frames|composite_video|后期|成片|合成/i.test(producer);
-  let x: number;
-  let y: number;
-
-  if (oldNode) {
-    x = Number(oldNode.x) || LAYOUT_COL_ANCHOR;
-    y = (Number(oldNode.y) || LAYOUT_TOP) + estimateNodeSize(oldNode).h + LAYOUT_GAP_Y;
-  } else if (sourceVideo && (type === 'image' || type === 'video' || isPost)) {
-    x = (Number(sourceVideo.x) || LAYOUT_COL_VIDEO) + estimateNodeSize(sourceVideo).w + LAYOUT_GAP_X;
-    y = Number(sourceVideo.y) || LAYOUT_TOP;
-  } else if (type === 'video') {
-    x = LAYOUT_COL_VIDEO;
-    if (upstream.length) {
-      const centers = upstream.map((item) => (Number(item.y) || LAYOUT_TOP) + estimateNodeSize(item).h / 2);
-      y = centers.reduce((sum, value) => sum + value, 0) / centers.length - size.h / 2;
-    } else {
-      const sameColumn = existingNodes.filter((item) => String(item.type || '') === 'video' && Number(item.x) === LAYOUT_COL_VIDEO);
-      y = sameColumn.length
-        ? Math.max(...sameColumn.map((item) => (Number(item.y) || LAYOUT_TOP) + estimateNodeSize(item).h)) + LAYOUT_GAP_Y
-        : LAYOUT_TOP + 300;
-    }
-  } else {
-    x = LAYOUT_COL_ANCHOR;
-    const sameColumn = existingNodes.filter((item) => {
-      const itemType = String(item.type || '');
-      return ['generator', 'image', 'prompt'].includes(itemType) && Number(item.x) === LAYOUT_COL_ANCHOR;
-    });
-    y = sameColumn.length
-      ? Math.max(...sameColumn.map((item) => (Number(item.y) || LAYOUT_TOP) + estimateNodeSize(item).h)) + LAYOUT_GAP_Y
-      : LAYOUT_TOP;
-  }
-
-  const overlaps = (candidateX: number, candidateY: number) => existingNodes.find((item) => {
-    const otherX = Number(item.x) || 0;
-    const otherY = Number(item.y) || 0;
-    const other = estimateNodeSize(item);
-    return candidateX < otherX + other.w + LAYOUT_SAFE
-      && candidateX + size.w + LAYOUT_SAFE > otherX
-      && candidateY < otherY + other.h + LAYOUT_SAFE
-      && candidateY + size.h + LAYOUT_SAFE > otherY;
-  });
-  let collided = overlaps(x, y);
-  for (let guard = 0; collided && guard < 100; guard += 1) {
-    y = (Number(collided.y) || LAYOUT_TOP) + estimateNodeSize(collided).h + LAYOUT_GAP_Y;
-    collided = overlaps(x, y);
-  }
-  return { x, y };
+  return resolveLanePosition(node, existingNodes, connections);
 }
 
 function proposalFor(actions: CanvasAction[], userMessage: string): ActionProposal {
@@ -2796,6 +2739,8 @@ export function registerCanvasAgentRoutes(
           hasMedia: Boolean(record.hasMedia),
           agentStale: Boolean(record.agentStale),
           replacesNodeId: String(record.replacesNodeId || ''),
+          deprecated: Boolean(record.deprecated),
+          supersededBy: String(record.supersededBy || ''),
         };
       }).filter((item) => item.id)
       : [];
@@ -3224,6 +3169,11 @@ export function registerCanvasAgentRoutes(
                 turnIdMap[String(raw.tempId)] = id;
               }
               created.push(node); nodes.push(node);
+              const replacedId = String(params.replacesNodeId || '').split(':').pop() || '';
+              if (replacedId) {
+                const deprecated = markReplacedNodeDeprecated(nodes, replacedId, id);
+                if (deprecated) updated.push(deprecated);
+              }
               if (type === 'generator' || type === 'video') liveCreatedNodeIds.push(id);
             }
           } else if (name === 'connect_workflow_edges') {
@@ -5503,6 +5453,10 @@ export function registerCanvasAgentRoutes(
             if (action.tempId) idMap[action.tempId] = realId;
             created.push(node);
             existingNodes.push(node);
+            if (oldId) {
+              const deprecated = markReplacedNodeDeprecated(existingNodes, oldId, realId);
+              if (deprecated) updated.push(deprecated);
+            }
           }
           for (const action of actions) {
             if (action.type !== 'connect_nodes') continue;
