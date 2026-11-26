@@ -1968,7 +1968,7 @@ assert.equal(
   withPlaybookBody,
   intakePrompt.replace('Playbooks loaded: none.', 'Playbooks loaded: 正文甲.'),
 );
-assert.equal(agentPlaybooks.length, 4);
+assert.equal(agentPlaybooks.length, 6);
 assert.equal(agentPlaybooks[0]?.id, 'canvas-video-piece');
 assert.equal(agentPlaybooks[0]?.title, '剧情动画');
 assert.equal(agentPlaybooks[0]?.when, '用户要多段剧情片时（每段 25–40 秒，分 2–3 段，主角跨段存活）');
@@ -1995,6 +1995,27 @@ assert.match(basicMain, /production-draft\.md/);
 assert.match(basicMain, /production-anchors\.md/);
 assert.match(basicMain, /production-storyboard\.md/);
 assert.match(basicMain, /production-audit\.md/);
+assert.equal(agentPlaybooks[4]?.id, 'seedance-group-character-reveal');
+assert.equal(agentPlaybooks[4]?.path, 'prompts/skill-seedance-group-reveal.md');
+assert.equal(agentPlaybooks[4]?.videoShape, undefined);
+assert.equal(agentPlaybooks[5]?.id, 'sd25-pe-shot-director');
+assert.equal(agentPlaybooks[5]?.path, 'prompts/skill-sd25-pe-shot-director.md');
+assert.equal(agentPlaybooks[5]?.videoShape, undefined);
+assert.ok((agentPlaybooks[5]?.knowledgeFiles?.length || 0) === 2);
+const groupRevealMain = readRegisteredPlaybookText(process.cwd(), 'seedance-group-character-reveal');
+assert.match(groupRevealMain, /核心生成提示词模板/);
+assert.match(groupRevealMain, /生成音乐\+音效/);
+assert.match(groupRevealMain, /仅保留环境音效/);
+assert.match(groupRevealMain, /1个角色：推荐 6 秒/);
+assert.match(groupRevealMain, /单镜直出型视频技能/);
+const sd25Main = readRegisteredPlaybookText(process.cwd(), 'sd25-pe-shot-director');
+assert.match(sd25Main, /## 不可违反的原则/);
+assert.match(sd25Main, /## 子规范索引/);
+assert.doesNotMatch(sd25Main, /## 多素材组织/);
+assert.match(readPlaybookSkillFile(process.cwd(), 'sd25-pe-shot-director', 'skill-sd25-pe.templates.md'), /## 多素材组织/);
+assert.match(readPlaybookSkillFile(process.cwd(), 'sd25-pe-shot-director', 'skill-sd25-pe.templates.md'), /## 视频编辑模板/);
+assert.match(readPlaybookSkillFile(process.cwd(), 'sd25-pe-shot-director', 'skill-sd25-pe.expression.md'), /## 情绪、摄影与声音/);
+assert.match(readPlaybookSkillFile(process.cwd(), 'sd25-pe-shot-director', 'skill-sd25-pe.expression.md'), /## 产品与实体流程/);
 assert.match(readPlaybookSkillFile(process.cwd(), 'basic-video-production', 'production-draft.md'), /对白保真|规划/);
 assert.match(readPlaybookSkillFile(process.cwd(), 'basic-video-production', 'production-audit.md'), /中途反悔|状态纪律/);
 assert.match(readPlaybookSkillFile(process.cwd(), 'canvas-combat-fx', 'playbook_combat_fx.action-guide.md'), /四层提示词|动作分镜/);

@@ -519,4 +519,20 @@ export const agentPlaybooks: AgentPlaybook[] = [
       { path: 'prompts/playbook_combat_fx.storyboard-spec.md', when: '打斗类分镜或视频提示词', needsRead: true, use: 'storyboard' },
     ],
   },
+  {
+    id: 'seedance-group-character-reveal',
+    title: '群像角色集结动画',
+    when: '用户提供单张群像角色参考图，要求生成角色逐一亮相并全员集结的单镜视频',
+    path: 'prompts/skill-seedance-group-reveal.md',
+  },
+  {
+    id: 'sd25-pe-shot-director',
+    title: 'Seedance 2.5 提示词导演',
+    when: '用户要求优化、改写或补全 Seedance 2.5 视频提示词时；只输出干净 Prompt，不创建制作账本或提交生成',
+    path: 'prompts/skill-sd25-pe-shot-director.md',
+    knowledgeFiles: [
+      { path: 'prompts/skill-sd25-pe.templates.md', when: '多素材、视频/声音编辑、延长、关键帧/宫格/白模模板', needsRead: true, use: 'templates' },
+      { path: 'prompts/skill-sd25-pe.expression.md', when: '情绪表演、摄影表达、声音台词、产品流程', needsRead: true, use: 'expression' },
+    ],
+  },
 ];
