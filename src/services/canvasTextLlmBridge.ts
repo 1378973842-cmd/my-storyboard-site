@@ -1,5 +1,5 @@
 import { Resolver } from "node:dns/promises";
-import { Agent, fetch as undiciFetch } from "undici";
+import { Agent, ProxyAgent, fetch as undiciFetch } from "undici";
 import { postAnthropicMessages } from "./anthropicMessagesAdapter.js";
 
 import { createFakeTextLlmResponse } from "./fakeTextLlmProvider.js";
@@ -320,6 +320,25 @@ function isApimartHost(url: string): boolean {
   }
 }
 
+let apimartProxyAgent: ProxyAgent | null = null;
+let apimartProxyUrlCache = '';
+
+function apimartProxyDispatcher(): ProxyAgent | null {
+  const proxyUrl = String(process.env.APIMART_PROXY_URL || '').trim();
+  if (!proxyUrl) return null;
+  try {
+    const parsed = new URL(proxyUrl);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+  } catch {
+    return null;
+  }
+  if (!apimartProxyAgent || apimartProxyUrlCache !== proxyUrl) {
+    apimartProxyAgent = new ProxyAgent(proxyUrl);
+    apimartProxyUrlCache = proxyUrl;
+  }
+  return apimartProxyAgent;
+}
+
 async function resolveApimartConnectIp(hostname: string): Promise<string> {
   const manual = String(process.env.APIMART_RESOLVE_IP || "").trim();
   if (manual) return manual;
@@ -394,6 +413,10 @@ export function parseTextLlmResponseBody(raw: string): Record<string, unknown> {
 }
 
 async function fetchApimartWithDnsFix(url: string, init: RequestInit): Promise<Response> {
+  const proxy = apimartProxyDispatcher();
+  if (proxy) {
+    return undiciFetch(url, { ...(init as Record<string, unknown>), dispatcher: proxy }) as Promise<Response>;
+  }
   const parsed = new URL(url);
   const ip = await resolveApimartConnectIp(parsed.hostname);
   if (!ip) return fetch(url, init);

@@ -2,6 +2,8 @@
  * Anthropic原生 /v1/messages 适配器。
  * 对下游仍返回 OpenAI Chat Completions 形状，registerCanvasAgentRoutes 无需感知。
  */
+import { ProxyAgent, fetch as undiciFetch } from 'undici';
+
 type AnyRecord = Record<string, unknown>;
 
 function asRecord(value: unknown): AnyRecord {
@@ -213,12 +215,44 @@ export async function postAnthropicMessages(
       ? { 'anthropic-beta': 'extended-cache-ttl-2025-04-11' }
       : {}),
   };
-  const send = (payload: AnyRecord) => fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-    signal: init.signal,
-  });
+  const isApimart = (() => {
+    try { return /apimart\.ai$/i.test(new URL(endpoint).hostname); } catch { return false; }
+  })();
+  let proxy: ProxyAgent | null = null;
+  if (isApimart) {
+    const proxyUrl = String(process.env.APIMART_PROXY_URL || '').trim();
+    try {
+      if (proxyUrl && ['http:', 'https:'].includes(new URL(proxyUrl).protocol)) proxy = new ProxyAgent(proxyUrl);
+    } catch { /* invalid proxy URL: keep direct */ }
+  }
+  const transientCodes = new Set(['ECONNRESET', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT']);
+  const errorCode = (error: unknown): string => {
+    const record = error as { code?: unknown; cause?: { code?: unknown } } | null;
+    return String(record?.cause?.code || record?.code || '');
+  };
+  const send = async (payload: AnyRecord): Promise<Response> => {
+    const execute = () => proxy
+      ? undiciFetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: init.signal,
+        dispatcher: proxy,
+      }) as Promise<Response>
+      : fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: init.signal,
+      });
+    try {
+      return await execute();
+    } catch (error) {
+      if (!transientCodes.has(errorCode(error))) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      return execute();
+    }
+  };
   let requestBody = toAnthropicRequest(body, body.anthropicThinking !== false);
   let response = await send(requestBody);
   if (!response.ok && requestBody.thinking) {

@@ -3007,16 +3007,20 @@ export function registerCanvasAgentRoutes(
         const deferAskForSkillLoad = !isSelfCheckRuntime && (!effectivePlaybookId || Boolean(requestedPlaybookId));
         first = await callTurnModel(model, messages, true, controller.signal, forceAsk && !deferAskForSkillLoad);
       } catch (toolCallError) {
+        const cause = (toolCallError as { cause?: { code?: unknown; message?: unknown } } | null)?.cause;
         console.warn(
           '[canvas-agent] forced ask_user unavailable, retrying auto tools:',
           toolCallError instanceof Error ? toolCallError.message : String(toolCallError),
+          { causeCode: cause?.code, causeMessage: cause?.message },
         );
         try {
           first = await callTurnModel(model, messages, true, controller.signal);
         } catch (fallbackError) {
+          const fallbackCause = (fallbackError as { cause?: { code?: unknown; message?: unknown } } | null)?.cause;
           console.warn(
             '[canvas-agent] native tools unavailable, retrying structured fallback:',
             fallbackError instanceof Error ? fallbackError.message : String(fallbackError),
+            { causeCode: fallbackCause?.code, causeMessage: fallbackCause?.message },
           );
           first = await callTurnModel(model, messages, false, controller.signal);
         }

@@ -1,4 +1,5 @@
 import { config as loadDotenv } from "dotenv";
+import { setDefaultResultOrder } from "node:dns";
 import { v4 as uuidv4 } from "uuid";
 import { existsSync, mkdirSync, readFileSync } from "fs";
 import { writeFile } from "fs/promises";
@@ -98,6 +99,7 @@ function loadEnvFromProject(): void {
 }
 
 loadEnvFromProject();
+setDefaultResultOrder("ipv4first");
 validateAuthForDeploy();
 
 function getThirdPartyEnv(): { apiBase: string; apiKey: string } {
