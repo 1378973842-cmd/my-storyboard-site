@@ -1,5 +1,3 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import type { AIToolDefinition, CanvasAction, JsonSchema } from '../types';
 import { AGENT_CREATABLE_NODE_TYPES } from '../types';
 
@@ -459,28 +457,6 @@ export const allCanvasAITools: AIToolDefinition[] = [
 export type AgentKnowledgeFile = { path: string; when: string; needsRead: boolean; use: string };
 export type AgentPlaybook = { id: string; title: string; when: string; path: string; videoShape?: 'single' | 'multi'; knowledgePath?: string; knowledgeFiles?: AgentKnowledgeFile[] };
 
-/** 扫描 skill_assistant 生成的自定义技能；只读目录，不写 staticSystemPrefix。 */
-export function loadCustomAgentPlaybooks(projectRoot: string): AgentPlaybook[] {
-  const dir = join(projectRoot, 'prompts', 'custom-skills');
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir)
-    .filter((file) => file.endsWith('.md') && !file.startsWith('.'))
-    .sort()
-    .map((file) => {
-      const slug = file.replace(/\.md$/, '');
-      const full = join(dir, file);
-      const text = readFileSync(full, 'utf8');
-      const title = (text.match(/^#\s+(.+)$/m)?.[1] || slug).trim().slice(0, 80);
-      return {
-        id: `custom-${slug}`,
-        title,
-        when: '用户自定义技能；仅在用户点名或请求明确匹配时按需加载',
-        path: `prompts/custom-skills/${file}`,
-        videoShape: 'single',
-        knowledgeFiles: [],
-      };
-    });
-}
 export const agentPlaybooks: AgentPlaybook[] = [
   {
     id: 'canvas-video-piece',

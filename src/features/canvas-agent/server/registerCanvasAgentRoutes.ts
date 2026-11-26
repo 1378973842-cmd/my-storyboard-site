@@ -28,7 +28,8 @@ import {
   compressImageForGeminiVision,
   readImageBufferForGemini,
 } from '../../../services/canvasReplicaAgentBridge.js';
-import { agentPlaybooks, allCanvasAITools, canvasSkillRegistry, loadCustomAgentPlaybooks } from '../tools/skillRegistry.js';
+import { agentPlaybooks, allCanvasAITools, canvasSkillRegistry } from '../tools/skillRegistry.js';
+import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
 import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
 import { collectAskCards, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
 import { actionReasonText, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';

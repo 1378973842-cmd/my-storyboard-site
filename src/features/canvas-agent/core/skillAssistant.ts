@@ -1,5 +1,6 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import type { AgentPlaybook } from '../tools/skillRegistry';
 
 export type SkillAssistantNode = Record<string, unknown>;
 
@@ -12,6 +13,29 @@ export type SkillAssistantContext = {
 export type SkillAssistantResult =
   | { status: 'needs_user_input'; questions: string[]; msg: string }
   | { status: 'completed'; skillId: string; path: string; draft: string; msg: string };
+
+/** 扫描 skill_assistant 生成的自定义技能；只读目录。 */
+export function loadCustomAgentPlaybooks(projectRoot: string): AgentPlaybook[] {
+  const dir = join(projectRoot, 'prompts', 'custom-skills');
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((file) => file.endsWith('.md') && !file.startsWith('.'))
+    .sort()
+    .map((file) => {
+      const slug = file.replace(/\.md$/, '');
+      const full = join(dir, file);
+      const text = readFileSync(full, 'utf8');
+      const title = (text.match(/^#\s+(.+)$/m)?.[1] || slug).trim().slice(0, 80);
+      return {
+        id: `custom-${slug}`,
+        title,
+        when: '用户自定义技能；仅在用户点名或请求明确匹配时按需加载',
+        path: `prompts/custom-skills/${file}`,
+        videoShape: 'single',
+        knowledgeFiles: [],
+      };
+    });
+}
 
 /** 只允许安全的单段 slug；`../`、绝对路径、分隔符一律拒绝。 */
 export function safeSkillSlug(input: unknown): string {

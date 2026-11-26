@@ -18,7 +18,8 @@ import {
 } from "./infiniteCanvasStore.js";
 import { registerCanvasSiteImageRoutes } from "./canvasSiteImageBridge.js";
 import { registerCanvasLlmRoutes } from "./canvasLlmBridge.js";
-import { agentPlaybooks, loadCustomAgentPlaybooks } from "../features/canvas-agent/tools/skillRegistry.js";
+import { agentPlaybooks } from "../features/canvas-agent/tools/skillRegistry.js";
+import { loadCustomAgentPlaybooks } from "../features/canvas-agent/core/skillAssistant.js";
 import { registerCanvasAgentRoutes } from "../features/canvas-agent/server/registerCanvasAgentRoutes.js";
 import { deleteCanvasAgentArtifacts } from "../features/canvas-agent/server/conversationStore.js";
 import { registerCanvasBatchPosterRoutes } from "./canvasBatchPosterBridge.js";
