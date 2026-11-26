@@ -122,7 +122,11 @@ export function toAnthropicRequest(body: AnyRecord, includeThinking = true): Any
     };
   });
   if (tools.length) {
-    tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: { type: 'ephemeral' } };
+    const extendedCacheTtl = String(process.env.APIMART_CLAUDE_CACHE_TTL || '').trim().toLowerCase() === '1h';
+    tools[tools.length - 1] = {
+      ...tools[tools.length - 1],
+      cache_control: { type: 'ephemeral', ...(extendedCacheTtl ? { ttl: '1h' } : {}) },
+    };
   }
   const configuredBudget = Number(process.env.ANTHROPIC_THINKING_BUDGET ?? 4096);
   const budget = Number.isFinite(configuredBudget) && configuredBudget > 0 ? Math.floor(configuredBudget) : 0;
@@ -198,9 +202,13 @@ export async function postAnthropicMessages(
   const endpoint = `${base}/v1/messages`;
   const headers = {
     Authorization: `Bearer ${apiKey}`,
+    'x-api-key': apiKey,
     'Content-Type': 'application/json',
     Accept: 'text/event-stream',
     'anthropic-version': '2023-06-01',
+    ...(String(process.env.APIMART_CLAUDE_CACHE_TTL || '').trim().toLowerCase() === '1h'
+      ? { 'anthropic-beta': 'extended-cache-ttl-2025-04-11' }
+      : {}),
   };
   const send = (payload: AnyRecord) => fetch(endpoint, {
     method: 'POST',

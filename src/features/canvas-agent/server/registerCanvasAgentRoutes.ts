@@ -19,6 +19,8 @@ import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } 
 import {
   augmentChatCompletionsBody,
   extractTextLlmMessageContent,
+  isAnthropicTextModel,
+  normalizeTextLlmModel,
   parseTextLlmResponseBody,
   postTextLlm,
   resolveTextLlmEnv,
@@ -491,8 +493,9 @@ async function callModel(
 ): Promise<Record<string, unknown>> {
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
+  const routedModel = normalizeTextLlmModel(model);
   let outboundMessages = messages;
-  if (!String(model).trim().toLowerCase().startsWith('anthropic/')) {
+  if (!isAnthropicTextModel(routedModel)) {
     outboundMessages = messages.map((message, index) => {
       if (index !== 0 || !Array.isArray(message.content)) return message;
       const text = (message.content as Array<Record<string, unknown>>)
@@ -503,8 +506,8 @@ async function callModel(
     });
   }
   const fallbackModel = String(process.env.CANVAS_AGENT_FALLBACK_MODEL || '').trim();
-  const body = augmentChatCompletionsBody(model, {
-    model,
+  const body = augmentChatCompletionsBody(routedModel, {
+    model: routedModel,
     messages: outboundMessages,
     max_tokens: Number(process.env.CANVAS_AGENT_MAX_TOKENS || 16384),
     stream: true,
@@ -514,7 +517,7 @@ async function callModel(
         tools: allowedTools,
         // Google 系（RunningHub）对 tool_choice=对象/required 支持不好：
         // 会变成 length 截断 + 用正文描述调用。这里只给它 auto，靠提示词约束。
-        tool_choice: forceAsk && !/^google\//i.test(model)
+        tool_choice: forceAsk && !/^google\//i.test(routedModel)
           ? { type: 'function', function: { name: 'ask_user' } }
           : 'auto',
       }
@@ -561,7 +564,7 @@ async function callModel(
     const totalTimer = setTimeout(() => { timedOut = true; timeoutKind = 'total'; attemptCtrl.abort(); }, 240_000);
     resetIdle();
     try {
-      response = await postTextLlm(model, apiBase, apiKey, body, { signal: attemptCtrl.signal });
+      response = await postTextLlm(routedModel, apiBase, apiKey, body, { signal: attemptCtrl.signal });
       const parsedResponse = await readLlmResponseBody(response, resetIdle);
       raw = parsedResponse.raw;
       data = parsedResponse.data;
@@ -2763,12 +2766,16 @@ export function registerCanvasAgentRoutes(
       ? `\n\n[user_selected_skill]\n用户本轮显式指定使用技能 \`${requestedPlaybookId}\`。请先调用 load_skill 读取主规范，再按主规范列出的 relative_path 调 read_skill_file 读取当前阶段子规范。`
       : '';
     const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${compactSummaryText ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值。真值优先级：账本文件（anchors.md / storyboard.md） > task > 摘要。如需确认节点状态、引用关系或参数，必须先回读 task 与账本文件，不得凭摘要猜测。\n[compact_summary]\n${compactSummaryText}` : ''}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${stageText}${turnStateText}${stageAnchor}${stageRuleForPrompt}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStateForPrompt}${currentVideoContext}${isVideoPromptEditTurn ? '\n\n[video_edit_rule] 直接基于 [current_video_node] 原地改词。完整四层视频提示词直接写入 update_node_config 的 patch.prompt；<video_prompt> 标签仅作为后端兼容兜底。只允许 update_node_config / trigger_skill_execution，不要读账本或看图。聊天正文的分镜摘要表严格只用 4 列：| 镜号 | 时长 | 核心画面与运镜 | 冲击帧 |；7/8 列完整字段只写 storyboard.md。' : ''}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${contextForPrompt}`;
-    const isAnthropicModel = String(model).trim().toLowerCase().startsWith('anthropic/');
+    const isAnthropicModel = isAnthropicTextModel(model);
+    const anthropicCacheControl = {
+      type: 'ephemeral',
+      ...(String(process.env.APIMART_CLAUDE_CACHE_TTL || '').trim().toLowerCase() === '1h' ? { ttl: '1h' } : {}),
+    };
     const systemMessages: Array<Record<string, unknown>> = isAnthropicModel
       ? [
         // RunningHub 的 Claude 适配器会忽略 content 数组里的 text 块（整段 system 会丢失），
         // 因此静态前缀用 message 级 cache_control，动态上下文另起一条 system 消息。
-        { role: 'system', content: staticSystemPrefix, cache_control: { type: 'ephemeral' } },
+        { role: 'system', content: staticSystemPrefix, cache_control: anthropicCacheControl },
         { role: 'system', content: dynamicSystemSuffix },
       ]
       : [{ role: 'system', content: `${staticSystemPrefix}${dynamicSystemSuffix}` }];

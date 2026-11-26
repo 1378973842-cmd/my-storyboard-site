@@ -128,6 +128,22 @@ function appliedStageOutcome(playbookId: string, current: ActionProposal) {
   };
 }
 type AgentMode = 'confirm' | 'auto';
+const AGENT_MODEL_STORAGE_KEY = 'canvas-agent:agent-model';
+const AGENT_MODEL_OPTIONS = [
+  { id: 'runninghub:anthropic/claude-sonnet-5.5', label: 'RunningHub · Sonnet 5.5' },
+  { id: 'apimart:claude-sonnet-5-5', label: 'APIMart · Sonnet 5.5' },
+  { id: 'apimart:claude-opus-5-5', label: 'APIMart · Opus 5.5' },
+  { id: 'apimart:gpt-6.1-sol', label: 'APIMart · GPT-6.1 Sol' },
+] as const;
+type AgentModelId = typeof AGENT_MODEL_OPTIONS[number]['id'];
+
+function readStoredAgentModel(): AgentModelId {
+  try {
+    const stored = localStorage.getItem(AGENT_MODEL_STORAGE_KEY);
+    if (AGENT_MODEL_OPTIONS.some((item) => item.id === stored)) return stored as AgentModelId;
+  } catch { /* localStorage 不可用时用默认 */ }
+  return AGENT_MODEL_OPTIONS[0].id;
+}
 type ChatTurn = AgentChatMessage & {
   elapsedMs?: number;
   contextRatio?: number;
@@ -753,6 +769,7 @@ export function AgentFloatingPanel({
   const shiftEnterRef = useRef(false);
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [preferredModel, setPreferredModel] = useState('');
+  const [agentModel, setAgentModel] = useState<AgentModelId>(readStoredAgentModel);
   const [approvalMode, setApprovalMode] = useState<'manual' | 'auto'>('manual');
   const [modelTab, setModelTab] = useState<'image' | 'video'>('image');
   const [skillSearch, setSkillSearch] = useState('');
@@ -1489,6 +1506,7 @@ export function AgentFloatingPanel({
       try {
         await streamCanvasAgent({
           message: text,
+          model: agentModel,
           messages: requestMessages,
           snapshot,
           conversationId: conversationId || undefined,
@@ -1522,6 +1540,7 @@ export function AgentFloatingPanel({
       proposals,
       refreshConversations,
       playbookId,
+      agentModel,
       streaming,
       title,
       updateProposal,
@@ -1735,6 +1754,7 @@ export function AgentFloatingPanel({
       }
       await streamCanvasAgent({
         message: '',
+        model: agentModel,
         askAnswer: effectiveAnswer,
         messages: [...messages, ...prior],
         snapshot: latestSnapshot,
@@ -1767,6 +1787,7 @@ export function AgentFloatingPanel({
     handleAgentEvent,
     messages,
     playbookId,
+    agentModel,
     refreshConversations,
     streaming,
   ]);
@@ -1804,6 +1825,7 @@ export function AgentFloatingPanel({
     const snapshot = getCanvasSnapshot();
     void streamCanvasAgent({
       message: '',
+      model: agentModel,
       askAnswers: answers,
       messages: [...messages, ...prior],
       snapshot,
@@ -1831,6 +1853,7 @@ export function AgentFloatingPanel({
     handleAgentEvent,
     messages,
     playbookId,
+    agentModel,
     refreshConversations,
     streaming,
   ]);
@@ -3117,6 +3140,21 @@ export function AgentFloatingPanel({
                     <BookOpen aria-hidden="true" />
                     <Star className="canvas-agent-skill-star" aria-hidden="true" />
                   </button>
+                  <select
+                    className="canvas-agent-agent-model"
+                    aria-label="Agent 模型"
+                    title="Agent 模型"
+                    value={agentModel}
+                    onChange={(event) => {
+                      const next = event.target.value as AgentModelId;
+                      setAgentModel(next);
+                      try { localStorage.setItem(AGENT_MODEL_STORAGE_KEY, next); } catch { /* ignore */ }
+                    }}
+                  >
+                    {AGENT_MODEL_OPTIONS.map((option) => (
+                      <option key={option.id} value={option.id}>{option.label}</option>
+                    ))}
+                  </select>
                   <button
                     type="button"
                     aria-label="生成审批模式"

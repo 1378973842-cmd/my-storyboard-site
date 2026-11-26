@@ -94,7 +94,7 @@ import { rollbackCanvasPlan } from './core/rollbackPlan';
 import { extractReasoningText } from './core/reasoning';
 import { replaceNodeTokens } from './core/displayText';
 import { COMBAT_ANCHOR_NOTICE, combatStageDecision } from './core/combatStage';
-import { isRunningHubChatModel, textFromChatResponse } from '../../services/canvasTextLlmBridge';
+import { isAnthropicTextModel, isRunningHubChatModel, parseTextLlmModel, textFromChatResponse } from '../../services/canvasTextLlmBridge';
 import { splitPromptSections } from './core/promptIndex';
 import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal } from './core/runProposal';
 import { declaredNodeIds, missingDeclaredNodes, missingNodeIds } from './core/declaredNodes';
@@ -2053,6 +2053,38 @@ const qwenHighCost = calculateLlmCost('qwen/qwen3.7-plus', {
 });
 assert.equal(qwenHighCost.costUsd, 5.605);
 assert.equal(qwenHighCost.cacheSavedUsd, 0.794);
+const apimartOpus = parseTextLlmModel('apimart:claude-opus-5-5');
+assert.equal(apimartOpus.provider, 'apimart');
+assert.equal(apimartOpus.model, 'claude-opus-5-5');
+assert.equal(isAnthropicTextModel('apimart:claude-opus-5-5'), true);
+const apimartSonnet = parseTextLlmModel('apimart:claude-sonnet-5-5');
+assert.equal(apimartSonnet.provider, 'apimart');
+assert.equal(apimartSonnet.model, 'claude-sonnet-5-5');
+const runninghubSonnet = parseTextLlmModel('runninghub:anthropic/claude-sonnet-5.5');
+assert.equal(runninghubSonnet.provider, 'runninghub');
+assert.equal(runninghubSonnet.model, 'anthropic/claude-sonnet-5.5');
+assert.equal(isAnthropicTextModel('runninghub:anthropic/claude-sonnet-5.5'), true);
+const apimartSonnetCost = calculateLlmCost('apimart:claude-sonnet-5-5', {
+  inputTokens: 1_000_000, cacheCreationTokens: 1_000_000,
+  cacheReadTokens: 1_000_000, outputTokens: 1_000_000,
+});
+assert.equal(apimartSonnetCost.costUsd, 11.68);
+const apimartOpusCost = calculateLlmCost('apimart:claude-opus-5-5', {
+  inputTokens: 1_000_000, cacheCreationTokens: 1_000_000,
+  cacheReadTokens: 1_000_000, outputTokens: 1_000_000,
+}, { cacheTtl: '1h' });
+assert.equal(apimartOpusCost.costUsd, 25.76);
+assert.equal(apimartOpusCost.pricing.cacheWrite1h, 6.4);
+const apimartGptCost = calculateLlmCost('apimart:gpt-6.1-sol', {
+  inputTokens: 1_000_000, cacheCreationTokens: 0,
+  cacheReadTokens: 0, outputTokens: 1_000_000,
+});
+assert.equal(apimartGptCost.costUsd, 9.6);
+const runninghubSonnetCost = calculateLlmCost('runninghub:anthropic/claude-sonnet-5.5', {
+  inputTokens: 1_000_000, cacheCreationTokens: 1_000_000,
+  cacheReadTokens: 1_000_000, outputTokens: 1_000_000,
+});
+assert.equal(runninghubSonnetCost.costUsd, 11.68);
 const imageCost = calculateMediaCost({ kind: 'image', model: 'nano-banana-pro', resolution: '4k', count: 2 });
 assert.equal(imageCost.costUsd, 0.14);
 assert.equal(imageCost.isEstimated, true);

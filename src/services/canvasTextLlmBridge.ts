@@ -17,7 +17,7 @@ export function stripBearerKey(key: string): string {
 }
 
 export function isRunningHubChatModel(model: string): boolean {
-  const m = String(model || "").trim().toLowerCase();
+  const m = normalizeTextLlmModel(model).toLowerCase();
   if (!m) return false;
   // RunningHub 聚合了 glm / google / qwen / deepseek / openai 等带命名空间的模型。
   return m === "glm-5.1"
@@ -27,6 +27,29 @@ export function isRunningHubChatModel(model: string): boolean {
     || m.startsWith("deepseek/")
     || m.startsWith("openai/")
     || m.startsWith("anthropic/");
+}
+
+export type TextLlmProvider = 'runninghub' | 'apimart' | 'default';
+
+/** 剥离 runninghub: / apimart: 前缀，返回供应商与真实模型 ID。 */
+export function parseTextLlmModel(model: string): { provider: TextLlmProvider; model: string } {
+  const raw = String(model || '').trim();
+  const match = raw.match(/^(runninghub|apimart):(.+)$/i);
+  if (!match) return { provider: 'default', model: raw };
+  return { provider: match[1].toLowerCase() as TextLlmProvider, model: match[2].trim() };
+}
+
+export function normalizeTextLlmModel(model: string): string {
+  return parseTextLlmModel(model).model;
+}
+
+export function isAnthropicTextModel(model: string): boolean {
+  const m = normalizeTextLlmModel(model).toLowerCase();
+  return m.startsWith('anthropic/') || m.startsWith('claude-');
+}
+
+export function isApimartTextModel(model: string): boolean {
+  return parseTextLlmModel(model).provider === 'apimart';
 }
 
 /** 仅 gemini-3.5-flash 走 APIMart Chat Completions；/v1/responses 仅支持 GPT 系列多模态 */
@@ -74,8 +97,16 @@ export function resolveTextLlmEnv(model?: string): { apiBase: string; apiKey: st
   if (String(process.env.TEXT_LLM_PROVIDER || "").trim().toLowerCase() === "fake") {
     return { apiBase: "fixture://text-llm", apiKey: "fixture" };
   }
-  const m = String(model || "").trim();
-  if (isRunningHubChatModel(m)) {
+  const parsed = parseTextLlmModel(String(model || ''));
+  const m = parsed.model;
+  if (parsed.provider === 'apimart') {
+    const apiBase = normalizeOpenAiApiBase(
+      (process.env.APIMART_API_BASE || "").trim() || APIMART_DEFAULT_BASE
+    );
+    const apiKey = stripBearerKey((process.env.APIMART_API_KEY || "").trim());
+    return { apiBase, apiKey };
+  }
+  if (parsed.provider === 'runninghub' || isRunningHubChatModel(m)) {
     const apiBase = normalizeOpenAiApiBase(
       (process.env.RUNNINGHUB_LLM_API_BASE || "").trim() || RUNNINGHUB_LLM_DEFAULT_BASE
     );
@@ -403,7 +434,7 @@ export async function postTextLlm(
     );
   }
   const url = textLlmEndpointUrl(model, apiBase);
-  if (String(model).trim().toLowerCase().startsWith("anthropic/")) {
+  if (isAnthropicTextModel(model)) {
     return postAnthropicMessages(apiBase, apiKey, body, init);
   }
   const payload = buildTextLlmRequestBody(model, body);
@@ -423,11 +454,15 @@ export async function postTextLlm(
 }
 
 export function textLlmConfigError(model?: string): string {
+  const parsed = parseTextLlmModel(String(model || ''));
+  if (parsed.provider === 'apimart') {
+    return "请先在 .env 中配置 APIMART_API_KEY 并重启服务。";
+  }
   if (isRunningHubChatModel(model || "")) {
     return "缺少 RunningHub 文本 LLM 配置。请在 .env 中设置 RUNNINGHUB_LLM_API_KEY（或复用 STORYBOARD_IMAGE_API_KEY），保存后重启 npm run dev。";
   }
   if (isApimartGeminiFlashModel(model || "")) {
-    return "缺少 APIMart 配置。请在 .env 中设置 APIMART_API_KEY（可选 APIMART_API_BASE），保存后重启 npm run dev。";
+    return "请先在 .env 中配置 APIMART_API_KEY 并重启服务。";
   }
   return "缺少文本 API 配置。请在 .env 中设置 NINE_GRID_TEXT_API_BASE（可选）与 NINE_GRID_TEXT_API_KEY，或设置 THIRD_PARTY_API_BASE 与 THIRD_PARTY_API_KEY，保存后重启 npm run dev。";
 }

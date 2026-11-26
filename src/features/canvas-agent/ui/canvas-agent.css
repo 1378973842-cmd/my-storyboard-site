@@ -748,6 +748,20 @@ html.canvas-image-edit-open .canvas-agent-layer {
   height: 16px;
 }
 
+.canvas-agent-agent-model {
+  width: 150px;
+  height: 32px;
+  padding: 0 24px 0 10px;
+  border-radius: 10px;
+  border: 0;
+  outline: 0;
+  color: #c8c4c2;
+  background: #1a1918;
+  font: 650 11px/1 Manrope, Inter, sans-serif;
+  appearance: auto;
+  cursor: pointer;
+}
+
 .canvas-agent-shortcut {
   margin-left: auto;
   color: #6f6b69;
