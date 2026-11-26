@@ -15,6 +15,8 @@
 | `prompts/playbook_combat_fx.duration.md` | 本轮动作含 `create_node.nodeType=video`，或 `update_node_params` 的视频节点 | 否，命中自动拼 |
 | `prompts/production-storyboard-spec.md` | 本轮写分镜 | 否，命中自动拼 |
 | `prompts/playbook_combat_fx.storyboard-spec.md` | 本轮动作含 video create/update，或本轮写分镜 | 否，命中自动拼 |
+| `prompts/playbook_combat_fx.action-guide.md` | 本轮写 10–15 秒动作分镜/长提示词，需要动作结构、防塌缩和镜头配比 | 是，用 `read_skill_file` |
+| `prompts/playbook_combat_fx.audit-and-moderation.md` | 生成后验收、审核拦截、物理降级、失败复盘 | 是，用 `read_skill_file` |
 | `prompts/playbook_combat_fx.knowledge.md` | 本轮动作含 video create/update | 否，命中自动拼 |
 | `prompts/playbook_combat_fx.techniques.md` | 本轮动作含 video create/update | 否，命中自动拼 |
 | `prompts/playbook_combat_fx.troubleshooting.md` | `runStates` 含失败，或 review 核对未通过 | 是，先看诊断再改 |
@@ -45,6 +47,8 @@
 - `playbook_combat_fx.duration.md`
 - `production-storyboard-spec.md`
 - `playbook_combat_fx.storyboard-spec.md`
+- `playbook_combat_fx.action-guide.md`
+- `playbook_combat_fx.audit-and-moderation.md`
 - `playbook_combat_fx.knowledge.md`
 - `playbook_combat_fx.techniques.md`
 - `playbook_combat_fx.troubleshooting.md`

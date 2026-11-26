@@ -495,6 +495,8 @@ export const agentPlaybooks: AgentPlaybook[] = [
       { path: 'prompts/playbook_combat_fx.duration.md', when: 'video create/update', needsRead: false, use: 'estimate' },
       { path: 'prompts/production-storyboard-spec.md', when: '本轮写分镜', needsRead: false, use: 'storyboard' },
       { path: 'prompts/playbook_combat_fx.storyboard-spec.md', when: 'video create/update 或写分镜', needsRead: false, use: 'storyboard' },
+      { path: 'prompts/playbook_combat_fx.action-guide.md', when: '写 10–15 秒动作分镜、长提示词、防塌缩', needsRead: true, use: 'storyboard' },
+      { path: 'prompts/playbook_combat_fx.audit-and-moderation.md', when: '生成后验收、审核拦截、物理降级', needsRead: true, use: 'audit' },
       { path: 'prompts/playbook_combat_fx.knowledge.md', when: 'video create/update', needsRead: false, use: 'prompt' },
       { path: 'prompts/playbook_combat_fx.techniques.md', when: 'video create/update', needsRead: false, use: 'prompt-example' },
       { path: 'prompts/playbook_combat_fx.troubleshooting.md', when: 'runStates 失败或 review 未通过', needsRead: true, use: 'troubleshoot' },
@@ -509,7 +511,11 @@ export const agentPlaybooks: AgentPlaybook[] = [
     videoShape: 'multi',
     knowledgeFiles: [
       { path: 'prompts/production-storyboard-spec.md', when: '本轮写分镜/规划核对', needsRead: false, use: 'storyboard' },
-      { path: 'prompts/playbook_combat_fx.storyboard-spec.md', when: '打斗类分镜或视频提示词', needsRead: false, use: 'storyboard' },
+      { path: 'prompts/production-draft.md', when: '定稿、规划、入口与下一步', needsRead: true, use: 'draft' },
+      { path: 'prompts/production-anchors.md', when: '锚点生成、制作前置与执行纪律', needsRead: true, use: 'anchors' },
+      { path: 'prompts/production-storyboard.md', when: '分镜、批次、尾帧与审核', needsRead: true, use: 'storyboard' },
+      { path: 'prompts/production-audit.md', when: '中途反悔、状态纪律与导演回复', needsRead: true, use: 'audit' },
+      { path: 'prompts/playbook_combat_fx.storyboard-spec.md', when: '打斗类分镜或视频提示词', needsRead: true, use: 'storyboard' },
     ],
   },
 ];

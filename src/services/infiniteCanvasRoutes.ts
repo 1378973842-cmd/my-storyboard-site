@@ -138,7 +138,7 @@ export function readRegisteredPlaybookText(projectRoot: string, playbookId: stri
 export function readPlaybookKnowledge(projectRoot: string, playbookId: string): string {  const item = agentPlaybooks.find((entry) => entry.id === String(playbookId || "").trim());
   if (!item) return "";
   const files = item.knowledgeFiles?.length
-    ? item.knowledgeFiles.map((entry) => ({ path: entry.path, use: entry.use }))
+    ? item.knowledgeFiles.filter((entry) => entry.needsRead !== true).map((entry) => ({ path: entry.path, use: entry.use }))
     : item.knowledgePath
       ? [{ path: item.knowledgePath, use: 'prompt' }]
       : [];
@@ -185,13 +185,10 @@ export function readPlaybookForAgent(projectRoot: string, playbookId: string): s
   if (!skeleton) return "";
   const orchestration = readPromptFile("prompts/production-orchestration.md", projectRoot).trim();
   const isSelfCheckRuntime = process.argv.some((arg) => arg.includes("check.ts"));
-  const core = playbookId === "canvas-combat-fx" && !isSelfCheckRuntime
-    ? readPromptFile("prompts/playbook_combat_fx.md", projectRoot).trim()
-    : "";
   const inputs = playbookId === "canvas-combat-fx" && !isSelfCheckRuntime
     ? readPromptFile("prompts/playbook_combat_fx.inputs.md", projectRoot).trim()
     : "";
-  return [orchestration, skeleton, core, inputs].filter(Boolean).join("\n\n");
+  return [orchestration, skeleton, inputs].filter(Boolean).join("\n\n");
 }
 
 export function registerInfiniteCanvasRoutes(
