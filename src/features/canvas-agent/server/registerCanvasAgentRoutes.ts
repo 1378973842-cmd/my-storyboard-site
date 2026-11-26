@@ -670,8 +670,14 @@ async function callModel(
     onUsage?.(model, usage as unknown as Record<string, unknown>);
   }
   if (!response.ok) {
+    console.warn('[canvas-agent] llm http error', {
+      status: response.status,
+      model,
+      raw: raw.slice(0, 500),
+    });
     const error = data.error as { message?: unknown } | undefined;
-    throw new Error(String(error?.message || `上游接口错误 (${response.status})`));
+    const rawDetail = raw.slice(0, 200).trim();
+    throw new Error(String(error?.message || `上游接口错误 (${response.status})${rawDetail ? `：${rawDetail}` : ''}`));
   }
   return data;
 }
@@ -2782,7 +2788,7 @@ export function registerCanvasAgentRoutes(
     const messages: Array<Record<string, unknown>> = [
       ...systemMessages,
       ...historyForReplay,
-      { role: turnMessage.startsWith('[[自动]]') ? 'system' : 'user', content: userContentWithImages(
+      { role: 'user', content: userContentWithImages(
         askBatch.length ? `askAnswers:${JSON.stringify(askBatch)}` : askAnswer ? `askAnswer:${JSON.stringify(askAnswer)}` : [
           allAnchorsGenerated ? `【附图1：主角锚点 {{${String(syncFacts.character_anchor || '').split(':').pop()}}}（主角三视图）】【附图2：对手锚点 {{${String(syncFacts.opponent_anchor || '').split(':').pop()}}}（对手三视图）】【附图3：场景锚点 {{${String(syncFacts.scene_anchor || '').split(':').pop()}}}（场景空镜）】` : '',
           turnMessage,

@@ -106,6 +106,9 @@ function convertMessages(messages: AnyRecord[]): AnyRecord[] {
     if (blocks.length) push('user', blocks);
   }
   if (!out.length || out[0].role !== 'user') out.unshift({ role: 'user', content: [{ type: 'text', text: '继续。' }] });
+  if (out.length && out[out.length - 1].role !== 'user') {
+    out.push({ role: 'user', content: [{ type: 'text', text: '请继续。' }] });
+  }
   return out;
 }
 

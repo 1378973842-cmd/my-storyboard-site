@@ -30,6 +30,7 @@ import { completeTaskStep, ensureTask, readTaskArtifactSlice, readTaskState, set
 import { validateLibraryAssetId, validateLibraryAssetSource } from './core/assetImport';
 import { evaluateAutoWake } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
+import { toAnthropicRequest } from '../../services/anthropicMessagesAdapter';
 import { calculateMediaCost } from './core/mediaPricing';
 import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES } from './core/reactLoopTools';
 import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup } from './core/turnToolHistory';
@@ -2085,6 +2086,17 @@ const runninghubSonnetCost = calculateLlmCost('runninghub:anthropic/claude-sonne
   cacheReadTokens: 1_000_000, outputTokens: 1_000_000,
 });
 assert.equal(runninghubSonnetCost.costUsd, 11.68);
+const prefillRequest = toAnthropicRequest({
+  model: 'claude-sonnet-5-5',
+  messages: [
+    { role: 'system', content: '系统' },
+    { role: 'user', content: '继续' },
+    { role: 'assistant', content: '我先写到一半' },
+  ],
+});
+const prefillMessages = prefillRequest.messages as Array<{ role: string; content: Array<{ type: string; text?: string }> }>;
+assert.equal(prefillMessages[prefillMessages.length - 1]?.role, 'user');
+assert.equal(prefillMessages[prefillMessages.length - 1]?.content[0]?.text, '请继续。');
 const imageCost = calculateMediaCost({ kind: 'image', model: 'nano-banana-pro', resolution: '4k', count: 2 });
 assert.equal(imageCost.costUsd, 0.14);
 assert.equal(imageCost.isEstimated, true);
