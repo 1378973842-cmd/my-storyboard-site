@@ -1968,7 +1968,7 @@ assert.equal(
   withPlaybookBody,
   intakePrompt.replace('Playbooks loaded: none.', 'Playbooks loaded: 正文甲.'),
 );
-assert.equal(agentPlaybooks.length, 6);
+assert.equal(agentPlaybooks.length, 7);
 assert.equal(agentPlaybooks[0]?.id, 'canvas-video-piece');
 assert.equal(agentPlaybooks[0]?.title, '剧情动画');
 assert.equal(agentPlaybooks[0]?.when, '用户要多段剧情片时（每段 25–40 秒，分 2–3 段，主角跨段存活）');
@@ -2016,6 +2016,22 @@ assert.match(readPlaybookSkillFile(process.cwd(), 'sd25-pe-shot-director', 'skil
 assert.match(readPlaybookSkillFile(process.cwd(), 'sd25-pe-shot-director', 'skill-sd25-pe.templates.md'), /## 视频编辑模板/);
 assert.match(readPlaybookSkillFile(process.cwd(), 'sd25-pe-shot-director', 'skill-sd25-pe.expression.md'), /## 情绪、摄影与声音/);
 assert.match(readPlaybookSkillFile(process.cwd(), 'sd25-pe-shot-director', 'skill-sd25-pe.expression.md'), /## 产品与实体流程/);
+assert.equal(agentPlaybooks[6]?.id, 'mx-shell-prompt');
+assert.equal(agentPlaybooks[6]?.path, 'skills/mx-shell-prompt/Skill/SKILL.md');
+assert.equal(agentPlaybooks[6]?.videoShape, undefined);
+assert.ok((agentPlaybooks[6]?.knowledgeFiles?.length || 0) === 1);
+const mxShellMain = readRegisteredPlaybookText(process.cwd(), 'mx-shell-prompt');
+assert.match(mxShellMain, /# Mx-Shell_Prompts/);
+assert.match(mxShellMain, /references\/camera-moves\.md/);
+assert.match(readPlaybookSkillFile(process.cwd(), 'mx-shell-prompt', 'references/camera-moves.md'), /运镜词典/);
+assert.throws(
+  () => readPlaybookSkillFile(process.cwd(), 'canvas-combat-fx', 'skills/mx-shell-prompt/references/camera-moves.md'),
+  /文件不合法/,
+);
+assert.throws(
+  () => readPlaybookSkillFile(process.cwd(), 'sd25-pe-shot-director', 'skills/mx-shell-prompt/references/camera-moves.md'),
+  /文件不合法/,
+);
 assert.match(readPlaybookSkillFile(process.cwd(), 'basic-video-production', 'production-draft.md'), /对白保真|规划/);
 assert.match(readPlaybookSkillFile(process.cwd(), 'basic-video-production', 'production-audit.md'), /中途反悔|状态纪律/);
 assert.match(readPlaybookSkillFile(process.cwd(), 'canvas-combat-fx', 'playbook_combat_fx.action-guide.md'), /四层提示词|动作分镜/);

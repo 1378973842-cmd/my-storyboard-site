@@ -535,4 +535,13 @@ export const agentPlaybooks: AgentPlaybook[] = [
       { path: 'prompts/skill-sd25-pe.expression.md', when: '情绪表演、摄影表达、声音台词、产品流程', needsRead: true, use: 'expression' },
     ],
   },
+  {
+    id: 'mx-shell-prompt',
+    title: 'Mx-Shell 提示词导演',
+    when: '用户需要用一镜到底或多机位分镜，把故事大纲、剧本片段或分镜草稿编译为 Seedance 2.0 视频提示词时；只输出 Prompt，不创建制作账本',
+    path: 'skills/mx-shell-prompt/Skill/SKILL.md',
+    knowledgeFiles: [
+      { path: 'skills/mx-shell-prompt/references/camera-moves.md', when: '写运镜、景别或校验运镜四件套', needsRead: true, use: 'camera-moves' },
+    ],
+  },
 ];

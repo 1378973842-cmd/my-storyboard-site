@@ -3314,6 +3314,7 @@ export function AgentFloatingPanel({
                     ...agentPlaybooks.map((item) => ({ id: item.id, name: item.title, desc: item.when })),
                     ...canvasSkillRegistry.map((item) => ({ id: item.id, name: item.name, desc: item.description })),
                   ]
+                    .filter((item, index, items) => items.findIndex((other) => other.id === item.id) === index)
                     .filter((item) => !skillSearch.trim() || `${item.name} ${item.id}`.toLowerCase().includes(skillSearch.toLowerCase()))
                     .filter((item, index) => skillTab === 'all' || index % 2 === 0)
                     .map((item) => (
