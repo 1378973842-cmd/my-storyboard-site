@@ -26,6 +26,7 @@ export const REACT_CONTINUABLE_TOOL_NAMES = [
   'complete_task_step',
   'import_library_asset_node',
   'confirm_character_anchor',
+  'skill_assistant',
 ] as const;
 
 const breakSet = new Set<string>(REACT_BREAK_TOOL_NAMES);

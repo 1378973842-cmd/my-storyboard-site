@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { mkdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { skillAssistant } from '../core/skillAssistant.js';
 import type { AIToolDefinition } from '../types.js';
 
 type NodeLike = Record<string, unknown>;
@@ -234,6 +235,21 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
   {
     type: 'function',
     function: {
+      name: 'skill_assistant',
+      description: '从当前画布或用户需求归纳技能：信息不足时返回 exact questions，信息齐备时生成 SKILL.md 草稿并落盘。',
+      parameters: {
+        type: 'object',
+        properties: {
+          turn_input: { type: 'string', description: '用户原话，保留措辞与约束。' },
+          summarize_from_canvas: { type: 'boolean', description: '是否从当前画布直接归纳，默认 false。' },
+        },
+        required: ['turn_input'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'search_canvas_nodes',
       description: '按标题/提示词/ID、nodeType 或 lifecycle 搜索画布节点；默认只返回活跃节点，废弃节点会置后并标注。',
       parameters: {
@@ -281,9 +297,21 @@ export function executeInspectionTool(
   visionInputs: string[],
   visionRoot: string,
   memoryItems: Array<{ kind: string; key: string; value: string }> = [],
+  context: { root?: string; taskSummary?: string } = {},
 ): string {
   let args: Record<string, unknown> = {};
   try { args = JSON.parse(call.function.arguments || '{}'); } catch { /* ignore */ }
+  if (call.function.name === 'skill_assistant') {
+    try {
+      return JSON.stringify(skillAssistant(args, {
+        projectRoot: context.root || process.cwd(),
+        canvasNodes,
+        taskSummary: context.taskSummary || '',
+      }));
+    } catch (error) {
+      return JSON.stringify({ status: 'error', msg: error instanceof Error ? error.message : String(error) });
+    }
+  }
   const nodeIds = Array.isArray(args.nodeIds) ? args.nodeIds.map(String).slice(0, 6) : [];
   const selected = nodeIds.length ? canvasNodes.filter((n) => nodeIds.includes(String(n.id || ''))) : canvasNodes;
   const summary = selected.map((n) => ({

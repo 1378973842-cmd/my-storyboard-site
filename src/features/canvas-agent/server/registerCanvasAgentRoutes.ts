@@ -28,7 +28,8 @@ import {
   compressImageForGeminiVision,
   readImageBufferForGemini,
 } from '../../../services/canvasReplicaAgentBridge.js';
-import { agentPlaybooks, allCanvasAITools, canvasSkillRegistry } from '../tools/skillRegistry.js';
+import { agentPlaybooks, allCanvasAITools, canvasSkillRegistry, loadCustomAgentPlaybooks } from '../tools/skillRegistry.js';
+import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
 import { collectAskCards, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
 import { actionReasonText, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
 import { operatingPrompt, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
@@ -2706,7 +2707,8 @@ export function registerCanvasAgentRoutes(
     const taskStateForPrompt = taskStatePrompt(taskForTurn).slice(0, 5000);
     // 旧入口保留可检索签名：operatingPrompt(turnMessage, playbookText)；实际 Skill 以 active_user_skill 区块注入。
     const escapeSkillXml = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const availableSkillsXml = `<available_skills>\n${agentPlaybooks.map((item) => (
+    const runtimePlaybooks = [...agentPlaybooks, ...loadCustomAgentPlaybooks(process.cwd())];
+    const availableSkillsXml = `<available_skills>\n${runtimePlaybooks.map((item) => (
       `  <skill><name>${escapeSkillXml(item.id)}</name><description>${escapeSkillXml(item.when)}</description></skill>`
     )).join('\n')}\n</available_skills>`;
     const channelRules = `## 常驻判据（所有请求，先于任何 Skill 正文）
@@ -2721,7 +2723,7 @@ export function registerCanvasAgentRoutes(
 补充·拒绝纪律：未运行节点被拒没有产物，不标废、不建 v2/v3、不占重建预算；免费参数先原地更新，付费运行再单独提批。
 补充·跨画布：复用素材库旧锚点先检索并经用户确认，再用 import_library_asset_node 落成当前画布已生效参考图；音色与光语言逐字复用。
 补充·横向裁决：创作规则冲突以用户 Skill 为准；制作流程的账本载体以编排为准；工具契约（插桩、引用字段、按批审批、防重/占位符硬锁）免疫任何 Skill 覆盖；技能作用域仅限当前请求/阶段，不跨轮粘滞。`;
-    const staticSystemPrefix = `${SYSTEM_PROMPT}\n${operatingPrompt('', '')}\n\n${channelRules}${isSelfCheckRuntime && activePlaybookText ? `\n\n<active_user_skill id="${effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${activePlaybookText}\n</active_user_skill>` : (isSelfCheckRuntime ? '' : `\n\n${availableSkillsXml}`)}`;
+    const staticSystemPrefix = `${SYSTEM_PROMPT}\n${operatingPrompt('', '')}\n\n${channelRules}${isSelfCheckRuntime && activePlaybookText ? `\n\n<active_user_skill id="${effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${activePlaybookText}\n</active_user_skill>` : ''}`;
     const selectedNodeIds: string[] = Array.isArray(body.selectedNodeIds)
       ? [...new Set(body.selectedNodeIds.map((id: unknown) => String(id || '').trim()).filter(Boolean))].slice(0, 20)
       : [];
@@ -2759,7 +2761,7 @@ export function registerCanvasAgentRoutes(
     const selectedSkillHint = !isSelfCheckRuntime && requestedPlaybookId
       ? `\n\n[user_selected_skill]\n用户本轮显式指定使用技能 \`${requestedPlaybookId}\`。请先调用 load_skill 读取主规范，再按主规范列出的 relative_path 调 read_skill_file 读取当前阶段子规范。`
       : '';
-    const dynamicSystemSuffix = `${selectionText}${canvasIndexText}${selectedSkillHint}${compactSummaryText ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值。真值优先级：账本文件（anchors.md / storyboard.md） > task > 摘要。如需确认节点状态、引用关系或参数，必须先回读 task 与账本文件，不得凭摘要猜测。\n[compact_summary]\n${compactSummaryText}` : ''}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${stageText}${turnStateText}${stageAnchor}${stageRuleForPrompt}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStateForPrompt}${currentVideoContext}${isVideoPromptEditTurn ? '\n\n[video_edit_rule] 直接基于 [current_video_node] 原地改词。完整四层视频提示词直接写入 update_node_config 的 patch.prompt；<video_prompt> 标签仅作为后端兼容兜底。只允许 update_node_config / trigger_skill_execution，不要读账本或看图。聊天正文的分镜摘要表严格只用 4 列：| 镜号 | 时长 | 核心画面与运镜 | 冲击帧 |；7/8 列完整字段只写 storyboard.md。' : ''}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${contextForPrompt}`;
+    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${compactSummaryText ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值。真值优先级：账本文件（anchors.md / storyboard.md） > task > 摘要。如需确认节点状态、引用关系或参数，必须先回读 task 与账本文件，不得凭摘要猜测。\n[compact_summary]\n${compactSummaryText}` : ''}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${stageText}${turnStateText}${stageAnchor}${stageRuleForPrompt}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStateForPrompt}${currentVideoContext}${isVideoPromptEditTurn ? '\n\n[video_edit_rule] 直接基于 [current_video_node] 原地改词。完整四层视频提示词直接写入 update_node_config 的 patch.prompt；<video_prompt> 标签仅作为后端兼容兜底。只允许 update_node_config / trigger_skill_execution，不要读账本或看图。聊天正文的分镜摘要表严格只用 4 列：| 镜号 | 时长 | 核心画面与运镜 | 冲击帧 |；7/8 列完整字段只写 storyboard.md。' : ''}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${contextForPrompt}`;
     const isAnthropicModel = String(model).trim().toLowerCase().startsWith('anthropic/');
     const systemMessages: Array<Record<string, unknown>> = isAnthropicModel
       ? [
@@ -3063,9 +3065,10 @@ export function registerCanvasAgentRoutes(
         const name = call.function.name;
         const visionStartIndex = visionInputs.length;
         if (name === 'load_skill') {
-          const skill = agentPlaybooks.find((item) => item.id === String(args.name || ''));
+          const skill = runtimePlaybooks.find((item) => item.id === String(args.name || ''));
+          const customText = skill?.id.startsWith('custom-') ? readCustomSkillText(process.cwd(), skill.id) : '';
           const content = skill
-            ? JSON.stringify({ status: 'ok', skill: skill.id, content: readPlaybookText ? readPlaybookText(skill.id) : '' })
+            ? JSON.stringify({ status: 'ok', skill: skill.id, content: customText || (readPlaybookText ? readPlaybookText(skill.id) : '') })
             : JSON.stringify({ status: 'error', error: `未知 skill：${String(args.name || '')}` });
           return { content };
         }
@@ -3263,7 +3266,7 @@ export function registerCanvasAgentRoutes(
             value: String(memory.value || ''),
           }))
           : [];
-        const content = executeInspectionTool(call as unknown as ToolCall, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory);
+        const content = executeInspectionTool(call as unknown as ToolCall, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory, { root: process.cwd(), taskSummary: taskForTurn ? taskStatePrompt(taskForTurn).slice(0, 4000) : '' });
         return {
           content,
           visionAdded: visionInputs.length > beforeVision,
@@ -3539,15 +3542,15 @@ export function registerCanvasAgentRoutes(
                 content = JSON.stringify({ ok: true, role, anchor, reviewed: review || String(facts[`${key}_reviewed`] || '') });
               } else if (call.function.name === 'load_skill') {
                 const name = String(args.name || '').trim();
-                const skill = agentPlaybooks.find((item) => item.id === name);
+                const skill = runtimePlaybooks.find((item) => item.id === name);
                 if (!skill) {
                   content = JSON.stringify({
                     status: 'error',
                     error: `未知 skill：${name || '（空）'}。请从 available_skills 中逐字复制 name。`,
-                    available: agentPlaybooks.map((item) => item.id),
+                    available: runtimePlaybooks.map((item) => item.id),
                   });
                 } else {
-                  const text = readPlaybookText ? readPlaybookText(name) : '';
+                  const text = (skill.id.startsWith('custom-') ? readCustomSkillText(process.cwd(), name) : '') || (readPlaybookText ? readPlaybookText(name) : '');
                   if (!text) throw new Error(`Skill ${name} 的主规范为空或不可读。`);
                   content = JSON.stringify({ status: 'ok', skill: name, content: text });
                 }
@@ -3568,7 +3571,7 @@ export function registerCanvasAgentRoutes(
                 const allMemory = db && conversation
                   ? (listAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60) as Array<Record<string, unknown>>).map((m) => ({ kind: String(m.kind || ''), key: String(m.key || ''), value: String(m.value || '') }))
                   : [];
-                content = executeInspectionTool(call, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory);
+                content = executeInspectionTool(call, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory, { root: process.cwd(), taskSummary: taskForTurn ? taskStatePrompt(taskForTurn).slice(0, 4000) : '' });
                 const log = { id: `inspect-${Date.now()}`, name: call.function.name, label: `画布感知：${call.function.name}`, state: 'done' as const };
                 persistedToolLogs.push(log);
                 sendEvent(res, { type: 'tool', log });
@@ -3826,7 +3829,7 @@ export function registerCanvasAgentRoutes(
           try {
             if (call.function.name === 'load_skill') {
               const name = String(args.name || '').trim();
-              const skill = agentPlaybooks.find((item) => item.id === name);
+              const skill = runtimePlaybooks.find((item) => item.id === name);
               if (!skill) {
                 return {
                   role: 'tool',
@@ -3834,11 +3837,11 @@ export function registerCanvasAgentRoutes(
                   content: JSON.stringify({
                     status: 'error',
                     error: `未知 skill：${name || '（空）'}。请从 available_skills 中逐字复制 name。`,
-                    available: agentPlaybooks.map((item) => item.id),
+                    available: runtimePlaybooks.map((item) => item.id),
                   }),
                 };
               }
-              const content = readPlaybookText ? readPlaybookText(name) : '';
+              const content = (skill.id.startsWith('custom-') ? readCustomSkillText(process.cwd(), name) : '') || (readPlaybookText ? readPlaybookText(name) : '');
               if (!content) throw new Error(`Skill ${name} 的主规范为空或不可读。`);
               const log = { id: `load-skill-${Date.now()}`, name: 'load_skill', label: `加载技能：${name}`, state: 'done' as const };
               persistedToolLogs.push(log);
@@ -3869,7 +3872,7 @@ export function registerCanvasAgentRoutes(
               const allMemory = db && conversation
                 ? (listAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60) as Array<Record<string, unknown>>).map((m) => ({ kind: String(m.kind || ''), key: String(m.key || ''), value: String(m.value || '') }))
                 : [];
-              const content = executeInspectionTool(call, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory);
+              const content = executeInspectionTool(call, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory, { root: process.cwd(), taskSummary: taskForTurn ? taskStatePrompt(taskForTurn).slice(0, 4000) : '' });
               const log = { id: `inspect-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: call.function.name, label: `画布感知：${call.function.name}`, state: 'done' as const };
               persistedToolLogs.push(log);
               sendEvent(res, { type: 'tool', log });

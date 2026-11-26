@@ -34,7 +34,8 @@ import { calculateMediaCost } from './core/mediaPricing';
 import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES } from './core/reactLoopTools';
 import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup } from './core/turnToolHistory';
 import { markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
-import { allCanvasAITools } from './tools/skillRegistry';
+import { safeSkillSlug, skillAssistant } from './core/skillAssistant';
+import { allCanvasAITools, loadCustomAgentPlaybooks } from './tools/skillRegistry';
 import { runtimeInspectionTools } from './server/mediaInspector';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
@@ -126,7 +127,7 @@ import { ProposalPreviewCard } from './ui/ProposalPreviewCard';
 import { AssistantMarkdown } from './ui/assistantMarkdown';
 import { proposalDefaultOpen, PROPOSAL_OPEN_CAP, sortProposalsForDisplay } from './ui/proposalOrder';
 import { agentPlaybooks, convertSkillToAITool, canvasSkillRegistry, coreCanvasTools, CREATE_PARAM_KEYS, UPDATE_PARAM_KEYS, describeCreateCanvasNodes, describeUpdateNodeConfig, rejectUnknownCanvasParamKeys } from './tools/skillRegistry';
-import { readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText } from '../../services/infiniteCanvasRoutes';
+import { readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText } from '../../services/infiniteCanvasRoutes';
 import { downstreamImpactPaths, invalidationActions, nodeHasGeneratedOutput, upstreamDigest } from './core/invalidation';
 import {
   applyRebuildGuards,
@@ -346,8 +347,8 @@ const allRegisteredTools = [...new Set([
   ...runtimeInspectionTools.map((tool) => tool.function.name),
   ...postProductionTools.map((tool) => tool.function.name),
 ])];
-assert.equal(allRegisteredTools.length, 33);
-assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 33);
+assert.equal(allRegisteredTools.length, 34);
+assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 34);
 assert.deepEqual(allRegisteredTools.filter((name) => !LIVE_DISPATCH_TOOL_NAMES.has(name)), []);
 assert.deepEqual(allRegisteredTools.filter((name) => classifyReactTool(name) === 'unclassified'), []);
 assert.equal(
@@ -447,6 +448,11 @@ assert.equal(cleanToolMessages[1]?.content, 'S'.repeat(5000));
 assert.doesNotMatch(JSON.stringify(cleanToolMessages), /data:image/);
 assert.doesNotMatch(JSON.stringify(cleanToolMessages), /孤立结果/);
 assert.equal(isTurnToolMessagesPaired(cleanToolMessages), true);
+const readSkillTrace = sanitizeTurnToolMessages([
+  { role: 'assistant', content: '', tool_calls: [{ id: 'rs', function: { name: 'read_skill_file', arguments: '{}' } }] },
+  { role: 'tool', tool_call_id: 'rs', content: 'R'.repeat(5000) },
+]);
+assert.equal(readSkillTrace[1]?.content, 'R'.repeat(5000));
 const replayGroup = storedTurnToolGroup('最终正文', cleanToolMessages);
 const replayed = replayTurnToolHistory([
   { role: 'user', content: '第一轮' },
@@ -467,6 +473,61 @@ assert.equal(replayedDuplicateText.filter((message) => message.role === 'tool').
 const orphanOnly = sanitizeTurnToolMessages([{ role: 'tool', tool_call_id: 'x', content: 'x' }]);
 assert.deepEqual(orphanOnly, []);
 assert.equal(isTurnToolMessagesPaired(orphanOnly), true);
+const oldBoundaryGroup = storedTurnToolGroup('压缩边界之前的正文', [
+  { role: 'assistant', content: '', tool_calls: [{ id: 'old-call', function: { name: 'read_skill_file', arguments: '{}' } }] },
+  { role: 'tool', tool_call_id: 'old-call', content: '旧技能正文' },
+]);
+const recentBoundaryGroup = storedTurnToolGroup('压缩边界之后的正文', [
+  { role: 'assistant', content: '', tool_calls: [{ id: 'recent-call', function: { name: 'read_skill_file', arguments: '{}' } }] },
+  { role: 'tool', tool_call_id: 'recent-call', content: '近期技能正文' },
+]);
+const compactedReplay = replayTurnToolHistory([
+  { role: 'user', content: '压缩后的第一轮' },
+  { role: 'assistant', content: '压缩边界之后的正文' },
+], [oldBoundaryGroup, recentBoundaryGroup]);
+assert.equal(compactedReplay.some((message) => message.tool_call_id === 'old-call'), false);
+assert.equal(compactedReplay.some((message) => message.tool_call_id === 'recent-call'), true);
+assert.equal(isTurnToolMessagesPaired(compactedReplay.filter((message) => (
+  message.role === 'tool' || (message.role === 'assistant' && Array.isArray(message.tool_calls))
+))), true);
+const emptySkillRoot = mkdtempSync(path.join(tmpdir(), 'skill-assistant-empty-'));
+const emptySkill = skillAssistant({ turn_input: '把当前画布总结成技能', summarize_from_canvas: true }, {
+  projectRoot: emptySkillRoot,
+  canvasNodes: [],
+});
+assert.equal(emptySkill.status, 'needs_user_input');
+assert.ok(!('path' in emptySkill));
+rmSync(emptySkillRoot, { recursive: true, force: true });
+const skillRoot = mkdtempSync(path.join(tmpdir(), 'skill-assistant-active-'));
+mkdirSync(path.join(skillRoot, 'prompts', 'custom-skills'), { recursive: true });
+const completedSkill = skillAssistant({ turn_input: '归纳战斗特效技能', summarize_from_canvas: true }, {
+  projectRoot: skillRoot,
+  taskSummary: '当前阶段：storyboard',
+  canvasNodes: [
+    { id: 'gen_active', type: 'generator', title: '主角锚点', model: 'nano-banana-pro', ratio: '16:9', prompt: '冷色，低机位，雨夜' },
+    { id: 'gen_deprecated', type: 'generator', title: '废弃锚点', deprecated: true, prompt: '不应出现' },
+  ],
+});
+assert.equal(completedSkill.status, 'completed');
+if (completedSkill.status === 'completed') {
+  assert.match(completedSkill.draft, /适用边界/);
+  assert.match(completedSkill.draft, /创作规则/);
+  assert.match(completedSkill.draft, /主角锚点/);
+  assert.doesNotMatch(completedSkill.draft, /废弃锚点/);
+  assert.match(readFileSync(path.join(skillRoot, completedSkill.path), 'utf8'), /阶段作用域/);
+}
+assert.throws(() => safeSkillSlug('../evil'), /路径穿越/);
+const discovered = skillAssistant({ turn_input: 'test-custom-skill-discovery', summarize_from_canvas: true }, {
+  projectRoot: process.cwd(),
+  canvasNodes: [{ id: 'gen_discovery', type: 'generator', title: '发现测试锚点', model: 'nano-banana-pro', ratio: '16:9', prompt: '测试' }],
+});
+assert.equal(discovered.status, 'completed');
+if (discovered.status === 'completed') {
+  assert.ok(loadCustomAgentPlaybooks(process.cwd()).some((item) => item.id === discovered.skillId));
+  assert.match(readCustomSkillText(process.cwd(), discovered.skillId), /适用边界/);
+  rmSync(path.join(process.cwd(), discovered.path), { force: true });
+}
+rmSync(skillRoot, { recursive: true, force: true });
 const layoutNodes = [
   { id: 'anchor-old', type: 'generator', x: 120, y: 220, ratio: '16:9' },
   { id: 'scene-old', type: 'generator', x: 120, y: 796, ratio: '16:9' },

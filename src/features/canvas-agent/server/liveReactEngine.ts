@@ -58,12 +58,13 @@ export type LiveReactResult = {
 /** 只有用户决策类工具会跳出循环；其余全部由 dispatcher 原地执行。 */
 export const LIVE_STOP_TOOL_NAMES = new Set(['ask_user', 'trigger_skill_execution']);
 
-/** 当前注册的 33 个工具必须全部在这张派发表中有明确归属。 */
+/** 当前注册的 34 个工具必须全部在这张派发表中有明确归属。 */
 export const LIVE_DISPATCH_TOOL_NAMES = new Set([
   ...REACT_CONTINUABLE_TOOL_NAMES,
   ...REACT_BREAK_TOOL_NAMES,
   'get_node_details',
   'load_skill',
+  'skill_assistant',
   'import_library_asset_node',
   'view_image',
   'view_video',

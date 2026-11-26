@@ -18,7 +18,7 @@ import {
 } from "./infiniteCanvasStore.js";
 import { registerCanvasSiteImageRoutes } from "./canvasSiteImageBridge.js";
 import { registerCanvasLlmRoutes } from "./canvasLlmBridge.js";
-import { agentPlaybooks } from "../features/canvas-agent/tools/skillRegistry.js";
+import { agentPlaybooks, loadCustomAgentPlaybooks } from "../features/canvas-agent/tools/skillRegistry.js";
 import { registerCanvasAgentRoutes } from "../features/canvas-agent/server/registerCanvasAgentRoutes.js";
 import { deleteCanvasAgentArtifacts } from "../features/canvas-agent/server/conversationStore.js";
 import { registerCanvasBatchPosterRoutes } from "./canvasBatchPosterBridge.js";
@@ -132,6 +132,12 @@ export function readRegisteredPlaybookText(projectRoot: string, playbookId: stri
   const item = agentPlaybooks.find((entry) => entry.id === id);
   if (!item) return "";
   return readPromptFile(item.path, projectRoot).trim();
+}
+
+/** 自定义技能由 skill_assistant 落盘，只在 load_skill 时读正文。 */
+export function readCustomSkillText(projectRoot: string, skillId: string): string {
+  const item = loadCustomAgentPlaybooks(projectRoot).find((entry) => entry.id === String(skillId || '').trim());
+  return item ? readPromptFile(item.path, projectRoot).trim() : '';
 }
 
 // 正文先读完。词典是后接的基础设施，不写进 md，也不占正文上限。
