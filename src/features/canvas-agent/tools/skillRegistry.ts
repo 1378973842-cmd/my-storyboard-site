@@ -405,11 +405,12 @@ export const coreCanvasTools: AIToolDefinition[] = [
     function: {
       name: 'read_task_artifact',
       description:
-        'Read a production artifact from the task ledger file (draft/index/anchors/storyboard). Supports offset+length for long files; returns total/truncated/nextOffset. Call this alone (not together with write/complete). Read the file instead of relying on memory.',
+        'Read a production artifact from the task ledger file (draft/index/anchors/storyboard). Supports offset+limit for long files (limit default 6000, max 20000); returns totalChars/offset/limit/hasMore/nextOffset. Call this alone (not together with write/complete). Read the file instead of relying on memory.',
       parameters: objectSchema(
         {
           kind: { type: 'string', enum: ['draft', 'index', 'anchors', 'storyboard'] },
           offset: { type: 'number' },
+          limit: { type: 'number' },
           length: { type: 'number' },
         },
         ['kind'],

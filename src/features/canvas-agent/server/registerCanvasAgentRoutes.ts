@@ -33,6 +33,9 @@ import {
 import { agentPlaybooks, allCanvasAITools, canvasSkillRegistry } from '../tools/skillRegistry.js';
 import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
 import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
+import multer from 'multer';
+import JSZip from 'jszip';
+import { decodeUploadFilename } from '../../../lib/decodeUploadFilename.js';
 import { collectAskCards, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
 import { actionReasonText, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
 import { operatingPrompt, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
@@ -735,6 +738,27 @@ function userContentWithImages(
   ];
 }
 
+async function extractDocxText(buffer: Buffer): Promise<string> {
+  const zip = await JSZip.loadAsync(buffer);
+  const entry = zip.file('word/document.xml');
+  if (!entry) throw new Error('DOCX 中找不到 word/document.xml，无法提取正文。');
+  const xml = await entry.async('string');
+  const text = xml
+    .replace(/<w:tab\b[^>]*\/>/g, '\t')
+    .replace(/<w:br\b[^>]*\/>/g, '\n')
+    .replace(/<\/w:p>/g, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (!text) throw new Error('DOCX 解析结果为空，请检查文档内容。');
+  return text;
+}
+
 export function registerCanvasAgentRoutes(
   app: Express,
   gate?: RequestHandler,
@@ -776,6 +800,58 @@ export function registerCanvasAgentRoutes(
       return next();
     };
     const protectedRoute = [bearerAuth];
+    const uploadScript = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+    app.post('/api/canvas-agent/upload-script', ...protectedRoute, uploadScript.single('file'), async (req, res) => {
+      try {
+        const file = req.file;
+        if (!file) return res.status(400).json({ error: '请选择要上传的脚本文档。' });
+        const canvasId = String((req.body as { canvasId?: unknown }).canvasId || '').trim();
+        if (!canvasId) return res.status(400).json({ error: '缺少 canvasId。' });
+        const originalName = decodeUploadFilename(file.originalname);
+        const ext = (originalName.match(/\.([^.]+)$/)?.[1] || '').toLowerCase();
+        if (!['txt', 'md', 'docx', 'pdf'].includes(ext)) {
+          return res.status(400).json({ error: '只支持 .txt、.md、.docx、.pdf 脚本文档。' });
+        }
+        if (ext === 'pdf') {
+          return res.status(415).json({ error: '当前未安装 PDF 文本解析依赖，请先转存为 .txt / .md / .docx 上传。' });
+        }
+        let text = '';
+        if (ext === 'docx') {
+          text = await extractDocxText(file.buffer);
+        } else {
+          text = file.buffer.toString('utf8').replace(/^\uFEFF/, '').trim();
+        }
+        if (!text) return res.status(400).json({ error: '文件解析结果为空，请检查文档内容。' });
+        const doc = getCanvas(canvasId, true, { userId: req.authUser?.id || '' });
+        const nodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
+        const connections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
+        const title = originalName.replace(/\.[^.]+$/, '').trim().slice(0, 80) || '脚本文档';
+        const node: Record<string, unknown> = {
+          id: `prompt_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`,
+          type: 'prompt',
+          title,
+          text,
+          prompt: text,
+          html: '',
+          messages: [],
+          scriptMeta: { fileName: originalName, chars: text.length, lineCount: text.split(/\r?\n/).length },
+        };
+        const position = resolveLanePosition(node, nodes, connections);
+        node.x = position.x;
+        node.y = position.y;
+        saveCanvas(canvasId, { nodes: [...nodes, node], connections, allow_empty_nodes: true }, { userId: req.authUser?.id || '' });
+        return res.json({
+          nodeId: node.id,
+          title,
+          chars: text.length,
+          lineCount: text.split(/\r?\n/).length,
+          preview: text.slice(0, 300),
+          node,
+        });
+      } catch (error) {
+        return res.status(500).json({ error: error instanceof Error ? error.message : String(error) });
+      }
+    });
     // 进程重启时，上一进程里 running 的作业已经没人推进了。开机就收尸，别让面板挂 15 分钟。
     try {
       const orphans = db.prepare("SELECT id, user_id FROM canvas_agent_jobs WHERE status = 'running'").all() as Array<{ id: string; user_id: string }>;
@@ -3097,7 +3173,7 @@ export function registerCanvasAgentRoutes(
           return { content };
         }
         if (name === 'read_task_artifact') {
-          return { content: JSON.stringify({ status: 'ok', ...readTaskArtifactSlice(conversation!.id, String(args.kind || ''), args.offset, args.length) }) };
+          return { content: JSON.stringify({ status: 'ok', ...readTaskArtifactSlice(conversation!.id, String(args.kind || ''), args.offset, args.limit ?? args.length) }) };
         }
         if (name === 'start_production_task') {
           ensureTask(conversation!.id, { title: String(args.title || ''), goal: String(args.goal || ''), skill: String(args.skill || effectivePlaybookId || ''), preparing: false });
@@ -3456,7 +3532,7 @@ export function registerCanvasAgentRoutes(
                 persistedToolLogs.push(log);
                 sendEvent(res, { type: 'tool', log });
               } else if (call.function.name === 'read_task_artifact') {
-                const slice = readTaskArtifactSlice(conversation!.id, String(args.kind || ''), args.offset, args.length);
+                const slice = readTaskArtifactSlice(conversation!.id, String(args.kind || ''), args.offset, args.limit ?? args.length);
                 content = JSON.stringify({ status: 'ok', ...slice });
                 const log = { id: `read-${Date.now()}`, name: 'read_task_artifact', label: `读回 ${slice.kind}（${slice.offset}-${slice.nextOffset}/${slice.total} 字）`, state: 'done' as const };
                 persistedToolLogs.push(log);
@@ -3900,7 +3976,7 @@ export function registerCanvasAgentRoutes(
               conversation?.id || '',
               String(args.kind || ''),
               args.offset,
-              args.length,
+              args.limit ?? args.length,
             );
             const log = {
               id: `read-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,

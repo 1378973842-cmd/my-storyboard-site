@@ -327,9 +327,12 @@ export type TaskArtifactSlice = {
   kind: TaskArtifactKind;
   offset: number;
   length: number;
+  limit: number;
   total: number;
+  totalChars: number;
   content: string;
   truncated: boolean;
+  hasMore: boolean;
   nextOffset: number;
 };
 
@@ -338,7 +341,7 @@ export function readTaskArtifactSlice(
   conversationId: string,
   kindInput: string,
   offsetInput: unknown = 0,
-  lengthInput: unknown = 8000,
+  limitInput: unknown = 6000,
 ): TaskArtifactSlice {
   const kind = String(kindInput || '').trim() as TaskArtifactKind;
   if (!ARTIFACT_FILES[kind]) {
@@ -359,9 +362,9 @@ export function readTaskArtifactSlice(
   if (!Number.isInteger(offset) || offset < 0) {
     throw new Error(`read_task_artifact 的 offset 必须是 >=0 的整数（收到 ${String(offsetInput)}）。从 0 开始按字符计。`);
   }
-  const length = Number(lengthInput ?? 8000);
+  const length = Number(limitInput ?? 6000);
   if (!Number.isInteger(length) || length < 1 || length > 20_000) {
-    throw new Error(`read_task_artifact 的 length 必须是 1..20000 的整数（收到 ${String(lengthInput)}）。不传时默认 8000。`);
+    throw new Error(`read_task_artifact 的 length 必须是 1..20000 的整数（limit 同义，收到 ${String(limitInput)}）。不传时默认 6000。`);
   }
   const content = raw.slice(offset, offset + length);
   const nextOffset = offset + content.length;
@@ -369,9 +372,12 @@ export function readTaskArtifactSlice(
     kind,
     offset,
     length,
+    limit: length,
     total: raw.length,
+    totalChars: raw.length,
     content,
     truncated: nextOffset < raw.length,
+    hasMore: nextOffset < raw.length,
     nextOffset,
   };
 }

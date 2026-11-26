@@ -776,6 +776,8 @@ export function AgentFloatingPanel({
   const [skillTab, setSkillTab] = useState<'all' | 'mine'>('all');
   const [attachments, setAttachments] = useState<Array<{ id: string; name: string; url: string; media: 'image' | 'video' }>>([]);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
+  const scriptInputRef = useRef<HTMLInputElement | null>(null);
+  const [scriptUploading, setScriptUploading] = useState(false);
   const composerRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
   const startedAt = useRef(0);
@@ -3187,6 +3189,54 @@ export function AgentFloatingPanel({
                       setMenu('');
                     }}
                   />
+                  <input
+                    ref={scriptInputRef}
+                    type="file"
+                    accept=".txt,.md,.docx,.pdf"
+                    hidden
+                    onChange={async (event) => {
+                      const file = event.target.files?.[0];
+                      event.target.value = '';
+                      if (!file) return;
+                      setScriptUploading(true);
+                      setError('');
+                      try {
+                        const form = new FormData();
+                        form.append('file', file);
+                        form.append('canvasId', getCanvasSnapshot().canvasId);
+                        const response = await fetch('/api/canvas-agent/upload-script', {
+                          method: 'POST',
+                          credentials: 'same-origin',
+                          body: form,
+                        });
+                        const data = await response.json() as {
+                          nodeId?: string;
+                          title?: string;
+                          chars?: number;
+                          lineCount?: number;
+                          error?: string;
+                          node?: Record<string, unknown>;
+                        };
+                        if (!response.ok || !data.nodeId || !data.title) {
+                          throw new Error(data.error || '脚本文档上传失败。');
+                        }
+                        if (data.node) applyServerCanvasMutation({ nodes: [data.node] });
+                        addMention({
+                          kind: 'node',
+                          id: data.nodeId,
+                          label: data.title,
+                          thumb: '',
+                          preview: '',
+                        });
+                        setNotice(`已上传脚本节点「${data.title}」：${data.chars || 0} 字符 / ${data.lineCount || 0} 行`);
+                        setMenu('');
+                      } catch (uploadError) {
+                        setError(uploadError instanceof Error ? uploadError.message : String(uploadError));
+                      } finally {
+                        setScriptUploading(false);
+                      }
+                    }}
+                  />
                   <span
                     className={`canvas-agent-context-ring${contextRemaining <= 10 ? ' is-danger' : contextRemaining <= 25 ? ' is-warning' : ''}`}
                     aria-label={`上下文剩余 ${contextRemaining}%`}
@@ -3235,6 +3285,10 @@ export function AgentFloatingPanel({
                   <button type="button" onClick={() => attachmentInputRef.current?.click()}>
                     <Paperclip aria-hidden="true" />
                     本地上传
+                  </button>
+                  <button type="button" disabled={scriptUploading} onClick={() => scriptInputRef.current?.click()}>
+                    <FileText aria-hidden="true" />
+                    {scriptUploading ? '解析脚本中…' : '上传脚本文档'}
                   </button>
                   <button type="button" onClick={() => setMenu('materials')}>
                     <ImagePlus aria-hidden="true" />

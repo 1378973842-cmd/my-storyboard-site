@@ -160,8 +160,15 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'get_node_details',
-      description: '读取画布节点实时参数（模型、时长、比例、prompt、运行状态、错误、产物地址）。',
-      parameters: { type: 'object', properties: { nodeIds: { type: 'array', items: { type: 'string' } } } },
+      description: '读取画布节点实时参数（模型、时长、比例、prompt、运行状态、错误、产物地址）；长文本支持 offset/limit 分页。',
+      parameters: {
+        type: 'object',
+        properties: {
+          nodeIds: { type: 'array', items: { type: 'string' } },
+          offset: { type: 'number' },
+          limit: { type: 'number' },
+        },
+      },
     },
   },
   {
@@ -372,6 +379,34 @@ export function executeInspectionTool(
   if (call.function.name === 'recall_memory') {
     const query = String(args.query || '').toLowerCase();
     return JSON.stringify({ memories: memoryItems.filter((m) => `${m.kind} ${m.key} ${m.value}`.toLowerCase().includes(query)) });
+  }
+  if (call.function.name === 'get_node_details') {
+    const offsetRequested = args.offset !== undefined;
+    const limitRequested = args.limit !== undefined;
+    const requestedOffset = Math.max(0, Math.floor(Number(args.offset) || 0));
+    const requestedLimit = Math.max(1, Math.min(20_000, Math.floor(Number(args.limit) || 6_000)));
+    const first = summary[0];
+    const text = first ? String(first.prompt || (first as Record<string, unknown>).text || '') : '';
+    if (offsetRequested || limitRequested || text.length > requestedLimit) {
+      const totalChars = text.length;
+      const offset = Math.min(requestedOffset, totalChars);
+      const prompt = text.slice(offset, offset + requestedLimit);
+      const nextOffset = Math.min(totalChars, offset + prompt.length);
+      const pagedNodes = summary.map((node, index) => (
+        index === 0
+          ? { ...node, prompt, text: prompt }
+          : { ...node, prompt: '', text: '' }
+      ));
+      return JSON.stringify({
+        nodes: pagedNodes,
+        prompt,
+        totalChars,
+        offset,
+        limit: requestedLimit,
+        hasMore: nextOffset < totalChars,
+        nextOffset,
+      });
+    }
   }
   return JSON.stringify({ nodes: summary });
 }

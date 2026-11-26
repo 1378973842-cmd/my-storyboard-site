@@ -37,7 +37,7 @@ import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessag
 import { markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
 import { loadCustomAgentPlaybooks, safeSkillSlug, skillAssistant } from './core/skillAssistant';
 import { allCanvasAITools } from './tools/skillRegistry';
-import { runtimeInspectionTools } from './server/mediaInspector';
+import { runtimeInspectionTools, executeInspectionTool } from './server/mediaInspector';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
@@ -2123,6 +2123,40 @@ const runninghubSonnetCost = calculateLlmCost('runninghub:anthropic/claude-sonne
   cacheReadTokens: 1_000_000, outputTokens: 1_000_000,
 });
 assert.equal(runninghubSonnetCost.costUsd, 11.68);
+const longScript = '甲'.repeat(12_000);
+const scriptPage1 = JSON.parse(executeInspectionTool(
+  { function: { name: 'get_node_details', arguments: JSON.stringify({ nodeIds: ['script-long'], offset: 0, limit: 6000 }) } },
+  [{ id: 'script-long', type: 'prompt', title: '长剧本', prompt: longScript }],
+  [],
+  '.',
+  [],
+)) as { prompt: string; totalChars: number; offset: number; limit: number; hasMore: boolean; nextOffset: number };
+assert.equal(scriptPage1.totalChars, 12_000);
+assert.equal(scriptPage1.offset, 0);
+assert.equal(scriptPage1.limit, 6_000);
+assert.equal(scriptPage1.prompt.length, 6_000);
+assert.equal(scriptPage1.hasMore, true);
+assert.equal(scriptPage1.nextOffset, 6_000);
+const scriptPage2 = JSON.parse(executeInspectionTool(
+  { function: { name: 'get_node_details', arguments: JSON.stringify({ nodeIds: ['script-long'], offset: scriptPage1.nextOffset, limit: 6_000 }) } },
+  [{ id: 'script-long', type: 'prompt', title: '长剧本', prompt: longScript }],
+  [],
+  '.',
+  [],
+)) as { prompt: string; hasMore: boolean; nextOffset: number };
+assert.equal(scriptPage2.prompt.length, 6_000);
+assert.equal(scriptPage2.hasMore, false);
+assert.equal(scriptPage2.nextOffset, 12_000);
+const scriptBeyond = JSON.parse(executeInspectionTool(
+  { function: { name: 'get_node_details', arguments: JSON.stringify({ nodeIds: ['script-long'], offset: 99_999, limit: 6_000 }) } },
+  [{ id: 'script-long', type: 'prompt', title: '长剧本', prompt: longScript }],
+  [],
+  '.',
+  [],
+)) as { prompt: string; hasMore: boolean; nextOffset: number };
+assert.equal(scriptBeyond.prompt, '');
+assert.equal(scriptBeyond.hasMore, false);
+assert.equal(scriptBeyond.nextOffset, 12_000);
 const prefillRequest = toAnthropicRequest({
   model: 'claude-sonnet-5-5',
   messages: [
