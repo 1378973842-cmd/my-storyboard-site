@@ -32,6 +32,7 @@ import { evaluateAutoWake } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
 import { calculateMediaCost } from './core/mediaPricing';
 import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES } from './core/reactLoopTools';
+import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup } from './core/turnToolHistory';
 import { allCanvasAITools } from './tools/skillRegistry';
 import { runtimeInspectionTools } from './server/mediaInspector';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
@@ -427,6 +428,37 @@ const mixedUses = mixedResult.messages.reduce((count, message) => (
 const mixedResults = mixedResult.messages.filter((message) => message.role === 'tool').length;
 assert.equal(mixedUses, mixedResults);
 assert.match(JSON.stringify(mixedResult.messages), /pending_user_approval/);
+const dirtyToolMessages = [
+  { role: 'user', content: 'data:image/png;base64,AAAA' },
+  { role: 'assistant', content: '', tool_calls: [
+    { id: 'skill-call', function: { name: 'load_skill', arguments: '{}' } },
+    { id: 'image-call', function: { name: 'view_image', arguments: '{}' } },
+  ] },
+  { role: 'tool', tool_call_id: 'skill-call', content: 'S'.repeat(5000) },
+  { role: 'tool', tool_call_id: 'image-call', content: 'data:image/png;base64,BBBB' + 'X'.repeat(5000) },
+  { role: 'tool', tool_call_id: 'orphan', content: '孤立结果' },
+  { role: 'assistant', content: '最终正文' },
+];
+const cleanToolMessages = sanitizeTurnToolMessages(dirtyToolMessages);
+assert.equal(cleanToolMessages.length, 3);
+assert.equal(cleanToolMessages[0]?.role, 'assistant');
+assert.equal(cleanToolMessages[1]?.content, 'S'.repeat(5000));
+assert.doesNotMatch(JSON.stringify(cleanToolMessages), /data:image/);
+assert.doesNotMatch(JSON.stringify(cleanToolMessages), /孤立结果/);
+assert.equal(isTurnToolMessagesPaired(cleanToolMessages), true);
+const replayGroup = storedTurnToolGroup('最终正文', cleanToolMessages);
+const replayed = replayTurnToolHistory([
+  { role: 'user', content: '第一轮' },
+  { role: 'assistant', content: '最终正文' },
+], [replayGroup]);
+assert.equal(replayed.length, 5);
+assert.equal(replayed[1]?.role, 'assistant');
+assert.equal(replayed[2]?.role, 'tool');
+assert.equal(replayed[3]?.role, 'tool');
+assert.equal(replayed[4]?.content, '最终正文');
+const orphanOnly = sanitizeTurnToolMessages([{ role: 'tool', tool_call_id: 'x', content: 'x' }]);
+assert.deepEqual(orphanOnly, []);
+assert.equal(isTurnToolMessagesPaired(orphanOnly), true);
 const liveRouteSource = readFileSync('src/features/canvas-agent/server/registerCanvasAgentRoutes.ts', 'utf8');
 assert.match(liveRouteSource, /const turnIdMap: Record<string, string> = \{\};/);
 assert.match(liveRouteSource, /turnIdMap\[action\.nodeId\] \|\| action\.nodeId/);

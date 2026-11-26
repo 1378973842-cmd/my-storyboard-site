@@ -10,6 +10,7 @@ import {
   runtimeInspectionTools,
 } from './mediaInspector.js';
 import { isReactContinuableTool } from '../core/reactLoopTools.js';
+import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
 import { runLiveReactEngine } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
 import { compositeVideos, extractVideoFrame, postProductionTools } from '../../../services/ffmpegMediaTools.js';
@@ -2740,6 +2741,22 @@ export function registerCanvasAgentRoutes(
       compactSummaryText = older.map(compactLine).join('\n');
       historyForPrompt = recent;
     }
+    // 最近 3 轮的工具轨迹仅在压缩边界之后回放；旧正文不回放，交回账本重读。
+    let historyForReplay: Array<Record<string, unknown>> = historyForPrompt;
+    if (db && conversation) {
+      try {
+        const storedGroups = listCanvasAgentMessages(db, req.authUser?.id || '', conversation.id)
+          .filter((message) => message.role === 'assistant' && Array.isArray((message.metadata as { turnToolMessages?: unknown }).turnToolMessages))
+          .map((message) => storedTurnToolGroup(
+            String(message.content || ''),
+            ((message.metadata as { turnToolMessages?: TurnToolMessage[] }).turnToolMessages || []),
+          ))
+          .filter((group) => group.messages.length > 0);
+        historyForReplay = replayTurnToolHistory(historyForPrompt, storedGroups);
+      } catch (error) {
+        console.warn('[canvas-agent] turn tool replay skipped:', error instanceof Error ? error.message : String(error));
+      }
+    }
     const stageRuleForPrompt = isStoryboardRunsStage
       ? '\n\n[stage_rule] 直接基于附图做六维质检；合格则输出 <video_prompt> 并创建 video；不合格只重建问题锚点。'
       : stageRule;
@@ -2809,7 +2826,7 @@ export function registerCanvasAgentRoutes(
       : [{ role: 'system', content: `${staticSystemPrefix}${dynamicSystemSuffix}` }];
     const messages: Array<Record<string, unknown>> = [
       ...systemMessages,
-      ...historyForPrompt,
+      ...historyForReplay,
       { role: turnMessage.startsWith('[[自动]]') ? 'system' : 'user', content: userContentWithImages(
         askBatch.length ? `askAnswers:${JSON.stringify(askBatch)}` : askAnswer ? `askAnswer:${JSON.stringify(askAnswer)}` : [
           allAnchorsGenerated ? `【附图1：主角锚点 {{${String(syncFacts.character_anchor || '').split(':').pop()}}}（主角三视图）】【附图2：对手锚点 {{${String(syncFacts.opponent_anchor || '').split(':').pop()}}}（对手三视图）】【附图3：场景锚点 {{${String(syncFacts.scene_anchor || '').split(':').pop()}}}（场景空镜）】` : '',
@@ -2837,6 +2854,7 @@ export function registerCanvasAgentRoutes(
       let persistedAsks: AskCard[] = [];
       let persistedText = '';
       let persistedThinking = '';
+      let persistedTurnToolMessages: TurnToolMessage[] = [];
       const thinkingParts: string[] = [];
       const captureThinking = (result: unknown) => {
         const record = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
@@ -3311,6 +3329,7 @@ export function registerCanvasAgentRoutes(
       const rejectedRunCard = askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '拒绝';
       const isVlmReviewTurn = false;
       let liveEngineHandled = false;
+      const liveHistoryStart = messages.length;
       if (!isSelfCheckRuntime) {
         let liveVisionMessage: Record<string, unknown> | null = null;
         const liveResult = await runLiveReactEngine({
@@ -3383,6 +3402,7 @@ export function registerCanvasAgentRoutes(
         if (liveResult.stopReason === 'ask' || liveResult.stopReason === 'run') terminalToolSeen = true;
         const liveText = extractTextLlmMessageContent(model, first).trim();
         if (liveText) lastNonEmptyContent = liveText;
+        persistedTurnToolMessages = sanitizeTurnToolMessages(liveResult.messages.slice(liveHistoryStart));
         liveEngineHandled = true;
       }
       if (!isSelfCheckRuntime && !liveEngineHandled) {
@@ -6171,6 +6191,7 @@ export function registerCanvasAgentRoutes(
           {
             ...(persistedProposal ? { proposal: persistedProposal } : {}),
             ...(persistedThinking ? { thinking: persistedThinking } : {}),
+            ...(persistedTurnToolMessages.length ? { turnToolMessages: persistedTurnToolMessages } : {}),
             ...(persistedContextUsage ? { contextUsage: persistedContextUsage } : {}),
             ...(persistedAsks.length ? { asks: persistedAsks } : {}),
             ...(persistedPromptIndex ? { promptIndex: persistedPromptIndex } : {}),
