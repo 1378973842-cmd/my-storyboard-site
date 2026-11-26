@@ -394,7 +394,7 @@ const liveResult = await runLiveReactEngine({
   signal: new AbortController().signal,
 });
 assert.deepEqual(liveExecuted, ['view_image', 'confirm_character_anchor', 'write_task_artifact', 'create_canvas_nodes', 'connect_workflow_edges']);
-assert.equal(liveResult.usedActionRounds, 4);
+assert.equal(liveResult.usedActionRounds, 3);
 assert.equal(liveResult.stopReason, 'run');
 const liveToolUses = liveResult.messages.reduce((count, message) => (
   count + (Array.isArray((message as { tool_calls?: unknown[] }).tool_calls) ? (message as { tool_calls: unknown[] }).tool_calls.length : 0)

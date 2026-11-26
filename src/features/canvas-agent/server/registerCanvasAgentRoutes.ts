@@ -2496,10 +2496,11 @@ export function registerCanvasAgentRoutes(
     const currentVideoContext = isVideoPromptEditTurn
       ? `\n\n[current_video_node]\nid=${String(existingVideoNode?.id || '')}\nprompt=${String(existingVideoNode?.prompt || '')}`
       : '';
-    const MAX_TURN_TOOL_CALLS = 8;
+    const MAX_TURN_TOOL_CALLS = 5;
     const READ_ONLY_TOOL_NAMES = new Set([
       'read_task_artifact', 'read_skill_file', 'load_skill', 'get_node_details', 'view_image',
       'view_video', 'frame_grid', 'search_canvas_nodes', 'recall_memory',
+      'confirm_character_anchor', 'complete_task_step', 'set_next_action', 'start_production_task',
     ]);
     let usedToolCalls = 0;
     let terminalToolSeen = false;
@@ -3064,36 +3065,32 @@ export function registerCanvasAgentRoutes(
           throw new Error('读不到画布，不能确认声明的节点已经创建。');
         }
       };
-      const assertAnchorNodesOnCanvas = () => {
-        if (!conversation) return;
+      const assertAnchorNodesOnCanvas = (): string => {
+        if (!conversation) return '';
         const anchorsText = readTaskArtifact(conversation.id, 'anchors');
         const anchorIds = declaredNodeIds(anchorsText);
-        if (!anchorIds.length) {
-          throw new Error('anchors.md 没有声明锚点节点 id；先把每个锚点的节点 id 写进文件，再完成锚点。');
-        }
-        const missing = missingDeclaredNodes(anchorsText, readCanvasNodes());
-        if (missing.length) {
-          throw new Error(`anchors.md 声明的节点在画布上不存在：${missing.join('、')}。先创建锚点节点，再完成「锚点登记与创建」。`);
-        }
         const confirmedIds = new Set([
           gateFacts.character_anchor,
           gateFacts.opponent_anchor,
           gateFacts.scene_anchor,
         ].map((value) => String(value || '').split(':').pop() || '').filter(Boolean));
-        const canvasIds = new Set(readCanvasNodes().map((node) => String(node.id || '')));
-        const missingFactNodes = [...confirmedIds].filter((id) => !canvasIds.has(id));
-        if (missingFactNodes.length) {
-          throw new Error(`锚点 facts 包含画布不存在的节点 ID：${missingFactNodes.join('、')}。先修正 facts/anchors.md，不能推进。`);
+        if (!anchorIds.length && !confirmedIds.size) {
+          throw new Error('anchors.md 没有声明锚点节点 id，task.facts 也没有已确认锚点；先创建并确认锚点，再完成锚点。');
         }
-        const missingFacts = anchorIds.filter((id) => !confirmedIds.has(id));
-        if (missingFacts.length) {
-          throw new Error(`anchors.md 声明的节点没有对应确认事实：${missingFacts.join('、')}。先确认角色/对手/场景锚点，再完成锚点。`);
+        const canvasIds = new Set(readCanvasNodes().map((node) => String(node.id || '')));
+        const missing = [...new Set([...anchorIds, ...confirmedIds])].filter((id) => !canvasIds.has(id));
+        if (missing.length) {
+          throw new Error(`anchors.md 声明的节点在画布上不存在：${missing.join('、')}。先创建锚点节点，再完成「锚点登记与创建」。`);
         }
         const lowQuality = ['character_quality', 'opponent_quality', 'scene_quality']
           .filter((key) => gateFacts[key] === 'low');
         if (lowQuality.length) {
           throw new Error(`锚点质量仍为 low：${lowQuality.join('、')}。先重生成并确认，再完成锚点。`);
         }
+        const unconfirmed = anchorIds.filter((id) => !confirmedIds.has(id));
+        return unconfirmed.length
+          ? `anchors.md 里 ${unconfirmed.join('、')} 尚无确认事实；已按画布真实节点放行，请尽快确认对应锚点。`
+          : '';
       };
       let lastNonEmptyContent = extractTextLlmMessageContent(model, first).trim();
       const turnIdMap: Record<string, string> = {};
@@ -3141,9 +3138,9 @@ export function registerCanvasAgentRoutes(
         }
         if (name === 'complete_task_step') {
           const step = normalizeTaskStep(args.step) as TaskStep;
-          if (step === 'anchors') assertAnchorNodesOnCanvas();
+          const warning = step === 'anchors' ? assertAnchorNodesOnCanvas() : '';
           const state = completeTaskStep(conversation!.id, step);
-          return { content: JSON.stringify({ ok: true, step, current: state.current }) };
+          return { content: JSON.stringify({ ok: true, step, current: state.current, ...(warning ? { warning } : {}) }) };
         }
         if (name === 'confirm_character_anchor') {
           const anchorNodeId = turnIdMap[String(args.nodeId || '')] || String(args.nodeId || '');

@@ -146,9 +146,13 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         || call.function.name === 'frame_grid'
         || call.function.name === 'search_canvas_nodes'
         || call.function.name === 'recall_memory'
+        || call.function.name === 'confirm_character_anchor'
+        || call.function.name === 'complete_task_step'
+        || call.function.name === 'set_next_action'
+        || call.function.name === 'start_production_task'
       );
     });
-    if (usedActionRounds >= 8) {
+    if (usedActionRounds >= 5) {
       stopReason = 'budget';
       break;
     }
