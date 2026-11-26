@@ -456,6 +456,13 @@ assert.equal(replayed[1]?.role, 'assistant');
 assert.equal(replayed[2]?.role, 'tool');
 assert.equal(replayed[3]?.role, 'tool');
 assert.equal(replayed[4]?.content, '最终正文');
+const replayedDuplicateText = replayTurnToolHistory([
+  { role: 'user', content: '第一轮' },
+  { role: 'assistant', content: '最终正文' },
+  { role: 'user', content: '第二轮' },
+  { role: 'assistant', content: '最终正文' },
+], [replayGroup]);
+assert.equal(replayedDuplicateText.filter((message) => message.role === 'tool').length, 2);
 const orphanOnly = sanitizeTurnToolMessages([{ role: 'tool', tool_call_id: 'x', content: 'x' }]);
 assert.deepEqual(orphanOnly, []);
 assert.equal(isTurnToolMessagesPaired(orphanOnly), true);

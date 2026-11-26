@@ -142,6 +142,7 @@ export function replayTurnToolHistory(
     byText.set(group.assistantText, group);
     byText.set(group.assistantText.slice(0, 120), group);
   }
+  const usedGroups = new Set<StoredTurnToolGroup>();
   const output: TurnToolMessage[] = [];
   for (const message of history) {
     const role = String(message.role || '');
@@ -149,7 +150,10 @@ export function replayTurnToolHistory(
     const group = role === 'assistant'
       ? (byText.get(text) || byText.get(text.slice(0, 120)))
       : undefined;
-    if (group) output.push(...group.messages);
+    if (group && !usedGroups.has(group)) {
+      output.push(...group.messages);
+      usedGroups.add(group);
+    }
     output.push(message);
   }
   return output;
