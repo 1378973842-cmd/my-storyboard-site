@@ -37,7 +37,8 @@ import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessag
 import { markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
 import { loadCustomAgentPlaybooks, safeSkillSlug, skillAssistant } from './core/skillAssistant';
 import { allCanvasAITools } from './tools/skillRegistry';
-import { runtimeInspectionTools, executeInspectionTool } from './server/mediaInspector';
+import { runtimeInspectionTools, executeInspectionTool, validateImageCrop, aspectRatioLabel, validateSaveAssetNode } from './server/mediaInspector';
+import { groundedSearch } from './core/groundedSearch';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
@@ -348,8 +349,8 @@ const allRegisteredTools = [...new Set([
   ...runtimeInspectionTools.map((tool) => tool.function.name),
   ...postProductionTools.map((tool) => tool.function.name),
 ])];
-assert.equal(allRegisteredTools.length, 34);
-assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 34);
+assert.equal(allRegisteredTools.length, 36);
+assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 36);
 assert.deepEqual(allRegisteredTools.filter((name) => !LIVE_DISPATCH_TOOL_NAMES.has(name)), []);
 assert.deepEqual(allRegisteredTools.filter((name) => classifyReactTool(name) === 'unclassified'), []);
 assert.equal(
@@ -474,6 +475,19 @@ assert.equal(replayedDuplicateText.filter((message) => message.role === 'tool').
 const orphanOnly = sanitizeTurnToolMessages([{ role: 'tool', tool_call_id: 'x', content: 'x' }]);
 assert.deepEqual(orphanOnly, []);
 assert.equal(isTurnToolMessagesPaired(orphanOnly), true);
+assert.deepEqual(validateImageCrop([0.1, 0.2, 0.9, 0.8]), [0.1, 0.2, 0.9, 0.8]);
+assert.equal(validateImageCrop(undefined), null);
+assert.throws(() => validateImageCrop([0.9, 0.2, 0.5, 0.8]), /坐标不合法/);
+assert.throws(() => validateImageCrop([0.1, 0.2, 1.2, 0.8]), /坐标不合法/);
+assert.equal(aspectRatioLabel(1920, 1080), '16:9');
+assert.equal(aspectRatioLabel(1080, 1920), '9:16');
+assert.throws(() => validateSaveAssetNode({ title: '未运行节点' }), /没有真实生成的媒体 URL/);
+assert.equal(validateSaveAssetNode({ url: '/uploads/asset.jpg' }), '/uploads/asset.jpg');
+assert.equal(classifyReactTool('grounded_search'), 'continue');
+assert.equal(LIVE_DISPATCH_TOOL_NAMES.has('grounded_search'), true);
+const emptyGroundedSearch = await groundedSearch({ current_task: '  ' });
+assert.equal(emptyGroundedSearch.ok, false);
+assert.equal(emptyGroundedSearch.results.length, 0);
 const oldBoundaryGroup = storedTurnToolGroup('压缩边界之前的正文', [
   { role: 'assistant', content: '', tool_calls: [{ id: 'old-call', function: { name: 'read_skill_file', arguments: '{}' } }] },
   { role: 'tool', tool_call_id: 'old-call', content: '旧技能正文' },
@@ -2124,7 +2138,7 @@ const runninghubSonnetCost = calculateLlmCost('runninghub:anthropic/claude-sonne
 });
 assert.equal(runninghubSonnetCost.costUsd, 11.68);
 const longScript = '甲'.repeat(12_000);
-const scriptPage1 = JSON.parse(executeInspectionTool(
+const scriptPage1 = JSON.parse(await executeInspectionTool(
   { function: { name: 'get_node_details', arguments: JSON.stringify({ nodeIds: ['script-long'], offset: 0, limit: 6000 }) } },
   [{ id: 'script-long', type: 'prompt', title: '长剧本', prompt: longScript }],
   [],
@@ -2137,7 +2151,7 @@ assert.equal(scriptPage1.limit, 6_000);
 assert.equal(scriptPage1.prompt.length, 6_000);
 assert.equal(scriptPage1.hasMore, true);
 assert.equal(scriptPage1.nextOffset, 6_000);
-const scriptPage2 = JSON.parse(executeInspectionTool(
+const scriptPage2 = JSON.parse(await executeInspectionTool(
   { function: { name: 'get_node_details', arguments: JSON.stringify({ nodeIds: ['script-long'], offset: scriptPage1.nextOffset, limit: 6_000 }) } },
   [{ id: 'script-long', type: 'prompt', title: '长剧本', prompt: longScript }],
   [],
@@ -2147,7 +2161,7 @@ const scriptPage2 = JSON.parse(executeInspectionTool(
 assert.equal(scriptPage2.prompt.length, 6_000);
 assert.equal(scriptPage2.hasMore, false);
 assert.equal(scriptPage2.nextOffset, 12_000);
-const scriptBeyond = JSON.parse(executeInspectionTool(
+const scriptBeyond = JSON.parse(await executeInspectionTool(
   { function: { name: 'get_node_details', arguments: JSON.stringify({ nodeIds: ['script-long'], offset: 99_999, limit: 6_000 }) } },
   [{ id: 'script-long', type: 'prompt', title: '长剧本', prompt: longScript }],
   [],

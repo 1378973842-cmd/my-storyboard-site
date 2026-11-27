@@ -7,6 +7,7 @@ import {
   formatAnchorLedgerMarkdown,
   reconcileRealCanvasAnchors,
   resolveNodeImageForVision,
+  validateSaveAssetNode,
   runtimeInspectionTools,
 } from './mediaInspector.js';
 import { markReplacedNodeDeprecated, resolveLanePosition } from '../core/canvasLayout.js';
@@ -32,6 +33,7 @@ import {
 } from '../../../services/canvasReplicaAgentBridge.js';
 import { agentPlaybooks, allCanvasAITools, canvasSkillRegistry } from '../tools/skillRegistry.js';
 import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
+import { groundedSearch } from '../core/groundedSearch.js';
 import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
 import multer from 'multer';
 import JSZip from 'jszip';
@@ -44,7 +46,7 @@ import { canvasAgentStagePrefix } from '../core/stageLedger.js';
 import { completeTaskStep, ensureTask, listTaskArtifacts, nextActionForStep, readTaskArtifact, readTaskArtifactSlice, readTaskState, reopenTaskStep, restoreTaskStateFromBackup, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskStep } from './taskLedger.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
 import { deriveStoryboardFromDraft } from '../core/storyboardDerive.js';
-import { getAssetLibrary } from '../../../services/assetLibraryStore.js';
+import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
 import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/assetImport.js';
 import { canvasIndexContext, selectionContext, type CompactCanvasNode } from '../core/canvasSelection.js';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from '../core/knowledgeContext.js';
@@ -2530,7 +2532,7 @@ export function registerCanvasAgentRoutes(
     const MAX_TURN_TOOL_CALLS = 5;
     const READ_ONLY_TOOL_NAMES = new Set([
       'read_task_artifact', 'read_skill_file', 'load_skill', 'get_node_details', 'view_image',
-      'view_video', 'frame_grid', 'search_canvas_nodes', 'recall_memory',
+      'view_video', 'frame_grid', 'search_canvas_nodes', 'recall_memory', 'grounded_search',
       'confirm_character_anchor', 'complete_task_step', 'set_next_action', 'start_production_task',
     ]);
     let usedToolCalls = 0;
@@ -3158,6 +3160,38 @@ export function registerCanvasAgentRoutes(
         const args = safeArgs(call);
         const name = call.function.name;
         const visionStartIndex = visionInputs.length;
+        if (name === 'save_asset') {
+          const assetType = String(args.assetType || 'other');
+          if (!['character', 'scene', 'prop', 'style', 'audio', 'other'].includes(assetType)) {
+            throw new Error(`save_asset 的 assetType 不合法：${assetType}`);
+          }
+          const rawNodeId = String(args.nodeId || args.node_key || '').trim();
+          const nodeId = turnIdMap[rawNodeId] || rawNodeId;
+          const node = readCanvasNodes().find((item) => String(item.id || '') === nodeId) as Record<string, unknown> | undefined;
+          const url = validateSaveAssetNode(node);
+          const library = getAssetLibrary({ userId: req.authUser?.id || '' });
+          const categoryId = String(library.categories[0]?.id || '');
+          if (!categoryId) throw new Error('素材库还没有可用分类，请先在素材库中新建分类。');
+          const name = String(args.name || node?.title || node?.name || '画布素材').trim();
+          let item: { id: string; name: string; url: string };
+          if (/^\/uploads\//i.test(url)) {
+            item = (await addAssetItem({ category_id: categoryId, url, name }, { userId: req.authUser?.id || '' })).item;
+          } else {
+            const response = await fetch(url);
+            if (!response.ok) throw new Error(`save_asset 读取媒体失败：HTTP ${response.status}`);
+            const buffer = Buffer.from(await response.arrayBuffer());
+            item = (await addAssetItemFromBuffer({
+              category_id: categoryId,
+              buffer,
+              filename: `${name || 'asset'}.${String(response.headers.get('content-type') || '').includes('png') ? 'png' : 'jpg'}`,
+              mime: response.headers.get('content-type') || 'image/jpeg',
+            }, { userId: req.authUser?.id || '' })).item;
+          }
+          return { content: JSON.stringify({ ok: true, assetId: item.id, name: item.name, assetType, url: item.url }) };
+        }
+        if (name === 'grounded_search') {
+          return { content: JSON.stringify(await groundedSearch(args)) };
+        }
         if (name === 'load_skill') {
           const skill = runtimePlaybooks.find((item) => item.id === String(args.name || ''));
           const customText = skill?.id.startsWith('custom-') ? readCustomSkillText(process.cwd(), skill.id) : '';
@@ -3360,7 +3394,7 @@ export function registerCanvasAgentRoutes(
             value: String(memory.value || ''),
           }))
           : [];
-        const content = executeInspectionTool(call as unknown as ToolCall, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory, { root: process.cwd(), taskSummary: taskForTurn ? taskStatePrompt(taskForTurn).slice(0, 4000) : '' });
+        const content = await executeInspectionTool(call as unknown as ToolCall, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory, { root: process.cwd(), taskSummary: taskForTurn ? taskStatePrompt(taskForTurn).slice(0, 4000) : '' });
         return {
           content,
           visionAdded: visionInputs.length > beforeVision,
@@ -3665,7 +3699,7 @@ export function registerCanvasAgentRoutes(
                 const allMemory = db && conversation
                   ? (listAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60) as Array<Record<string, unknown>>).map((m) => ({ kind: String(m.kind || ''), key: String(m.key || ''), value: String(m.value || '') }))
                   : [];
-                content = executeInspectionTool(call, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory, { root: process.cwd(), taskSummary: taskForTurn ? taskStatePrompt(taskForTurn).slice(0, 4000) : '' });
+                content = await executeInspectionTool(call, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory, { root: process.cwd(), taskSummary: taskForTurn ? taskStatePrompt(taskForTurn).slice(0, 4000) : '' });
                 const log = { id: `inspect-${Date.now()}`, name: call.function.name, label: `画布感知：${call.function.name}`, state: 'done' as const };
                 persistedToolLogs.push(log);
                 sendEvent(res, { type: 'tool', log });
@@ -3918,7 +3952,7 @@ export function registerCanvasAgentRoutes(
           imagesBefore: visionInputs.length,
           messageChars: JSON.stringify(messages).length,
         });
-        const toolResults = probeCalls.map((call) => {
+        const toolResults = await Promise.all(probeCalls.map(async (call) => {
           const args = safeArgs(call);
           try {
             if (call.function.name === 'load_skill') {
@@ -3966,7 +4000,7 @@ export function registerCanvasAgentRoutes(
               const allMemory = db && conversation
                 ? (listAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60) as Array<Record<string, unknown>>).map((m) => ({ kind: String(m.kind || ''), key: String(m.key || ''), value: String(m.value || '') }))
                 : [];
-              const content = executeInspectionTool(call, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory, { root: process.cwd(), taskSummary: taskForTurn ? taskStatePrompt(taskForTurn).slice(0, 4000) : '' });
+              const content = await executeInspectionTool(call, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory, { root: process.cwd(), taskSummary: taskForTurn ? taskStatePrompt(taskForTurn).slice(0, 4000) : '' });
               const log = { id: `inspect-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: call.function.name, label: `画布感知：${call.function.name}`, state: 'done' as const };
               persistedToolLogs.push(log);
               sendEvent(res, { type: 'tool', log });
@@ -4007,7 +4041,7 @@ export function registerCanvasAgentRoutes(
               content: JSON.stringify({ status: 'error', error: message }),
             };
           }
-        });
+        }));
         const assistantToolMessage = {
           role: 'assistant',
           content: extractTextLlmMessageContent(model, first),
