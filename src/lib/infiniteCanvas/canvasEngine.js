@@ -4523,6 +4523,7 @@ function syncPortHitForScale(){
 function applyViewport(){
     if(!world) return;
     world.style.transform = `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`;
+    canvasRoot?.classList.toggle('is-zoom-far', (viewport.scale || 1) < 0.35);
     syncPortHitForScale();
     if(selectionHullPortFromMarquee && selected.size >= 2) syncSelectionHullPort();
     if(minimapState) updateMinimapViewport();
@@ -42341,6 +42342,15 @@ function focusCanvasNodeById(nodeId){
     });
     setStatus(langIsEn() ? 'Located node on canvas' : '已定位到画布节点');
 }
+
+/** Agent 面板 → 画布定位；节点不存在时静默忽略。 */
+export function locateCanvasNode(nodeId){
+    const id = String(nodeId || '').trim();
+    if(!id || !canvas || !board || !nodesEl) return false;
+    if(!nodes.some(n => n.id === id)) return false;
+    focusCanvasNodeById(id);
+    return true;
+}
 /** Pin / 搜索 / 收藏共用：缩放到 0.4 并居中的视口目标 */
 function viewportTargetForCanvasLocate(nodeId){
     if(!board || !nodeId) return null;
@@ -43162,6 +43172,21 @@ function duplicateNodeSet(sourceNodes, dx = 0, dy = 0){
     });
     if(newConnections.length) connections.push(...newConnections);
     return { copies, idMap };
+}
+/** Ctrl/Cmd+D：原地复制选中集合，向右下偏移 32px 并选中新副本。 */
+function duplicateSelectedNodesByOffset(dx = 32, dy = 32){
+    if(!canvas || !selected.size) return false;
+    const roots = [...selected].map(id => nodes.find(n => n.id === id)).filter(Boolean);
+    if(!roots.length) return false;
+    const { copies } = duplicateNodeSet(expandWithGroupMembers(roots), dx, dy);
+    if(!copies.length) return false;
+    selected.clear();
+    copies.forEach(n => selected.add(n.id));
+    render();
+    refreshSelectionVisuals();
+    scheduleSave();
+    setStatus(langIsEn() ? 'Duplicated selection' : '已复制选中节点');
+    return true;
 }
 function collectDragChildren(dragTarget){
     const collected = new Map();
@@ -44360,8 +44385,8 @@ function linksGeometryStale(){
 function pruneOrphanLinkDom(){
     if(!linksEl || !linkControlsEl) return;
     const ids = new Set(connections.map(c => c.id));
-    linksEl.querySelectorAll('path[data-connection-id]').forEach(path => {
-        if(!ids.has(path.dataset.connectionId)) path.remove();
+    linksEl.querySelectorAll('path[data-connection-id], text.link-semantic-label[data-connection-id]').forEach(node => {
+        if(!ids.has(node.dataset.connectionId)) node.remove();
     });
     linkControlsEl.querySelectorAll('.link-delete[data-connection-id]').forEach(btn => {
         if(!ids.has(btn.dataset.connectionId)){
@@ -44489,6 +44514,7 @@ function ensureConnectionLinkDom(c){
         }
         btn.classList.toggle('hover', hoveredConnectionId === c.id);
     }
+    syncLinkSemanticLabelDom(c, fromNode, toNode, a, b);
 }
 /** 已接线节点常亮端口圆点，避免线接到「看不见的点」上像断开 */
 function syncWiredPortVisibility(){
@@ -44547,6 +44573,42 @@ function scheduleLinkGeometryRefresh(onlyNodeIds=null){
         linkGeomQueued = false;
     });
 }
+function linkSemanticLabel(connection, fromNode, toNode){
+    if(!fromNode || !toNode || !['video','generator'].includes(String(toNode.type || ''))) return '';
+    const referenceTypes = new Set(['image','generator','rh','msgen','output','frameStack','imageBatch']);
+    if(!referenceTypes.has(String(fromNode.type || ''))) return '';
+    const incoming = connections.filter(c => c.to === toNode.id && referenceTypes.has(String(nodes.find(n => n.id === c.from)?.type || '')));
+    const index = incoming.findIndex(c => c.id === connection.id);
+    if(index < 0) return '';
+    if(toNode.type === 'video' && toNode.useFrameRoles && index < 2){
+        return index === 0 ? (langIsEn() ? 'First frame' : '首帧') : (langIsEn() ? 'Last frame' : '尾帧');
+    }
+    const order = referenceConnectionOrder(toNode.id, fromNode.id, connections, nodes);
+    return order > 0 ? `参考${order}` : '参考';
+}
+function linkSemanticLabelEl(connection, fromNode, toNode, a, b){
+    const label = linkSemanticLabel(connection, fromNode, toNode);
+    if(!label || !linksEl) return null;
+    const point = cubicPoint(a, b, 0.5);
+    const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+    text.setAttribute('class', 'link-semantic-label');
+    text.setAttribute('x', String(point.x));
+    text.setAttribute('y', String(point.y - 8));
+    text.setAttribute('text-anchor', 'middle');
+    text.setAttribute('dominant-baseline', 'middle');
+    text.dataset.connectionId = connection.id;
+    text.textContent = label;
+    return text;
+}
+function syncLinkSemanticLabelDom(connection, fromNode, toNode, a, b){
+    if(!linksEl) return;
+    const selector = `text.link-semantic-label[data-connection-id="${CSS.escape(String(connection.id || ''))}"]`;
+    const existing = linksEl.querySelector(selector);
+    const next = linkSemanticLabelEl(connection, fromNode, toNode, a, b);
+    if(existing && !next) existing.remove();
+    else if(existing && next) existing.replaceWith(next);
+    else if(next) linksEl.appendChild(next);
+}
 function renderLinks(){
     ensureLiveCanvasDom();
     if(!linksEl || !linkControlsEl) return;
@@ -44570,6 +44632,7 @@ function renderLinks(){
         syncLinkEnergyOverlay(c.id, d, cls.includes('link-flowing'));
         const btn = linkDeleteButton(c, a, b);
         linkControlsEl.appendChild(btn);
+        syncLinkSemanticLabelDom(c, fromNode, toNode, a, b);
         linksEl.appendChild(linkHitEl(a.x, a.y, b.x, b.y, c.id));
     });
     syncWiredPortVisibility();
@@ -45770,6 +45833,45 @@ on(window, 'keydown', e => {
         e.preventDefault();
         if(selected.size >= 2) groupSelectedFromToolbar();
         else groupSelectedImages();
+    }
+    if((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'a') {
+        if(isEditableTarget(document.activeElement)) return;
+        e.preventDefault();
+        selected.clear();
+        nodes.forEach(node => selected.add(node.id));
+        refreshSelectionVisuals();
+    }
+    if((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'd') {
+        if(isEditableTarget(document.activeElement)) return;
+        e.preventDefault();
+        duplicateSelectedNodesByOffset(32, 32);
+    }
+    if((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === '0' || e.code === 'Digit0')) {
+        if(isEditableTarget(document.activeElement)) return;
+        e.preventDefault();
+        fitCanvasViewportAll();
+    }
+    if((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === '1' || e.code === 'Digit1')) {
+        if(isEditableTarget(document.activeElement)) return;
+        e.preventDefault();
+        resetCanvasViewportZoom();
+    }
+    if(!e.ctrlKey && !e.metaKey && !e.altKey && ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)
+        && selected.size && !isEditableTarget(document.activeElement)
+        && !outputLightbox?.classList.contains('open')) {
+        e.preventDefault();
+        const step = e.shiftKey ? 24 : 8;
+        const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+        const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+        if(dx || dy){
+            pushUndo();
+            getSelectedLayoutNodes().forEach(node => {
+                node.x = Number(node.x || 0) + dx;
+                node.y = Number(node.y || 0) + dy;
+            });
+            render();
+            scheduleSave();
+        }
     }
     // Ctrl/Cmd+B：禁用/恢复选中节点。与 Ctrl+G 一致——焦点在 gen-dock 提示词框时也要生效
     // （旧逻辑遇到 TEXTAREA 直接 return，Gen Console 下几乎永远失效）

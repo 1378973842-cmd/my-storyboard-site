@@ -6,11 +6,13 @@ export function AskCardView({
   answer,
   nodeLabels,
   onSubmit,
+  onLocateNode,
 }: {
   card: AskCard;
   answer?: AskAnswer;
   nodeLabels?: Record<string, string>;
   onSubmit: (answer: AskAnswer) => void;
+  onLocateNode?: (nodeId: string) => void;
 }) {
   const [picked, setPicked] = useState<string[]>([]);
   const [draft, setDraft] = useState('');
@@ -33,7 +35,19 @@ export function AskCardView({
       {card.context ? <p className="canvas-agent-ask-context">{card.context}</p> : null}
       {card.node_keys?.length ? (
         <p className="canvas-agent-ask-nodes" title={card.node_keys.join(' ')}>
-          {card.node_keys.map((id) => nodeLabels?.[id] || id).join('、')}
+          {card.node_keys.map((id) => (
+            <button
+              key={id}
+              type="button"
+              className="canvas-agent-ask-node"
+              onClick={(event) => {
+                event.stopPropagation();
+                onLocateNode?.(id);
+              }}
+            >
+              {nodeLabels?.[id] || id}
+            </button>
+          ))}
         </p>
       ) : null}
       {locked ? (

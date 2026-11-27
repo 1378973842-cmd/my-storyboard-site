@@ -24,6 +24,7 @@ export function ProposalPreviewCard({
   canRollback = false,
   rollbackConfirm = false,
   onRollback,
+  onLocateNode,
 }: {
   proposal: ActionProposal;
   onApply: (proposal: ActionProposal) => void;
@@ -37,6 +38,7 @@ export function ProposalPreviewCard({
   canRollback?: boolean;
   rollbackConfirm?: boolean;
   onRollback?: () => void;
+  onLocateNode?: (nodeId: string) => void;
 }) {
   // 只剩运行的提案由审批卡放行，这里的应用按钮挡不过运行闸，不出按钮。
   const runOnly = proposal.actions.length > 0 && proposal.actions.every((action) => action.type === 'execute_node_skill');
@@ -95,8 +97,20 @@ export function ProposalPreviewCard({
           <div className="canvas-agent-proposal-actions">
             {proposal.actions.slice(0, 6).map((action, index) => {
               const reason = actionReasonText(action);
+              const actionNodeId = String(
+                (action as { nodeId?: unknown; sourceNodeId?: unknown; targetNodeId?: unknown }).nodeId
+                || (action as { targetNodeId?: unknown }).targetNodeId
+                || (action as { sourceNodeId?: unknown }).sourceNodeId
+                || '',
+              );
               return (
-                <div key={`${action.type}-${index}`} className="canvas-agent-proposal-action">
+                <div
+                  key={`${action.type}-${index}`}
+                  className={`canvas-agent-proposal-action${actionNodeId && onLocateNode ? ' is-locatable' : ''}`}
+                  onClick={actionNodeId && onLocateNode
+                    ? (event) => { event.stopPropagation(); onLocateNode(actionNodeId); }
+                    : undefined}
+                >
                   <ActionIcon action={action} />
                   <div className="canvas-agent-proposal-action-copy">
                     <span>{actionDisplayLabel(action, proposal.actions, (id) => nodeLabels?.[id] || id)}</span>

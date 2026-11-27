@@ -1512,6 +1512,23 @@
 .links { position:absolute; inset:0; width:6000px; height:4000px; overflow:visible; pointer-events:none; z-index:1; }
 .links.is-dragging-link { z-index:1; }
 .link { stroke:var(--faint); stroke-width:2.5; fill:none; opacity:.82; pointer-events:none; stroke-linecap:round; stroke-linejoin:round; }
+/* 只读语义标签：标识首帧/尾帧/参考顺序，不参与连线 hover 或剪刀命中 */
+.link-semantic-label {
+  fill:rgba(229,226,225,.82);
+  font-family:"Manrope", "Noto Sans SC", sans-serif;
+  font-size:10px;
+  font-weight:700;
+  letter-spacing:.04em;
+  paint-order:stroke;
+  stroke:rgba(14,14,14,.72);
+  stroke-width:2.4px;
+  pointer-events:none;
+  user-select:none;
+}
+.infinite-canvas-root:not(.theme-dark) .link-semantic-label {
+  fill:rgba(71,85,105,.86);
+  stroke:rgba(248,250,252,.86);
+}
 .link-inactive { opacity:.42; stroke:rgba(126,34,206,.38); }
 .infinite-canvas-root.theme-dark .link { stroke:var(--link, rgba(141,205,255,.45)); opacity:.78; filter:drop-shadow(0 0 3px rgba(141,205,255,.16)); }
 .infinite-canvas-root.theme-dark .link-inactive { stroke:rgba(168,85,247,.46); opacity:.46; }
@@ -2253,6 +2270,29 @@
 .node-stop-btn:hover { color:var(--strong); }
 .infinite-canvas-root.theme-dark .node-stop-btn { border:none; outline:0.5px solid rgba(255,255,255,.14); background:rgba(255,255,255,.04); }
 .node-body { padding:12px; scrollbar-width:thin; }
+/* 远缩略鸟瞰：保留封面/状态，收起表单和次要操作，优先保证几十上百节点的可读性 */
+.infinite-canvas-root.is-zoom-far .node .node-head { height:36px; flex-basis:36px; padding:0 10px; }
+.infinite-canvas-root.is-zoom-far .node .node-title { font-size:13px; letter-spacing:.08em; }
+.infinite-canvas-root.is-zoom-far .node .node-body input,
+.infinite-canvas-root.is-zoom-far .node .node-body select,
+.infinite-canvas-root.is-zoom-far .node .node-body textarea,
+.infinite-canvas-root.is-zoom-far .node .node-body .gen-settings,
+.infinite-canvas-root.is-zoom-far .node .node-body .gen-dock-advanced,
+.infinite-canvas-root.is-zoom-far .node .node-body .gen-dock-refs,
+.infinite-canvas-root.is-zoom-far .node .node-body .gen-run-row,
+.infinite-canvas-root.is-zoom-far .node .node-body .gen-stage-thumbs,
+.infinite-canvas-root.is-zoom-far .node .node-body .gen-stage-nav,
+.infinite-canvas-root.is-zoom-far .node .node-body .gen-stage-tile-actions,
+.infinite-canvas-root.is-zoom-far .node .node-body .input-item,
+.infinite-canvas-root.is-zoom-far .node .node-body .llm-chat-log,
+.infinite-canvas-root.is-zoom-far .node .node-body .llm-pane-resizer,
+.infinite-canvas-root.is-zoom-far .node .node-body .slots-loop-copy-btn,
+.infinite-canvas-root.is-zoom-far .node .node-body .slots-loop-copy-full-btn {
+  display:none !important;
+}
+.infinite-canvas-root.is-zoom-far .node .node-body { padding:6px; }
+.infinite-canvas-root.is-zoom-far .node .node-run-status { font-size:10px; }
+.infinite-canvas-root.is-zoom-far .node .node-run-status .dot { width:6px; height:6px; }
 .node-body::-webkit-scrollbar,
 .llm-chat-log::-webkit-scrollbar,
 .llm-output::-webkit-scrollbar,

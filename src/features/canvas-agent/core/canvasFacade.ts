@@ -4,6 +4,7 @@ import {
   executeCanvasAgentNodeSkill,
   flattenCanvasAgentParameters,
   getCanvasAgentSnapshot,
+  locateCanvasNode as locateCanvasNodeInternal,
   discardCanvasAgentOutputHost,
   flushCanvasAgentSave,
   canvasAgentBatchTimeoutMs,
@@ -96,6 +97,11 @@ function withResolvedPositions(actions: CanvasAction[], snapshot: CanvasSnapshot
 
 export function getCanvasSnapshot(): CanvasSnapshot {
   return getCanvasAgentSnapshot() as CanvasSnapshot;
+}
+
+/** Agent 卡片定位到画布节点；不存在时由引擎静默返回 false。 */
+export function locateCanvasNode(nodeId: string): boolean {
+  return locateCanvasNodeInternal(String(nodeId || ''));
 }
 
 /** 卡片上给用户看的节点名。id 对用户没意义，只在节点找不到时兜底。 */

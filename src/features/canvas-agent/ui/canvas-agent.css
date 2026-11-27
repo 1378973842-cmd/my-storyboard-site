@@ -591,6 +591,14 @@ html.canvas-image-edit-open .canvas-agent-layer {
   font-size: 11px;
 }
 
+.canvas-agent-proposal-action.is-locatable {
+  cursor: pointer;
+}
+
+.canvas-agent-proposal-action.is-locatable:hover {
+  color: #ffb866;
+}
+
 .canvas-agent-proposal-action svg {
   width: 12px;
   height: 12px;
@@ -1359,6 +1367,20 @@ html.canvas-image-edit-open .canvas-agent-layer {
   font-size: 13px;
 }
 
+.canvas-agent-ask-node {
+  margin: 0 4px 0 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.canvas-agent-ask-node:hover {
+  color: #ffb866;
+}
+
 .canvas-agent-ask-state {
   flex: none;
   margin: 8px 0 0;
@@ -1739,8 +1761,16 @@ details.canvas-agent-turn-label > .canvas-agent-md {
   align-items: center;
   gap: 7px;
   padding: 4px 9px 4px 4px;
+  border: 0;
   border-radius: 12px;
   background: #131313;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.canvas-agent-user-ref:hover {
+  background: #201d1b;
 }
 
 .canvas-agent-user-ref-thumb {

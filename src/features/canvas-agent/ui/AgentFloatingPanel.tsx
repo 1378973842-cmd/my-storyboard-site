@@ -45,7 +45,7 @@ import {
   X,
 } from 'lucide-react';
 import { isInfiniteCanvasEditorOpen, flushCanvasAgentSave, withCanvasAgentNode, applyServerCanvasMutation, setHideDeprecatedNodes } from '../../../lib/infiniteCanvas/canvasEngine.js';
-import { CANVAS_GENERATOR_TYPES, batchApplyChanges, getCanvasSnapshot, nodeLabelsFor } from '../core/canvasFacade';
+import { CANVAS_GENERATOR_TYPES, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
 import { referenceClampLabels, mentionTitleToStore, referenceCapsuleLabel } from '../core/referencePrompt';
 import { approveRunCard, parseAskAnswer, parseAskAnswers } from '../core/askCard';
@@ -537,7 +537,7 @@ function useCanvasEditorVisible(active: boolean): boolean {
   return visible;
 }
 
-function UserMessageBody({ content, skillLabel }: { content: string; skillLabel?: string }) {
+function UserMessageBody({ content, skillLabel, onLocateNode }: { content: string; skillLabel?: string; onLocateNode?: (nodeId: string) => void }) {
   const snapshot = getCanvasSnapshot();
   const nodes = new Map(snapshot.nodes.map((node) => [node.id, node]));
   const models = new Map(
@@ -583,10 +583,18 @@ function UserMessageBody({ content, skillLabel }: { content: string; skillLabel?
           const named = node ? mentionLook(node) : null;
           const src = named?.media === 'image' ? (named.thumb || named.preview || '') : '';
           return (
-            <span className="canvas-agent-user-ref" key={`${piece.id}-${index}`}>
+            <button
+              type="button"
+              className="canvas-agent-user-ref"
+              key={`${piece.id}-${index}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                onLocateNode?.(piece.id);
+              }}
+            >
               {src ? <img className="canvas-agent-user-ref-thumb" src={src} alt="" /> : null}
               <span className="canvas-agent-user-ref-label">{refLabel(piece, index)}</span>
-            </span>
+            </button>
           );
         })}
       </span>
@@ -2035,6 +2043,10 @@ export function AgentFloatingPanel({
     setMenu('');
   }, []);
 
+  const locateNodeOnCanvas = useCallback((nodeId: string) => {
+    if (nodeId) locateCanvasNode(nodeId);
+  }, []);
+
   const stopStreaming = useCallback(() => {
     const wasStreaming = Boolean(abortRef.current);
     abortRef.current?.abort();
@@ -2603,7 +2615,7 @@ export function AgentFloatingPanel({
                     </ThinkingFold>
                   ) : null}
                   {message.role === 'user' ? (
-                    <p>{message.content ? <UserMessageBody content={message.content} skillLabel={message.skillLabel} /> : null}</p>
+                    <p>{message.content ? <UserMessageBody content={message.content} skillLabel={message.skillLabel} onLocateNode={locateNodeOnCanvas} /> : null}</p>
                   ) : message.content ? (
                     <AssistantMarkdown text={replaceNodeTokens(message.content, getCanvasSnapshot().nodes)} />
                   ) : (
@@ -2763,11 +2775,13 @@ export function AgentFloatingPanel({
                       onToggle={() => setProposalOpen((current) => ({ ...current, [proposal.id]: !open }))}
                       onApply={applyProposal}
                       onDiscard={discardProposal}
+                      onLocateNode={locateNodeOnCanvas}
                     />
                     {localRunCards[proposal.id] && proposal.status === 'pending' ? (
                       <AskCardView
                         card={localRunCards[proposal.id]}
                         nodeLabels={nodeLabelsFor(localRunCards[proposal.id].node_keys || [])}
+                        onLocateNode={locateNodeOnCanvas}
                         onSubmit={(answer) => answerLocalRun(proposal.id, answer.selected[0] === '批准')}
                       />
                     ) : null}
@@ -2962,6 +2976,7 @@ export function AgentFloatingPanel({
                       key={card.id}
                       card={card}
                       nodeLabels={nodeLabelsFor(card.node_keys || [])}
+                      onLocateNode={locateNodeOnCanvas}
                       onSubmit={(answer) => {
                         if (pendingAskMessage) submitAsk(pendingAskMessage.id, answer);
                       }}
@@ -3020,6 +3035,13 @@ export function AgentFloatingPanel({
                     spellCheck={false}
                     data-placeholder="开始你的创作，或者 @ 引用工作流/节点/资源"
                     suppressContentEditableWarning
+                    onClick={(event) => {
+                      const pill = (event.target as HTMLElement).closest?.('.canvas-agent-mention-pill[data-mention-kind="node"]') as HTMLElement | null;
+                      if (!pill) return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      locateNodeOnCanvas(pill.dataset.mentionId || '');
+                    }}
                     onInput={syncComposer}
                     onScroll={() => {
                       document.querySelectorAll('.canvas-agent-mention-preview.is-open').forEach((node) => {
