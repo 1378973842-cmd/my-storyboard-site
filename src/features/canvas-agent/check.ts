@@ -475,6 +475,7 @@ assert.equal(replayedDuplicateText.filter((message) => message.role === 'tool').
 const orphanOnly = sanitizeTurnToolMessages([{ role: 'tool', tool_call_id: 'x', content: 'x' }]);
 assert.deepEqual(orphanOnly, []);
 assert.equal(isTurnToolMessagesPaired(orphanOnly), true);
+assert.match(JSON.stringify(runtimeInspectionTools.find((tool) => tool.function.name === 'view_image')), /"crop"/);
 assert.deepEqual(validateImageCrop([0.1, 0.2, 0.9, 0.8]), [0.1, 0.2, 0.9, 0.8]);
 assert.equal(validateImageCrop(undefined), null);
 assert.throws(() => validateImageCrop([0.9, 0.2, 0.5, 0.8]), /坐标不合法/);

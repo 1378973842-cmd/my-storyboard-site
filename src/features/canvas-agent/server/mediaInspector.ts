@@ -210,6 +210,11 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
         properties: {
           nodeIds: { type: 'array', items: { type: 'string' } },
           detail: { type: 'string', enum: ['normal', 'high'] },
+          crop: {
+            type: 'array',
+            items: { type: 'number' },
+            description: '可选归一化局部放大框 [x0, y0, x1, y1]（0..1），用于放大核验脸部、手部或文字细节。',
+          },
         },
         required: ['nodeIds'],
       },
