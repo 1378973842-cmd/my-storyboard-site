@@ -45543,10 +45543,29 @@ function setNodePortsOpen(el, open){
     if(!el.classList.contains('ports-open')) return;
     el.classList.remove('ports-open');
 }
-const EMPTY_GUIDE_PROMPTS = {
-    combat: '用「特效打斗短片」做一支 15 秒的霓虹雨夜巷战短片：两名角色近身对打，镜头跟随拳脚，加入能量冲击与慢动作收尾。先给我分镜和生成计划，不要直接批量运行。',
-    group: '用「群像角色集结」做一张 6 人英雄群像海报：不同职业与性格，统一世界观和光影，角色错落站位，预留标题区。先出角色设定与构图方案。',
-};
+function createNodeFromEmptyGuide(action){
+    const point = typeof defaultPoint === 'function' ? defaultPoint(0, 0) : {x:0, y:0};
+    let node = null;
+    if(action === 'script') node = addPromptNode(point);
+    else if(action === 'image') node = addGeneratorNode(point);
+    else if(action === 'video') node = addVideoNode(point);
+    if(!node) return;
+    selected.clear();
+    if(node.id) selected.add(node.id);
+    refreshSelectionVisuals();
+    scheduleSave();
+    syncCanvasEmptyGuide();
+}
+function openAgentPanelFromEmptyGuide(){
+    if(typeof window === 'undefined') return;
+    window.dispatchEvent(new CustomEvent('canvas-agent:open-panel'));
+    const toggle = document.querySelector('.canvas-agent-toggle');
+    if(toggle instanceof HTMLElement) toggle.click();
+    window.setTimeout(() => {
+        const input = document.querySelector('.canvas-agent-composer-input');
+        if(input instanceof HTMLElement) input.focus();
+    }, 120);
+}
 function syncCanvasEmptyGuide(){
     const guide = typeof document !== 'undefined' ? document.getElementById('canvasEmptyGuide') : null;
     if(!guide) return;
@@ -45560,19 +45579,13 @@ function wireCanvasEmptyGuide(){
         btn.addEventListener('click', e => {
             e.preventDefault();
             e.stopPropagation();
+            if(guide.hidden) return;
             const action = String(btn.getAttribute('data-empty-guide-action') || '');
-            if(action === 'script'){
-                window.dispatchEvent(new CustomEvent('canvas-agent:open-script-upload'));
+            if(action === 'agent'){
+                openAgentPanelFromEmptyGuide();
                 return;
             }
-            const prompt = EMPTY_GUIDE_PROMPTS[action];
-            if(!prompt) return;
-            window.dispatchEvent(new CustomEvent('canvas-agent:try-guide', {
-                detail: {
-                    skillId: action === 'combat' ? 'canvas-combat-fx' : 'seedance-group-character-reveal',
-                    prompt,
-                },
-            }));
+            createNodeFromEmptyGuide(action);
         });
     });
     refreshIcons(guide);
@@ -45788,7 +45801,15 @@ on(board, 'mouseleave', () => {
     clearAllPortMagnet();
     if(genRefPick) clearGenRefPickHover();
 });
-board.ondblclick = null;
+board.ondblclick = e => {
+    if(!canvas || isImageEditOpen()) return;
+    if(isEditableTarget(e.target)) return;
+    if(e.target.closest?.('.node, .canvas-empty-guide, .minimap, .create-menu, #createMenu, #linkCreateMenu, #nodeInputMenu, #nodeOutputMenu, #imageNodeMenu, #selectionMenu, .selection-action-bar-host, .selection-group-type-menu, .image-action-bar-host, .frame-group-action-bar-host, .image-batch-action-bar-host, .image-gen-dock-host, .gen-dock, .link-controls, .link-delete')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    lastBoardInteractionAt = Date.now();
+    openCreateMenu(e.clientX, e.clientY);
+};
 on(board, 'contextmenu', e => {
     if(!canvas) return;
     closeSelectionMenu();

@@ -729,26 +729,27 @@ export const InfiniteCanvasShell = memo(function InfiniteCanvasShell({
       
               <div id="board" className="board editor-only">
                   <div id="canvasEmptyGuide" className="canvas-empty-guide" hidden>
-                      <div className="canvas-empty-guide-head">
-                          <span className="canvas-empty-guide-kicker">INFINITE CANVAS</span>
-                          <h2>从一个方向开始</h2>
-                          <p>拖入图片，或让 Agent 先帮你搭第一版。</p>
-                      </div>
+                      <p className="canvas-empty-guide-tip">
+                          <span>双击画布</span>
+                          <i data-lucide="mouse-pointer-2" aria-hidden="true" />
+                          <span>创建节点</span>
+                      </p>
                       <div className="canvas-empty-guide-grid">
-                          <button type="button" className="canvas-empty-guide-card" data-empty-guide-action="combat">
-                              <span className="canvas-empty-guide-icon" aria-hidden="true"><i data-lucide="swords" /></span>
-                              <strong>特效打斗短片</strong>
-                              <small>15 秒高能对打 · 自动拆分镜</small>
+                          <button type="button" className="canvas-empty-guide-card" data-empty-guide-action="script" aria-label="撰写原创剧本">
+                              <i data-lucide="scroll-text" aria-hidden="true" />
+                              <span>撰写原创剧本</span>
                           </button>
-                          <button type="button" className="canvas-empty-guide-card" data-empty-guide-action="group">
-                              <span className="canvas-empty-guide-icon" aria-hidden="true"><i data-lucide="users" /></span>
-                              <strong>群像角色集结</strong>
-                              <small>多角色海报 · 统一世界观</small>
+                          <button type="button" className="canvas-empty-guide-card" data-empty-guide-action="image" aria-label="生成图片">
+                              <i data-lucide="image-plus" aria-hidden="true" />
+                              <span>生成图片</span>
                           </button>
-                          <button type="button" className="canvas-empty-guide-card" data-empty-guide-action="script">
-                              <span className="canvas-empty-guide-icon" aria-hidden="true"><i data-lucide="file-up" /></span>
-                              <strong>上传剧本拆镜</strong>
-                              <small>导入剧本 · 自动拆成镜头</small>
+                          <button type="button" className="canvas-empty-guide-card" data-empty-guide-action="video" aria-label="生成视频">
+                              <i data-lucide="video" aria-hidden="true" />
+                              <span>生成视频</span>
+                          </button>
+                          <button type="button" className="canvas-empty-guide-card" data-empty-guide-action="agent" aria-label="Agent 创作">
+                              <i data-lucide="sparkles" aria-hidden="true" />
+                              <span>Agent 创作</span>
                           </button>
                       </div>
                   </div>
