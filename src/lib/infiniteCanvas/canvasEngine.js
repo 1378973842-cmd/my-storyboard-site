@@ -43655,6 +43655,21 @@ function dragSnapGuidesFor(xSnap, ySnap, bounds, movingIds){
     if(ySnap) guides.push(...collectDragSnapAxisGuides(bounds, movingIds, 'y'));
     return guides;
 }
+function syncDragNodeDom(state){
+    if(!state?.node) return;
+    const el = nodesEl.querySelector(`.node[data-id="${state.node.id}"]`);
+    if(el){
+        el.style.left = `${state.node.x}px`;
+        el.style.top = `${state.node.y}px`;
+    }
+    (state.children || []).forEach(childDrag => {
+        const childEl = nodesEl.querySelector(`.node[data-id="${childDrag.node.id}"]`);
+        if(childEl){
+            childEl.style.left = `${childDrag.node.x}px`;
+            childEl.style.top = `${childDrag.node.y}px`;
+        }
+    });
+}
 function onNodeDrag(e){
     if(!dragNode) return;
     lastBoardInteractionAt = Date.now();
@@ -43667,6 +43682,8 @@ function onNodeDrag(e){
         childDrag.node.x = childDrag.ox + dx;
         childDrag.node.y = childDrag.oy + dy;
     });
+    // visualSnapRect reads getBoundingClientRect: commit this frame's raw position first.
+    syncDragNodeDom(dragNode);
     const movingIds = new Set([dragNode.node.id, ...(dragNode.children || []).map(c => c.node.id)]);
     const movingNodes = [dragNode.node, ...(dragNode.children || []).map(c => c.node)].filter(Boolean);
     let xSnap = null;
@@ -43685,18 +43702,8 @@ function onNodeDrag(e){
             }
         }
     }
-    const el = nodesEl.querySelector(`.node[data-id="${dragNode.node.id}"]`);
-    if(el){
-        el.style.left = `${dragNode.node.x}px`;
-        el.style.top = `${dragNode.node.y}px`;
-    }
-    (dragNode.children || []).forEach(childDrag => {
-        const childEl = nodesEl.querySelector(`.node[data-id="${childDrag.node.id}"]`);
-        if(childEl){
-            childEl.style.left = `${childDrag.node.x}px`;
-            childEl.style.top = `${childDrag.node.y}px`;
-        }
-    });
+    // Re-commit after snap correction before measuring guide extents.
+    syncDragNodeDom(dragNode);
     if(xSnap || ySnap){
         const snappedBounds = visualSnapBounds([...movingIds]);
         dragSnapGuides = dragSnapGuidesFor(xSnap, ySnap, snappedBounds, movingIds);
