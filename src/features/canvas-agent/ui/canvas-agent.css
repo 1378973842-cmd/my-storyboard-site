@@ -1779,6 +1779,11 @@ details.canvas-agent-turn-label > .canvas-agent-md {
   border-radius: 8px;
   object-fit: cover;
   background: #2a2928;
+  cursor: grab;
+}
+
+.canvas-agent-body img[draggable="true"] {
+  cursor: grab;
 }
 
 .canvas-agent-user-ref-label {

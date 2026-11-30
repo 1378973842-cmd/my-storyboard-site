@@ -8,6 +8,7 @@ import {
   useState,
   type MutableRefObject,
   type PointerEvent as ReactPointerEvent,
+  type DragEvent as ReactDragEvent,
   type SyntheticEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -537,6 +538,19 @@ function useCanvasEditorVisible(active: boolean): boolean {
   return visible;
 }
 
+function beginAgentImageDrag(event: ReactDragEvent<HTMLImageElement>, url: string, title: string) {
+  const imageUrl = String(url || '').trim();
+  if (!imageUrl) {
+    event.preventDefault();
+    return;
+  }
+  event.dataTransfer.setData('application/x-canvas-agent-image', JSON.stringify({
+    url: imageUrl,
+    title: String(title || '').trim(),
+  }));
+  event.dataTransfer.effectAllowed = 'copy';
+}
+
 function UserMessageBody({ content, skillLabel, onLocateNode }: { content: string; skillLabel?: string; onLocateNode?: (nodeId: string) => void }) {
   const snapshot = getCanvasSnapshot();
   const nodes = new Map(snapshot.nodes.map((node) => [node.id, node]));
@@ -592,7 +606,15 @@ function UserMessageBody({ content, skillLabel, onLocateNode }: { content: strin
                 onLocateNode?.(piece.id);
               }}
             >
-              {src ? <img className="canvas-agent-user-ref-thumb" src={src} alt="" /> : null}
+              {src ? (
+                <img
+                  className="canvas-agent-user-ref-thumb"
+                  src={src}
+                  alt=""
+                  draggable
+                  onDragStart={(event) => beginAgentImageDrag(event, src, refLabel(piece, index))}
+                />
+              ) : null}
               <span className="canvas-agent-user-ref-label">{refLabel(piece, index)}</span>
             </button>
           );
@@ -786,6 +808,9 @@ export function AgentFloatingPanel({
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const scriptInputRef = useRef<HTMLInputElement | null>(null);
   const [scriptUploading, setScriptUploading] = useState(false);
+  const [pendingAttachIds, setPendingAttachIds] = useState<string[]>([]);
+  const [pendingGuide, setPendingGuide] = useState<{ skillId: string; prompt: string } | null>(null);
+  const [pendingScriptPicker, setPendingScriptPicker] = useState(false);
   const composerRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
   const startedAt = useRef(0);
@@ -1929,6 +1954,91 @@ export function AgentFloatingPanel({
     setMentionQuery(null);
   }, []);
 
+  useEffect(() => {
+    const onAttach = (event: Event) => {
+      const detail = (event as CustomEvent<{ nodeIds?: unknown }>).detail;
+      const ids = Array.isArray(detail?.nodeIds)
+        ? [...new Set(detail.nodeIds.map((id) => String(id || '').trim()).filter(Boolean))]
+        : [];
+      if (!ids.length) return;
+      setMenu('');
+      setOpen(true);
+      setPendingAttachIds(ids);
+    };
+    const onTryGuide = (event: Event) => {
+      const detail = (event as CustomEvent<{ skillId?: unknown; prompt?: unknown }>).detail;
+      const skillId = String(detail?.skillId || '').trim();
+      const prompt = String(detail?.prompt || '').trim();
+      if (!skillId || !prompt) return;
+      setMenu('');
+      setOpen(true);
+      setPendingGuide({ skillId, prompt });
+    };
+    const onOpenScript = () => {
+      setMenu('');
+      setOpen(true);
+      if (scriptInputRef.current) {
+        scriptInputRef.current.click();
+        return;
+      }
+      setPendingScriptPicker(true);
+    };
+    window.addEventListener('canvas-agent:attach-nodes', onAttach);
+    window.addEventListener('canvas-agent:try-guide', onTryGuide);
+    window.addEventListener('canvas-agent:open-script-upload', onOpenScript);
+    return () => {
+      window.removeEventListener('canvas-agent:attach-nodes', onAttach);
+      window.removeEventListener('canvas-agent:try-guide', onTryGuide);
+      window.removeEventListener('canvas-agent:open-script-upload', onOpenScript);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open || !pendingAttachIds.length) return;
+    const snapshot = getCanvasSnapshot();
+    const byId = new Map(snapshot.nodes.map((node) => [node.id, node]));
+    pendingAttachIds.forEach((id) => {
+      const node = byId.get(id);
+      if (!node) return;
+      const look = mentionLook(node);
+      addMention({
+        kind: 'node',
+        id,
+        label: look.label,
+        ...(look.thumb ? { thumb: look.thumb } : {}),
+        ...(look.preview ? { preview: look.preview } : {}),
+        ...(look.media ? { media: look.media } : {}),
+      });
+    });
+    setPendingAttachIds([]);
+    requestAnimationFrame(() => composerRef.current?.focus());
+  }, [open, pendingAttachIds, addMention]);
+
+  useEffect(() => {
+    if (!pendingGuide) return;
+    if (!open) {
+      setOpen(true);
+      return;
+    }
+    setPlaybookId(pendingGuide.skillId);
+    setMenu('');
+    const root = composerRef.current;
+    if (!root) return;
+    replaceComposerText(root, pendingGuide.prompt);
+    setInput(pendingGuide.prompt);
+    setPendingGuide(null);
+    requestAnimationFrame(() => root.focus());
+  }, [open, pendingGuide]);
+
+  useEffect(() => {
+    if (!open || !pendingScriptPicker) return;
+    const timer = window.setTimeout(() => {
+      scriptInputRef.current?.click();
+      setPendingScriptPicker(false);
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [open, pendingScriptPicker]);
+
   const sendMessage = useCallback(() => {
     const text = composerRef.current ? composerPlainText(composerRef.current) : input.trim();
     void sendText(text, messages);
@@ -2475,7 +2585,11 @@ export function AgentFloatingPanel({
               ) : null}
             </header>
 
-            <div ref={bodyRef} className="canvas-agent-body" onScroll={() => {
+            <div ref={bodyRef} className="canvas-agent-body" onDragStart={(event) => {
+              const image = (event.target as HTMLElement).closest?.('img');
+              if (!image || event.dataTransfer.types.includes('application/x-canvas-agent-image')) return;
+              beginAgentImageDrag(event as unknown as ReactDragEvent<HTMLImageElement>, image.getAttribute('src') || '', image.getAttribute('alt') || '');
+            }} onScroll={() => {
               const el = bodyRef.current;
               if (!el) return;
               const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -3018,7 +3132,14 @@ export function AgentFloatingPanel({
                     ) : null}
                     {attachments.map((file) => (
                       <span className="canvas-agent-chip is-attachment" key={file.id}>
-                        {file.media === 'image' ? <img src={file.url} alt="" /> : <Film aria-hidden="true" />}
+                        {file.media === 'image' ? (
+                          <img
+                            src={file.url}
+                            alt=""
+                            draggable
+                            onDragStart={(event) => beginAgentImageDrag(event, file.url, file.name)}
+                          />
+                        ) : <Film aria-hidden="true" />}
                         {file.name}
                         <button type="button" aria-label={`移除 ${file.name}`} onClick={() => setAttachments((items) => items.filter((item) => item.id !== file.id))}><X aria-hidden="true" /></button>
                       </span>

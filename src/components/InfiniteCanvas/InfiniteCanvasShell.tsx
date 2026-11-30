@@ -728,6 +728,30 @@ export const InfiniteCanvasShell = memo(function InfiniteCanvasShell({
               </div>
       
               <div id="board" className="board editor-only">
+                  <div id="canvasEmptyGuide" className="canvas-empty-guide" hidden>
+                      <div className="canvas-empty-guide-head">
+                          <span className="canvas-empty-guide-kicker">INFINITE CANVAS</span>
+                          <h2>从一个方向开始</h2>
+                          <p>拖入图片，或让 Agent 先帮你搭第一版。</p>
+                      </div>
+                      <div className="canvas-empty-guide-grid">
+                          <button type="button" className="canvas-empty-guide-card" data-empty-guide-action="combat">
+                              <span className="canvas-empty-guide-icon" aria-hidden="true"><i data-lucide="swords" /></span>
+                              <strong>特效打斗短片</strong>
+                              <small>15 秒高能对打 · 自动拆分镜</small>
+                          </button>
+                          <button type="button" className="canvas-empty-guide-card" data-empty-guide-action="group">
+                              <span className="canvas-empty-guide-icon" aria-hidden="true"><i data-lucide="users" /></span>
+                              <strong>群像角色集结</strong>
+                              <small>多角色海报 · 统一世界观</small>
+                          </button>
+                          <button type="button" className="canvas-empty-guide-card" data-empty-guide-action="script">
+                              <span className="canvas-empty-guide-icon" aria-hidden="true"><i data-lucide="file-up" /></span>
+                              <strong>上传剧本拆镜</strong>
+                              <small>导入剧本 · 自动拆成镜头</small>
+                          </button>
+                      </div>
+                  </div>
                   <div id="dropOverlay" className="drop-overlay" data-i18n="canvas.dropImage">拖放图片到画布</div>
                   <div className="output-drag-hint editor-only" aria-live="polite">
                       <span data-i18n="canvas.outputDragHint">拖离节点后再松手，即可复制到画布</span>

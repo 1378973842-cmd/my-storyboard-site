@@ -8323,7 +8323,7 @@ function canStartBoardPanFromTarget(target){
     if(!board || !target) return false;
     if(isEditableTarget(target)) return false;
     if(target.closest?.(
-        '.node, .selection-box, #selectionBox, .minimap, .create-menu, #createMenu, #linkCreateMenu, #nodeInputMenu, #nodeOutputMenu, #imageNodeMenu, .link-delete, .link-hit, .link-controls, .image-gen-dock-host, .image-action-bar-host, .image-repaint-menu, .image-expand-host, .selection-action-bar-host, .selection-group-type-menu, .frame-group-action-bar-host, .frame-group-bg-menu, .image-batch-action-bar-host, .image-batch-bg-rail, .canvas-bg-rail, .canvas-pin-hub, .text-format-bar-host, .text-node-dock-host, .text-expand-modal, .asset-lib-save-modal, .gen-dock, .gen-batch-pick-bar, .canvas-custom-select-panel, .canvas-custom-select-menu'
+        '.node, .selection-box, #selectionBox, .minimap, .create-menu, #createMenu, #linkCreateMenu, #nodeInputMenu, #nodeOutputMenu, #imageNodeMenu, .link-delete, .link-hit, .link-controls, .image-gen-dock-host, .image-action-bar-host, .image-repaint-menu, .image-expand-host, .selection-action-bar-host, .selection-group-type-menu, .frame-group-action-bar-host, .frame-group-bg-menu, .image-batch-action-bar-host, .image-batch-bg-rail, .canvas-bg-rail, .canvas-pin-hub, .text-format-bar-host, .text-node-dock-host, .text-expand-modal, .asset-lib-save-modal, .gen-dock, .gen-batch-pick-bar, .canvas-custom-select-panel, .canvas-custom-select-menu, .canvas-empty-guide'
     )) return false;
     return board.contains(target);
 }
@@ -8332,7 +8332,7 @@ function canStartForcedPanFromTarget(target){
     if(!board || !target) return false;
     if(isEditableTarget(target)) return false;
     if(target.closest?.(
-        'button, select, textarea, input, .port, .resize-handle, .minimap, .create-menu, #createMenu, #linkCreateMenu, #nodeInputMenu, #nodeOutputMenu, #imageNodeMenu, .link-delete, .link-hit, .link-controls, .canvas-custom-select, .image-gen-dock-host, .image-action-bar-host, .image-repaint-menu, .image-expand-host, .selection-action-bar-host, .selection-group-type-menu, .frame-group-action-bar-host, .frame-group-bg-menu, .image-batch-action-bar-host, .image-batch-bg-rail, .canvas-bg-rail, .canvas-pin-hub, .text-format-bar-host, .text-node-dock-host, .text-expand-modal, .asset-lib-save-modal, .gen-dock, .gen-batch-pick-bar, .canvas-custom-select-panel, .canvas-custom-select-menu'
+        'button, select, textarea, input, .port, .resize-handle, .minimap, .create-menu, #createMenu, #linkCreateMenu, #nodeInputMenu, #nodeOutputMenu, #imageNodeMenu, .link-delete, .link-hit, .link-controls, .canvas-custom-select, .image-gen-dock-host, .image-action-bar-host, .image-repaint-menu, .image-expand-host, .selection-action-bar-host, .selection-group-type-menu, .frame-group-action-bar-host, .frame-group-bg-menu, .image-batch-action-bar-host, .image-batch-bg-rail, .canvas-bg-rail, .canvas-pin-hub, .text-format-bar-host, .text-node-dock-host, .text-expand-modal, .asset-lib-save-modal, .gen-dock, .gen-batch-pick-bar, .canvas-custom-select-panel, .canvas-custom-select-menu, .canvas-empty-guide'
     )) return false;
     return board.contains(target);
 }
@@ -10708,6 +10708,7 @@ function openSelectionMenu(clientX, clientY){
     const multi = selected.size >= 2;
     selectionMenu.innerHTML = `
         <div class="menu-section-title">${tr('canvas.selectionActions')}</div>
+        <button type="button" class="menu-btn" data-selection-action="send-agent"><i data-lucide="sparkles" class="w-4 h-4"></i><span>${langIsEn() ? 'Send to Agent' : '发给 Agent'}</span></button>
         ${multi ? `<button type="button" class="menu-btn" data-selection-action="merge-batch" title="${escapeAttr(tr('canvas.mergeImageBatchHint'))}"><i data-lucide="images" class="w-4 h-4"></i><span>${escapeHtml(tr('canvas.mergeImageBatch'))}</span></button>` : ''}
         <button type="button" class="menu-btn" data-selection-action="save-workflow" title="${escapeAttr(tr('canvas.saveSelectionAsWorkflowHint'))}"><i data-lucide="bookmark-plus" class="w-4 h-4"></i><span>${escapeHtml(tr('canvas.saveSelectionAsWorkflow'))}</span></button>
         ${multi ? `<button type="button" class="menu-btn" data-selection-action="organize" title="${escapeAttr(tr('canvas.organizeWorkflowHint'))}"><i data-lucide="workflow" class="w-4 h-4"></i><span>${escapeHtml(tr('canvas.organizeWorkflow'))}</span></button>` : ''}
@@ -10722,6 +10723,11 @@ function openSelectionMenu(clientX, clientY){
         closeSelectionMenu();
         void saveSelectedAsWorkflowTemplate();
     };
+    selectionMenu.querySelector('[data-selection-action="send-agent"]')?.addEventListener('click', e => {
+        e.stopPropagation();
+        closeSelectionMenu();
+        attachNodesToAgent([...selected]);
+    });
     if(multi){
         const mergeBtn = selectionMenu.querySelector('[data-selection-action="merge-batch"]');
         if(mergeBtn){
@@ -10840,7 +10846,7 @@ function openGeneratorNodeMenu(nodeId, clientX, clientY){
     linkCreateMenu.classList.remove('open');
     nodeInputMenu.classList.add('node-port-menu');
     nodeOutputMenu.classList.add('node-port-menu');
-    nodeInputMenu.innerHTML = `<div class="menu-section-title">添加输入</div>${buttonsHtml(inputOptions, 'in')}`;
+    nodeInputMenu.innerHTML = `<div class="menu-section-title">添加输入</div><button class="menu-btn" type="button" data-agent-attach="${escapeAttr(nodeId)}"><i data-lucide="sparkles" class="w-4 h-4"></i><span>${langIsEn() ? 'Send to Agent' : '发给 Agent'}</span></button>${buttonsHtml(inputOptions, 'in')}`;
     nodeOutputMenu.innerHTML = `<div class="menu-section-title">添加输出</div>${buttonsHtml(outputOptions, 'out')}`;
     const inputLeft = Math.max(10, (rect?.left || clientX) - 158);
     const outputLeft = Math.min(window.innerWidth - 158, (rect?.right || clientX) + 10);
@@ -10849,7 +10855,12 @@ function openGeneratorNodeMenu(nodeId, clientX, clientY){
     nodeInputMenu.style.top = `${menuTop}px`;
     nodeOutputMenu.style.left = `${outputLeft}px`;
     nodeOutputMenu.style.top = `${menuTop}px`;
-    nodeInputMenu.classList.toggle('open', inputOptions.length > 0);
+    nodeInputMenu.classList.toggle('open', inputOptions.length > 0 || Boolean(nodeInputMenu.querySelector('[data-agent-attach]')));
+    nodeInputMenu.querySelector('[data-agent-attach]')?.addEventListener('click', e => {
+        e.stopPropagation();
+        closeLinkCreateMenu();
+        attachNodesToAgent([nodeId]);
+    });
     nodeOutputMenu.classList.toggle('open', outputOptions.length > 0);
     [nodeInputMenu, nodeOutputMenu].forEach(menu => menu.querySelectorAll('[data-link-create]').forEach(btn => {
         btn.onclick = e => {
@@ -10892,6 +10903,7 @@ function openImageNodeMenu(nodeId, clientX, clientY){
     const en = langIsEn();
     imageNodeMenu.innerHTML = `
         <button class="menu-btn" data-image-skip="${escapeAttr(nodeId)}" title="${escapeAttr(tr('canvas.nodeDisableHint'))}"><i data-lucide="${skipIcon}" class="w-4 h-4"></i><span>${escapeHtml(skipLabel)}</span></button>
+        <button class="menu-btn" data-image-agent="${escapeAttr(nodeId)}"><i data-lucide="sparkles" class="w-4 h-4"></i><span>${en ? 'Send to Agent' : '发给 Agent'}</span></button>
         ${canPreview ? `<button class="menu-btn" data-image-preview="${escapeAttr(nodeId)}"><i data-lucide="maximize-2" class="w-4 h-4"></i><span>${en ? 'Enlarge' : '放大查看'}</span></button>` : ''}
         ${canPreview ? `<button class="menu-btn" data-image-copy="${escapeAttr(nodeId)}"><i data-lucide="copy" class="w-4 h-4"></i><span>${en ? 'Copy image' : '复制图片'}</span></button>` : ''}
         ${canDownload ? `<button class="menu-btn" data-image-download="${escapeAttr(nodeId)}"><i data-lucide="download" class="w-4 h-4"></i><span>${tr('canvas.outputDownloadImage')}</span></button>` : ''}
@@ -10951,6 +10963,11 @@ function openImageNodeMenu(nodeId, clientX, clientY){
         closeImageNodeMenu();
         duplicateNodeKeepingUpstream(nodeId);
     };
+    imageNodeMenu.querySelector('[data-image-agent]')?.addEventListener('click', e => {
+        e.stopPropagation();
+        closeImageNodeMenu();
+        attachNodesToAgent([nodeId]);
+    });
     imageNodeMenu.querySelector('[data-image-replace]').onclick = e => {
         e.stopPropagation();
         closeImageNodeMenu();
@@ -11347,6 +11364,7 @@ function nodeTitleForMedia(node){
 }
 const IMAGE_DROP_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 const CANVAS_ASSET_URL_MIME = 'application/x-canvas-asset-url';
+const CANVAS_AGENT_IMAGE_MIME = 'application/x-canvas-agent-image';
 const IMAGE_DROP_TEXT_TYPES = [
     CANVAS_ASSET_URL_MIME,
     'text/uri-list',
@@ -11367,6 +11385,25 @@ function dropDataTypes(dataTransfer){
 }
 function readDropData(dataTransfer, type){
     try { return dataTransfer?.getData?.(type) || ''; } catch(_) { return ''; }
+}
+/** Agent 对话区图片拖入画布的专用载荷；不参与本地文件/输出图拖拽识别。 */
+function agentImageDropPayload(dataTransfer){
+    const raw = String(readDropData(dataTransfer, CANVAS_AGENT_IMAGE_MIME) || '').trim();
+    if(!raw) return null;
+    try {
+        const data = JSON.parse(raw);
+        const url = String(data?.url || '').trim();
+        if(!url) return null;
+        return {
+            url,
+            title: String(data?.title || '').trim() || outputImageName(url),
+        };
+    } catch(_) {
+        return null;
+    }
+}
+function isAgentImageDrag(dataTransfer){
+    return dropDataTypes(dataTransfer).includes(CANVAS_AGENT_IMAGE_MIME);
 }
 function decodeDropText(value){
     const text = String(value || '').trim();
@@ -17030,6 +17067,7 @@ function safeRender(options = {}){
 function render(options = {}){
     if(!options.force && (isCanvasInteracting() || isCanvasTextEditing())) return;
     if(!nodesEl || !world) return;
+    syncCanvasEmptyGuide();
     // 非 defer 全量渲染时，取消尚未跑完的视口外分帧补齐，避免跨板残留
     if(!options.deferOffViewport) offViewportRenderToken++;
     const outputScrolls = captureOutputScrolls();
@@ -27087,6 +27125,13 @@ async function openAssetLibrarySaveModal(url, name='', items=null){
 function isVideoActionBarKind(kind){
     return kind === 'video-image' || kind === 'video-gen';
 }
+function attachNodesToAgent(nodeIds){
+    const ids = [...new Set((Array.isArray(nodeIds) ? nodeIds : [nodeIds]).map(id => String(id || '').trim()).filter(Boolean))];
+    if(!ids.length || typeof window === 'undefined') return false;
+    window.dispatchEvent(new CustomEvent('canvas-agent:attach-nodes', { detail: { nodeIds: ids } }));
+    setStatus(langIsEn() ? `Sent ${ids.length} node(s) to Agent` : `已发给 Agent：${ids.length} 个节点`);
+    return true;
+}
 function bindImageActionBar(host, target){
     if(!host || !target?.node) return;
     const {node, url, kind, histItem} = target;
@@ -27158,6 +27203,10 @@ function bindImageActionBar(host, target){
         if(kind === 'image') openImageNodeLightbox(node);
         else if(kind === 'video-image') openOutputLightbox(url, null);
         else openGeneratorHistoryLightbox(node, url);
+    });
+    host.querySelector('[data-action="send-agent"]')?.addEventListener('click', e => {
+        e.stopPropagation();
+        attachNodesToAgent([node.id]);
     });
 }
 function closeImageRepaintMenu(){
@@ -29378,6 +29427,7 @@ function imageActionBarHtmlForTarget(target){
             <button type="button" class="image-action-bar-btn" data-action="save-library" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}" aria-label="save-library"><i data-lucide="folder-plus"></i></button>
             <button type="button" class="image-action-bar-btn" data-action="download" title="${escapeAttr(en ? 'Download' : '下载')}" aria-label="download"><i data-lucide="download"></i></button>
             <button type="button" class="image-action-bar-btn" data-action="enlarge" title="${escapeAttr(en ? 'Enlarge' : '放大查看')}" aria-label="enlarge"><i data-lucide="maximize-2"></i></button>
+            <button type="button" class="image-action-bar-btn is-labeled is-agent" data-action="send-agent" title="${escapeAttr(en ? 'Send to Agent' : '发给 Agent')}"><i data-lucide="sparkles"></i><span>${escapeHtml(en ? 'Send to Agent' : '发给 Agent')}</span></button>
         </div>`;
     }
     const repaintMenu = `
@@ -29435,6 +29485,7 @@ function imageActionBarHtmlForTarget(target){
             <button type="button" class="image-action-bar-btn" data-action="save-library" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}" aria-label="save-library"><i data-lucide="folder-plus"></i></button>
             <button type="button" class="image-action-bar-btn" data-action="download" title="${escapeAttr(en ? 'Download' : '下载')}" aria-label="download"><i data-lucide="download"></i></button>
             <button type="button" class="image-action-bar-btn" data-action="enlarge" title="${escapeAttr(en ? 'Enlarge' : '放大查看')}" aria-label="enlarge"><i data-lucide="maximize-2"></i></button>
+            <button type="button" class="image-action-bar-btn is-labeled is-agent" data-action="send-agent" title="${escapeAttr(en ? 'Send to Agent' : '发给 Agent')}"><i data-lucide="sparkles"></i><span>${escapeHtml(en ? 'Send to Agent' : '发给 Agent')}</span></button>
         </div>`;
     return imageBar;
 }
@@ -42724,6 +42775,9 @@ function remountSelectionActionBar(){
             <button type="button" class="image-action-bar-btn is-labeled" data-action="group" title="${escapeAttr(en ? 'Group' : '打组')}">
                 <i data-lucide="group"></i><span>${escapeHtml(en ? 'Group' : '打组')}</span>
             </button>
+            <button type="button" class="image-action-bar-btn is-labeled is-agent" data-action="send-agent" title="${escapeAttr(en ? 'Send to Agent' : '发给 Agent')}">
+                <i data-lucide="sparkles"></i><span>${escapeHtml(en ? 'Send to Agent' : '发给 Agent')}</span>
+            </button>
             <span class="image-action-bar-sep" aria-hidden="true"></span>
             <button type="button" class="image-action-bar-btn" data-action="save-library" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}" aria-label="save-library"><i data-lucide="folder-plus"></i></button>
             <button type="button" class="image-action-bar-btn" data-action="download" title="${escapeAttr(en ? 'Batch download' : '批量下载')}" aria-label="download"><i data-lucide="download"></i></button>
@@ -42731,6 +42785,10 @@ function remountSelectionActionBar(){
     host.querySelector('[data-action="group"]')?.addEventListener('click', e => {
         e.stopPropagation();
         groupSelectedFromToolbar(e.currentTarget);
+    });
+    host.querySelector('[data-action="send-agent"]')?.addEventListener('click', e => {
+        e.stopPropagation();
+        attachNodesToAgent([...selected]);
     });
     host.querySelector('[data-action="save-library"]')?.addEventListener('click', e => {
         e.stopPropagation();
@@ -45231,9 +45289,45 @@ function setNodePortsOpen(el, open){
     if(!el.classList.contains('ports-open')) return;
     el.classList.remove('ports-open');
 }
+const EMPTY_GUIDE_PROMPTS = {
+    combat: '用「特效打斗短片」做一支 15 秒的霓虹雨夜巷战短片：两名角色近身对打，镜头跟随拳脚，加入能量冲击与慢动作收尾。先给我分镜和生成计划，不要直接批量运行。',
+    group: '用「群像角色集结」做一张 6 人英雄群像海报：不同职业与性格，统一世界观和光影，角色错落站位，预留标题区。先出角色设定与构图方案。',
+};
+function syncCanvasEmptyGuide(){
+    const guide = typeof document !== 'undefined' ? document.getElementById('canvasEmptyGuide') : null;
+    if(!guide) return;
+    guide.hidden = nodes.length > 0;
+}
+function wireCanvasEmptyGuide(){
+    const guide = typeof document !== 'undefined' ? document.getElementById('canvasEmptyGuide') : null;
+    if(!guide || guide.dataset.wired === '1') return;
+    guide.dataset.wired = '1';
+    guide.querySelectorAll('[data-empty-guide-action]').forEach(btn => {
+        btn.addEventListener('click', e => {
+            e.preventDefault();
+            e.stopPropagation();
+            const action = String(btn.getAttribute('data-empty-guide-action') || '');
+            if(action === 'script'){
+                window.dispatchEvent(new CustomEvent('canvas-agent:open-script-upload'));
+                return;
+            }
+            const prompt = EMPTY_GUIDE_PROMPTS[action];
+            if(!prompt) return;
+            window.dispatchEvent(new CustomEvent('canvas-agent:try-guide', {
+                detail: {
+                    skillId: action === 'combat' ? 'canvas-combat-fx' : 'seedance-group-character-reveal',
+                    prompt,
+                },
+            }));
+        });
+    });
+    refreshIcons(guide);
+    syncCanvasEmptyGuide();
+}
 function wireBoardEvents() {
 if(!board || boardEventsWired) return;
 boardEventsWired = true;
+wireCanvasEmptyGuide();
 if(canvasRoot){
     // 委托到 root：不依赖模块求值时 #minimap 是否已存在
     on(canvasRoot, 'mousedown', onMinimapNavigateDown, true);
@@ -45538,6 +45632,14 @@ on(board, "wheel", e => {
     scheduleViewportSave();
 }, { passive: false });
 on(board, 'dragover', e => {
+    // Agent 对话区图片拖入：优先于文件/输出图/节点换图识别
+    if(isAgentImageDrag(e.dataTransfer)){
+        e.preventDefault();
+        try { e.dataTransfer.dropEffect = 'copy'; } catch(_) {}
+        dropOverlay.classList.add('active');
+        dropOverlay.classList.remove('output-copy-drag');
+        return;
+    }
     // 文件拖拽（含 Windows 下 type 为空的 .psd）优先放行：必须 preventDefault，否则 drop 不派发
     if(hasPsdDropHint(e.dataTransfer) || hasFileDrag(e.dataTransfer)){
         e.preventDefault();
@@ -45593,6 +45695,14 @@ on(board, 'dragleave', e => {
 });
 on(board, 'drop', async e => {
     e.preventDefault();
+    const agentImage = agentImageDropPayload(e.dataTransfer);
+    if(agentImage){
+        const point = screenToWorld(e.clientX, e.clientY);
+        const node = createImageCardFromUrl(agentImage.url, point, agentImage.title);
+        dropOverlay.classList.remove('active', 'output-copy-drag');
+        if(node) setStatus(langIsEn() ? 'Agent image placed' : '已把 Agent 图片放到画布');
+        return;
+    }
     const wasOutputDrag = isActiveOutputImageDrag(e.dataTransfer);
     const promptGroup = wasOutputDrag ? findPromptGroupAtScreen(e.clientX, e.clientY) : null;
     const outputCommit = wasOutputDrag && !promptGroup && shouldCommitOutputDrag(e);
