@@ -41,6 +41,7 @@ import { runtimeInspectionTools, executeInspectionTool, validateImageCrop, aspec
 import { groundedSearch } from './core/groundedSearch';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
+import { LIVE_INLINE_HANDLER_NAMES, executeLiveTool } from './server/liveToolExecutor';
 import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -6035,5 +6036,10 @@ assert.equal(traceRows[1].input_tokens, 10);
 assert.equal(traceRows[1].cache_read_tokens, 4);
 assert.equal(traceRows[1].output_tokens, 6);
 traceDb.close();
+
+assert.equal(typeof executeLiveTool, 'function');
+for (const name of ['load_skill', 'create_canvas_nodes', 'save_asset', 'grounded_search', 'connect_workflow_edges', 'update_node_params']) {
+  assert.ok(LIVE_INLINE_HANDLER_NAMES.includes(name), `缺少 live inline handler: ${name}`);
+}
 
 console.log('canvas-agent self-check: ok');

@@ -1,0 +1,428 @@
+import type Database from 'better-sqlite3';
+import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
+import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
+import { extractVideoFrame, compositeVideos } from '../../../services/ffmpegMediaTools.js';
+import { groundedSearch } from '../core/groundedSearch.js';
+import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
+import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/assetImport.js';
+import type { CanvasNodeLike } from '../core/declaredNodes.js';
+import type { AgentPlaybook } from '../tools/skillRegistry.js';
+import type { LiveToolCall, LiveToolOutcome } from './liveReactEngine.js';
+import { executeInspectionTool, validateSaveAssetNode } from './mediaInspector.js';
+import { upsertAgentMemory } from './agentMemoryStore.js';
+import {
+  completeTaskStep,
+  ensureTask,
+  readTaskArtifactSlice,
+  setTaskNextAction,
+  setTaskPreparing,
+  writeTaskArtifact,
+  type TaskArtifactKind,
+  type TaskStep,
+} from './taskLedger.js';
+
+export type LiveToolContext = {
+  userId: string;
+  canvasId: string;
+  conversationId: string;
+  requestedPlaybookId: string;
+  effectivePlaybookId: string;
+  runtimePlaybooks: AgentPlaybook[];
+  readPlaybookText?: (playbookId: string) => string;
+  readSkillFile?: (playbookId: string, file: string) => string;
+  turnIdMap: Record<string, string>;
+  visionInputs: string[];
+  liveCreatedNodeIds: string[];
+  visionRoot: string;
+  taskSummary: string;
+  memoryItems: Array<{ kind: string; key: string; value: string }>;
+  gateFacts: Record<string, unknown>;
+  db?: InstanceType<typeof Database>;
+  readCanvasNodes: () => CanvasNodeLike[];
+  readCanvasDoc: () => { nodes: Array<Record<string, unknown>>; connections: Array<Record<string, unknown>> };
+  persistCanvas: (nodes: Array<Record<string, unknown>>, connections: Array<Record<string, unknown>>) => void;
+  notifyCanvasMutation: (nodes: Array<Record<string, unknown>>, connections: Array<Record<string, unknown>>) => void;
+  notifyArtifactsUpdated: () => void;
+  notifyAnchorsHistory: (history: Array<{ role: string; from: string; to: string; at: number }>) => void;
+  appendEffectedNodes: (nodes: Array<{ id: string; nodeType: string; label?: string }>) => void;
+  resolveCleanNodePosition: (node: Record<string, unknown>, nodes: Array<Record<string, unknown>>, connections: Array<Record<string, unknown>>) => { x: number; y: number };
+  assertAnchorNodesOnCanvas: () => string;
+  persistFacts: (facts: Record<string, unknown>) => void;
+  normalizeArtifactKind: (raw: unknown) => string;
+  normalizeTaskStep: (raw: unknown) => string;
+};
+
+type Handler = {
+  run: (ctx: LiveToolContext, args: Record<string, unknown>, call: LiveToolCall) => Promise<LiveToolOutcome>;
+};
+
+function objectArgs(args: Record<string, unknown>, key: string): Array<Record<string, unknown>> {
+  const value = args[key];
+  return Array.isArray(value) ? value.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object') : [];
+}
+
+function readCanvasDoc(ctx: LiveToolContext) {
+  return ctx.readCanvasDoc();
+}
+
+async function saveAssetHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const assetType = String(args.assetType || 'other');
+  if (!['character', 'scene', 'prop', 'style', 'audio', 'other'].includes(assetType)) {
+    throw new Error(`save_asset 的 assetType 不合法：${assetType}`);
+  }
+  const rawNodeId = String(args.nodeId || args.node_key || '').trim();
+  const nodeId = ctx.turnIdMap[rawNodeId] || rawNodeId;
+  const node = ctx.readCanvasNodes().find((item) => String(item.id || '') === nodeId) as Record<string, unknown> | undefined;
+  const url = validateSaveAssetNode(node);
+  const library = getAssetLibrary({ userId: ctx.userId });
+  const categoryId = String(library.categories[0]?.id || '');
+  if (!categoryId) throw new Error('素材库还没有可用分类，请先在素材库中新建分类。');
+  const name = String(args.name || node?.title || node?.name || '画布素材').trim();
+  let item: { id: string; name: string; url: string };
+  if (/^\/uploads\//i.test(url)) {
+    item = (await addAssetItem({ category_id: categoryId, url, name }, { userId: ctx.userId })).item;
+  } else {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`save_asset 读取媒体失败：HTTP ${response.status}`);
+    const buffer = Buffer.from(await response.arrayBuffer());
+    item = (await addAssetItemFromBuffer({
+      category_id: categoryId,
+      buffer,
+      filename: `${name || 'asset'}.${String(response.headers.get('content-type') || '').includes('png') ? 'png' : 'jpg'}`,
+      mime: response.headers.get('content-type') || 'image/jpeg',
+    }, { userId: ctx.userId })).item;
+  }
+  return { content: JSON.stringify({ ok: true, assetId: item.id, name: item.name, assetType, url: item.url }) };
+}
+
+async function loadSkillHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const skill = ctx.runtimePlaybooks.find((item) => item.id === String(args.name || ''));
+  const customText = skill?.id.startsWith('custom-') ? readCustomSkillText(process.cwd(), skill.id) : '';
+  const content = skill
+    ? JSON.stringify({ status: 'ok', skill: skill.id, content: customText || (ctx.readPlaybookText ? ctx.readPlaybookText(skill.id) : '') })
+    : JSON.stringify({ status: 'error', error: `未知 skill：${String(args.name || '')}` });
+  return { content };
+}
+
+async function readTaskArtifactHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  return {
+    content: JSON.stringify({
+      status: 'ok',
+      ...readTaskArtifactSlice(ctx.conversationId, String(args.kind || ''), args.offset, args.limit ?? args.length),
+    }),
+  };
+}
+
+async function startProductionTaskHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  ensureTask(ctx.conversationId, {
+    title: String(args.title || ''),
+    goal: String(args.goal || ''),
+    skill: String(args.skill || ctx.effectivePlaybookId || ''),
+    preparing: false,
+  });
+  setTaskPreparing(ctx.conversationId, false);
+  return { content: JSON.stringify({ ok: true, action: 'start_production_task' }) };
+}
+
+async function setNextActionHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const params = args.params && typeof args.params === 'object' ? args.params as Record<string, unknown> : {};
+  setTaskNextAction(
+    ctx.conversationId,
+    params,
+    Array.isArray(args.node_ids) ? args.node_ids.map(String) : [],
+    String(args.intent || '') === 'answer' ? 'answer' : 'advance',
+  );
+  return { content: JSON.stringify({ ok: true, action: 'set_next_action' }) };
+}
+
+async function rememberProjectFactHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  if (ctx.db) {
+    upsertAgentMemory(ctx.db, ctx.userId, ctx.canvasId, {
+      kind: args.kind,
+      key: args.key,
+      value: args.value,
+      source: 'agent',
+    });
+  }
+  return { content: JSON.stringify({ ok: true, action: 'remember_project_fact' }) };
+}
+
+async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const kind = ctx.normalizeArtifactKind(args.kind) as TaskArtifactKind;
+  if (!['draft', 'index', 'anchors', 'storyboard'].includes(kind)) throw new Error('未知的产物类型');
+  const written = writeTaskArtifact(ctx.conversationId, kind, String(args.content || ''), args.mode === 'append' || Boolean(args.append));
+  ctx.notifyArtifactsUpdated();
+  return { content: JSON.stringify({ ok: true, kind, path: `${kind}.md`, chars: written.chars }) };
+}
+
+async function completeTaskStepHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const step = ctx.normalizeTaskStep(args.step) as TaskStep;
+  const warning = step === 'anchors' ? ctx.assertAnchorNodesOnCanvas() : '';
+  const state = completeTaskStep(ctx.conversationId, step);
+  return { content: JSON.stringify({ ok: true, step, current: state.current, ...(warning ? { warning } : {}) }) };
+}
+
+async function confirmCharacterAnchorHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const anchorNodeId = ctx.turnIdMap[String(args.nodeId || '')] || String(args.nodeId || '');
+  const anchor = `${String(args.kind || 'reference')}:${anchorNodeId}`;
+  const role = String(args.role || 'protagonist');
+  const key = role === 'opponent' ? 'opponent_anchor' : role === 'scene' ? 'scene_anchor' : 'character_anchor';
+  const quality = String(args.quality || '');
+  const review = String(args.review || '');
+  const previous = String(ctx.gateFacts[key] || '');
+  const facts: Record<string, unknown> = { [key]: anchor, [`${key}_at`]: Date.now() };
+  if (previous && previous !== anchor) {
+    facts[`${key}_prev`] = previous;
+    const history = Array.isArray(ctx.gateFacts.anchor_history) ? [...ctx.gateFacts.anchor_history as unknown[]] : [];
+    history.push({ role, from: previous, to: anchor, at: Date.now() });
+    facts.anchor_history = history.slice(-20);
+    ctx.notifyAnchorsHistory(history.slice(-20) as Array<{ role: string; from: string; to: string; at: number }>);
+  }
+  if (quality === 'low') facts[key.replace('_anchor', '_quality')] = 'low';
+  else if (quality === 'good' || args.kind === 'three-view') facts[key.replace('_anchor', '_quality')] = 'good';
+  if (args.kind === 'three-view' && (review === 'ok' || review === 'rework')) {
+    facts[`${key}_reviewed`] = review;
+    facts[role === 'opponent' ? 'opponent_reviewed' : role === 'scene' ? 'scene_reviewed' : 'character_reviewed'] = review;
+  }
+  ctx.persistFacts(facts);
+  return { content: JSON.stringify({ ok: true, role, anchor, reviewed: review }) };
+}
+
+async function importLibraryAssetNodeHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const assetId = validateLibraryAssetId(args.assetId);
+  const library = getAssetLibrary({ userId: ctx.userId });
+  const asset = library.categories.flatMap((category) => category.items).find((item) => item.id === assetId);
+  if (!asset) throw new Error(`素材库不存在 assetId：${assetId}。`);
+  const assetUrl = validateLibraryAssetSource(assetId, asset.url).url;
+  const { nodes, connections } = readCanvasDoc(ctx);
+  const node: Record<string, unknown> = {
+    id: `img_${Date.now()}`,
+    type: 'image',
+    title: String(args.title || asset.name || '素材库参考图'),
+    url: assetUrl,
+    imageUrl: assetUrl,
+    mediaUrl: assetUrl,
+    runStatus: 'done',
+  };
+  const pos = ctx.resolveCleanNodePosition(node, nodes, connections);
+  node.x = pos.x;
+  node.y = pos.y;
+  const nextNodes = [...nodes, node];
+  ctx.persistCanvas(nextNodes, connections);
+  ctx.notifyCanvasMutation([node], connections);
+  return { content: JSON.stringify({ ok: true, nodeId: node.id, title: node.title, type: 'image', runStatus: 'done' }) };
+}
+
+async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const { nodes, connections } = readCanvasDoc(ctx);
+  const idMap: Record<string, string> = {};
+  const created: Array<Record<string, unknown>> = [];
+  const updated: Array<Record<string, unknown>> = [];
+  for (const raw of objectArgs(args, 'nodes')) {
+    const params = (raw.initialParams || {}) as Record<string, unknown>;
+    if (String(params.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
+    const type = String(raw.nodeType || 'image');
+    const id = `${type === 'video' ? 'vid' : type === 'generator' ? 'gen' : 'img'}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
+    const node: Record<string, unknown> = { ...params, id, type, title: String(params.title || params.name || '生成节点'), w: Number(params.w) || 260 };
+    if (type === 'generator' && !String(node.model || '').trim()) node.model = 'nano-banana-pro';
+    const pos = ctx.resolveCleanNodePosition(node, nodes, connections);
+    node.x = pos.x;
+    node.y = pos.y;
+    if (raw.tempId) {
+      idMap[String(raw.tempId)] = id;
+      ctx.turnIdMap[String(raw.tempId)] = id;
+    }
+    created.push(node);
+    nodes.push(node);
+    const replacedId = String(params.replacesNodeId || '').split(':').pop() || '';
+    if (replacedId) {
+      const deprecated = markReplacedNodeDeprecated(nodes, replacedId, id);
+      if (deprecated) updated.push(deprecated);
+    }
+    if (type === 'generator' || type === 'video') ctx.liveCreatedNodeIds.push(id);
+  }
+  ctx.persistCanvas(nodes, connections);
+  ctx.notifyCanvasMutation([...created, ...updated], connections);
+  if (created.length) {
+    ctx.appendEffectedNodes(created.map((node) => ({
+      id: String(node.id || ''),
+      nodeType: String(node.type || ''),
+      label: String(node.title || ''),
+    })));
+  }
+  return { content: JSON.stringify({ ok: true, idMap, createdNodes: created, updatedNodeIds: updated.map((node) => node.id) }) };
+}
+
+async function connectWorkflowEdgesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const { nodes, connections } = readCanvasDoc(ctx);
+  const ids = new Set(nodes.map((node) => String(node.id || '')));
+  for (const raw of objectArgs(args, 'edges')) {
+    const from = ctx.turnIdMap[String(raw.sourceNodeId || '')] || String(raw.sourceNodeId || '');
+    const to = ctx.turnIdMap[String(raw.targetNodeId || '')] || String(raw.targetNodeId || '');
+    if (!ids.has(from) || !ids.has(to)) throw new Error(`连线节点不存在：${from} → ${to}`);
+    if (!connections.some((edge) => edge.from === from && edge.to === to)) {
+      connections.push({ id: `c_${Date.now()}`, from, to });
+    }
+  }
+  ctx.persistCanvas(nodes, connections);
+  ctx.notifyCanvasMutation([], connections);
+  return { content: JSON.stringify({ ok: true, idMap: {}, createdNodes: [], updatedNodeIds: [] }) };
+}
+
+async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const { nodes, connections } = readCanvasDoc(ctx);
+  const updated: Array<Record<string, unknown>> = [];
+  for (const raw of objectArgs(args, 'updates')) {
+    const target = nodes.find((node) => String(node.id || '') === (ctx.turnIdMap[String(raw.nodeId || '')] || String(raw.nodeId || '')));
+    if (!target) throw new Error(`节点不存在：${String(raw.nodeId || '')}`);
+    const patch = { ...((raw.patch && typeof raw.patch === 'object' ? raw.patch : {}) as Record<string, unknown>) };
+    if (String(patch.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
+    for (const immutable of ['url', 'imageUrl', 'videoUrl', 'mediaUrl', 'resultUrl', 'generatedOutputs', 'history']) {
+      if (patch[immutable] !== undefined) throw new Error(`不可变媒体引用 ${immutable} 禁止通过 update_node_config 修改`);
+    }
+    delete patch.id;
+    delete patch.type;
+    Object.assign(target, patch);
+    updated.push(target);
+  }
+  ctx.persistCanvas(nodes, connections);
+  ctx.notifyCanvasMutation(updated, connections);
+  return { content: JSON.stringify({ ok: true, idMap: {}, createdNodes: [], updatedNodeIds: updated.map((node) => node.id) }) };
+}
+
+async function extractVideoFramesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const { nodes, connections } = readCanvasDoc(ctx);
+  const frame = await extractVideoFrame({
+    ['project' + 'Root']: process.cwd(),
+    sourceVideoPath: String(args.sourceVideoPath || ''),
+    frames: args.frames === 'first' || args.frames === 'index' ? args.frames : 'last',
+    frameIndex: Number(args.frameIndex) || 0,
+  } as Parameters<typeof extractVideoFrame>[0]);
+  const media = { imageUrl: frame.imageUrl, url: frame.imageUrl, width: frame.width, height: frame.height };
+  const node: Record<string, unknown> = {
+    id: `img_${Date.now()}`,
+    type: 'image',
+    title: `尾帧参考 · ${String(args.sourceVideoPath || '').split('/').pop() || 'video'}`,
+    runStatus: 'done',
+    model: 'ffmpeg',
+    ...media,
+  };
+  const pos = ctx.resolveCleanNodePosition(node, nodes, connections);
+  node.x = pos.x;
+  node.y = pos.y;
+  const nextNodes = [...nodes, node];
+  ctx.persistCanvas(nextNodes, connections);
+  ctx.notifyCanvasMutation([node], connections);
+  return { content: JSON.stringify({ ok: true, nodeId: node.id, type: 'image', ...media }) };
+}
+
+async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const { nodes, connections } = readCanvasDoc(ctx);
+  const rawVideos = objectArgs(args, 'videoList');
+  if (!rawVideos.length) throw new Error('composite_video 需要 videoList');
+  const composite = await compositeVideos({
+    ['project' + 'Root']: process.cwd(),
+    videoList: rawVideos.map((item) => ({
+      sourceVideoPath: String(item.sourceVideoPath || ''),
+      startPosition: Number(item.startPosition) || 0,
+      endPosition: item.endPosition === undefined ? undefined : Number(item.endPosition),
+      volume: item.volume === undefined ? 1 : Number(item.volume),
+    })),
+    audioList: objectArgs(args, 'audioList').map((item) => ({
+      sourceAudioPath: String(item.sourceAudioPath || ''),
+      startTime: Number(item.startTime) || 0,
+      endTime: item.endTime === undefined ? undefined : Number(item.endTime),
+      volume: item.volume === undefined ? 1 : Number(item.volume),
+    })),
+  } as unknown as Parameters<typeof compositeVideos>[0]);
+  const media = {
+    url: composite.videoUrl,
+    videoUrl: composite.videoUrl,
+    previewRoundUrls: [composite.videoUrl],
+    duration: composite.durationSec,
+    width: composite.width,
+    height: composite.height,
+  };
+  const node: Record<string, unknown> = {
+    id: `vid_${Date.now()}`,
+    type: 'video',
+    title: '成片拼接 · FFmpeg',
+    runStatus: 'done',
+    model: 'ffmpeg',
+    ...media,
+  };
+  const pos = ctx.resolveCleanNodePosition(node, nodes, connections);
+  node.x = pos.x;
+  node.y = pos.y;
+  const nextNodes = [...nodes, node];
+  ctx.persistCanvas(nextNodes, connections);
+  ctx.notifyCanvasMutation([node], connections);
+  return { content: JSON.stringify({ ok: true, nodeId: node.id, type: 'video', ...media }) };
+}
+
+async function inspectionFallback(ctx: LiveToolContext, args: Record<string, unknown>, call: LiveToolCall): Promise<LiveToolOutcome> {
+  const beforeVision = ctx.visionInputs.length;
+  const content = await executeInspectionTool(
+    call as unknown as { function: { name: string; arguments: string } },
+    ctx.readCanvasNodes() as unknown as Array<Record<string, unknown>>,
+    ctx.visionInputs,
+    ctx.visionRoot,
+    ctx.memoryItems,
+    { root: process.cwd(), taskSummary: ctx.taskSummary },
+  );
+  return {
+    content,
+    visionAdded: ctx.visionInputs.length > beforeVision,
+    visionStartIndex: beforeVision,
+    highDetail: call.function.name === 'view_image' && String(args.detail || '') === 'high',
+  };
+}
+
+export const LIVE_INLINE_TOOL_HANDLERS: Record<string, Handler> = {
+  save_asset: { run: saveAssetHandler },
+  grounded_search: { run: async (_ctx, args) => ({ content: JSON.stringify(await groundedSearch(args)) }) },
+  load_skill: { run: loadSkillHandler },
+  read_skill_file: {
+    run: async (ctx, args) => ({
+      content: JSON.stringify({
+        status: 'ok',
+        skill: String(args.skill_name || ctx.requestedPlaybookId || ''),
+        relative_path: String(args.relative_path || args.file || ''),
+        content: ctx.readSkillFile
+          ? ctx.readSkillFile(String(args.skill_name || ctx.requestedPlaybookId || ''), String(args.relative_path || args.file || ''))
+          : '',
+      }),
+    }),
+  },
+  read_task_artifact: { run: readTaskArtifactHandler },
+  start_production_task: { run: startProductionTaskHandler },
+  set_next_action: { run: setNextActionHandler },
+  remember_project_fact: { run: rememberProjectFactHandler },
+  write_task_artifact: { run: writeTaskArtifactHandler },
+  complete_task_step: { run: completeTaskStepHandler },
+  confirm_character_anchor: { run: confirmCharacterAnchorHandler },
+  import_library_asset_node: { run: importLibraryAssetNodeHandler },
+  create_canvas_nodes: { run: createCanvasNodesHandler },
+  connect_workflow_edges: { run: connectWorkflowEdgesHandler },
+  update_node_params: { run: updateNodeParamsHandler },
+  extract_video_frames: { run: extractVideoFramesHandler },
+  composite_video: { run: compositeVideoHandler },
+};
+
+export const LIVE_INLINE_HANDLER_NAMES = Object.freeze(Object.keys(LIVE_INLINE_TOOL_HANDLERS));
+
+function parseArgs(call: LiveToolCall): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(call.function.arguments || '{}');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function executeLiveTool(call: LiveToolCall, ctx: LiveToolContext): Promise<LiveToolOutcome> {
+  const args = parseArgs(call);
+  const handler = LIVE_INLINE_TOOL_HANDLERS[call.function.name];
+  if (handler) return handler.run(ctx, args, call);
+  return inspectionFallback(ctx, args, call);
+}
