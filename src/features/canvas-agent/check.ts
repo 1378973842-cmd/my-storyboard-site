@@ -40,6 +40,7 @@ import { allCanvasAITools } from './tools/skillRegistry';
 import { runtimeInspectionTools, executeInspectionTool, validateImageCrop, aspectRatioLabel, validateSaveAssetNode } from './server/mediaInspector';
 import { groundedSearch } from './core/groundedSearch';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
+import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
 import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -5993,5 +5994,46 @@ assert.equal(imageApply.includes('createCanvasImageTask'), false);
 assert.equal(imageComplete.includes('createCanvasImageTask'), false);
 assert.equal(videoAndRh.includes('gridUrl'), false);
 assert.equal(videoAndRh.includes('createCanvasImageTask'), false);
+
+const traceDb = new Database(':memory:');
+initCanvasAgentTraceSchema(traceDb);
+recordAgentTrace(traceDb, {
+  userId: 'trace-user',
+  turnId: 'trace-turn',
+  seq: 1,
+  round: 0,
+  kind: 'tool',
+  name: 'view_image',
+  ok: true,
+  durationMs: 12,
+  argsJson: `data:image/png;base64,${'A'.repeat(5000)}`,
+  resultSummary: 'x'.repeat(2500),
+});
+recordAgentTrace(traceDb, {
+  userId: 'trace-user',
+  turnId: 'trace-turn',
+  seq: 2,
+  round: 1,
+  kind: 'llm',
+  name: 'test-model',
+  ok: true,
+  durationMs: 20,
+  inputTokens: 10,
+  cacheReadTokens: 4,
+  outputTokens: 6,
+  finishReason: 'stop',
+  resultSummary: 'ok',
+});
+const traceRows = listTurnTraces(traceDb, 'trace-user', 'trace-turn');
+assert.equal(traceRows.length, 2);
+assert.deepEqual(traceRows.map((row) => row.seq), [1, 2]);
+assert.deepEqual(traceRows.map((row) => row.kind), ['tool', 'llm']);
+assert.doesNotMatch(traceRows[0].args_json, /data:image/);
+assert.ok(traceRows[0].args_json.length <= 2000);
+assert.ok(traceRows[0].result_summary.length <= 2000);
+assert.equal(traceRows[1].input_tokens, 10);
+assert.equal(traceRows[1].cache_read_tokens, 4);
+assert.equal(traceRows[1].output_tokens, 6);
+traceDb.close();
 
 console.log('canvas-agent self-check: ok');

@@ -101,6 +101,14 @@ import {
 } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, queryBillingSummary, recordLlmUsage } from './llmUsageStore.js';
 import {
+  initCanvasAgentTraceSchema,
+  listRecentTraces,
+  listTurnTraces,
+  recordAgentTrace,
+  type AgentTraceInput,
+  type AgentTraceRow,
+} from './agentTraceStore.js';
+import {
   appendAgentJobObservation,
   cancelActiveJobsForConversation,
   createAgentJob,
@@ -761,6 +769,54 @@ async function extractDocxText(buffer: Buffer): Promise<string> {
   return text;
 }
 
+function traceNumber(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0;
+}
+
+function summarizeAgentTraceRows(rows: AgentTraceRow[]) {
+  const inputTokens = rows.reduce((sum, row) => sum + traceNumber(row.input_tokens), 0);
+  const cacheCreationTokens = rows.reduce((sum, row) => sum + traceNumber(row.cache_creation_tokens), 0);
+  const cacheReadTokens = rows.reduce((sum, row) => sum + traceNumber(row.cache_read_tokens), 0);
+  const outputTokens = rows.reduce((sum, row) => sum + traceNumber(row.output_tokens), 0);
+  const cacheDenominator = inputTokens + cacheCreationTokens + cacheReadTokens;
+  return {
+    totalDurationMs: rows.reduce((sum, row) => sum + traceNumber(row.duration_ms), 0),
+    llmCount: rows.filter((row) => row.kind === 'llm').length,
+    toolCount: rows.filter((row) => row.kind === 'tool').length,
+    inputTokens,
+    cacheCreationTokens,
+    cacheReadTokens,
+    outputTokens,
+    cacheHitRate: cacheDenominator ? Math.round((cacheReadTokens / cacheDenominator) * 10000) / 10000 : 0,
+  };
+}
+
+function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
+  const groups = new Map<string, AgentTraceRow[]>();
+  rows.forEach((row) => {
+    const turnId = String(row.turn_id || '');
+    const list = groups.get(turnId);
+    if (list) list.push(row);
+    else groups.set(turnId, [row]);
+  });
+  return [...groups.entries()].map(([turnId, turnRows]) => {
+    const ordered = turnRows.slice().sort((a, b) => a.seq - b.seq);
+    const first = ordered[0];
+    const last = ordered[ordered.length - 1];
+    return {
+      turnId,
+      canvasId: String(first?.canvas_id || ''),
+      conversationId: String(first?.conversation_id || ''),
+      startedAt: Math.min(...ordered.map((row) => traceNumber(row.created_at))),
+      updatedAt: Math.max(...ordered.map((row) => traceNumber(row.created_at))),
+      traceCount: ordered.length,
+      name: ordered.find((row) => row.kind === 'llm')?.name || '',
+      ...summarizeAgentTraceRows(ordered),
+    };
+  });
+}
+
 export function registerCanvasAgentRoutes(
   app: Express,
   gate?: RequestHandler,
@@ -776,6 +832,7 @@ export function registerCanvasAgentRoutes(
     initCanvasAgentTurnSchema(db);
     initCanvasAgentLlmUsageSchema(db);
     initCanvasMediaUsageSchema(db);
+    initCanvasAgentTraceSchema(db);
     initCanvasAgentMemorySchema(db);
     initCanvasAgentApiKeySchema(db);
     // 双入口：浏览器走 cookie，脚本/MCP 走 Bearer（Agent Key）。
@@ -1454,6 +1511,31 @@ export function registerCanvasAgentRoutes(
         ...summarizeAgentTurns(db, req.authUser?.id || '', Date.now() - days * 86_400_000),
       });
     });
+    app.get('/api/canvas-agent/turns/:turnId/trace', ...protectedRoute, (req, res) => {
+      const turnId = String(req.params.turnId || '').trim();
+      if (!turnId) return res.status(400).json({ error: '缺少 turnId' });
+      const traces = listTurnTraces(db, req.authUser?.id || '', turnId);
+      return res.json({
+        turnId,
+        summary: summarizeAgentTraceRows(traces),
+        traces,
+      });
+    });
+    app.get('/api/canvas-agent/traces', ...protectedRoute, (req, res) => {
+      const limit = Math.min(Math.max(Math.floor(Number(req.query.limit) || 30), 1), 200);
+      const traces = listRecentTraces(
+        db,
+        req.authUser?.id || '',
+        String(req.query.canvasId || '').trim(),
+        limit,
+        String(req.query.conversationId || '').trim(),
+      );
+      return res.json({
+        limit,
+        traces,
+        turns: summarizeAgentTraceTurns(traces),
+      });
+    });
     // Agent Key：给脚本 / MCP 用的长期凭证。明文只出现一次。
     app.get('/api/canvas-agent/keys', ...protectedRoute, (req, res) => {
       return res.json({ keys: listAgentApiKeys(db, req.authUser?.id || '') });
@@ -1605,6 +1687,21 @@ export function registerCanvasAgentRoutes(
       ...(jobId ? { jobId } : {}),
     });
     const isSelfCheckRuntime = process.argv.some((arg) => arg.includes('check.ts'));
+    let traceSeq = 0;
+    let llmTraceRound = 0;
+    /** 自检运行不写 Trace，避免把自检请求/假 DB 混入真实观测。 */
+    const appendTrace = (payload: Omit<AgentTraceInput, 'userId' | 'canvasId' | 'conversationId' | 'turnId' | 'seq'>): void => {
+      if (!db || !turnId || isSelfCheckRuntime) return;
+      traceSeq += 1;
+      recordAgentTrace(db, {
+        ...payload,
+        userId: req.authUser?.id || '',
+        canvasId: conversation?.canvas_id || '',
+        conversationId: conversation?.id || '',
+        turnId,
+        seq: traceSeq,
+      });
+    };
     if (!isSelfCheckRuntime && askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '批准') {
       const text = '已提交节点生成任务（生成过程异步执行，完成后将自动进行视觉核验，期间可继续调整其他节点）。';
       streamText(res, text);
@@ -2592,15 +2689,54 @@ export function registerCanvasAgentRoutes(
           console.warn('[canvas-agent] billing record failed:', error instanceof Error ? error.message : String(error));
         }
       };
+      const recordLlmTrace = (
+        startedAt: number,
+        round: number,
+        useToolsFlag: boolean,
+        result?: Record<string, unknown>,
+        error?: unknown,
+      ) => {
+        const usage = (result?.usage && typeof result.usage === 'object' ? result.usage : {}) as Record<string, unknown>;
+        const choices = Array.isArray(result?.choices) ? result.choices as Array<{ finish_reason?: unknown }> : [];
+        let resultSummary = '';
+        if (result) {
+          try { resultSummary = extractTextLlmMessageContent(modelArg, result); } catch { resultSummary = ''; }
+        }
+        appendTrace({
+          kind: 'llm',
+          name: modelArg,
+          round,
+          ok: !error,
+          durationMs: Date.now() - startedAt,
+          argsJson: JSON.stringify({ messageCount: turnMessages.length, tools: useToolsFlag }),
+          resultSummary,
+          error: error instanceof Error ? error.message : error ? String(error) : '',
+          inputTokens: Number(usage.prompt_tokens ?? usage.input_tokens ?? 0),
+          cacheCreationTokens: Number(usage.cache_creation_input_tokens ?? 0),
+          cacheReadTokens: Number(usage.cache_read_input_tokens ?? 0),
+          outputTokens: Number(usage.completion_tokens ?? usage.output_tokens ?? 0),
+          finishReason: String(choices[0]?.finish_reason || ''),
+        });
+      };
+      const invokeModel = (useToolsFlag: boolean, includeThinkingFlag: boolean) => {
+        const startedAt = Date.now();
+        const round = ++llmTraceRound;
+        return callModel(modelArg, turnMessages, useToolsFlag, signal, ask, turnTools, stage, onUsage, includeThinkingFlag)
+          .then((result) => {
+            recordLlmTrace(startedAt, round, useToolsFlag, result);
+            contextUsageReporter?.(result);
+            return result;
+          })
+          .catch((error) => {
+            recordLlmTrace(startedAt, round, useToolsFlag, undefined, error);
+            throw error;
+          });
+      };
       if (terminalToolSeen || (useTools && remaining === 0)) {
         console.log('[canvas-agent] react budget', { used: usedToolCalls, max: MAX_TURN_TOOL_CALLS, tools: 0, mode: terminalToolSeen ? 'terminal-tool' : 'final-text' });
-        return callModel(modelArg, turnMessages, false, signal, ask, turnTools, stage, onUsage, false).then((result) => {
-          contextUsageReporter?.(result);
-          return result;
-        });
+        return invokeModel(false, false);
       }
-      return callModel(modelArg, turnMessages, useTools, signal, ask, turnTools, stage, onUsage, includeThinking).then((result) => {
-        contextUsageReporter?.(result);
+      return invokeModel(useTools, includeThinking).then((result) => {
         if (!useTools) return result;
         const calls = parseToolCalls(result);
         const kept = calls;
@@ -3420,7 +3556,33 @@ export function registerCanvasAgentRoutes(
           parseToolCalls,
           visibleText: (result) => extractTextLlmMessageContent(model, result),
           captureThinking,
-          executeTool: (call) => executeLiveInlineTool(call as unknown as ToolCall),
+          executeTool: async (call, context) => {
+            const startedAt = Date.now();
+            try {
+              const outcome = await executeLiveInlineTool(call as unknown as ToolCall);
+              appendTrace({
+                kind: 'tool',
+                name: call.function.name,
+                round: Number(context?.round || 0),
+                ok: true,
+                durationMs: Date.now() - startedAt,
+                argsJson: call.function.arguments,
+                resultSummary: outcome.content,
+              });
+              return outcome;
+            } catch (error) {
+              appendTrace({
+                kind: 'tool',
+                name: call.function.name,
+                round: Number(context?.round || 0),
+                ok: false,
+                durationMs: Date.now() - startedAt,
+                argsJson: call.function.arguments,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              throw error;
+            }
+          },
           hadToolExecution: () => executedToolThisTurn,
           stripTransientVision: () => {
             if (!liveVisionMessage) return;

@@ -30,7 +30,7 @@ export type LiveReactDeps = {
   parseToolCalls: (result: Record<string, unknown>) => LiveToolCall[];
   visibleText: (result: Record<string, unknown>) => string;
   captureThinking: (result: Record<string, unknown>) => void;
-  executeTool: (call: LiveToolCall) => Promise<LiveToolOutcome>;
+  executeTool: (call: LiveToolCall, context?: { round?: number }) => Promise<LiveToolOutcome>;
   /** 当前轮是否已有工具日志（用于收口判断）；由 route 侧回传。 */
   hadToolExecution: () => boolean;
   /** 摘除上一轮的临时视觉消息，避免跨轮污染。 */
@@ -177,7 +177,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     for (const call of inlineCalls) {
       let outcome: LiveToolOutcome;
       try {
-        outcome = await deps.executeTool(call);
+        outcome = await deps.executeTool(call, { round });
       } catch (error) {
         outcome = { content: JSON.stringify({ status: 'error', error: error instanceof Error ? error.message : String(error) }) };
       }
