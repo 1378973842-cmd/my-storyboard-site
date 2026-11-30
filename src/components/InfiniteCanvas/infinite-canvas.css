@@ -18,8 +18,8 @@
 }
 .infinite-canvas-root{width:100%;height:100%;position:relative;overflow:hidden;background:var(--page);color:var(--text);font-family:Inter,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;}
 
-.infinite-canvas-root { --ease:cubic-bezier(.4,0,.2,1); --spring:cubic-bezier(.34,1.56,.64,1); --radius-node:22px; --radius-panel:16px; --radius-ctl:10px; --radius-pill:999px; --page:#f8fafc; --grid:#d9e1ea; --panel:rgba(255,255,255,.92); --card:rgba(255,255,255,.96); --card-solid:#fff; --soft:#f8fafc; --soft-2:#f1f5f9; --line:#e8edf3; --line-2:#cbd5e1; --text:#111827; --muted:#64748b; --faint:#94a3b8; --shadow:rgba(15,23,42,.08); --strong:#111827; --strong-text:#fff; }
-.infinite-canvas-root.theme-dark { --page:#0e0e0e; --grid:rgba(255,255,255,.06); --panel:rgba(32,32,34,.78); --card:rgba(38,38,42,.94); --card-solid:rgba(38,38,42,.96); --soft:rgba(255,255,255,.04); --soft-2:rgba(255,255,255,.08); --line:rgba(255,255,255,.08); --line-2:rgba(255,255,255,.14); --text:#e5e2e1; --text-action:#fff; --muted:rgba(229,226,225,.72); --faint:rgba(229,226,225,.48); --shadow:rgba(0,0,0,.42); --strong:#ffb866; --strong-text:#1a1208; --link:rgba(141,205,255,.45);
+.infinite-canvas-root { --ease:cubic-bezier(.4,0,.2,1); --spring:cubic-bezier(.34,1.56,.64,1); --radius-node:22px; --radius-panel:16px; --radius-ctl:10px; --radius-pill:999px; --page:#f8fafc; --grid:#d9e1ea; --grid-fine:rgba(100,116,139,.055); --grid-major:rgba(100,116,139,.105); --panel:rgba(255,255,255,.92); --card:rgba(255,255,255,.96); --card-solid:#fff; --soft:#f8fafc; --soft-2:#f1f5f9; --line:#e8edf3; --line-2:#cbd5e1; --text:#111827; --muted:#64748b; --faint:#94a3b8; --shadow:rgba(15,23,42,.08); --strong:#111827; --strong-text:#fff; }
+.infinite-canvas-root.theme-dark { --page:#0e0e0e; --grid:rgba(255,255,255,.06); --grid-fine:rgba(255,255,255,.032); --grid-major:rgba(255,255,255,.068); --panel:rgba(32,32,34,.78); --card:rgba(38,38,42,.94); --card-solid:rgba(38,38,42,.96); --soft:rgba(255,255,255,.04); --soft-2:rgba(255,255,255,.08); --line:rgba(255,255,255,.08); --line-2:rgba(255,255,255,.14); --text:#e5e2e1; --text-action:#fff; --muted:rgba(229,226,225,.72); --faint:rgba(229,226,225,.48); --shadow:rgba(0,0,0,.42); --strong:#ffb866; --strong-text:#1a1208; --link:rgba(141,205,255,.45);
   /* 生成类主按钮：琥珀金属渐变（发送 / Run / gen-btn） */
   --gen-action-grad:linear-gradient(152deg, #ffe0b8 0%, #ffc078 28%, #ffb866 52%, #e8922a 78%, #b77100 100%);
   --gen-action-grad-hover:linear-gradient(152deg, #ffe9c8 0%, #ffd090 28%, #ffc278 52%, #f0a040 78%, #c88412 100%);
@@ -1507,7 +1507,41 @@
 .infinite-canvas-root .board.is-panning #world,
 .infinite-canvas-root .board.is-panning .links,
 .infinite-canvas-root .board.is-panning .node { cursor:grabbing !important; user-select:none !important; }
-.world { position:absolute; left:0; top:0; width:6000px; height:4000px; transform-origin:0 0; background-image:radial-gradient(circle, var(--grid) 1.4px, transparent 1.4px); background-size:28px 28px; }
+.canvas-grid {
+    position:absolute; inset:0; z-index:0; pointer-events:none;
+    background-position:0 0;
+    background-repeat:repeat;
+    background-image:
+        linear-gradient(to right, var(--grid-major) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-major) 1px, transparent 1px),
+        linear-gradient(to right, var(--grid-fine) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-fine) 1px, transparent 1px);
+    background-size:120px 120px, 120px 120px, 24px 24px, 24px 24px;
+}
+.canvas-grid.is-grid-far:not(.is-grid-dots) {
+    background-image:
+        linear-gradient(to right, var(--grid-major) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-major) 1px, transparent 1px);
+}
+.canvas-grid.is-grid-dots {
+    background-image:radial-gradient(circle, var(--grid-fine) 1.4px, transparent 1.5px);
+}
+.canvas-grid.is-grid-none { background-image:none; }
+.canvas-snap-guides {
+    position:absolute; inset:0; z-index:84; overflow:hidden; pointer-events:none;
+}
+.canvas-snap-guides[hidden] { display:none; }
+.canvas-snap-guide {
+    position:absolute; background:rgba(255,184,102,.9);
+    box-shadow:0 0 0 0.5px rgba(255,184,102,.18), 0 0 10px rgba(255,184,102,.18);
+}
+.canvas-snap-guide.is-x { width:1px; transform:translateX(-.5px); }
+.canvas-snap-guide.is-y { height:1px; transform:translateY(-.5px); }
+.infinite-canvas-root:not(.theme-dark) .canvas-snap-guide {
+    background:rgba(183,113,0,.82);
+    box-shadow:0 0 0 0.5px rgba(183,113,0,.12), 0 0 10px rgba(255,184,102,.18);
+}
+.world { position:absolute; left:0; top:0; width:6000px; height:4000px; transform-origin:0 0; background-image:none; }
 /* 连线永远在节点下方；命中走几何检测，删钮在 .link-controls；SVG 不拦端口点击 */
 .links { position:absolute; inset:0; width:6000px; height:4000px; overflow:visible; pointer-events:none; z-index:1; }
 .links.is-dragging-link { z-index:1; }

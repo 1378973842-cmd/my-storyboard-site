@@ -1184,6 +1184,7 @@ function bindDomElements(root) {
   resolveLiveShell();
   syncShellEditorClass();
   syncCanvasTopbarLabels();
+  applyCanvasGrid();
 }
 function syncCanvasTopbarLabels(){
   if(!canvas) return;
@@ -1208,6 +1209,7 @@ let nodes = [];
 let connections = [];
 let viewport = {x: -1800, y: -1000, scale: 1};
 let dragNode = null;
+let dragSnapGuides = [];
 let groupDropHighlightIds = new Set();
 /** mousedown 后、未超过拖动阈值前：纯点击不应走 endDrag / updateGroupMembership */
 let pendingNodeDrag = null;
@@ -2264,6 +2266,51 @@ function applyBoardBackground(color, { save = true } = {}){
 }
 export function getCanvasBoardBackground(){
     return boardBackgroundColor || canvas?.settings?.boardBg || defaultBoardBackground();
+}
+const CANVAS_GRID_STYLE_KEY = 'infinite-canvas-grid-style';
+function readCanvasGridStyle(){
+    try {
+        const saved = String(localStorage.getItem(CANVAS_GRID_STYLE_KEY) || '').trim();
+        return ['square', 'dots', 'none'].includes(saved) ? saved : 'square';
+    } catch(_) {
+        return 'square';
+    }
+}
+let canvasGridStyleMode = readCanvasGridStyle();
+export function getCanvasGridStyle(){
+    return canvasGridStyleMode;
+}
+/** 方格是 Figma/即梦风的默认背景；点阵保留旧视觉，无网格给纯净预览。 */
+export function setCanvasGridStyle(style){
+    const next = ['square', 'dots', 'none'].includes(String(style || '')) ? String(style) : 'square';
+    canvasGridStyleMode = next;
+    try { localStorage.setItem(CANVAS_GRID_STYLE_KEY, next); } catch(_) { /* ignore */ }
+    applyCanvasGrid();
+    if(typeof window !== 'undefined'){
+        window.dispatchEvent(new CustomEvent('canvas-grid-style-change', { detail: { style: next } }));
+    }
+    return next;
+}
+function applyCanvasGrid(){
+    const grid = typeof document !== 'undefined' ? document.getElementById('canvasGrid') : null;
+    if(!grid) return;
+    const scale = Math.max(0.01, viewport?.scale || 1);
+    const far = scale < 0.45;
+    grid.classList.toggle('is-grid-far', far);
+    grid.classList.toggle('is-grid-dots', canvasGridStyleMode === 'dots');
+    grid.classList.toggle('is-grid-none', canvasGridStyleMode === 'none');
+    grid.style.backgroundPosition = `${viewport?.x || 0}px ${viewport?.y || 0}px`;
+    if(canvasGridStyleMode === 'none'){
+        grid.style.backgroundSize = '';
+        return;
+    }
+    if(canvasGridStyleMode === 'dots'){
+        grid.style.backgroundSize = `${24 * scale}px ${24 * scale}px`;
+        return;
+    }
+    grid.style.backgroundSize = far
+        ? `${120 * scale}px ${120 * scale}px`
+        : `${120 * scale}px ${120 * scale}px, ${120 * scale}px ${120 * scale}px, ${24 * scale}px ${24 * scale}px, ${24 * scale}px ${24 * scale}px`;
 }
 export function getCanvasThemeMode(){
     return canvasThemeMode || readCanvasThemeMode();
@@ -4524,6 +4571,7 @@ function applyViewport(){
     if(!world) return;
     world.style.transform = `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`;
     canvasRoot?.classList.toggle('is-zoom-far', (viewport.scale || 1) < 0.35);
+    applyCanvasGrid();
     syncPortHitForScale();
     if(selectionHullPortFromMarquee && selected.size >= 2) syncSelectionHullPort();
     if(minimapState) updateMinimapViewport();
@@ -43347,6 +43395,7 @@ function pasteNodes(){
 function clearWindowPointerHandlers(){
     window.onmousemove = null;
     window.onmouseup = null;
+    clearDragSnapGuides();
     clearNodeDragWindowPtrUp();
 }
 let nodeDragWindowPtrUpCleanup = null;
@@ -43396,6 +43445,7 @@ function onNodePointerMove(e){
 function onNodePointerUp(e){
     if(pendingNodeDrag){
         pendingNodeDrag = null;
+        clearDragSnapGuides();
         clearWindowPointerHandlers();
         // 仅按下未拖动：收起抓取态，并确保控制台/格式栏在位
         requestAnimationFrame(() => {
@@ -43413,6 +43463,7 @@ function startNodeDrag(e, node){
     if(tryHandleGenRefPickPointer(e, node)) return;
     if(dragNode || resizeNode || pendingNodeDrag) return;
     if(startKnifeDrag(e)) return;
+    clearDragSnapGuides();
     // ponytail: 文本图台 mousedown+preventDefault 会吞 mouseup，松手后节点仍黏鼠标
     if(node?.type !== 'prompt' && e.cancelable) e.preventDefault();
     e.stopPropagation();
@@ -43447,6 +43498,7 @@ function startSelectionHullDrag(e){
     if(e.button !== 0) return;
     if(selectDrag || dragNode || resizeNode || pendingNodeDrag) return;
     if(selected.size < 2) return;
+    clearDragSnapGuides();
     let primary = null;
     for(const id of selected){
         const n = nodes.find(x => x.id === id);
@@ -43469,6 +43521,96 @@ function startSelectionHullDrag(e){
     dragNode = null;
     wireNodeDragWindowListeners();
 }
+const DRAG_SNAP_SCREEN_PX = 6;
+function ensureDragSnapLayer(){
+    if(!board) return null;
+    let layer = board.querySelector(':scope > .canvas-snap-guides');
+    if(!layer){
+        layer = document.createElement('div');
+        layer.className = 'canvas-snap-guides';
+        layer.hidden = true;
+        board.appendChild(layer);
+    }
+    return layer;
+}
+function clearDragSnapGuides(){
+    dragSnapGuides = [];
+    const layer = board?.querySelector(':scope > .canvas-snap-guides');
+    if(!layer) return;
+    layer.innerHTML = '';
+    layer.hidden = true;
+}
+function renderDragSnapGuides(guides){
+    const layer = ensureDragSnapLayer();
+    if(!layer) return;
+    layer.innerHTML = '';
+    if(!guides?.length){
+        layer.hidden = true;
+        return;
+    }
+    const scale = Math.max(0.01, viewport.scale || 1);
+    layer.hidden = false;
+    guides.forEach(guide => {
+        const line = document.createElement('div');
+        line.className = `canvas-snap-guide is-${guide.axis}`;
+        if(guide.axis === 'x'){
+            line.style.left = `${viewport.x + guide.line * scale}px`;
+            line.style.top = `${viewport.y + guide.start * scale}px`;
+            line.style.height = `${Math.max(1, (guide.end - guide.start) * scale)}px`;
+        } else {
+            line.style.top = `${viewport.y + guide.line * scale}px`;
+            line.style.left = `${viewport.x + guide.start * scale}px`;
+            line.style.width = `${Math.max(1, (guide.end - guide.start) * scale)}px`;
+        }
+        layer.appendChild(line);
+    });
+}
+function findDragSnapAxis(bounds, movingIds, axis, threshold){
+    const start = axis === 'x' ? bounds.x : bounds.y;
+    const size = axis === 'x' ? bounds.w : bounds.h;
+    if(!(size > 0)) return null;
+    const movingLines = [start, start + size / 2, start + size];
+    let best = null;
+    nodes.forEach(other => {
+        if(movingIds.has(other.id) || isNodeDisabled(other) || other.deprecated) return;
+        const r = nodeRect(other);
+        if(!(r.w > 0) || !(r.h > 0)) return;
+        const otherStart = axis === 'x' ? r.x : r.y;
+        const otherSize = axis === 'x' ? r.w : r.h;
+        const otherLines = [otherStart, otherStart + otherSize / 2, otherStart + otherSize];
+        movingLines.forEach(movingLine => {
+            otherLines.forEach(otherLine => {
+                const delta = otherLine - movingLine;
+                const distance = Math.abs(delta);
+                if(distance <= threshold && (!best || distance < best.distance)){
+                    best = {delta, line: otherLine, other: {x:r.x, y:r.y, w:r.w, h:r.h}, distance};
+                }
+            });
+        });
+    });
+    return best;
+}
+function dragSnapGuidesFor(xSnap, ySnap, bounds){
+    const pad = 14 / Math.max(0.01, viewport.scale || 1);
+    const guides = [];
+    if(xSnap){
+        guides.push({
+            axis: 'x',
+            line: xSnap.line,
+            start: Math.min(bounds.y, xSnap.other.y) - pad,
+            end: Math.max(bounds.y + bounds.h, xSnap.other.y + xSnap.other.h) + pad,
+        });
+    }
+    if(ySnap){
+        guides.push({
+            axis: 'y',
+            line: ySnap.line,
+            start: Math.min(bounds.x, ySnap.other.x) - pad,
+            end: Math.max(bounds.x + bounds.w, ySnap.other.x + ySnap.other.w) + pad,
+        });
+    }
+    return guides;
+}
 function onNodeDrag(e){
     if(!dragNode) return;
     lastBoardInteractionAt = Date.now();
@@ -43477,22 +43619,49 @@ function onNodeDrag(e){
     const dy = (e.clientY - dragNode.sy) / viewport.scale;
     dragNode.node.x = dragNode.ox + dx;
     dragNode.node.y = dragNode.oy + dy;
+    (dragNode.children || []).forEach(childDrag => {
+        childDrag.node.x = childDrag.ox + dx;
+        childDrag.node.y = childDrag.oy + dy;
+    });
+    const movingIds = new Set([dragNode.node.id, ...(dragNode.children || []).map(c => c.node.id)]);
+    const movingNodes = [dragNode.node, ...(dragNode.children || []).map(c => c.node)].filter(Boolean);
+    let xSnap = null;
+    let ySnap = null;
+    if(!(e.ctrlKey || e.metaKey)){
+        const rawBounds = nodeBounds([...movingIds]);
+        if(rawBounds.w > 0 && rawBounds.h > 0){
+            const threshold = DRAG_SNAP_SCREEN_PX / Math.max(0.01, viewport.scale || 1);
+            xSnap = findDragSnapAxis(rawBounds, movingIds, 'x', threshold);
+            ySnap = findDragSnapAxis(rawBounds, movingIds, 'y', threshold);
+            if(xSnap){
+                movingNodes.forEach(node => { node.x = Number(node.x || 0) + xSnap.delta; });
+            }
+            if(ySnap){
+                movingNodes.forEach(node => { node.y = Number(node.y || 0) + ySnap.delta; });
+            }
+        }
+    }
     const el = nodesEl.querySelector(`.node[data-id="${dragNode.node.id}"]`);
     if(el){
         el.style.left = `${dragNode.node.x}px`;
         el.style.top = `${dragNode.node.y}px`;
     }
     (dragNode.children || []).forEach(childDrag => {
-        childDrag.node.x = childDrag.ox + dx;
-        childDrag.node.y = childDrag.oy + dy;
         const childEl = nodesEl.querySelector(`.node[data-id="${childDrag.node.id}"]`);
         if(childEl){
             childEl.style.left = `${childDrag.node.x}px`;
             childEl.style.top = `${childDrag.node.y}px`;
         }
     });
-    const movingIds = new Set([dragNode.node.id, ...(dragNode.children || []).map(c => c.node.id)]);
-    updateGroupDropHighlights([dragNode.node, ...(dragNode.children || []).map(c => c.node)], lastMouseBoard);
+    if(xSnap || ySnap){
+        const snappedBounds = nodeBounds([...movingIds]);
+        dragSnapGuides = dragSnapGuidesFor(xSnap, ySnap, snappedBounds);
+        renderDragSnapGuides(dragSnapGuides);
+    } else {
+        clearDragSnapGuides();
+        dragSnapGuides = [];
+    }
+    updateGroupDropHighlights(movingNodes, lastMouseBoard);
     scheduleLinkGeometryRefresh(movingIds);
     scheduleMinimapRender({ positionsOnly: true });
     // 拖动中控制台已收起，不必每帧跟位
@@ -44026,6 +44195,7 @@ function sanitizeConnections(){
 function endDrag(event=null){
     clearBoardPanListeners();
     clearAllDragRaisedNodes();
+    clearDragSnapGuides();
     const panState = dragBoard;
     const nodeState = dragNode;
     const resizeState = resizeNode;

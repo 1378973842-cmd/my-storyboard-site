@@ -12,6 +12,8 @@ export function consumeQueuedCanvasFavoriteNavigation(): Promise<{
 }>;
 
 export function getCanvasBoardBackground(): string;
+export function getCanvasGridStyle(): 'square' | 'dots' | 'none';
+export function setCanvasGridStyle(style: 'square' | 'dots' | 'none'): 'square' | 'dots' | 'none';
 export function getCanvasThemeMode(): 'dark' | 'light';
 export function setCanvasThemeMode(mode: 'dark' | 'light'): 'dark' | 'light';
 export function getCanvasViewportScale(): number;

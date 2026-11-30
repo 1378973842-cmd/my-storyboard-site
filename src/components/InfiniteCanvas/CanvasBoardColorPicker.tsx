@@ -4,10 +4,12 @@ import { Check, LayoutTemplate, MapPinned, Maximize2, X } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import {
   fitCanvasViewportAll,
+  getCanvasGridStyle,
   getCanvasThemeMode,
   isCanvasMinimapVisible,
   isInfiniteCanvasEditorOpen,
   resetCanvasViewportZoom,
+  setCanvasGridStyle,
   setCanvasThemeMode,
   subscribeCanvasViewportScale,
   toggleCanvasMinimapVisible,
@@ -18,6 +20,11 @@ const DOCK_ICON = 'h-[15px] w-[15px]';
 const THEME_OPTIONS = [
   { id: 'dark' as const, label: '夜间', desc: '炭黑 · 琥珀光', bg: '#12100E' },
   { id: 'light' as const, label: '日间', desc: '米白 · 深色字', bg: '#F8FAFC' },
+];
+const GRID_OPTIONS = [
+  { id: 'square' as const, label: '方格' },
+  { id: 'dots' as const, label: '点阵' },
+  { id: 'none' as const, label: '无' },
 ];
 const THEME_HEX: Record<'dark' | 'light', string> = { dark: '#12100E', light: '#F8FAFC' };
 
@@ -105,6 +112,7 @@ export const CanvasLeftDock = memo(function CanvasLeftDock({
   const [themeMode, setThemeMode] = useState<'dark' | 'light'>(() => getCanvasThemeMode());
   const [zoomPct, setZoomPct] = useState(100);
   const [minimapOn, setMinimapOn] = useState(() => isCanvasMinimapVisible());
+  const [gridStyle, setGridStyle] = useState(() => getCanvasGridStyle());
   const boardDark = themeMode === 'dark';
   const themeHex = THEME_HEX[themeMode];
 
@@ -185,6 +193,34 @@ export const CanvasLeftDock = memo(function CanvasLeftDock({
                 </div>
 
                 <div className={boardDark ? 'h-px bg-white/[0.06]' : 'h-px bg-black/[0.06]'} />
+
+                <div className="px-3 pb-2.5 pt-2">
+                  <div className={cn('mb-1.5 flex items-center justify-between text-[10.5px]', boardDark ? 'text-[#e5e2e1]/45' : 'text-[#111827]/45')}>
+                    <span>背景网格</span>
+                    <span>{GRID_OPTIONS.find((option) => option.id === gridStyle)?.label}</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {GRID_OPTIONS.map((option) => {
+                      const selected = gridStyle === option.id;
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => setGridStyle(setCanvasGridStyle(option.id))}
+                          className={cn(
+                            'rounded-[8px] px-2 py-1.5 text-[11px] font-medium transition-colors cursor-pointer',
+                            selected
+                              ? (boardDark ? 'bg-white/[0.09] text-[#ffb866]' : 'bg-black/[0.06] text-[#b77100]')
+                              : (boardDark ? 'text-[#e5e2e1]/55 hover:bg-white/[0.05]' : 'text-[#111827]/55 hover:bg-black/[0.04]'),
+                          )}
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
 
                 <div className="space-y-1.5 px-2.5 py-2.5">
                   {THEME_OPTIONS.map((t) => {

@@ -887,6 +887,7 @@ export const InfiniteCanvasShell = memo(function InfiniteCanvasShell({
                   <div id="nodeOutputMenu" className="create-menu"></div>
                   <div id="imageNodeMenu" className="create-menu"></div>
                   <div id="selectionMenu" className="create-menu selection-menu"></div>
+                  <div id="canvasGrid" className="canvas-grid" aria-hidden="true"></div>
                   <div id="world" className="world">
                       <svg id="links" className="links"></svg>
                       <div id="linkControls" className="link-controls"></div>
