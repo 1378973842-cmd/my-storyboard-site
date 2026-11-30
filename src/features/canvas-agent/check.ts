@@ -2297,6 +2297,9 @@ assert.ok(playbookLoaded[0].startsWith('# 制作编排'));
 assert.ok(playbookLoaded[0].endsWith(playbookBodies[0]));
 assert.ok(playbookLoaded[1].startsWith('# 制作编排'));
 assert.ok(playbookLoaded[1].endsWith(playbookBodies[1]));
+assert.doesNotMatch(readPlaybookForAgent(process.cwd(), 'mx-shell-prompt'), /# 制作编排/);
+assert.doesNotMatch(readPlaybookForAgent(process.cwd(), 'sd25-pe-shot-director'), /# 制作编排/);
+assert.match(readPlaybookForAgent(process.cwd(), 'canvas-combat-fx'), /# 制作编排/);
 assert.equal(inferAppliedPlaybookStage('canvas-video-piece', [
   { type: 'create_node', tempId: 'gen', nodeType: 'generator' },
   { type: 'create_node', tempId: 'vid', nodeType: 'video' },

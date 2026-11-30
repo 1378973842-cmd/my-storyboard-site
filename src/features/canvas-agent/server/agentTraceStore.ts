@@ -83,6 +83,7 @@ export function initCanvasAgentTraceSchema(db: InstanceType<typeof Database>): v
 }
 
 function traceText(value: unknown, max = MAX_TRACE_TEXT): string {
+  if (value === undefined || value === null || value === '') return '';
   let text = typeof value === 'string' ? value : JSON.stringify(value ?? '');
   text = String(text || '').replace(IMAGE_DATA_RE, '[image/base64 omitted]');
   if (!text) return '';

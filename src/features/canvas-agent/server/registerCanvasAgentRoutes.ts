@@ -2053,16 +2053,19 @@ export function registerCanvasAgentRoutes(
       && !/继续|接着|下一步|按刚才|按上面|生成视频|建.*视频|分镜/i.test(turnMessage);
     // 技能芯片被清掉也不该逃出打斗闸：会话里有阶段数据就仍按特效打斗处理；
     // 但明确的直接做请求不能被既有视频 task 劫持。
-    const combatSession = !directIntent && (requestedPlaybookId === 'canvas-combat-fx'
+    const explicitNonCombatSkill = Boolean(requestedPlaybookId) && requestedPlaybookId !== 'canvas-combat-fx';
+    const combatSession = !explicitNonCombatSkill && !directIntent && (requestedPlaybookId === 'canvas-combat-fx'
       || Boolean(gateStage)
       || Boolean(gateFacts.anchor_choice)
       || Boolean(gateFacts.character_anchor));
     const storedSkill = String(storedStage.playbookId || taskBefore?.skill || '');
     const effectivePlaybookId = directIntent
       ? ''
-      : (combatSession
-        ? 'canvas-combat-fx'
-        : (requestedPlaybookId || (taskBefore ? storedSkill : (isSelfCheckRuntime ? storedSkill : '')) || ''));
+      : (explicitNonCombatSkill
+        ? requestedPlaybookId
+        : (combatSession
+          ? 'canvas-combat-fx'
+          : (requestedPlaybookId || (taskBefore ? storedSkill : (isSelfCheckRuntime ? storedSkill : '')) || '')));
     if (db && conversation && effectivePlaybookId) {
       try {
         writeConversationStageData(db, req.authUser?.id || '', conversation.id, { playbookId: effectivePlaybookId });
@@ -2869,7 +2872,8 @@ export function registerCanvasAgentRoutes(
     })();
     // 方向阶段、还没锚点：强制第一张卡先确认主角，别默认画布里的阿波罗。
     const hasVideoNodeAlready = effectedNodes.some((n) => n.nodeType === 'video');
-    const stageAnchor = `\n\n[stage_anchor] 当前激活技能：${effectivePlaybookId || 'none'} | 当前阶段：${taskForTurn?.current || gateStage || 'direction'} | 已确认锚点：主角=${String(syncFacts.character_anchor || '') || '未定'} 对手=${String(syncFacts.opponent_anchor || '') || '未定'} 场景=${String(syncFacts.scene_anchor || '') || '未定'}。请严格按照 <active_user_skill> 中对应阶段的步骤推理并执行。`;
+    const nonProductionSkill = Boolean(effectivePlaybookId) && !selectedPlaybook?.videoShape;
+    const stageAnchor = nonProductionSkill ? '' : `\n\n[stage_anchor] 当前激活技能：${effectivePlaybookId || 'none'} | 当前阶段：${taskForTurn?.current || gateStage || 'direction'} | 已确认锚点：主角=${String(syncFacts.character_anchor || '') || '未定'} 对手=${String(syncFacts.opponent_anchor || '') || '未定'} 场景=${String(syncFacts.scene_anchor || '') || '未定'}。请严格按照 <active_user_skill> 中对应阶段的步骤推理并执行。`;
     const stageRule = allAnchorsGenerated && !effectedNodes.some((n) => n.nodeType === 'video')
       ? '\n\n[stage_rule] 【锚点资产 AI 自动自检阶段】请直接基于附图输出像素级核验结论并按双层自检分流；不要发送「三张锚点图检查」人工审阅卡。具体规范见 [stage_spec]。'
       : taskForTurn?.current === 'anchor_runs' && allAnchorsGenerated && !reviewApproved && !reviewReworking
@@ -2894,9 +2898,9 @@ export function registerCanvasAgentRoutes(
     ]
       .map(([label, key]) => [label, String(gateFacts[key] || '')] as const)
       .filter(([, value]) => value);
-    const anchorLock = anchorEntries.length
+    const anchorLock = nonProductionSkill ? '' : (anchorEntries.length
       ? `\n\n[anchor_lock] 当前锚点（生成节点必须引用这些，不要用旧版本）：${anchorEntries.map(([label, value]) => `${label}=${value}`).join('；')}`
-      : '';
+      : '');
     // 账本存在时不再用数据库阶段文案：当前位置只由 task.md 的第一条未划掉 todo 给出。
     const changelogRuleText = changelog
       ? `\n\n[canvas_changelog]\n${changelog}\n[canvas_changelog_rule] 1. 若 changelog 显示用户手动修改了节点参数（updateNode），请直接信任用户的编辑，不回读覆盖；2. 若上游锚点被替换或重跑且下游成片 video 节点已生成过，下游结果一律作废，请调用 ask_user 询问用户是在原节点重生成还是新建替换。`

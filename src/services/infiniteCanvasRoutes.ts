@@ -187,10 +187,14 @@ export function readPlaybookSkillFile(projectRoot: string, playbookId: string, f
 }
 
 // 骨架按需：有 playbookId 才拼。制作编排是三条 skill 共用的中间层，同一条件加载。
+// 现在只给真正有 videoShape 的制作技能拼接，普通提示词技能只返回自己的主正文。
 export function readPlaybookForAgent(projectRoot: string, playbookId: string): string {
   const skeleton = readRegisteredPlaybookText(projectRoot, playbookId);
   if (!skeleton) return "";
-  const orchestration = readPromptFile("prompts/production-orchestration.md", projectRoot).trim();
+  const playbook = agentPlaybooks.find((entry) => entry.id === String(playbookId || "").trim());
+  const orchestration = playbook?.videoShape
+    ? readPromptFile("prompts/production-orchestration.md", projectRoot).trim()
+    : "";
   const isSelfCheckRuntime = process.argv.some((arg) => arg.includes("check.ts"));
   const inputs = playbookId === "canvas-combat-fx" && !isSelfCheckRuntime
     ? readPromptFile("prompts/playbook_combat_fx.inputs.md", projectRoot).trim()
