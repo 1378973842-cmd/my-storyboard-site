@@ -2299,13 +2299,14 @@ function applyCanvasGrid(){
     grid.classList.toggle('is-grid-far', far);
     grid.classList.toggle('is-grid-dots', canvasGridStyleMode === 'dots');
     grid.classList.toggle('is-grid-none', canvasGridStyleMode === 'none');
+    grid.classList.toggle('is-dots-hidden', canvasGridStyleMode === 'dots' && scale < 0.35);
     grid.style.backgroundPosition = `${viewport?.x || 0}px ${viewport?.y || 0}px`;
     if(canvasGridStyleMode === 'none'){
         grid.style.backgroundSize = '';
         return;
     }
     if(canvasGridStyleMode === 'dots'){
-        grid.style.backgroundSize = `${18 * scale}px ${18 * scale}px`;
+        grid.style.backgroundSize = `${90 * scale}px ${90 * scale}px, ${18 * scale}px ${18 * scale}px`;
         return;
     }
     grid.style.backgroundSize = far
@@ -43573,7 +43574,7 @@ function findDragSnapAxis(bounds, movingIds, axis, threshold){
     let best = null;
     nodes.forEach(other => {
         if(movingIds.has(other.id) || isNodeDisabled(other) || other.deprecated) return;
-        const r = nodeRect(other);
+        const r = visualSnapRect(other);
         if(!(r.w > 0) || !(r.h > 0)) return;
         const otherStart = axis === 'x' ? r.x : r.y;
         const otherSize = axis === 'x' ? r.w : r.h;
@@ -43608,7 +43609,7 @@ function collectDragSnapAxisGuides(bounds, movingIds, axis){
     const byLine = new Map();
     nodes.forEach(other => {
         if(movingIds.has(other.id) || isNodeDisabled(other) || other.deprecated) return;
-        const r = nodeRect(other);
+        const r = visualSnapRect(other);
         if(!(r.w > 0) || !(r.h > 0)) return;
         const otherStart = axis === 'x' ? r.x : r.y;
         const otherSize = axis === 'x' ? r.w : r.h;
@@ -43671,7 +43672,7 @@ function onNodeDrag(e){
     let xSnap = null;
     let ySnap = null;
     if(!(e.ctrlKey || e.metaKey)){
-        const rawBounds = nodeBounds([...movingIds]);
+        const rawBounds = visualSnapBounds([...movingIds]);
         if(rawBounds.w > 0 && rawBounds.h > 0){
             const threshold = DRAG_SNAP_SCREEN_PX / Math.max(0.01, viewport.scale || 1);
             xSnap = findDragSnapAxis(rawBounds, movingIds, 'x', threshold);
@@ -43697,7 +43698,7 @@ function onNodeDrag(e){
         }
     });
     if(xSnap || ySnap){
-        const snappedBounds = nodeBounds([...movingIds]);
+        const snappedBounds = visualSnapBounds([...movingIds]);
         dragSnapGuides = dragSnapGuidesFor(xSnap, ySnap, snappedBounds, movingIds);
         renderDragSnapGuides(dragSnapGuides);
     } else {
@@ -44302,6 +44303,39 @@ function endDrag(event=null){
             }
         });
     } else if(boardPanMoved) scheduleViewportSave();
+}
+const SNAP_VISUAL_SELECTOR = '.image-preview-wrap, .gen-stage-frame, .agent-result-frame, .video-player-wrap, .text-stage-frame, .output-img-wrap, .media-card, .node-body';
+/** Align snapping to the visible card body instead of the .node box that includes the title row. */
+function visualSnapRect(node){
+    if(!node) return {x:0, y:0, w:0, h:0};
+    const nodeEl = nodesEl?.querySelector(`.node[data-id="${CSS.escape(String(node.id || ''))}"]`);
+    if(!nodeEl || !board) return nodeRect(node);
+    const boardRect = board.getBoundingClientRect();
+    const scale = Math.max(0.01, viewport.scale || 1);
+    const candidates = SNAP_VISUAL_SELECTOR.split(', ').map(selector => nodeEl.querySelector(selector)).filter(Boolean);
+    for(const el of candidates){
+        const rect = el.getBoundingClientRect();
+        if(rect.width < 1 || rect.height < 1) continue;
+        return {
+            x:(rect.left - boardRect.left - viewport.x) / scale,
+            y:(rect.top - boardRect.top - viewport.y) / scale,
+            w:rect.width / scale,
+            h:rect.height / scale,
+        };
+    }
+    return nodeRect(node);
+}
+function visualSnapBounds(ids){
+    const rects = ids.map(id => {
+        const node = nodes.find(item => item.id === id);
+        return node ? visualSnapRect(node) : null;
+    }).filter(Boolean);
+    if(!rects.length) return {x:0, y:0, w:0, h:0};
+    const x1 = Math.min(...rects.map(r => r.x));
+    const y1 = Math.min(...rects.map(r => r.y));
+    const x2 = Math.max(...rects.map(r => r.x + r.w));
+    const y2 = Math.max(...rects.map(r => r.y + r.h));
+    return {x:x1, y:y1, w:x2 - x1, h:y2 - y1};
 }
 function nodeRect(n){
     const el = nodesEl.querySelector(`.node[data-id="${n.id}"]`);
