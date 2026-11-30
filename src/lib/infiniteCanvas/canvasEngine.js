@@ -2271,9 +2271,9 @@ const CANVAS_GRID_STYLE_KEY = 'infinite-canvas-grid-style';
 function readCanvasGridStyle(){
     try {
         const saved = String(localStorage.getItem(CANVAS_GRID_STYLE_KEY) || '').trim();
-        return ['square', 'dots', 'none'].includes(saved) ? saved : 'square';
+        return ['square', 'dots', 'none'].includes(saved) ? saved : 'dots';
     } catch(_) {
-        return 'square';
+        return 'dots';
     }
 }
 let canvasGridStyleMode = readCanvasGridStyle();
@@ -2282,7 +2282,7 @@ export function getCanvasGridStyle(){
 }
 /** 方格是 Figma/即梦风的默认背景；点阵保留旧视觉，无网格给纯净预览。 */
 export function setCanvasGridStyle(style){
-    const next = ['square', 'dots', 'none'].includes(String(style || '')) ? String(style) : 'square';
+    const next = ['square', 'dots', 'none'].includes(String(style || '')) ? String(style) : 'dots';
     canvasGridStyleMode = next;
     try { localStorage.setItem(CANVAS_GRID_STYLE_KEY, next); } catch(_) { /* ignore */ }
     applyCanvasGrid();
@@ -2305,7 +2305,7 @@ function applyCanvasGrid(){
         return;
     }
     if(canvasGridStyleMode === 'dots'){
-        grid.style.backgroundSize = `${24 * scale}px ${24 * scale}px`;
+        grid.style.backgroundSize = `${18 * scale}px ${18 * scale}px`;
         return;
     }
     grid.style.backgroundSize = far
@@ -43590,25 +43590,68 @@ function findDragSnapAxis(bounds, movingIds, axis, threshold){
     });
     return best;
 }
-function dragSnapGuidesFor(xSnap, ySnap, bounds){
-    const pad = 14 / Math.max(0.01, viewport.scale || 1);
+function dragSnapGap(bounds, other, axis){
+    if(axis === 'x'){
+        if(bounds.y + bounds.h <= other.y) return [bounds.y + bounds.h, other.y];
+        if(other.y + other.h <= bounds.y) return [other.y + other.h, bounds.y];
+        return null;
+    }
+    if(bounds.x + bounds.w <= other.x) return [bounds.x + bounds.w, other.x];
+    if(other.x + other.w <= bounds.x) return [other.x + other.w, bounds.x];
+    return null;
+}
+function collectDragSnapAxisGuides(bounds, movingIds, axis){
+    const start = axis === 'x' ? bounds.x : bounds.y;
+    const size = axis === 'x' ? bounds.w : bounds.h;
+    if(!(size > 0)) return [];
+    const movingLines = [start, start + size / 2, start + size];
+    const byLine = new Map();
+    nodes.forEach(other => {
+        if(movingIds.has(other.id) || isNodeDisabled(other) || other.deprecated) return;
+        const r = nodeRect(other);
+        if(!(r.w > 0) || !(r.h > 0)) return;
+        const otherStart = axis === 'x' ? r.x : r.y;
+        const otherSize = axis === 'x' ? r.w : r.h;
+        const otherLines = [otherStart, otherStart + otherSize / 2, otherStart + otherSize];
+        const gap = dragSnapGap(bounds, r, axis);
+        if(!gap || gap[1] - gap[0] <= 0.5) return;
+        movingLines.forEach(movingLine => {
+            otherLines.forEach(otherLine => {
+                if(Math.abs(movingLine - otherLine) > 1) return;
+                const key = String(Math.round(otherLine * 100) / 100);
+                let entry = byLine.get(key);
+                if(!entry){
+                    entry = {axis, line: otherLine, ranges: []};
+                    byLine.set(key, entry);
+                }
+                entry.ranges.push(gap);
+            });
+        });
+    });
     const guides = [];
-    if(xSnap){
-        guides.push({
-            axis: 'x',
-            line: xSnap.line,
-            start: Math.min(bounds.y, xSnap.other.y) - pad,
-            end: Math.max(bounds.y + bounds.h, xSnap.other.y + xSnap.other.h) + pad,
+    byLine.forEach(entry => {
+        const ranges = entry.ranges
+            .slice()
+            .sort((a, b) => a[0] - b[0])
+            .reduce((merged, range) => {
+                const last = merged[merged.length - 1];
+                if(last && range[0] <= last[1] + 0.5){
+                    last[1] = Math.max(last[1], range[1]);
+                } else {
+                    merged.push([range[0], range[1]]);
+                }
+                return merged;
+            }, []);
+        ranges.forEach(range => {
+            guides.push({axis: entry.axis, line: entry.line, start: range[0], end: range[1]});
         });
-    }
-    if(ySnap){
-        guides.push({
-            axis: 'y',
-            line: ySnap.line,
-            start: Math.min(bounds.x, ySnap.other.x) - pad,
-            end: Math.max(bounds.x + bounds.w, ySnap.other.x + ySnap.other.w) + pad,
-        });
-    }
+    });
+    return guides;
+}
+function dragSnapGuidesFor(xSnap, ySnap, bounds, movingIds){
+    const guides = [];
+    if(xSnap) guides.push(...collectDragSnapAxisGuides(bounds, movingIds, 'x'));
+    if(ySnap) guides.push(...collectDragSnapAxisGuides(bounds, movingIds, 'y'));
     return guides;
 }
 function onNodeDrag(e){
@@ -43655,7 +43698,7 @@ function onNodeDrag(e){
     });
     if(xSnap || ySnap){
         const snappedBounds = nodeBounds([...movingIds]);
-        dragSnapGuides = dragSnapGuidesFor(xSnap, ySnap, snappedBounds);
+        dragSnapGuides = dragSnapGuidesFor(xSnap, ySnap, snappedBounds, movingIds);
         renderDragSnapGuides(dragSnapGuides);
     } else {
         clearDragSnapGuides();
