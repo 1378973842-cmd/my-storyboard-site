@@ -120,6 +120,8 @@ export type AgentJobView = {
   request?: Record<string, unknown>;
   result?: Record<string, unknown>;
   observations?: Array<Record<string, unknown>>;
+  watching_node_ids?: string[];
+  watching_started_at?: number;
   error?: string;
   created_at: number;
   updated_at: number;
@@ -136,6 +138,27 @@ export async function listAgentJobs(
   const query = `conversation_id=${encodeURIComponent(conversationId)}${options.activeOnly ? '&active=1' : ''}`;
   const data = await requestJson<{ jobs: AgentJobView[] }>(`/api/canvas-agent/jobs?${query}`);
   return Array.isArray(data.jobs) ? data.jobs : [];
+}
+
+export type AgentPendingWakeup = {
+  needsWakeup: boolean;
+  completedIds: string[];
+  failedIds: string[];
+  summary: string;
+};
+
+/** 刷新/重开页面后，用服务端 job 的 watchingNodeIds 与画布真实状态补齐审图续接。 */
+export async function getPendingAgentWakeup(conversationId: string): Promise<AgentPendingWakeup> {
+  if (!conversationId) return { needsWakeup: false, completedIds: [], failedIds: [], summary: '' };
+  const data = await requestJson<Partial<AgentPendingWakeup>>(
+    `/api/canvas-agent/conversations/${encodeURIComponent(conversationId)}/pending-wakeup`,
+  );
+  return {
+    needsWakeup: data?.needsWakeup === true,
+    completedIds: Array.isArray(data?.completedIds) ? data.completedIds.map(String) : [],
+    failedIds: Array.isArray(data?.failedIds) ? data.failedIds.map(String) : [],
+    summary: String(data?.summary || ''),
+  };
 }
 
 /** 一步执行完的观察结果。下一步规划（C）和服务端续跑（B）都读它。 */

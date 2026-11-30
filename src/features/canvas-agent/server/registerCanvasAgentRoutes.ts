@@ -116,6 +116,7 @@ import {
   getAgentJob,
   initCanvasAgentJobSchema,
   listAgentJobs,
+  setAgentJobWatchingNodeIds,
   setAgentJobSteps,
   touchAgentJob,
   transitionAgentJob,
@@ -133,9 +134,11 @@ import {
   deleteAgentMemory,
   initCanvasAgentMemorySchema,
   listAgentMemory,
+  listScopedAgentMemory,
+  rankAgentMemories,
   upsertAgentMemory,
 } from './agentMemoryStore.js';
-import { memoryHitsPrompt, memoryPromptPrefix, searchMemoryHits } from '../core/memory.js';
+import { memoryHitsPrompt, memoryPromptPrefix } from '../core/memory.js';
 import { compactHistory } from '../core/history.js';
 import { COMBAT_ANCHOR_NOTICE, COMBAT_OPPONENT_NOTICE, COMBAT_REVIEW_NOTICE, COMBAT_SCENE_NOTICE, combatStageDecision } from '../core/combatStage.js';
 import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal } from '../core/runProposal.js';
@@ -818,6 +821,30 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
   });
 }
 
+function latestRunApprovalNodeIds(
+  db: InstanceType<typeof Database>,
+  userId: string,
+  conversationId: string,
+  cardId = '',
+): string[] {
+  const row = db.prepare(
+    `SELECT metadata_json FROM canvas_agent_messages
+     WHERE conversation_id = ? AND user_id = ? AND role = 'assistant'
+       AND EXISTS (SELECT 1 FROM json_each(metadata_json, '$.asks') WHERE json_extract(value, '$.mode') = 'approve_run_node')
+     ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+  ).get(conversationId, userId) as { metadata_json?: string } | undefined;
+  if (!row?.metadata_json) return [];
+  try {
+    const parsed = JSON.parse(String(row.metadata_json || '{}')) as { asks?: AskCard[] };
+    const cards = Array.isArray(parsed.asks) ? parsed.asks : [];
+    const card = (cardId ? cards.find((item) => item.id === cardId) : null)
+      || [...cards].reverse().find((item) => item.mode === 'approve_run_node');
+    return [...new Set((card?.node_keys || []).map((id) => String(id || '').trim()).filter(Boolean))];
+  } catch {
+    return [];
+  }
+}
+
 export function registerCanvasAgentRoutes(
   app: Express,
   gate?: RequestHandler,
@@ -1272,6 +1299,53 @@ export function registerCanvasAgentRoutes(
       }
       return res.json({ updated });
     });
+    app.get('/api/canvas-agent/conversations/:id/pending-wakeup', ...protectedRoute, (req, res) => {
+      const userId = req.authUser?.id || '';
+      const conversation = getOwnedCanvasAgentConversation(db, userId, req.params.id);
+      if (!conversation) return res.status(404).json({ error: 'Agent 会话不存在' });
+      const job = listAgentJobs(db, userId, { conversationId: conversation.id, limit: 20 })
+        .find((item) => item.watching_node_ids.length > 0);
+      if (!job) return res.json({ needsWakeup: false });
+      const reviewed = db.prepare(
+        `SELECT 1 AS ok FROM canvas_agent_turns
+         WHERE user_id = ? AND conversation_id = ? AND started_at > ?
+         LIMIT 1`,
+      ).get(userId, conversation.id, job.watching_started_at || job.updated_at) as { ok?: number } | undefined;
+      if (reviewed?.ok) return res.json({ needsWakeup: false });
+      let doc: { nodes?: unknown };
+      try {
+        doc = getCanvas(conversation.canvas_id, true, { userId });
+      } catch {
+        return res.json({ needsWakeup: false });
+      }
+      const nodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
+      const completedIds: string[] = [];
+      const failedIds: string[] = [];
+      const pendingIds: string[] = [];
+      for (const nodeId of job.watching_node_ids) {
+        const node = nodes.find((item) => String(item.id || '') === nodeId);
+        if (!node) {
+          pendingIds.push(nodeId);
+          continue;
+        }
+        const url = ['url', 'imageUrl', 'videoUrl', 'audioUrl', 'resultUrl', 'mediaUrl']
+          .map((key) => String(node[key] || '').trim())
+          .find(Boolean)
+          || (Array.isArray(node.generatedOutputs) ? String(node.generatedOutputs[0] || '').trim() : '');
+        if (/failed|error/i.test(String(node.runStatus || '')) || String(node.agentLastError || '').trim()) failedIds.push(nodeId);
+        else if (url) completedIds.push(nodeId);
+        else pendingIds.push(nodeId);
+      }
+      if ((!completedIds.length && !failedIds.length) || pendingIds.length) {
+        return res.json({ needsWakeup: false });
+      }
+      const labelOf = (nodeId: string) => String(nodes.find((item) => String(item.id || '') === nodeId)?.title || nodeId);
+      const summary = [
+        ...completedIds.map((nodeId) => `已生成：${labelOf(nodeId)}（${nodeId}）`),
+        ...failedIds.map((nodeId) => `生成失败：${labelOf(nodeId)}（${nodeId}）`),
+      ].join('；');
+      return res.json({ needsWakeup: true, completedIds, failedIds, summary });
+    });
     app.get('/api/canvas-agent/conversations/:id/messages', ...protectedRoute, (req, res) => {
       const userId = req.authUser?.id || '';
       const conversation = getOwnedCanvasAgentConversation(db, userId, req.params.id);
@@ -1403,6 +1477,12 @@ export function registerCanvasAgentRoutes(
       if (!job) return res.status(409).json({ error: '作业状态不允许这个事件' });
       if (typeof req.body?.stepTotal === 'number' && Number.isFinite(req.body.stepTotal)) {
         setAgentJobSteps(db, req.authUser?.id || '', job.id, req.body.stepTotal);
+      }
+      if (event === 'execute' && rawResult && typeof rawResult === 'object' && !Array.isArray(rawResult)) {
+        const runNodeIds = Array.isArray((rawResult as Record<string, unknown>).runNodeIds)
+          ? ((rawResult as Record<string, unknown>).runNodeIds as unknown[])
+          : [];
+        if (runNodeIds.length) setAgentJobWatchingNodeIds(db, req.authUser?.id || '', job.id, runNodeIds);
       }
       return res.json({ job: getAgentJob(db, req.authUser?.id || '', job.id) || job });
     });
@@ -1706,6 +1786,10 @@ export function registerCanvasAgentRoutes(
     if (!isSelfCheckRuntime && askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '批准') {
       const text = '已提交节点生成任务（生成过程异步执行，完成后将自动进行视觉核验，期间可继续调整其他节点）。';
       streamText(res, text);
+      if (db && conversation && jobId) {
+        const watchingNodeIds = latestRunApprovalNodeIds(db, req.authUser?.id || '', conversation.id, askAnswer.cardId);
+        if (watchingNodeIds.length) setAgentJobWatchingNodeIds(db, req.authUser?.id || '', jobId, watchingNodeIds);
+      }
       if (db && conversation) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, {});
       if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'finish', { result: { approved: true } });
       if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: text.length, proposalActions: 0 });
@@ -2821,13 +2905,20 @@ export function registerCanvasAgentRoutes(
       ? changelogRuleText
       : `${canvasAgentStagePrefix(storedStage.playbookId, storedStage.stage, requestedPlaybookId, effectedNodes, parseRunStates(body.runStates))}${changelogRuleText}`;
     // 项目记忆跨会话：最近 12 条常驻，命中的再补一段；够用就停，不做向量检索。
+    // 跨项目 user 偏好最多 5 条。
     const allMemory = db && conversation
-      ? listAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60)
+      ? listScopedAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60)
       : [];
-    const recentMemory = allMemory.slice(0, 12);
-    const memoryHits = searchMemoryHits(allMemory, turnMessage, 5)
+    const recentMemory = allMemory.filter((fact) => fact.scope !== 'user').slice(0, 12);
+    const userMemory = db && conversation
+      ? listAgentMemory(db, req.authUser?.id || '', '', 5).map((fact) => ({ ...fact, scope: 'user' as const }))
+      : [];
+    const memoryHits = rankAgentMemories(allMemory, turnMessage, 5)
       .filter((hit) => !recentMemory.some((fact) => fact.kind === hit.kind && fact.key === hit.key));
-    const memoryText = memoryPromptPrefix(recentMemory) + memoryHitsPrompt(memoryHits);
+    const userMemoryText = userMemory.length
+      ? `\n\n[user_memory]\n${userMemory.map((fact) => `- ${fact.kind === 'preference' ? '偏好' : '事实'}｜${fact.key}：${fact.value}`).join('\n')}`
+      : '';
+    const memoryText = memoryPromptPrefix(recentMemory) + memoryHitsPrompt(memoryHits) + userMemoryText;
     const visionPromptEditOnly = (
       (askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '先改提示词')
       || /改.*提示词|修改.*提示词|调整.*提示词|提示词太空|帮我加长|改节奏/.test(turnMessage)
@@ -3294,10 +3385,12 @@ export function registerCanvasAgentRoutes(
       const turnIdMap: Record<string, string> = {};
       const liveCreatedNodeIds: string[] = [];
       const liveToolMemory = db && conversation
-        ? (listAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60) as Array<Record<string, unknown>>).map((memory) => ({
+        ? listScopedAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60).map((memory) => ({
           kind: String(memory.kind || ''),
           key: String(memory.key || ''),
           value: String(memory.value || ''),
+          scope: memory.scope,
+          updated_at: Number(memory.updated_at) || 0,
         }))
         : [];
       const liveToolContext: LiveToolContext = {
@@ -3666,7 +3759,7 @@ export function registerCanvasAgentRoutes(
                 sendEvent(res, { type: 'tool', log });
               } else {
                 const allMemory = db && conversation
-                  ? (listAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60) as Array<Record<string, unknown>>).map((m) => ({ kind: String(m.kind || ''), key: String(m.key || ''), value: String(m.value || '') }))
+                  ? listScopedAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60).map((m) => ({ kind: String(m.kind || ''), key: String(m.key || ''), value: String(m.value || ''), scope: m.scope, updated_at: Number(m.updated_at) || 0 }))
                   : [];
                 content = await executeInspectionTool(call, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory, { root: process.cwd(), taskSummary: taskForTurn ? taskStatePrompt(taskForTurn).slice(0, 4000) : '' });
                 const log = { id: `inspect-${Date.now()}`, name: call.function.name, label: `画布感知：${call.function.name}`, state: 'done' as const };
@@ -3967,7 +4060,7 @@ export function registerCanvasAgentRoutes(
             }
             if (['get_node_details', 'view_image', 'view_video', 'frame_grid', 'search_canvas_nodes', 'recall_memory'].includes(call.function.name)) {
               const allMemory = db && conversation
-                ? (listAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60) as Array<Record<string, unknown>>).map((m) => ({ kind: String(m.kind || ''), key: String(m.key || ''), value: String(m.value || '') }))
+                ? listScopedAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60).map((m) => ({ kind: String(m.kind || ''), key: String(m.key || ''), value: String(m.value || ''), scope: m.scope, updated_at: Number(m.updated_at) || 0 }))
                 : [];
               const content = await executeInspectionTool(call, readCanvasNodes() as unknown as Array<Record<string, unknown>>, visionInputs, visionRoot, allMemory, { root: process.cwd(), taskSummary: taskForTurn ? taskStatePrompt(taskForTurn).slice(0, 4000) : '' });
               const log = { id: `inspect-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: call.function.name, label: `画布感知：${call.function.name}`, state: 'done' as const };

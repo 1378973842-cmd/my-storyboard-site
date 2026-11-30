@@ -2,12 +2,15 @@ import type Database from "better-sqlite3";
 
 export type AgentMemoryKind = "fact" | "preference";
 
+export type AgentMemoryScope = "project" | "user";
+
 export type AgentMemoryRow = {
   kind: AgentMemoryKind;
   key: string;
   value: string;
   source: string;
   updated_at: number;
+  scope?: AgentMemoryScope;
 };
 
 const MAX_FACTS = 60;
@@ -76,6 +79,100 @@ export function listAgentMemory(
     source: String(row.source || ""),
     updated_at: Number(row.updated_at) || 0,
   }));
+}
+
+/** 当前项目记忆 + 跨项目 user 偏好，按更新时间混排，并标明作用域。 */
+export function listScopedAgentMemory(
+  db: InstanceType<typeof Database>,
+  userId: string,
+  canvasId: string,
+  limit = 20,
+): Array<AgentMemoryRow & { scope: AgentMemoryScope }> {
+  const safeLimit = Math.min(Math.max(Math.floor(limit) || 20, 1), MAX_FACTS);
+  const userLimit = Math.min(5, safeLimit);
+  const projectLimit = Math.max(0, safeLimit - userLimit);
+  const project = canvasId && projectLimit
+    ? listAgentMemory(db, userId, canvasId, projectLimit).map((row) => ({ ...row, scope: "project" as const }))
+    : [];
+  const user = listAgentMemory(db, userId, "", userLimit).map((row) => ({ ...row, scope: "user" as const }));
+  return [...project, ...user]
+    .sort((a, b) => b.updated_at - a.updated_at)
+    .slice(0, safeLimit);
+}
+
+function memoryQueryTokens(query: string): string[] {
+  const text = String(query || "").toLowerCase().trim();
+  if (!text) return [];
+  const tokens = new Set<string>();
+  const parts = text.split(/[\s,，。；;、:：!！?？()（）\[\]【】"'“”‘’]+/).filter(Boolean);
+  for (const part of parts) {
+    for (const word of part.match(/[a-z0-9_]+/g) || []) {
+      if (word.length >= 2) tokens.add(word);
+    }
+    for (const sequence of part.match(/[\u4e00-\u9fff]+/g) || []) {
+      if (sequence.length <= 4) tokens.add(sequence);
+      for (let size = 2; size <= Math.min(3, sequence.length); size += 1) {
+        for (let index = 0; index <= sequence.length - size; index += 1) {
+          tokens.add(sequence.slice(index, index + size));
+        }
+      }
+    }
+  }
+  return [...tokens].filter((token) => token.length >= 2);
+}
+
+export type RankedAgentMemory = {
+  kind: AgentMemoryKind;
+  key: string;
+  value: string;
+  source: string;
+  updated_at: number;
+  scope: AgentMemoryScope;
+  score: number;
+};
+
+/**
+ * 纯函数相关度排序：中英文拆词、key > value > kind、project > user、时间新鲜度。
+ * 只返回真正命中的记忆，避免 recall_memory 把整张表塞回模型。
+ */
+export function rankAgentMemories(
+  items: ReadonlyArray<{ kind: string; key: string; value: string; updated_at?: number; scope?: AgentMemoryScope }>,
+  query: string,
+  limit = 12,
+): RankedAgentMemory[] {
+  const tokens = memoryQueryTokens(query);
+  if (!tokens.length) return [];
+  const now = Date.now();
+  const ranked = items.map((item) => {
+    const key = String(item.key || "").toLowerCase();
+    const value = String(item.value || "").toLowerCase();
+    const kind = String(item.kind || "").toLowerCase();
+    let base = 0;
+    for (const token of tokens) {
+      if (key.includes(token)) base += 3;
+      if (value.includes(token)) base += 2;
+      if (kind.includes(token)) base += 1;
+    }
+    if (!base) return null;
+    const scope = item.scope === "user" ? "user" : "project";
+    const scopeWeight = scope === "project" ? 1.15 : 1;
+    const updatedAt = Number(item.updated_at) || 0;
+    const age = Math.max(0, now - updatedAt);
+    const freshness = Math.max(0, 1 - age / (30 * 24 * 60 * 60 * 1000));
+    const score = base * scopeWeight * (1 + freshness * 0.2);
+    return {
+      kind: normalizeMemoryKind(item.kind) || "fact",
+      key: String(item.key || ""),
+      value: String(item.value || ""),
+      source: "",
+      updated_at: updatedAt,
+      scope,
+      score: Math.round(score * 1000) / 1000,
+    } as RankedAgentMemory;
+  }).filter((item): item is RankedAgentMemory => Boolean(item));
+  return ranked
+    .sort((a, b) => b.score - a.score || b.updated_at - a.updated_at)
+    .slice(0, Math.max(0, Math.min(50, Math.floor(limit) || 12)));
 }
 
 export function deleteAgentMemory(

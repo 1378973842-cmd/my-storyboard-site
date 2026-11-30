@@ -9,7 +9,7 @@ import type { CanvasNodeLike } from '../core/declaredNodes.js';
 import type { AgentPlaybook } from '../tools/skillRegistry.js';
 import type { LiveToolCall, LiveToolOutcome } from './liveReactEngine.js';
 import { executeInspectionTool, validateSaveAssetNode } from './mediaInspector.js';
-import { upsertAgentMemory } from './agentMemoryStore.js';
+import { upsertAgentMemory, deleteAgentMemory } from './agentMemoryStore.js';
 import {
   completeTaskStep,
   ensureTask,
@@ -35,7 +35,7 @@ export type LiveToolContext = {
   liveCreatedNodeIds: string[];
   visionRoot: string;
   taskSummary: string;
-  memoryItems: Array<{ kind: string; key: string; value: string }>;
+  memoryItems: Array<{ kind: string; key: string; value: string; scope?: 'project' | 'user'; updated_at?: number }>;
   gateFacts: Record<string, unknown>;
   db?: InstanceType<typeof Database>;
   readCanvasNodes: () => CanvasNodeLike[];
@@ -136,15 +136,27 @@ async function setNextActionHandler(ctx: LiveToolContext, args: Record<string, u
 }
 
 async function rememberProjectFactHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
-  if (ctx.db) {
-    upsertAgentMemory(ctx.db, ctx.userId, ctx.canvasId, {
+  const scope = args.scope === 'user' ? 'user' : 'project';
+  const action = args.action === 'forget' ? 'forget' : 'save';
+  const targetCanvasId = scope === 'user' ? '' : ctx.canvasId;
+  if (action === 'forget') {
+    const deleted = ctx.db
+      ? deleteAgentMemory(ctx.db, ctx.userId, targetCanvasId, args.kind, String(args.key || ''))
+      : false;
+    return { content: JSON.stringify({ ok: deleted, action, scope, kind: String(args.kind || ''), key: String(args.key || '') }) };
+  }
+  if (!String(args.value || '').trim()) {
+    return { content: JSON.stringify({ ok: false, action, scope, error: 'save 需要 value' }) };
+  }
+  const saved = ctx.db
+    ? upsertAgentMemory(ctx.db, ctx.userId, targetCanvasId, {
       kind: args.kind,
       key: args.key,
       value: args.value,
       source: 'agent',
-    });
-  }
-  return { content: JSON.stringify({ ok: true, action: 'remember_project_fact' }) };
+    })
+    : null;
+  return { content: JSON.stringify({ ok: Boolean(saved), action, scope, kind: String(args.kind || ''), key: String(args.key || ''), value: String(args.value || '') }) };
 }
 
 async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {

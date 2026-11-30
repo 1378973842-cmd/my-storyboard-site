@@ -19,6 +19,8 @@ export type AgentJob = {
   request: Record<string, unknown>;
   result: Record<string, unknown>;
   observations: Array<Record<string, unknown>>;
+  watching_node_ids: string[];
+  watching_started_at: number;
   error: string;
   created_at: number;
   updated_at: number;
@@ -40,6 +42,8 @@ type JobRow = {
   request_json: string;
   result_json: string;
   observations_json?: string;
+  watching_node_ids?: string;
+  watching_started_at?: number;
   error: string;
   created_at: number;
   updated_at: number;
@@ -60,6 +64,7 @@ function parseJson(raw: string): Record<string, unknown> {
 
 function rowToJob(row: JobRow): AgentJob {
   let observations: Array<Record<string, unknown>> = [];
+  let watchingNodeIds: string[] = [];
   try {
     const parsed = JSON.parse(String(row.observations_json || "[]"));
     observations = Array.isArray(parsed)
@@ -67,6 +72,12 @@ function rowToJob(row: JobRow): AgentJob {
       : [];
   } catch {
     observations = [];
+  }
+  try {
+    const parsed = JSON.parse(String(row.watching_node_ids || "[]"));
+    watchingNodeIds = Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : [];
+  } catch {
+    watchingNodeIds = [];
   }
   return {
     id: row.id,
@@ -79,6 +90,8 @@ function rowToJob(row: JobRow): AgentJob {
     request: parseJson(row.request_json),
     result: parseJson(row.result_json),
     observations,
+    watching_node_ids: watchingNodeIds,
+    watching_started_at: Number(row.watching_started_at) || 0,
     error: String(row.error || ""),
     created_at: Number(row.created_at) || 0,
     updated_at: Number(row.updated_at) || 0,
@@ -100,6 +113,8 @@ export function initCanvasAgentJobSchema(db: InstanceType<typeof Database>): voi
       request_json TEXT NOT NULL DEFAULT '{}',
       result_json TEXT NOT NULL DEFAULT '{}',
       observations_json TEXT NOT NULL DEFAULT '[]',
+      watching_node_ids TEXT NOT NULL DEFAULT '[]',
+      watching_started_at INTEGER NOT NULL DEFAULT 0,
       error TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
@@ -112,6 +127,8 @@ export function initCanvasAgentJobSchema(db: InstanceType<typeof Database>): voi
       ON canvas_agent_jobs(status, updated_at DESC);
   `);
   ensureJobColumn(db, "step_total", "INTEGER NOT NULL DEFAULT 1");
+  ensureJobColumn(db, "watching_node_ids", "TEXT NOT NULL DEFAULT '[]'");
+  ensureJobColumn(db, "watching_started_at", "INTEGER NOT NULL DEFAULT 0");
   ensureJobColumn(db, "observations_json", "TEXT NOT NULL DEFAULT '[]'");
 }
 
@@ -255,6 +272,20 @@ export function setAgentJobSteps(
   db.prepare(
     `UPDATE canvas_agent_jobs SET step_total = ?, updated_at = ? WHERE id = ? AND user_id = ?`
   ).run(total, Date.now(), jobId, userId);
+}
+
+/** 记录一批等待生成完成的节点；刷新/离线后 pending-wakeup 用它续接。 */
+export function setAgentJobWatchingNodeIds(
+  db: InstanceType<typeof Database>,
+  userId: string,
+  jobId: string,
+  nodeIds: unknown[],
+): void {
+  const watching = [...new Set(nodeIds.map((id) => String(id || '').trim()).filter(Boolean))].slice(0, 60);
+  const now = Date.now();
+  db.prepare(
+    `UPDATE canvas_agent_jobs SET watching_node_ids = ?, watching_started_at = ?, updated_at = ?, heartbeat_at = ? WHERE id = ? AND user_id = ?`
+  ).run(JSON.stringify(watching), now, now, now, jobId, userId);
 }
 
 /** 流还开着就说明这轮还活着，顺手续心跳。 */

@@ -64,6 +64,7 @@ import { streamCanvasAgent, cancelAgentTurn } from '../core/agentService';
 import {
   ackAgentJob,
   deleteAgentConversation,
+  getPendingAgentWakeup,
   listAgentConversations,
   listAgentJobs,
   loadAgentConversation,
@@ -690,6 +691,8 @@ export function AgentFloatingPanel({
   const autoWatchRef = useRef(new Set<string>());
   const autoWakeupRef = useRef(false);
   const wokenBatchSignaturesRef = useRef(new Set<string>());
+  const pendingWakeupRef = useRef(new Set<string>());
+  const hydratedConversationRef = useRef('');
   // 从提案层兜底：只要这轮建了可生成节点，就盯到它们出结果为止
   // （不依赖审批卡上的 id，避免临时 id/换版本时漏通知）。
   const anchorWatchRef = useRef(false);
@@ -951,6 +954,7 @@ export function AgentFloatingPanel({
   const clearConversationView = useCallback(() => {
     abortRef.current?.abort();
     conversationIdRef.current = '';
+    hydratedConversationRef.current = '';
     citedNodesRef.current = [];
     effectedRef.current = [];
     sessionPlaybookRef.current = '';
@@ -978,6 +982,7 @@ export function AgentFloatingPanel({
   }, []);
 
   const showConversation = useCallback(async (id: string) => {
+    hydratedConversationRef.current = '';
     const data = await loadAgentConversation(id);
     runScopeRef.current.clear();
     lastIdMapRef.current = {};
@@ -1059,6 +1064,7 @@ export function AgentFloatingPanel({
     setError(latestError || '');
     setNotice('');
     setMenu('');
+    hydratedConversationRef.current = data.conversation.id;
   }, []);
 
   const refreshConversations = useCallback(async (canvasId: string) => {
@@ -1652,6 +1658,39 @@ export function AgentFloatingPanel({
     }, 3000);
     return () => window.clearInterval(timer);
   }, [askAnswers, messages, sendText, streaming]);
+
+  // 刷新/切回会话后只读地问一次服务端：生成批次是否已完成但还没审图。
+  // 只在非 streaming 时触发，按 conversationId + watchingNodeIds 去重，避免重复补发。
+  useEffect(() => {
+    if (!conversationId || streaming || hydratedConversationRef.current !== conversationId) return;
+    let cancelled = false;
+    const checkPendingWakeup = async () => {
+      const pending = await getPendingAgentWakeup(conversationId);
+      if (cancelled || !pending.needsWakeup) return;
+      const ids = [...pending.completedIds, ...pending.failedIds];
+      if (!ids.length) return;
+      const signature = `${conversationId}:${[...ids].sort().join(',')}`;
+      if (pendingWakeupRef.current.has(signature) || wokenBatchSignaturesRef.current.has([...ids].sort().join(','))) return;
+      pendingWakeupRef.current.add(signature);
+      wokenBatchSignaturesRef.current.add([...ids].sort().join(','));
+      const nodes = getCanvasSnapshot().nodes;
+      const labelOf = (nodeId: string) => nodes.find((node) => node.id === nodeId)?.title || nodeId;
+      const typeOf = (nodeId: string) => String(nodes.find((node) => node.id === nodeId)?.type || '');
+      const parts = [
+        ...pending.completedIds.map((nodeId) => `已生成：${labelOf(nodeId)}（id=${nodeId}，type=${typeOf(nodeId)}）`),
+        ...pending.failedIds.map((nodeId) => `生成失败：${labelOf(nodeId)}`),
+      ];
+      if (pending.completedIds.length) {
+        citedNodesRef.current = [...new Set([...citedNodesRef.current, ...pending.completedIds])];
+      }
+      const suffix = pending.failedIds.length
+        ? ''
+        : '。已批准并完成节点生成，请立即做像素级视觉自检；若全部通过且无需用户拍板，请遵循「默认继续」原则，在同一轮直接完成账本登记、分镜写入、视频节点创建与连线，并提交视频运行审批，不要停在口头预告。';
+      void sendText(`[[自动]] ${parts.join('；')}${suffix}`, messages);
+    };
+    void checkPendingWakeup().catch(() => { /* 静默续接失败不影响当前会话 */ });
+    return () => { cancelled = true; };
+  }, [conversationId, messages, sendText, streaming]);
 
   const submitAsk = useCallback((messageId: string, answer: AskAnswer) => {
     const key = `${messageId}:${answer.cardId}`;

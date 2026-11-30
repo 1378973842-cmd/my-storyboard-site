@@ -284,14 +284,18 @@ export const coreCanvasTools: AIToolDefinition[] = [
       description:
         'Persist a project fact or user preference that must survive this conversation '
         + '(character identity, locked style, default duration/model, recurring constraints). '
+        + 'Use scope=user for cross-project long-term preferences; scope=project is the default. '
+        + 'Use action=forget to delete the matching kind + key. '
         + 'Do not store transient canvas state, node ids, or anything the canvas already shows.',
       parameters: objectSchema(
         {
           kind: { type: 'string', enum: ['fact', 'preference'] },
           key: { type: 'string' },
           value: { type: 'string' },
+          scope: { type: 'string', enum: ['project', 'user'] },
+          action: { type: 'string', enum: ['save', 'forget'] },
         },
-        ['kind', 'key', 'value'],
+        ['kind', 'key'],
       ),
     },
   },

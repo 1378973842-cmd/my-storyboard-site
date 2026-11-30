@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import sharp from 'sharp';
 import { skillAssistant } from '../core/skillAssistant.js';
+import { rankAgentMemories } from './agentMemoryStore.js';
 import type { AIToolDefinition } from '../types.js';
 
 type NodeLike = Record<string, unknown>;
@@ -371,7 +372,7 @@ export async function executeInspectionTool(
   canvasNodes: NodeLike[],
   visionInputs: string[],
   visionRoot: string,
-  memoryItems: Array<{ kind: string; key: string; value: string }> = [],
+  memoryItems: Array<{ kind: string; key: string; value: string; scope?: 'project' | 'user'; updated_at?: number }> = [],
   context: { root?: string; taskSummary?: string } = {},
 ): Promise<string> {
   let args: Record<string, unknown> = {};
@@ -482,8 +483,7 @@ export async function executeInspectionTool(
     return JSON.stringify({ results });
   }
   if (call.function.name === 'recall_memory') {
-    const query = String(args.query || '').toLowerCase();
-    return JSON.stringify({ memories: memoryItems.filter((m) => `${m.kind} ${m.key} ${m.value}`.toLowerCase().includes(query)) });
+    return JSON.stringify({ memories: rankAgentMemories(memoryItems, String(args.query || ''), 12) });
   }
   if (call.function.name === 'get_node_details') {
     const offsetRequested = args.offset !== undefined;

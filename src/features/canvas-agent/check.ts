@@ -110,6 +110,8 @@ import {
   initCanvasAgentMemorySchema,
   deleteAgentMemory,
   listAgentMemory,
+  listScopedAgentMemory,
+  rankAgentMemories,
   upsertAgentMemory,
 } from './server/agentMemoryStore';
 import {
@@ -2902,6 +2904,31 @@ assert.equal(listAgentMemory(metaDb, 'user', 'canvas-mem').length, 1);
 assert.equal(listAgentMemory(metaDb, 'user', 'canvas-mem')[0].value, '银发少年');
 assert.equal(deleteAgentMemory(metaDb, 'user', 'canvas-mem', 'fact', '主角'), true);
 assert.equal(listAgentMemory(metaDb, 'user', 'canvas-mem').length, 0);
+upsertAgentMemory(metaDb, 'user', '', { kind: 'preference', key: '默认画幅', value: '16:9' });
+const scopedMemory = listScopedAgentMemory(metaDb, 'user', 'canvas-mem');
+assert.ok(scopedMemory.some((item) => item.scope === 'user' && item.key === '默认画幅'));
+assert.ok(listScopedAgentMemory(metaDb, 'user', 'canvas-other').some((item) => item.scope === 'user' && item.key === '默认画幅'));
+assert.equal(deleteAgentMemory(metaDb, 'user', '', 'preference', '默认画幅'), true);
+assert.equal(listScopedAgentMemory(metaDb, 'user', 'canvas-other').some((item) => item.key === '默认画幅'), false);
+const rankedMemory = rankAgentMemories([
+  { kind: 'fact', key: '主角发型', value: '银发', scope: 'project', updated_at: Date.now() },
+  { kind: 'fact', key: '无关记录', value: '今天天气', scope: 'project', updated_at: Date.now() },
+  { kind: 'preference', key: '默认画幅', value: '16:9', scope: 'user', updated_at: Date.now() },
+], '主角 发型');
+assert.equal(rankedMemory.length, 1);
+assert.equal(rankedMemory[0].key, '主角发型');
+assert.equal(rankedMemory[0].scope, 'project');
+const englishRankedMemory = rankAgentMemories([
+  { kind: 'fact', key: 'camera style', value: 'cinematic handheld', scope: 'project', updated_at: Date.now() },
+  { kind: 'fact', key: 'unrelated', value: 'weather', scope: 'project', updated_at: Date.now() },
+], 'cinematic camera');
+assert.equal(englishRankedMemory.length, 1);
+assert.equal(englishRankedMemory[0].key, 'camera style');
+const scopeRankedMemory = rankAgentMemories([
+  { kind: 'preference', key: '默认画幅', value: '16:9', scope: 'user', updated_at: Date.now() - 1000 },
+  { kind: 'preference', key: '默认画幅', value: '16:9', scope: 'project', updated_at: Date.now() - 1000 },
+], '默认画幅');
+assert.equal(scopeRankedMemory[0].scope, 'project');
 
 const turnId = startAgentTurn(metaDb, {
   userId: 'user',
