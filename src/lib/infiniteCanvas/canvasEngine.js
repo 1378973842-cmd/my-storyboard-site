@@ -5822,9 +5822,11 @@ function scheduleSave(){
     clearTimeout(saveTimer);
     if(savingCanvasNow){
         saveCanvasAgain = true;
+        syncCanvasEmptyGuide();
         return;
     }
     saveTimer = setTimeout(saveCanvas, 500);
+    syncCanvasEmptyGuide();
 }
 /** 生图完成 / 画笔应用等关键节点：立刻落盘，避免刷新前防抖未触发把图「吞掉」 */
 function scheduleSaveNow(){
@@ -11332,6 +11334,7 @@ function menuAdd(type){
     if(type === 'video') addVideoNode(menuPoint);
     if(type === 'rh') addRhNode(menuPoint);
     if(type === 'output') addOutputNode(menuPoint);
+    syncCanvasEmptyGuide();
 }
 function mediaKindForUpload(file){
     const type = String(file?.type || '').toLowerCase();
@@ -17114,9 +17117,9 @@ function safeRender(options = {}){
     }
 }
 function render(options = {}){
+    syncCanvasEmptyGuide();
     if(!options.force && (isCanvasInteracting() || isCanvasTextEditing())) return;
     if(!nodesEl || !world) return;
-    syncCanvasEmptyGuide();
     // 非 defer 全量渲染时，取消尚未跑完的视口外分帧补齐，避免跨板残留
     if(!options.deferOffViewport) offViewportRenderToken++;
     const outputScrolls = captureOutputScrolls();
@@ -17185,6 +17188,7 @@ function render(options = {}){
     if(offViewport && offViewport.length){
         renderOffViewportNodes(offViewport);
     }
+    syncCanvasEmptyGuide();
 }
 /** 分帧补齐视口外节点（开板首帧 defer 用）：每帧一批，避免同步阻塞主线程 */
 let offViewportRenderToken = 0;
@@ -37637,6 +37641,7 @@ export function applyServerCanvasMutation(mutation = {}){
     sanitizeConnections();
     render({force:true});
     scheduleSave();
+    syncCanvasEmptyGuide();
 }
 
 export function applyCanvasAgentActions(rawActions=[], session){
@@ -45569,7 +45574,7 @@ function openAgentPanelFromEmptyGuide(){
 function syncCanvasEmptyGuide(){
     const guide = typeof document !== 'undefined' ? document.getElementById('canvasEmptyGuide') : null;
     if(!guide) return;
-    guide.hidden = nodes.length > 0;
+    guide.hidden = nodes.length > 0 || Boolean(nodesEl?.children.length);
 }
 function wireCanvasEmptyGuide(){
     const guide = typeof document !== 'undefined' ? document.getElementById('canvasEmptyGuide') : null;
