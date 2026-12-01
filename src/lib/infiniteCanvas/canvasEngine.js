@@ -1423,6 +1423,8 @@ let pendingDeleteCanvasId = null;
 let pendingPurgeCanvasId = null;
 let emojiPickerCanvasId = null;
 let localCanvasDirty = false;
+// 当前画布是否已经出现过实质内容；删光节点后不再反复弹空态引导。
+let emptyGuideDismissed = false;
 let localStructureRevision = 0;
 /** 最近一次成功落盘时的结构版本；用于区分「用户删空」与「竞态空板误写」 */
 let structureRevisionAtLastSuccessfulSave = 0;
@@ -5815,6 +5817,7 @@ function adoptLiveCanvasDraft(serverCanvas){
     return true;
 }
 function scheduleSave(){
+    if(nodes.length > 0) emptyGuideDismissed = true;
     if(!canvas || applyingRemoteCanvas || openingCanvas) return;
     localCanvasDirty = true;
     scheduleStashLiveCanvasDraft();
@@ -7402,9 +7405,11 @@ async function createCanvas(options = {}){
         nodes.filter(n => isGenConsoleNode(n)).forEach(scrubGeneratorHistoryBloat);
         syncAllLoopImageBatchSizes();
         selected.clear();
+        emptyGuideDismissed = nodes.length > 0;
         setCanvasMode(true);
         writeLastCanvasId(canvas.id);
         safeRender({ force: true });
+        syncCanvasEmptyGuide();
         setStatus('Saved');
         setCreateMode(false);
         await loadCanvasList(false);
@@ -7672,6 +7677,7 @@ async function openCanvas(id, options = {}){
         syncAllLoopImageBatchSizes();
         nodes.filter(n => n.type === 'replicaAgent').forEach(syncReplicaAgentRoles);
                 // 先画再查缺失资源/收藏：避免大板首屏被网络检查卡住
+        emptyGuideDismissed = nodes.length > 0;
         applyCanvasTheme(canvasThemeMode);
         selected.clear();
         setCanvasMode(true);
@@ -7687,6 +7693,7 @@ async function openCanvas(id, options = {}){
         startCanvasRemotePolling();
         void refreshCanvasAgentAssets();
         setStatus('Ready');
+        syncCanvasEmptyGuide();
         void Promise.all([
             refreshMissingCanvasAssets(),
             loadFavoriteOutputPaths(),
@@ -7707,6 +7714,7 @@ async function openCanvas(id, options = {}){
         nodes = [];
         connections = [];
         selected.clear();
+        emptyGuideDismissed = false;
         showCanvasGateView({ clearEditor: true });
         setStatus(tr('canvas.openFailed'));
         const msg = e instanceof Error ? e.message : String(e);
@@ -7777,6 +7785,7 @@ function applyRemoteCanvasData(remote, opts = {}){
         if(!force){
             const before = canvasNodesRichness(nodes);
             const contentChanged = enrichLiveNodesFromRemote(nodes, remote.nodes || []);
+            if(nodes.length > 0) emptyGuideDismissed = true;
             connections = mergeCanvasConnectionLists(connections, remote.connections);
             sanitizeConnections();
             canvas.logs = mergeCanvasLogLists(canvas.logs, remote.logs);
@@ -7825,6 +7834,7 @@ function applyRemoteCanvasData(remote, opts = {}){
         migratePromptGroupNodes();
         nodes.filter(n => isGenConsoleNode(n)).forEach(scrubGeneratorHistoryBloat);
         syncAllLoopImageBatchSizes();
+        if(nodes.length > 0) emptyGuideDismissed = true;
                 // 保留仍存在的选中，避免远程同步把 gen-dock 拆掉（打字中尤其明显）
         const kept = [...selected].filter(id => nodes.some(n => n.id === id));
         selected.clear();
@@ -8355,6 +8365,8 @@ function withSilentAddNode(fn){
 function addNode(node){
     if(!ensureCanvas()) return;
     nodes.push(node);
+    emptyGuideDismissed = true;
+    syncCanvasEmptyGuide();
     // 拉线新建等：先凑齐连线再统一挂载/save，避免双倍整板重画
     if(silentAddNodeDepth > 0) return node;
     commitStructureDomPatch({ addedIds: [node.id] });
@@ -10669,6 +10681,8 @@ function bindCanvasMenuWheelScroll(){
     }
 }
 function openCreateMenu(clientX, clientY){
+    emptyGuideDismissed = true;
+    syncCanvasEmptyGuide();
     menuPoint = screenToWorld(clientX, clientY);
     closeLinkCreateMenu();
     createMenu.style.left = `${clientX}px`;
@@ -43168,6 +43182,7 @@ function snapshotCanvasState(){
 function applyCanvasHistoryState(state){
     nodes = Array.isArray(state?.nodes) ? state.nodes : [];
     connections = Array.isArray(state?.connections) ? state.connections : [];
+    if(nodes.length > 0) emptyGuideDismissed = true;
     selected.clear();
     // 回滚后立刻丢掉孤儿边，避免随后 save 把无效连线写盘
     sanitizeConnections();
@@ -43176,6 +43191,7 @@ function applyCanvasHistoryState(state){
     // 内存已回滚但 DOM 仍是旧图，再 scheduleSave → 刷新后表现为节点/线「突然消失」
     render({ force: true });
     try { refreshSelectionVisuals(); } catch(_){ /* ignore */ }
+    syncCanvasEmptyGuide();
     scheduleSave();
 }
 function performUndo(){
@@ -45574,7 +45590,7 @@ function openAgentPanelFromEmptyGuide(){
 function syncCanvasEmptyGuide(){
     const guide = typeof document !== 'undefined' ? document.getElementById('canvasEmptyGuide') : null;
     if(!guide) return;
-    guide.hidden = nodes.length > 0 || Boolean(nodesEl?.children.length);
+    guide.hidden = emptyGuideDismissed || nodes.length > 0 || Boolean(nodesEl?.children.length);
 }
 function wireCanvasEmptyGuide(){
     const guide = typeof document !== 'undefined' ? document.getElementById('canvasEmptyGuide') : null;
@@ -45585,6 +45601,8 @@ function wireCanvasEmptyGuide(){
             e.preventDefault();
             e.stopPropagation();
             if(guide.hidden) return;
+            emptyGuideDismissed = true;
+            syncCanvasEmptyGuide();
             const action = String(btn.getAttribute('data-empty-guide-action') || '');
             if(action === 'agent'){
                 openAgentPanelFromEmptyGuide();
@@ -45975,6 +45993,8 @@ on(board, 'dragleave', e => {
 });
 on(board, 'drop', async e => {
     e.preventDefault();
+    emptyGuideDismissed = true;
+    syncCanvasEmptyGuide();
     const agentImage = agentImageDropPayload(e.dataTransfer);
     if(agentImage){
         const point = screenToWorld(e.clientX, e.clientY);
@@ -46156,6 +46176,8 @@ on(window, 'paste', e => {
         .filter(file => file && (/^(image|video|audio)\//.test(String(file.type || '')) || isPsdUploadFile(file)));
     if(!pastedFiles.length) return;
     e.preventDefault();
+    emptyGuideDismissed = true;
+    syncCanvasEmptyGuide();
     lastImagePasteAt = Date.now();
     // 粘贴落点 = 鼠标停放的画布世界坐标（board mousemove 持续刷新 lastMouseBoard）
     const point = (e.clientX || e.clientY)
