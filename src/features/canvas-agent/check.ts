@@ -3030,6 +3030,8 @@ const approvalRouteSource = readFileSync(new URL('./server/registerCanvasAgentRo
 assert.match(approvalRouteSource, /initCanvasAgentJobSchema\(db\)/);
 assert.match(approvalRouteSource, /app\.get\('\/api\/canvas-agent\/jobs'/);
 assert.match(approvalRouteSource, /app\.post\('\/api\/canvas-agent\/jobs\/:id\/events'/);
+assert.match(approvalRouteSource, /const activeApprovalIds = new Set\(runCardPending && db && conversation/);
+assert.match(approvalRouteSource, /检测到重复运行请求，本轮未重复提交付费运行/);
 assert.match(approvalRouteSource, /app\.post\('\/api\/canvas-agent\/jobs'/);
 assert.match(approvalRouteSource, /app\.post\('\/api\/canvas-agent\/jobs\/:id\/observations'/);
 assert.match(approvalRouteSource, /app\.get\('\/api\/canvas-agent\/jobs\/:id\/stream'/);

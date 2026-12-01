@@ -5510,7 +5510,7 @@ export function registerCanvasAgentRoutes(
       if (actions.some((action) => action.type === 'execute_node_skill')) {
         let duplicateNodes: Array<Record<string, unknown>> = [];
         try { duplicateNodes = readCanvasNodes() as unknown as Array<Record<string, unknown>>; } catch { /* 无画布时只依靠状态字段判断 */ }
-        const activeApprovalIds = new Set(db && conversation
+        const activeApprovalIds = new Set(runCardPending && db && conversation
           ? latestRunApprovalNodeIds(db, req.authUser?.id || '', conversation.id)
           : []);
         const hasOutputUrl = (node: Record<string, unknown> | undefined) => Boolean(node && (

@@ -2,6 +2,8 @@ import type Database from 'better-sqlite3';
 import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
 import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
 import { extractVideoFrame, compositeVideos } from '../../../services/ffmpegMediaTools.js';
+import { isHailuoH3Model } from '../../../services/runningHubHailuoVideo.js';
+import { isSparkVideo20Model } from '../../../services/runningHubSparkVideo.js';
 import { groundedSearch } from '../core/groundedSearch.js';
 import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/assetImport.js';
@@ -225,24 +227,20 @@ async function importLibraryAssetNodeHandler(ctx: LiveToolContext, args: Record<
   return { content: JSON.stringify({ ok: true, nodeId: node.id, title: node.title, type: 'image', runStatus: 'done' }) };
 }
 
-const VIDEO_MODEL_ALIASES: Record<string, string> = {
-  'seedance-2': 'seedance-2.0',
-  'seedance2.0': 'seedance-2.0',
-  'seedance-2-0': 'seedance-2.0',
-  'sparkvideo-2.0': 'seedance-2.0',
-  'spark-video-2.0': 'seedance-2.0',
-  'minimax-hailuo-h3': 'hailuo-h3',
-  'hailuo-h3-multimodal': 'hailuo-h3',
-};
-const SUPPORTED_VIDEO_MODELS = new Set(['hailuo-h3', 'seedance-2.0']);
+const CANONICAL_VIDEO_MODELS = new Set(['hailuo-h3', 'seedance-2.0']);
+
+function canonicalVideoModel(requested: string): string {
+  if (isSparkVideo20Model(requested)) return 'seedance-2.0';
+  if (isHailuoH3Model(requested)) return 'hailuo-h3';
+  return '';
+}
 
 function normalizeCreatedNodeModel(type: string, rawModel: unknown): { model: string; warning: string } {
   const requested = String(rawModel || '').trim();
   if (type === 'video') {
     if (!requested) return { model: 'hailuo-h3', warning: '未指定视频 model，实际落盘 hailuo-h3' };
-    const key = requested.toLowerCase().replace(/[\s_]+/g, '-');
-    const canonical = VIDEO_MODEL_ALIASES[key] || key;
-    if (!SUPPORTED_VIDEO_MODELS.has(canonical)) {
+    const canonical = canonicalVideoModel(requested);
+    if (!canonical || !CANONICAL_VIDEO_MODELS.has(canonical)) {
       return { model: 'hailuo-h3', warning: `视频 model "${requested}" 平台不支持，实际落盘 hailuo-h3` };
     }
     return {
