@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import sharp from 'sharp';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
@@ -6070,6 +6071,39 @@ traceDb.close();
 assert.equal(typeof executeLiveTool, 'function');
 for (const name of ['load_skill', 'create_canvas_nodes', 'save_asset', 'grounded_search', 'connect_workflow_edges', 'update_node_params']) {
   assert.ok(LIVE_INLINE_HANDLER_NAMES.includes(name), `缺少 live inline handler: ${name}`);
+}
+
+const viewImageRoot = mkdtempSync(path.join(tmpdir(), 'agent-view-image-'));
+try {
+  const viewImageDir = path.join(viewImageRoot, 'uploads', 'canvas');
+  mkdirSync(viewImageDir, { recursive: true });
+  await sharp({
+    create: { width: 16, height: 9, channels: 3, background: { r: 240, g: 120, b: 40 } },
+  }).png().toFile(path.join(viewImageDir, 'test.png'));
+  const viewNode = { id: 'view-test', type: 'image', title: 'view-test', url: '/uploads/canvas/test.png' };
+  const callView = (args: Record<string, unknown>, visionInputs: string[]) => executeInspectionTool(
+    { function: { name: 'view_image', arguments: JSON.stringify(args) } },
+    [viewNode],
+    visionInputs,
+    viewImageRoot,
+  );
+  const noCropInputs: string[] = [];
+  const noCrop = JSON.parse(await callView({ nodeIds: ['view-test'] }, noCropInputs));
+  assert.equal(noCrop.images.length, 1);
+  assert.equal(noCrop.images[0].width, 16);
+  assert.equal(noCrop.images[0].height, 9);
+  assert.equal(noCrop.images[0].aspectRatio, '16:9');
+  assert.equal(noCropInputs.length, 1);
+  const cropInputs: string[] = [];
+  const cropped = JSON.parse(await callView({ nodeIds: ['view-test'], crop: [0, 0, 0.5, 0.5] }, cropInputs));
+  assert.equal(cropped.images.length, 1);
+  assert.equal(cropped.images[0].width, 16);
+  assert.equal(cropped.images[0].height, 9);
+  assert.equal(cropped.images[0].aspectRatio, '16:9');
+  assert.equal(cropInputs.length, 1);
+  assert.match(String(cropped.images[0].url || ''), /^\/uploads\/canvas\/vision-crop-/);
+} finally {
+  rmSync(viewImageRoot, { recursive: true, force: true });
 }
 
 console.log('canvas-agent self-check: ok');

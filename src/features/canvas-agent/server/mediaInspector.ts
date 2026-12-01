@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdirSync, readFileSync, existsSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readFileSync, existsSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import sharp from 'sharp';
 import { skillAssistant } from '../core/skillAssistant.js';
 import { rankAgentMemories } from './agentMemoryStore.js';
@@ -155,6 +155,41 @@ export function resolveNodeImageForVision(node: Record<string, unknown> | undefi
     } catch { /* try next */ }
   }
   return url;
+}
+
+function isInsideRoot(root: string, candidate: string): boolean {
+  const rel = relative(resolve(root), resolve(candidate));
+  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
+}
+
+/**
+ * 站内 /uploads 的实际文件可能在 project/uploads，也可能在 project/public/uploads。
+ * 按真实存在性依次解析，并做根目录边界校验，避免 ../ 越界。
+ */
+export function resolveLocalImagePath(url: string, visionRoot: string): string {
+  const raw = String(url || '').trim();
+  if (!raw || raw.startsWith('data:image/') || /^https?:\/\//i.test(raw)) return '';
+  const clean = raw.split(/[?#]/)[0].replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!clean || clean.includes('\0') || clean.split('/').includes('..') || isAbsolute(clean)) return '';
+  const roots = [...new Set([
+    visionRoot,
+    process.cwd(),
+    join(visionRoot, 'public'),
+    join(process.cwd(), 'public'),
+  ].map((root) => resolve(root)))];
+  for (const root of roots) {
+    const candidate = resolve(root, clean);
+    if (!isInsideRoot(root, candidate)) continue;
+    try {
+      if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
+    } catch { /* try next root */ }
+  }
+  return '';
+}
+
+function cropOutputDir(localPath: string): string {
+  if (localPath && /(?:^|[\\/])uploads[\\/]canvas[\\/]/i.test(localPath)) return dirname(localPath);
+  return join(process.cwd(), 'public', 'uploads', 'canvas');
 }
 
 export const runtimeInspectionTools: AIToolDefinition[] = [
@@ -400,16 +435,29 @@ export async function executeInspectionTool(
     const imageMeta: Array<Record<string, unknown>> = [];
     for (const n of selected) {
       const url = resolveNodeImageForVision(n);
-      if (!url) continue;
+      if (!url) {
+        imageMeta.push({ nodeId: n.id, url: '', error: '节点没有可用的图片 URL' });
+        continue;
+      }
       let outUrl = url;
+      let localPath = '';
+      let metadataWidth = 0;
+      let metadataHeight = 0;
       try {
-        const localPath = url.startsWith('/')
-          ? join(visionRoot, 'public', url.replace(/^\/+/, ''))
-          : '';
-        const buffer = /^https?:\/\//i.test(url)
-          ? Buffer.from(await (await fetch(url)).arrayBuffer())
-          : readFileSync(localPath || url);
+        let buffer: Buffer;
+        if (/^data:image\//i.test(url)) {
+          const encoded = url.split(',')[1] || '';
+          buffer = Buffer.from(encoded, 'base64');
+        } else if (/^https?:\/\//i.test(url)) {
+          buffer = Buffer.from(await (await fetch(url)).arrayBuffer());
+        } else {
+          localPath = resolveLocalImagePath(url, visionRoot);
+          if (!localPath) throw new Error(`本地图片不存在或路径越界：${url}`);
+          buffer = readFileSync(localPath);
+        }
         const metadata = await sharp(buffer).metadata();
+        metadataWidth = Number(metadata.width) || 0;
+        metadataHeight = Number(metadata.height) || 0;
         if (crop) {
           const width = Math.max(1, Math.floor(metadata.width || 0));
           const height = Math.max(1, Math.floor(metadata.height || 0));
@@ -417,7 +465,7 @@ export async function executeInspectionTool(
           const top = Math.max(0, Math.floor(crop[1] * height));
           const cropWidth = Math.max(1, Math.min(width - left, Math.floor((crop[2] - crop[0]) * width)));
           const cropHeight = Math.max(1, Math.min(height - top, Math.floor((crop[3] - crop[1]) * height)));
-          const dir = join(visionRoot, 'public', 'uploads', 'canvas');
+          const dir = cropOutputDir(localPath);
           mkdirSync(dir, { recursive: true });
           const filename = `vision-crop-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.jpg`;
           await sharp(buffer).extract({ left, top, width: cropWidth, height: cropHeight }).jpeg({ quality: 95 }).toFile(join(dir, filename));
@@ -427,13 +475,26 @@ export async function executeInspectionTool(
         imageMeta.push({
           nodeId: n.id,
           url: outUrl,
-          width: Number(metadata.width) || 0,
-          height: Number(metadata.height) || 0,
-          aspectRatio: aspectRatioLabel(Number(metadata.width) || 0, Number(metadata.height) || 0),
+          width: metadataWidth,
+          height: metadataHeight,
+          aspectRatio: aspectRatioLabel(metadataWidth, metadataHeight),
           ...(crop ? { crop } : {}),
         });
-      } catch {
-        /* 无法读取的图像仍交给后续视觉层处理，不阻断工具循环 */
+      } catch (error) {
+        // 无法读取的图像仍交给后续视觉层处理，不阻断工具循环。
+        // 保底：即使 sharp 读取/裁切失败，也把原始 URL 交给视觉层，绝不静默丢图。
+        if (!visionInputs.includes(url)) visionInputs.push(url);
+        imageMeta.push({
+          nodeId: n.id,
+          url,
+          ...(metadataWidth && metadataHeight ? {
+            width: metadataWidth,
+            height: metadataHeight,
+            aspectRatio: aspectRatioLabel(metadataWidth, metadataHeight),
+          } : {}),
+          ...(crop ? { crop } : {}),
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }
     return JSON.stringify({ nodes: summary, images: imageMeta, ...(crop ? { crop } : {}) });
