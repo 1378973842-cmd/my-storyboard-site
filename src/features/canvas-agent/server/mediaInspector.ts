@@ -83,47 +83,152 @@ export function reconcileRealCanvasAnchors(
   return { patch, anchorIds, changed: true };
 }
 
-export function extractVideoFramesForVision(
+export type VideoFrameMode = 'overview' | 'every_frame' | 'at_sec' | 'grid';
+
+export type VideoFrameResult = {
+  frames: string[];
+  frameTimestamps: string[];
+  frameCount: number;
+  sheetCount: number;
+  mode: VideoFrameMode;
+  error?: string;
+};
+
+type VideoFrameOptions = {
+  startSec?: number;
+  endSec?: number;
+  atSec?: number[];
+  everyFrame?: boolean;
+  everySec?: number;
+  mode?: 'grid';
+};
+
+function videoNodeUrl(node: NodeLike | undefined): string {
+  if (!node) return '';
+  const generated = Array.isArray(node.generatedOutputs) ? String(node.generatedOutputs[0] || '').trim() : '';
+  return String(node.url || node.videoUrl || node.mediaUrl || generated || '').trim();
+}
+
+function agentFramesDir(visionRoot: string): string {
+  const root = resolve(visionRoot);
+  const publicUploads = join(root, 'public', 'uploads');
+  const uploads = join(root, 'uploads');
+  const dir = existsSync(publicUploads)
+    ? join(publicUploads, 'agent-frames')
+    : existsSync(uploads)
+      ? join(uploads, 'agent-frames')
+      : join(publicUploads, 'agent-frames');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+async function writeContactSheets(framePaths: string[], outDir: string): Promise<string[]> {
+  const cellW = 480;
+  const cellH = 270;
+  const sheets: string[] = [];
+  for (let start = 0; start < framePaths.length; start += 16) {
+    const chunk = framePaths.slice(start, start + 16);
+    const composites: Array<{ input: Buffer; left: number; top: number }> = [];
+    for (let i = 0; i < chunk.length; i += 1) {
+      const input = await sharp(chunk[i]).resize(cellW, cellH, { fit: 'cover' }).jpeg({ quality: 86 }).toBuffer();
+      composites.push({ input, left: (i % 4) * cellW, top: Math.floor(i / 4) * cellH });
+    }
+    const name = `sheet-${Date.now()}-${start / 16}.jpg`;
+    await sharp({
+      create: { width: cellW * 4, height: cellH * 4, channels: 3, background: { r: 8, g: 8, b: 8 } },
+    }).composite(composites).jpeg({ quality: 88 }).toFile(join(outDir, name));
+    sheets.push(`/uploads/agent-frames/${name}`);
+  }
+  return sheets;
+}
+
+export async function extractVideoFramesForVision(
   visionRoot: string,
   canvasNodes: NodeLike[],
-  options: { startSec?: number; endSec?: number; atSec?: number[] } = {},
-): string[] {
+  options: VideoFrameOptions = {},
+): Promise<VideoFrameResult> {
   const videos = canvasNodes.filter((n) => String(n.type || '') === 'video');
-  const latest = videos.reverse().find((n) => {
-    const url = String(n.url || n.videoUrl || (Array.isArray(n.generatedOutputs) ? n.generatedOutputs[0] : '') || '');
-    return /^\/uploads\//.test(url) && /\.(mp4|webm|mov)(?:$|\?)/i.test(url);
-  });
-  if (!latest) return [];
-  const url = String(latest.url || latest.videoUrl || (Array.isArray(latest.generatedOutputs) ? latest.generatedOutputs[0] : '') || '');
-  const file = join(visionRoot, '..', url.replace(/^\/uploads\//, 'uploads/'));
-  const outDir = join(visionRoot, 'agent-frames');
-  try { mkdirSync(outDir, { recursive: true }); } catch { return []; }
-
-  const atSec = Array.isArray(options.atSec)
-    ? options.atSec.map(Number).filter((value) => Number.isFinite(value) && value >= 0).slice(0, 8)
-    : [];
-  const startSec = Number.isFinite(Number(options.startSec)) ? Math.max(0, Number(options.startSec)) : NaN;
-  const endSec = Number.isFinite(Number(options.endSec)) ? Math.max(0, Number(options.endSec)) : NaN;
-  let times: number[];
-  if (atSec.length) {
-    times = [...new Set(atSec)];
-  } else if (Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec) {
-    const span = endSec - startSec;
-    times = Array.from({ length: 6 }, (_, index) => startSec + (span * index) / 5);
-  } else {
-    times = [0, 2.5, 5, 7.5];
+  const latest = videos.reverse().find((n) => /\.(mp4|webm|mov)(?:$|\?)/i.test(videoNodeUrl(n)));
+  if (!latest) {
+    return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: '当前画布没有可读取的视频节点（需要 /uploads 下的 mp4/webm/mov）。' };
   }
-  times = times.slice(0, 8);
-
-  const frames: string[] = [];
-  times.forEach((sec, i) => {
-    const name = `frame-${Date.now()}-${i}.jpg`;
+  const file = resolveLocalMediaPath(videoNodeUrl(latest), visionRoot);
+  if (!file) {
+    return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: `找不到本地视频文件：${videoNodeUrl(latest)}` };
+  }
+  let outDir = '';
+  try { outDir = agentFramesDir(visionRoot); } catch (error) {
+    return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: `无法创建抽帧目录：${error instanceof Error ? error.message : String(error)}` };
+  }
+  const duration = Number(latest.duration) > 0 ? Number(latest.duration) : 10;
+  const atSec = Array.isArray(options.atSec)
+    ? [...new Set(options.atSec.map(Number).filter((value) => Number.isFinite(value) && value >= 0))].slice(0, 8)
+    : [];
+  const startSec = Number.isFinite(Number(options.startSec)) ? Math.max(0, Number(options.startSec)) : 0;
+  const rawEnd = Number.isFinite(Number(options.endSec)) ? Math.max(0, Number(options.endSec)) : duration;
+  const rawEverySec = Number(options.everySec);
+  const everySec = Number.isFinite(rawEverySec) ? Math.min(10, Math.max(0.25, rawEverySec)) : 1;
+  let mode: VideoFrameMode = options.mode === 'grid'
+    ? 'grid'
+    : atSec.length
+      ? 'at_sec'
+      : options.everyFrame
+        ? 'every_frame'
+        : 'overview';
+  let times: number[];
+  if (mode === 'at_sec') {
+    times = atSec;
+  } else if (mode === 'every_frame') {
+    const endSec = Math.min(duration, startSec + 4, rawEnd > startSec ? rawEnd : startSec + 4);
+    const span = Math.max(0.04, endSec - startSec);
+    const count = Math.min(64, Math.max(1, Math.floor(span * 14) + 1));
+    times = Array.from({ length: count }, (_, i) => startSec + i / 14);
+  } else if (mode === 'grid') {
+    times = [];
+    for (let sec = 0; sec < duration && times.length < 64; sec += everySec) times.push(sec);
+  } else {
+    times = Array.from({ length: 8 }, (_, i) => (duration * i) / 8);
+  }
+  times = times.slice(0, 64);
+  if (!times.length) times = [0];
+  const framePaths: string[] = [];
+  let firstError = '';
+  for (const sec of times) {
+    const name = `frame-${Date.now()}-${framePaths.length}.jpg`;
+    const target = join(outDir, name);
     try {
-      execFileSync(FFMPEG, ['-y', '-ss', String(sec), '-i', file, '-frames:v', '1', '-q:v', '3', join(outDir, name)], { timeout: 8000, stdio: 'ignore' });
-      frames.push(`/uploads/agent-frames/${name}`);
-    } catch { /* ffmpeg 不可用时跳过 */ }
-  });
-  return frames;
+      execFileSync(FFMPEG, ['-y', '-ss', String(sec), '-i', file, '-frames:v', '1', '-q:v', '3', target], { timeout: 8000, stdio: 'ignore' });
+      if (existsSync(target) && statSync(target).size > 0) framePaths.push(target);
+      else if (!firstError) firstError = `ffmpeg 未生成有效帧 @ ${sec.toFixed(2)}s`;
+    } catch (error) {
+      if (!firstError) firstError = `ffmpeg 抽帧失败 @ ${sec.toFixed(2)}s：${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+  if (!framePaths.length) {
+    return { frames: [], frameTimestamps: times.map((sec) => `${sec.toFixed(2)}s`), frameCount: times.length, sheetCount: 0, mode, error: firstError || 'ffmpeg 未生成任何帧。' };
+  }
+  let sheetCount = 0;
+  let frames = framePaths.map((_, i) => `/uploads/agent-frames/${framePaths[i].split(/[\\/]/).pop()}`);
+  if (framePaths.length > 8) {
+    try {
+      const sheets = await writeContactSheets(framePaths, outDir);
+      if (sheets.length) {
+        frames = sheets;
+        sheetCount = sheets.length;
+      }
+    } catch (error) {
+      if (!firstError) firstError = `接触表生成失败：${error instanceof Error ? error.message : String(error)}`;
+      frames = frames.slice(0, 8);
+    }
+  }
+  return {
+    frames,
+    frameTimestamps: times.map((sec) => `${sec.toFixed(2)}s`),
+    frameCount: times.length,
+    sheetCount,
+    mode,
+    ...(firstError ? { error: firstError } : {}),
+  };
 }
 
 function findImageUrl(value: unknown, depth = 0): string {
@@ -169,12 +274,15 @@ function isInsideRoot(root: string, candidate: string): boolean {
 }
 
 /**
- * 站内 /uploads 的实际文件可能在 project/uploads，也可能在 project/public/uploads。
- * 按真实存在性依次解析，并做根目录边界校验，避免 ../ 越界。
+ * 站内 /uploads 的实际文件可能在 project/uploads、project/public/uploads，
+ * 也可能在 visionRoot 的上一级。视频与图片共用同一套边界校验。
  */
-export function resolveLocalImagePath(url: string, visionRoot: string): string {
+export function resolveLocalMediaPath(url: string, visionRoot: string): string {
   const raw = String(url || '').trim();
-  if (!raw || raw.startsWith('data:image/') || /^https?:\/\//i.test(raw)) return '';
+  if (!raw || /^data:/i.test(raw)) return '';
+  const localOrigin = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(\/.*)$/i.exec(raw);
+  if (localOrigin) return resolveLocalMediaPath(localOrigin[1], visionRoot);
+  if (/^https?:\/\//i.test(raw)) return '';
   const clean = raw.split(/[?#]/)[0].replace(/\\/g, '/').replace(/^\/+/, '');
   if (!clean || clean.includes('\0') || clean.split('/').includes('..') || isAbsolute(clean)) return '';
   const roots = [...new Set([
@@ -182,6 +290,7 @@ export function resolveLocalImagePath(url: string, visionRoot: string): string {
     process.cwd(),
     join(visionRoot, 'public'),
     join(process.cwd(), 'public'),
+    resolve(visionRoot, '..'),
   ].map((root) => resolve(root)))];
   for (const root of roots) {
     const candidate = resolve(root, clean);
@@ -191,6 +300,14 @@ export function resolveLocalImagePath(url: string, visionRoot: string): string {
     } catch { /* try next root */ }
   }
   return '';
+}
+
+/**
+ * 站内 /uploads 的实际文件可能在 project/uploads，也可能在 project/public/uploads。
+ * 按真实存在性依次解析，并做根目录边界校验，避免 ../ 越界。
+ */
+export function resolveLocalImagePath(url: string, visionRoot: string): string {
+  return resolveLocalMediaPath(url, visionRoot);
 }
 
 function cropOutputDir(localPath: string): string {
@@ -266,14 +383,17 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'view_video',
-      description: '查看视频节点状态与输出地址，并抽取关键帧加入视觉上下文。可选 atSec 定点抽帧，或 startSec/endSec 节拍窄窗高密度抽帧。',
+      description: '三步视频质检：默认全片均匀 8 帧概览；传 everyFrame=true + startSec/endSec 做最多 4 秒窄窗高密度逐帧（自动拼 4×4 接触表）；传 atSec 数组做最多 8 个定点精查。',
       parameters: {
         type: 'object',
         properties: {
           nodeIds: { type: 'array', items: { type: 'string' } },
-          startSec: { type: 'number' },
-          endSec: { type: 'number' },
-          atSec: { type: 'array', items: { type: 'number' } },
+          startSec: { type: 'number', description: '窄窗起点（秒）。' },
+          endSec: { type: 'number', description: '窄窗终点（秒）；窗口超过 4 秒自动截断到 startSec + 4。' },
+          atSec: { type: 'array', items: { type: 'number' }, description: '定点精查秒数，最多 8 个；也可用别名 at_sec。' },
+          everyFrame: { type: 'boolean', description: '窄窗逐帧模式；也可用别名 every_frame。' },
+          every_frame: { type: 'boolean', description: 'everyFrame 的兼容别名。' },
+          at_sec: { type: 'array', items: { type: 'number' }, description: 'atSec 的兼容别名。' },
         },
         required: ['nodeIds'],
       },
@@ -283,8 +403,16 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'frame_grid',
-      description: '对视频节点按 every_sec 抽取关键帧，返回带秒数时间戳的帧序列。',
-      parameters: { type: 'object', properties: { node_key: { type: 'string' }, nodeId: { type: 'string' }, every_sec: { type: 'number' } } },
+      description: '按 every_sec 抽取视频帧；帧数 ≤ 8 返回单帧，超过 8 帧自动拼成 4×4 接触表（上限 64 帧）。支持 node_key/nodeId/nodeIds。',
+      parameters: {
+        type: 'object',
+        properties: {
+          node_key: { type: 'string', description: '目标视频节点 id；兼容 nodeId。' },
+          nodeId: { type: 'string' },
+          nodeIds: { type: 'array', items: { type: 'string' } },
+          every_sec: { type: 'number', description: '抽帧间隔秒，默认 1.0，钳制在 0.25..10。' },
+        },
+      },
     },
   },
   {
@@ -429,7 +557,10 @@ export async function executeInspectionTool(
       return JSON.stringify({ status: 'error', msg: error instanceof Error ? error.message : String(error) });
     }
   }
-  const nodeIds = Array.isArray(args.nodeIds) ? args.nodeIds.map(String).slice(0, 6) : [];
+  const selectedKey = idOf(args.node_key ?? args.nodeId);
+  const nodeIds = Array.isArray(args.nodeIds)
+    ? args.nodeIds.map((item) => idOf(item)).filter(Boolean).slice(0, 6)
+    : selectedKey ? [selectedKey] : [];
   const selected = nodeIds.length ? canvasNodes.filter((n) => nodeIds.includes(String(n.id || ''))) : canvasNodes;
   const summary = selected.map((n) => ({
     id: n.id, type: n.type, title: n.title, model: n.model, duration: n.duration,
@@ -506,23 +637,21 @@ export async function executeInspectionTool(
     return JSON.stringify({ nodes: summary, images: imageMeta, ...(crop ? { crop } : {}) });
   }
   if (call.function.name === 'frame_grid' || call.function.name === 'view_video') {
-    const frames = extractVideoFramesForVision(visionRoot, selected, {
-      startSec: Number(args.startSec),
-      endSec: Number(args.endSec),
-      atSec: Array.isArray(args.atSec) ? args.atSec.map(Number) : undefined,
+    const rawAtSec = args.atSec ?? args.at_sec;
+    const atSec = Array.isArray(rawAtSec)
+      ? rawAtSec.map(Number).filter((value) => Number.isFinite(value) && value >= 0).slice(0, 8)
+      : undefined;
+    const everyFrame = args.everyFrame === true || args.every_frame === true;
+    const videoResult = await extractVideoFramesForVision(visionRoot, selected, {
+      startSec: Number(args.startSec ?? args.start_sec),
+      endSec: Number(args.endSec ?? args.end_sec),
+      atSec,
+      everyFrame: call.function.name === 'view_video' && everyFrame,
+      everySec: Number(args.every_sec ?? args.everySec),
+      mode: call.function.name === 'frame_grid' ? 'grid' : undefined,
     });
-    for (const f of frames) if (!visionInputs.includes(f)) visionInputs.push(f);
-    const atSec = Array.isArray(args.atSec)
-      ? args.atSec.map(Number).filter((value) => Number.isFinite(value)).slice(0, 8)
-      : [];
-    const start = Number(args.startSec);
-    const end = Number(args.endSec);
-    const times = atSec.length
-      ? atSec
-      : (Number.isFinite(start) && Number.isFinite(end) && end > start
-        ? Array.from({ length: frames.length }, (_, i) => start + ((end - start) * i) / Math.max(1, frames.length - 1))
-        : frames.map((_, i) => i * 2.5));
-    return JSON.stringify({ nodes: summary, frames, frameTimestamps: times.map((sec) => `${sec.toFixed(1)}s`) });
+    for (const f of videoResult.frames) if (!visionInputs.includes(f)) visionInputs.push(f);
+    return JSON.stringify({ nodes: summary, ...videoResult });
   }
   if (call.function.name === 'search_canvas_nodes') {
     const query = String(args.query || '').toLowerCase();

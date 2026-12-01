@@ -2977,8 +2977,8 @@ export function registerCanvasAgentRoutes(
           if (url && !visionInputs.includes(url)) visionInputs.push(url);
         }
         if (/视频|成片|画面|帧|问题|检查|看下/.test(turnMessage) || taskForTurn?.current === 'storyboard_runs' || taskForTurn?.current === 'compose') {
-          const frames = extractVideoFramesForVision(visionRoot, nodes);
-          for (const frame of frames) if (visionInputs.length < 8 && !visionInputs.includes(frame)) visionInputs.push(frame);
+          const videoFrames = await extractVideoFramesForVision(visionRoot, nodes);
+          for (const frame of videoFrames.frames) if (visionInputs.length < 8 && !visionInputs.includes(frame)) visionInputs.push(frame);
         }
       } catch { /* 读画布失败时保留原有 visionImages */ }
     }

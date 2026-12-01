@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
@@ -38,7 +40,7 @@ import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessag
 import { markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
 import { loadCustomAgentPlaybooks, safeSkillSlug, skillAssistant } from './core/skillAssistant';
 import { allCanvasAITools } from './tools/skillRegistry';
-import { runtimeInspectionTools, executeInspectionTool, validateImageCrop, aspectRatioLabel, validateSaveAssetNode } from './server/mediaInspector';
+import { runtimeInspectionTools, executeInspectionTool, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
 import { groundedSearch } from './core/groundedSearch';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
@@ -6184,6 +6186,66 @@ try {
   assert.equal(inlineInputs.length, 1);
 } finally {
   rmSync(viewImageRoot, { recursive: true, force: true });
+}
+
+// ---- 视频质检：本地路径、三步抽帧、接触表 ----
+const videoRoot = mkdtempSync(path.join(tmpdir(), 'agent-view-video-'));
+try {
+  const videoUploads = path.join(videoRoot, 'public', 'uploads');
+  mkdirSync(videoUploads, { recursive: true });
+  const videoPath = path.join(videoUploads, 'test.mp4');
+  const ffmpegBin = process.env.FFMPEG_PATH
+    || (createRequire(import.meta.url)('ffmpeg-static') as string | null)
+    || 'ffmpeg';
+  execFileSync(ffmpegBin, [
+    '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x180:d=1', '-t', '1', '-pix_fmt', 'yuv420p', videoPath,
+  ], { stdio: 'ignore', timeout: 15000 });
+  assert.equal(resolveLocalMediaPath('/uploads/test.mp4', videoRoot), videoPath);
+  assert.equal(resolveLocalMediaPath('/uploads/../test.mp4', videoRoot), '');
+  assert.equal(resolveLocalMediaPath('https://example.com/test.mp4', videoRoot), '');
+  const videoNode = { id: 'video-test', type: 'video', title: 'video-test', url: '/uploads/test.mp4', duration: 1, runStatus: 'done' };
+  const callVideo = async (name: string, args: Record<string, unknown>) => JSON.parse(await executeInspectionTool(
+    { function: { name, arguments: JSON.stringify(args) } },
+    [videoNode],
+    [],
+    videoRoot,
+  ));
+  const atResult = await callVideo('view_video', { nodeIds: ['video-test'], atSec: [0.2, 0.7] });
+  assert.equal(atResult.mode, 'at_sec');
+  assert.equal(atResult.frameCount, 2);
+  assert.equal(atResult.frames.length, 2);
+  assert.equal(atResult.sheetCount, 0);
+  assert.deepEqual(atResult.frameTimestamps, ['0.20s', '0.70s']);
+  for (const frame of atResult.frames) assert.ok(resolveLocalMediaPath(frame, videoRoot), frame);
+
+  const overviewResult = await callVideo('view_video', { nodeIds: ['video-test'] });
+  assert.equal(overviewResult.mode, 'overview');
+  assert.equal(overviewResult.frameCount, 8);
+  assert.equal(overviewResult.frames.length, 8);
+  assert.equal(overviewResult.sheetCount, 0);
+
+  const everyResult = await callVideo('view_video', { nodeIds: ['video-test'], startSec: 0, endSec: 0.5, everyFrame: true });
+  assert.equal(everyResult.mode, 'every_frame');
+  assert.equal(everyResult.frameCount, 8);
+  assert.equal(everyResult.frames.length, 8);
+  assert.equal(everyResult.sheetCount, 0);
+  for (const frame of everyResult.frames) assert.ok(resolveLocalMediaPath(frame, videoRoot), frame);
+
+  const sheetResult = await callVideo('view_video', { nodeIds: ['video-test'], startSec: 0, endSec: 1, everyFrame: true });
+  assert.equal(sheetResult.mode, 'every_frame');
+  assert.equal(sheetResult.frameCount, 15);
+  assert.equal(sheetResult.sheetCount, 1);
+  assert.equal(sheetResult.frames.length, 1);
+  assert.ok(resolveLocalMediaPath(sheetResult.frames[0], videoRoot));
+
+  const gridResult = await callVideo('frame_grid', { node_key: 'video-test', every_sec: 0.25 });
+  assert.equal(gridResult.mode, 'grid');
+  assert.equal(gridResult.frameCount, 4);
+  assert.equal(gridResult.frames.length, 4);
+  assert.equal(gridResult.sheetCount, 0);
+  for (const frame of gridResult.frames) assert.ok(resolveLocalMediaPath(frame, videoRoot), frame);
+} finally {
+  rmSync(videoRoot, { recursive: true, force: true });
 }
 
 const liveToolSanitizerContext = {
