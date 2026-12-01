@@ -3035,6 +3035,15 @@ assert.match(rejectionDigest, /\[inline-image\]/);
 assert.doesNotMatch(rejectionDigest, /data:image\//);
 assert.match(rejectionDigest, /仅作触发器/);
 assert.match(rejectionDigest, /有产物不重跑/);
+const onlyRejectionTurns = [
+  { role: 'user' as const, content: '不要重画这个主角，别再动了' },
+  ...Array.from({ length: 4 }, (_, index) => ({ role: 'assistant' as const, content: `继续${index}` })),
+  { role: 'user' as const, content: '最新一轮' },
+];
+const onlyRejectionDigest = compactHistory(onlyRejectionTurns, 2).digest;
+assert.match(onlyRejectionDigest, /口头拒绝与否定约束/);
+assert.doesNotMatch(onlyRejectionDigest, /已确认决定/);
+assert.equal((onlyRejectionDigest.match(/不要重画/g) || []).length, 1);
 assert.equal(compactHistory(historyTurns.slice(0, 3), 10).digest, '');
 assert.equal(compactHistory([], 10).kept.length, 0);
 assert.deepEqual(searchMemoryHits([], '银发'), []);
@@ -6243,17 +6252,21 @@ try {
 
   const everyResult = await callVideo('view_video', { nodeIds: ['video-test'], startSec: 0, endSec: 0.5, everyFrame: true });
   assert.equal(everyResult.mode, 'every_frame');
-  assert.equal(everyResult.frameCount, 8);
-  assert.equal(everyResult.frames.length, 8);
+  assert.ok(everyResult.frameCount >= 6 && everyResult.frameCount <= 8);
+  assert.equal(everyResult.frames.length, everyResult.frameCount);
   assert.equal(everyResult.sheetCount, 0);
   for (const frame of everyResult.frames) assert.ok(resolveLocalMediaPath(frame, videoRoot), frame);
+  const framesDir = path.join(videoUploads, 'agent-frames');
+  const seqBeforeSheet = readdirSync(framesDir).filter((name) => name.startsWith('seq-') && name.endsWith('.jpg')).length;
 
   const sheetResult = await callVideo('view_video', { nodeIds: ['video-test'], startSec: 0, endSec: 1, everyFrame: true });
   assert.equal(sheetResult.mode, 'every_frame');
-  assert.equal(sheetResult.frameCount, 15);
+  assert.ok(sheetResult.frameCount > 8);
   assert.equal(sheetResult.sheetCount, 1);
   assert.equal(sheetResult.frames.length, 1);
   assert.ok(resolveLocalMediaPath(sheetResult.frames[0], videoRoot));
+  const seqAfterSheet = readdirSync(framesDir).filter((name) => name.startsWith('seq-') && name.endsWith('.jpg')).length;
+  assert.equal(seqAfterSheet, seqBeforeSheet, '接触表生成后应清理临时单帧');
 
   const gridResult = await callVideo('frame_grid', { node_key: 'video-test', every_sec: 0.25 });
   assert.equal(gridResult.mode, 'grid');

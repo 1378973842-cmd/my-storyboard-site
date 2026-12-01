@@ -76,7 +76,7 @@ export function compactHistory(
       pushUnique(decisions, text, 10);
     }
   }
-  if (!decisions.length && !preferences.length && !tradeoffs.length) {
+  if (!decisions.length && !preferences.length && !tradeoffs.length && !rejections.length) {
     // 没有明确决定时，保留最早与最近的用户发言，避免整段历史凭空消失。
     const users = older.filter((turn) => turn.role === 'user');
     for (const turn of [users[0], users[users.length - 1]].filter(Boolean)) {

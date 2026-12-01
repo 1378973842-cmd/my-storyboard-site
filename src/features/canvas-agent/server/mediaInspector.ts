@@ -1,7 +1,8 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdirSync, readFileSync, existsSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, existsSync, statSync, writeFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
 import sharp from 'sharp';
 import { skillAssistant } from '../core/skillAssistant.js';
 import { rankAgentMemories } from './agentMemoryStore.js';
@@ -12,6 +13,7 @@ type NodeLike = Record<string, unknown>;
 const require = createRequire(import.meta.url);
 const ffmpegStatic = require('ffmpeg-static') as string | null;
 const FFMPEG = process.env.FFMPEG_PATH || ffmpegStatic || 'ffmpeg';
+const execFileAsync = promisify(execFile);
 
 const idOf = (value: unknown) => String(value || '').replace(/^(?:three-view|reference):/, '');
 
@@ -191,40 +193,74 @@ export async function extractVideoFramesForVision(
   }
   times = times.slice(0, 64);
   if (!times.length) times = [0];
-  const framePaths: string[] = [];
+  const extracted: Array<{ path: string; time: number }> = [];
   let firstError = '';
-  for (const sec of times) {
-    const name = `frame-${Date.now()}-${framePaths.length}.jpg`;
-    const target = join(outDir, name);
+  if (mode === 'every_frame' || mode === 'grid') {
+    const start = mode === 'every_frame' ? startSec : 0;
+    const span = mode === 'every_frame'
+      ? Math.max(0.04, Math.min(duration, startSec + 4, rawEnd > startSec ? rawEnd : startSec + 4) - startSec)
+      : duration;
+    const fps = mode === 'every_frame' ? 14 : 1 / everySec;
+    const prefix = `seq-${Date.now()}-`;
     try {
-      execFileSync(FFMPEG, ['-y', '-ss', String(sec), '-i', file, '-frames:v', '1', '-q:v', '3', target], { timeout: 8000, stdio: 'ignore' });
-      if (existsSync(target) && statSync(target).size > 0) framePaths.push(target);
-      else if (!firstError) firstError = `ffmpeg 未生成有效帧 @ ${sec.toFixed(2)}s`;
+      await execFileAsync(FFMPEG, [
+        '-y', '-ss', String(start), '-i', file, '-t', String(span),
+        '-vf', `fps=${Number(fps.toFixed(6))}`, '-frames:v', '64', '-q:v', '3',
+        join(outDir, `${prefix}%03d.jpg`),
+      ], { timeout: 30000, maxBuffer: 10 * 1024 * 1024 });
     } catch (error) {
-      if (!firstError) firstError = `ffmpeg 抽帧失败 @ ${sec.toFixed(2)}s：${error instanceof Error ? error.message : String(error)}`;
+      firstError = `ffmpeg 序列抽帧失败：${error instanceof Error ? error.message : String(error)}`;
+    }
+    const names = readdirSync(outDir).filter((name) => name.startsWith(prefix) && /\.jpg$/i.test(name)).sort();
+    for (let i = 0; i < names.length; i += 1) {
+      const target = join(outDir, names[i]);
+      if (!existsSync(target) || statSync(target).size <= 0) continue;
+      extracted.push({
+        path: target,
+        time: mode === 'every_frame' ? start + i / 14 : i * everySec,
+      });
+    }
+    if (!names.length && !firstError) firstError = 'ffmpeg 未生成任何序列帧。';
+  } else {
+    for (const sec of times) {
+      const target = join(outDir, `frame-${Date.now()}-${extracted.length}.jpg`);
+      try {
+        await execFileAsync(FFMPEG, ['-y', '-ss', String(sec), '-i', file, '-frames:v', '1', '-q:v', '3', target], { timeout: 8000 });
+        if (existsSync(target) && statSync(target).size > 0) extracted.push({ path: target, time: sec });
+        else if (!firstError) firstError = `ffmpeg 未生成有效帧 @ ${sec.toFixed(2)}s`;
+      } catch (error) {
+        if (!firstError) firstError = `ffmpeg 抽帧失败 @ ${sec.toFixed(2)}s：${error instanceof Error ? error.message : String(error)}`;
+      }
     }
   }
-  if (!framePaths.length) {
-    return { frames: [], frameTimestamps: times.map((sec) => `${sec.toFixed(2)}s`), frameCount: times.length, sheetCount: 0, mode, error: firstError || 'ffmpeg 未生成任何帧。' };
+  if (!extracted.length) {
+    return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode, error: firstError || 'ffmpeg 未生成任何帧。' };
   }
+  const framePaths = extracted.map((item) => item.path);
   let sheetCount = 0;
-  let frames = framePaths.map((_, i) => `/uploads/agent-frames/${framePaths[i].split(/[\\/]/).pop()}`);
+  let frames = framePaths.map((item) => `/uploads/agent-frames/${item.split(/[\\/]/).pop()}`);
   if (framePaths.length > 8) {
     try {
       const sheets = await writeContactSheets(framePaths, outDir);
       if (sheets.length) {
         frames = sheets;
         sheetCount = sheets.length;
+        for (const item of framePaths) {
+          try { unlinkSync(item); } catch { /* 清理失败不覆盖已生成的接触表 */ }
+        }
       }
     } catch (error) {
       if (!firstError) firstError = `接触表生成失败：${error instanceof Error ? error.message : String(error)}`;
       frames = frames.slice(0, 8);
+      for (const item of framePaths.slice(8)) {
+        try { unlinkSync(item); } catch { /* ignore */ }
+      }
     }
   }
   return {
     frames,
-    frameTimestamps: times.map((sec) => `${sec.toFixed(2)}s`),
-    frameCount: times.length,
+    frameTimestamps: extracted.map((item) => `${item.time.toFixed(2)}s`),
+    frameCount: extracted.length,
     sheetCount,
     mode,
     ...(firstError ? { error: firstError } : {}),
