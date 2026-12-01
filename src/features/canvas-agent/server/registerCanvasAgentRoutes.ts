@@ -143,6 +143,7 @@ import { memoryHitsPrompt, memoryPromptPrefix } from '../core/memory.js';
 import { compactHistory } from '../core/history.js';
 import { COMBAT_ANCHOR_NOTICE, COMBAT_OPPONENT_NOTICE, COMBAT_REVIEW_NOTICE, COMBAT_SCENE_NOTICE, combatStageDecision } from '../core/combatStage.js';
 import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, shouldAutoApproveVideoRun, shouldBlockDuplicateRun } from '../core/runProposal.js';
+import { createStreamTextFilter } from '../core/streamFilter.js';
 import { splitPromptSections, type PromptIndex } from '../core/promptIndex.js';
 import { extractReasoningText } from '../core/reasoning.js';
 import { rollbackCanvasPlan } from '../core/rollbackPlan.js';
@@ -226,6 +227,8 @@ function sendEvent(res: Response, event: CanvasAgentStreamEvent) {
 async function readLlmResponseBody(
   response: Awaited<ReturnType<typeof postTextLlm>>,
   onChunk?: () => void,
+  onTextDelta?: (text: string) => void,
+  onThinkingDelta?: (text: string) => void,
 ): Promise<{ raw: string; data: Record<string, unknown> }> {
   const contentType = String(response.headers.get('content-type') || '');
   if (!response.ok || !contentType.includes('text/event-stream') || !response.body) {
@@ -256,14 +259,32 @@ async function readLlmResponseBody(
       let chunk: Record<string, unknown>;
       try { chunk = JSON.parse(payload) as Record<string, unknown>; } catch { continue; }
       if (chunk.usage) usage = chunk.usage;
+      const nativeType = String(chunk.type || '');
+      if (nativeType === 'content_block_delta') {
+        const nativeDelta = (chunk.delta || {}) as Record<string, unknown>;
+        if (nativeDelta.type === 'text_delta' && typeof nativeDelta.text === 'string') {
+          content += nativeDelta.text;
+          onTextDelta?.(nativeDelta.text);
+        } else if (nativeDelta.type === 'thinking_delta' && typeof nativeDelta.thinking === 'string') {
+          reasoning += nativeDelta.thinking;
+          onThinkingDelta?.(nativeDelta.thinking);
+        }
+        continue;
+      }
       const choices = Array.isArray(chunk.choices) ? chunk.choices as Array<Record<string, unknown>> : [];
       const choice = choices[0];
       if (!choice) continue;
       if (choice.finish_reason) finishReason = choice.finish_reason;
       const delta = (choice.delta || choice.message || {}) as Record<string, unknown>;
-      if (typeof delta.content === 'string') content += delta.content;
+      if (typeof delta.content === 'string') {
+        content += delta.content;
+        onTextDelta?.(delta.content);
+      }
       const reasoningDelta = delta.reasoning_content ?? delta.reasoning;
-      if (typeof reasoningDelta === 'string') reasoning += reasoningDelta;
+      if (typeof reasoningDelta === 'string') {
+        reasoning += reasoningDelta;
+        onThinkingDelta?.(reasoningDelta);
+      }
       const calls = Array.isArray(delta.tool_calls) ? delta.tool_calls as Array<Record<string, unknown>> : [];
       for (const rawCall of calls) {
         const index = Number(rawCall.index ?? 0);
@@ -508,6 +529,8 @@ async function callModel(
   stage = '',
   onUsage?: (model: string, usage: Record<string, unknown>) => void,
   includeThinking = true,
+  onTextDelta?: (text: string) => void,
+  onThinkingDelta?: (text: string) => void,
 ): Promise<Record<string, unknown>> {
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
@@ -583,7 +606,7 @@ async function callModel(
     resetIdle();
     try {
       response = await postTextLlm(routedModel, apiBase, apiKey, body, { signal: attemptCtrl.signal });
-      const parsedResponse = await readLlmResponseBody(response, resetIdle);
+      const parsedResponse = await readLlmResponseBody(response, resetIdle, onTextDelta, onThinkingDelta);
       raw = parsedResponse.raw;
       data = parsedResponse.data;
     } catch (error) {
@@ -597,7 +620,7 @@ async function callModel(
           failover: hasFallback ? fallbackModel : 'none',
         });
         if (hasFallback) {
-          return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking);
+          return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta);
         }
         if (attempt < 1 && ['storyboard_runs', 'compose'].includes(String(stage || ''))) {
           delete (body as Record<string, unknown>).tools;
@@ -636,11 +659,11 @@ async function callModel(
       || /temporarily unavailable|overloaded|rate limit/i.test(raw)
     );
     if (!response.ok && fallbackModel && model !== fallbackModel && [502, 503, 504].includes(response.status)) {
-      return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking);
+      return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta);
     }
     if (refused) {
       if (fallbackModel && model !== fallbackModel) {
-        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking);
+        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta);
       }
       throw new Error('模型拒绝生成，请调整描述后重试。');
     }
@@ -706,6 +729,8 @@ function streamText(
 ): void {
   if (!text.trim()) return;
   (res.locals as Record<string, unknown>).__agentTextStreamed = true;
+  (res.locals as Record<string, unknown>).__agentVisibleText =
+    `${String((res.locals as Record<string, unknown>).__agentVisibleText || '')}${text}`;
   const chunks = text.match(/.{1,18}/gs) || [];
   chunks.forEach((chunk) => sendEvent(res, { type: 'delta', text: chunk }));
 }
@@ -2733,6 +2758,9 @@ export function registerCanvasAgentRoutes(
     let terminalToolSeen = false;
     let contextUsageReporter: ((result: Record<string, unknown>) => void) | null = null;
     const TERMINAL_TOOL_NAMES = new Set(['ask_user', 'trigger_skill_execution', 'composite_video']);
+    let liveStreamedText = '';
+    let liveThinkingStreamed = false;
+    let liveTextRoundStarted = false;
     const callTurnModel = (
       modelArg: string,
       turnMessages: Array<Record<string, unknown>>,
@@ -2818,7 +2846,36 @@ export function registerCanvasAgentRoutes(
       const invokeModel = (useToolsFlag: boolean, includeThinkingFlag: boolean) => {
         const startedAt = Date.now();
         const round = ++llmTraceRound;
-        return callModel(modelArg, turnMessages, useToolsFlag, signal, ask, turnTools, stage, onUsage, includeThinkingFlag)
+        const streamFilter = createStreamTextFilter({
+          onThinking(text) {
+            if (!text) return;
+            liveThinkingStreamed = true;
+            sendEvent(res, { type: 'thinking', text });
+          },
+          onText(text) {
+            if (!text) return;
+            if (liveStreamedText && !liveTextRoundStarted) {
+              liveStreamedText += '\n\n';
+              (res.locals as Record<string, unknown>).__agentVisibleText =
+                `${String((res.locals as Record<string, unknown>).__agentVisibleText || '')}\n\n`;
+              sendEvent(res, { type: 'delta', text: '\n\n' });
+            }
+            liveTextRoundStarted = true;
+            (res.locals as Record<string, unknown>).__agentTextStreamed = true;
+            (res.locals as Record<string, unknown>).__agentVisibleText =
+              `${String((res.locals as Record<string, unknown>).__agentVisibleText || '')}${text}`;
+            liveStreamedText += text;
+            sendEvent(res, { type: 'delta', text });
+          },
+        });
+        liveTextRoundStarted = false;
+        return callModel(modelArg, turnMessages, useToolsFlag, signal, ask, turnTools, stage, onUsage, includeThinkingFlag, (text) => {
+          streamFilter.push(text);
+        }, (text) => {
+          if (!text) return;
+          liveThinkingStreamed = true;
+          sendEvent(res, { type: 'thinking', text });
+        })
           .then((result) => {
             recordLlmTrace(startedAt, round, useToolsFlag, result);
             contextUsageReporter?.(result);
@@ -2827,7 +2884,8 @@ export function registerCanvasAgentRoutes(
           .catch((error) => {
             recordLlmTrace(startedAt, round, useToolsFlag, undefined, error);
             throw error;
-          });
+          })
+          .finally(() => { streamFilter.flush(); });
       };
       if (terminalToolSeen || (useTools && remaining === 0)) {
         console.log('[canvas-agent] react budget', { used: usedToolCalls, max: MAX_TURN_TOOL_CALLS, tools: 0, mode: terminalToolSeen ? 'terminal-tool' : 'final-text' });
@@ -4327,7 +4385,7 @@ export function registerCanvasAgentRoutes(
       const reasoningText = accumulatedThinking || extractReasoningText(first) || taggedThinking;
       if (reasoningText) {
         persistedThinking = reasoningText.slice(0, 12000);
-        sendEvent(res, { type: 'thinking', text: persistedThinking });
+        if (!liveThinkingStreamed) sendEvent(res, { type: 'thinking', text: persistedThinking });
       }
       const toolNames = allCanvasAITools.map((tool) => tool.function.name);
       const legalToolNames = [...new Set([
@@ -6376,12 +6434,23 @@ export function registerCanvasAgentRoutes(
           missing: '对手、场景、画幅、时长',
         }, []);
       }
-      // 所有退出路径的兜底：只要有正文而这一轮还没推送过，就推一次。
+      // 所有退出路径的兜底：流式正文已经覆盖的部分不重推，只补新增提示。
+      const streamedVisible = String((res.locals as Record<string, unknown>).__agentVisibleText || liveStreamedText)
+        .replace(/^\n+/, '')
+        .trimEnd();
+      const finalVisible = persistedText.trim();
       if (!(res.locals as Record<string, unknown>).__agentTextStreamed) {
-        if (!persistedText.trim()) {
+        if (!finalVisible) {
           persistedText = '这一轮没有生成正文；请查看工具明细，或继续下一步。';
         }
         streamText(res, persistedText);
+      } else if (streamedVisible && finalVisible
+        && streamedVisible !== finalVisible
+        && !streamedVisible.includes(finalVisible)) {
+        const suffix = finalVisible.startsWith(streamedVisible)
+          ? finalVisible.slice(streamedVisible.length)
+          : finalVisible;
+        if (suffix.trim()) streamText(res, suffix);
       }
       if (db && conversation) {
         if (persistedProposal?.actions.some((action) => action.type === 'execute_node_skill')) {

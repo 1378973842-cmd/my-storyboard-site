@@ -109,6 +109,7 @@ import { declaredNodeIds, missingDeclaredNodes, missingNodeIds } from './core/de
 import { pruneCanvasSnapshots } from '../../services/infiniteCanvasStore';
 import { memoryHitsPrompt, memoryPromptPrefix, searchMemoryHits } from './core/memory';
 import { compactHistory } from './core/history';
+import { createStreamTextFilter } from './core/streamFilter';
 import { actionRequiresApproval, toolContract, toolResultContent } from './core/toolContract';
 import {
   initCanvasAgentMemorySchema,
@@ -3046,6 +3047,28 @@ assert.doesNotMatch(onlyRejectionDigest, /已确认决定/);
 assert.equal((onlyRejectionDigest.match(/不要重画/g) || []).length, 1);
 assert.equal(compactHistory(historyTurns.slice(0, 3), 10).digest, '');
 assert.equal(compactHistory([], 10).kept.length, 0);
+const streamedThinking: string[] = [];
+const streamedText: string[] = [];
+const streamFilter = createStreamTextFilter({
+  onThinking: (text) => streamedThinking.push(text),
+  onText: (text) => streamedText.push(text),
+});
+for (const chunk of ['<th', 'ink>内部', '思考</th', 'ink>正式', '正文<video_prompt>隐藏</video_prompt>尾句']) {
+  streamFilter.push(chunk);
+}
+streamFilter.flush();
+assert.equal(streamedThinking.join(''), '内部思考');
+assert.equal(streamedText.join(''), '正式正文尾句');
+assert.doesNotMatch(streamedText.join(''), /<think|<video_prompt/);
+const jsonText: string[] = [];
+const jsonFilter = createStreamTextFilter({
+  onThinking: () => {},
+  onText: (text) => jsonText.push(text),
+});
+jsonFilter.push('{"actions":');
+jsonFilter.push('[{"type":"create_node"}]}');
+jsonFilter.flush();
+assert.equal(jsonText.join(''), '');
 assert.deepEqual(searchMemoryHits([], '银发'), []);
 const memoryHits = searchMemoryHits([
   { kind: 'fact', key: '主角', value: '银发少年 红色披风' },
