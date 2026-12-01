@@ -87,6 +87,7 @@ import {
 } from '../core/operatingModel';
 import { agentPlaybooks, canvasSkillRegistry } from '../tools/skillRegistry';
 import { AGENT_CREATABLE_NODE_TYPES } from '../types';
+import type { CanvasNodeSnapshot } from '../types';
 import { AskCardView } from './AskCardView';
 import { evaluateAutoWake } from '../core/autoWake';
 import { mediaRunState, mergeEffectedNodes } from '../core/effectLedger';
@@ -112,6 +113,21 @@ import './canvas-agent.css';
 
 const spring = { type: 'spring' as const, stiffness: 300, damping: 30 };
 const APPROVAL_WAITING_LABEL = ['等待', '确认'].join('');
+
+function nodeAlreadyRunForApproval(node: CanvasNodeSnapshot | undefined): boolean {
+  if (!node) return false;
+  return mediaRunState(node) === 'generated'
+    || String(node.runStatus || '') === 'running'
+    || Boolean(node.running);
+}
+
+function allNodesAlreadyRunForApproval(
+  nodes: readonly CanvasNodeSnapshot[],
+  nodeIds: readonly string[],
+): boolean {
+  if (!nodeIds.length) return false;
+  return nodeIds.every((nodeId) => nodeAlreadyRunForApproval(nodes.find((node) => String(node.id || '') === nodeId)));
+}
 
 function appliedStageOutcome(playbookId: string, current: ActionProposal) {
   const stage = current.status === 'applied'
@@ -687,6 +703,8 @@ export function AgentFloatingPanel({
   const lastIdMapRef = useRef<Record<string, string>>({});
   const askHistoryRef = useRef<ChatTurn[]>([]);
   const askedRef = useRef(new Set<string>());
+  /** 已在画布手动跑完而自动关闭的审批卡，避免 2s 轮询重复结算。 */
+  const manualRunSettledRef = useRef(new Set<string>());
   // 批准后正在生成的节点：全部出结果后自动发一条系统通知，让模型接着往下走。
   const autoWatchRef = useRef(new Set<string>());
   const autoWakeupRef = useRef(false);
@@ -960,6 +978,7 @@ export function AgentFloatingPanel({
     sessionPlaybookRef.current = '';
     askHistoryRef.current = [];
     askedRef.current = new Set();
+    manualRunSettledRef.current.clear();
     runScopeRef.current.clear();
     lastIdMapRef.current = {};
     setAskAnswers({});
@@ -1318,6 +1337,31 @@ export function AgentFloatingPanel({
     },
     [updateProposal],
   );
+
+  const settleManualRunApproval = useCallback((messageId: string, card: AskCard, proposal?: ActionProposal) => {
+    const key = `${messageId}:${card.id}`;
+    askedRef.current.add(key);
+    manualRunSettledRef.current.add(key);
+    setAskAnswers((current) => ({
+      ...current,
+      [key]: {
+        cardId: card.id,
+        mode: 'approve_run_node',
+        ...(card.question ? { question: card.question } : {}),
+        selected: ['已在画布手动运行'],
+      },
+    }));
+    if (proposal) {
+      discardProposal(proposal);
+      void persistProposalOutcome(proposal.id, {
+        ...diskProposalOutcome(proposal),
+        status: 'discarded',
+      }).catch(() => { /* 持久化失败不阻塞本地收口 */ });
+    }
+    setActiveJob((current) => (current && current.status === 'waiting_approval' ? null : current));
+    setJobNoticeHidden(true);
+    setNotice('检测到节点已在画布手动运行，旧审批卡已自动关闭。');
+  }, [discardProposal]);
 
   /**
    * 本地重做提案自己的审批卡。批准后走和聊天审批卡同一条一次性放行：
@@ -1692,6 +1736,43 @@ export function AgentFloatingPanel({
     return () => { cancelled = true; };
   }, [conversationId, messages, sendText, streaming]);
 
+  // 用户在画布上手动运行/跑完后，旧审批卡不能继续挂在面板里。
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (streaming) return;
+      const nodes = getCanvasSnapshot().nodes;
+      for (const message of messages) {
+        if (message.role !== 'assistant' || !message.asks?.length) continue;
+        for (const card of message.asks) {
+          if (card.mode !== 'approve_run_node') continue;
+          const key = `${message.id}:${card.id}`;
+          if (askAnswers[key] || manualRunSettledRef.current.has(key)) continue;
+          const cardIds = (card.node_keys || [])
+            .map((id) => lastIdMapRef.current[id] || id)
+            .filter(Boolean);
+          const proposal = proposalsRef.current.find((item) => (
+            item.messageId === message.id
+            && item.status === 'pending'
+            && item.actions.some((action) => (
+              action.type === 'execute_node_skill'
+              && (!cardIds.length
+                || cardIds.includes(String(action.nodeId || ''))
+                || cardIds.includes(lastIdMapRef.current[String(action.nodeId || '')] || ''))
+            ))
+          ));
+          const proposalIds = (proposal?.actions || [])
+            .filter((action) => action.type === 'execute_node_skill')
+            .map((action) => lastIdMapRef.current[String(action.nodeId || '')] || String(action.nodeId || ''))
+            .filter(Boolean);
+          const targetIds = [...new Set([...cardIds, ...proposalIds])];
+          if (!allNodesAlreadyRunForApproval(nodes, targetIds)) continue;
+          settleManualRunApproval(message.id, card, proposal);
+        }
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [askAnswers, messages, settleManualRunApproval, streaming]);
+
   const submitAsk = useCallback((messageId: string, answer: AskAnswer) => {
     const key = `${messageId}:${answer.cardId}`;
     if (streaming || askedRef.current.has(key)) return;
@@ -1715,6 +1796,17 @@ export function AgentFloatingPanel({
     let runNodes = answer.mode === 'approve_run_node' && answer.selected[0] === '批准'
       ? [...new Set([...cardNodeKeys, ...proposalRunIds])]
       : [];
+    if (answer.mode === 'approve_run_node' && answer.selected[0] === '批准' && card) {
+      const approvalSnapshot = getCanvasSnapshot();
+      const liveRunIds = runNodes.map((id) => lastIdMapRef.current[id] || id);
+      if (allNodesAlreadyRunForApproval(
+        approvalSnapshot.nodes,
+        liveRunIds,
+      )) {
+        settleManualRunApproval(messageId, card, cardProposal);
+        return;
+      }
+    }
     // 批准的对象是「那一刻看到的内容」。卡上的节点集或内容在批准前变过，这张卡就作废，
     // 不跑、也不假装批过。过期/拒绝都要结算提案，并且把答复发出去：
     // 只结算不发，服务端会一直以为卡还在等；只发不结算，本地 proposal 仍 pending。
