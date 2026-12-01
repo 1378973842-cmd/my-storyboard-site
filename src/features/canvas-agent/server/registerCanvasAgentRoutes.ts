@@ -227,7 +227,7 @@ async function readLlmResponseBody(
   onChunk?: () => void,
 ): Promise<{ raw: string; data: Record<string, unknown> }> {
   const contentType = String(response.headers.get('content-type') || '');
-  if (!contentType.includes('text/event-stream') || !response.body) {
+  if (!response.ok || !contentType.includes('text/event-stream') || !response.body) {
     const raw = await response.text();
     onChunk?.();
     return { raw, data: parseTextLlmResponseBody(raw) };

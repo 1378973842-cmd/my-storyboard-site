@@ -15,6 +15,12 @@ const FFMPEG = process.env.FFMPEG_PATH || ffmpegStatic || 'ffmpeg';
 
 const idOf = (value: unknown) => String(value || '').replace(/^(?:three-view|reference):/, '');
 
+/** 工具结果只返回可读短地址；inline base64 留在 visionInputs，不进入模型纯文本。 */
+export function sanitizeToolUrl(url: unknown): string {
+  const text = String(url || '');
+  return /^data:/i.test(text) ? '[inline-image]' : text;
+}
+
 export function reconcileRealCanvasAnchors(
   canvasNodes: NodeLike[],
   _effectedNodes: unknown,
@@ -428,7 +434,7 @@ export async function executeInspectionTool(
   const summary = selected.map((n) => ({
     id: n.id, type: n.type, title: n.title, model: n.model, duration: n.duration,
     ratio: n.ratio, resolution: n.resolution, prompt: n.prompt, runStatus: n.runStatus,
-    agentLastError: n.agentLastError, url: n.url, agentParamClamped: n.agentParamClamped,
+    agentLastError: n.agentLastError, url: sanitizeToolUrl(n.url), agentParamClamped: n.agentParamClamped,
   }));
   if (call.function.name === 'view_image') {
     const crop = validateImageCrop(args.crop);
@@ -474,7 +480,7 @@ export async function executeInspectionTool(
         if (!visionInputs.includes(outUrl)) visionInputs.push(outUrl);
         imageMeta.push({
           nodeId: n.id,
-          url: outUrl,
+          url: sanitizeToolUrl(outUrl),
           width: metadataWidth,
           height: metadataHeight,
           aspectRatio: aspectRatioLabel(metadataWidth, metadataHeight),
@@ -486,7 +492,7 @@ export async function executeInspectionTool(
         if (!visionInputs.includes(url)) visionInputs.push(url);
         imageMeta.push({
           nodeId: n.id,
-          url,
+          url: sanitizeToolUrl(url),
           ...(metadataWidth && metadataHeight ? {
             width: metadataWidth,
             height: metadataHeight,
@@ -539,7 +545,7 @@ export async function executeInspectionTool(
         lifecycle: n.deprecated ? 'discarded' : n.agentLastError || n.runStatus === 'failed' ? 'discarded' : 'created',
         deprecated: n.deprecated === true,
         supersededBy: String(n.supersededBy || ''),
-        url: n.url,
+        url: sanitizeToolUrl(n.url),
       }));
     return JSON.stringify({ results });
   }

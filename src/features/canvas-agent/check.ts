@@ -6102,6 +6102,25 @@ try {
   assert.equal(cropped.images[0].aspectRatio, '16:9');
   assert.equal(cropInputs.length, 1);
   assert.match(String(cropped.images[0].url || ''), /^\/uploads\/canvas\/vision-crop-/);
+  const inlineBuffer = await sharp({
+    create: { width: 16, height: 9, channels: 3, background: { r: 20, g: 120, b: 220 } },
+  }).png().toBuffer();
+  const inlineNode = {
+    ...viewNode,
+    id: 'inline-view-test',
+    url: `data:image/png;base64,${inlineBuffer.toString('base64')}`,
+  };
+  const inlineInputs: string[] = [];
+  const inlineResult = JSON.parse(await executeInspectionTool(
+    { function: { name: 'view_image', arguments: JSON.stringify({ nodeIds: ['inline-view-test'] }) } },
+    [inlineNode],
+    inlineInputs,
+    viewImageRoot,
+  ));
+  const inlineJson = JSON.stringify(inlineResult);
+  assert.doesNotMatch(inlineJson, /data:image\//);
+  assert.ok(inlineJson.length < 2000);
+  assert.equal(inlineInputs.length, 1);
 } finally {
   rmSync(viewImageRoot, { recursive: true, force: true });
 }
