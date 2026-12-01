@@ -6147,4 +6147,63 @@ try {
   rmSync(viewImageRoot, { recursive: true, force: true });
 }
 
+const liveToolSanitizerContext = {
+  userId: 'sanitize-user',
+  canvasId: 'sanitize-canvas',
+  conversationId: 'sanitize-conversation',
+  requestedPlaybookId: '',
+  effectivePlaybookId: '',
+  runtimePlaybooks: [{ id: 'large-skill', title: 'large', when: 'test', path: 'large.md' }],
+  readPlaybookText: () => `${'A'.repeat(30000)}SKILL_END`,
+  readSkillFile: () => '',
+  turnIdMap: {},
+  visionInputs: [],
+  liveCreatedNodeIds: [],
+  visionRoot: process.cwd(),
+  taskSummary: '',
+  memoryItems: [],
+  gateFacts: {},
+  db: undefined,
+  readCanvasNodes: () => [],
+  readCanvasDoc: () => ({ nodes: [], connections: [] }),
+  persistCanvas: () => {},
+  notifyCanvasMutation: () => {},
+  notifyArtifactsUpdated: () => {},
+  notifyAnchorsHistory: () => {},
+  appendEffectedNodes: () => {},
+  resolveCleanNodePosition: () => ({ x: 0, y: 0 }),
+  assertAnchorNodesOnCanvas: () => '',
+  persistFacts: () => {},
+  normalizeArtifactKind: () => 'draft',
+  normalizeTaskStep: () => 'draft',
+} as never;
+const longSkillResult = await executeLiveTool({
+  id: 'sanitize-load-skill',
+  type: 'function',
+  function: { name: 'load_skill', arguments: '{"name":"large-skill"}' },
+}, liveToolSanitizerContext);
+assert.ok(longSkillResult.content.length > 30000);
+assert.match(longSkillResult.content, /SKILL_END/);
+assert.doesNotMatch(longSkillResult.content, /\.\.\.\[truncated\]/);
+const inlineMemoryResult = await executeLiveTool({
+  id: 'sanitize-inline-memory',
+  type: 'function',
+  function: { name: 'recall_memory', arguments: '{"query":"inline-pic"}' },
+}, {
+  ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+  memoryItems: [{ kind: 'fact', key: 'inline-pic', value: `data:image/png;base64,${'B'.repeat(40000)}`, scope: 'project', updated_at: Date.now() }],
+} as never);
+assert.doesNotMatch(inlineMemoryResult.content, /data:image\//);
+assert.match(inlineMemoryResult.content, /\[inline-image\]/);
+const hugePlainResult = await executeLiveTool({
+  id: 'sanitize-huge-plain',
+  type: 'function',
+  function: { name: 'recall_memory', arguments: '{"query":"huge-plain"}' },
+}, {
+  ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+  memoryItems: [{ kind: 'fact', key: 'huge-plain', value: `${'C'.repeat(30000)}END`, scope: 'project', updated_at: Date.now() }],
+} as never);
+assert.match(hugePlainResult.content, /\.\.\.\[truncated\]$/);
+assert.ok(hugePlainResult.content.length <= 24000);
+
 console.log('canvas-agent self-check: ok');

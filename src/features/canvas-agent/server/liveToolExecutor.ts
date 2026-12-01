@@ -423,6 +423,18 @@ export const LIVE_INLINE_TOOL_HANDLERS: Record<string, Handler> = {
 
 export const LIVE_INLINE_HANDLER_NAMES = Object.freeze(Object.keys(LIVE_INLINE_TOOL_HANDLERS));
 
+const TOOL_TEXT_LIMIT = 24_000;
+const TOOL_TRUNCATED = '...[truncated]';
+const INLINE_IMAGE_RE = /data:image\/[^;,\s]+;base64,[A-Za-z0-9+/=\s]+/gi;
+
+function sanitizeToolContent(content: string): string {
+  let text = String(content || '').replace(INLINE_IMAGE_RE, '[inline-image]');
+  if (text.length > TOOL_TEXT_LIMIT) {
+    text = `${text.slice(0, TOOL_TEXT_LIMIT - TOOL_TRUNCATED.length)}${TOOL_TRUNCATED}`;
+  }
+  return text;
+}
+
 function parseArgs(call: LiveToolCall): Record<string, unknown> {
   try {
     const parsed = JSON.parse(call.function.arguments || '{}');
@@ -435,6 +447,9 @@ function parseArgs(call: LiveToolCall): Record<string, unknown> {
 export async function executeLiveTool(call: LiveToolCall, ctx: LiveToolContext): Promise<LiveToolOutcome> {
   const args = parseArgs(call);
   const handler = LIVE_INLINE_TOOL_HANDLERS[call.function.name];
-  if (handler) return handler.run(ctx, args, call);
-  return inspectionFallback(ctx, args, call);
+  const outcome = handler
+    ? await handler.run(ctx, args, call)
+    : await inspectionFallback(ctx, args, call);
+  if (call.function.name === 'load_skill' || call.function.name === 'read_skill_file') return outcome;
+  return { ...outcome, content: sanitizeToolContent(outcome.content) };
 }
