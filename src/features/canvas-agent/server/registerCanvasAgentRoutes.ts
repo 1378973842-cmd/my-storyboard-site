@@ -2054,21 +2054,22 @@ export function registerCanvasAgentRoutes(
       && !/\[\[自动\]\]/.test(turnMessage)
       && /优化|润色|改写|重写|提示词|prompt|文案|咨询|分析|只输出|不要.*视频|不.*视频/i.test(turnMessage)
       && !/继续|接着|下一步|按刚才|按上面|生成视频|建.*视频|分镜/i.test(turnMessage);
-    // 技能芯片被清掉也不该逃出打斗闸：会话里有阶段数据就仍按特效打斗处理；
-    // 但明确的直接做请求不能被既有视频 task 劫持。
+    // libTV live：不再用历史阶段/锚点把本轮劫持成打斗技能；只认本轮显式选择的 skill。
     const explicitNonCombatSkill = Boolean(requestedPlaybookId) && requestedPlaybookId !== 'canvas-combat-fx';
-    const combatSession = !explicitNonCombatSkill && !directIntent && (requestedPlaybookId === 'canvas-combat-fx'
+    const combatSession = isSelfCheckRuntime && !explicitNonCombatSkill && !directIntent && (requestedPlaybookId === 'canvas-combat-fx'
       || Boolean(gateStage)
       || Boolean(gateFacts.anchor_choice)
       || Boolean(gateFacts.character_anchor));
     const storedSkill = String(storedStage.playbookId || taskBefore?.skill || '');
-    const effectivePlaybookId = directIntent
-      ? ''
-      : (explicitNonCombatSkill
-        ? requestedPlaybookId
-        : (combatSession
-          ? 'canvas-combat-fx'
-          : (requestedPlaybookId || (taskBefore ? storedSkill : (isSelfCheckRuntime ? storedSkill : '')) || '')));
+    const effectivePlaybookId = !isSelfCheckRuntime
+      ? requestedPlaybookId
+      : (directIntent
+        ? ''
+        : (explicitNonCombatSkill
+          ? requestedPlaybookId
+          : (combatSession
+            ? 'canvas-combat-fx'
+            : (requestedPlaybookId || storedSkill || ''))));
     if (db && conversation && effectivePlaybookId) {
       try {
         writeConversationStageData(db, req.authUser?.id || '', conversation.id, { playbookId: effectivePlaybookId });
@@ -3084,7 +3085,21 @@ export function registerCanvasAgentRoutes(
     const selectedSkillHint = !isSelfCheckRuntime && requestedPlaybookId
       ? `\n\n[user_selected_skill]\n用户本轮显式指定使用技能 \`${requestedPlaybookId}\`。请先调用 load_skill 读取主规范，再按主规范列出的 relative_path 调 read_skill_file 读取当前阶段子规范。`
       : '';
-    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${compactSummaryText ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值。真值优先级：账本文件（anchors.md / storyboard.md） > task > 摘要。如需确认节点状态、引用关系或参数，必须先回读 task 与账本文件，不得凭摘要猜测。\n[compact_summary]\n${compactSummaryText}` : ''}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${stageText}${turnStateText}${stageAnchor}${stageRuleForPrompt}${stylePreflightRule}${pendingVideoRule}${reviewRule}${anchorLock}${earlierText}${memoryText}${taskStateForPrompt}${currentVideoContext}${isVideoPromptEditTurn ? '\n\n[video_edit_rule] 直接基于 [current_video_node] 原地改词。完整四层视频提示词直接写入 update_node_config 的 patch.prompt；<video_prompt> 标签仅作为后端兼容兜底。只允许 update_node_config / trigger_skill_execution，不要读账本或看图。聊天正文的分镜摘要表严格只用 4 列：| 镜号 | 时长 | 核心画面与运镜 | 冲击帧 |；7/8 列完整字段只写 storyboard.md。' : ''}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${specForStage(taskForTurn?.current || '') ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}` : ''}\n\n${contextForPrompt}`;
+    const liveStageText = isSelfCheckRuntime ? stageText : changelogRuleText;
+    const liveStageAnchor = isSelfCheckRuntime ? stageAnchor : '';
+    const liveStageRuleForPrompt = isSelfCheckRuntime ? stageRuleForPrompt : '';
+    const liveStylePreflightRule = isSelfCheckRuntime ? stylePreflightRule : '';
+    const livePendingVideoRule = isSelfCheckRuntime ? pendingVideoRule : '';
+    const liveReviewRule = isSelfCheckRuntime ? reviewRule : '';
+    const liveAnchorLock = isSelfCheckRuntime ? anchorLock : '';
+    const liveCurrentVideoContext = isSelfCheckRuntime ? currentVideoContext : '';
+    const liveVideoEditRule = isSelfCheckRuntime && isVideoPromptEditTurn
+      ? '\n\n[video_edit_rule] 直接基于 [current_video_node] 原地改词。完整四层视频提示词直接写入 update_node_config 的 patch.prompt；<video_prompt> 标签仅作为后端兼容兜底。只允许 update_node_config / trigger_skill_execution，不要读账本或看图。聊天正文的分镜摘要表严格只用 4 列：| 镜号 | 时长 | 核心画面与运镜 | 冲击帧 |；7/8 列完整字段只写 storyboard.md。'
+      : '';
+    const liveStageSpec = isSelfCheckRuntime && specForStage(taskForTurn?.current || '')
+      ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}`
+      : '';
+    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${compactSummaryText ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值。真值优先级：账本文件（anchors.md / storyboard.md） > task > 摘要。如需确认节点状态、引用关系或参数，必须先回读 task 与账本文件，不得凭摘要猜测。\n[compact_summary]\n${compactSummaryText}` : ''}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${memoryText}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(model);
     const anthropicCacheControl = {
       type: 'ephemeral',
@@ -3314,8 +3329,8 @@ export function registerCanvasAgentRoutes(
         res.end();
         return;
       }
-      // 准备阶段强制走提问卡：不让模型把问题写成一大段正文。
-      const forceAsk = combatSession
+      // 准备阶段强制走提问卡：只在自检保持原行为；live 完全交给模型按 Skill 决定。
+      const forceAsk = isSelfCheckRuntime && combatSession
         && !hasAnchor
         && !hasDetailedBrief
         && (!taskForTurn || Boolean(taskForTurn.preparing))
