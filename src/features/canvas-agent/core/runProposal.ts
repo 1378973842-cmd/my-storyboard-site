@@ -50,3 +50,46 @@ export function appendRunProposalForNewGenerativeNodes(
     ...tempIds.map((tempId) => ({ type: 'execute_node_skill' as const, nodeId: tempId })),
   ];
 }
+
+function hasMediaOutput(node: Record<string, unknown> | undefined): boolean {
+  if (!node) return false;
+  return ['url', 'imageUrl', 'videoUrl', 'audioUrl', 'resultUrl', 'mediaUrl']
+    .some((key) => typeof node[key] === 'string' && String(node[key]).trim())
+    || (Array.isArray(node.generatedOutputs) && node.generatedOutputs.length > 0);
+}
+
+function promptNodeIds(node: Record<string, unknown> | undefined): string[] {
+  if (!node) return [];
+  const initial = node.initialParams && typeof node.initialParams === 'object' ? node.initialParams as Record<string, unknown> : {};
+  const prompt = String(node.prompt || initial.prompt || '');
+  return [...prompt.matchAll(/\{\{\s*([^}]+?)\s*\}\}/g)]
+    .map((match) => String(match[1] || '').trim())
+    .filter(Boolean);
+}
+
+/**
+ * 视频自动补运行审批的安全阀：视频 prompt 的 {{nodeId}} 引用和画布入边都算依赖。
+ * 依赖节点还没有媒体 URL 时，不能和尚未生成的锚点混进同一张审批卡。
+ */
+export function shouldAutoApproveVideoRun(
+  videoNodeId: string,
+  nodes: ReadonlyArray<Record<string, unknown>>,
+  edges: ReadonlyArray<Record<string, unknown>>,
+): boolean {
+  const video = nodes.find((node) => String(node.id || '') === videoNodeId);
+  if (!video || String(video.type || video.nodeType || '') !== 'video') return true;
+  const incoming = edges
+    .filter((edge) => String(edge.to || edge.targetNodeId || '') === videoNodeId)
+    .map((edge) => String(edge.from || edge.sourceNodeId || '').trim())
+    .filter(Boolean);
+  const dependencies = new Set([...promptNodeIds(video), ...incoming]);
+  for (const dependencyId of dependencies) {
+    if (dependencyId === videoNodeId) continue;
+    const dependency = nodes.find((node) => String(node.id || '') === dependencyId);
+    if (!dependency) return false;
+    const type = String(dependency.type || dependency.nodeType || '');
+    if (['text', 'prompt', 'group', 'llm'].includes(type)) continue;
+    if (!hasMediaOutput(dependency)) return false;
+  }
+  return true;
+}

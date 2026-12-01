@@ -141,7 +141,7 @@ import {
 import { memoryHitsPrompt, memoryPromptPrefix } from '../core/memory.js';
 import { compactHistory } from '../core/history.js';
 import { COMBAT_ANCHOR_NOTICE, COMBAT_OPPONENT_NOTICE, COMBAT_REVIEW_NOTICE, COMBAT_SCENE_NOTICE, combatStageDecision } from '../core/combatStage.js';
-import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal } from '../core/runProposal.js';
+import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, shouldAutoApproveVideoRun } from '../core/runProposal.js';
 import { splitPromptSections, type PromptIndex } from '../core/promptIndex.js';
 import { extractReasoningText } from '../core/reasoning.js';
 import { rollbackCanvasPlan } from '../core/rollbackPlan.js';
@@ -5749,7 +5749,24 @@ export function registerCanvasAgentRoutes(
             : action);
         const hasAsk = actionCalls.some((call) => call.function.name === 'ask_user');
         if (!hasAsk) {
+          let liveRunCanvas: ReturnType<typeof getCanvas> | null = null;
+          if (conversation) {
+            try {
+              liveRunCanvas = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+            } catch { /* 画布读不到时不自动补视频运行，避免混批审批 */ }
+          }
+          const liveRunNodes = liveRunCanvas && Array.isArray(liveRunCanvas.nodes)
+            ? liveRunCanvas.nodes as Array<Record<string, unknown>>
+            : [];
+          const liveRunEdges = liveRunCanvas && Array.isArray(liveRunCanvas.connections)
+            ? liveRunCanvas.connections as Array<Record<string, unknown>>
+            : [];
           for (const nodeId of liveCreatedNodeIds) {
+            const liveNode = liveRunNodes.find((node) => String(node.id || '') === nodeId);
+            const nodeType = String(liveNode?.type || liveNode?.nodeType || effectedNodes.find((node) => node.id === nodeId)?.nodeType || '');
+            if (nodeType === 'video' && (!liveRunCanvas || !liveNode || !shouldAutoApproveVideoRun(nodeId, liveRunNodes, liveRunEdges))) {
+              continue;
+            }
             if (!actions.some((action) => action.type === 'execute_node_skill' && action.nodeId === nodeId)) {
               actions.push({ type: 'execute_node_skill', nodeId });
             }

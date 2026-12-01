@@ -101,7 +101,7 @@ import { replaceNodeTokens } from './core/displayText';
 import { COMBAT_ANCHOR_NOTICE, combatStageDecision } from './core/combatStage';
 import { isAnthropicTextModel, isRunningHubChatModel, parseTextLlmModel, textFromChatResponse } from '../../services/canvasTextLlmBridge';
 import { splitPromptSections } from './core/promptIndex';
-import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal } from './core/runProposal';
+import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, shouldAutoApproveVideoRun } from './core/runProposal';
 import { declaredNodeIds, missingDeclaredNodes, missingNodeIds } from './core/declaredNodes';
 import { pruneCanvasSnapshots } from '../../services/infiniteCanvasStore';
 import { memoryHitsPrompt, memoryPromptPrefix, searchMemoryHits } from './core/memory';
@@ -3178,6 +3178,28 @@ assert.deepEqual(declaredNodeIds('- 节点：char_a\n- 节点：char_b'), ['char
 assert.deepEqual(missingDeclaredNodes('- 节点：char_a', [{ id: 'char_a', type: 'generator' }]), []);
 assert.deepEqual(missingDeclaredNodes('- 节点：char_a', [{ id: 'other', type: 'generator' }]), ['char_a']);
 assert.deepEqual(missingNodeIds(['char_a', 'ghost'], [{ id: 'char_a', type: 'image' }]), ['ghost']);
+const pendingAnchorVideoNodes = [
+  { id: 'anchor-pending', type: 'generator', prompt: '三视图' },
+  { id: 'video-after-anchor', type: 'video', prompt: '{{anchor-pending}} 分镜' },
+];
+assert.equal(
+  shouldAutoApproveVideoRun('video-after-anchor', pendingAnchorVideoNodes, [{ from: 'anchor-pending', to: 'video-after-anchor' }]),
+  false,
+);
+assert.equal(
+  shouldAutoApproveVideoRun('video-after-anchor', [
+    { ...pendingAnchorVideoNodes[0], url: '/uploads/canvas/anchor.png' },
+    pendingAnchorVideoNodes[1],
+  ], [{ from: 'anchor-pending', to: 'video-after-anchor' }]),
+  true,
+);
+assert.equal(
+  shouldAutoApproveVideoRun('video-after-anchor', [
+    { id: 'anchor-edge-pending', type: 'generator', prompt: '三视图' },
+    { id: 'video-after-anchor', type: 'video', prompt: '无 token' },
+  ], [{ sourceNodeId: 'anchor-edge-pending', targetNodeId: 'video-after-anchor' }]),
+  false,
+);
 const multiVideo = collapseMultiVideoProposal([  { type: 'create_node', tempId: 'v1', nodeType: 'video' },
   { type: 'create_node', tempId: 'v2', nodeType: 'video' },
   { type: 'create_node', tempId: 'v3', nodeType: 'video' },
