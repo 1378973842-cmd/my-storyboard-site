@@ -1820,9 +1820,14 @@ export function registerCanvasAgentRoutes(
       .filter((item) => item.content.trim());
     // storyboard_runs 已进入成片阶段：历史只留最近 6 条，参数与产物在账本里。
     const stageBeforeHistory = conversation ? String(readTaskState(conversation.id)?.current || '') : '';
-    const compacted = compactHistory(mappedHistory, stageBeforeHistory === 'storyboard_runs' ? 6 : 16);
+    const compactKeep = stageBeforeHistory === 'storyboard_runs'
+      ? 6
+      : Math.max(4, Number(process.env.CANVAS_AGENT_COMPACT_THRESHOLD) || 16);
+    const compacted = compactHistory(mappedHistory, compactKeep);
     const history = compacted.kept;
-    const earlierText = stageBeforeHistory === 'storyboard_runs' ? '' : (compacted.digest ? `\n\n[earlier_turns]\n${compacted.digest}` : '');
+    const earlierText = compacted.digest
+      ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值。真值优先级：账本文件（anchors.md / storyboard.md） > task > 摘要。如需确认节点状态、引用关系或参数，必须先回读 task 与账本文件，不得凭摘要猜测。\n[earlier_turns]\n${compacted.digest}`
+      : '';
     const context = String(body.context || '');
     const playbookText = requestedPlaybookId && readPlaybookText ? readPlaybookText(requestedPlaybookId) : '';
     const knowledgeTextForPrompt = requestedPlaybookId && readPlaybookKnowledgeText
@@ -2983,8 +2988,7 @@ export function registerCanvasAgentRoutes(
       } catch { /* 读画布失败时保留原有 visionImages */ }
     }
     const imageDataUrls = await compressedVisionUrls(visionRoot, visionInputs);
-    const compactThreshold = Math.max(4, Number(process.env.CANVAS_AGENT_COMPACT_THRESHOLD) || 20);
-    let historyForPrompt = isStoryboardRunsStage
+    const historyForPrompt = isStoryboardRunsStage
       ? history.map((message) => {
         const content = typeof (message as { content?: unknown }).content === 'string'
           ? String((message as { content: string }).content)
@@ -2992,23 +2996,6 @@ export function registerCanvasAgentRoutes(
         return { ...message, content: content.slice(0, 1500) };
       })
       : history;
-    let compactSummaryText = '';
-    if (history.length > compactThreshold) {
-      const older = history.slice(0, Math.max(0, history.length - 12));
-      const recent = history.slice(Math.max(0, history.length - 12));
-      const compactLine = (message: Record<string, unknown>) => {
-        const raw = typeof message.content === 'string' ? message.content : JSON.stringify(message.content || '');
-        const withoutImages = raw
-          .replace(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/g, '[图片已省略]')
-          .replace(/https?:\/\/[^\s"')\]]+/g, '[链接]')
-          .replace(/\s+/g, ' ')
-          .slice(0, 300);
-        const ids = [...raw.matchAll(/\b(?:gen|vid|img|prompt)_[A-Za-z0-9_]+/g)].map((match) => match[0]);
-        return `${String(message.role || 'user')}: ${withoutImages}${ids.length ? ` [nodeIds: ${[...new Set(ids)].slice(0, 8).join(', ')}]` : ''}`;
-      };
-      compactSummaryText = older.map(compactLine).join('\n');
-      historyForPrompt = recent;
-    }
     // 最近 3 轮的工具轨迹仅在压缩边界之后回放；旧正文不回放，交回账本重读。
     let historyForReplay: Array<Record<string, unknown>> = historyForPrompt;
     if (db && conversation) {
@@ -3099,7 +3086,7 @@ export function registerCanvasAgentRoutes(
     const liveStageSpec = isSelfCheckRuntime && specForStage(taskForTurn?.current || '')
       ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}`
       : '';
-    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${compactSummaryText ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值。真值优先级：账本文件（anchors.md / storyboard.md） > task > 摘要。如需确认节点状态、引用关系或参数，必须先回读 task 与账本文件，不得凭摘要猜测。\n[compact_summary]\n${compactSummaryText}` : ''}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${memoryText}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}\n\n${contextForPrompt}`;
+    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${memoryText}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(model);
     const anthropicCacheControl = {
       type: 'ephemeral',

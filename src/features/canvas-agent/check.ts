@@ -3018,6 +3018,23 @@ const decisionTurns = [
 const decisionDigest = compactHistory(decisionTurns, 16).digest;
 assert.match(decisionDigest, /炫技档/);
 assert.match(decisionDigest, /以更晚的为准/);
+const rejectionTurns = [
+  { role: 'user' as const, content: '不要重画主角，保留 gen_hero_1 的构图；data:image/png;base64,AAAA' },
+  { role: 'assistant' as const, content: '生成失败：vid_bad_1 审核未通过，已过期。' },
+  { role: 'user' as const, content: '确认用 15 秒' },
+  ...Array.from({ length: 4 }, (_, index) => ({ role: 'assistant' as const, content: `补充${index}` })),
+  { role: 'user' as const, content: '继续最新一轮' },
+];
+const rejectionDigest = compactHistory(rejectionTurns, 3).digest;
+assert.match(rejectionDigest, /口头拒绝与否定约束/);
+assert.match(rejectionDigest, /历史失败原因/);
+assert.match(rejectionDigest, /涉及节点/);
+assert.match(rejectionDigest, /gen_hero_1/);
+assert.match(rejectionDigest, /vid_bad_1/);
+assert.match(rejectionDigest, /\[inline-image\]/);
+assert.doesNotMatch(rejectionDigest, /data:image\//);
+assert.match(rejectionDigest, /仅作触发器/);
+assert.match(rejectionDigest, /有产物不重跑/);
 assert.equal(compactHistory(historyTurns.slice(0, 3), 10).digest, '');
 assert.equal(compactHistory([], 10).kept.length, 0);
 assert.deepEqual(searchMemoryHits([], '银发'), []);
