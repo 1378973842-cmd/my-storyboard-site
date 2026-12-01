@@ -20,7 +20,7 @@ import { buildNineGridImagePrompt } from '../../lib/nineGrid/nineGridCore.js';
 import { formatNineGridRefLooksForPhaseA } from '../../services/canvasNineGridBridge';
 import { checkCanvasContentFidelity } from '../../services/canvasContentFidelity';
 import { sortBatchExecutions } from './core/executionOrder';
-import { approveRunCard, defaultAskAnswer, normalizeAskCards, parseAskAnswer, parseInlineAskCards, withRunApproval } from './core/askCard';
+import { approveRunCard, defaultAskAnswer, formatAskAnswerForLlm, normalizeAskCards, parseAskAnswer, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
 import { actionsReleasedForApproval, runScopeDigest, runScopeMatches } from './core/runApproval';
 import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettlement';
@@ -60,6 +60,7 @@ import {
   appendCanvasAgentMessage,
   createCanvasAgentConversation,
   deleteCanvasAgentArtifacts,
+  discardPendingRunProposals,
   hasPendingRunApproval,
   initCanvasAgentConversationSchema,
   pendingAskQuestions,
@@ -2568,10 +2569,31 @@ appendCanvasAgentMessage(approvalDb, 'user', approvalConversation.id, 'assistant
   asks: [{ id: 'ask-run-discarded', mode: 'approve_run_node', question: '批准运行这些节点？', options: [], node_keys: ['vid_pending'] }],
 });
 assert.equal(hasPendingRunApproval(approvalDb, 'user', approvalConversation.id), false);
-assert.equal(shouldBlockDuplicateRun({ proposalStatus: 'discarded', runStatus: '', hasOutputUrl: false }), false);
-assert.equal(shouldBlockDuplicateRun({ proposalStatus: 'pending', runStatus: '', hasOutputUrl: false }), true);
-assert.equal(shouldBlockDuplicateRun({ proposalStatus: 'discarded', runStatus: 'running', hasOutputUrl: false }), true);
-assert.equal(shouldBlockDuplicateRun({ proposalStatus: 'discarded', runStatus: 'done', hasOutputUrl: true }), true);
+assert.equal(shouldBlockDuplicateRun({ runStatus: '', hasOutputUrl: false }), false);
+assert.equal(shouldBlockDuplicateRun({ runStatus: 'running', hasOutputUrl: false }), true);
+assert.equal(shouldBlockDuplicateRun({ runStatus: '', hasOutputUrl: false, isExecutingJob: true }), true);
+assert.equal(shouldBlockDuplicateRun({ runStatus: 'done', hasOutputUrl: true }), true);
+await new Promise((resolve) => setTimeout(resolve, 5));
+appendCanvasAgentMessage(approvalDb, 'user', approvalConversation.id, 'assistant', '', {
+  proposal: { id: 'proposal-pending', status: 'pending', actions: [{ type: 'execute_node_skill', nodeId: 'vid_pending' }] },
+  asks: [{ id: 'ask-run-pending', mode: 'approve_run_node', question: '批准运行这些节点？', options: [], node_keys: ['vid_pending'] }],
+});
+assert.equal(hasPendingRunApproval(approvalDb, 'user', approvalConversation.id), true);
+assert.equal(discardPendingRunProposals(approvalDb, 'user', approvalConversation.id), 1);
+assert.equal(hasPendingRunApproval(approvalDb, 'user', approvalConversation.id), false);
+const expiredAnswer = formatAskAnswerForLlm({ cardId: 'expired', mode: 'approve_run_node', selected: ['已过期'] });
+const rejectedAnswer = formatAskAnswerForLlm({ cardId: 'rejected', mode: 'approve_run_node', selected: ['拒绝'] });
+const editFirstAnswer = formatAskAnswerForLlm({ cardId: 'edit', mode: 'approve_run_node', selected: ['先改提示词'] });
+assert.match(expiredAnswer, /并未提交运行/);
+assert.doesNotMatch(expiredAnswer, /用户已批准运行/);
+assert.match(rejectedAnswer, /并未提交运行/);
+assert.doesNotMatch(rejectedAnswer, /用户已批准运行/);
+assert.match(editFirstAnswer, /并未提交运行/);
+assert.doesNotMatch(editFirstAnswer, /用户已批准运行/);
+assert.equal(
+  formatAskAnswerForLlm({ cardId: 'normal', mode: 'single', selected: ['A'] }),
+  'askAnswer:{"cardId":"normal","mode":"single","selected":["A"]}',
+);
 approvalDb.close();
 
 // ---- 审批范围：卡绑的是「那一刻这批节点、这份内容」 ----
@@ -3030,7 +3052,8 @@ const approvalRouteSource = readFileSync(new URL('./server/registerCanvasAgentRo
 assert.match(approvalRouteSource, /initCanvasAgentJobSchema\(db\)/);
 assert.match(approvalRouteSource, /app\.get\('\/api\/canvas-agent\/jobs'/);
 assert.match(approvalRouteSource, /app\.post\('\/api\/canvas-agent\/jobs\/:id\/events'/);
-assert.match(approvalRouteSource, /const activeApprovalIds = new Set\(runCardPending && db && conversation/);
+assert.match(approvalRouteSource, /const executingNodeIds = new Set\(db && conversation/);
+assert.match(approvalRouteSource, /discardPendingRunProposals\(db, req\.authUser\?\.id \|\| '', conversation\.id\)/);
 assert.match(approvalRouteSource, /检测到重复运行请求，本轮未重复提交付费运行/);
 assert.match(approvalRouteSource, /app\.post\('\/api\/canvas-agent\/jobs'/);
 assert.match(approvalRouteSource, /app\.post\('\/api\/canvas-agent\/jobs\/:id\/observations'/);

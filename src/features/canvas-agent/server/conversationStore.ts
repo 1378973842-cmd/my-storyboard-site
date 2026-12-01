@@ -292,6 +292,25 @@ export function hasPendingRunApproval(
   return !answered;
 }
 
+/** 新运行审批卡出现前，把同一会话旧的 pending 运行提案统一作废。 */
+export function discardPendingRunProposals(
+  db: InstanceType<typeof Database>,
+  userId: string,
+  conversationId: string,
+): number {
+  const result = db.prepare(
+    `UPDATE canvas_agent_messages
+     SET metadata_json = json_set(metadata_json, '$.proposal.status', 'discarded')
+     WHERE conversation_id = ? AND user_id = ? AND role = 'assistant'
+       AND json_extract(metadata_json, '$.proposal.status') = 'pending'
+       AND EXISTS (
+         SELECT 1 FROM json_each(metadata_json, '$.asks')
+         WHERE json_extract(value, '$.mode') = 'approve_run_node'
+       )`
+  ).run(conversationId, userId);
+  return Number(result.changes) || 0;
+}
+
 /**
  * 最近一条带提问卡的助手消息里，还没有用户答复的题。
  * 审批卡不算：它走 hasPendingRunApproval，那套是「没点批准就不跑」。

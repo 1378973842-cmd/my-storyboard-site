@@ -59,16 +59,15 @@ function hasMediaOutput(node: Record<string, unknown> | undefined): boolean {
 }
 
 /**
- * 防重锁只看「仍然有效」的运行：待审批提案、进行中的任务、已成功产出的节点。
- * discarded / rejected / expired / failed 的历史提案本身不构成拦截。
+ * LibTV 实态防重锁：进行中的任务、已成功产出的节点、正在执行且盯住该节点的作业。
+ * 历史提案状态不参与判断；旧卡由新卡出现时统一作废。
  */
 export function shouldBlockDuplicateRun(input: {
-  proposalStatus?: string;
   runStatus?: string;
   hasOutputUrl?: boolean;
+  isExecutingJob?: boolean;
 }): boolean {
-  const proposalStatus = String(input.proposalStatus || '').toLowerCase();
-  if (proposalStatus === 'pending') return true;
+  if (input.isExecutingJob) return true;
   const runStatus = String(input.runStatus || '').toLowerCase();
   if (['pending', 'running', 'queued'].includes(runStatus)) return true;
   return Boolean(input.hasOutputUrl) && runStatus === 'done';

@@ -38,7 +38,7 @@ import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
 import multer from 'multer';
 import JSZip from 'jszip';
 import { decodeUploadFilename } from '../../../lib/decodeUploadFilename.js';
-import { collectAskCards, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
+import { collectAskCards, formatAskAnswerForLlm, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
 import { actionReasonText, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
 import { operatingPrompt, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { parseEffectedNodes, parseRunStates } from '../core/effectLedger.js';
@@ -75,6 +75,7 @@ import {
   appendCanvasAgentMessage,
   createCanvasAgentConversation,
   deleteCanvasAgentConversation,
+  discardPendingRunProposals,
   getOwnedCanvasAgentConversation,
   initCanvasAgentConversationSchema,
   listCanvasAgentConversations,
@@ -1803,9 +1804,9 @@ export function registerCanvasAgentRoutes(
     const mappedHistory = (Array.isArray(body.messages) ? body.messages : [])
       .map((item) => {
         const earlierBatch = parseAskAnswers(item.askAnswers);
-        if (earlierBatch.length) return { role: 'user' as const, content: `askAnswers:${JSON.stringify(earlierBatch)}` };
+        if (earlierBatch.length) return { role: 'user' as const, content: earlierBatch.map(formatAskAnswerForLlm).join('\n') };
         const earlier = parseAskAnswer(item.askAnswer);
-        if (earlier) return { role: 'user' as const, content: `askAnswer:${JSON.stringify(earlier)}` };
+        if (earlier) return { role: 'user' as const, content: formatAskAnswerForLlm(earlier) };
         const text = String(item.content || '').slice(0, 6000);
         // 自动生成通知不是用户发言，转成 system，避免模型把它当成修改要求。
         if (item.role !== 'assistant' && text.startsWith('[[自动]]')) {
@@ -3101,10 +3102,14 @@ export function registerCanvasAgentRoutes(
       ...systemMessages,
       ...historyForReplay,
       { role: 'user', content: userContentWithImages(
-        askBatch.length ? `askAnswers:${JSON.stringify(askBatch)}` : askAnswer ? `askAnswer:${JSON.stringify(askAnswer)}` : [
-          allAnchorsGenerated ? `【附图1：主角锚点 {{${String(syncFacts.character_anchor || '').split(':').pop()}}}（主角三视图）】【附图2：对手锚点 {{${String(syncFacts.opponent_anchor || '').split(':').pop()}}}（对手三视图）】【附图3：场景锚点 {{${String(syncFacts.scene_anchor || '').split(':').pop()}}}（场景空镜）】` : '',
-          turnMessage,
-        ].filter(Boolean).join('\n'),
+        askBatch.length
+          ? askBatch.map(formatAskAnswerForLlm).join('\n')
+          : askAnswer
+            ? formatAskAnswerForLlm(askAnswer)
+            : [
+              allAnchorsGenerated ? `【附图1：主角锚点 {{${String(syncFacts.character_anchor || '').split(':').pop()}}}（主角三视图）】【附图2：对手锚点 {{${String(syncFacts.opponent_anchor || '').split(':').pop()}}}（对手三视图）】【附图3：场景锚点 {{${String(syncFacts.scene_anchor || '').split(':').pop()}}}（场景空镜）】` : '',
+              turnMessage,
+            ].filter(Boolean).join('\n'),
         imageDataUrls,
       ) },
     ];
@@ -5504,14 +5509,16 @@ export function registerCanvasAgentRoutes(
           : [];
       }
       const runCardPending = Boolean(db && conversation && hasPendingRunApproval(db, req.authUser?.id || '', conversation.id));
-      // 防重锁只拦仍然有效的运行：待审批提案、进行中任务、已成功产出的节点。
+      // LibTV 实态锁：不看历史提案状态，只看节点当前运行态、产物和活跃作业。
       let duplicateRunNotice = '';
       const duplicateBlockedIds = new Set<string>();
       if (actions.some((action) => action.type === 'execute_node_skill')) {
         let duplicateNodes: Array<Record<string, unknown>> = [];
         try { duplicateNodes = readCanvasNodes() as unknown as Array<Record<string, unknown>>; } catch { /* 无画布时只依靠状态字段判断 */ }
-        const activeApprovalIds = new Set(runCardPending && db && conversation
-          ? latestRunApprovalNodeIds(db, req.authUser?.id || '', conversation.id)
+        const executingNodeIds = new Set(db && conversation
+          ? listAgentJobs(db, req.authUser?.id || '', { conversationId: conversation.id, activeOnly: true })
+            .filter((job) => job.status === 'executing')
+            .flatMap((job) => job.watching_node_ids)
           : []);
         const hasOutputUrl = (node: Record<string, unknown> | undefined) => Boolean(node && (
           ['url', 'imageUrl', 'videoUrl', 'audioUrl', 'resultUrl', 'mediaUrl']
@@ -5522,13 +5529,10 @@ export function registerCanvasAgentRoutes(
           if (action.type !== 'execute_node_skill') return true;
           const nodeId = String(action.nodeId || '');
           const node = duplicateNodes.find((item) => String(item.id || '') === nodeId);
-          const proposalStatus = activeApprovalIds.size
-            ? (activeApprovalIds.has(nodeId) ? 'pending' : '')
-            : (runCardPending ? 'pending' : '');
           if (shouldBlockDuplicateRun({
-            proposalStatus,
             runStatus: String(node?.runStatus || ''),
             hasOutputUrl: hasOutputUrl(node),
+            isExecutingJob: executingNodeIds.has(nodeId),
           })) {
             duplicateBlockedIds.add(nodeId);
             return false;
@@ -6378,6 +6382,9 @@ export function registerCanvasAgentRoutes(
         streamText(res, persistedText);
       }
       if (db && conversation) {
+        if (persistedProposal?.actions.some((action) => action.type === 'execute_node_skill')) {
+          discardPendingRunProposals(db, req.authUser?.id || '', conversation.id);
+        }
         appendCanvasAgentMessage(
           db,
           req.authUser?.id || '',

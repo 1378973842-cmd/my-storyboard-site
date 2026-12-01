@@ -288,3 +288,22 @@ export function parseAskAnswer(value: unknown): AskAnswer | null {
 export function isRunApproved(answer: AskAnswer | null | undefined): boolean {
   return answer?.mode === 'approve_run_node' && answer.selected[0] === APPROVE;
 }
+
+/** 审批答案进入模型上下文时用明确状态，不把「过期/拒绝/先改」误读成已批准。 */
+export function formatAskAnswerForLlm(answer: AskAnswer): string {
+  if (answer.mode !== 'approve_run_node') return `askAnswer:${JSON.stringify(answer)}`;
+  const selected = String(answer.selected[0] || '');
+  if (selected === '已过期') {
+    return '[运行审批已失效] 上一张运行审批卡已过期作废（节点参数或上游在批准前已变更，或页面已刷新）。本次并未提交运行、未扣费，严禁声称「已批准运行」；请先核对节点当前最新参数，如需运行请直接重新发起运行审批。';
+  }
+  if (selected === REJECT) {
+    return '[运行审批已拒绝] 用户拒绝运行本批节点。本次并未提交运行；未运行节点不标废弃、不建 v2/v3，请等待用户说明修改方向。';
+  }
+  if (selected === RUN_EDIT_FIRST) {
+    return '[暂不运行·先改提示词] 用户暂不运行，要求先原地修改提示词。本次并未提交运行。';
+  }
+  if (selected === APPROVE) {
+    return '[运行审批已批准] 用户已批准运行本批节点。';
+  }
+  return `askAnswer:${JSON.stringify(answer)}`;
+}
