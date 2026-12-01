@@ -141,7 +141,7 @@ import {
 import { memoryHitsPrompt, memoryPromptPrefix } from '../core/memory.js';
 import { compactHistory } from '../core/history.js';
 import { COMBAT_ANCHOR_NOTICE, COMBAT_OPPONENT_NOTICE, COMBAT_REVIEW_NOTICE, COMBAT_SCENE_NOTICE, combatStageDecision } from '../core/combatStage.js';
-import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, shouldAutoApproveVideoRun } from '../core/runProposal.js';
+import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, shouldAutoApproveVideoRun, shouldBlockDuplicateRun } from '../core/runProposal.js';
 import { splitPromptSections, type PromptIndex } from '../core/promptIndex.js';
 import { extractReasoningText } from '../core/reasoning.js';
 import { rollbackCanvasPlan } from '../core/rollbackPlan.js';
@@ -835,7 +835,9 @@ function latestRunApprovalNodeIds(
   ).get(conversationId, userId) as { metadata_json?: string } | undefined;
   if (!row?.metadata_json) return [];
   try {
-    const parsed = JSON.parse(String(row.metadata_json || '{}')) as { asks?: AskCard[] };
+    const parsed = JSON.parse(String(row.metadata_json || '{}')) as { asks?: AskCard[]; proposal?: { status?: string } };
+    const proposalStatus = String(parsed.proposal?.status || 'pending').toLowerCase();
+    if (proposalStatus !== 'pending') return [];
     const cards = Array.isArray(parsed.asks) ? parsed.asks : [];
     const card = (cardId ? cards.find((item) => item.id === cardId) : null)
       || [...cards].reverse().find((item) => item.mode === 'approve_run_node');
@@ -5502,12 +5504,38 @@ export function registerCanvasAgentRoutes(
           : [];
       }
       const runCardPending = Boolean(db && conversation && hasPendingRunApproval(db, req.authUser?.id || '', conversation.id));
-      // 已经有一张运行卡在等用户：不要再发新的运行请求，避免同一条视频反复弹卡。
+      // 防重锁只拦仍然有效的运行：待审批提案、进行中任务、已成功产出的节点。
       let duplicateRunNotice = '';
-      if (runCardPending) {
-        const hadRun = actions.some((action) => action.type === 'execute_node_skill');
-        actions = actions.filter((action) => action.type !== 'execute_node_skill');
-        if (hadRun && !actions.length) {
+      const duplicateBlockedIds = new Set<string>();
+      if (actions.some((action) => action.type === 'execute_node_skill')) {
+        let duplicateNodes: Array<Record<string, unknown>> = [];
+        try { duplicateNodes = readCanvasNodes() as unknown as Array<Record<string, unknown>>; } catch { /* 无画布时只依靠状态字段判断 */ }
+        const activeApprovalIds = new Set(db && conversation
+          ? latestRunApprovalNodeIds(db, req.authUser?.id || '', conversation.id)
+          : []);
+        const hasOutputUrl = (node: Record<string, unknown> | undefined) => Boolean(node && (
+          ['url', 'imageUrl', 'videoUrl', 'audioUrl', 'resultUrl', 'mediaUrl']
+            .some((key) => typeof node[key] === 'string' && String(node[key]).trim())
+          || (Array.isArray(node.generatedOutputs) && node.generatedOutputs.length > 0)
+        ));
+        actions = actions.filter((action) => {
+          if (action.type !== 'execute_node_skill') return true;
+          const nodeId = String(action.nodeId || '');
+          const node = duplicateNodes.find((item) => String(item.id || '') === nodeId);
+          const proposalStatus = activeApprovalIds.size
+            ? (activeApprovalIds.has(nodeId) ? 'pending' : '')
+            : (runCardPending ? 'pending' : '');
+          if (shouldBlockDuplicateRun({
+            proposalStatus,
+            runStatus: String(node?.runStatus || ''),
+            hasOutputUrl: hasOutputUrl(node),
+          })) {
+            duplicateBlockedIds.add(nodeId);
+            return false;
+          }
+          return true;
+        });
+        if (duplicateBlockedIds.size && !actions.length) {
           duplicateRunNotice = '审批卡还在等您：先在卡上点「批准」或「先改提示词」；这一轮没有重复发运行卡。';
         }
       }

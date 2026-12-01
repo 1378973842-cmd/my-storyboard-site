@@ -278,6 +278,7 @@ export function hasPendingRunApproval(
     `SELECT created_at FROM canvas_agent_messages
      WHERE conversation_id = ? AND user_id = ? AND role = 'assistant'
        AND EXISTS (SELECT 1 FROM json_each(metadata_json, '$.asks') WHERE json_extract(value, '$.mode') = 'approve_run_node')
+       AND coalesce(json_extract(metadata_json, '$.proposal.status'), 'pending') = 'pending'
      ORDER BY created_at DESC, rowid DESC LIMIT 1`
   ).get(conversationId, userId) as { created_at?: number } | undefined;
   if (card?.created_at == null) return false;

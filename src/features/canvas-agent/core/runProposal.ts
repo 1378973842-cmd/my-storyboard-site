@@ -58,6 +58,22 @@ function hasMediaOutput(node: Record<string, unknown> | undefined): boolean {
     || (Array.isArray(node.generatedOutputs) && node.generatedOutputs.length > 0);
 }
 
+/**
+ * 防重锁只看「仍然有效」的运行：待审批提案、进行中的任务、已成功产出的节点。
+ * discarded / rejected / expired / failed 的历史提案本身不构成拦截。
+ */
+export function shouldBlockDuplicateRun(input: {
+  proposalStatus?: string;
+  runStatus?: string;
+  hasOutputUrl?: boolean;
+}): boolean {
+  const proposalStatus = String(input.proposalStatus || '').toLowerCase();
+  if (proposalStatus === 'pending') return true;
+  const runStatus = String(input.runStatus || '').toLowerCase();
+  if (['pending', 'running', 'queued'].includes(runStatus)) return true;
+  return Boolean(input.hasOutputUrl) && runStatus === 'done';
+}
+
 function promptNodeIds(node: Record<string, unknown> | undefined): string[] {
   if (!node) return [];
   const initial = node.initialParams && typeof node.initialParams === 'object' ? node.initialParams as Record<string, unknown> : {};

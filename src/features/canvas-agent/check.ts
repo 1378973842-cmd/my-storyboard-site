@@ -101,7 +101,7 @@ import { replaceNodeTokens } from './core/displayText';
 import { COMBAT_ANCHOR_NOTICE, combatStageDecision } from './core/combatStage';
 import { isAnthropicTextModel, isRunningHubChatModel, parseTextLlmModel, textFromChatResponse } from '../../services/canvasTextLlmBridge';
 import { splitPromptSections } from './core/promptIndex';
-import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, shouldAutoApproveVideoRun } from './core/runProposal';
+import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, shouldAutoApproveVideoRun, shouldBlockDuplicateRun } from './core/runProposal';
 import { declaredNodeIds, missingDeclaredNodes, missingNodeIds } from './core/declaredNodes';
 import { pruneCanvasSnapshots } from '../../services/infiniteCanvasStore';
 import { memoryHitsPrompt, memoryPromptPrefix, searchMemoryHits } from './core/memory';
@@ -2563,6 +2563,15 @@ appendCanvasAgentMessage(approvalDb, 'user', approvalConversation.id, 'user', ''
   askAnswer: { cardId: 'ask-run-2', mode: 'approve_run_node', question: '批准运行这些节点？', selected: ['已过期'] },
 });
 assert.equal(hasPendingRunApproval(approvalDb, 'user', approvalConversation.id), false);
+appendCanvasAgentMessage(approvalDb, 'user', approvalConversation.id, 'assistant', '', {
+  proposal: { id: 'proposal-discarded', status: 'discarded', actions: [{ type: 'execute_node_skill', nodeId: 'vid_pending' }] },
+  asks: [{ id: 'ask-run-discarded', mode: 'approve_run_node', question: '批准运行这些节点？', options: [], node_keys: ['vid_pending'] }],
+});
+assert.equal(hasPendingRunApproval(approvalDb, 'user', approvalConversation.id), false);
+assert.equal(shouldBlockDuplicateRun({ proposalStatus: 'discarded', runStatus: '', hasOutputUrl: false }), false);
+assert.equal(shouldBlockDuplicateRun({ proposalStatus: 'pending', runStatus: '', hasOutputUrl: false }), true);
+assert.equal(shouldBlockDuplicateRun({ proposalStatus: 'discarded', runStatus: 'running', hasOutputUrl: false }), true);
+assert.equal(shouldBlockDuplicateRun({ proposalStatus: 'discarded', runStatus: 'done', hasOutputUrl: true }), true);
 approvalDb.close();
 
 // ---- 审批范围：卡绑的是「那一刻这批节点、这份内容」 ----
@@ -6205,5 +6214,24 @@ const hugePlainResult = await executeLiveTool({
 } as never);
 assert.match(hugePlainResult.content, /\.\.\.\[truncated\]$/);
 assert.ok(hugePlainResult.content.length <= 24000);
+const canonicalModelResult = JSON.parse((await executeLiveTool({
+  id: 'sanitize-model-alias',
+  type: 'function',
+  function: {
+    name: 'create_canvas_nodes',
+    arguments: JSON.stringify({
+      nodes: [{
+        tempId: 'model-test',
+        nodeType: 'video',
+        initialParams: { title: 'model-test', model: 'seedance-2', duration: 15, ratio: '16:9', resolution: '720p', prompt: 'test' },
+      }],
+    }),
+  },
+}, liveToolSanitizerContext)).content);
+assert.equal(canonicalModelResult.createdNodes[0].model, 'seedance-2.0');
+assert.match(String(canonicalModelResult.createdNodes[0].warning || ''), /规范为/);
+assert.equal(canonicalModelResult.createdNodes[0].resolution, '720p');
+assert.equal(canonicalModelResult.createdNodes[0].ratio, '16:9');
+assert.equal(canonicalModelResult.createdNodes[0].duration, 15);
 
 console.log('canvas-agent self-check: ok');

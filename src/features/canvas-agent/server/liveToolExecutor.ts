@@ -225,18 +225,53 @@ async function importLibraryAssetNodeHandler(ctx: LiveToolContext, args: Record<
   return { content: JSON.stringify({ ok: true, nodeId: node.id, title: node.title, type: 'image', runStatus: 'done' }) };
 }
 
+const VIDEO_MODEL_ALIASES: Record<string, string> = {
+  'seedance-2': 'seedance-2.0',
+  'seedance2.0': 'seedance-2.0',
+  'seedance-2-0': 'seedance-2.0',
+  'sparkvideo-2.0': 'seedance-2.0',
+  'spark-video-2.0': 'seedance-2.0',
+  'minimax-hailuo-h3': 'hailuo-h3',
+  'hailuo-h3-multimodal': 'hailuo-h3',
+};
+const SUPPORTED_VIDEO_MODELS = new Set(['hailuo-h3', 'seedance-2.0']);
+
+function normalizeCreatedNodeModel(type: string, rawModel: unknown): { model: string; warning: string } {
+  const requested = String(rawModel || '').trim();
+  if (type === 'video') {
+    if (!requested) return { model: 'hailuo-h3', warning: '未指定视频 model，实际落盘 hailuo-h3' };
+    const key = requested.toLowerCase().replace(/[\s_]+/g, '-');
+    const canonical = VIDEO_MODEL_ALIASES[key] || key;
+    if (!SUPPORTED_VIDEO_MODELS.has(canonical)) {
+      return { model: 'hailuo-h3', warning: `视频 model "${requested}" 平台不支持，实际落盘 hailuo-h3` };
+    }
+    return {
+      model: canonical,
+      ...(canonical !== requested ? { warning: `视频 model 已从 "${requested}" 规范为 "${canonical}"` } : { warning: '' }),
+    };
+  }
+  if (type === 'generator') {
+    if (!requested) return { model: 'nano-banana-pro', warning: '未指定图片 model，实际落盘 nano-banana-pro' };
+    if (requested === 'nano-banana') return { model: 'nano-banana-pro', warning: '图片 model 已从 "nano-banana" 规范为 "nano-banana-pro"' };
+  }
+  return { model: requested, warning: '' };
+}
+
 async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const { nodes, connections } = readCanvasDoc(ctx);
   const idMap: Record<string, string> = {};
   const created: Array<Record<string, unknown>> = [];
   const updated: Array<Record<string, unknown>> = [];
+  const modelWarnings = new Map<string, string>();
   for (const raw of objectArgs(args, 'nodes')) {
     const params = (raw.initialParams || {}) as Record<string, unknown>;
     if (String(params.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
     const type = String(raw.nodeType || 'image');
     const id = `${type === 'video' ? 'vid' : type === 'generator' ? 'gen' : 'img'}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
     const node: Record<string, unknown> = { ...params, id, type, title: String(params.title || params.name || '生成节点'), w: Number(params.w) || 260 };
-    if (type === 'generator' && !String(node.model || '').trim()) node.model = 'nano-banana-pro';
+    const normalizedModel = normalizeCreatedNodeModel(type, params.model);
+    node.model = normalizedModel.model;
+    if (normalizedModel.warning) modelWarnings.set(id, normalizedModel.warning);
     const pos = ctx.resolveCleanNodePosition(node, nodes, connections);
     node.x = pos.x;
     node.y = pos.y;
@@ -262,7 +297,18 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
       label: String(node.title || ''),
     })));
   }
-  return { content: JSON.stringify({ ok: true, idMap, createdNodes: created, updatedNodeIds: updated.map((node) => node.id) }) };
+  const createdNodeDetails = created.map((node) => ({
+    id: String(node.id || ''),
+    type: String(node.type || ''),
+    title: String(node.title || ''),
+    model: String(node.model || ''),
+    resolution: String(node.resolution || ''),
+    ratio: String(node.ratio || ''),
+    duration: node.duration ?? null,
+    ...(modelWarnings.has(String(node.id || '')) ? { warning: modelWarnings.get(String(node.id || '')) } : {}),
+  }));
+  const warnings = createdNodeDetails.flatMap((node) => node.warning ? [{ id: node.id, warning: node.warning }] : []);
+  return { content: JSON.stringify({ ok: true, idMap, createdNodes: createdNodeDetails, warnings, updatedNodeIds: updated.map((node) => node.id) }) };
 }
 
 async function connectWorkflowEdgesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
