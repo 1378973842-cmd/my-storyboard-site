@@ -35,20 +35,14 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-function optionDisplayWidth(text: string): number {
-  return [...text].reduce((sum, ch) => sum + (/[\u4e00-\u9fa5]/.test(ch) ? 2 : 1), 0);
-}
+const OPTION_LABEL_MAX_CHARS = 60;
 
 function clampOptionLabel(label: string): string {
-  if (optionDisplayWidth(label) <= 70) return label;
+  const chars = [...label];
+  if (chars.length <= OPTION_LABEL_MAX_CHARS) return label;
   const stripped = label.replace(/[（(][^）)]*[）)]\s*$/, '').trim();
   const source = stripped || label;
-  let out = '';
-  for (const ch of source) {
-    if (optionDisplayWidth(out + ch) > 68) break;
-    out += ch;
-  }
-  return `${out.trim()}…`;
+  return `${[...source].slice(0, OPTION_LABEL_MAX_CHARS).join('').trim()}…`;
 }
 
 function optionList(value: unknown): AskOption[] {

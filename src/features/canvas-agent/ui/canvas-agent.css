@@ -1412,6 +1412,21 @@ html.canvas-image-edit-open .canvas-agent-layer {
   color: #ffb866;
 }
 
+.canvas-agent-ask-options button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  text-align: left;
+}
+
+.canvas-agent-ask-list button > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .canvas-agent-ask-write {
   display: flex;
   gap: 8px;

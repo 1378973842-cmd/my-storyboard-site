@@ -3100,7 +3100,8 @@ export function registerCanvasAgentRoutes(
 补充·状态纪律：压缩摘要只是触发器；恢复先回填账本（已创建行先查产物，有产物不重跑）；答非所问不算同意、不重发同一张卡。
 补充·拒绝纪律：未运行节点被拒没有产物，不标废、不建 v2/v3、不占重建预算；免费参数先原地更新，付费运行再单独提批。
 补充·跨画布：复用素材库旧锚点先检索并经用户确认，再用 import_library_asset_node 落成当前画布已生效参考图；音色与光语言逐字复用。
-补充·横向裁决：创作规则冲突以用户 Skill 为准；制作流程的账本载体以编排为准；工具契约（插桩、引用字段、按批审批、防重/占位符硬锁）免疫任何 Skill 覆盖；技能作用域仅限当前请求/阶段，不跨轮粘滞。`;
+补充·横向裁决：创作规则冲突以用户 Skill 为准；制作流程的账本载体以编排为准；工具契约（插桩、引用字段、按批审批、防重/占位符硬锁）免疫任何 Skill 覆盖；技能作用域仅限当前请求/阶段，不跨轮粘滞。
+补充·视频质检：评估成片只用 view_video / frame_grid，禁止调 extract_video_frames 往画布添图；发 ask_user 决策卡前，正文必须先给出带时间戳的具体画面观察（节奏/角色一致性/具体瑕疵），不能只写一句话就弹卡。`;
     const staticSystemPrefix = `${SYSTEM_PROMPT}\n${operatingPrompt('', '')}\n\n${channelRules}${isSelfCheckRuntime && activePlaybookText ? `\n\n<active_user_skill id="${effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${activePlaybookText}\n</active_user_skill>` : ''}`;
     const selectedNodeIds: string[] = Array.isArray(body.selectedNodeIds)
       ? [...new Set(body.selectedNodeIds.map((id: unknown) => String(id || '').trim()).filter(Boolean))].slice(0, 20)

@@ -227,7 +227,7 @@ export const postProductionTools = [
     type: 'function' as const,
     function: {
       name: 'extract_video_frames',
-      description: 'Extract last/first/index frame from a canvas video into a real image node. Local FFmpeg, free.',
+      description: '仅用于多段视频续拍时提取首/尾帧并在画布新建参考图节点；禁止在视频质检、看片评价时调用（质检只用 view_video 或 frame_grid，不得往画布新增图片节点）。',
       parameters: {
         type: 'object',
         properties: {

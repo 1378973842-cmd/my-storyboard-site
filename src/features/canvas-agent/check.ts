@@ -1563,6 +1563,11 @@ assert.equal(cardGate, '');
 assert.equal(stripCreatesOnShortYes(shortYesCreate, cardGate).some((action) => action.type === 'create_node'), true);
 const asked = normalizeAskCards({ mode: 'single', question: '多少秒？', options: [{ type: 'text', label: '6' }] });
 assert.equal(asked[0]?.options.some((item) => item.type === 'input'), true);
+const sixtyCharOption = '长'.repeat(60);
+const sixtyCharCard = normalizeAskCards({ mode: 'single', question: '选项长度', options: [{ type: 'text', label: sixtyCharOption }] });
+assert.equal(sixtyCharCard[0]?.options[0]?.type === 'text' ? sixtyCharCard[0].options[0].label : '', sixtyCharOption);
+const sixtyOneCharCard = normalizeAskCards({ mode: 'single', question: '选项长度', options: [{ type: 'text', label: `${sixtyCharOption}长` }] });
+assert.match(sixtyOneCharCard[0]?.options[0]?.type === 'text' ? sixtyOneCharCard[0].options[0].label : '', /…$/);
 const runCard = withRunApproval([{ ...asked[0], id: 'q' }], ['vid_a', 'vid_b']);
 assert.equal(runCard.at(-1)?.mode, 'approve_run_node');
 assert.deepEqual(runCard.at(-1)?.options, [
