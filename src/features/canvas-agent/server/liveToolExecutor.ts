@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
+import type { CanvasPatchOp } from '../../../services/infiniteCanvasStore.js';
 import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
 import { extractVideoFrame, compositeVideos } from '../../../services/ffmpegMediaTools.js';
 import { isHailuoH3Model } from '../../../services/runningHubHailuoVideo.js';
@@ -42,8 +43,16 @@ export type LiveToolContext = {
   db?: InstanceType<typeof Database>;
   readCanvasNodes: () => CanvasNodeLike[];
   readCanvasDoc: () => { nodes: Array<Record<string, unknown>>; connections: Array<Record<string, unknown>> };
-  persistCanvas: (nodes: Array<Record<string, unknown>>, connections: Array<Record<string, unknown>>) => void;
-  notifyCanvasMutation: (nodes: Array<Record<string, unknown>>, connections: Array<Record<string, unknown>>) => void;
+  patchCanvas: (ops: CanvasPatchOp[]) => {
+    updated_at: number;
+    nodes: Array<Record<string, unknown>>;
+    connections: Array<Record<string, unknown>>;
+  };
+  notifyCanvasMutation: (
+    nodes: Array<Record<string, unknown>>,
+    connections: Array<Record<string, unknown>>,
+    updatedAt?: number,
+  ) => void;
   notifyArtifactsUpdated: () => void;
   notifyAnchorsHistory: (history: Array<{ role: string; from: string; to: string; at: number }>) => void;
   appendEffectedNodes: (nodes: Array<{ id: string; nodeType: string; label?: string }>) => void;
@@ -221,9 +230,8 @@ async function importLibraryAssetNodeHandler(ctx: LiveToolContext, args: Record<
   const pos = ctx.resolveCleanNodePosition(node, nodes, connections);
   node.x = pos.x;
   node.y = pos.y;
-  const nextNodes = [...nodes, node];
-  ctx.persistCanvas(nextNodes, connections);
-  ctx.notifyCanvasMutation([node], connections);
+  const patched = ctx.patchCanvas([{ op: 'upsert_node', node }]);
+  ctx.notifyCanvasMutation([node], patched.connections, patched.updated_at);
   return { content: JSON.stringify({ ok: true, nodeId: node.id, title: node.title, type: 'image', runStatus: 'done' }) };
 }
 
@@ -286,8 +294,22 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     }
     if (type === 'generator' || type === 'video') ctx.liveCreatedNodeIds.push(id);
   }
-  ctx.persistCanvas(nodes, connections);
-  ctx.notifyCanvasMutation([...created, ...updated], connections);
+  const ops: CanvasPatchOp[] = created.map((node) => ({ op: 'upsert_node', node }));
+  for (const node of updated) {
+    ops.push({
+      op: 'patch_node',
+      nodeId: String(node.id || ''),
+      patch: {
+        deprecated: node.deprecated,
+        supersededBy: node.supersededBy,
+        deprecatedAt: node.deprecatedAt,
+        x: node.x,
+        y: node.y,
+      },
+    });
+  }
+  const patched = ctx.patchCanvas(ops);
+  ctx.notifyCanvasMutation([...created, ...updated], patched.connections, patched.updated_at);
   if (created.length) {
     ctx.appendEffectedNodes(created.map((node) => ({
       id: String(node.id || ''),
@@ -312,22 +334,28 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
 async function connectWorkflowEdgesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const { nodes, connections } = readCanvasDoc(ctx);
   const ids = new Set(nodes.map((node) => String(node.id || '')));
+  const newEdges: Array<Record<string, unknown>> = [];
   for (const raw of objectArgs(args, 'edges')) {
     const from = ctx.turnIdMap[String(raw.sourceNodeId || '')] || String(raw.sourceNodeId || '');
     const to = ctx.turnIdMap[String(raw.targetNodeId || '')] || String(raw.targetNodeId || '');
     if (!ids.has(from) || !ids.has(to)) throw new Error(`连线节点不存在：${from} → ${to}`);
     if (!connections.some((edge) => edge.from === from && edge.to === to)) {
-      connections.push({ id: `c_${Date.now()}`, from, to });
+      const edge = { id: `c_${Date.now()}`, from, to };
+      connections.push(edge);
+      newEdges.push(edge);
     }
   }
-  ctx.persistCanvas(nodes, connections);
-  ctx.notifyCanvasMutation([], connections);
+  const patched = newEdges.length
+    ? ctx.patchCanvas([{ op: 'add_edges', edges: newEdges }])
+    : { updated_at: 0, connections };
+  if (newEdges.length) ctx.notifyCanvasMutation([], patched.connections, patched.updated_at);
   return { content: JSON.stringify({ ok: true, idMap: {}, createdNodes: [], updatedNodeIds: [] }) };
 }
 
 async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const { nodes, connections } = readCanvasDoc(ctx);
   const updated: Array<Record<string, unknown>> = [];
+  const ops: CanvasPatchOp[] = [];
   for (const raw of objectArgs(args, 'updates')) {
     const target = nodes.find((node) => String(node.id || '') === (ctx.turnIdMap[String(raw.nodeId || '')] || String(raw.nodeId || '')));
     if (!target) throw new Error(`节点不存在：${String(raw.nodeId || '')}`);
@@ -340,9 +368,12 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
     delete patch.type;
     Object.assign(target, patch);
     updated.push(target);
+    ops.push({ op: 'patch_node', nodeId: String(target.id || ''), patch });
   }
-  ctx.persistCanvas(nodes, connections);
-  ctx.notifyCanvasMutation(updated, connections);
+  if (ops.length) {
+    const patched = ctx.patchCanvas(ops);
+    ctx.notifyCanvasMutation(updated, patched.connections, patched.updated_at);
+  }
   return { content: JSON.stringify({ ok: true, idMap: {}, createdNodes: [], updatedNodeIds: updated.map((node) => node.id) }) };
 }
 
@@ -366,9 +397,8 @@ async function extractVideoFramesHandler(ctx: LiveToolContext, args: Record<stri
   const pos = ctx.resolveCleanNodePosition(node, nodes, connections);
   node.x = pos.x;
   node.y = pos.y;
-  const nextNodes = [...nodes, node];
-  ctx.persistCanvas(nextNodes, connections);
-  ctx.notifyCanvasMutation([node], connections);
+  const patched = ctx.patchCanvas([{ op: 'upsert_node', node }]);
+  ctx.notifyCanvasMutation([node], patched.connections, patched.updated_at);
   return { content: JSON.stringify({ ok: true, nodeId: node.id, type: 'image', ...media }) };
 }
 
@@ -410,9 +440,8 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
   const pos = ctx.resolveCleanNodePosition(node, nodes, connections);
   node.x = pos.x;
   node.y = pos.y;
-  const nextNodes = [...nodes, node];
-  ctx.persistCanvas(nextNodes, connections);
-  ctx.notifyCanvasMutation([node], connections);
+  const patched = ctx.patchCanvas([{ op: 'upsert_node', node }]);
+  ctx.notifyCanvasMutation([node], patched.connections, patched.updated_at);
   return { content: JSON.stringify({ ok: true, nodeId: node.id, type: 'video', ...media }) };
 }
 

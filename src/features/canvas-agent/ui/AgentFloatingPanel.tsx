@@ -1454,6 +1454,7 @@ export function AgentFloatingPanel({
         applyServerCanvasMutation({
           nodes: event.nodes,
           connections: event.connections,
+          updatedAt: event.updated_at,
         });
       } else if (event.type === 'artifacts_updated') {
         void refreshArtifacts();

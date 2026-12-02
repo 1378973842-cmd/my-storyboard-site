@@ -37661,15 +37661,30 @@ export function setHideDeprecatedNodes(hidden){
 }
 
 /** 服务端已直写节点/连线：按真实 nodeId 增量合入本地画布，不再重写 ID。 */
+/**
+ * @param {{nodes?: Array<Record<string, unknown>>, connections?: Array<Record<string, unknown>>, updatedAt?: number}} mutation
+ */
 export function applyServerCanvasMutation(mutation = {}){
     const incomingNodes = Array.isArray(mutation.nodes) ? mutation.nodes : [];
     const incomingConnections = Array.isArray(mutation.connections) ? mutation.connections : [];
     if(!incomingNodes.length && !incomingConnections.length) return;
+    const hotNodeIds = new Set();
+    if(dragNode?.node?.id) hotNodeIds.add(String(dragNode.node.id));
+    (dragNode?.children || []).forEach(child => { if(child?.node?.id) hotNodeIds.add(String(child.node.id)); });
+    if(pendingNodeDrag?.node?.id) hotNodeIds.add(String(pendingNodeDrag.node.id));
+    if(resizeNode?.node?.id) hotNodeIds.add(String(resizeNode.node.id));
     for(const raw of incomingNodes){
         if(!raw || !raw.id) continue;
         const existing = nodes.find(node => node.id === raw.id);
-        if(existing) Object.assign(existing, raw);
-        else nodes.push({ ...raw });
+        if(existing) {
+            const incoming = {...raw};
+            // 拖拽/缩放中的节点保留本地实时坐标，服务端旧 x/y 不得弹回。
+            if(hotNodeIds.has(String(raw.id))) {
+                delete incoming.x;
+                delete incoming.y;
+            }
+            Object.assign(existing, incoming);
+        } else nodes.push({ ...raw });
     }
     for(const edge of incomingConnections){
         const from = String(edge?.from || edge?.sourceNodeId || '');
@@ -37677,9 +37692,13 @@ export function applyServerCanvasMutation(mutation = {}){
         if(!from || !to || connections.some(item => item.from === from && item.to === to)) continue;
         connections.push({ id: edge.id || uid('c'), from, to });
     }
+    const updatedAt = Number(mutation.updatedAt || 0);
+    if(updatedAt > lastCanvasUpdatedAt){
+        lastCanvasUpdatedAt = updatedAt;
+        if(canvas) canvas.updated_at = updatedAt;
+    }
     sanitizeConnections();
     render({force:true});
-    scheduleSave();
     syncCanvasEmptyGuide();
 }
 

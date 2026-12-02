@@ -150,9 +150,11 @@ import { rollbackCanvasPlan } from '../core/rollbackPlan.js';
 import {
   copyCanvasDocumentTo,
   getCanvas,
+  patchCanvas,
   pruneCanvasSnapshots,
   readCanvasDocumentFile,
   saveCanvas,
+  type CanvasPatchOp,
 } from '../../../services/infiniteCanvasStore.js';
 import { toolContract, toolResultContent } from '../core/toolContract.js';
 import {
@@ -963,7 +965,10 @@ export function registerCanvasAgentRoutes(
         const position = resolveLanePosition(node, nodes, connections);
         node.x = position.x;
         node.y = position.y;
-        saveCanvas(canvasId, { nodes: [...nodes, node], connections, allow_empty_nodes: true }, { userId: req.authUser?.id || '' });
+        patchCanvas(canvasId, [{ op: 'upsert_node', node }], {
+          userId: req.authUser?.id || '',
+          isAdmin: req.authUser?.role === 'admin',
+        });
         return res.json({
           nodeId: node.id,
           title,
@@ -1304,11 +1309,30 @@ export function registerCanvasAgentRoutes(
                   };
                 });
                 if (changed) {
-                  saveCanvas(conv.canvas_id, {
-                    nodes: nextNodes,
-                    connections: nextEdges,
-                    allow_empty_nodes: true,
-                  }, { userId: req.authUser?.id || '' });
+                  const nodeOps: CanvasPatchOp[] = [];
+                  for (const next of nextNodes) {
+                    const before = nodes.find((node) => String(node.id || '') === String(next.id || ''));
+                    if (!before) {
+                      nodeOps.push({ op: 'upsert_node', node: next });
+                      continue;
+                    }
+                    const patch: Record<string, unknown> = {};
+                    for (const key of ['prompt', 'inputs', 'reference_nodes']) {
+                      if (JSON.stringify(before[key]) !== JSON.stringify(next[key])) patch[key] = next[key];
+                    }
+                    if (Object.keys(patch).length) {
+                      nodeOps.push({ op: 'patch_node', nodeId: String(next.id || ''), patch });
+                    }
+                  }
+                  if (JSON.stringify(edges) !== JSON.stringify(nextEdges)) {
+                    nodeOps.push({ op: 'replace_edges', edges: nextEdges });
+                  }
+                  if (nodeOps.length) {
+                    patchCanvas(conv.canvas_id, nodeOps, {
+                      userId: req.authUser?.id || '',
+                      isAdmin: req.authUser?.role === 'admin',
+                    });
+                  }
                 }
               }
             }
@@ -1895,18 +1919,22 @@ export function registerCanvasAgentRoutes(
             .filter((item) => item.hasArtifact || item.runStatus === 'done');
           if (affected.length) {
             const changedNode = observedNodes.find((node) => changedIds.includes(String(node.id || '')));
-            for (const item of affected) {
-              const node = observedNodes.find((candidate) => String(candidate.id || '') === item.id);
-              if (!node) continue;
-              node.agentStale = true;
-              node.agentStaleReason = `上游节点「${String(changedNode?.title || changedNode?.id || '上游节点')}」已变更，现有结果已作废`;
-            }
-            saveCanvas(conversation.canvas_id, {
-              nodes: observedNodes,
-              connections: observedConnections,
-              allow_empty_nodes: true,
-            }, { userId: req.authUser?.id || '' });
-            sendEvent(res, { type: 'canvas_mutated', nodes: observedNodes, connections: observedConnections });
+            const staleReason = `上游节点「${String(changedNode?.title || changedNode?.id || '上游节点')}」已变更，现有结果已作废`;
+            const staleOps: CanvasPatchOp[] = affected.map((item) => ({
+              op: 'patch_node',
+              nodeId: String(item.id || ''),
+              patch: { agentStale: true, agentStaleReason: staleReason },
+            }));
+            const patched = patchCanvas(conversation.canvas_id, staleOps, {
+              userId: req.authUser?.id || '',
+              isAdmin: req.authUser?.role === 'admin',
+            });
+            sendEvent(res, {
+              type: 'canvas_mutated',
+              nodes: patched.mutatedNodes,
+              connections: patched.connections,
+              updated_at: patched.updated_at,
+            });
             affectedDownstreamText = `\n\n[affected_downstream_nodes]\n${JSON.stringify(affected)}\n规则：必须用一张 ask_user 卡片列出以上全部节点，请用户在「在原节点重生成」与「新建 v2 节点并将原节点标废弃」中二选一，绝不擅自替用户决定。`;
           }
           canvasObservationText = `\n\n[canvas_changelog]\n${JSON.stringify(changes)}\n规则：用户手动编辑优先信任；看到 updateNode 后用户直接要求运行，不要为了审计去回读节点；看到 deleteNode 涉及账本节点时，在账本标废弃并询问用户重建还是调整方案。`;
@@ -2263,39 +2291,37 @@ export function registerCanvasAgentRoutes(
               ? `${prompts[index]} 与主角参考图保持相同渲染标准、光照与头身比规格。`
               : prompts[index],
           }));
-          saveCanvas(conversation.canvas_id, {
-            nodes: [
-              ...existing,
-              ...created.map((item, index) => ({
-                id: item.id,
-                type: 'generator',
-                x: 220 + index * 340,
-                y: 220,
-                w: 260,
-                apiProvider: 'runninghub',
-                model: 'nano-banana-pro',
-                prompt: item.prompt,
-                previewRoundUrls: [],
-                history: [],
-                previewLayout: 'time',
-                ratio: '16:9',
-                resolution: '1k',
-                inputs: [],
-                count: 1,
-                quality: 'auto',
-                _displayW: 496,
-                _displayH: 496,
-                _baseFrameH: 96,
-              })),
-            ],
-            connections: [
-              ...(Array.isArray((canvas as { connections?: unknown[] }).connections) ? (canvas as { connections?: unknown[] }).connections as unknown[] : []),
-              ...(keepCharacterReference
-                ? [{ sourceNodeId: refAnchorId.slice('reference:'.length), targetNodeId: created[0].id }]
-                : []),
-            ],
-            allow_empty_nodes: true,
-          }, { userId: req.authUser?.id || '' });
+          const createdAnchorNodes = created.map((item, index) => ({
+            id: item.id,
+            type: 'generator',
+            x: 220 + index * 340,
+            y: 220,
+            w: 260,
+            apiProvider: 'runninghub',
+            model: 'nano-banana-pro',
+            prompt: item.prompt,
+            previewRoundUrls: [],
+            history: [],
+            previewLayout: 'time',
+            ratio: '16:9',
+            resolution: '1k',
+            inputs: [],
+            count: 1,
+            quality: 'auto',
+            _displayW: 496,
+            _displayH: 496,
+            _baseFrameH: 96,
+          } as Record<string, unknown>));
+          const anchorEdges = keepCharacterReference
+            ? [{ sourceNodeId: refAnchorId.slice('reference:'.length), targetNodeId: created[0].id }]
+            : [];
+          patchCanvas(conversation.canvas_id, [
+            ...createdAnchorNodes.map((node) => ({ op: 'upsert_node' as const, node })),
+            ...(anchorEdges.length ? [{ op: 'add_edges' as const, edges: anchorEdges }] : []),
+          ], {
+            userId: req.authUser?.id || '',
+            isAdmin: req.authUser?.role === 'admin',
+          });
           writeTaskArtifact(
             conversation.id,
             'anchors',
@@ -3500,12 +3526,32 @@ export function registerCanvasAgentRoutes(
             connections: Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [],
           };
         },
-        persistCanvas: (nodes, connections) => {
+        patchCanvas: (ops: CanvasPatchOp[]) => {
           if (!conversation) throw new Error('没有会话，无法保存画布。');
-          saveCanvas(conversation.canvas_id, { nodes, connections, allow_empty_nodes: true }, { userId: req.authUser?.id || '' });
-          writeDigest(process.cwd(), conversation.id, buildDigest(nodes, connections));
+          const result = patchCanvas(conversation.canvas_id, ops, {
+            userId: req.authUser?.id || '',
+            isAdmin: req.authUser?.role === 'admin',
+          });
+          writeDigest(
+            process.cwd(),
+            conversation.id,
+            buildDigest(
+              (Array.isArray(result.canvas.nodes) ? result.canvas.nodes : []) as Array<Record<string, unknown>>,
+              (Array.isArray(result.canvas.connections) ? result.canvas.connections : []) as Array<Record<string, unknown>>,
+            ),
+          );
+          return {
+            updated_at: result.updated_at,
+            nodes: result.mutatedNodes,
+            connections: result.connections,
+          };
         },
-        notifyCanvasMutation: (nodes, connections) => sendEvent(res, { type: 'canvas_mutated', nodes, connections }),
+        notifyCanvasMutation: (nodes, connections, updatedAt) => sendEvent(res, {
+          type: 'canvas_mutated',
+          nodes,
+          connections,
+          ...(updatedAt ? { updated_at: updatedAt } : {}),
+        }),
         notifyArtifactsUpdated: () => {
           if (conversation) sendEvent(res, { type: 'artifacts_updated', conversationId: conversation.id });
         },
@@ -3744,14 +3790,24 @@ export function registerCanvasAgentRoutes(
                 const position = resolveCleanNodePosition(node, existingNodes, existingConnections);
                 node.x = position.x;
                 node.y = position.y;
-                const nextNodes = [...existingNodes, node];
-                saveCanvas(conversation!.canvas_id, {
-                  nodes: nextNodes,
-                  connections: existingConnections,
-                  allow_empty_nodes: true,
-                }, { userId: req.authUser?.id || '' });
-                writeDigest(process.cwd(), conversation!.id, buildDigest(nextNodes, existingConnections));
-                sendEvent(res, { type: 'canvas_mutated', nodes: [node], connections: existingConnections });
+                const patched = patchCanvas(conversation!.canvas_id, [{ op: 'upsert_node', node }], {
+                  userId: req.authUser?.id || '',
+                  isAdmin: req.authUser?.role === 'admin',
+                });
+                writeDigest(
+                  process.cwd(),
+                  conversation!.id,
+                  buildDigest(
+                    (Array.isArray(patched.canvas.nodes) ? patched.canvas.nodes : []) as Array<Record<string, unknown>>,
+                    (Array.isArray(patched.canvas.connections) ? patched.canvas.connections : []) as Array<Record<string, unknown>>,
+                  ),
+                );
+                sendEvent(res, {
+                  type: 'canvas_mutated',
+                  nodes: patched.mutatedNodes,
+                  connections: patched.connections,
+                  updated_at: patched.updated_at,
+                });
                 content = JSON.stringify({ ok: true, nodeId: String(node.id), title, type: 'image', runStatus: 'done' });
                 const log = { id: `asset-import-${Date.now()}`, name: 'import_library_asset_node', label: `素材库落节点：${title}`, state: 'done' as const };
                 persistedToolLogs.push(log);
@@ -4735,7 +4791,7 @@ export function registerCanvasAgentRoutes(
               y: sourceNode ? Number(sourceNode.y || 0) : 220,
               w: nodeType === 'video' ? 360 : 260,
             };
-            Object.assign(node, nodeType === 'video' ? {
+            const mediaPatch = nodeType === 'video' ? {
               type: 'video',
               url: result.videoUrl,
               previewRoundUrls: [result.videoUrl],
@@ -4746,13 +4802,22 @@ export function registerCanvasAgentRoutes(
               type: 'image',
               url: result.imageUrl,
               previewRoundUrls: [result.imageUrl],
+            };
+            Object.assign(node, mediaPatch);
+            const patched = patchCanvas(conversation.canvas_id, [
+              reuseNode
+                ? { op: 'patch_node', nodeId: realId, patch: mediaPatch }
+                : { op: 'upsert_node', node },
+            ], {
+              userId: req.authUser?.id || '',
+              isAdmin: req.authUser?.role === 'admin',
             });
-            saveCanvas(conversation.canvas_id, {
-              nodes: reuseNode ? liveNodes : [...liveNodes, node],
-              connections: Array.isArray(liveDoc.connections) ? liveDoc.connections : [],
-              allow_empty_nodes: true,
-            }, { userId: req.authUser?.id || '' });
-            sendEvent(res, { type: 'canvas_mutated', nodes: [node], connections: (Array.isArray(liveDoc.connections) ? liveDoc.connections : []) as Array<Record<string, unknown>> });
+            sendEvent(res, {
+              type: 'canvas_mutated',
+              nodes: patched.mutatedNodes,
+              connections: patched.connections,
+              updated_at: patched.updated_at,
+            });
             const content = JSON.stringify({ ok: true, applied: true, reused: Boolean(reuseNode), nodeId: realId, ...result });
             const log = {
               id: `post-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -5708,6 +5773,8 @@ export function registerCanvasAgentRoutes(
           const idMap: Record<string, string> = {};
           const created: Array<Record<string, unknown>> = [];
           const updated: Array<Record<string, unknown>> = [];
+          const patchOps: CanvasPatchOp[] = [];
+          const newEdges: Array<Record<string, unknown>> = [];
           let generatorIndex = existingNodes.filter((n) => String(n.type || '') === 'generator').length;
           let videoIndex = existingNodes.filter((n) => String(n.type || '') === 'video').length;
           const layoutConnections = [
@@ -5752,9 +5819,23 @@ export function registerCanvasAgentRoutes(
             if (action.tempId) idMap[action.tempId] = realId;
             created.push(node);
             existingNodes.push(node);
+            patchOps.push({ op: 'upsert_node', node });
             if (oldId) {
               const deprecated = markReplacedNodeDeprecated(existingNodes, oldId, realId);
-              if (deprecated) updated.push(deprecated);
+              if (deprecated) {
+                updated.push(deprecated);
+                patchOps.push({
+                  op: 'patch_node',
+                  nodeId: String(deprecated.id || ''),
+                  patch: {
+                    deprecated: deprecated.deprecated,
+                    supersededBy: deprecated.supersededBy,
+                    deprecatedAt: deprecated.deprecatedAt,
+                    x: deprecated.x,
+                    y: deprecated.y,
+                  },
+                });
+              }
             }
           }
           for (const action of actions) {
@@ -5763,7 +5844,9 @@ export function registerCanvasAgentRoutes(
             const to = idMap[action.targetNodeId] || action.targetNodeId;
             if (!from || !to || from === to) continue;
             if (existingConnections.some((edge) => String(edge.from || '') === from && String(edge.to || '') === to)) continue;
-            existingConnections.push({ id: `c_${Math.random().toString(16).slice(2, 12)}_${Date.now()}`, from, to });
+            const edge = { id: `c_${Math.random().toString(16).slice(2, 12)}_${Date.now()}`, from, to };
+            existingConnections.push(edge);
+            newEdges.push(edge);
           }
           for (const action of actions) {
             if (action.type !== 'update_node_params') continue;
@@ -5775,23 +5858,36 @@ export function registerCanvasAgentRoutes(
             delete patch.nodeId;
             Object.assign(target, patch);
             updated.push(target);
+            patchOps.push({ op: 'patch_node', nodeId: String(target.id || ''), patch });
           }
-          saveCanvas(conversation.canvas_id, {
-            nodes: existingNodes,
-            connections: existingConnections,
-            allow_empty_nodes: true,
-          }, { userId: req.authUser?.id || '' });
-          writeDigest(process.cwd(), conversation.id, buildDigest(existingNodes, existingConnections));
-          sendEvent(res, { type: 'canvas_mutated', nodes: [...created, ...updated], connections: existingConnections });
+          if (newEdges.length) patchOps.push({ op: 'add_edges', edges: newEdges });
+          const patched = patchCanvas(conversation.canvas_id, patchOps, {
+            userId: req.authUser?.id || '',
+            isAdmin: req.authUser?.role === 'admin',
+          });
+          writeDigest(
+            process.cwd(),
+            conversation.id,
+            buildDigest(
+              (Array.isArray(patched.canvas.nodes) ? patched.canvas.nodes : []) as Array<Record<string, unknown>>,
+              (Array.isArray(patched.canvas.connections) ? patched.canvas.connections : []) as Array<Record<string, unknown>>,
+            ),
+          );
+          sendEvent(res, {
+            type: 'canvas_mutated',
+            nodes: [...created, ...updated],
+            connections: patched.connections,
+            updated_at: patched.updated_at,
+          });
           directWriteSummary = [
             created.length ? `已直接创建 ${created.length} 个节点` : '',
             updated.length ? `已直接更新 ${updated.length} 个节点配置` : '',
-            existingConnections.length ? `已直接连接 ${existingConnections.length} 条连线` : '',
+            patched.connections.length ? `已直接连接 ${patched.connections.length} 条连线` : '',
           ].filter(Boolean).join('；') || '已直接写入画布';
           const log = {
             id: `canvas-write-${Date.now()}`,
             name: 'canvas_write',
-            label: `已直接落盘 ${created.length} 个节点、${updated.length} 个更新、${existingConnections.length} 条连线`,
+            label: `已直接落盘 ${created.length} 个节点、${updated.length} 个更新、${patched.connections.length} 条连线`,
             state: 'done' as const,
           };
           persistedToolLogs.push(log);

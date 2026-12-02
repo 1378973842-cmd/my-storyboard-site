@@ -243,6 +243,6 @@ export type CanvasAgentStreamEvent =
   | { type: 'done' }
   | { type: 'error'; error: string }
   | { type: 'ask'; asks: AskCard[] }
-  | { type: 'canvas_mutated'; nodes: Array<Record<string, unknown>>; connections: Array<Record<string, unknown>> }
+  | { type: 'canvas_mutated'; nodes: Array<Record<string, unknown>>; connections: Array<Record<string, unknown>>; updated_at?: number }
   | { type: 'artifacts_updated'; conversationId: string }
   | { type: 'context_usage'; usedTokens: number; contextLimit: number; cacheReadTokens: number; remainingPercent: number };

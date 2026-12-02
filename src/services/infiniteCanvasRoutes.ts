@@ -10,6 +10,7 @@ import {
   initInfiniteCanvasStore,
   listCanvases,
   listDeletedCanvases,
+  patchCanvas,
   purgeCanvas,
   restoreCanvas,
   saveCanvas,
@@ -282,6 +283,16 @@ export function registerInfiniteCanvasRoutes(
       res.json({ canvas });
     } catch (err) {
       canvasError(res, err, "保存画布失败");
+    }
+  });
+
+  app.patch("/api/canvases/:id/patch", gate, (req, res) => {
+    try {
+      const ops = Array.isArray(req.body?.ops) ? req.body.ops : [];
+      const result = patchCanvas(req.params.id, ops, canvasAccessCtx(req));
+      res.json({ canvas: result.canvas, updated_at: result.updated_at });
+    } catch (err) {
+      canvasError(res, err, "更新画布失败");
     }
   });
 

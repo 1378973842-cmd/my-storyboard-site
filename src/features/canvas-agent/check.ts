@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import sharp from 'sharp';
+import { createCanvas, getCanvas, initInfiniteCanvasStore, patchCanvas, saveCanvas } from '../../services/infiniteCanvasStore';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
@@ -3664,6 +3665,13 @@ assert.ok(longPacked.length > fixturePacked.length);
 assert.ok(longPacked.length < 14_000);
 
 const engineSource = readFileSync('src/lib/infiniteCanvas/canvasEngine.js', 'utf8');
+const mutationStart = engineSource.indexOf('export function applyServerCanvasMutation');
+const mutationEnd = engineSource.indexOf('export function applyCanvasAgentActions', mutationStart);
+const mutationSource = mutationStart >= 0
+  ? engineSource.slice(mutationStart, mutationEnd > mutationStart ? mutationEnd : mutationStart + 4000)
+  : '';
+assert.match(mutationSource, /lastCanvasUpdatedAt = updatedAt/);
+assert.doesNotMatch(mutationSource, /scheduleSave\(\)/);
 assert.match(engineSource, /data-prompt-capsules="1"/);
 assert.match(engineSource, /referenceCapsuleLabel\(source, order\)/);
 assert.match(engineSource, /mountPromptCapsules\(localPrompt, node\)/);
@@ -6383,6 +6391,7 @@ const liveToolSanitizerContext = {
   readCanvasNodes: () => [],
   readCanvasDoc: () => ({ nodes: [], connections: [] }),
   persistCanvas: () => {},
+  patchCanvas: () => ({ updated_at: Date.now(), nodes: [], connections: [] }),
   notifyCanvasMutation: () => {},
   notifyArtifactsUpdated: () => {},
   notifyAnchorsHistory: () => {},
@@ -6440,5 +6449,46 @@ assert.match(String(canonicalModelResult.createdNodes[0].warning || ''), /规范
 assert.equal(canonicalModelResult.createdNodes[0].resolution, '720p');
 assert.equal(canonicalModelResult.createdNodes[0].ratio, '16:9');
 assert.equal(canonicalModelResult.createdNodes[0].duration, 15);
+
+// ---- 节点级原子 Patch：并发用户改动不能被整板旧数组覆盖 ----
+const patchRoot = mkdtempSync(path.join(tmpdir(), 'canvas-patch-'));
+try {
+  initInfiniteCanvasStore(patchRoot);
+  const patchCtx = { userId: 'patch-user' };
+  const patchDoc = createCanvas({ title: 'patch-test' }, patchCtx);
+  saveCanvas(patchDoc.id, {
+    nodes: [
+      { id: 'node-a', type: 'image', x: 100, y: 100, prompt: 'A' },
+      { id: 'node-b', type: 'image', x: 300, y: 100, prompt: '初始' },
+    ],
+    connections: [],
+  }, patchCtx);
+  const baseline = getCanvas(patchDoc.id, true, patchCtx);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  saveCanvas(patchDoc.id, {
+    nodes: [
+      { id: 'node-a', type: 'image', x: 500, y: 100, prompt: 'A' },
+      { id: 'node-b', type: 'image', x: 300, y: 100, prompt: '用户刚改' },
+    ],
+    connections: [],
+    base_updated_at: baseline.updated_at,
+  }, patchCtx);
+  const beforePatch = getCanvas(patchDoc.id, true, patchCtx);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const patched = patchCanvas(patchDoc.id, [
+    { op: 'patch_node', nodeId: 'node-b', patch: { agentStale: true } },
+    { op: 'upsert_node', node: { id: 'node-c', type: 'image', x: 700, y: 100, prompt: 'C' } },
+  ], patchCtx);
+  const finalDoc = getCanvas(patchDoc.id, true, patchCtx);
+  const finalNodes = finalDoc.nodes as Array<Record<string, unknown>>;
+  assert.equal(finalNodes.find((node) => node.id === 'node-a')?.x, 500);
+  assert.equal(finalNodes.find((node) => node.id === 'node-b')?.prompt, '用户刚改');
+  assert.equal(finalNodes.find((node) => node.id === 'node-b')?.agentStale, true);
+  assert.ok(finalNodes.some((node) => node.id === 'node-c'));
+  assert.ok(patched.updated_at > beforePatch.updated_at);
+  assert.deepEqual(new Set(patched.mutatedNodes.map((node) => node.id)), new Set(['node-b', 'node-c']));
+} finally {
+  rmSync(patchRoot, { recursive: true, force: true });
+}
 
 console.log('canvas-agent self-check: ok');

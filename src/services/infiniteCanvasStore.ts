@@ -39,6 +39,13 @@ export type CanvasAccessContext = {
   isAdmin?: boolean;
 };
 
+export type CanvasPatchOp =
+  | { op: "upsert_node"; node: Record<string, unknown> }
+  | { op: "patch_node"; nodeId: string; patch: Record<string, unknown> }
+  | { op: "remove_node"; nodeId: string }
+  | { op: "add_edges"; edges: Array<Record<string, unknown>> }
+  | { op: "replace_edges"; edges: Array<Record<string, unknown>> };
+
 let canvasDir = "";
 
 export function initInfiniteCanvasStore(projectRoot: string) {
@@ -271,7 +278,7 @@ function slimCanvasDocument(doc: CanvasDocument): CanvasDocument {
 }
 
 function writeDocAtomic(doc: CanvasDocument, { bumpUpdatedAt }: { bumpUpdatedAt: boolean }) {
-  if (bumpUpdatedAt) doc.updated_at = nowMs();
+  if (bumpUpdatedAt) doc.updated_at = Math.max(nowMs(), Number(doc.updated_at || 0) + 1);
   const fp = filePath(doc.id);
   if (existsSync(fp)) {
     try {
@@ -302,7 +309,9 @@ function writeDocAtomic(doc: CanvasDocument, { bumpUpdatedAt }: { bumpUpdatedAt:
 }
 
 function writeDoc(doc: CanvasDocument) {
-  writeDocAtomic(slimCanvasDocument(doc), { bumpUpdatedAt: true });
+  const slimmed = slimCanvasDocument(doc);
+  writeDocAtomic(slimmed, { bumpUpdatedAt: true });
+  doc.updated_at = slimmed.updated_at;
 }
 
 function toRecord(doc: CanvasDocument): CanvasRecord {
@@ -584,6 +593,95 @@ export function saveCanvas(
   }
   writeDoc(doc);
   return doc;
+}
+
+export function patchCanvas(
+  id: string,
+  ops: CanvasPatchOp[],
+  ctx?: CanvasAccessContext | null,
+) {
+  const doc = getCanvas(id, true, ctx);
+  const nodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
+  const connections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
+  const mutated = new Map<string, Record<string, unknown>>();
+
+  const edgeEndpoints = (edge: Record<string, unknown>) => ({
+    from: String(edge.from ?? edge.sourceNodeId ?? edge.source ?? "").trim(),
+    to: String(edge.to ?? edge.targetNodeId ?? edge.target ?? "").trim(),
+  });
+  const appendEdges = (incoming: Array<Record<string, unknown>>) => {
+    const seen = new Set(connections.map((edge) => {
+      const { from, to } = edgeEndpoints(edge);
+      return `${from}\u0000${to}`;
+    }));
+    for (const raw of Array.isArray(incoming) ? incoming : []) {
+      if (!raw || typeof raw !== "object") continue;
+      const edge = { ...raw };
+      const { from, to } = edgeEndpoints(edge);
+      if (!from || !to || seen.has(`${from}\u0000${to}`)) continue;
+      seen.add(`${from}\u0000${to}`);
+      connections.push({
+        ...edge,
+        id: String(edge.id || `c_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`),
+        from,
+        to,
+      });
+    }
+  };
+
+  for (const op of Array.isArray(ops) ? ops : []) {
+    if (!op || typeof op !== "object") continue;
+    if (op.op === "upsert_node") {
+      const raw = op.node && typeof op.node === "object" ? { ...op.node } : null;
+      const nodeId = String(raw?.id || "").trim();
+      if (!raw || !nodeId) continue;
+      const existing = nodes.find((node) => String(node.id || "") === nodeId);
+      if (existing) Object.assign(existing, raw);
+      else nodes.push(raw);
+      mutated.set(nodeId, existing || raw);
+      continue;
+    }
+    if (op.op === "patch_node") {
+      const nodeId = String(op.nodeId || "").trim();
+      const existing = nodes.find((node) => String(node.id || "") === nodeId);
+      if (!existing) continue;
+      const patch = op.patch && typeof op.patch === "object" ? { ...op.patch } : {};
+      delete patch.id;
+      Object.assign(existing, patch);
+      mutated.set(nodeId, existing);
+      continue;
+    }
+    if (op.op === "remove_node") {
+      const nodeId = String(op.nodeId || "").trim();
+      if (!nodeId) continue;
+      for (let index = nodes.length - 1; index >= 0; index -= 1) {
+        if (String(nodes[index]?.id || "") === nodeId) nodes.splice(index, 1);
+      }
+      for (let index = connections.length - 1; index >= 0; index -= 1) {
+        const { from, to } = edgeEndpoints(connections[index]);
+        if (from === nodeId || to === nodeId) connections.splice(index, 1);
+      }
+      continue;
+    }
+    if (op.op === "add_edges") {
+      appendEdges(op.edges);
+      continue;
+    }
+    if (op.op === "replace_edges") {
+      connections.splice(0, connections.length);
+      appendEdges(op.edges);
+    }
+  }
+
+  doc.nodes = nodes;
+  doc.connections = connections;
+  writeDoc(doc);
+  return {
+    canvas: doc,
+    updated_at: Number(doc.updated_at || 0),
+    mutatedNodes: [...mutated.values()],
+    connections,
+  };
 }
 
 export function softDeleteCanvas(id: string, ctx?: CanvasAccessContext | null) {
