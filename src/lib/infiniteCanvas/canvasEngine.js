@@ -44033,7 +44033,8 @@ function onNodeDrag(e){
     });
 }
 function flushNodeDragFrame(event=null){
-    const pendingEvent = event || nodeDragLastEvent;
+    const hasCoords = Boolean(event && Number.isFinite(event.clientX) && Number.isFinite(event.clientY));
+    const pendingEvent = hasCoords ? event : nodeDragLastEvent;
     nodeDragLastEvent = null;
     if(nodeDragRaf){
         cancelAnimationFrame(nodeDragRaf);
