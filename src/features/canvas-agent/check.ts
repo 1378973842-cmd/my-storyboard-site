@@ -46,7 +46,7 @@ import { groundedSearch } from './core/groundedSearch';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
 import { LIVE_INLINE_HANDLER_NAMES, executeLiveTool } from './server/liveToolExecutor';
-import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, normalizeResponsesToolResponse, shouldUseResponsesApiForTools } from './server/llmClient';
+import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, formatFetchErrorDetail, normalizeResponsesToolResponse, shouldUseResponsesApiForTools } from './server/llmClient';
 import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -2221,6 +2221,21 @@ assert.equal(normalizedChoice.finish_reason, 'tool_calls');
 assert.equal(normalizedChoice.message.tool_calls?.[0]?.id, 'call-test');
 assert.equal(normalizedChoice.message.tool_calls?.[0]?.function.name, 'ask_user');
 assert.equal(normalizedChoice.message.tool_calls?.[0]?.function.arguments, '{"cards":[]}');
+const multiTurnRequest = buildResponsesToolRequest(
+  'apimart:gpt-6.1-sol',
+  [
+    { role: 'system', content: 'system' },
+    { role: 'user', content: 'first' },
+    { role: 'assistant', content: 'assistant history' },
+    { role: 'user', content: 'second' },
+  ],
+  [{ type: 'function', function: { name: 'ask_user', description: 'ask', parameters: { type: 'object', properties: {} } } }] as never,
+);
+const multiTurnInput = multiTurnRequest.input as Array<{ role?: string; content?: Array<{ type?: string; text?: string }> }>;
+const assistantHistory = multiTurnInput.find((item) => item.role === 'assistant');
+assert.equal(assistantHistory?.content?.[0]?.type, 'output_text');
+assert.equal(assistantHistory?.content?.[0]?.text, 'assistant history');
+assert.match(formatFetchErrorDetail({ message: 'fetch failed', cause: { code: 'ECONNRESET' } }), /ECONNRESET/);
 const runninghubSonnetCost = calculateLlmCost('runninghub:anthropic/claude-sonnet-5.5', {
   inputTokens: 1_000_000, cacheCreationTokens: 1_000_000,
   cacheReadTokens: 1_000_000, outputTokens: 1_000_000,

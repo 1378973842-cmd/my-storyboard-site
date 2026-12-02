@@ -241,7 +241,7 @@ function buildResponsesInput(messages: Array<Record<string, unknown>>): Array<Re
     }
     if (role === 'assistant') {
       const text = responsesMessageText(message.content);
-      if (text.trim()) input.push({ role: 'assistant', content: [{ type: 'input_text', text }] });
+      if (text.trim()) input.push({ role: 'assistant', content: [{ type: 'output_text', text }] });
       const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls as Array<Record<string, unknown>> : [];
       for (const rawCall of toolCalls) {
         const call = rawCall as {
@@ -339,6 +339,23 @@ export function normalizeResponsesToolResponse(data: Record<string, unknown>): R
   };
 }
 
+export function formatFetchErrorDetail(error: unknown): string {
+  const row = (error || {}) as { message?: unknown; cause?: { code?: unknown; message?: unknown } };
+  const base = typeof row.message === 'string' && row.message ? row.message : String(error || 'fetch failed');
+  const cause = String(row.cause?.code || row.cause?.message || '').trim();
+  return cause && !base.includes(cause) ? `${base}（cause: ${cause}）` : base;
+}
+
+function isRetryableResponsesError(error: unknown): boolean {
+  const row = (error || {}) as { message?: unknown; cause?: { code?: unknown; message?: unknown } };
+  const text = `${String(row.message || '')} ${String(row.cause?.code || '')} ${String(row.cause?.message || '')}`;
+  return /ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR_(?:CONNECT|HEADERS|SOCKET)|socket disconnected|fetch failed/i.test(text);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function callModelViaResponses(
   model: string,
   messages: Array<Record<string, unknown>>,
@@ -352,24 +369,46 @@ async function callModelViaResponses(
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
   const body = buildResponsesToolRequest(model, messages, tools, forceAsk);
-  const response = await postApimartResponses(apiBase, apiKey, body, { signal });
-  const raw = await response.text();
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(raw) as Record<string, unknown>;
-  } catch {
-    throw new Error(`GPT-6.1 responses 返回非 JSON（HTTP ${response.status}）`);
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const attemptSignal = typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([signal, AbortSignal.timeout(180_000)])
+      : signal;
+    try {
+      const response = await postApimartResponses(apiBase, apiKey, body, { signal: attemptSignal });
+      const raw = await response.text();
+      if ([429, 500, 502, 503, 504].includes(response.status) && attempt < 2) {
+        lastError = new Error(`GPT-6.1 responses HTTP ${response.status}`);
+        await sleep(attempt === 0 ? 800 : 1800);
+        continue;
+      }
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        throw new Error(`GPT-6.1 responses 返回非 JSON（HTTP ${response.status}）`);
+      }
+      if (!response.ok) {
+        const error = (parsed.error || {}) as { message?: unknown };
+        throw new Error(String(error.message || `GPT-6.1 responses HTTP ${response.status}`));
+      }
+      const data = normalizeResponsesToolResponse(parsed);
+      const message = (data.choices as Array<{ message?: { content?: unknown; reasoning_content?: unknown } }>)[0]?.message;
+      if (typeof message?.content === 'string' && message.content) onTextDelta?.(message.content);
+      if (typeof message?.reasoning_content === 'string' && message.reasoning_content) onThinkingDelta?.(message.reasoning_content);
+      if (data.usage) onUsage?.(model, data.usage as Record<string, unknown>);
+      return data;
+    } catch (error) {
+      lastError = error;
+      if (signal.aborted) throw new Error('请求已中止');
+      if (attempt < 2 && isRetryableResponsesError(error)) {
+        await sleep(attempt === 0 ? 800 : 1800);
+        continue;
+      }
+      throw new Error(`GPT-6.1 responses 请求失败：${formatFetchErrorDetail(error)}`);
+    }
   }
-  if (!response.ok) {
-    const error = (parsed.error || {}) as { message?: unknown };
-    throw new Error(String(error.message || `GPT-6.1 responses HTTP ${response.status}`));
-  }
-  const data = normalizeResponsesToolResponse(parsed);
-  const message = (data.choices as Array<{ message?: { content?: unknown; reasoning_content?: unknown } }>)[0]?.message;
-  if (typeof message?.content === 'string' && message.content) onTextDelta?.(message.content);
-  if (typeof message?.reasoning_content === 'string' && message.reasoning_content) onThinkingDelta?.(message.reasoning_content);
-  if (data.usage) onUsage?.(model, data.usage as Record<string, unknown>);
-  return data;
+  throw new Error(`GPT-6.1 responses 请求失败：${formatFetchErrorDetail(lastError)}`);
 }
 
 /**
