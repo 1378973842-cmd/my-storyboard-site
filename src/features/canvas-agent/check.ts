@@ -137,6 +137,7 @@ import {
   revokeAgentApiKey,
 } from './server/agentApiKeyStore';
 import { extractPdfText, INVALID_PDF_ERROR, SCANNED_PDF_ERROR, ScriptDocumentError } from './server/scriptDocumentText';
+import { writeCanvasTaskResult } from '../../services/canvasTaskWriteback';
 import { ProposalPreviewCard } from './ui/ProposalPreviewCard';
 import { AssistantMarkdown } from './ui/assistantMarkdown';
 import { proposalDefaultOpen, PROPOSAL_OPEN_CAP, sortProposalsForDisplay } from './ui/proposalOrder';
@@ -3611,6 +3612,8 @@ const askCardViewSource = readFileSync(new URL('./ui/AskCardView.tsx', import.me
 assert.match(askCardViewSource, /询问中…/);
 assert.match(askCardViewSource, /is-asking/);
 assert.match(askCardViewSource, /已跳过/);
+assert.match(askCardViewSource, /canvas-agent-ask-nav/);
+assert.match(askCardViewSource, /canvas-agent-ask-skip/);
 const askPagerSource = readFileSync(new URL('./ui/AskPager.tsx', import.meta.url), 'utf8');
 assert.match(askPagerSource, /询问中…/);
 // 自己写：点一下先点亮再输入，单选时清掉其它选项
@@ -3775,6 +3778,7 @@ assert.ok(longPacked.length > fixturePacked.length);
 assert.ok(longPacked.length < 14_000);
 
 const engineSource = readFileSync('src/lib/infiniteCanvas/canvasEngine.js', 'utf8');
+assert.match(engineSource, /syncCanvasTaskUpdatedAt\(data\.canvasUpdatedAt/);
 const mutationStart = engineSource.indexOf('export function applyServerCanvasMutation');
 const mutationEnd = engineSource.indexOf('export function applyCanvasAgentActions', mutationStart);
 const mutationSource = mutationStart >= 0
@@ -6631,6 +6635,90 @@ await assert.rejects(
     && error.code === 'invalid_pdf'
     && error.message === INVALID_PDF_ERROR,
 );
+
+// ---- 后端媒体任务终态写回：成功/失败/已删节点 ----
+const writebackRoot = mkdtempSync(path.join(tmpdir(), 'canvas-writeback-'));
+try {
+  initInfiniteCanvasStore(writebackRoot);
+  const writebackCtx = { userId: 'writeback-user' };
+  const writebackDoc = createCanvas({ title: 'writeback-test' }, writebackCtx);
+  const writebackNodes = () => {
+    const doc = getCanvas(writebackDoc.id, true, writebackCtx);
+    return (Array.isArray(doc.nodes) ? doc.nodes : []) as Array<Record<string, unknown>>;
+  };
+  saveCanvas(writebackDoc.id, {
+    nodes: [
+      { id: 'gen-writeback', type: 'generator', x: 42, y: 77, prompt: '保留提示词', model: 'model-a' },
+      { id: 'vid-writeback', type: 'video', x: 88, y: 99, prompt: '保留视频提示词' },
+      { id: 'deleted-writeback', type: 'generator', x: 1, y: 2, prompt: '待删除' },
+    ],
+    connections: [],
+  }, writebackCtx);
+  const firstWrite = writeCanvasTaskResult({
+    canvasId: writebackDoc.id,
+    nodeId: 'gen-writeback',
+    userId: writebackCtx.userId,
+    kind: 'image',
+    urls: ['/uploads/generated-one.png'],
+    prompt: '生成提示词',
+    model: 'model-a',
+  });
+  assert.equal(firstWrite.mutated, true);
+  assert.ok(firstWrite.updatedAt > 0);
+  const imageNode = writebackNodes().find((node) => node.id === 'gen-writeback') || {};
+  assert.equal(imageNode.x, 42);
+  assert.equal(imageNode.y, 77);
+  assert.equal(imageNode.prompt, '保留提示词');
+  assert.equal(imageNode.runStatus, 'done');
+  assert.equal(imageNode.url, '/uploads/generated-one.png');
+  assert.equal(imageNode.imageUrl, '/uploads/generated-one.png');
+  writeCanvasTaskResult({
+    canvasId: writebackDoc.id,
+    nodeId: 'gen-writeback',
+    userId: writebackCtx.userId,
+    kind: 'image',
+    urls: ['/uploads/generated-one.png'],
+  });
+  const dedupedNode = writebackNodes().find((node) => node.id === 'gen-writeback') || {};
+  assert.equal((dedupedNode.history as unknown[]).length, 1);
+  assert.equal((dedupedNode.generatedOutputs as unknown[]).length, 1);
+  assert.equal((dedupedNode.previewRoundUrls as unknown[]).length, 1);
+  writeCanvasTaskResult({
+    canvasId: writebackDoc.id,
+    nodeId: 'vid-writeback',
+    userId: writebackCtx.userId,
+    kind: 'video',
+    urls: ['/uploads/generated-video.mp4'],
+  });
+  const videoNode = writebackNodes().find((node) => node.id === 'vid-writeback') || {};
+  assert.equal(videoNode.runStatus, 'done');
+  assert.equal(videoNode.videoUrl, '/uploads/generated-video.mp4');
+  writeCanvasTaskResult({
+    canvasId: writebackDoc.id,
+    nodeId: 'gen-writeback',
+    userId: writebackCtx.userId,
+    kind: 'failure',
+    error: '上游生成失败',
+  });
+  const failedNode = writebackNodes().find((node) => node.id === 'gen-writeback') || {};
+  assert.equal(failedNode.runStatus, 'failed');
+  assert.equal(failedNode.runError, '上游生成失败');
+  saveCanvas(writebackDoc.id, {
+    nodes: writebackNodes().filter((node) => node.id !== 'deleted-writeback'),
+    connections: [],
+  }, writebackCtx);
+  const deletedWrite = writeCanvasTaskResult({
+    canvasId: writebackDoc.id,
+    nodeId: 'deleted-writeback',
+    userId: writebackCtx.userId,
+    kind: 'image',
+    urls: ['/uploads/deleted-must-not-return.png'],
+  });
+  assert.equal(deletedWrite.mutated, false);
+  assert.equal(writebackNodes().some((node) => node.id === 'deleted-writeback'), false);
+} finally {
+  rmSync(writebackRoot, { recursive: true, force: true });
+}
 
 // ---- 节点级原子 Patch：并发用户改动不能被整板旧数组覆盖 ----
 const patchRoot = mkdtempSync(path.join(tmpdir(), 'canvas-patch-'));

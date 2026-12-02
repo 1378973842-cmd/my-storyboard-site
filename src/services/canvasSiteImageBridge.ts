@@ -38,6 +38,7 @@ import {
   readCanvasTask,
   saveCanvasTask,
 } from "./canvasTaskLedger.js";
+import { writeCanvasTaskResult } from "./canvasTaskWriteback.js";
 
 /** 与画布引擎 POST /api/canvas-image-tasks 请求体一致 */
 export type CanvasOnlineImagePayload = {
@@ -93,6 +94,7 @@ type CanvasImageTask = {
   updated_at: number;
   result: { images: string[]; url?: string; model?: string } | null;
   error: string;
+  canvasUpdatedAt?: number;
 };
 
 const tasks = new Map<string, CanvasImageTask>();
@@ -721,11 +723,29 @@ async function runCanvasImageTask(
     task.result = { ...result, model: String(payload.model || "") };
     task.error = "";
     task.updated_at = Date.now();
+    const writeback = writeCanvasTaskResult({
+      canvasId: task.canvasId,
+      nodeId: task.nodeId,
+      userId: task.userId,
+      kind: "image",
+      urls: result.images,
+      prompt: String(payload.prompt || ""),
+      model: String(payload.model || ""),
+    });
+    task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistImageTask(task, deps);
   } catch (e) {
     task.status = "failed";
     task.error = e instanceof Error ? e.message : String(e);
     task.updated_at = Date.now();
+    const writeback = writeCanvasTaskResult({
+      canvasId: task.canvasId,
+      nodeId: task.nodeId,
+      userId: task.userId,
+      kind: "failure",
+      error: task.error,
+    });
+    task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistImageTask(task, deps);
   }
 }
@@ -771,6 +791,7 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
       status: task.status,
       result: task.status === "succeeded" ? task.result : null,
       error: task.error || undefined,
+      canvasUpdatedAt: "canvasUpdatedAt" in task ? task.canvasUpdatedAt : undefined,
       updated_at: "updated_at" in task ? task.updated_at : task.updatedAt,
     });
   });

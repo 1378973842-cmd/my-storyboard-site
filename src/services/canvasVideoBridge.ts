@@ -17,6 +17,7 @@ import {
   saveCanvasTask,
   saveCanvasTaskUpstreamId,
 } from "./canvasTaskLedger.js";
+import { writeCanvasTaskResult } from "./canvasTaskWriteback.js";
 import {
   checkCanvasContentFidelity,
   type CanvasFidelityInput,
@@ -80,6 +81,7 @@ type CanvasVideoTask = {
   result: CanvasVideoResult | null;
   error: string;
   upstreamTaskId?: string;
+  canvasUpdatedAt?: number;
 };
 
 const tasks = new Map<string, CanvasVideoTask>();
@@ -379,11 +381,29 @@ async function runCanvasVideoTask(
     task.result = result;
     task.error = "";
     task.updated_at = Date.now();
+    const writeback = writeCanvasTaskResult({
+      canvasId: task.canvasId,
+      nodeId: task.nodeId,
+      userId: task.userId,
+      kind: "video",
+      urls: [result.url, ...result.videos.map((item) => item.url)],
+      prompt: String(payload.prompt || ""),
+      model: result.model,
+    });
+    task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistVideoTask(task, deps);
   } catch (e) {
     task.status = "failed";
     task.error = videoErrorText(e);
     task.updated_at = Date.now();
+    const writeback = writeCanvasTaskResult({
+      canvasId: task.canvasId,
+      nodeId: task.nodeId,
+      userId: task.userId,
+      kind: "failure",
+      error: task.error,
+    });
+    task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistVideoTask(task, deps);
     console.error("[canvas-video-task] failed:", taskId, task.error);
   }
@@ -463,6 +483,7 @@ export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeD
       result: task.status === "succeeded" ? task.result : null,
       error: task.error || undefined,
       upstream_task_id: task.upstreamTaskId || undefined,
+      canvasUpdatedAt: "canvasUpdatedAt" in task ? task.canvasUpdatedAt : undefined,
       updated_at: "updated_at" in task ? task.updated_at : task.updatedAt,
     });
   });

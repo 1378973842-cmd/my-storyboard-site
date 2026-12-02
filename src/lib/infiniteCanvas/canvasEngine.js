@@ -1475,6 +1475,14 @@ let remoteSyncTimer = null;
 let remoteSyncInterval = null;
 let remoteSyncBusy = false;
 let lastCanvasUpdatedAt = 0;
+/** 后端任务终态已原子写回画布：只推进版本基座，不碰任何本地节点坐标。 */
+function syncCanvasTaskUpdatedAt(value, taskCanvasId=''){
+    const updatedAt = Number(value || 0);
+    if(!updatedAt || updatedAt <= lastCanvasUpdatedAt) return;
+    if(taskCanvasId && canvas && String(taskCanvasId) !== String(canvas.id)) return;
+    lastCanvasUpdatedAt = updatedAt;
+    if(canvas) canvas.updated_at = updatedAt;
+}
 let models = {gpt:'gpt-image-2', nano:'nano-banana-pro'};
 let imageModels = ['gpt-image-2', 'gpt-image-2-稳定', 'gpt-image-2.5', 'nano-banana-pro', 'nano-banana-2', 'nano-banana-2.1', 'seedream-5.5'];
 const BATCH_POSTER_BASE_PROMPT = '【标题文字规则 — 结构锁定 / 视觉随主题 / 分层配色】必须完全保留参考海报上所有标题的字面文案（逐字一致，不得增删改字、不得翻译、不得改大小写或标点）；必须完全保留标题在画面中的位置、行数、对齐方式与排版层级（不得移动、合并或拆分标题区域）；必须重新设计标题的字体风格与配色，使其与下方场景主题的世界观和主色系统一；同一海报内主标题、促销高亮词/数字（FREE/TRILLION/BONUS/JACKPOT/%/纯数字）、副文案（如 up to）、CTA 按钮文字须使用不同配色层级，至少 3 种可区分的填充/发光色，禁止所有标题区块同一渐变色；含数字或 FREE 类促销词须用最高对比度高亮色；禁止照搬参考图标题的字体外观与颜色；参考图仅用于标题文案与排版参考，不复制参考图的背景、角色或整体配色。\n\n博弈游戏美术风格，老虎机手游广告，2D美式卡通风格，粗黑的闭合轮廓线，矢量插画，平涂赛璐璐风格，高饱和度，鲜艳的色彩，高对比度。\n\n场景：{theme_prompt}\n\n{title_style}';
@@ -39584,10 +39592,12 @@ async function pollCanvasImageTask(taskId){
             if(!res.ok) throw new Error(await responseErrorMessage(res, tr('canvas.generationFailed')));
             const data = await res.json();
             if(data.status === 'succeeded'){
+                syncCanvasTaskUpdatedAt(data.canvasUpdatedAt, canvasTaskLedgerRaw(taskId)?.canvasId);
                 completeCanvasImageTask(taskId, data.result || {});
                 return 'succeeded';
             }
             if(data.status === 'failed'){
+                syncCanvasTaskUpdatedAt(data.canvasUpdatedAt, canvasTaskLedgerRaw(taskId)?.canvasId);
                 failCanvasImageTask(taskId, data.error || tr('canvas.generationFailed'));
                 return 'failed';
             }
@@ -39742,10 +39752,12 @@ async function pollCanvasVideoTask(taskId){
             if(!res.ok) throw new Error(await responseErrorMessage(res, tr('canvas.videoFailed')));
             const data = await res.json();
             if(data.status === 'succeeded'){
+                syncCanvasTaskUpdatedAt(data.canvasUpdatedAt, canvasTaskLedgerRaw(taskId)?.canvasId);
                 completeCanvasVideoTask(taskId, data.result || {});
                 return 'succeeded';
             }
             if(data.status === 'failed'){
+                syncCanvasTaskUpdatedAt(data.canvasUpdatedAt, canvasTaskLedgerRaw(taskId)?.canvasId);
                 failCanvasVideoTask(taskId, data.error || tr('canvas.videoFailed'));
                 return 'failed';
             }
