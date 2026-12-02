@@ -1,4 +1,4 @@
-import { extractText, getDocumentProxy } from 'unpdf';
+import { PDFParse } from 'pdf-parse';
 
 export type PdfTextResult = {
   text: string;
@@ -35,11 +35,11 @@ function normalizePdfText(value: string): string {
  * 解析库异常（加密、损坏、缺字体等）统一收敛成 invalid_pdf，避免路由出现未捕获 500。
  */
 export async function extractPdfText(buffer: Buffer | Uint8Array): Promise<PdfTextResult> {
-  let pdf: Awaited<ReturnType<typeof getDocumentProxy>> | null = null;
+  let parser: PDFParse | null = null;
   try {
-    pdf = await getDocumentProxy(new Uint8Array(buffer));
-    const result = await extractText(pdf, { mergePages: false });
-    const pages = Array.isArray(result.text) ? result.text : [String(result.text || '')];
+    parser = new PDFParse({ data: new Uint8Array(buffer) });
+    const result = await parser.getText({ pageJoiner: '' });
+    const pages = Array.isArray(result.pages) ? result.pages.map((page) => String(page.text || '')) : [];
     const text = normalizePdfText(pages.join('\n\n'));
     const nonWhitespaceChars = text.replace(/\s/g, '').length;
     if (nonWhitespaceChars < 20) {
@@ -47,7 +47,7 @@ export async function extractPdfText(buffer: Buffer | Uint8Array): Promise<PdfTe
     }
     return {
       text,
-      pages: Number(result.totalPages) || pages.length || 1,
+      pages: Number(result.total) || pages.length || 1,
       chars: text.length,
       nonWhitespaceChars,
     };
@@ -55,9 +55,9 @@ export async function extractPdfText(buffer: Buffer | Uint8Array): Promise<PdfTe
     if (error instanceof ScriptDocumentError) throw error;
     throw new ScriptDocumentError(INVALID_PDF_ERROR, 'invalid_pdf');
   } finally {
-    if (pdf) {
+    if (parser) {
       try {
-        await (pdf as unknown as { destroy?: () => Promise<void> }).destroy?.();
+        await parser.destroy();
       } catch {
         /* 清理失败不影响已完成的文本提取 */
       }

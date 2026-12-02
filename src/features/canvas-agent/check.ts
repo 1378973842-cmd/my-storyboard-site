@@ -138,6 +138,7 @@ import {
 } from './server/agentApiKeyStore';
 import { extractPdfText, INVALID_PDF_ERROR, SCANNED_PDF_ERROR, ScriptDocumentError } from './server/scriptDocumentText';
 import { writeCanvasTaskResult } from '../../services/canvasTaskWriteback';
+import { createMediaTaskQueue } from './server/mediaTaskQueue';
 import { ProposalPreviewCard } from './ui/ProposalPreviewCard';
 import { AssistantMarkdown } from './ui/assistantMarkdown';
 import { proposalDefaultOpen, PROPOSAL_OPEN_CAP, sortProposalsForDisplay } from './ui/proposalOrder';
@@ -6719,6 +6720,28 @@ try {
 } finally {
   rmSync(writebackRoot, { recursive: true, force: true });
 }
+
+// ---- ffmpeg 质检队列：并发上限必须生效 ----
+const ffmpegQueue = createMediaTaskQueue(1);
+let ffmpegActive = 0;
+let ffmpegMaxActive = 0;
+const ffmpegOrder: string[] = [];
+const ffmpegJob = (name: string, delayMs: number) => ffmpegQueue.run(async () => {
+  ffmpegActive += 1;
+  ffmpegMaxActive = Math.max(ffmpegMaxActive, ffmpegActive);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    ffmpegOrder.push(name);
+  } finally {
+    ffmpegActive -= 1;
+  }
+});
+await Promise.all([ffmpegJob('first', 20), ffmpegJob('second', 1)]);
+assert.equal(ffmpegMaxActive, 1);
+assert.deepEqual(ffmpegOrder, ['first', 'second']);
+assert.equal(ffmpegQueue.snapshot().limit, 1);
+assert.equal(ffmpegQueue.snapshot().active, 0);
+assert.equal(ffmpegQueue.snapshot().pending, 0);
 
 // ---- 节点级原子 Patch：并发用户改动不能被整板旧数组覆盖 ----
 const patchRoot = mkdtempSync(path.join(tmpdir(), 'canvas-patch-'));

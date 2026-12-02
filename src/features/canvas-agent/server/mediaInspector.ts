@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import sharp from 'sharp';
 import { skillAssistant } from '../core/skillAssistant.js';
 import { rankAgentMemories } from './agentMemoryStore.js';
+import { runFfmpegTask } from './mediaTaskQueue.js';
 import type { AIToolDefinition } from '../types.js';
 
 type NodeLike = Record<string, unknown>;
@@ -198,7 +199,15 @@ async function downloadRemoteVideo(url: string): Promise<{ path: string; cleanup
   }
 }
 
-export async function extractVideoFramesForVision(
+export function extractVideoFramesForVision(
+  visionRoot: string,
+  canvasNodes: NodeLike[],
+  options: VideoFrameOptions = {},
+): Promise<VideoFrameResult> {
+  return runFfmpegTask(() => extractVideoFramesForVisionUnlocked(visionRoot, canvasNodes, options));
+}
+
+async function extractVideoFramesForVisionUnlocked(
   visionRoot: string,
   canvasNodes: NodeLike[],
   options: VideoFrameOptions = {},
