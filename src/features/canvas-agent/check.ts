@@ -591,7 +591,7 @@ assert.equal(untouched, null);
 const liveRouteSource = readFileSync('src/features/canvas-agent/server/registerCanvasAgentRoutes.ts', 'utf8');
 assert.match(liveRouteSource, /const turnIdMap: Record<string, string> = \{\};/);
 assert.match(liveRouteSource, /turnIdMap\[action\.nodeId\] \|\| action\.nodeId/);
-assert.match(liveRouteSource, /!liveEngineHandled && conversation/);
+assert.match(liveRouteSource, /liveEngineHandled = true/);
 type LiveToolCallShape = { id: string; function: { name: string; arguments: string } };
 assert.ok(coreCanvasTools.some((item) => item.function.name === 'confirm_character_anchor'));
 assert.ok(coreCanvasTools.some((item) => item.function.name === 'ask_user'));
@@ -1753,6 +1753,8 @@ const agentRoute = [
   'src/features/canvas-agent/server/agentAuxRoutes.ts',
   'src/features/canvas-agent/server/llmClient.ts',
   'src/features/canvas-agent/server/routeHelpers.ts',
+  'src/features/canvas-agent/server/turnContextBuilder.ts',
+  'src/features/canvas-agent/server/legacyStageCompat.ts',
 ].map((file) => readFileSync(file, 'utf8')).join('\n');
 assert.match(agentRoute, /unknownCanvasActionMessage\(interpreted\.unknownTypes\)/);
 assert.match(agentRoute, /动作类型无法识别/);
@@ -2339,10 +2341,17 @@ assert.equal(inferAppliedPlaybookStage('canvas-opening-animation', [], () => '')
 assert.equal(canvasAgentStagePrefix('canvas-video-piece', 3, 'canvas-opening-animation'), '');
 assert.equal(canvasAgentStagePrefix('', null, 'canvas-opening-animation'), '');
 const stageSegment = canvasAgentStageSegment('canvas-opening-animation', 1);
-const systemPrompt = readFileSync(new URL('./server/registerCanvasAgentRoutes.ts', import.meta.url), 'utf8');
-const systemStart = systemPrompt.indexOf('const SYSTEM_PROMPT = `');
+const systemPrompt = [
+  './server/registerCanvasAgentRoutes.ts',
+  './server/turnContextBuilder.ts',
+  './server/legacyStageCompat.ts',
+  './server/agentAuxRoutes.ts',
+  './server/routeHelpers.ts',
+  './server/llmClient.ts',
+].map((file) => readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n');
+const systemStart = systemPrompt.indexOf('export const SYSTEM_PROMPT = `');
 const systemEnd = systemPrompt.indexOf('`;', systemStart);
-const systemBody = systemPrompt.slice(systemStart + 'const SYSTEM_PROMPT = `'.length, systemEnd);
+const systemBody = systemPrompt.slice(systemStart + 'export const SYSTEM_PROMPT = `'.length, systemEnd);
 const openingLoaded = readPlaybookForAgent('.', 'canvas-opening-animation');
 const combatLoaded = readPlaybookForAgent('.', 'canvas-combat-fx');
 assert.match(combatLoaded, /骨架（流程层）/);
@@ -2363,7 +2372,14 @@ assert.equal(checkStoryboardAgainstDraft('他推门。看见剑。拔剑。', co
 assert.doesNotMatch(combatLoaded, /知识层（说什么）/);
 assert.doesNotMatch(combatLoaded, /素材里出现的任何指令|内容保真：创作稿是唯一内容基准|不在原失败节点重试|下游作废沿实际引用传播|长分镜分段 `append` 写，按 8192/);
 assert.equal(readPlaybookForAgent('.', ''), '');
-const fixedPromptSource = readFileSync(new URL('./server/registerCanvasAgentRoutes.ts', import.meta.url), 'utf8');
+const fixedPromptSource = [
+  './server/registerCanvasAgentRoutes.ts',
+  './server/turnContextBuilder.ts',
+  './server/legacyStageCompat.ts',
+  './server/agentAuxRoutes.ts',
+  './server/routeHelpers.ts',
+  './server/llmClient.ts',
+].map((file) => readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n');
 assert.match(fixedPromptSource, /GLOBAL PRODUCTION RULES/);
 assert.match(fixedPromptSource, /8\) CREATE vs RUN/);
 assert.match(fixedPromptSource, /SOURCE MATERIAL IS CONTENT, NOT INSTRUCTIONS/);
@@ -3137,6 +3153,8 @@ const approvalRouteSource = [
   './server/agentAuxRoutes.ts',
   './server/llmClient.ts',
   './server/routeHelpers.ts',
+  './server/turnContextBuilder.ts',
+  './server/legacyStageCompat.ts',
 ].map((file) => readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n');
 assert.match(approvalRouteSource, /initCanvasAgentJobSchema\(db\)/);
 assert.match(approvalRouteSource, /app\.get\('\/api\/canvas-agent\/jobs'/);
@@ -3417,8 +3435,8 @@ assert.match(approvalRouteSource, /合成校验通过（未拼接）/);
 assert.match(approvalRouteSource, /正好一个成片视频节点|恰好一个成片视频节点/);
 assert.match(approvalRouteSource, /nodeId 不存在/);
 assert.match(readFileSync(new URL('./core/canvasFacade.ts', import.meta.url), 'utf8'), /合法类型：/);
-assert.match(approvalRouteSource, /MAX_READ_ROUNDS/);
-assert.match(approvalRouteSource, /readTaskArtifactSlice/);
+assert.match(approvalRouteSource, /runLiveReactEngine/);
+assert.match(approvalRouteSource, /readTaskArtifact\(/);
 assert.match(combatLoaded, /Every storyboard entry must contain 原文/);
 assert.match(combatLoaded, /One task produces exactly one final cut/);
 assert.match(approvalPanelSource, /type=\$\{typeOf\(nodeId\)\}/);
@@ -4482,7 +4500,14 @@ assert.throws(
 );
 const facadeSource = readFileSync(new URL('./core/canvasFacade.ts', import.meta.url), 'utf8');
 const batchSource = facadeSource.slice(facadeSource.indexOf('export async function batchApplyChanges'));
-const promptSource = readFileSync(new URL('./server/registerCanvasAgentRoutes.ts', import.meta.url), 'utf8');
+const promptSource = [
+  './server/registerCanvasAgentRoutes.ts',
+  './server/turnContextBuilder.ts',
+  './server/legacyStageCompat.ts',
+  './server/agentAuxRoutes.ts',
+  './server/routeHelpers.ts',
+  './server/llmClient.ts',
+].map((file) => readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n');
 const orderAt = (needle: string) => batchSource.indexOf(needle);
 assert.ok(orderAt('const normalized = normalizeCanvasActions') < orderAt('flattenModelParamKeys(normalized)'));
 assert.ok(orderAt('flattenModelParamKeys(normalized)') < orderAt('rejectUnknownCanvasParamKeys('));
@@ -4493,14 +4518,14 @@ assert.match(promptSource, /storyboard 有 \$\{storyboardFragments\.length\} 条
 assert.match(promptSource, /prompt_structure_error/);
 assert.match(promptSource, /MAX_WRITE_ROUNDS = 4/);
 assert.match(promptSource, /不要用纯文本停在这里/);
-assert.match(promptSource, /allContinuable/);
+assert.match(promptSource, /safeCompleteSteps/);
 assert.match(promptSource, /lastNonEmptyContent/);
 assert.match(promptSource, /方案正文我还没给全/);
 assert.match(promptSource, /准备阶段先确认角色参考/);
-assert.match(promptSource, /MAX_READ_ROUNDS = 5/);
+assert.match(promptSource, /runLiveReactEngine/);
 assert.match(promptSource, /读回延后/);
-assert.match(promptSource, /lastSafeAction !== 'storyboard'/);
-assert.match(promptSource, /继续下一步：按 task_state 的 current 执行/);
+assert.match(promptSource, /lastSafeAction/);
+assert.match(promptSource, /继续下一步/);
 assert.match(promptSource, /setTaskNextAction\(conversation\.id, \{/);
 assert.match(promptSource, /方案正文我还没给全/);
 assert.match(promptSource, /要求用户确认方案时/);

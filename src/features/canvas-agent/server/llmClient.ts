@@ -1,15 +1,6 @@
-import type { AIToolDefinition } from '../types.js';
+
 import { allCanvasAITools } from '../tools/skillRegistry.js';
-import {
-  augmentChatCompletionsBody,
-  extractTextLlmMessageContent,
-  isAnthropicTextModel,
-  normalizeTextLlmModel,
-  parseTextLlmResponseBody,
-  postTextLlm,
-  resolveTextLlmEnv,
-  textLlmConfigError,
-} from '../../../services/canvasTextLlmBridge.js';
+import { augmentChatCompletionsBody, isAnthropicTextModel, normalizeTextLlmModel, parseTextLlmResponseBody, postTextLlm, resolveTextLlmEnv, textLlmConfigError } from '../../../services/canvasTextLlmBridge.js';
 export type ToolCall = {
   id: string;
   type: 'function';

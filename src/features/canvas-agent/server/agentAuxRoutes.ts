@@ -1,171 +1,59 @@
-import type { Express, RequestHandler, Response } from 'express';
+import type { Express, RequestHandler } from 'express';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
-import {
-  executeInspectionTool,
-  extractVideoFramesForVision,
-  formatAnchorLedgerMarkdown,
-  reconcileRealCanvasAnchors,
-  resolveNodeImageForVision,
-  validateSaveAssetNode,
-  runtimeInspectionTools,
-} from './mediaInspector.js';
-import { markReplacedNodeDeprecated, resolveLanePosition } from '../core/canvasLayout.js';
-import { isReactContinuableTool } from '../core/reactLoopTools.js';
-import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
-import { runLiveReactEngine } from './liveReactEngine.js';
-import { specForStage } from './specs/index.js';
-import { compositeVideos, extractVideoFrame, postProductionTools } from '../../../services/ffmpegMediaTools.js';
-import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
-import {
-  augmentChatCompletionsBody,
-  extractTextLlmMessageContent,
-  isAnthropicTextModel,
-  normalizeTextLlmModel,
-  parseTextLlmResponseBody,
-  postTextLlm,
-  resolveTextLlmEnv,
-  textLlmConfigError,
-} from '../../../services/canvasTextLlmBridge.js';
-import {
-  compressImageForGeminiVision,
-  readImageBufferForGemini,
-} from '../../../services/canvasReplicaAgentBridge.js';
-import { agentPlaybooks, allCanvasAITools, canvasSkillRegistry } from '../tools/skillRegistry.js';
-import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
-import { groundedSearch } from '../core/groundedSearch.js';
-import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
+
+import { resolveLanePosition } from '../core/canvasLayout.js';
+
+
+
+
+
+
+
+
+import { agentPlaybooks } from '../tools/skillRegistry.js';
+
+
+
 import multer from 'multer';
 import JSZip from 'jszip';
 import { decodeUploadFilename } from '../../../lib/decodeUploadFilename.js';
-import { collectAskCards, formatAskAnswerForLlm, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
-import { actionReasonText, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
-import { operatingPrompt, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
-import { parseEffectedNodes, parseRunStates } from '../core/effectLedger.js';
-import { canvasAgentStagePrefix } from '../core/stageLedger.js';
-import { completeTaskStep, ensureTask, listTaskArtifacts, nextActionForStep, readTaskArtifact, readTaskArtifactSlice, readTaskState, reopenTaskStep, restoreTaskStateFromBackup, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskStep } from './taskLedger.js';
-import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
-import { deriveStoryboardFromDraft } from '../core/storyboardDerive.js';
-import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
-import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/assetImport.js';
-import { canvasIndexContext, selectionContext, type CompactCanvasNode } from '../core/canvasSelection.js';
-import { assembleKnowledgeForTurn, selectKnowledgeForUse } from '../core/knowledgeContext.js';
-import { declaredNodeIds, missingDeclaredNodes, missingNodeIds, type CanvasNodeLike } from '../core/declaredNodes.js';
-import { turnStatePrefix } from '../core/turnState.js';
-import { VISION_IMAGE_CAP } from '../core/contextSerializer.js';
-import type {
-  ActionProposal,
-  CanvasAction,
-  CanvasAgentStreamEvent,
-} from '../types.js';
-import {
-  appendCanvasAgentMessage,
-  createCanvasAgentConversation,
-  deleteCanvasAgentConversation,
-  discardPendingRunProposals,
-  getOwnedCanvasAgentConversation,
-  initCanvasAgentConversationSchema,
-  listCanvasAgentConversations,
-  listCanvasAgentMessages,
-  hasPendingRunApproval,
-  pendingAskQuestions,
-  hasConversationAskHistory,
-  setConversationCancelMarker,
-  takeConversationCancelMarker,
-  readConversationCitedNodes,
-  readConversationEffected,
-  readConversationStage,
-  readConversationStageData,
-  writeConversationStageData,
-  readProposalRollbackContext,
-  recordConversationCitations,
-  recordConversationEffected,
-  recordConversationStage,
-  takeConversationChangelog,
-  renameCanvasAgentConversation,
-  resolveCanvasAgentConversation,
-  updateCanvasAgentProposalOutcome,
-  type CanvasAgentConversation,
-} from './conversationStore.js';
-import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, queryBillingSummary, recordLlmUsage } from './llmUsageStore.js';
-import { executeLiveTool, type LiveToolContext } from './liveToolExecutor.js';
-import {
-  initCanvasAgentTraceSchema,
-  listRecentTraces,
-  listTurnTraces,
-  recordAgentTrace,
-  type AgentTraceInput,
-  type AgentTraceRow,
-} from './agentTraceStore.js';
-import {
-  appendAgentJobObservation,
-  cancelActiveJobsForConversation,
-  createAgentJob,
-  getAgentJob,
-  initCanvasAgentJobSchema,
-  listAgentJobs,
-  setAgentJobWatchingNodeIds,
-  setAgentJobSteps,
-  touchAgentJob,
-  transitionAgentJob,
-  isStaleAgentJob,
-} from './agentJobStore.js';
-import {
-  countTurnsSince,
-  finishAgentTurn,
-  initCanvasAgentTurnSchema,
-  overDailyQuota,
-  startAgentTurn,
-  summarizeAgentTurns,
-} from './agentTurnStore.js';
-import {
-  deleteAgentMemory,
-  initCanvasAgentMemorySchema,
-  listAgentMemory,
-  listScopedAgentMemory,
-  rankAgentMemories,
-  upsertAgentMemory,
-} from './agentMemoryStore.js';
-import { memoryHitsPrompt, memoryPromptPrefix } from '../core/memory.js';
-import { compactHistory } from '../core/history.js';
-import { COMBAT_ANCHOR_NOTICE, COMBAT_OPPONENT_NOTICE, COMBAT_REVIEW_NOTICE, COMBAT_SCENE_NOTICE, combatStageDecision } from '../core/combatStage.js';
-import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, shouldAutoApproveVideoRun, shouldBlockDuplicateRun } from '../core/runProposal.js';
-import { createStreamTextFilter } from '../core/streamFilter.js';
-import { callModel, parseToolCalls, safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
-import {
-  actionsForTool,
-  classifyAnchorRole,
-  compressedVisionUrls,
-  latestRunApprovalNodeIds,
-  normalizeArtifactKind,
-  normalizeTaskStep,
-  proposalFor,
-  resolveCleanNodePosition,
-  sendEvent,
-  streamText,
-  toolLogLabel,
-  userContentWithImages,
-} from './routeHelpers.js';
-import { splitPromptSections, type PromptIndex } from '../core/promptIndex.js';
-import { extractReasoningText } from '../core/reasoning.js';
+
+
+
+import { parseEffectedNodes } from '../core/effectLedger.js';
+
+import { listTaskArtifacts, readTaskState, restoreTaskStateFromBackup, setTaskNextAction, updateTaskFacts, writeTaskArtifact } from './taskLedger.js';
+
+
+
+
+
+
+
+
+
+import type { CanvasAction } from '../types.js';
+import { createCanvasAgentConversation, deleteCanvasAgentConversation, getOwnedCanvasAgentConversation, listCanvasAgentConversations, listCanvasAgentMessages, setConversationCancelMarker, readConversationCitedNodes, readConversationEffected, readConversationStageData, writeConversationStageData, readProposalRollbackContext, recordConversationEffected, recordConversationStage, renameCanvasAgentConversation, updateCanvasAgentProposalOutcome } from './conversationStore.js';
+import { queryBillingSummary } from './llmUsageStore.js';
+
+import { listRecentTraces, listTurnTraces, type AgentTraceRow } from './agentTraceStore.js';
+import { appendAgentJobObservation, cancelActiveJobsForConversation, createAgentJob, getAgentJob, listAgentJobs, setAgentJobWatchingNodeIds, setAgentJobSteps, touchAgentJob, transitionAgentJob, isStaleAgentJob } from './agentJobStore.js';
+import { summarizeAgentTurns } from './agentTurnStore.js';
+import { deleteAgentMemory, listAgentMemory, upsertAgentMemory } from './agentMemoryStore.js';
+
+
+
+
+
+
+import { classifyAnchorRole } from './routeHelpers.js';
+
+
 import { rollbackCanvasPlan } from '../core/rollbackPlan.js';
-import {
-  copyCanvasDocumentTo,
-  getCanvas,
-  patchCanvas,
-  pruneCanvasSnapshots,
-  readCanvasDocumentFile,
-  saveCanvas,
-  type CanvasPatchOp,
-} from '../../../services/infiniteCanvasStore.js';
-import { toolContract, toolResultContent } from '../core/toolContract.js';
-import {
-  createAgentApiKey,
-  initCanvasAgentApiKeySchema,
-  listAgentApiKeys,
-  resolveAgentApiKeyOwner,
-  revokeAgentApiKey,
-} from './agentApiKeyStore.js';
+import { copyCanvasDocumentTo, getCanvas, patchCanvas, pruneCanvasSnapshots, readCanvasDocumentFile, saveCanvas, type CanvasPatchOp } from '../../../services/infiniteCanvasStore.js';
+
+import { createAgentApiKey, listAgentApiKeys, revokeAgentApiKey } from './agentApiKeyStore.js';
 import { isTerminalAgentJob } from '../core/jobState.js';
 
 export function registerCanvasAgentAuxRoutes(

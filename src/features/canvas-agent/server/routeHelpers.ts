@@ -86,28 +86,6 @@ export function classifyAnchorRole(label: string, prompt = ''): 'protagonist' | 
   return '';
 }
 
-const LAYOUT_GAP_X = 120;
-const LAYOUT_GAP_Y = 80;
-const LAYOUT_SAFE = 48;
-const LAYOUT_TOP = 220;
-const LAYOUT_COL_ANCHOR = 120;
-const LAYOUT_COL_VIDEO = 1122;
-const LAYOUT_COL_POST = 2124;
-
-function estimateNodeSize(node: Record<string, unknown>): { w: number; h: number } {
-  const displayW = Number(node._displayW);
-  const displayH = Number(node._displayH);
-  if (Number.isFinite(displayW) && displayW >= 160 && Number.isFinite(displayH) && displayH >= 120) {
-    return { w: displayW, h: displayH };
-  }
-  const type = String(node.type || node.nodeType || 'image');
-  if (type === 'video') return { w: 882, h: 496 };
-  if (type === 'prompt') return { w: 320, h: 240 };
-  const ratio = String(node.ratio || node.aspectRatio || (node.initialParams as Record<string, unknown> | undefined)?.ratio || '16:9');
-  if (/9\s*:\s*16/.test(ratio)) return { w: 496, h: 882 };
-  if (/1\s*:\s*1/.test(ratio)) return { w: 600, h: 600 };
-  return { w: 882, h: 496 };
-}
 
 export function resolveCleanNodePosition(
   node: Record<string, unknown>,
