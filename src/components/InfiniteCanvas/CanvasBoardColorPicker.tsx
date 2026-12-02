@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import { motion, AnimatePresence } from 'motion/react';
 import { Check, LayoutTemplate, MapPinned, Maximize2, X } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import {

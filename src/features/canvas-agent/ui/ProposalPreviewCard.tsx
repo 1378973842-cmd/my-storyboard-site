@@ -1,4 +1,4 @@
-import { motion } from 'framer-motion';
+import { motion } from 'motion/react';
 import { Check, Play, Plus, Unplug, X } from 'lucide-react';
 import { actionDisplayLabel, actionReasonText, derivedStepTitle } from '../core/proposal';
 import type { ActionProposal, CanvasAction } from '../types';

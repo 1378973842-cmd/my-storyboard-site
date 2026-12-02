@@ -3,7 +3,7 @@
   inset: 0;
   z-index: 48;
   pointer-events: none;
-  font-family: Inter, "Noto Sans SC", sans-serif;
+  font-family:var(--font-sans);
   color: #e5e2e1;
 }
 
@@ -111,7 +111,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
 }
 
 .canvas-agent-title strong {
-  font-family: "Noto Serif SC", "Noto Serif", serif;
+  font-family:var(--font-headline);
   font-size: 16px;
   letter-spacing: -0.02em;
 }
@@ -120,7 +120,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
 .canvas-agent-message > span,
 .canvas-agent-proposal-head span,
 .canvas-agent-tool-logs small {
-  font-family: Manrope, Inter, sans-serif;
+  font-family:var(--font-label);
   font-size: 9px;
   letter-spacing: 0.14em;
   text-transform: uppercase;
@@ -251,7 +251,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
 
 .canvas-agent-empty h3 {
   margin: 4px 0 0;
-  font-family: "Noto Serif SC", "Noto Serif", serif;
+  font-family:var(--font-headline);
   font-size: 20px;
   letter-spacing: -0.02em;
   color: var(--text, #e5e2e1);
@@ -327,7 +327,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
 .canvas-agent-message .canvas-agent-md h4 {
   margin: 0;
   color: #e5e2e1;
-  font-family: "Noto Serif", serif;
+  font-family:var(--font-headline);
   font-weight: 560;
   letter-spacing: -0.02em;
   line-height: 1.35;
@@ -533,7 +533,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: "Noto Serif SC", "Noto Serif", serif;
+  font-family:var(--font-headline);
   font-size: 15px;
   letter-spacing: -0.02em;
 }
@@ -541,7 +541,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
 .canvas-agent-proposal-time {
   flex: none;
   margin-left: auto;
-  font-family: Manrope, Inter, sans-serif;
+  font-family:var(--font-label);
   font-size: 10px;
   letter-spacing: 0.08em;
   color: var(--muted, #a8a3a1);
@@ -1229,7 +1229,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
 .canvas-agent-impact h4 {
   margin: 0;
   color: #e5e2e1;
-  font-family: "Noto Serif", serif;
+  font-family:var(--font-headline);
   font-size: 16px;
   letter-spacing: -0.02em;
 }
@@ -1352,7 +1352,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
 
 .canvas-agent-ask h4 {
   margin: 0;
-  font-family: "Noto Serif SC", "Noto Serif", serif;
+  font-family:var(--font-headline);
   font-size: 15px;
   letter-spacing: -0.02em;
   color: #e5e2e1;
@@ -1363,7 +1363,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
 .canvas-agent-ask-answer {
   margin: 8px 0 0;
   color: #a8a3a1;
-  font-family: Inter, sans-serif;
+  font-family:var(--font-sans);
   font-size: 13px;
 }
 
@@ -1385,7 +1385,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
   flex: none;
   margin: 8px 0 0;
   color: #ffb866;
-  font-family: Manrope, Inter, sans-serif;
+  font-family:var(--font-label);
   font-size: 11px;
   letter-spacing: 0.08em;
 }
@@ -1404,7 +1404,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
   border-radius: 999px;
   background: #2a2928;
   color: #e5e2e1;
-  font-family: Inter, sans-serif;
+  font-family:var(--font-sans);
 }
 
 .canvas-agent-ask-options button.is-picked {
@@ -1442,7 +1442,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
   border-radius: 12px;
   background: #131313;
   color: #e5e2e1;
-  font-family: Inter, sans-serif;
+  font-family:var(--font-sans);
   outline: none;
 }
 
@@ -1457,7 +1457,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
   justify-content: flex-end;
   margin-bottom: 8px;
   color: #a8a3a1;
-  font-family: Manrope, sans-serif;
+  font-family:var(--font-label);
   letter-spacing: 0.08em;
 }
 
@@ -1473,7 +1473,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
   border-radius: 12px;
   background: #2a2928;
   color: #e5e2e1;
-  font-family: Inter, sans-serif;
+  font-family:var(--font-sans);
 }
 
 .canvas-agent-ask-nav button:last-child {
@@ -1544,7 +1544,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
   border-radius: 10px;
   background: transparent;
   color: #e5e2e1;
-  font-family: Inter, sans-serif;
+  font-family:var(--font-sans);
   font-size: 13px;
   line-height: 1.5;
   text-align: left;
@@ -1573,7 +1573,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
   border-radius: 5px;
   background: #2a2928;
   color: #a8a3a1;
-  font-family: Manrope, sans-serif;
+  font-family:var(--font-label);
   font-size: 11px;
   font-style: normal;
 }
@@ -1929,7 +1929,7 @@ details.canvas-agent-turn-label > .canvas-agent-md {
   border-radius: 5px;
   background: #2a2928;
   color: #a8a3a1;
-  font-family: Manrope, sans-serif;
+  font-family:var(--font-label);
   font-size: 10px;
   letter-spacing: 0.02em;
 }

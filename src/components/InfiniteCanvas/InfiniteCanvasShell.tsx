@@ -1,7 +1,7 @@
 /** Auto-generated from canvas.html — re-run scripts/html-to-jsx-shell.mjs */
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type Ref } from 'react';
 import { createPortal } from 'react-dom';
-import { motion, AnimatePresence } from 'framer-motion';
+import { motion, AnimatePresence } from 'motion/react';
 import { History, Keyboard, Plus, Search } from 'lucide-react';
 
 const dockSpring = { type: 'spring' as const, stiffness: 300, damping: 30 };
