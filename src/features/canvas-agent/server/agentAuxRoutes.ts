@@ -54,6 +54,7 @@ import { rollbackCanvasPlan } from '../core/rollbackPlan.js';
 import { copyCanvasDocumentTo, getCanvas, patchCanvas, pruneCanvasSnapshots, readCanvasDocumentFile, saveCanvas, type CanvasPatchOp } from '../../../services/infiniteCanvasStore.js';
 
 import { createAgentApiKey, listAgentApiKeys, revokeAgentApiKey } from './agentApiKeyStore.js';
+import { extractPdfText, ScriptDocumentError } from './scriptDocumentText.js';
 import { isTerminalAgentJob } from '../core/jobState.js';
 
 export function registerCanvasAgentAuxRoutes(
@@ -145,16 +146,19 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           if (!['txt', 'md', 'docx', 'pdf'].includes(ext)) {
             return res.status(400).json({ error: '只支持 .txt、.md、.docx、.pdf 脚本文档。' });
           }
-          if (ext === 'pdf') {
-            return res.status(415).json({ error: '当前未安装 PDF 文本解析依赖，请先转存为 .txt / .md / .docx 上传。' });
-          }
           let text = '';
-          if (ext === 'docx') {
+          let pages: number | undefined;
+          if (ext === 'pdf') {
+            const parsed = await extractPdfText(file.buffer);
+            text = parsed.text;
+            pages = parsed.pages;
+          } else if (ext === 'docx') {
             text = await extractDocxText(file.buffer);
           } else {
             text = file.buffer.toString('utf8').replace(/^\uFEFF/, '').trim();
           }
           if (!text) return res.status(400).json({ error: '文件解析结果为空，请检查文档内容。' });
+          const longScript = text.length > 15_000;
           const doc = getCanvas(canvasId, true, { userId: req.authUser?.id || '' });
           const nodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
           const connections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
@@ -167,7 +171,13 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
             prompt: text,
             html: '',
             messages: [],
-            scriptMeta: { fileName: originalName, chars: text.length, lineCount: text.split(/\r?\n/).length },
+            scriptMeta: {
+              fileName: originalName,
+              chars: text.length,
+              lineCount: text.split(/\r?\n/).length,
+              ...(pages ? { pages } : {}),
+              ...(longScript ? { longScript: true } : {}),
+            },
           };
           const position = resolveLanePosition(node, nodes, connections);
           node.x = position.x;
@@ -181,10 +191,15 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
             title,
             chars: text.length,
             lineCount: text.split(/\r?\n/).length,
+            ...(pages ? { pages } : {}),
+            longScript,
             preview: text.slice(0, 300),
             node,
           });
         } catch (error) {
+          if (error instanceof ScriptDocumentError) {
+            return res.status(400).json({ error: error.message, code: error.code });
+          }
           return res.status(500).json({ error: error instanceof Error ? error.message : String(error) });
         }
       });

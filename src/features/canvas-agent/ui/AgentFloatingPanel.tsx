@@ -3468,11 +3468,17 @@ export function AgentFloatingPanel({
                     ref={scriptInputRef}
                     type="file"
                     accept=".txt,.md,.docx,.pdf"
+                    title="支持 .txt / .md / .docx / .pdf"
                     hidden
                     onChange={async (event) => {
                       const file = event.target.files?.[0];
                       event.target.value = '';
                       if (!file) return;
+                      const ext = (file.name.match(/\.([^.]+)$/)?.[1] || '').toLowerCase();
+                      if (!['txt', 'md', 'docx', 'pdf'].includes(ext)) {
+                        setError('只支持 .txt、.md、.docx、.pdf 脚本文档。');
+                        return;
+                      }
                       setScriptUploading(true);
                       setError('');
                       try {
@@ -3489,6 +3495,8 @@ export function AgentFloatingPanel({
                           title?: string;
                           chars?: number;
                           lineCount?: number;
+                          pages?: number;
+                          longScript?: boolean;
                           error?: string;
                           node?: Record<string, unknown>;
                         };
@@ -3503,7 +3511,7 @@ export function AgentFloatingPanel({
                           thumb: '',
                           preview: '',
                         });
-                        setNotice(`已上传脚本节点「${data.title}」：${data.chars || 0} 字符 / ${data.lineCount || 0} 行`);
+                        setNotice(`已上传脚本节点「${data.title}」：${data.chars || 0} 字符 / ${data.lineCount || 0} 行${data.pages ? ` / ${data.pages} 页` : ''}${data.longScript ? '；超长剧本已完整保留，建议按集/幕拆分子文件' : ''}`);
                         setMenu('');
                       } catch (uploadError) {
                         setError(uploadError instanceof Error ? uploadError.message : String(uploadError));
@@ -3563,7 +3571,7 @@ export function AgentFloatingPanel({
                   </button>
                   <button type="button" disabled={scriptUploading} onClick={() => scriptInputRef.current?.click()}>
                     <FileText aria-hidden="true" />
-                    {scriptUploading ? '解析脚本中…' : '上传脚本文档'}
+                    {scriptUploading ? '解析脚本中…' : '上传脚本文档（txt/md/docx/pdf）'}
                   </button>
                   <button type="button" onClick={() => setMenu('materials')}>
                     <ImagePlus aria-hidden="true" />

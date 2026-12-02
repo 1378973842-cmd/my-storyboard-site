@@ -136,6 +136,7 @@ import {
   resolveAgentApiKeyOwner,
   revokeAgentApiKey,
 } from './server/agentApiKeyStore';
+import { extractPdfText, INVALID_PDF_ERROR, SCANNED_PDF_ERROR, ScriptDocumentError } from './server/scriptDocumentText';
 import { ProposalPreviewCard } from './ui/ProposalPreviewCard';
 import { AssistantMarkdown } from './ui/assistantMarkdown';
 import { proposalDefaultOpen, PROPOSAL_OPEN_CAP, sortProposalsForDisplay } from './ui/proposalOrder';
@@ -6590,6 +6591,46 @@ assert.match(String(runningUpdatePayload.error || ''), /该节点正在生成中
 assert.match(String(runningUpdatePayload.error || ''), /禁止在中途修改配置/);
 assert.equal(runningNode.prompt, '原始提示词');
 assert.equal(runningPatchCalled, false);
+
+function buildMinimalTextPdf(text: string): Buffer {
+  const content = `BT /F1 12 Tf 72 720 Td (${text.replace(/[()\\]/g, '\\$&')}) Tj ET`;
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+    `<< /Length ${Buffer.byteLength(content)} >>\nstream\n${content}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let output = '%PDF-1.4\n';
+  const offsets: number[] = [];
+  objects.forEach((body, index) => {
+    offsets.push(Buffer.byteLength(output));
+    output += `${index + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xref = Buffer.byteLength(output);
+  output += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets) output += `${String(offset).padStart(10, '0')} 00000 n \n`;
+  output += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(output, 'binary');
+}
+
+// ---- 剧本上传 PDF：文本提取、扫描件拦截、损坏文件兜底 ----
+const textPdf = await extractPdfText(buildMinimalTextPdf('Hello PDF script text with enough characters.'));
+assert.equal(textPdf.pages, 1);
+assert.match(textPdf.text, /Hello PDF script text/);
+assert.ok(textPdf.nonWhitespaceChars >= 20);
+await assert.rejects(
+  () => extractPdfText(buildMinimalTextPdf('')),
+  (error: unknown) => error instanceof ScriptDocumentError
+    && error.code === 'scanned_pdf'
+    && error.message === SCANNED_PDF_ERROR,
+);
+await assert.rejects(
+  () => extractPdfText(Buffer.from('%PDF-1.4\nthis is not a valid pdf')),
+  (error: unknown) => error instanceof ScriptDocumentError
+    && error.code === 'invalid_pdf'
+    && error.message === INVALID_PDF_ERROR,
+);
 
 // ---- 节点级原子 Patch：并发用户改动不能被整板旧数组覆盖 ----
 const patchRoot = mkdtempSync(path.join(tmpdir(), 'canvas-patch-'));
