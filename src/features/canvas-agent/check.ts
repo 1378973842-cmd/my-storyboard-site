@@ -23,7 +23,7 @@ import { buildNineGridImagePrompt } from '../../lib/nineGrid/nineGridCore.js';
 import { formatNineGridRefLooksForPhaseA } from '../../services/canvasNineGridBridge';
 import { checkCanvasContentFidelity } from '../../services/canvasContentFidelity';
 import { sortBatchExecutions } from './core/executionOrder';
-import { approveRunCard, defaultAskAnswer, formatAskAnswerForLlm, normalizeAskCards, parseAskAnswer, parseInlineAskCards, withRunApproval } from './core/askCard';
+import { approveRunCard, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
 import { actionsReleasedForApproval, runScopeDigest, runScopeMatches } from './core/runApproval';
 import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettlement';
@@ -1606,15 +1606,26 @@ assert.equal(
   '连接 上游 → 下游',
 );
 const skipped = defaultAskAnswer(asked[0]);
-assert.equal(skipped.selected[0], '用默认');
-assert.equal(parseAskAnswer(skipped)?.selected[0], '用默认');
-assert.notEqual(parseAskAnswer(skipped), null);
+assert.equal(skipped.skipped, true);
+assert.deepEqual(skipped.selected, []);
+const parsedSkipped = parseAskAnswer(skipped);
+assert.equal(parsedSkipped?.skipped, true);
+assert.deepEqual(parsedSkipped?.selected, []);
+const legacySkipped = parseAskAnswer({ cardId: 'legacy-skip', mode: 'single', selected: ['用默认'] });
+assert.equal(legacySkipped?.skipped, true);
+assert.deepEqual(legacySkipped?.selected, []);
+assert.match(formatAskAnswerForLlm(skipped), /skipped_by_user/);
+assert.match(formatAskAnswerForLlm(skipped), /暂缓推进/);
+const skippedApproval = defaultAskAnswer({ id: 'approve-skip', mode: 'approve_run_node', question: '运行？', options: [] });
+assert.equal(isRunApproved(skippedApproval), false);
+assert.match(formatAskAnswerForLlm(skippedApproval), /skipped_by_user/);
+assert.match(formatAskAnswerForLlm(skippedApproval), /严禁自动运行/);
 const pagerHtml = renderToStaticMarkup(createElement(AskPager, {
   cards: [0, 1, 2, 3].map((index) => ({ ...asked[0], id: `ask-${index}`, question: `题${index + 1}` })),
   onSubmit() {},
 }));
 assert.match(pagerHtml, /1\/4/);
-assert.match(pagerHtml, /忽略/);
+assert.match(pagerHtml, /跳过/);
 assert.match(pagerHtml, /继续/);
 assert.match(pagerHtml, /自己写/);
 const crowded = renderToStaticMarkup(createElement(AskPager, {
@@ -2734,7 +2745,7 @@ assert.deepEqual(pendingAskQuestions(askDb, 'user', askConversation.id), ['要�
 appendCanvasAgentMessage(askDb, 'user', askConversation.id, 'user', '', {
   askAnswer: defaultAskAnswer({ id: 'q2', mode: 'multiple', question: '要哪些镜头？', options: [] }),
 });
-assert.deepEqual(pendingAskQuestions(askDb, 'user', askConversation.id), [], '点忽略算已答，但记的是用默认');
+assert.deepEqual(pendingAskQuestions(askDb, 'user', askConversation.id), [], '跳过卡片算已收起，但语义仍是未回答');
 askDb.close();
 
 // ---- 取消留痕：写一次、下一轮读一次、读完即清 ----
@@ -3528,7 +3539,7 @@ assert.match(
 const askCardViewSource = readFileSync(new URL('./ui/AskCardView.tsx', import.meta.url), 'utf8');
 assert.match(askCardViewSource, /询问中…/);
 assert.match(askCardViewSource, /is-asking/);
-assert.match(askCardViewSource, /已跳过（用默认）/);
+assert.match(askCardViewSource, /已跳过/);
 const askPagerSource = readFileSync(new URL('./ui/AskPager.tsx', import.meta.url), 'utf8');
 assert.match(askPagerSource, /询问中…/);
 // 自己写：点一下先点亮再输入，单选时清掉其它选项

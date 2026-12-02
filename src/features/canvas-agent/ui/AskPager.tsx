@@ -18,7 +18,7 @@ export function AskPager({
   if (!cards.length) return null;
   const answeredAll = Boolean(answers && cards.every((card) => answers.some((answer) => (
     answer.cardId === card.id
-    && ((answer.selected?.length || 0) > 0 || Boolean(answer.input?.trim()))
+    && (answer.skipped === true || (answer.selected?.length || 0) > 0 || Boolean(answer.input?.trim()))
   ))));
   if (answeredAll && answers) {
     return (
@@ -29,8 +29,9 @@ export function AskPager({
             <div key={card.id}>
               <h4>{card.question}</h4>
               <p className="canvas-agent-ask-answer">
-                {answer?.input
-                  || (answer?.selected[0] === ASK_DEFAULT ? '已跳过（用默认）' : answer?.selected.join('、'))}
+                {answer?.skipped || answer?.selected[0] === ASK_DEFAULT
+                  ? '已跳过'
+                  : answer?.input || answer?.selected.join('、')}
               </p>
             </div>
           );
@@ -138,7 +139,7 @@ export function AskPager({
         </label>
       </div>
       <div className="canvas-agent-ask-nav">
-        <button type="button" onClick={() => remember(defaultAskAnswer(card))}>忽略</button>
+        <button type="button" onClick={() => remember(defaultAskAnswer(card))}>跳过</button>
         <button
           type="button"
           disabled={!picked.length && !draft.trim()}

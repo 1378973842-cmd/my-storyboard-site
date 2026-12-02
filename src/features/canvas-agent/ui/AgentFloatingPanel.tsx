@@ -2887,7 +2887,7 @@ export function AgentFloatingPanel({
                               return (
                                 <div key={card.id}>
                                   <span>{card.question}</span>
-                                  <strong>{answer?.input || answer?.selected.join('、') || '已忽略'}</strong>
+                                  <strong>{answer?.skipped ? '已跳过' : answer?.input || answer?.selected.join('、') || '已忽略'}</strong>
                                 </div>
                               );
                             })}

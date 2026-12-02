@@ -24,6 +24,8 @@ export type AskAnswer = {
   question?: string;
   selected: string[];
   input?: string;
+  /** 用户主动跳过卡片：未回答，不等于同意、默认或拒绝。 */
+  skipped?: boolean;
 };
 
 const APPROVE = '批准';
@@ -246,7 +248,8 @@ export function defaultAskAnswer(card: AskCard): AskAnswer {
     cardId: card.id,
     mode: card.mode,
     question: card.question,
-    selected: [ASK_DEFAULT],
+    selected: [],
+    skipped: true,
   };
 }
 
@@ -266,8 +269,12 @@ export function parseAskAnswer(value: unknown): AskAnswer | null {
   const selected = Array.isArray(raw.selected)
     ? raw.selected.map((item) => String(item || '').trim()).filter(Boolean)
     : [];
-  const input = String(raw.input || '').trim();
   const question = String(raw.question || '').trim();
+  const skipped = raw.skipped === true || (selected.length === 1 && selected[0] === ASK_DEFAULT);
+  if (skipped) {
+    return { cardId, mode, selected: [], skipped: true, ...(question ? { question } : {}) };
+  }
+  const input = String(raw.input || '').trim();
   if (mode === 'approve_run_node') {
     if (selected.length !== 1
       || (selected[0] !== APPROVE && selected[0] !== REJECT && selected[0] !== RUN_EDIT_FIRST)
@@ -285,6 +292,13 @@ export function isRunApproved(answer: AskAnswer | null | undefined): boolean {
 
 /** 审批答案进入模型上下文时用明确状态，不把「过期/拒绝/先改」误读成已批准。 */
 export function formatAskAnswerForLlm(answer: AskAnswer): string {
+  const skipped = answer.skipped === true || answer.selected[0] === ASK_DEFAULT;
+  if (skipped) {
+    if (answer.mode === 'approve_run_node') {
+      return '[运行审批已跳过] 用户跳过了本次运行审批（skipped_by_user，未回答 ≠ 同意，严禁自动运行目标节点；保持节点待运行状态，可推进其他不依赖本次审批的工作）。';
+    }
+    return '[问题已跳过] 用户跳过了该问题（skipped_by_user，未回答 ≠ 同意/默认；该待决项暂缓推进，不要立刻重发同一张卡，可继续推进不依赖该项的其他工作并在正文保留为开放问题）。';
+  }
   if (answer.mode !== 'approve_run_node') return `askAnswer:${JSON.stringify(answer)}`;
   const selected = String(answer.selected[0] || '');
   if (selected === '已过期') {

@@ -378,7 +378,7 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
         content: JSON.stringify({
           ok: false,
           status: 'error',
-          error: `该节点正在生成中（状态：${runStatus || 'executing'}），禁止在中途修改配置；请等待生成完成，或先推进其他分支。`,
+          error: `该节点正在生成中（状态：${['pending', 'running', 'queued'].includes(runStatus) ? runStatus : 'executing'}），禁止在中途修改配置；请等待生成完成，或先推进其他分支。`,
         }),
       };
     }

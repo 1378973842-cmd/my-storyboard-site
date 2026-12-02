@@ -16,7 +16,7 @@ export function AskCardView({
 }) {
   const [picked, setPicked] = useState<string[]>([]);
   const [draft, setDraft] = useState('');
-  const locked = Boolean(answer && ((answer.selected?.length || 0) > 0 || answer.input?.trim()));
+  const locked = Boolean(answer && (answer.skipped === true || (answer.selected?.length || 0) > 0 || answer.input?.trim()));
   const texts = card.options.filter((item) => item.type === 'text');
   const inputs = card.options.filter((item) => item.type === 'input');
   const send = (selected: string[], input = '') => {
@@ -52,8 +52,9 @@ export function AskCardView({
       ) : null}
       {locked ? (
         <p className="canvas-agent-ask-answer">
-          {answer?.input
-            || (answer?.selected[0] === ASK_DEFAULT ? '已跳过（用默认）' : answer?.selected.join('、'))}
+          {answer?.skipped || answer?.selected[0] === ASK_DEFAULT
+            ? '已跳过'
+            : answer?.input || answer?.selected.join('、')}
         </p>
       ) : (
         <>
@@ -112,6 +113,13 @@ export function AskCardView({
           {card.mode === 'multiple' && !inputs.length ? (
             <button type="button" onClick={() => picked.length && send(picked)}>提交</button>
           ) : null}
+          <button
+            type="button"
+            onClick={() => {
+              if (locked) return;
+              onSubmit({ cardId: card.id, mode: card.mode, question: card.question, selected: [], skipped: true });
+            }}
+          >跳过</button>
         </>
       )}
     </section>
