@@ -46,6 +46,7 @@ import { groundedSearch } from './core/groundedSearch';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
 import { LIVE_INLINE_HANDLER_NAMES, executeLiveTool } from './server/liveToolExecutor';
+import { applyChatCompletionsToolReasoning } from './server/llmClient';
 import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -2174,6 +2175,21 @@ const apimartGptCost = calculateLlmCost('apimart:gpt-6.1-sol', {
   cacheReadTokens: 0, outputTokens: 1_000_000,
 });
 assert.equal(apimartGptCost.costUsd, 9.6);
+const gptToolBody = applyChatCompletionsToolReasoning(
+  { tools: [{ type: 'function', function: { name: 'ask_user' } }], reasoning_effort: 'high' },
+  'apimart:gpt-6.1-sol',
+);
+assert.equal(gptToolBody.reasoning_effort, 'none');
+const gptNoToolsBody = applyChatCompletionsToolReasoning(
+  { reasoning_effort: 'high' },
+  'apimart:gpt-6.1-sol',
+);
+assert.equal(gptNoToolsBody.reasoning_effort, 'high');
+const nonGptToolBody = applyChatCompletionsToolReasoning(
+  { tools: [{ type: 'function', function: { name: 'ask_user' } }], reasoning_effort: 'high' },
+  'gpt-5.4',
+);
+assert.equal(nonGptToolBody.reasoning_effort, 'high');
 const runninghubSonnetCost = calculateLlmCost('runninghub:anthropic/claude-sonnet-5.5', {
   inputTokens: 1_000_000, cacheCreationTokens: 1_000_000,
   cacheReadTokens: 1_000_000, outputTokens: 1_000_000,

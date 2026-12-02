@@ -186,6 +186,23 @@ export function toolEnumsIssue(call: ToolCall): string {
   return '';
 }
 
+/**
+ * APIMart gpt-6.1 系列在 /v1/chat/completions 带 function tools 时，
+ * 只要 reasoning_effort 不是 'none' 就会被上游 400 拒绝。强制降到 none，
+ * 保证第一次请求就能原生调用工具/ask_user，而不是失败后降级 tools:false。
+ */
+export function applyChatCompletionsToolReasoning(
+  body: Record<string, unknown>,
+  model: string,
+): Record<string, unknown> {
+  const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
+  const normalized = String(model || '').trim().toLowerCase().replace(/^apimart:/, '');
+  if (hasTools && /^gpt-6\.1(?:$|[-_.:/])/.test(normalized)) {
+    body.reasoning_effort = 'none';
+  }
+  return body;
+}
+
 export async function callModel(
   model: string,
   messages: Array<Record<string, unknown>>,
@@ -214,7 +231,7 @@ export async function callModel(
     });
   }
   const fallbackModel = String(process.env.CANVAS_AGENT_FALLBACK_MODEL || '').trim();
-  const body = augmentChatCompletionsBody(routedModel, {
+  const body = applyChatCompletionsToolReasoning(augmentChatCompletionsBody(routedModel, {
     model: routedModel,
     messages: outboundMessages,
     max_tokens: Number(process.env.CANVAS_AGENT_MAX_TOKENS || 16384),
@@ -230,7 +247,7 @@ export async function callModel(
           : 'auto',
       }
       : {}),
-  });
+  }), routedModel);
   let response: Awaited<ReturnType<typeof postTextLlm>>;
   let raw = '';
   let data: Record<string, unknown> = {};
