@@ -1233,8 +1233,17 @@ let favoriteOutputPaths = new Set();
 let nodes = [];
 let connections = [];
 let viewport = {x: -1800, y: -1000, scale: 1};
+let viewportAnimationRaf = 0;
+let viewportAnimationMode = '';
+let viewportAnimationTarget = null;
+let viewportWheelTarget = null;
+let viewportApplyRaf = 0;
+let nodeDragRaf = 0;
+let nodeDragLastEvent = null;
+let dragSnapCache = null;
 let dragNode = null;
 let dragSnapGuides = [];
+let dragSnapGuideSignature = '';
 let groupDropHighlightIds = new Set();
 /** mousedown 后、未超过拖动阈值前：纯点击不应走 endDrag / updateGroupMembership */
 let pendingNodeDrag = null;
@@ -2381,34 +2390,41 @@ export function resetCanvasViewportZoom(){
     if(!canvas || !board || isImageEditOpen()) return;
     const rect = board.getBoundingClientRect();
     const center = screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2);
-    viewport.scale = 1;
-    viewport.x = rect.width / 2 - center.x;
-    viewport.y = rect.height / 2 - center.y;
-    applyViewport();
-    scheduleViewportSave();
+    animateCanvasViewportTo({
+        scale: 1,
+        x: rect.width / 2 - center.x,
+        y: rect.height / 2 - center.y,
+    });
 }
 export function zoomCanvasViewport(factor){
     if(!canvas || !board || isImageEditOpen() || !Number.isFinite(factor) || factor <= 0) return;
     const rect = board.getBoundingClientRect();
     const center = screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2);
     const next = Math.min(3, Math.max(0.08, (viewport.scale || 1) * factor));
-    viewport.scale = next;
-    viewport.x = rect.width / 2 - center.x * next;
-    viewport.y = rect.height / 2 - center.y * next;
-    applyViewport();
-    scheduleViewportSave();
+    animateCanvasViewportTo({
+        scale: next,
+        x: rect.width / 2 - center.x * next,
+        y: rect.height / 2 - center.y * next,
+    });
 }
 /** Ctrl/Cmd+滚轮：以指针为锚缩放画布（须配合 preventDefault，否则会缩浏览器页） */
 function zoomViewportAtClient(clientX, clientY, deltaY){
     if(!canvas || !board || isImageEditOpen()) return;
-    const before = screenToWorld(clientX, clientY);
-    // 步进约 ±11%（原 ±8%），滚轮缩放稍灵敏一点
-    viewport.scale = Math.min(3, Math.max(0.08, viewport.scale * (deltaY > 0 ? .90 : 1.11)));
     const rect = board.getBoundingClientRect();
-    viewport.x = clientX - rect.left - before.x * viewport.scale;
-    viewport.y = clientY - rect.top - before.y * viewport.scale;
-    applyViewport();
-    scheduleViewportSave();
+    const base = viewportAnimationMode === 'wheel' && viewportWheelTarget ? viewportWheelTarget : viewport;
+    const worldX = (clientX - rect.left - base.x) / Math.max(0.01, base.scale || 1);
+    const worldY = (clientY - rect.top - base.y) / Math.max(0.01, base.scale || 1);
+    if(viewportAnimationMode !== 'wheel'){
+        cancelViewportAnimation();
+        viewportWheelTarget = {...viewport};
+    }
+    const target = viewportWheelTarget || {...viewport};
+    // 步进约 ±11%（原 ±8%），滚轮缩放稍灵敏一点
+    target.scale = Math.min(3, Math.max(0.08, target.scale * (deltaY > 0 ? .90 : 1.11)));
+    target.x = clientX - rect.left - worldX * target.scale;
+    target.y = clientY - rect.top - worldY * target.scale;
+    viewportWheelTarget = target;
+    startWheelZoomAnimation();
 }
 export function fitCanvasViewportAll(){
     if(!canvas || !board || isImageEditOpen()) return;
@@ -2431,11 +2447,11 @@ export function fitCanvasViewportAll(){
     )));
     const cx = minX + bw / 2;
     const cy = minY + bh / 2;
-    viewport.scale = scale;
-    viewport.x = rect.width / 2 - cx * scale;
-    viewport.y = rect.height / 2 - cy * scale;
-    applyViewport();
-    scheduleViewportSave();
+    animateCanvasViewportTo({
+        scale,
+        x: rect.width / 2 - cx * scale,
+        y: rect.height / 2 - cy * scale,
+    });
 }
 /** Shell 激活或 board 尺寸变化后重算视口/连线/小地图（修复封面进入时汇聚动画导致的错位） */
 export function refreshInfiniteCanvasLayout(){
@@ -4603,9 +4619,121 @@ function syncPortHitForScale(){
     // 连线 X：缩小时抵消 world scale（放大不额外缩小），避免缩到点不着
     world.style.setProperty('--canvas-link-delete-inv', String(Math.max(1, 1 / scale)));
 }
+function viewportNow(){
+    return typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+}
+function easeOutCubic(t){
+    return 1 - Math.pow(1 - t, 3);
+}
+/** 停止所有视口动画；手动拖拽/普通滚轮平移会调用它交还控制权。 */
+export function cancelViewportAnimation(){
+    const hadAnimation = Boolean(viewportAnimationRaf || viewportAnimationMode);
+    if(viewportAnimationRaf){
+        cancelAnimationFrame(viewportAnimationRaf);
+        viewportAnimationRaf = 0;
+    }
+    viewportAnimationMode = '';
+    viewportAnimationTarget = null;
+    viewportWheelTarget = null;
+    if(hadAnimation) scheduleViewportSave();
+}
+function scheduleViewportApply(){
+    if(viewportApplyRaf) return;
+    viewportApplyRaf = requestAnimationFrame(() => {
+        viewportApplyRaf = 0;
+        applyViewport();
+    });
+}
+function flushViewportApply(){
+    if(!viewportApplyRaf) return;
+    cancelAnimationFrame(viewportApplyRaf);
+    viewportApplyRaf = 0;
+    applyViewport();
+}
+/** 220ms easeOutCubic；fit/reset/工具栏缩放共用。 */
+export function animateCanvasViewportTo(target, durationMs = 220){
+    if(!canvas || !board || isImageEditOpen() || !target) return;
+    const from = {x: Number(viewport.x) || 0, y: Number(viewport.y) || 0, scale: Number(viewport.scale) || 1};
+    const to = {
+        x: Number.isFinite(Number(target.x)) ? Number(target.x) : from.x,
+        y: Number.isFinite(Number(target.y)) ? Number(target.y) : from.y,
+        scale: Math.min(3, Math.max(0.08, Number(target.scale) || from.scale)),
+    };
+    const duration = Number.isFinite(Number(durationMs)) ? Math.max(0, Number(durationMs)) : 220;
+    cancelViewportAnimation();
+    if(duration === 0){
+        viewport.x = to.x;
+        viewport.y = to.y;
+        viewport.scale = to.scale;
+        applyViewport();
+        scheduleViewportSave();
+        return;
+    }
+    const startedAt = viewportNow();
+    viewportAnimationMode = 'absolute';
+    viewportAnimationTarget = to;
+    const tick = (now) => {
+        if(viewportAnimationMode !== 'absolute' || !viewportAnimationTarget) return;
+        const progress = Math.min(1, Math.max(0, (now - startedAt) / duration));
+        const ease = easeOutCubic(progress);
+        viewport.x = from.x + (to.x - from.x) * ease;
+        viewport.y = from.y + (to.y - from.y) * ease;
+        viewport.scale = from.scale + (to.scale - from.scale) * ease;
+        applyViewport();
+        if(progress >= 1){
+            viewport.x = to.x;
+            viewport.y = to.y;
+            viewport.scale = to.scale;
+            viewportAnimationRaf = 0;
+            viewportAnimationMode = '';
+            viewportAnimationTarget = null;
+            applyViewport();
+            scheduleViewportSave();
+            return;
+        }
+        viewportAnimationRaf = requestAnimationFrame(tick);
+    };
+    viewportAnimationRaf = requestAnimationFrame(tick);
+}
+/** Ctrl/Cmd+滚轮：指针锚点的指数阻尼跟踪，约 100ms 收敛。 */
+function startWheelZoomAnimation(){
+    if(viewportAnimationRaf && viewportAnimationMode === 'wheel') return;
+    if(!viewportWheelTarget) return;
+    viewportAnimationMode = 'wheel';
+    let lastAt = viewportNow();
+    const tick = (now) => {
+        if(viewportAnimationMode !== 'wheel' || !viewportWheelTarget) return;
+        const target = viewportWheelTarget;
+        const dt = Math.min(48, Math.max(1, now - lastAt));
+        lastAt = now;
+        const alpha = 1 - Math.exp(-dt / 42);
+        viewport.scale += (target.scale - viewport.scale) * alpha;
+        viewport.x += (target.x - viewport.x) * alpha;
+        viewport.y += (target.y - viewport.y) * alpha;
+        const closeEnough = Math.abs(target.scale - viewport.scale) < 0.0004
+            && Math.abs(target.x - viewport.x) < 0.15
+            && Math.abs(target.y - viewport.y) < 0.15;
+        if(closeEnough){
+            viewport.scale = target.scale;
+            viewport.x = target.x;
+            viewport.y = target.y;
+            viewportAnimationRaf = 0;
+            viewportAnimationMode = '';
+            viewportWheelTarget = null;
+            applyViewport();
+            scheduleViewportSave();
+            return;
+        }
+        applyViewport();
+        viewportAnimationRaf = requestAnimationFrame(tick);
+    };
+    viewportAnimationRaf = requestAnimationFrame(tick);
+}
 function applyViewport(){
     if(!world) return;
-    world.style.transform = `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`;
+    world.style.transform = `translate3d(${viewport.x}px, ${viewport.y}px, 0) scale(${viewport.scale})`;
     canvasRoot?.classList.toggle('is-zoom-far', (viewport.scale || 1) < 0.35);
     applyCanvasGrid();
     syncPortHitForScale();
@@ -13808,6 +13936,7 @@ function cancelImageEditViewportAnim(){
 /** 画布视口弹簧动画：略带回弹，但收束丝滑（对齐 UI spring 手感） */
 function animateViewportTo(target, { stiffness = 320, damping = 34, maxMs = 780 } = {}){
     if(!target || !Number.isFinite(target.scale)) return Promise.resolve(false);
+    cancelViewportAnimation();
     cancelImageEditViewportAnim();
     const token = ++imageEditAnimToken;
     imageEditViewportAnimActive = true;
@@ -43524,6 +43653,7 @@ function onNodePointerUp(e){
     if(pendingNodeDrag){
         pendingNodeDrag = null;
         clearDragSnapGuides();
+        clearDragSnapCache();
         clearWindowPointerHandlers();
         // 仅按下未拖动：收起抓取态，并确保控制台/格式栏在位
         requestAnimationFrame(() => {
@@ -43541,6 +43671,7 @@ function startNodeDrag(e, node){
     if(tryHandleGenRefPickPointer(e, node)) return;
     if(dragNode || resizeNode || pendingNodeDrag) return;
     if(startKnifeDrag(e)) return;
+    cancelViewportAnimation();
     clearDragSnapGuides();
     // ponytail: 文本图台 mousedown+preventDefault 会吞 mouseup，松手后节点仍黏鼠标
     if(node?.type !== 'prompt' && e.cancelable) e.preventDefault();
@@ -43555,6 +43686,7 @@ function startNodeDrag(e, node){
     }
     const children = collectDragChildren(dragTarget);
     const payload = {node: dragTarget, children, sx:e.clientX, sy:e.clientY, ox:dragTarget.x, oy:dragTarget.y, duplicateCreated};
+    prepareDragSnapCache(payload);
     if(duplicateCreated){
         // Alt 复制：立刻进入拖拽态
         withCanvasRootClass(list => list.add('canvas-node-drag'));
@@ -43583,11 +43715,12 @@ function startSelectionHullDrag(e){
         if(n){ primary = n; break; }
     }
     if(!primary) return;
+    cancelViewportAnimation();
     // 只用 mousedown 路径的 preventDefault；pointerdown+preventDefault 会压制 mouseup，外框会黏住鼠标
     if(e.type === 'mousedown' && e.cancelable) e.preventDefault();
     e.stopPropagation();
     const children = collectDragChildren(primary);
-    pendingNodeDrag = {
+    const payload = {
         node: primary,
         children,
         sx: e.clientX,
@@ -43596,6 +43729,8 @@ function startSelectionHullDrag(e){
         oy: primary.y,
         duplicateCreated: false
     };
+    prepareDragSnapCache(payload);
+    pendingNodeDrag = payload;
     dragNode = null;
     wireNodeDragWindowListeners();
 }
@@ -43613,6 +43748,7 @@ function ensureDragSnapLayer(){
 }
 function clearDragSnapGuides(){
     dragSnapGuides = [];
+    dragSnapGuideSignature = '';
     const layer = board?.querySelector(':scope > .canvas-snap-guides');
     if(!layer) return;
     layer.innerHTML = '';
@@ -43621,16 +43757,21 @@ function clearDragSnapGuides(){
 function renderDragSnapGuides(guides){
     const layer = ensureDragSnapLayer();
     if(!layer) return;
-    layer.innerHTML = '';
     if(!guides?.length){
-        layer.hidden = true;
+        clearDragSnapGuides();
         return;
     }
     const scale = Math.max(0.01, viewport.scale || 1);
+    const signature = `${viewport.x}|${viewport.y}|${scale}|${guides.map(guide => `${guide.axis}:${guide.line}:${guide.start}:${guide.end}`).join(';')}`;
+    if(signature === dragSnapGuideSignature && !layer.hidden) return;
+    const wasHidden = layer.hidden;
+    dragSnapGuideSignature = signature;
+    layer.innerHTML = '';
     layer.hidden = false;
     guides.forEach(guide => {
         const line = document.createElement('div');
         line.className = `canvas-snap-guide is-${guide.axis}`;
+        if(wasHidden) line.style.animation = 'canvas-snap-guide-in .1s ease-out';
         if(guide.axis === 'x'){
             line.style.left = `${viewport.x + guide.line * scale}px`;
             line.style.top = `${viewport.y + guide.start * scale}px`;
@@ -43643,15 +43784,67 @@ function renderDragSnapGuides(guides){
         layer.appendChild(line);
     });
 }
+function prepareDragSnapCache(state){
+    if(!state?.node) return;
+    const movingNodes = [state.node, ...(state.children || []).map(child => child.node)].filter(Boolean);
+    const movingIds = new Set(movingNodes.map(node => node.id));
+    const movingRects = new Map();
+    movingNodes.forEach(node => {
+        const rect = visualSnapRect(node);
+        movingRects.set(node.id, {
+            offsetX: rect.x - (Number(node.x) || 0),
+            offsetY: rect.y - (Number(node.y) || 0),
+            w: rect.w,
+            h: rect.h,
+        });
+    });
+    const otherRects = nodes
+        .filter(other => !movingIds.has(other.id) && !isNodeDisabled(other) && !other.deprecated)
+        .map(other => ({id: other.id, ...visualSnapRect(other)}))
+        .filter(rect => rect.w > 0 && rect.h > 0);
+    dragSnapCache = {movingNodes, movingIds, movingRects, otherRects};
+}
+function clearDragSnapCache(){
+    dragSnapCache = null;
+}
+function dragMovingBounds(movingIds){
+    if(!dragSnapCache){
+        return visualSnapBounds([...movingIds]);
+    }
+    const rects = [];
+    dragSnapCache.movingNodes.forEach(node => {
+        if(!movingIds.has(node.id)) return;
+        const meta = dragSnapCache.movingRects.get(node.id);
+        if(!meta) return;
+        rects.push({
+            x: (Number(node.x) || 0) + meta.offsetX,
+            y: (Number(node.y) || 0) + meta.offsetY,
+            w: meta.w,
+            h: meta.h,
+        });
+    });
+    if(!rects.length) return {x:0, y:0, w:0, h:0};
+    const x1 = Math.min(...rects.map(rect => rect.x));
+    const y1 = Math.min(...rects.map(rect => rect.y));
+    const x2 = Math.max(...rects.map(rect => rect.x + rect.w));
+    const y2 = Math.max(...rects.map(rect => rect.y + rect.h));
+    return {x:x1, y:y1, w:x2 - x1, h:y2 - y1};
+}
+function dragSnapOtherRects(){
+    if(dragSnapCache) return dragSnapCache.otherRects;
+    return nodes
+        .filter(other => !isNodeDisabled(other) && !other.deprecated)
+        .map(other => ({id: other.id, ...visualSnapRect(other)}))
+        .filter(rect => rect.w > 0 && rect.h > 0);
+}
 function findDragSnapAxis(bounds, movingIds, axis, threshold){
     const start = axis === 'x' ? bounds.x : bounds.y;
     const size = axis === 'x' ? bounds.w : bounds.h;
     if(!(size > 0)) return null;
     const movingLines = [start, start + size / 2, start + size];
     let best = null;
-    nodes.forEach(other => {
-        if(movingIds.has(other.id) || isNodeDisabled(other) || other.deprecated) return;
-        const r = visualSnapRect(other);
+    dragSnapOtherRects().forEach(r => {
+        if(movingIds.has(r.id)) return;
         if(!(r.w > 0) || !(r.h > 0)) return;
         const otherStart = axis === 'x' ? r.x : r.y;
         const otherSize = axis === 'x' ? r.w : r.h;
@@ -43684,9 +43877,8 @@ function collectDragSnapAxisGuides(bounds, movingIds, axis){
     if(!(size > 0)) return [];
     const movingLines = [start, start + size / 2, start + size];
     const byLine = new Map();
-    nodes.forEach(other => {
-        if(movingIds.has(other.id) || isNodeDisabled(other) || other.deprecated) return;
-        const r = visualSnapRect(other);
+    dragSnapOtherRects().forEach(r => {
+        if(movingIds.has(r.id)) return;
         if(!(r.w > 0) || !(r.h > 0)) return;
         const otherStart = axis === 'x' ? r.x : r.y;
         const otherSize = axis === 'x' ? r.w : r.h;
@@ -43747,8 +43939,9 @@ function syncDragNodeDom(state){
         }
     });
 }
-function onNodeDrag(e){
-    if(!dragNode) return;
+function applyNodeDragFrame(e){
+    if(!dragNode || !e) return;
+    if(!dragSnapCache) prepareDragSnapCache(dragNode);
     lastBoardInteractionAt = Date.now();
     lastMouseBoard = screenToWorld(e.clientX, e.clientY);
     const dx = (e.clientX - dragNode.sx) / viewport.scale;
@@ -43759,14 +43952,12 @@ function onNodeDrag(e){
         childDrag.node.x = childDrag.ox + dx;
         childDrag.node.y = childDrag.oy + dy;
     });
-    // visualSnapRect reads getBoundingClientRect: commit this frame's raw position first.
-    syncDragNodeDom(dragNode);
     const movingIds = new Set([dragNode.node.id, ...(dragNode.children || []).map(c => c.node.id)]);
     const movingNodes = [dragNode.node, ...(dragNode.children || []).map(c => c.node)].filter(Boolean);
     let xSnap = null;
     let ySnap = null;
     if(!(e.ctrlKey || e.metaKey)){
-        const rawBounds = visualSnapBounds([...movingIds]);
+        const rawBounds = dragMovingBounds(movingIds);
         if(rawBounds.w > 0 && rawBounds.h > 0){
             const threshold = DRAG_SNAP_SCREEN_PX / Math.max(0.01, viewport.scale || 1);
             xSnap = findDragSnapAxis(rawBounds, movingIds, 'x', threshold);
@@ -43779,10 +43970,10 @@ function onNodeDrag(e){
             }
         }
     }
-    // Re-commit after snap correction before measuring guide extents.
+    // 吸附结果确定后只写一次 DOM，避免同一帧反复触发布局。
     syncDragNodeDom(dragNode);
     if(xSnap || ySnap){
-        const snappedBounds = visualSnapBounds([...movingIds]);
+        const snappedBounds = dragMovingBounds(movingIds);
         dragSnapGuides = dragSnapGuidesFor(xSnap, ySnap, snappedBounds, movingIds);
         renderDragSnapGuides(dragSnapGuides);
     } else {
@@ -43829,6 +44020,26 @@ function onNodeDrag(e){
         const ib = nodes.find(n => n.id === imageBatchActionBarNodeId);
         if(ib) positionImageBatchActionBar(ib);
     }
+}
+function onNodeDrag(e){
+    if(!dragNode) return;
+    nodeDragLastEvent = e;
+    if(nodeDragRaf) return;
+    nodeDragRaf = requestAnimationFrame(() => {
+        nodeDragRaf = 0;
+        const event = nodeDragLastEvent;
+        nodeDragLastEvent = null;
+        if(dragNode && event) applyNodeDragFrame(event);
+    });
+}
+function flushNodeDragFrame(event=null){
+    const pendingEvent = event || nodeDragLastEvent;
+    nodeDragLastEvent = null;
+    if(nodeDragRaf){
+        cancelAnimationFrame(nodeDragRaf);
+        nodeDragRaf = 0;
+    }
+    if(dragNode && pendingEvent) applyNodeDragFrame(pendingEvent);
 }
 function startNodeResize(e, node){
     if(isImageEditOpen()) return;
@@ -44321,9 +44532,11 @@ function sanitizeConnections(){
     connections = (connections || []).filter(c => canConnect(c.from, c.to));
 }
 function endDrag(event=null){
+    if(dragNode) flushNodeDragFrame(event);
     clearBoardPanListeners();
     clearAllDragRaisedNodes();
     clearDragSnapGuides();
+    clearDragSnapCache();
     const panState = dragBoard;
     const nodeState = dragNode;
     const resizeState = resizeNode;
@@ -45558,6 +45771,7 @@ function startBoardPan(e, opts={}){
     if(dragBoard) return true;
     const allowOverNodes = Boolean(opts.allowOverNodes);
     if(allowOverNodes ? !canStartForcedPanFromTarget(e.target) : !canStartBoardPanFromTarget(e.target)) return false;
+    cancelViewportAnimation();
     e.preventDefault();
     e.stopPropagation();
     closeCreateMenu();
@@ -45580,7 +45794,7 @@ function startBoardPan(e, opts={}){
         lastBoardInteractionAt = Date.now();
         viewport.x = dragBoard.ox + e2.clientX - dragBoard.sx;
         viewport.y = dragBoard.oy + e2.clientY - dragBoard.sy;
-        applyViewport();
+        scheduleViewportApply();
     };
     const onPanEnd = e2 => {
         clearBoardPanListeners();
@@ -45588,6 +45802,7 @@ function startBoardPan(e, opts={}){
         if(pointerId != null && typeof board.releasePointerCapture === 'function'){
             try { board.releasePointerCapture(pointerId); } catch(_) {}
         }
+        flushViewportApply();
         endDrag(e2);
     };
     clearBoardPanListeners();
@@ -45983,10 +46198,11 @@ on(board, "wheel", e => {
     if(e.target.closest('.error-message, .node-retry-msg')) return;
     e.preventDefault();
     lastBoardInteractionAt = Date.now();
+    cancelViewportAnimation();
     // 单独滚轮：平移画布（触控板保留横向）
     viewport.x -= e.deltaX || 0;
     viewport.y -= e.deltaY || 0;
-    applyViewport();
+    scheduleViewportApply();
     scheduleViewportSave();
 }, { passive: false });
 on(board, 'dragover', e => {

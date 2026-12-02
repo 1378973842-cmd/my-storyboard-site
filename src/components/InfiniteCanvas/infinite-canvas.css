@@ -1539,14 +1539,21 @@
 .canvas-snap-guides[hidden] { display:none; }
 .canvas-snap-guide {
     position:absolute; box-sizing:border-box; background:none; box-shadow:none;
+    opacity:1;
+}
+@keyframes canvas-snap-guide-in {
+    from { opacity:0; }
+    to { opacity:1; }
 }
 .canvas-snap-guide.is-x {
-    width:0; border-left:1px dashed rgba(255,184,102,.88);
+    width:0; border-left:1px dashed rgba(255,196,128,.82);
     transform:translateX(-.5px);
+    filter:drop-shadow(0 0 4px rgba(255,184,102,.22));
 }
 .canvas-snap-guide.is-y {
-    height:0; border-top:1px dashed rgba(255,184,102,.88);
+    height:0; border-top:1px dashed rgba(255,196,128,.82);
     transform:translateY(-.5px);
+    filter:drop-shadow(0 0 4px rgba(255,184,102,.22));
 }
 .infinite-canvas-root:not(.theme-dark) .canvas-snap-guide.is-x {
     border-left-color:rgba(183,113,0,.82);
@@ -1554,7 +1561,8 @@
 .infinite-canvas-root:not(.theme-dark) .canvas-snap-guide.is-y {
     border-top-color:rgba(183,113,0,.82);
 }
-.world { position:absolute; left:0; top:0; width:6000px; height:4000px; transform-origin:0 0; background-image:none; }
+.world { position:absolute; left:0; top:0; width:6000px; height:4000px; transform-origin:0 0; background-image:none; will-change:transform; }
+#world { will-change:transform; }
 /* 连线永远在节点下方；命中走几何检测，删钮在 .link-controls；SVG 不拦端口点击 */
 .links { position:absolute; inset:0; width:6000px; height:4000px; overflow:visible; pointer-events:none; z-index:1; }
 .links.is-dragging-link { z-index:1; }
