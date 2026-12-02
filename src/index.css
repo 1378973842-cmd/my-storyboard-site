@@ -128,6 +128,76 @@ html[data-theme="light"] body {
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
   }
+
+  /*
+   * 零特异性滚动条皮肤：局部 .create-menu / .toolbar-flyout-menu /
+   * .shell-slim-scrollbar / [data-cover-scroll-root] 的 none 规则仍优先。
+   */
+  :where(html[data-theme="dark"]) * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+  }
+
+  :where(html[data-theme="dark"]) *::-webkit-scrollbar {
+    width: 5px;
+    height: 5px;
+  }
+
+  :where(html[data-theme="dark"]) *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  :where(html[data-theme="dark"]) *::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.14);
+    border-radius: 999px;
+  }
+
+  :where(html[data-theme="dark"]) *::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.28);
+  }
+
+  :where(html[data-theme="dark"]) *::-webkit-scrollbar-button {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  :where(html[data-theme="dark"]) *::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  :where(html[data-theme="light"]) * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(15, 23, 42, 0.16) transparent;
+  }
+
+  :where(html[data-theme="light"]) *::-webkit-scrollbar {
+    width: 5px;
+    height: 5px;
+  }
+
+  :where(html[data-theme="light"]) *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  :where(html[data-theme="light"]) *::-webkit-scrollbar-thumb {
+    background: rgba(15, 23, 42, 0.16);
+    border-radius: 999px;
+  }
+
+  :where(html[data-theme="light"]) *::-webkit-scrollbar-thumb:hover {
+    background: rgba(15, 23, 42, 0.30);
+  }
+
+  :where(html[data-theme="light"]) *::-webkit-scrollbar-button {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  :where(html[data-theme="light"]) *::-webkit-scrollbar-corner {
+    background: transparent;
+  }
 }
 
 @layer utilities {

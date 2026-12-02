@@ -247,7 +247,7 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   exit={{ opacity: 0, y: 6, scale: 0.98 }}
                   transition={spring}
-                  className="fixed z-[200] w-[min(268px,calc(100vw-2rem))] overflow-hidden rounded-2xl bg-[#1a1a1a] shadow-[0_20px_56px_-16px_rgba(0,0,0,.7)]"
+                  className="fixed z-[200] w-[min(268px,calc(100vw-2rem))] overflow-hidden rounded-2xl bg-[#16161a]/92 backdrop-blur-2xl ring-1 ring-inset ring-white/10 shadow-[0_20px_56px_-16px_rgba(0,0,0,.7)]"
                   style={{
                     top: menuPos.top,
                     right: menuPos.right,

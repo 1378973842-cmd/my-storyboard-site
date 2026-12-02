@@ -143,22 +143,26 @@ export function mountCanvasCustomSelect(selectEl) {
         menu.style.right = '';
         menu.style.width = '';
         menu.style.minWidth = '';
+        menu.style.maxWidth = '';
         menu.style.maxHeight = '';
         menu.style.zIndex = '';
     }
 
     function positionMenu() {
         const rect = trigger.getBoundingClientRect();
-        const width = Math.max(rect.width, 160);
         menu.style.position = 'fixed';
         menu.style.left = `${rect.left}px`;
-        menu.style.width = `${width}px`;
-        menu.style.minWidth = `${rect.width}px`;
+        menu.style.minWidth = `${Math.max(rect.width, 184)}px`;
+        menu.style.width = 'max-content';
+        menu.style.maxWidth = 'min(300px, calc(100vw - 24px))';
         menu.style.maxHeight = '220px';
         menu.style.zIndex = '10050';
         menu.style.top = `${rect.bottom + 6}px`;
         const overflow = rect.bottom + 6 + Math.min(menu.scrollHeight || 220, 220) - window.innerHeight;
         if(overflow > 0) menu.style.top = `${Math.max(8, rect.top - 6 - Math.min(menu.scrollHeight || 220, 220))}px`;
+        const menuWidth = menu.getBoundingClientRect().width || Math.max(rect.width, 184);
+        const rightOverflow = rect.left + menuWidth - (window.innerWidth - 12);
+        if(rightOverflow > 0) menu.style.left = `${Math.max(12, rect.left - rightOverflow)}px`;
     }
 
     function close() {
