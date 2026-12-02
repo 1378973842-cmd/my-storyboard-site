@@ -139,7 +139,7 @@ export function AskPager({
         </label>
       </div>
       <div className="canvas-agent-ask-nav">
-        <button type="button" onClick={() => remember(defaultAskAnswer(card))}>跳过</button>
+        <button type="button" className="canvas-agent-ask-skip" onClick={() => remember(defaultAskAnswer(card))}>跳过</button>
         <button
           type="button"
           disabled={!picked.length && !draft.trim()}

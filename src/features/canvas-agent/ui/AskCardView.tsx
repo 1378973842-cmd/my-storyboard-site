@@ -113,13 +113,16 @@ export function AskCardView({
           {card.mode === 'multiple' && !inputs.length ? (
             <button type="button" onClick={() => picked.length && send(picked)}>提交</button>
           ) : null}
-          <button
-            type="button"
-            onClick={() => {
-              if (locked) return;
-              onSubmit({ cardId: card.id, mode: card.mode, question: card.question, selected: [], skipped: true });
-            }}
-          >跳过</button>
+          <div className="canvas-agent-ask-nav">
+            <button
+              type="button"
+              className="canvas-agent-ask-skip"
+              onClick={() => {
+                if (locked) return;
+                onSubmit({ cardId: card.id, mode: card.mode, question: card.question, selected: [], skipped: true });
+              }}
+            >跳过</button>
+          </div>
         </>
       )}
     </section>

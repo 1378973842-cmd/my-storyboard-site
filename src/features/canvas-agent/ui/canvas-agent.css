@@ -1486,6 +1486,16 @@ html.canvas-image-edit-open .canvas-agent-layer {
   opacity: 0.4;
 }
 
+.canvas-agent-ask-nav button.canvas-agent-ask-skip {
+  background: transparent;
+  color: #a8a3a1;
+}
+
+.canvas-agent-ask-nav button.canvas-agent-ask-skip:hover {
+  background: #2a2928;
+  color: #e5e2e1;
+}
+
 .canvas-agent-ask.is-pager {
   padding: 16px;
   border-radius: 16px;
