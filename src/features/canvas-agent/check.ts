@@ -50,6 +50,7 @@ import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, formatFet
 import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
+import { latestActiveConversationError, shouldAutoExpireRunApproval } from './core/conversationUiState';
 import { AskCardView } from './ui/AskCardView';
 import { AskPager } from './ui/AskPager';
 import { citationsForApply, citationsInUserMessage, droppedConnectCount, imageModelAcceptsReferenceInput, readableReferencePrompt, REFERENCE_IMAGE_FALLBACK_MODEL, referenceCapsuleLabel, referenceConnectionOrder, mentionTitleToStore, referenceClampLabels, settleReferenceActions } from './core/referencePrompt';
@@ -166,6 +167,7 @@ import {
 } from './core/operatingModel';
 import { canvasAgentStagePrefix, canvasAgentStageSegment, inferAppliedPlaybookStage } from './core/stageLedger';
 import type { ActionProposal, CanvasSnapshot } from './types';
+import type { AgentStoredMessage, CanvasNodeSnapshot } from './types';
 
 const snapshot: CanvasSnapshot = {
   canvasId: 'canvas-check',
@@ -3615,6 +3617,35 @@ assert.match(askCardViewSource, /is-asking/);
 assert.match(askCardViewSource, /已跳过/);
 assert.match(askCardViewSource, /canvas-agent-ask-nav/);
 assert.match(askCardViewSource, /canvas-agent-ask-skip/);
+// 历史错误只允许最后一条消息复活，不能被旧 metadata.error 反向翻旧账。
+const staleErrorMessage = 'GPT-6.1 responses 请求失败：failed to pre-consume quota';
+const historicalErrorMessages: AgentStoredMessage[] = [
+  { id: 'u-error', role: 'user', content: 'continue', metadata: {}, created_at: 1 },
+  { id: 'a-error', role: 'assistant', content: '', metadata: { error: staleErrorMessage }, created_at: 2 },
+  { id: 'u-success', role: 'user', content: 'again', metadata: {}, created_at: 3 },
+  { id: 'a-success', role: 'assistant', content: 'done', metadata: {}, created_at: 4 },
+];
+assert.equal(latestActiveConversationError(historicalErrorMessages), '');
+const lastErrorMessages: AgentStoredMessage[] = [
+  ...historicalErrorMessages.slice(0, 2),
+  { id: 'u-new', role: 'user', content: 'retry', metadata: {}, created_at: 5 },
+  { id: 'a-new-error', role: 'assistant', content: '', metadata: { error: staleErrorMessage }, created_at: 6 },
+];
+assert.equal(latestActiveConversationError(lastErrorMessages), staleErrorMessage);
+assert.equal(latestActiveConversationError([
+  { id: 'u-only', role: 'user', content: 'new request', metadata: {}, created_at: 7 },
+]), '');
+const approvalNodes: CanvasNodeSnapshot[] = [
+  { id: 'gen-running', type: 'generator', running: true },
+  { id: 'gen-pending', type: 'generator' },
+];
+assert.equal(shouldAutoExpireRunApproval(approvalNodes, ['gen-deleted'], 'pending'), true);
+assert.equal(shouldAutoExpireRunApproval(approvalNodes, ['gen-running'], 'pending'), true);
+assert.equal(shouldAutoExpireRunApproval(approvalNodes, ['gen-pending'], 'pending'), false);
+assert.equal(shouldAutoExpireRunApproval(approvalNodes, ['gen-pending'], 'discarded'), true);
+assert.match(approvalPanelSource, /latestActiveConversationError\(data\.messages\)/);
+assert.match(approvalPanelSource, /shouldAutoExpireRunApproval/);
+assert.match(approvalPanelSource, /expireRunApproval/);
 const askPagerSource = readFileSync(new URL('./ui/AskPager.tsx', import.meta.url), 'utf8');
 assert.match(askPagerSource, /询问中…/);
 // 自己写：点一下先点亮再输入，单选时清掉其它选项

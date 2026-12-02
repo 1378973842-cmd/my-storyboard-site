@@ -91,6 +91,7 @@ import type { CanvasNodeSnapshot } from '../types';
 import { AskCardView } from './AskCardView';
 import { evaluateAutoWake } from '../core/autoWake';
 import { mediaRunState, mergeEffectedNodes } from '../core/effectLedger';
+import { latestActiveConversationError, nodeAlreadyRunForApproval, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
 import { EffectLabels, ThinkingFold } from './TurnLabels';
@@ -114,19 +115,24 @@ import './canvas-agent.css';
 const spring = { type: 'spring' as const, stiffness: 300, damping: 30 };
 const APPROVAL_WAITING_LABEL = ['等待', '确认'].join('');
 
-function nodeAlreadyRunForApproval(node: CanvasNodeSnapshot | undefined): boolean {
-  if (!node) return false;
-  return mediaRunState(node) === 'generated'
-    || String(node.runStatus || '') === 'running'
-    || Boolean(node.running);
-}
-
 function allNodesAlreadyRunForApproval(
   nodes: readonly CanvasNodeSnapshot[],
   nodeIds: readonly string[],
 ): boolean {
   if (!nodeIds.length) return false;
   return nodeIds.every((nodeId) => nodeAlreadyRunForApproval(nodes.find((node) => String(node.id || '') === nodeId)));
+}
+
+function approvalTargetIds(
+  card: AskCard,
+  proposal: ActionProposal | undefined,
+  resolve: (id: string) => string,
+): string[] {
+  const cardIds = (card.node_keys || []).map((id) => resolve(String(id || '')));
+  const actionIds = (proposal?.actions || []).flatMap((action) => (
+    action.type === 'execute_node_skill' ? [resolve(String(action.nodeId || ''))] : []
+  ));
+  return [...new Set([...cardIds, ...actionIds].filter(Boolean))];
 }
 
 function appliedStageOutcome(playbookId: string, current: ActionProposal) {
@@ -1005,6 +1011,7 @@ export function AgentFloatingPanel({
     const data = await loadAgentConversation(id);
     runScopeRef.current.clear();
     lastIdMapRef.current = {};
+    const liveNodes = getCanvasSnapshot().nodes;
     conversationIdRef.current = data.conversation.id;
     citedNodesRef.current = Array.isArray(data.citedNodes) ? data.citedNodes : [];
     effectedRef.current = Array.isArray(data.effectedNodes) ? data.effectedNodes : [];
@@ -1019,6 +1026,7 @@ export function AgentFloatingPanel({
     setTitle(data.conversation.title);
     const restoredAnswers: Record<string, AskAnswer> = {};
     const restoredHistory: ChatTurn[] = [];
+    const expiredProposalIds = new Set<string>();
     let askMessageId = '';
     data.messages.forEach((message) => {
       if (message.role === 'assistant' && message.metadata?.asks?.length) askMessageId = message.id;
@@ -1035,6 +1043,30 @@ export function AgentFloatingPanel({
         content: '',
         createdAt: message.created_at,
         ...(batch.length ? { askAnswers: batch } : { askAnswer: answer || undefined }),
+      });
+    });
+    // 历史审批卡：目标节点已删除、全部已运行，或提案已作废时，
+    // 在恢复阶段直接结算为「已过期」，不进入待审批 dock。
+    data.messages.forEach((message) => {
+      if (message.role !== 'assistant' || !Array.isArray(message.metadata?.asks)) return;
+      const proposal = message.metadata?.proposal;
+      message.metadata.asks.forEach((card) => {
+        if (card.mode !== 'approve_run_node') return;
+        const key = `${message.id}:${card.id}`;
+        if (restoredAnswers[key]) return;
+        const targetIds = approvalTargetIds(
+          card,
+          proposal,
+          (nodeId) => lastIdMapRef.current[nodeId] || nodeId,
+        );
+        if (!shouldAutoExpireRunApproval(liveNodes, targetIds, proposal?.status)) return;
+        restoredAnswers[key] = {
+          cardId: card.id,
+          mode: 'approve_run_node',
+          ...(card.question ? { question: card.question } : {}),
+          selected: ['已过期'],
+        };
+        if (proposal?.status === 'pending') expiredProposalIds.add(proposal.id);
       });
     });
     askHistoryRef.current = restoredHistory;
@@ -1058,7 +1090,15 @@ export function AgentFloatingPanel({
     replaceProposals(
       data.messages.flatMap((message) => {
         const proposal = message.metadata?.proposal;
-        return proposal ? [{ ...proposalOnReopen(proposal), messageId: message.id }] : [];
+        if (!proposal) return [];
+        const reopened = proposalOnReopen(proposal);
+        return [{
+          ...reopened,
+          ...(expiredProposalIds.has(proposal.id) && reopened.status === 'pending'
+            ? { status: 'expired' as const }
+            : {}),
+          messageId: message.id,
+        }];
       }),
     );
     const lastUsage = [...data.messages].reverse().find((message) => message.role === 'assistant' && message.metadata?.contextUsage)?.metadata?.contextUsage;
@@ -1076,11 +1116,8 @@ export function AgentFloatingPanel({
         Array.isArray(message.metadata?.toolLogs) ? message.metadata.toolLogs : [],
       ),
     );
-    const latestError = [...data.messages]
-      .reverse()
-      .map((message) => String(message.metadata?.error || ''))
-      .find(Boolean);
-    setError(latestError || '');
+    const latestError = latestActiveConversationError(data.messages);
+    setError(latestError);
     setNotice('');
     setMenu('');
     hydratedConversationRef.current = data.conversation.id;
@@ -1362,6 +1399,26 @@ export function AgentFloatingPanel({
     setJobNoticeHidden(true);
     setNotice('检测到节点已在画布手动运行，旧审批卡已自动关闭。');
   }, [discardProposal]);
+
+  const expireRunApproval = useCallback((messageId: string, card: AskCard, proposal?: ActionProposal) => {
+    const key = `${messageId}:${card.id}`;
+    askedRef.current.add(key);
+    manualRunSettledRef.current.add(key);
+    setAskAnswers((current) => ({
+      ...current,
+      [key]: {
+        cardId: card.id,
+        mode: 'approve_run_node',
+        ...(card.question ? { question: card.question } : {}),
+        selected: ['已过期'],
+      },
+    }));
+    if (proposal?.status === 'pending') {
+      updateProposal(proposal.id, { status: 'expired' });
+    }
+    setActiveJob((current) => (current && current.status === 'waiting_approval' ? null : current));
+    setJobNoticeHidden(true);
+  }, [updateProposal]);
 
   /**
    * 本地重做提案自己的审批卡。批准后走和聊天审批卡同一条一次性放行：
@@ -1753,7 +1810,6 @@ export function AgentFloatingPanel({
             .filter(Boolean);
           const proposal = proposalsRef.current.find((item) => (
             item.messageId === message.id
-            && item.status === 'pending'
             && item.actions.some((action) => (
               action.type === 'execute_node_skill'
               && (!cardIds.length
@@ -1761,18 +1817,22 @@ export function AgentFloatingPanel({
                 || cardIds.includes(lastIdMapRef.current[String(action.nodeId || '')] || ''))
             ))
           ));
-          const proposalIds = (proposal?.actions || [])
-            .filter((action) => action.type === 'execute_node_skill')
-            .map((action) => lastIdMapRef.current[String(action.nodeId || '')] || String(action.nodeId || ''))
-            .filter(Boolean);
-          const targetIds = [...new Set([...cardIds, ...proposalIds])];
+          const targetIds = approvalTargetIds(
+            card,
+            proposal,
+            (nodeId) => lastIdMapRef.current[nodeId] || nodeId,
+          );
+          if (shouldAutoExpireRunApproval(nodes, targetIds, proposal?.status)) {
+            expireRunApproval(message.id, card, proposal);
+            continue;
+          }
           if (!allNodesAlreadyRunForApproval(nodes, targetIds)) continue;
           settleManualRunApproval(message.id, card, proposal);
         }
       }
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [askAnswers, messages, settleManualRunApproval, streaming]);
+  }, [askAnswers, expireRunApproval, messages, settleManualRunApproval, streaming]);
 
   const submitAsk = useCallback((messageId: string, answer: AskAnswer) => {
     const key = `${messageId}:${answer.cardId}`;
