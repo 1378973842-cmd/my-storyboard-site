@@ -54,7 +54,7 @@ function UserAvatar({
   return (
     <span
       className={cn(
-        'inline-flex shrink-0 items-center justify-center rounded-full bg-[#2a5f66] font-semibold tracking-wide text-[#e5e2e1]',
+        'inline-flex shrink-0 items-center justify-center rounded-full bg-gradient-to-b from-[#2d2924] to-[#1e1b18] font-semibold tracking-wide text-[#f3cfa0] ring-1 ring-inset ring-[#ffb866]/25',
         dim,
       )}
       aria-hidden

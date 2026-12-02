@@ -578,17 +578,24 @@ html[data-theme="light"] body {
   }
 
   .cover-hero-bg {
-    /* 工作空间同色底 + 极淡点阵，让毛玻璃有可模糊的层次 */
+    /* 工作空间同色底 + 顶部极淡琥珀氛围光 + 极淡点阵 */
     background-color: #0e0e0e;
-    background-image: radial-gradient(rgba(255, 255, 255, 0.045) 0.65px, transparent 0.65px);
-    background-size: 16px 16px;
-    background-position: 0 0;
+    background-image:
+      radial-gradient(ellipse 60% 36% at 50% 0%, rgba(255, 184, 102, 0.075), transparent 72%),
+      radial-gradient(rgba(255, 255, 255, 0.045) 0.65px, transparent 0.65px);
+    background-size: auto, 16px 16px;
+    background-position: center top, 0 0;
+    background-repeat: no-repeat, repeat;
   }
 
   html[data-theme="dark"] [data-cover-page] .cover-hero-bg {
     background-color: #0e0e0e;
-    background-image: radial-gradient(rgba(255, 255, 255, 0.045) 0.65px, transparent 0.65px);
-    background-size: 16px 16px;
+    background-image:
+      radial-gradient(ellipse 60% 36% at 50% 0%, rgba(255, 184, 102, 0.075), transparent 72%),
+      radial-gradient(rgba(255, 255, 255, 0.045) 0.65px, transparent 0.65px);
+    background-size: auto, 16px 16px;
+    background-position: center top, 0 0;
+    background-repeat: no-repeat, repeat;
   }
 
   .cover-hero-media {
@@ -1551,9 +1558,30 @@ html[data-theme="light"] body {
   /* TapNow-style cover workspace */
   .cover-home-main {
     justify-content: flex-start;
-    /* 图1（输入+项目卡）整体略下移 */
-    padding-top: clamp(7.25rem, 18vh, 9.5rem);
+    /* 首屏标题 + 指令框 + 最近项目 + 精选推荐的整体呼吸位 */
+    padding-top: clamp(4.75rem, 11vh, 6.5rem);
     padding-bottom: 1.5rem;
+  }
+
+  .cover-home-title {
+    margin: 0 0 1.35rem;
+    font-family: var(--font-headline);
+    font-size: clamp(1.55rem, 2.6vw, 2.05rem);
+    font-weight: 500;
+    letter-spacing: -0.025em;
+    line-height: 1.2;
+    text-align: center;
+    color: transparent;
+    background: linear-gradient(180deg, #fbf5e9 0%, #d8c3a4 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  html[data-theme="light"] .cover-home-title {
+    background: linear-gradient(180deg, #2a2520 0%, #6b5842 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
   }
 
   .cover-home-prompt-shell {
@@ -1563,17 +1591,25 @@ html[data-theme="light"] body {
     gap: 0.85rem;
     min-height: 7.25rem;
     border-radius: 1.85rem;
-    /* 半透 + 毛玻璃，压住点阵底以区分层级 */
-    background: rgba(255, 255, 255, 0.045);
+    /* 与画布 gen-dock 同源的黑曜石毛玻璃 */
+    background: rgba(24, 24, 28, 0.78);
     backdrop-filter: blur(32px) saturate(165%);
     -webkit-backdrop-filter: blur(32px) saturate(165%);
     padding: 1.2rem 1.25rem;
     box-shadow:
-      0 28px 64px -36px rgba(0, 0, 0, 0.55),
-      inset 0 1px 0 rgba(255, 255, 255, 0.16),
-      inset 0 -1px 0 rgba(0, 0, 0, 0.22);
-    outline: 0.5px solid rgba(255, 255, 255, 0.16);
+      inset 0 1px 0 rgba(255, 255, 255, 0.07),
+      0 28px 64px -28px rgba(0, 0, 0, 0.72);
+    outline: 1px solid rgba(255, 255, 255, 0.10);
     outline-offset: -0.5px;
+    transition: outline-color 0.18s ease, box-shadow 0.18s ease;
+  }
+
+  .cover-home-prompt-shell:focus-within {
+    outline-color: rgba(255, 184, 102, 0.38);
+    box-shadow:
+      0 0 0 4px rgba(255, 184, 102, 0.08),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08),
+      0 28px 64px -28px rgba(0, 0, 0, 0.76);
   }
 
   .cover-home-prompt-input {
@@ -1653,10 +1689,10 @@ html[data-theme="light"] body {
     outline: 0.5px solid rgba(255, 255, 255, 0.14);
     outline-offset: -0.5px;
     transition:
-      transform 0.18s ease-out,
-      background 0.18s ease-out,
-      box-shadow 0.18s ease-out,
-      outline-color 0.18s ease-out;
+      transform 0.18s cubic-bezier(0.22, 1, 0.36, 1),
+      background 0.18s cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 0.18s cubic-bezier(0.22, 1, 0.36, 1),
+      outline-color 0.18s cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   @media (min-width: 768px) {
@@ -1669,9 +1705,10 @@ html[data-theme="light"] body {
   .cover-home-project-card:hover {
     transform: translateY(-2px);
     background: rgba(255, 255, 255, 0.065);
-    outline-color: rgba(255, 255, 255, 0.2);
+    outline-color: rgba(255, 184, 102, 0.26);
     box-shadow:
       0 26px 52px -28px rgba(0, 0, 0, 0.55),
+      0 0 0 1px rgba(255, 184, 102, 0.05),
       inset 0 1px 0 rgba(255, 255, 255, 0.18),
       inset 0 -1px 0 rgba(0, 0, 0, 0.2);
   }
@@ -1753,6 +1790,14 @@ html[data-theme="light"] body {
     justify-content: center;
     font-size: 1.35rem;
     color: rgba(229, 226, 225, 0.45);
+    background-color: #141416;
+    background-image:
+      radial-gradient(ellipse at 50% 0%, rgba(255, 184, 102, 0.06), transparent 68%),
+      radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.055) 1px, transparent 0),
+      linear-gradient(180deg, #1b1b1e 0%, #141416 100%);
+    background-size: auto, 14px 14px, auto;
+    background-position: center top, 0 0, 0 0;
+    background-repeat: no-repeat, repeat, no-repeat;
   }
 
   .cover-home-project-skeleton {
@@ -1802,9 +1847,18 @@ html[data-theme="light"] body {
     overflow: hidden;
     border-radius: 1.25rem 1.25rem 0.65rem 0.65rem;
     background: rgba(28, 27, 27, 0.7);
-    outline: 0.5px solid rgba(69, 70, 77, 0.22);
-    outline-offset: -0.5px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
     box-shadow: 0 22px 48px -24px rgba(0, 0, 0, 0.58);
+    transition:
+      border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .cover-home-carousel-card:hover {
+    border-color: rgba(255, 184, 102, 0.28);
+    box-shadow:
+      0 26px 56px -24px rgba(0, 0, 0, 0.62),
+      0 0 0 1px rgba(255, 184, 102, 0.06);
   }
 
   .cover-home-carousel-card img {

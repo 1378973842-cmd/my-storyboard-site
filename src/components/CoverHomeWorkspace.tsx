@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { motion } from 'motion/react';
-import { ArrowRight, ArrowUp, Loader2, Plus } from 'lucide-react';
+import { ArrowRight, ArrowUp, LayoutGrid, Loader2, Plus } from 'lucide-react';
 import { useShellNavigation } from '../shell/ShellNavigation';
 import { useAuthStore } from '../stores/authStore';
 import { useStore } from '../store/useStore';
@@ -120,6 +120,7 @@ export function CoverHomeWorkspace() {
   return (
     <div className="relative z-10 flex min-h-[100dvh] w-full flex-col">
       <div className="cover-home-main mx-auto flex w-full max-w-[980px] flex-1 flex-col px-6 md:px-10">
+        <h1 className="cover-home-title font-headline">把脑海里的画面，直接拍成电影</h1>
         <motion.div
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
@@ -196,7 +197,7 @@ export function CoverHomeWorkspace() {
                         {item.preview_url ? (
                           <img src={item.preview_url} alt="" className="h-full w-full object-cover" />
                         ) : (
-                          <span>{item.icon || '🧩'}</span>
+                          <LayoutGrid className="h-5 w-5 text-[#e5e2e1]/35" strokeWidth={1.4} aria-hidden />
                         )}
                       </div>
                       <span className="cover-home-project-copy">
