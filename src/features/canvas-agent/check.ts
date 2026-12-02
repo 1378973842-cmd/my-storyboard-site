@@ -6485,6 +6485,31 @@ assert.equal(canonicalModelResult.createdNodes[0].resolution, '720p');
 assert.equal(canonicalModelResult.createdNodes[0].ratio, '16:9');
 assert.equal(canonicalModelResult.createdNodes[0].duration, 15);
 
+// ---- 运行态硬锁：生成中的节点禁止 update_node_config ----
+const runningNode = { id: 'running-node', type: 'generator', runStatus: 'running', prompt: '原始提示词' };
+let runningPatchCalled = false;
+const runningUpdateResult = await executeLiveTool({
+  id: 'running-update',
+  type: 'function',
+  function: {
+    name: 'update_node_params',
+    arguments: JSON.stringify({ updates: [{ nodeId: 'running-node', patch: { prompt: '中途修改' } }] }),
+  },
+}, {
+  ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+  readCanvasDoc: () => ({ nodes: [runningNode], connections: [] }),
+  patchCanvas: () => {
+    runningPatchCalled = true;
+    return { updated_at: Date.now(), nodes: [], connections: [] };
+  },
+} as never);
+const runningUpdatePayload = JSON.parse(runningUpdateResult.content);
+assert.equal(runningUpdatePayload.ok, false);
+assert.match(String(runningUpdatePayload.error || ''), /该节点正在生成中/);
+assert.match(String(runningUpdatePayload.error || ''), /禁止在中途修改配置/);
+assert.equal(runningNode.prompt, '原始提示词');
+assert.equal(runningPatchCalled, false);
+
 // ---- 节点级原子 Patch：并发用户改动不能被整板旧数组覆盖 ----
 const patchRoot = mkdtempSync(path.join(tmpdir(), 'canvas-patch-'));
 try {

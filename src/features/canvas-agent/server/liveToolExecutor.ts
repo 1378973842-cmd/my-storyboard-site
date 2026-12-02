@@ -13,6 +13,7 @@ import type { AgentPlaybook } from '../tools/skillRegistry.js';
 import type { LiveToolCall, LiveToolOutcome } from './liveReactEngine.js';
 import { executeInspectionTool, validateSaveAssetNode } from './mediaInspector.js';
 import { upsertAgentMemory, deleteAgentMemory } from './agentMemoryStore.js';
+import { listAgentJobs } from './agentJobStore.js';
 import {
   completeTaskStep,
   ensureTask,
@@ -356,9 +357,31 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
   const { nodes, connections } = readCanvasDoc(ctx);
   const updated: Array<Record<string, unknown>> = [];
   const ops: CanvasPatchOp[] = [];
+  const executingNodeIds = new Set<string>();
+  if (ctx.db) {
+    try {
+      for (const job of listAgentJobs(ctx.db, ctx.userId, { conversationId: ctx.conversationId, activeOnly: true })) {
+        if (job.status !== 'executing') continue;
+        job.watching_node_ids.forEach((id) => executingNodeIds.add(String(id || '')));
+      }
+    } catch {
+      /* 老库未建 job 表时只依赖节点运行态字段 */
+    }
+  }
   for (const raw of objectArgs(args, 'updates')) {
     const target = nodes.find((node) => String(node.id || '') === (ctx.turnIdMap[String(raw.nodeId || '')] || String(raw.nodeId || '')));
     if (!target) throw new Error(`节点不存在：${String(raw.nodeId || '')}`);
+    const targetId = String(target.id || '');
+    const runStatus = String(target.runStatus || '').toLowerCase();
+    if (['pending', 'running', 'queued'].includes(runStatus) || executingNodeIds.has(targetId)) {
+      return {
+        content: JSON.stringify({
+          ok: false,
+          status: 'error',
+          error: `该节点正在生成中（状态：${runStatus || 'executing'}），禁止在中途修改配置；请等待生成完成，或先推进其他分支。`,
+        }),
+      };
+    }
     const patch = { ...((raw.patch && typeof raw.patch === 'object' ? raw.patch : {}) as Record<string, unknown>) };
     if (String(patch.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
     for (const immutable of ['url', 'imageUrl', 'videoUrl', 'mediaUrl', 'resultUrl', 'generatedOutputs', 'history']) {
