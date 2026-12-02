@@ -727,11 +727,20 @@ function streamText(
   res: Response,
   text: string,
 ): void {
-  if (!text.trim()) return;
-  (res.locals as Record<string, unknown>).__agentTextStreamed = true;
-  (res.locals as Record<string, unknown>).__agentVisibleText =
-    `${String((res.locals as Record<string, unknown>).__agentVisibleText || '')}${text}`;
-  const chunks = text.match(/.{1,18}/gs) || [];
+  const next = text.trim();
+  if (!next) return;
+  const locals = res.locals as Record<string, unknown>;
+  const existing = String(locals.__agentVisibleText || '').trim();
+  if (existing && (existing === next || existing.includes(next))) return;
+  let visible = text;
+  if (existing && next.startsWith(existing)) {
+    const suffix = next.slice(existing.length);
+    if (!suffix) return;
+    visible = suffix;
+  }
+  locals.__agentTextStreamed = true;
+  locals.__agentVisibleText = `${String(locals.__agentVisibleText || '')}${visible}`;
+  const chunks = visible.match(/.{1,18}/gs) || [];
   chunks.forEach((chunk) => sendEvent(res, { type: 'delta', text: chunk }));
 }
 
@@ -6434,24 +6443,11 @@ export function registerCanvasAgentRoutes(
           missing: '对手、场景、画幅、时长',
         }, []);
       }
-      // 所有退出路径的兜底：流式正文已经覆盖的部分不重推，只补新增提示。
-      const streamedVisible = String((res.locals as Record<string, unknown>).__agentVisibleText || liveStreamedText)
-        .replace(/^\n+/, '')
-        .trimEnd();
-      const finalVisible = persistedText.trim();
-      if (!(res.locals as Record<string, unknown>).__agentTextStreamed) {
-        if (!finalVisible) {
-          persistedText = '这一轮没有生成正文；请查看工具明细，或继续下一步。';
-        }
-        streamText(res, persistedText);
-      } else if (streamedVisible && finalVisible
-        && streamedVisible !== finalVisible
-        && !streamedVisible.includes(finalVisible)) {
-        const suffix = finalVisible.startsWith(streamedVisible)
-          ? finalVisible.slice(streamedVisible.length)
-          : finalVisible;
-        if (suffix.trim()) streamText(res, suffix);
+      // 所有退出路径的兜底：streamText 内部统一去重，这里只负责空正文提示。
+      if (!persistedText.trim() && !(res.locals as Record<string, unknown>).__agentTextStreamed) {
+        persistedText = '这一轮没有生成正文；请查看工具明细，或继续下一步。';
       }
+      streamText(res, persistedText);
       if (db && conversation) {
         if (persistedProposal?.actions.some((action) => action.type === 'execute_node_skill')) {
           discardPendingRunProposals(db, req.authUser?.id || '', conversation.id);

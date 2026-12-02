@@ -3069,6 +3069,25 @@ jsonFilter.push('{"actions":');
 jsonFilter.push('[{"type":"create_node"}]}');
 jsonFilter.flush();
 assert.equal(jsonText.join(''), '');
+const nestedJsonText: string[] = [];
+const nestedJsonFilter = createStreamTextFilter({
+  onThinking: () => {},
+  onText: (text) => nestedJsonText.push(text),
+});
+nestedJsonFilter.push('{"actions":[{"type":"create_node"}');
+nestedJsonFilter.push(']}');
+nestedJsonFilter.flush();
+assert.equal(nestedJsonText.join(''), '');
+const fencedJsonText: string[] = [];
+const fencedJsonFilter = createStreamTextFilter({
+  onThinking: () => {},
+  onText: (text) => fencedJsonText.push(text),
+});
+for (const chunk of ['``', '`json\n{"actions":[]}\n```', '正常回复']) {
+  fencedJsonFilter.push(chunk);
+}
+fencedJsonFilter.flush();
+assert.equal(fencedJsonText.join(''), '正常回复');
 assert.deepEqual(searchMemoryHits([], '银发'), []);
 const memoryHits = searchMemoryHits([
   { kind: 'fact', key: '主角', value: '银发少年 红色披风' },

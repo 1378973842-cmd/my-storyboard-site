@@ -61,6 +61,7 @@ export function createStreamTextFilter(options: StreamTextFilterOptions): {
     const lead = buffer.match(/^\s*/)?.[0] || '';
     const rest = buffer.slice(lead.length);
     if (!rest) return false;
+    if (rest.length < 7 && '```json'.startsWith(rest.toLowerCase())) return false;
     if (/^```json\b/i.test(rest)) {
       const close = rest.indexOf('```', 7);
       if (close < 0) return false;
@@ -84,13 +85,12 @@ export function createStreamTextFilter(options: StreamTextFilterOptions): {
         startState = 'json';
         return false;
       }
-      if (/[}\]]\s*$/.test(rest)) {
-        emitText(buffer);
-        buffer = '';
-        startState = 'text';
-        return true;
-      }
-      return false;
+      // 嵌套 JSON 的第一片可能刚好以 } / ] 结尾；在安全上限前继续等待闭合。
+      if (rest.length < 16000) return false;
+      emitText(buffer);
+      buffer = '';
+      startState = 'text';
+      return true;
     }
     emitText(lead);
     buffer = rest;
@@ -169,9 +169,9 @@ export function createStreamTextFilter(options: StreamTextFilterOptions): {
     },
     flush() {
       if (startState === 'pending' && buffer) {
-        emitText(buffer);
+        if (!isJsonEnvelope(buffer)) emitText(buffer);
         buffer = '';
-        startState = 'text';
+        startState = 'json';
       } else if (startState === 'text') {
         if (mode === 'think') emitThinking(buffer);
         else if (mode === 'text') emitText(buffer);
