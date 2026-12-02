@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdirSync, readFileSync, existsSync, statSync, writeFileSync, readdirSync, unlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, existsSync, statSync, writeFileSync, readdirSync, unlinkSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
 import { skillAssistant } from '../core/skillAssistant.js';
@@ -105,10 +106,43 @@ type VideoFrameOptions = {
   mode?: 'grid';
 };
 
-function videoNodeUrl(node: NodeLike | undefined): string {
+const VIDEO_URL_KEYS = ['url', 'videoUrl', 'video_url', 'resultUrl', 'result_url', 'mediaUrl', 'media_url', 'src'];
+const VIDEO_COLLECTION_KEYS = ['generatedOutputs', 'previewRoundUrls', 'history'];
+
+function isVideoLikeUrl(url: string): boolean {
+  return /\.(?:mp4|webm|mov|m4v)(?:$|[?#])/i.test(url) || /\/video\//i.test(url);
+}
+
+function collectVideoUrls(value: unknown, depth: number, out: string[], seen: WeakSet<object>): void {
+  if (depth > 6 || value == null) return;
+  if (typeof value === 'string') {
+    const url = value.trim();
+    if (url && !url.startsWith('blob:') && !url.startsWith('data:')) out.push(url);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = value.length - 1; i >= 0; i -= 1) collectVideoUrls(value[i], depth + 1, out, seen);
+    return;
+  }
+  if (typeof value !== 'object') return;
+  if (seen.has(value as object)) return;
+  seen.add(value as object);
+  const record = value as Record<string, unknown>;
+  for (const key of VIDEO_URL_KEYS) {
+    if (record[key] != null) collectVideoUrls(record[key], depth + 1, out, seen);
+  }
+  for (const key of VIDEO_COLLECTION_KEYS) {
+    if (record[key] != null) collectVideoUrls(record[key], depth + 1, out, seen);
+  }
+}
+
+/** 视频产物可能只在 generatedOutputs / previewRoundUrls / history 里，且元素可能是对象。 */
+export function videoNodeUrl(node: NodeLike | undefined): string {
   if (!node) return '';
-  const generated = Array.isArray(node.generatedOutputs) ? String(node.generatedOutputs[0] || '').trim() : '';
-  return String(node.url || node.videoUrl || node.mediaUrl || generated || '').trim();
+  const urls: string[] = [];
+  collectVideoUrls(node, 0, urls, new WeakSet<object>());
+  const unique = [...new Set(urls)];
+  return unique.find(isVideoLikeUrl) || unique[0] || '';
 }
 
 function agentFramesDir(visionRoot: string): string {
@@ -144,22 +178,55 @@ async function writeContactSheets(framePaths: string[], outDir: string): Promise
   return sheets;
 }
 
+async function downloadRemoteVideo(url: string): Promise<{ path: string; cleanup: () => void }> {
+  const dir = mkdtempSync(join(tmpdir(), 'canvas-agent-video-'));
+  const ext = /\.(mp4|webm|mov|m4v)(?:[?#]|$)/i.exec(url)?.[1]?.toLowerCase() || 'mp4';
+  const target = join(dir, `input.${ext}`);
+  const cleanup = () => {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  };
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (!buffer.length) throw new Error('远程视频为空');
+    writeFileSync(target, buffer);
+    return { path: target, cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
 export async function extractVideoFramesForVision(
   visionRoot: string,
   canvasNodes: NodeLike[],
   options: VideoFrameOptions = {},
 ): Promise<VideoFrameResult> {
   const videos = canvasNodes.filter((n) => String(n.type || '') === 'video');
-  const latest = videos.reverse().find((n) => /\.(mp4|webm|mov)(?:$|\?)/i.test(videoNodeUrl(n)));
+  const videoCandidates = videos.reverse().filter((n) => Boolean(videoNodeUrl(n)));
+  const latest = videoCandidates.find((n) => isVideoLikeUrl(videoNodeUrl(n))) || videoCandidates[0];
   if (!latest) {
-    return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: '当前画布没有可读取的视频节点（需要 /uploads 下的 mp4/webm/mov）。' };
+    return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: '当前画布没有可读取的视频节点（需要真实 mp4/webm/mov 产物）。' };
   }
-  const file = resolveLocalMediaPath(videoNodeUrl(latest), visionRoot);
+  const rawUrl = videoNodeUrl(latest);
+  let file = resolveLocalMediaPath(rawUrl, visionRoot);
+  let cleanupRemote = () => {};
+  if (!file && /^https?:\/\//i.test(rawUrl)) {
+    try {
+      const remote = await downloadRemoteVideo(rawUrl);
+      file = remote.path;
+      cleanupRemote = remote.cleanup;
+    } catch (error) {
+      return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: `远程视频下载失败：${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
   if (!file) {
-    return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: `找不到本地视频文件：${videoNodeUrl(latest)}` };
+    return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: `找不到本地视频文件：${rawUrl}` };
   }
   let outDir = '';
   try { outDir = agentFramesDir(visionRoot); } catch (error) {
+    cleanupRemote();
     return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: `无法创建抽帧目录：${error instanceof Error ? error.message : String(error)}` };
   }
   const duration = Number(latest.duration) > 0 ? Number(latest.duration) : 10;
@@ -234,6 +301,7 @@ export async function extractVideoFramesForVision(
     }
   }
   if (!extracted.length) {
+    cleanupRemote();
     return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode, error: firstError || 'ffmpeg 未生成任何帧。' };
   }
   const framePaths = extracted.map((item) => item.path);
@@ -257,7 +325,7 @@ export async function extractVideoFramesForVision(
       }
     }
   }
-  return {
+  const result = {
     frames,
     frameTimestamps: extracted.map((item) => `${item.time.toFixed(2)}s`),
     frameCount: extracted.length,
@@ -265,6 +333,8 @@ export async function extractVideoFramesForVision(
     mode,
     ...(firstError ? { error: firstError } : {}),
   };
+  cleanupRemote();
+  return result;
 }
 
 function findImageUrl(value: unknown, depth = 0): string {
@@ -598,11 +668,16 @@ export async function executeInspectionTool(
     ? args.nodeIds.map((item) => idOf(item)).filter(Boolean).slice(0, 6)
     : selectedKey ? [selectedKey] : [];
   const selected = nodeIds.length ? canvasNodes.filter((n) => nodeIds.includes(String(n.id || ''))) : canvasNodes;
-  const summary = selected.map((n) => ({
-    id: n.id, type: n.type, title: n.title, model: n.model, duration: n.duration,
-    ratio: n.ratio, resolution: n.resolution, prompt: n.prompt, runStatus: n.runStatus,
-    agentLastError: n.agentLastError, url: sanitizeToolUrl(n.url), agentParamClamped: n.agentParamClamped,
-  }));
+  const summary = selected.map((n) => {
+    const summaryUrl = n.type === 'video'
+      ? videoNodeUrl(n)
+      : (String(n.url || '') || resolveNodeImageForVision(n));
+    return {
+      id: n.id, type: n.type, title: n.title, model: n.model, duration: n.duration,
+      ratio: n.ratio, resolution: n.resolution, prompt: n.prompt, runStatus: n.runStatus,
+      agentLastError: n.agentLastError, url: sanitizeToolUrl(summaryUrl), agentParamClamped: n.agentParamClamped,
+    };
+  });
   if (call.function.name === 'view_image') {
     const crop = validateImageCrop(args.crop);
     const imageMeta: Array<Record<string, unknown>> = [];
@@ -710,7 +785,7 @@ export async function executeInspectionTool(
         lifecycle: n.deprecated ? 'discarded' : n.agentLastError || n.runStatus === 'failed' ? 'discarded' : 'created',
         deprecated: n.deprecated === true,
         supersededBy: String(n.supersededBy || ''),
-        url: sanitizeToolUrl(n.url),
+        url: sanitizeToolUrl(n.type === 'video' ? videoNodeUrl(n) : n.url),
       }));
     return JSON.stringify({ results });
   }

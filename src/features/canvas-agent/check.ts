@@ -6281,6 +6281,41 @@ try {
     [],
     videoRoot,
   ));
+  const callVideoOn = async (nodes: Array<Record<string, unknown>>, name: string, args: Record<string, unknown>) => JSON.parse(await executeInspectionTool(
+    { function: { name, arguments: JSON.stringify(args) } },
+    nodes,
+    [],
+    videoRoot,
+  ));
+  const generatedOnlyVideo = {
+    id: 'video-generated-only',
+    type: 'video',
+    title: 'video-generated-only',
+    duration: 1,
+    runStatus: 'done',
+    generatedOutputs: [{ url: '/uploads/test.mp4', kind: 'video' }],
+  };
+  const generatedDetail = await callVideoOn([generatedOnlyVideo], 'get_node_details', { nodeIds: ['video-generated-only'] });
+  assert.equal(generatedDetail.nodes[0].url, '/uploads/test.mp4');
+  const generatedFrames = await callVideoOn([generatedOnlyVideo], 'view_video', { nodeIds: ['video-generated-only'], atSec: [0.2] });
+  assert.equal(generatedFrames.mode, 'at_sec');
+  assert.equal(generatedFrames.frames.length, 1);
+  assert.ok(resolveLocalMediaPath(generatedFrames.frames[0], videoRoot));
+
+  const historyOnlyVideo = {
+    id: 'video-history-only',
+    type: 'video',
+    title: 'video-history-only',
+    duration: 1,
+    runStatus: 'done',
+    history: [{ url: '/uploads/test.mp4', prompt: 'history video' }],
+  };
+  const historyDetail = await callVideoOn([historyOnlyVideo], 'get_node_details', { nodeIds: ['video-history-only'] });
+  assert.equal(historyDetail.nodes[0].url, '/uploads/test.mp4');
+  const historyFrames = await callVideoOn([historyOnlyVideo], 'view_video', { nodeIds: ['video-history-only'], atSec: [0.2] });
+  assert.equal(historyFrames.mode, 'at_sec');
+  assert.equal(historyFrames.frames.length, 1);
+  assert.ok(resolveLocalMediaPath(historyFrames.frames[0], videoRoot));
   const atResult = await callVideo('view_video', { nodeIds: ['video-test'], atSec: [0.2, 0.7] });
   assert.equal(atResult.mode, 'at_sec');
   assert.equal(atResult.frameCount, 2);
