@@ -476,6 +476,29 @@ export async function postTextLlm(
   return fetch(url, requestInit);
 }
 
+/** APIMart /v1/responses：GPT-6.1 系列带 function tools 时唯一可用的原生工具通道。 */
+export async function postApimartResponses(
+  apiBase: string,
+  apiKey: string,
+  body: Record<string, unknown>,
+  init?: RequestInit
+): Promise<Response> {
+  const url = responsesApiUrl(apiBase);
+  const requestInit: RequestInit = {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      Authorization: `Bearer ${apiKey}`,
+      ...(init?.headers as Record<string, string> | undefined),
+    },
+    body: JSON.stringify(body),
+    signal: init?.signal,
+  };
+  if (isApimartHost(url)) return fetchApimartWithDnsFix(url, requestInit);
+  return fetch(url, requestInit);
+}
+
 export function textLlmConfigError(model?: string): string {
   const parsed = parseTextLlmModel(String(model || ''));
   if (parsed.provider === 'apimart') {

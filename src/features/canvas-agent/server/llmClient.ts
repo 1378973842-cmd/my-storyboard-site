@@ -1,6 +1,6 @@
 
 import { allCanvasAITools } from '../tools/skillRegistry.js';
-import { augmentChatCompletionsBody, isAnthropicTextModel, normalizeTextLlmModel, parseTextLlmResponseBody, postTextLlm, resolveTextLlmEnv, textLlmConfigError } from '../../../services/canvasTextLlmBridge.js';
+import { augmentChatCompletionsBody, isAnthropicTextModel, isApimartTextModel, normalizeTextLlmModel, parseTextLlmResponseBody, postApimartResponses, postTextLlm, resolveTextLlmEnv, textLlmConfigError } from '../../../services/canvasTextLlmBridge.js';
 export type ToolCall = {
   id: string;
   type: 'function';
@@ -186,10 +186,196 @@ export function toolEnumsIssue(call: ToolCall): string {
   return '';
 }
 
+function isGpt61Model(model: string): boolean {
+  return /^gpt-6\.1(?:$|[-_.:/])/i.test(String(model || '').trim().toLowerCase().replace(/^apimart:/, ''));
+}
+
+/** GPT-6.1 在 chat/completions 带 tools 会被上游拒绝；只有 /v1/responses 支持原生工具。 */
+export function shouldUseResponsesApiForTools(model: string, tools: boolean): boolean {
+  return tools && isApimartTextModel(model) && isGpt61Model(normalizeTextLlmModel(model));
+}
+
+function responsesMessageText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map((part) => {
+    const row = (part || {}) as Record<string, unknown>;
+    return typeof row.text === 'string' ? row.text : '';
+  }).filter(Boolean).join('\n');
+}
+
+function responsesContent(content: unknown): Array<Record<string, unknown>> {
+  if (typeof content === 'string') return content.trim() ? [{ type: 'input_text', text: content }] : [];
+  if (!Array.isArray(content)) return [];
+  const out: Array<Record<string, unknown>> = [];
+  for (const part of content) {
+    if (typeof part === 'string') {
+      if (part.trim()) out.push({ type: 'input_text', text: part });
+      continue;
+    }
+    const row = (part || {}) as Record<string, unknown>;
+    if (row.type === 'text' && typeof row.text === 'string' && row.text.trim()) {
+      out.push({ type: 'input_text', text: row.text });
+      continue;
+    }
+    const imageUrl = row.type === 'image_url' && row.image_url && typeof row.image_url === 'object'
+      ? String((row.image_url as { url?: unknown }).url || '').trim()
+      : '';
+    if (imageUrl) out.push({ type: 'input_image', image_url: imageUrl });
+  }
+  return out;
+}
+
+function buildResponsesInput(messages: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  const input: Array<Record<string, unknown>> = [];
+  for (const message of messages) {
+    const role = String(message.role || 'user');
+    if (role === 'tool') {
+      const callId = String(message.tool_call_id || '');
+      if (callId) input.push({
+        type: 'function_call_output',
+        call_id: callId,
+        output: responsesMessageText(message.content),
+      });
+      continue;
+    }
+    if (role === 'assistant') {
+      const text = responsesMessageText(message.content);
+      if (text.trim()) input.push({ role: 'assistant', content: [{ type: 'input_text', text }] });
+      const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls as Array<Record<string, unknown>> : [];
+      for (const rawCall of toolCalls) {
+        const call = rawCall as {
+          id?: unknown;
+          call_id?: unknown;
+          function?: { name?: unknown; arguments?: unknown };
+        };
+        const callId = String(call.call_id || call.id || '').trim();
+        const name = String(call.function?.name || '').trim();
+        if (!callId || !name) continue;
+        input.push({
+          type: 'function_call',
+          call_id: callId,
+          name,
+          arguments: typeof call.function?.arguments === 'string'
+            ? call.function.arguments
+            : JSON.stringify(call.function?.arguments || {}),
+        });
+      }
+      continue;
+    }
+    const content = responsesContent(message.content);
+    if (content.length) input.push({ role, content });
+  }
+  return input;
+}
+
+export function buildResponsesToolRequest(
+  model: string,
+  messages: Array<Record<string, unknown>>,
+  tools: typeof allCanvasAITools,
+  forceAsk = false,
+): Record<string, unknown> {
+  return {
+    model: normalizeTextLlmModel(model),
+    input: buildResponsesInput(messages),
+    tools: tools.map((tool) => ({
+      type: 'function',
+      name: tool.function.name,
+      description: tool.function.description,
+      parameters: tool.function.parameters,
+    })),
+    tool_choice: forceAsk ? { type: 'function', name: 'ask_user' } : 'auto',
+    stream: false,
+    max_output_tokens: Number(process.env.CANVAS_AGENT_MAX_TOKENS || 16384),
+  };
+}
+
+export function normalizeResponsesToolResponse(data: Record<string, unknown>): Record<string, unknown> {
+  const output = Array.isArray(data.output) ? data.output as Array<Record<string, unknown>> : [];
+  let text = '';
+  let reasoning = '';
+  const toolCalls: Array<Record<string, unknown>> = [];
+  for (const item of output) {
+    if (item?.type === 'function_call') {
+      const callId = String(item.call_id || item.id || `call-${toolCalls.length}`);
+      const name = String(item.name || '').trim();
+      if (!name) continue;
+      toolCalls.push({
+        id: callId,
+        type: 'function',
+        function: {
+          name,
+          arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments || {}),
+        },
+      });
+      continue;
+    }
+    if (item?.type === 'reasoning' && typeof item.summary === 'string') {
+      reasoning += item.summary;
+      continue;
+    }
+    const content = Array.isArray(item?.content) ? item.content as Array<Record<string, unknown>> : [];
+    for (const part of content) {
+      if (typeof part?.text === 'string' && (part.type === 'output_text' || part.type === 'text')) {
+        text += part.text;
+      }
+    }
+  }
+  if (!text && typeof data.output_text === 'string') text = data.output_text;
+  const message: Record<string, unknown> = { role: 'assistant', content: text };
+  if (reasoning) message.reasoning_content = reasoning;
+  if (toolCalls.length) message.tool_calls = toolCalls;
+  const usage = data.usage && typeof data.usage === 'object' ? data.usage as Record<string, unknown> : undefined;
+  return {
+    choices: [{ message, finish_reason: toolCalls.length ? 'tool_calls' : 'stop' }],
+    ...(usage ? {
+      usage: {
+        prompt_tokens: usage.input_tokens,
+        completion_tokens: usage.output_tokens,
+        total_tokens: usage.total_tokens,
+        ...usage,
+      },
+    } : {}),
+  };
+}
+
+async function callModelViaResponses(
+  model: string,
+  messages: Array<Record<string, unknown>>,
+  tools: typeof allCanvasAITools,
+  forceAsk: boolean,
+  signal: AbortSignal,
+  onUsage?: (model: string, usage: Record<string, unknown>) => void,
+  onTextDelta?: (text: string) => void,
+  onThinkingDelta?: (text: string) => void,
+): Promise<Record<string, unknown>> {
+  const { apiBase, apiKey } = resolveTextLlmEnv(model);
+  if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
+  const body = buildResponsesToolRequest(model, messages, tools, forceAsk);
+  const response = await postApimartResponses(apiBase, apiKey, body, { signal });
+  const raw = await response.text();
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    throw new Error(`GPT-6.1 responses 返回非 JSON（HTTP ${response.status}）`);
+  }
+  if (!response.ok) {
+    const error = (parsed.error || {}) as { message?: unknown };
+    throw new Error(String(error.message || `GPT-6.1 responses HTTP ${response.status}`));
+  }
+  const data = normalizeResponsesToolResponse(parsed);
+  const message = (data.choices as Array<{ message?: { content?: unknown; reasoning_content?: unknown } }>)[0]?.message;
+  if (typeof message?.content === 'string' && message.content) onTextDelta?.(message.content);
+  if (typeof message?.reasoning_content === 'string' && message.reasoning_content) onThinkingDelta?.(message.reasoning_content);
+  if (data.usage) onUsage?.(model, data.usage as Record<string, unknown>);
+  return data;
+}
+
 /**
  * APIMart gpt-6.1 系列在 /v1/chat/completions 带 function tools 时，
- * 只要 reasoning_effort 不是 'none' 就会被上游 400 拒绝。强制降到 none，
- * 保证第一次请求就能原生调用工具/ask_user，而不是失败后降级 tools:false。
+ * 只要 reasoning_effort 不是 'none' 就会被上游 400 拒绝；而该模型又不接受 none。
+ * 因此带 tools 的 GPT-6.1 请求必须走 /v1/responses，不能进入 chat/completions。
  */
 export function applyChatCompletionsToolReasoning(
   body: Record<string, unknown>,
@@ -219,6 +405,18 @@ export async function callModel(
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
   const routedModel = normalizeTextLlmModel(model);
+  if (shouldUseResponsesApiForTools(model, tools)) {
+    return callModelViaResponses(
+      model,
+      messages,
+      allowedTools,
+      forceAsk,
+      signal,
+      onUsage,
+      onTextDelta,
+      onThinkingDelta,
+    );
+  }
   let outboundMessages = messages;
   if (!isAnthropicTextModel(routedModel)) {
     outboundMessages = messages.map((message, index) => {

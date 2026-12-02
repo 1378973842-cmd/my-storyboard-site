@@ -46,7 +46,7 @@ import { groundedSearch } from './core/groundedSearch';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
 import { LIVE_INLINE_HANDLER_NAMES, executeLiveTool } from './server/liveToolExecutor';
-import { applyChatCompletionsToolReasoning } from './server/llmClient';
+import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, normalizeResponsesToolResponse, shouldUseResponsesApiForTools } from './server/llmClient';
 import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -2190,6 +2190,37 @@ const nonGptToolBody = applyChatCompletionsToolReasoning(
   'gpt-5.4',
 );
 assert.equal(nonGptToolBody.reasoning_effort, 'high');
+assert.equal(shouldUseResponsesApiForTools('apimart:gpt-6.1-sol', true), true);
+assert.equal(shouldUseResponsesApiForTools('apimart:gpt-6.1-sol', false), false);
+const responsesRequest = buildResponsesToolRequest(
+  'apimart:gpt-6.1-sol',
+  [{ role: 'user', content: 'Call ask_user.' }],
+  [{
+    type: 'function',
+    function: {
+      name: 'ask_user',
+      description: 'ask',
+      parameters: { type: 'object', properties: {} },
+    },
+  }] as never,
+);
+assert.equal(responsesRequest.model, 'gpt-6.1-sol');
+assert.ok(Array.isArray(responsesRequest.tools) && responsesRequest.tools.length === 1);
+assert.equal(responsesRequest.tool_choice, 'auto');
+assert.equal('reasoning_effort' in responsesRequest, false);
+const normalizedResponses = normalizeResponsesToolResponse({
+  output: [{
+    type: 'function_call',
+    call_id: 'call-test',
+    name: 'ask_user',
+    arguments: '{"cards":[]}',
+  }],
+});
+const normalizedChoice = (normalizedResponses.choices as Array<{ message: { tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }> }; finish_reason: string }>)[0];
+assert.equal(normalizedChoice.finish_reason, 'tool_calls');
+assert.equal(normalizedChoice.message.tool_calls?.[0]?.id, 'call-test');
+assert.equal(normalizedChoice.message.tool_calls?.[0]?.function.name, 'ask_user');
+assert.equal(normalizedChoice.message.tool_calls?.[0]?.function.arguments, '{"cards":[]}');
 const runninghubSonnetCost = calculateLlmCost('runninghub:anthropic/claude-sonnet-5.5', {
   inputTokens: 1_000_000, cacheCreationTokens: 1_000_000,
   cacheReadTokens: 1_000_000, outputTokens: 1_000_000,
