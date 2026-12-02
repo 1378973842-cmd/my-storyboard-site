@@ -1,0 +1,400 @@
+import type { AIToolDefinition } from '../types.js';
+import { allCanvasAITools } from '../tools/skillRegistry.js';
+import {
+  augmentChatCompletionsBody,
+  extractTextLlmMessageContent,
+  isAnthropicTextModel,
+  normalizeTextLlmModel,
+  parseTextLlmResponseBody,
+  postTextLlm,
+  resolveTextLlmEnv,
+  textLlmConfigError,
+} from '../../../services/canvasTextLlmBridge.js';
+export type ToolCall = {
+  id: string;
+  type: 'function';
+  function: { name: string; arguments: string };
+};
+
+export async function readLlmResponseBody(
+  response: Awaited<ReturnType<typeof postTextLlm>>,
+  onChunk?: () => void,
+  onTextDelta?: (text: string) => void,
+  onThinkingDelta?: (text: string) => void,
+): Promise<{ raw: string; data: Record<string, unknown> }> {
+  const contentType = String(response.headers.get('content-type') || '');
+  if (!response.ok || !contentType.includes('text/event-stream') || !response.body) {
+    const raw = await response.text();
+    onChunk?.();
+    return { raw, data: parseTextLlmResponseBody(raw) };
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let content = '';
+  let reasoning = '';
+  let finishReason: unknown = '';
+  let usage: unknown;
+  const toolCalls = new Map<number, { id?: string; type?: string; function: { name?: string; arguments: string } }>();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    onChunk?.();
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const payload = trimmed.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      let chunk: Record<string, unknown>;
+      try { chunk = JSON.parse(payload) as Record<string, unknown>; } catch { continue; }
+      if (chunk.usage) usage = chunk.usage;
+      const nativeType = String(chunk.type || '');
+      if (nativeType === 'content_block_delta') {
+        const nativeDelta = (chunk.delta || {}) as Record<string, unknown>;
+        if (nativeDelta.type === 'text_delta' && typeof nativeDelta.text === 'string') {
+          content += nativeDelta.text;
+          onTextDelta?.(nativeDelta.text);
+        } else if (nativeDelta.type === 'thinking_delta' && typeof nativeDelta.thinking === 'string') {
+          reasoning += nativeDelta.thinking;
+          onThinkingDelta?.(nativeDelta.thinking);
+        }
+        continue;
+      }
+      const choices = Array.isArray(chunk.choices) ? chunk.choices as Array<Record<string, unknown>> : [];
+      const choice = choices[0];
+      if (!choice) continue;
+      if (choice.finish_reason) finishReason = choice.finish_reason;
+      const delta = (choice.delta || choice.message || {}) as Record<string, unknown>;
+      if (typeof delta.content === 'string') {
+        content += delta.content;
+        onTextDelta?.(delta.content);
+      }
+      const reasoningDelta = delta.reasoning_content ?? delta.reasoning;
+      if (typeof reasoningDelta === 'string') {
+        reasoning += reasoningDelta;
+        onThinkingDelta?.(reasoningDelta);
+      }
+      const calls = Array.isArray(delta.tool_calls) ? delta.tool_calls as Array<Record<string, unknown>> : [];
+      for (const rawCall of calls) {
+        const index = Number(rawCall.index ?? 0);
+        const current = toolCalls.get(index) || { function: { arguments: '' } };
+        const fn = (rawCall.function || {}) as Record<string, unknown>;
+        if (typeof rawCall.id === 'string') current.id = rawCall.id;
+        if (typeof rawCall.type === 'string') current.type = rawCall.type;
+        if (typeof fn.name === 'string' && fn.name) current.function.name = fn.name;
+        if (typeof fn.arguments === 'string') current.function.arguments += fn.arguments;
+        toolCalls.set(index, current);
+      }
+    }
+  }
+  const message: Record<string, unknown> = { role: 'assistant', content };
+  if (reasoning) message.reasoning_content = reasoning;
+  if (toolCalls.size) message.tool_calls = [...toolCalls.entries()].sort((a, b) => a[0] - b[0]).map(([, call]) => ({
+    id: call.id || `call-${Math.random().toString(36).slice(2, 8)}`,
+    type: call.type || 'function',
+    function: call.function,
+  }));
+  const data = {
+    choices: [{ message, finish_reason: finishReason || 'stop' }],
+    ...(usage ? { usage } : {}),
+  };
+  return { raw: JSON.stringify(data), data };
+}
+
+export function parseToolCalls(data: Record<string, unknown>): ToolCall[] {  const choices = data.choices;
+  if (!Array.isArray(choices) || !choices.length) return [];
+  const message = (choices[0] as { message?: Record<string, unknown> })?.message;
+  const calls = message?.tool_calls;
+  if (!Array.isArray(calls)) return [];
+  return calls
+    .map((call, index) => {
+      const item = call as { id?: unknown; function?: { name?: unknown; arguments?: unknown } };
+      const name = String(item.function?.name || '').trim();
+      if (!name) return null;
+      return {
+        id: String(item.id || `call-${index}`),
+        type: 'function' as const,
+        function: {
+          name,
+          arguments:
+            typeof item.function?.arguments === 'string'
+              ? item.function.arguments
+              : JSON.stringify(item.function?.arguments || {}),
+        },
+      };
+    })
+    .filter((call): call is ToolCall => Boolean(call));
+}
+
+export function safeArgs(call: ToolCall): Record<string, any> {
+  try {
+    const value = JSON.parse(call.function.arguments || '{}');
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+export const TOOL_ARG_SHAPES: Record<string, string> = {
+  create_canvas_nodes: '{"nodes":[{"tempId":"...","nodeType":"generator|image|video|prompt","initialParams":{...}}]}',
+  connect_workflow_edges: '{"edges":[{"sourceNodeId":"...","targetNodeId":"..."}]}',
+  update_node_config: '{"updates":[{"nodeId":"...","patch":{...}}]}',
+  ask_user: '{"cards":[{"mode":"single|multiple","question":"...","options":[...]}]}',
+  confirm_character_anchor: '{"kind":"reference|three-view","nodeId":"...","role":"protagonist|opponent|scene"}',
+  write_task_artifact: '{"kind":"draft|index|anchors|storyboard","content":"..."}',
+  complete_task_step: '{"step":"draft|anchors|storyboard|review|anchor_runs|storyboard_runs|compose"}',
+  read_task_artifact: '{"kind":"draft|index|anchors|storyboard","offset":0,"length":8000}',
+  read_skill_file: '{"file":"knowledge.md"}',
+  start_production_task: '{"title":"...","goal":"..."}',
+};
+
+export function toolArgsIssue(call: ToolCall): string {
+  try {
+    const parsed = JSON.parse(call.function.arguments || '{}');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('顶层必须是对象');
+    }
+    return '';
+  } catch (err) {
+    const allowed = TOOL_ARG_SHAPES[call.function.name] || '一个 JSON 对象';
+    return `工具 ${call.function.name} 的 arguments 不是合法 JSON：${err instanceof Error ? err.message : String(err)}。`
+      + `收到：${String(call.function.arguments || '').slice(0, 160)}。允许形状：${allowed}。请重新调用这个工具。`;
+  }
+}
+
+export function toolEnumsIssue(call: ToolCall): string {
+  const args = safeArgs(call);
+  const allow = (field: string, value: unknown, values: string[]): string => {
+    if (value === undefined || value === null || value === '') return '';
+    return values.includes(String(value))
+      ? ''
+      : `${call.function.name} 的 ${field} 不合法：${String(value)}。合法值：${values.join('、')}。请改成其中之一。`;
+  };
+  if (call.function.name === 'ask_user') {
+    const cards = Array.isArray(args.cards) ? args.cards : [];
+    for (const [index, raw] of cards.entries()) {
+      const issue = allow(`cards[${index}].mode`, (raw as Record<string, unknown>)?.mode, ['single', 'multiple']);
+      if (issue) return issue;
+    }
+  }
+  if (call.function.name === 'confirm_character_anchor') {
+    return allow('kind', args.kind, ['reference', 'three-view'])
+      || allow('role', args.role, ['protagonist', 'opponent', 'scene'])
+      || allow('quality', args.quality, ['good', 'low'])
+      || allow('review', args.review, ['ok', 'rework']);
+  }
+  if (call.function.name === 'write_task_artifact' || call.function.name === 'read_task_artifact') {
+    return allow('kind', args.kind, ['draft', 'index', 'anchors', 'storyboard']);
+  }
+  if (call.function.name === 'complete_task_step') {
+    return allow('step', args.step, ['draft', 'anchors', 'storyboard', 'review', 'anchor_runs', 'storyboard_runs', 'compose']);
+  }
+  return '';
+}
+
+export async function callModel(
+  model: string,
+  messages: Array<Record<string, unknown>>,
+  tools: boolean,
+  signal: AbortSignal,
+  forceAsk = false,
+  allowedTools: typeof allCanvasAITools = allCanvasAITools,
+  stage = '',
+  onUsage?: (model: string, usage: Record<string, unknown>) => void,
+  includeThinking = true,
+  onTextDelta?: (text: string) => void,
+  onThinkingDelta?: (text: string) => void,
+): Promise<Record<string, unknown>> {
+  const { apiBase, apiKey } = resolveTextLlmEnv(model);
+  if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
+  const routedModel = normalizeTextLlmModel(model);
+  let outboundMessages = messages;
+  if (!isAnthropicTextModel(routedModel)) {
+    outboundMessages = messages.map((message, index) => {
+      if (index !== 0 || !Array.isArray(message.content)) return message;
+      const text = (message.content as Array<Record<string, unknown>>)
+        .map((part) => String(part.text || ''))
+        .filter(Boolean)
+        .join('\n');
+      return { ...message, content: text };
+    });
+  }
+  const fallbackModel = String(process.env.CANVAS_AGENT_FALLBACK_MODEL || '').trim();
+  const body = augmentChatCompletionsBody(routedModel, {
+    model: routedModel,
+    messages: outboundMessages,
+    max_tokens: Number(process.env.CANVAS_AGENT_MAX_TOKENS || 16384),
+    stream: true,
+    ...(!includeThinking ? { anthropicThinking: false } : {}),
+    ...(tools
+      ? {
+        tools: allowedTools,
+        // Google 系（RunningHub）对 tool_choice=对象/required 支持不好：
+        // 会变成 length 截断 + 用正文描述调用。这里只给它 auto，靠提示词约束。
+        tool_choice: forceAsk && !/^google\//i.test(routedModel)
+          ? { type: 'function', function: { name: 'ask_user' } }
+          : 'auto',
+      }
+      : {}),
+  });
+  let response: Awaited<ReturnType<typeof postTextLlm>>;
+  let raw = '';
+  let data: Record<string, unknown> = {};
+  const outgoingMessages = Array.isArray((body as { messages?: unknown }).messages)
+    ? (body as { messages: Array<Record<string, unknown>> }).messages
+    : [];
+  const messageChars = outgoingMessages.reduce((sum, message) => {
+    const content = (message as { content?: unknown }).content;
+    if (typeof content === 'string') return sum + content.length;
+    if (Array.isArray(content)) return sum + JSON.stringify(content).length;
+    return sum;
+  }, 0);
+  const imageCount = outgoingMessages.reduce((sum, message) => {
+    const content = (message as { content?: unknown }).content;
+    if (!Array.isArray(content)) return sum;
+    return sum + content.filter((part) => (part as { type?: string })?.type === 'image_url').length;
+  }, 0);
+  console.log('[canvas-agent] llm request', {
+    model,
+    messageChars,
+    imageCount,
+    tools: Array.isArray((body as { tools?: unknown }).tools) ? ((body as { tools: unknown[] }).tools.length) : 0,
+    tool_choice: (body as { tool_choice?: unknown }).tool_choice,
+    reasoning_effort: (body as { reasoning_effort?: unknown }).reasoning_effort,
+    stream: (body as { stream?: unknown }).stream,
+  });
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const attemptCtrl = new AbortController();
+    const attemptStartedAt = Date.now();
+    let timedOut = false;
+    let timeoutKind = '';
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    const onAbort = () => attemptCtrl.abort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    const resetIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => { timedOut = true; timeoutKind = 'idle'; attemptCtrl.abort(); }, 120_000);
+    };
+    const totalTimer = setTimeout(() => { timedOut = true; timeoutKind = 'total'; attemptCtrl.abort(); }, 240_000);
+    resetIdle();
+    try {
+      response = await postTextLlm(routedModel, apiBase, apiKey, body, { signal: attemptCtrl.signal });
+      const parsedResponse = await readLlmResponseBody(response, resetIdle, onTextDelta, onThinkingDelta);
+      raw = parsedResponse.raw;
+      data = parsedResponse.data;
+    } catch (error) {
+      if (timedOut) {
+        const hasFallback = Boolean(fallbackModel && model !== fallbackModel);
+        console.warn('[canvas-agent] llm timeout', {
+          model,
+          timeoutKind,
+          waitedSec: Math.round((Date.now() - attemptStartedAt) / 1000),
+          receivedThinking: /thinking|reasoning/i.test(raw),
+          failover: hasFallback ? fallbackModel : 'none',
+        });
+        if (hasFallback) {
+          return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta);
+        }
+        if (attempt < 1 && ['storyboard_runs', 'compose'].includes(String(stage || ''))) {
+          delete (body as Record<string, unknown>).tools;
+          delete (body as Record<string, unknown>).tool_choice;
+          const bodyMessages = Array.isArray((body as { messages?: unknown }).messages)
+            ? (body as { messages: Array<Record<string, unknown>> }).messages
+            : [];
+          bodyMessages.push({
+            role: 'system',
+            content: '本次请求超时。请直接用纯文本输出结论与《分镜摘要表》，并把完整 800-1200 字四层视频提示词放在 <video_prompt>...</video_prompt> 标签中；不要调用任何工具，服务端会自动创建并连接成片视频节点。',
+          });
+          (body as { messages: unknown }).messages = bodyMessages;
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          continue;
+        }
+        throw new Error('模型请求超时（120s 无数据 / 240s 总时长）。');
+      }
+      if (attempt === 2) throw error;
+      if (signal.aborted) throw new Error('请求已中止');
+      await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 800 : 1800));
+      if (signal.aborted) throw new Error('请求已中止');
+      continue;
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer);
+      clearTimeout(totalTimer);
+      signal.removeEventListener('abort', onAbort);
+    }
+    const attemptFinish = String((Array.isArray(data.choices) ? (data.choices[0] as { finish_reason?: unknown })?.finish_reason : '') || '');
+    const refusalText = `${raw}\n${String((data.error as { message?: unknown } | undefined)?.message || '')}`;
+    const refused = attemptFinish === 'refusal'
+      || /REFUSAL|blocked by the model safety system/i.test(refusalText);
+    const malformed = attemptFinish === 'malformed_function_call'
+      || /request parameters are not supported by this model/i.test(raw);
+    const transient = !response.ok && (
+      [429, 502, 503, 504].includes(response.status)
+      || /temporarily unavailable|overloaded|rate limit/i.test(raw)
+    );
+    if (!response.ok && fallbackModel && model !== fallbackModel && [502, 503, 504].includes(response.status)) {
+      return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta);
+    }
+    if (refused) {
+      if (fallbackModel && model !== fallbackModel) {
+        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta);
+      }
+      throw new Error('模型拒绝生成，请调整描述后重试。');
+    }
+    if ((malformed || transient) && attempt < 2) {
+      if (malformed) {
+        delete (body as Record<string, unknown>).tools;
+        delete (body as Record<string, unknown>).tool_choice;
+        const bodyMessages = Array.isArray((body as { messages?: unknown }).messages)
+          ? (body as { messages: Array<Record<string, unknown>> }).messages
+          : [];
+        bodyMessages.push({
+          role: 'system',
+          content: '请直接用纯文本输出：①《锚点像素级核验结论》与《分镜摘要表》，②将完整的 800-1200 字四层视频提示词包裹在 <video_prompt>...</video_prompt> 标签内。无需调用任何工具，服务端会自动为你创建并连接成片视频节点。',
+        });
+        (body as { messages: unknown }).messages = bodyMessages;
+      }
+      if (signal.aborted) throw new Error('请求已中止');
+      await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 800 : 1800));
+      if (signal.aborted) throw new Error('请求已中止');
+      continue;
+    }
+    break;
+  }
+  // 被截断时把 finish_reason 打出来，方便判断是 token 预算还是上游问题。
+  const choices = Array.isArray(data.choices) ? data.choices : [];
+  const finishReason = (choices[0] as { finish_reason?: unknown } | undefined)?.finish_reason;
+  if (typeof finishReason === 'string' && finishReason && finishReason !== 'stop') {
+    console.warn('[canvas-agent] finish_reason', finishReason, data.usage || {});
+  }
+  // 每次调用都打 usage：排查「提示词大 → 烧钱」时看这一行就够。
+  const usage = (data as { usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } }).usage;
+  if (usage) {
+    const cache = usage as {
+      cache_creation_input_tokens?: number;
+      cache_read_input_tokens?: number;
+      prompt_tokens_details?: { cached_tokens?: number; cache_creation_input_tokens?: number };
+    };
+    console.log('[canvas-agent] usage', model, {
+      prompt: usage.prompt_tokens,
+      completion: usage.completion_tokens,
+      total: usage.total_tokens,
+      cache_creation_input_tokens: cache.cache_creation_input_tokens ?? cache.prompt_tokens_details?.cache_creation_input_tokens ?? 0,
+      cache_read_input_tokens: cache.cache_read_input_tokens ?? cache.prompt_tokens_details?.cached_tokens ?? 0,
+    });
+    onUsage?.(model, usage as unknown as Record<string, unknown>);
+  }
+  if (!response.ok) {
+    console.warn('[canvas-agent] llm http error', {
+      status: response.status,
+      model,
+      raw: raw.slice(0, 500),
+    });
+    const error = data.error as { message?: unknown } | undefined;
+    const rawDetail = raw.slice(0, 200).trim();
+    throw new Error(String(error?.message || `上游接口错误 (${response.status})${rawDetail ? `：${rawDetail}` : ''}`));
+  }
+  return data;
+}

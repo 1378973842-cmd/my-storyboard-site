@@ -1748,7 +1748,12 @@ const corrected = interpretCanvasProposalText(JSON.stringify({
 }));
 assert.equal(corrected?.actions.length, 2);
 assert.deepEqual(corrected?.unknownTypes, []);
-const agentRoute = readFileSync('src/features/canvas-agent/server/registerCanvasAgentRoutes.ts', 'utf8');
+const agentRoute = [
+  'src/features/canvas-agent/server/registerCanvasAgentRoutes.ts',
+  'src/features/canvas-agent/server/agentAuxRoutes.ts',
+  'src/features/canvas-agent/server/llmClient.ts',
+  'src/features/canvas-agent/server/routeHelpers.ts',
+].map((file) => readFileSync(file, 'utf8')).join('\n');
 assert.match(agentRoute, /unknownCanvasActionMessage\(interpreted\.unknownTypes\)/);
 assert.match(agentRoute, /动作类型无法识别/);
 assert.match(agentRoute, /type: 'image_url'/);
@@ -3127,7 +3132,12 @@ assert.match(approvalPanelSource, /'已执行'/);
 assert.match(approvalPanelSource, /status: 'applying'/);
 assert.match(approvalPanelSource, /ackAgentJob\(/);
 assert.match(approvalPanelSource, /event\.jobId/);
-const approvalRouteSource = readFileSync(new URL('./server/registerCanvasAgentRoutes.ts', import.meta.url), 'utf8');
+const approvalRouteSource = [
+  './server/registerCanvasAgentRoutes.ts',
+  './server/agentAuxRoutes.ts',
+  './server/llmClient.ts',
+  './server/routeHelpers.ts',
+].map((file) => readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n');
 assert.match(approvalRouteSource, /initCanvasAgentJobSchema\(db\)/);
 assert.match(approvalRouteSource, /app\.get\('\/api\/canvas-agent\/jobs'/);
 assert.match(approvalRouteSource, /app\.post\('\/api\/canvas-agent\/jobs\/:id\/events'/);
