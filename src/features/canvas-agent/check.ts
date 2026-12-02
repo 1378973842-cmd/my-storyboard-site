@@ -24,7 +24,7 @@ import { formatNineGridRefLooksForPhaseA } from '../../services/canvasNineGridBr
 import { checkCanvasContentFidelity } from '../../services/canvasContentFidelity';
 import { sortBatchExecutions } from './core/executionOrder';
 import { approveRunCard, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseInlineAskCards, withRunApproval } from './core/askCard';
-import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
+import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
 import { actionsReleasedForApproval, runScopeDigest, runScopeMatches } from './core/runApproval';
 import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettlement';
 import { turnStatePrefix } from './core/turnState';
@@ -1535,6 +1535,13 @@ assert.equal(interpreted.actions[1]?.type === 'execute_node_skill' ? interpreted
 assert.equal(interpreted.summary, '总时长 30 秒将拆为 2 段。已提议创建诸葛亮的角色锚点并生成。');
 assert.doesNotMatch(interpreted.prose, /create_canvas_nodes|anchor_zhuge/);
 assert.match(interpreted.prose, /总时长 30 秒已超过单段上限/);
+// GPT-6.1 兼容信封：actions 为空但 summary 是完整回复，不能被“没有生成卡片”兜底误杀。
+const gptEmptyEnvelope = '{"actions":[],"summary":"根据本轮画布快照，当前只有 1 个节点；\\n\\nA．修复断链引用（推荐）\\nB．恢复角色参考链路。"}';
+assert.equal(
+  recoverCanvasProposalSummary(gptEmptyEnvelope),
+  '根据本轮画布快照，当前只有 1 个节点；\n\nA．修复断链引用（推荐）\nB．恢复角色参考链路。',
+);
+assert.equal(interpretCanvasProposalText(gptEmptyEnvelope), null);
 const sameSentence: ActionProposal = {
   id: 'tool-shaped',
   title: 'Agent 建议新增 1 个工作流节点',
@@ -1768,6 +1775,7 @@ const agentRoute = [
   'src/features/canvas-agent/server/legacyStageCompat.ts',
 ].map((file) => readFileSync(file, 'utf8')).join('\n');
 assert.match(agentRoute, /unknownCanvasActionMessage\(interpreted\.unknownTypes\)/);
+assert.match(agentRoute, /recoverCanvasProposalSummary\(trimmedText\)/);
 assert.match(agentRoute, /动作类型无法识别/);
 assert.match(agentRoute, /type: 'image_url'/);
 assert.match(agentRoute, /compressImageForGeminiVision/);

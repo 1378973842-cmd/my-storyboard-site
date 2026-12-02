@@ -19,7 +19,7 @@ import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
 
 
 import { collectAskCards, formatAskAnswerForLlm, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
-import { actionReasonText, interpretCanvasProposalText, normalizeCanvasActions, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
+import { actionReasonText, interpretCanvasProposalText, normalizeCanvasActions, recoverCanvasProposalSummary, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
 import { assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
@@ -4222,7 +4222,9 @@ export function registerCanvasAgentRoutes(
       } else if ((jsonOnly || cardJsonInText) && !calls.length && !asks.length) {
         // 模型把卡片写成了正文 JSON（甚至先来一句 "I need to call..."）：
         // 重试过仍没走工具，给明确提示，不展示 JSON 或旁白。
-        persistedText = '这一轮没有通过工具生成卡片，请再发一次。';
+        // 但 JSON 信封里 actions 为空、summary 是有效正文时，不能误杀整段总结。
+        const recoveredSummary = recoverCanvasProposalSummary(trimmedText);
+        persistedText = safeFirstText || recoveredSummary || '这一轮没有通过工具生成卡片，请再发一次。';
         streamText(res, persistedText);
       } else if (asks.length) {
         // 卡片轮的兜底正文：不再二次请求「完整的个性化方案 / 用中文写 80-120 字」补写，

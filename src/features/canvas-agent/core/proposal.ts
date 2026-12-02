@@ -201,6 +201,18 @@ function expandListedAction(item: Record<string, unknown>, type: string): unknow
  * 正文里的工具形 JSON（create_canvas_nodes / trigger_skill_execution）转成内部动作。
  * rationale 只在没有 summary、且和 reason 不是同一句时，升成卡片摘要。reason 留在动作上。
  */
+/** 从 JSON 信封中恢复 summary；用于工具已执行、但模型把有效总结包在 actions:[] 里的情况。 */
+export function recoverCanvasProposalSummary(text: string): string {
+  const located = locateCanvasJson(text);
+  if (!located) return '';
+  try {
+    const root = record(JSON.parse(located.json));
+    return Array.isArray(root.actions) && typeof root.summary === 'string' ? root.summary.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 export function interpretCanvasProposalText(text: string): InterpretedCanvasText | null {
   const located = locateCanvasJson(text);
   if (!located) return null;
