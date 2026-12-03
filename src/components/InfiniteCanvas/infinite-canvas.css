@@ -1885,6 +1885,239 @@
 .infinite-canvas-root.canvas-node-resize .batchPosterAgent-node .batch-poster-run-btn,
 .infinite-canvas-root.canvas-selecting .batchPosterAgent-node .batch-poster-run-row,
 .infinite-canvas-root.canvas-selecting .batchPosterAgent-node .batch-poster-run-btn { pointer-events:auto !important; }
+
+/* App #2：批量海报实时进度与成品画廊 */
+.batch-poster-gallery-wrap {
+  display:flex;
+  flex-direction:column;
+  gap:9px;
+  min-width:0;
+  padding-top:4px;
+}
+.batch-poster-progress {
+  display:flex;
+  flex-direction:column;
+  gap:7px;
+  padding:10px 12px;
+  border-radius:12px;
+  background:rgba(255,184,102,.055);
+  outline:0.5px solid rgba(255,184,102,.16);
+  outline-offset:-0.5px;
+}
+.batch-poster-progress-head {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  color:rgba(255,224,184,.82);
+  font-size:10.5px;
+  font-weight:700;
+  letter-spacing:.04em;
+}
+.batch-poster-progress-head span:last-child { color:rgba(255,224,184,.48); font-family:var(--font-mono); }
+.batch-poster-progress-bar {
+  height:4px;
+  overflow:hidden;
+  border-radius:999px;
+  background:rgba(255,255,255,.07);
+}
+.batch-poster-progress-bar i {
+  display:block;
+  height:100%;
+  width:0;
+  border-radius:inherit;
+  background:linear-gradient(90deg, #b76f10 0%, #ffb866 55%, #ffe0b8 100%);
+  box-shadow:0 0 12px rgba(255,184,102,.34);
+  transition:width .28s cubic-bezier(.22,1,.36,1);
+}
+.batch-poster-gallery {
+  display:grid;
+  grid-template-columns:repeat(5, minmax(0,1fr));
+  gap:7px;
+}
+.batch-poster-tile {
+  position:relative;
+  aspect-ratio:16 / 9;
+  overflow:hidden;
+  border-radius:11px;
+  background:rgba(10,10,12,.46);
+  outline:0.5px solid rgba(255,255,255,.09);
+  outline-offset:-0.5px;
+  cursor:pointer;
+  transition:transform .2s cubic-bezier(.22,1,.36,1), background .2s ease, outline-color .2s ease;
+}
+.batch-poster-tile.is-success:hover {
+  transform:translateY(-2px);
+  background:rgba(255,255,255,.05);
+  outline-color:rgba(255,184,102,.34);
+}
+.batch-poster-tile.is-success > img {
+  width:100%;
+  height:100%;
+  object-fit:cover;
+  display:block;
+}
+.batch-poster-tile-index {
+  position:absolute;
+  top:6px;
+  left:7px;
+  z-index:2;
+  color:rgba(255,255,255,.86);
+  font-family:var(--font-label);
+  font-size:9px;
+  font-weight:800;
+  letter-spacing:.1em;
+  text-shadow:0 1px 6px rgba(0,0,0,.7);
+}
+.batch-poster-tile-actions {
+  position:absolute;
+  top:5px;
+  right:5px;
+  z-index:3;
+  display:flex;
+  gap:4px;
+  opacity:0;
+  transform:translateY(-3px);
+  pointer-events:none;
+  transition:opacity .18s ease, transform .18s cubic-bezier(.22,1,.36,1);
+}
+.batch-poster-tile:hover .batch-poster-tile-actions,
+.batch-poster-tile:focus-within .batch-poster-tile-actions {
+  opacity:1;
+  transform:translateY(0);
+  pointer-events:auto;
+}
+.batch-poster-tile-btn {
+  width:22px;
+  height:22px;
+  padding:0;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  border:none;
+  border-radius:7px;
+  background:rgba(20,20,24,.82);
+  backdrop-filter:blur(14px) saturate(140%);
+  -webkit-backdrop-filter:blur(14px) saturate(140%);
+  outline:0.5px solid rgba(255,255,255,.14);
+  outline-offset:-0.5px;
+  color:rgba(229,226,225,.82);
+  cursor:pointer;
+  transition:background .18s ease, color .18s ease, outline-color .18s ease;
+}
+.batch-poster-tile-btn svg { width:11px; height:11px; }
+.batch-poster-tile-btn:hover {
+  background:rgba(255,184,102,.18);
+  outline-color:rgba(255,184,102,.42);
+  color:#ffd08a;
+}
+.batch-poster-tile.is-failed {
+  display:flex;
+  flex-direction:column;
+  justify-content:flex-start;
+  gap:5px;
+  padding:26px 9px 9px;
+  cursor:default;
+  background:rgba(93,28,28,.22);
+  outline-color:rgba(239,68,68,.24);
+}
+.batch-poster-tile-failed-title {
+  color:#fca5a5;
+  font-size:10px;
+  font-weight:800;
+  letter-spacing:.04em;
+}
+.batch-poster-tile.is-failed small {
+  overflow:hidden;
+  display:-webkit-box;
+  -webkit-line-clamp:2;
+  -webkit-box-orient:vertical;
+  color:rgba(252,165,165,.66);
+  font-size:9px;
+  line-height:1.35;
+}
+.batch-poster-tile-retry {
+  align-self:flex-start;
+  height:22px;
+  padding:0 7px;
+  border:none;
+  border-radius:7px;
+  background:rgba(255,255,255,.07);
+  outline:0.5px solid rgba(255,255,255,.13);
+  outline-offset:-0.5px;
+  color:rgba(255,224,184,.86);
+  font-size:9.5px;
+  font-weight:700;
+  cursor:pointer;
+}
+.batch-poster-tile-retry:hover {
+  background:rgba(255,184,102,.16);
+  outline-color:rgba(255,184,102,.36);
+  color:#ffd08a;
+}
+.batch-poster-tile.is-pending {
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  cursor:default;
+  background:rgba(255,255,255,.028);
+}
+.batch-poster-tile-skeleton {
+  width:56%;
+  height:38%;
+  border-radius:7px;
+  background:linear-gradient(100deg, rgba(255,255,255,.035) 20%, rgba(255,184,102,.13) 45%, rgba(255,255,255,.035) 70%);
+  background-size:220% 100%;
+  animation:batch-poster-skeleton 1.8s ease-in-out infinite;
+}
+.batch-poster-tile-pending-label {
+  color:rgba(229,226,225,.42);
+  font-size:9px;
+  letter-spacing:.05em;
+}
+@keyframes batch-poster-skeleton {
+  0%, 100% { background-position:180% 0; }
+  50% { background-position:20% 0; }
+}
+.batch-poster-planb-badge {
+  display:inline-flex;
+  align-items:center;
+  margin-left:7px;
+  padding:2px 6px;
+  border-radius:999px;
+  background:rgba(255,184,102,.14);
+  outline:0.5px solid rgba(255,184,102,.30);
+  outline-offset:-0.5px;
+  color:#ffd08a;
+  font-size:8.5px;
+  font-weight:800;
+  letter-spacing:.06em;
+  text-transform:none;
+}
+html[data-theme="light"] .batch-poster-progress {
+  background:rgba(180,112,30,.07);
+  outline-color:rgba(180,112,30,.20);
+}
+html[data-theme="light"] .batch-poster-progress-head { color:rgba(120,70,16,.82); }
+html[data-theme="light"] .batch-poster-tile {
+  background:rgba(255,253,249,.76);
+  outline-color:rgba(15,23,42,.10);
+}
+html[data-theme="light"] .batch-poster-tile.is-success:hover {
+  background:rgba(255,253,249,.94);
+  outline-color:rgba(180,112,30,.38);
+}
+html[data-theme="light"] .batch-poster-tile.is-failed {
+  background:rgba(180,40,40,.07);
+  outline-color:rgba(180,40,40,.22);
+}
+html[data-theme="light"] .batch-poster-tile.is-failed small { color:rgba(140,30,30,.66); }
+html[data-theme="light"] .batch-poster-tile.is-pending { background:rgba(15,23,42,.035); }
+@container agent-visual (max-width:559px) {
+  .batch-poster-gallery { grid-template-columns:repeat(3, minmax(0,1fr)); }
+}
 .nineGridAgent-node:not(.agent-scale-node) { width:420px; max-width:460px; }
 .nineGridAgent-node:not(.agent-scale-node).sized { height:600px; max-height:720px; }
 .nineGridAgent-node:not(.agent-scale-node) .node-body { display:flex; flex-direction:column; gap:0; overflow:hidden !important; min-height:0; padding:12px 14px 14px; }

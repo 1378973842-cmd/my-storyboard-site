@@ -8819,6 +8819,7 @@ function addBatchPosterAgentNode(point){
         imageModel:models.gpt || 'gpt-image-2',
         pipelineMode:'standard',
         spawnedImageIds:[],
+        lastBatchSlots:[],
         batchProgress:null,
         runStatus:'idle',
         runError:'',
@@ -21625,6 +21626,7 @@ function batchPosterPlanBHintText(mode){
 function normalizeBatchPosterAgentNode(node){
     if(!node || node.type !== 'batchPosterAgent') return;
     node.pipelineMode = normalizeBatchPosterPipelineMode(node.pipelineMode);
+    if(!Array.isArray(node.lastBatchSlots)) node.lastBatchSlots = [];
     node.custom_theme = normalizeBatchPosterCustomTheme(node.custom_theme);
     node.theme_source = normalizeBatchPosterThemeSource(node.theme_source, node);
     if(!node.apiProvider) node.apiProvider = imageApiProviders()[0]?.id || managedProviderId || 'comfly';
@@ -21745,11 +21747,29 @@ function registerBatchPosterRun(node, runToken, meta={}){
         error:'',
     };
 }
+function batchPosterSlotSnapshot(slot, index, pipelineMode){
+    return {
+        index:Number.isFinite(Number(index)) ? Number(index) : Number(slot?.index || 0),
+        status:slot?.status === 'succeeded' || slot?.status === 'failed' ? slot.status : 'pending',
+        url:String(slot?.url || ''),
+        theme_prompt:String(slot?.theme_prompt || ''),
+        title_style:slot?.title_style && typeof slot.title_style === 'object' ? {...slot.title_style} : undefined,
+        title_copy:slot?.title_copy && typeof slot.title_copy === 'object' ? {...slot.title_copy} : undefined,
+        pipelineMode:normalizeBatchPosterPipelineMode(pipelineMode || slot?.pipelineMode),
+        error:String(slot?.lastError || slot?.error || ''),
+    };
+}
+function persistBatchPosterSlots(node, slots, pipelineMode){
+    node.lastBatchSlots = (Array.isArray(slots) ? slots : []).map((slot, index) => (
+        batchPosterSlotSnapshot(slot, slot?.index ?? index, pipelineMode)
+    ));
+}
 function updateBatchPosterRunProgress(node, runToken, patch){
     const entry = node._batchPosterRuns?.[runToken];
     if(!entry) return;
     entry.progress = {...(entry.progress || {}), ...patch};
     updateBatchPosterRunButton(node);
+    if(nodes.some(n => n.id === node.id)) refreshNodes([node.id]);
 }
 function activeBatchPosterRunCount(node){
     return Object.values(node._batchPosterRuns || {}).filter(entry => entry?.status === 'running').length;
@@ -22004,8 +22024,12 @@ async function runBatchPosterImageSlot(genStub, themeSlot, basePrompt, posterRef
     refreshRunNodes(ownerNode, out);
     scheduleSave();
     const status = await pollCanvasImageTask(taskInfo.task_id);
+    let url = '';
+    if(status === 'succeeded'){
+        try { url = await fetchCanvasImageTaskResult(taskInfo.task_id); } catch(_) { url = ''; }
+    }
     const errNode = nodes.find(n => n.id === ownerNodeId);
-    return {status, error: errNode?.runError || ''};
+    return {status, error: errNode?.runError || '', url};
 }
 async function runBatchPosterImageSlotPlanB(genStub, themeSlot, basePrompt, posterRef, refTitleCopy, run, out, ownerNodeId, runToken, opts={}){
     const ownerNode = nodes.find(n => n.id === ownerNodeId);
@@ -22068,8 +22092,12 @@ async function runBatchPosterImageSlotPlanB(genStub, themeSlot, basePrompt, post
     refreshRunNodes(ownerNode, out);
     scheduleSave();
     const status = await pollCanvasImageTask(taskInfo.task_id);
+    let url = '';
+    if(status === 'succeeded'){
+        try { url = await fetchCanvasImageTaskResult(taskInfo.task_id); } catch(_) { url = ''; }
+    }
     const errNode = nodes.find(n => n.id === ownerNodeId);
-    return {status, error: errNode?.runError || ''};
+    return {status, error: errNode?.runError || '', url};
 }
 function batchPosterBrainstormStatusLabel(node){
     if(batchPosterUsesCustomTheme(node)){
@@ -22130,12 +22158,24 @@ async function executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPending
         if(node._agentStopRequested) throw new Error(langIsEn() ? 'Stopped' : '已停止');
         removeBatchPosterRunPending(out, runToken, llmPendingIds);
         updateBatchPosterRunProgress(node, runToken, {phase:'image', current:0, total:count});
-        const slots = themes.map(entry => ({...entry, status:'pending', lastError:''}));
+        const slots = themes.map((entry, index) => ({
+            ...entry,
+            index,
+            status:'pending',
+            url:'',
+            lastError:'',
+            pipelineMode:ctx.pipelineMode,
+            ...(planBTitleCopy ? {title_copy:entry.title_copy || planBTitleCopy} : {}),
+        }));
+        persistBatchPosterSlots(node, slots, ctx.pipelineMode);
+        refreshNodes([nodeId]);
         const onProgress = patch => updateBatchPosterRunProgress(node, runToken, patch);
         const generateBatchPosterSlot = async (slot, round) => {
             if(node._agentStopRequested){
                 slot.status = 'failed';
                 slot.lastError = langIsEn() ? 'Stopped' : '已停止';
+                persistBatchPosterSlots(node, slots, ctx.pipelineMode);
+                refreshNodes([nodeId]);
                 return 'failed';
             }
             try {
@@ -22147,14 +22187,22 @@ async function executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPending
                         onProgress,
                     })
                     : await runBatchPosterImageSlot(ctx.genStub, slot, ctx.basePrompt, posterRef, run, out, nodeId, runToken, retryAttempt);
-                slot.status = result.status;
-                slot.lastError = result.error || (result.status !== 'succeeded' ? (result.error || '') : '');
+                slot.status = result.status === 'succeeded' && result.url ? 'succeeded' : 'failed';
+                slot.url = String(result.url || '');
+                slot.lastError = result.status === 'succeeded' && result.url
+                    ? ''
+                    : (result.error || (langIsEn() ? 'No poster URL returned' : '未返回海报 URL'));
                 const done = slots.filter(s => s.status === 'succeeded').length;
                 updateBatchPosterRunProgress(node, runToken, {phase:'image', current:done, total:count});
-                return result.status;
+                persistBatchPosterSlots(node, slots, ctx.pipelineMode);
+                refreshNodes([nodeId]);
+                return slot.status;
             } catch(slotErr) {
                 slot.status = 'failed';
+                slot.url = '';
                 slot.lastError = slotErr.message || String(slotErr);
+                persistBatchPosterSlots(node, slots, ctx.pipelineMode);
+                refreshNodes([nodeId]);
                 return 'failed';
             }
         };
@@ -22268,6 +22316,79 @@ async function runBatchPosterAgent(nodeId, opts={}){
     setStatus(batchPosterBrainstormStatusLabelFromCfg(ctx.brainstorm));
     if(opts.cascade) await executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPendingIds, true);
     else void executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPendingIds, false);
+}
+async function retryBatchPosterSlot(nodeId, slotIndex){
+    const node = nodes.find(n => n.id === nodeId);
+    if(!node || node.type !== 'batchPosterAgent') return false;
+    const idx = Number(slotIndex);
+    const saved = Array.isArray(node.lastBatchSlots) ? node.lastBatchSlots[idx] : null;
+    if(!Number.isFinite(idx) || !saved || saved.status === 'pending') return false;
+    const posterRef = batchPosterAgentPosterRef(node);
+    if(!posterRef?.url){
+        node.runError = langIsEn() ? 'Connect a reference poster image first.' : '请先连接参考海报图。';
+        refreshNodes([node.id]);
+        return false;
+    }
+    const pipelineMode = normalizeBatchPosterPipelineMode(saved.pipelineMode || node.pipelineMode);
+    const planB = pipelineMode === 'plan_b' || pipelineMode === 'plan_b_theme';
+    const planBThemeCopy = pipelineMode === 'plan_b_theme';
+    const planBReferenceCopy = pipelineMode === 'plan_b';
+    const basePrompt = String(node.base_prompt || BATCH_POSTER_BASE_PROMPT);
+    const genStub = snapshotBatchPosterGenStub(node);
+    const out = outputForNode(node, 460);
+    const refs = [{url:posterRef.url, name:posterRef.name || 'poster'}];
+    const runToken = uid('bpr');
+    const run = runSnapshot(node, langIsEn() ? 'Batch Poster retry' : 'Batch Poster 单张重试', refs);
+    saved.status = 'pending';
+    saved.url = '';
+    saved.error = '';
+    saved.pipelineMode = pipelineMode;
+    node.runError = '';
+    refreshNodes([node.id]);
+    scheduleSave();
+    try {
+        const slot = {
+            index:idx,
+            theme_prompt:saved.theme_prompt,
+            title_style:saved.title_style,
+            title_copy:saved.title_copy,
+        };
+        let planBTitleCopy = null;
+        if(planBReferenceCopy){
+            planBTitleCopy = normalizeBatchPosterTitleCopy(saved.title_copy);
+            if(!batchPosterTitleCopyHasContent(planBTitleCopy)){
+                planBTitleCopy = await resolveBatchPosterPlanBTitleCopy(posterRef, node);
+            }
+        }
+        const result = planB
+            ? await runBatchPosterImageSlotPlanB(genStub, slot, basePrompt, posterRef, planBTitleCopy, run, out, node.id, runToken, {
+                planBThemeCopy,
+                retryAttempt:0,
+            })
+            : await runBatchPosterImageSlot(genStub, slot, basePrompt, posterRef, run, out, node.id, runToken, 0);
+        if(result.status === 'succeeded' && result.url){
+            saved.status = 'succeeded';
+            saved.url = result.url;
+            saved.error = '';
+            setStatus(langIsEn() ? 'Poster retried and added to output.' : '海报已重试成功并追加到 Output。');
+        } else {
+            saved.status = 'failed';
+            saved.url = '';
+            saved.error = result.error || (langIsEn() ? 'No poster URL returned' : '未返回海报 URL');
+            setStatus(saved.error);
+        }
+    } catch(err) {
+        saved.status = 'failed';
+        saved.url = '';
+        saved.error = err.message || String(err);
+        setStatus(saved.error);
+    } finally {
+        refreshNodes([node.id]);
+        if(out?.id) refreshNodes([out.id]);
+        syncBatchPosterNodeRunState(node);
+        scheduleSave();
+    }
+    return saved.status === 'succeeded';
 }
 function runBatchPosterFromButton(nodeId, event){
     event?.preventDefault?.();
@@ -22771,10 +22892,10 @@ async function runNineGridCrop(nodeId){
         scheduleSave();
     }
 }
-function nineGridSpawnPoint(anchor, width, height, gap=48){
+function findRightSpawnPoint(anchor, width, height, gap=48, minVisualWidth=0){
     const ax = Number(anchor?.x || 0);
     const ay = Number(anchor?.y || 0);
-    const aw = Number(anchor?.w || 300);
+    const aw = Math.max(Number(anchor?.w || 300), Number(minVisualWidth || 0));
     const x = ax + aw + gap;
     let y = ay;
     const overlaps = (px, py) => nodes.some(n => (
@@ -22821,6 +22942,41 @@ function syncNineGridCellOutput(node, idx, url){
     scheduleSave();
     return true;
 }
+async function spawnVideoFromImageUrl(anchorNode, { url, title, prompt, statusText } = {}){
+    const imageUrl = String(url || '').trim();
+    if(!anchorNode || !imageUrl) return null;
+    const imageTitle = String(title || (langIsEn() ? 'Reference frame' : '参考首帧')).trim();
+    const imagePoint = findRightSpawnPoint(anchorNode, 260, 180);
+    pushUndo();
+    let imageNode = null;
+    let videoNode = null;
+    withSilentAddNode(() => {
+        imageNode = addImageNode(imagePoint);
+        imageNode.w = 260;
+        imageNode.h = 180;
+        imageNode.url = imageUrl;
+        imageNode.name = imageTitle;
+        imageNode.title = imageTitle;
+        imageNode.previewRoundUrls = [imageUrl];
+        imageNode.runStatus = 'done';
+        const videoPoint = findRightSpawnPoint(imageNode, 360, 300, 48, 900);
+        videoNode = addVideoNode(videoPoint, {aspectRatio:'adaptive'});
+        videoNode.useFrameRoles = true;
+        videoNode.prompt = String(prompt || '').trim();
+        if(canConnect(imageNode.id, videoNode.id)){
+            connections.push({id:uid('c'), from:imageNode.id, to:videoNode.id});
+        }
+    });
+    if(!imageNode || !videoNode) return null;
+    commitStructureDomPatch({addedIds:[imageNode.id, videoNode.id], refreshIds:[imageNode.id, videoNode.id]});
+    syncGeneratorInputs();
+    selected.clear();
+    selected.add(videoNode.id);
+    refreshSelectionVisuals();
+    scheduleSave();
+    if(statusText) setStatus(String(statusText));
+    return {imageNode, videoNode};
+}
 async function spawnVideoFromNineGridCell(nodeId, cellIndex){
     const node = nodes.find(n => n.id === nodeId);
     if(!node || node.type !== 'nineGridAgent') return null;
@@ -22835,39 +22991,19 @@ async function spawnVideoFromNineGridCell(nodeId, cellIndex){
     }
     const shot = node.shots?.[idx] || {};
     const title = `分镜 ${String(idx + 1).padStart(2, '0')} 首帧`;
-    const imagePoint = nineGridSpawnPoint(node, 260, 180);
-    pushUndo();
-    let imageNode = null;
-    let videoNode = null;
-    withSilentAddNode(() => {
-        imageNode = addImageNode(imagePoint);
-        imageNode.w = 260;
-        imageNode.h = 180;
-        imageNode.url = cellUrl;
-        imageNode.name = title;
-        imageNode.title = title;
-        imageNode.previewRoundUrls = [cellUrl];
-        imageNode.runStatus = 'done';
-        const videoPoint = nineGridSpawnPoint(imageNode, 360, 300);
-        videoNode = addVideoNode(videoPoint, {aspectRatio:'adaptive'});
-        videoNode.useFrameRoles = true;
-        videoNode.prompt = String(shot.prompt || '').trim();
-        if(canConnect(imageNode.id, videoNode.id)){
-            connections.push({id:uid('c'), from:imageNode.id, to:videoNode.id});
-        }
+    const result = await spawnVideoFromImageUrl(node, {
+        url:cellUrl,
+        title,
+        prompt:String(shot.prompt || '').trim(),
+        statusText:langIsEn()
+            ? `Shot ${String(idx + 1).padStart(2, '0')} pushed as video first frame.`
+            : `已将分镜 ${String(idx + 1).padStart(2, '0')} 推送为视频首帧。`,
     });
-    if(!imageNode || !videoNode) return null;
-    node.activeShotIndex = idx;
-    commitStructureDomPatch({addedIds:[imageNode.id, videoNode.id], refreshIds:[imageNode.id, videoNode.id]});
-    syncGeneratorInputs();
-    selected.clear();
-    selected.add(videoNode.id);
-    refreshSelectionVisuals();
-    scheduleSave();
-    setStatus(langIsEn()
-        ? `Shot ${String(idx + 1).padStart(2, '0')} pushed as video first frame.`
-        : `已将分镜 ${String(idx + 1).padStart(2, '0')} 推送为视频首帧。`);
-    return {imageNode, videoNode};
+    if(result){
+        node.activeShotIndex = idx;
+        scheduleSave();
+    }
+    return result;
 }
 async function runNineGridCellEdit(nodeId, idx){
     const node = nodes.find(n => n.id === nodeId);
@@ -23360,7 +23496,134 @@ function bindBatchPosterAgentControls(wrap, node){
     bindReplicaAgentSizeControls(wrap, node, batchPosterAgentPosterRef(node)?.url || '');
     syncBatchPosterSelectedAspectRatio(node);
     syncBatchPosterThemeControls(wrap, node);
+    const posterOut = batchPosterOutputForNode(node);
+    const posterRefUrl = batchPosterAgentPosterRef(node)?.url || '';
+    const openPoster = (tile) => {
+        const url = String(tile?.dataset?.batchPosterUrl || '').trim();
+        if(!url) return;
+        if(posterOut) openOutputLightbox(url, posterOut, posterRefUrl);
+        else openCanvasLightboxForUrl(url);
+    };
+    wrap.querySelectorAll('.batch-poster-tile.is-success').forEach(tile => {
+        tile.onclick = e => {
+            if(e.target.closest?.('button')) return;
+            e.stopPropagation();
+            openPoster(tile);
+        };
+        const previewBtn = tile.querySelector('[data-batch-poster-preview]');
+        if(previewBtn){
+            previewBtn.onmousedown = e => e.stopPropagation();
+            previewBtn.onclick = e => {
+                e.stopPropagation();
+                openPoster(tile);
+            };
+        }
+        const videoBtn = tile.querySelector('[data-batch-poster-video]');
+        if(videoBtn){
+            videoBtn.onmousedown = e => e.stopPropagation();
+            videoBtn.onclick = e => {
+                e.stopPropagation();
+                const url = String(tile.dataset.batchPosterUrl || '').trim();
+                if(!url) return;
+                const label = String(tile.dataset.batchPosterLabel || '01');
+                void spawnVideoFromImageUrl(node, {
+                    url,
+                    title:`海报 ${label} 首帧`,
+                    prompt:String(tile.dataset.batchPosterPrompt || '').trim(),
+                    statusText:langIsEn()
+                        ? `Poster ${label} pushed as video first frame.`
+                        : `已将海报 ${label} 推送为视频首帧。`,
+                });
+            };
+        }
+    });
+    wrap.querySelectorAll('[data-batch-poster-retry]').forEach(btn => {
+        btn.onmousedown = e => e.stopPropagation();
+        btn.onclick = e => {
+            e.stopPropagation();
+            void retryBatchPosterSlot(node.id, Number(btn.dataset.batchPosterRetry));
+        };
+    });
     updateBatchPosterRunButton(node);
+}
+function batchPosterOutputForNode(node){
+    if(!node) return null;
+    return connections
+        .filter(c => c.from === node.id)
+        .map(c => nodes.find(n => n.id === c.to))
+        .find(n => n?.type === 'output') || null;
+}
+function batchPosterActiveProgress(node){
+    const active = Object.values(node._batchPosterRuns || {}).filter(entry => entry?.status === 'running');
+    if(!active.length) return null;
+    const total = active.reduce((sum, entry) => sum + Number(entry?.progress?.total || 0), 0);
+    const current = active.reduce((sum, entry) => sum + Number(entry?.progress?.current || 0), 0);
+    const phase = active.some(entry => entry?.progress?.phase === 'llm') ? 'llm' : 'image';
+    return {phase, current, total};
+}
+function renderBatchPosterGallery(node, out){
+    const progress = batchPosterActiveProgress(node);
+    const progressPct = progress?.phase === 'llm'
+        ? 12
+        : Math.min(100, Math.max(0, progress?.total ? Math.round((progress.current / progress.total) * 100) : 0));
+    const progressHtml = progress ? `
+        <div class="batch-poster-progress">
+            <div class="batch-poster-progress-head">
+                <span>${progress.phase === 'llm'
+                    ? (langIsEn() ? 'Brainstorming themes…' : '主题脑暴中…')
+                    : (langIsEn() ? `Generating ${progress.current} / ${progress.total}` : `生成中 ${progress.current} / ${progress.total}`)}</span>
+                <span>${progressPct}%</span>
+            </div>
+            <div class="batch-poster-progress-bar"><i style="width:${progressPct}%"></i></div>
+        </div>` : '';
+    const slots = Array.isArray(node.lastBatchSlots) ? node.lastBatchSlots.slice(0, 10) : [];
+    const fallbackImages = !slots.length
+        ? (Array.isArray(out?.images) ? out.images : [])
+            .map(item => String(item?.url || '').trim())
+            .filter(Boolean)
+            .slice(-10)
+            .map((url, index) => ({
+                index,
+                status:'succeeded',
+                url,
+                theme_prompt:'',
+                title_copy:null,
+                error:'',
+            }))
+        : [];
+    const tiles = (slots.length ? slots : fallbackImages).map((slot, listIndex) => {
+        const idx = Number.isFinite(Number(slot.index)) ? Number(slot.index) : listIndex;
+        const label = String(idx + 1).padStart(2, '0');
+        const prompt = String(slot.theme_prompt || slot.title_copy?.headline || '').trim();
+        if(slot.status === 'succeeded' && slot.url){
+            return `<div class="batch-poster-tile is-success" data-batch-poster-url="${escapeAttr(slot.url)}" data-batch-poster-prompt="${escapeAttr(prompt)}" data-batch-poster-label="${label}" data-batch-poster-slot="${idx}">
+                <span class="batch-poster-tile-index">${label}</span>
+                <div class="batch-poster-tile-actions">
+                    <button type="button" class="batch-poster-tile-btn" data-batch-poster-preview="1" title="${langIsEn() ? 'Open preview' : '放大预览'}"><i data-lucide="maximize-2" aria-hidden="true"></i></button>
+                    <button type="button" class="batch-poster-tile-btn" data-batch-poster-video="1" title="${langIsEn() ? 'Set as video first frame' : '设为视频首帧'}"><i data-lucide="film" aria-hidden="true"></i></button>
+                </div>
+                <img src="${escapeAttr(slot.url)}" alt="" referrerpolicy="no-referrer" loading="lazy" />
+            </div>`;
+        }
+        if(slot.status === 'failed'){
+            return `<div class="batch-poster-tile is-failed">
+                <span class="batch-poster-tile-index">${label}</span>
+                <div class="batch-poster-tile-failed-title">${langIsEn() ? 'Failed' : '生成失败'}</div>
+                <small>${escapeHtml(String(slot.error || '').slice(0, 96) || (langIsEn() ? 'Unknown error' : '未知错误'))}</small>
+                <button type="button" class="batch-poster-tile-retry" data-batch-poster-retry="${idx}">${langIsEn() ? 'Retry' : '重试'}</button>
+            </div>`;
+        }
+        return `<div class="batch-poster-tile is-pending">
+            <span class="batch-poster-tile-index">${label}</span>
+            <div class="batch-poster-tile-skeleton"></div>
+            <span class="batch-poster-tile-pending-label">${langIsEn() ? 'Generating…' : '生成中…'}</span>
+        </div>`;
+    }).join('');
+    if(!progressHtml && !tiles) return '';
+    return `<div class="batch-poster-gallery-wrap">
+        ${progressHtml}
+        ${tiles ? `<div class="batch-poster-gallery">${tiles}</div>` : ''}
+    </div>`;
 }
 function renderBatchPosterAgentBody(node){
     normalizeBatchPosterAgentNode(node);
@@ -23373,6 +23636,9 @@ function renderBatchPosterAgentBody(node){
     const wrap = document.createElement('div');
     wrap.className = 'generator-body batch-poster-agent-body agent-h-body';
     const batchPosterBtn = agentPendingRunState(node.id, langIsEn() ? 'Run Batch' : '一键批量生成', langIsEn() ? 'Generating' : '生成中');
+    const batchOut = batchPosterOutputForNode(node);
+    const galleryHtml = renderBatchPosterGallery(node, batchOut);
+    const planBBadge = isBatchPosterPlanB(node) ? '<span class="batch-poster-planb-badge">Plan B</span>' : '';
     wrap.innerHTML = `
         <div class="agent-h-panes">
             <div class="agent-h-col agent-h-col-scroll">
@@ -23391,7 +23657,7 @@ function renderBatchPosterAgentBody(node){
                     ${batchPosterThemeSectionHtml(node)}
                 </div>
                 <details class="agent-advanced-fold">
-                    <summary>${langIsEn() ? 'Advanced settings' : '高级设置'}</summary>
+                    <summary>${langIsEn() ? 'Advanced settings' : '高级设置'}${planBBadge}</summary>
                     <div class="agent-advanced-fold-body">
                         <div class="batch-poster-section">
                             <label class="batch-poster-field">
@@ -23414,6 +23680,7 @@ function renderBatchPosterAgentBody(node){
                 </details>
             </div>
         </div>
+        ${galleryHtml}
         <div class="agent-h-foot">
             <div class="gen-run-row batch-poster-run-row">
                 ${agentGenRunActionsHtml(node.id, `<button type="button" class="gen-btn batch-poster-run-btn ${batchPosterBtn.runningCls}"><i data-lucide="layers" class="w-4 h-4"></i><span>${escapeHtml(batchPosterBtn.label)}</span></button>`)}
