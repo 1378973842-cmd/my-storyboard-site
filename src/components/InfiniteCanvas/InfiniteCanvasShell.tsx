@@ -69,17 +69,15 @@ type FlyoutGroup = {
 
 const AGENT_FLYOUT_GROUPS: FlyoutGroup[] = [
   {
-    heading: 'Agent',
+    heading: '专精工作流',
     items: [
-      { icon: 'bot', label: '复刻 Agent', desc: '角色一致性复刻', action: () => canvasWin['addReplicaAgentNode']?.() },
-      { icon: 'wand-sparkles', label: '修图 Agent', desc: '局部修复与润色', action: () => canvasWin['addImageRepairAgentNode']?.() },
-      { icon: 'layout-grid', label: 'Poster Agent', desc: '批量海报编排', action: () => canvasWin['addBatchPosterAgentNode']?.() },
-      { icon: 'grid-3x3', label: '九宫格 Agent', desc: '分镜九宫格生成', action: () => canvasWin['addNineGridAgentNode']?.() },
+      { icon: 'bot', label: '画面复刻', desc: '角色一致性复刻', action: () => canvasWin['addReplicaAgentNode']?.() },
+      { icon: 'wand-sparkles', label: '四步精修', desc: '局部修复与润色', action: () => canvasWin['addImageRepairAgentNode']?.() },
+      { icon: 'layout-grid', label: '批量海报', desc: '批量海报编排', action: () => canvasWin['addBatchPosterAgentNode']?.() },
+      { icon: 'grid-3x3', label: '九宫格分镜', desc: '分镜九宫格生成', action: () => canvasWin['addNineGridAgentNode']?.() },
       { icon: 'repeat-2', label: 'Slots 循环视频', desc: '槽位循环成片', action: () => canvasWin['addSlotsLoopVideoAgentNode']?.() },
       { icon: 'film', label: 'Mx-Shell 提示词', desc: '影壳提示词编排', action: () => canvasWin['addMxShellPromptAgentNode']?.() },
-      { icon: 'file-text', label: 'Mx-Shell 展示', desc: '提示词结果展示', action: () => canvasWin['addMxShellPromptViewNode']?.() },
-      { icon: 'clapperboard', label: 'DeepWhite 分镜', desc: '导演分镜 Agent', action: () => canvasWin['addDeepWhiteShotAgentNode']?.() },
-      { icon: 'book-open', label: 'DeepWhite 文档', desc: '分镜文档输出', action: () => canvasWin['addDeepWhiteShotViewNode']?.() },
+      { icon: 'clapperboard', label: 'DeepWhite 分镜', desc: '导演分镜编排', action: () => canvasWin['addDeepWhiteShotAgentNode']?.() },
     ],
   },
 ];
@@ -810,67 +808,67 @@ export const InfiniteCanvasShell = memo(function InfiniteCanvasShell({
                               <span className="menu-btn-desc">从视频反推提示词</span>
                           </span>
                       </button>
-                      <div className="menu-section-title">Agent</div>
+                      <div className="menu-section-title">专精工作流</div>
                       <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('replicaAgent')}>
                           <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="bot" className="w-4 h-4"></i></span>
                           <span className="menu-btn-copy">
-                              <span className="menu-btn-title">复刻 Agent</span>
+                              <span className="menu-btn-title">画面复刻</span>
                               <span className="menu-btn-desc">角色一致性复刻</span>
                           </span>
                       </button>
                       <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('imageRepairAgent')}>
                           <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="wand-sparkles" className="w-4 h-4"></i></span>
                           <span className="menu-btn-copy">
-                              <span className="menu-btn-title">修图 Agent</span>
+                              <span className="menu-btn-title">四步精修</span>
                               <span className="menu-btn-desc">局部修复与润色</span>
                           </span>
                       </button>
                       <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('batchPosterAgent')}>
                           <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="layout-grid" className="w-4 h-4"></i></span>
                           <span className="menu-btn-copy">
-                              <span className="menu-btn-title">Batch Poster Agent</span>
+                              <span className="menu-btn-title">批量海报</span>
                               <span className="menu-btn-desc">批量海报编排</span>
                           </span>
                       </button>
                       <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('nineGridAgent')}>
                           <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="grid-3x3" className="w-4 h-4"></i></span>
                           <span className="menu-btn-copy">
-                              <span className="menu-btn-title">九宫格 Agent</span>
+                              <span className="menu-btn-title">九宫格分镜</span>
                               <span className="menu-btn-desc">分镜九宫格生成</span>
                           </span>
                       </button>
                       <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('slotsLoopVideoAgent')}>
                           <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="repeat-2" className="w-4 h-4"></i></span>
                           <span className="menu-btn-copy">
-                              <span className="menu-btn-title">Slots 循环视频 Agent</span>
+                              <span className="menu-btn-title">Slots 循环视频</span>
                               <span className="menu-btn-desc">槽位循环成片</span>
                           </span>
                       </button>
                       <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('mxShellPromptAgent')}>
                           <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="film" className="w-4 h-4"></i></span>
                           <span className="menu-btn-copy">
-                              <span className="menu-btn-title">Mx-Shell 提示词 Agent</span>
+                              <span className="menu-btn-title">Mx-Shell 提示词</span>
                               <span className="menu-btn-desc">影壳提示词编排</span>
                           </span>
                       </button>
                       <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('mxShellPolishAgent')}>
                           <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="wand-sparkles" className="w-4 h-4"></i></span>
                           <span className="menu-btn-copy">
-                              <span className="menu-btn-title">Mx-Shell 润色 Agent</span>
+                              <span className="menu-btn-title">Mx-Shell 润色</span>
                               <span className="menu-btn-desc">提示词润色优化</span>
                           </span>
                       </button>
                       <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('deepWhiteShotAgent')}>
                           <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="clapperboard" className="w-4 h-4"></i></span>
                           <span className="menu-btn-copy">
-                              <span className="menu-btn-title">DeepWhite 导演分镜 Agent</span>
+                              <span className="menu-btn-title">DeepWhite 分镜</span>
                               <span className="menu-btn-desc">导演分镜编排</span>
                           </span>
                       </button>
                       <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('pixarAdScriptAgent')}>
                           <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="sparkles" className="w-4 h-4"></i></span>
                           <span className="menu-btn-copy">
-                              <span className="menu-btn-title">故事动画分镜 Agent</span>
+                              <span className="menu-btn-title">故事动画分镜</span>
                               <span className="menu-btn-desc">故事动画分镜脚本</span>
                           </span>
                       </button>

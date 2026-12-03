@@ -127,6 +127,14 @@ const LISTED_PARAM_KEYS = [
   'duration', 'aspectRatio', 'enhancePrompt', 'enableUpsample', 'watermark', 'cameraFixed',
   'generateAudio', 'realPersonMode', 'useFrameRoles', 'fidelity',
   'llmProvider', 'systemPrompt', 'chatInput',
+  // 专精工作流高频参数：create/update 共用，保持 create - update === ['replacesNodeId']
+  'style_prompt', 'textModel', 'imageModel',
+  'batch_count', 'selectedPreset', 'selectedThemeId', 'custom_theme', 'base_prompt',
+  'pipelineMode', 'selectedAspectRatio',
+  'autoCrop', 'cropPadding', 'cropGap', 'refNames',
+  'creative_idea',
+  'mode', 'cameraIntensity', 'atmosphere',
+  'scene', 'scene_name', 'director_hint',
 ] as const;
 
 // story：九宫格 Phase A 读这个字段。不在名单里时，提案写它会整批被拒。

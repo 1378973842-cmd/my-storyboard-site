@@ -4089,6 +4089,20 @@ assert.equal(updateKeys.includes('story'), true);
 assert.equal(updateKeys.includes('reason'), true);
 assert.equal(updateKeys.includes('replacesNodeId'), false);
 assert.deepEqual(createKeys.filter((key) => !updateKeys.includes(key)), ['replacesNodeId']);
+const specializedParamKeys = [
+  'style_prompt', 'textModel', 'imageModel',
+  'batch_count', 'selectedPreset', 'selectedThemeId', 'custom_theme', 'base_prompt',
+  'pipelineMode', 'selectedAspectRatio',
+  'autoCrop', 'cropPadding', 'cropGap', 'refNames',
+  'creative_idea',
+  'mode', 'cameraIntensity', 'atmosphere',
+  'scene', 'scene_name', 'director_hint',
+] as const;
+for (const key of specializedParamKeys) {
+  assert.equal(createKeys.includes(key), true);
+  assert.equal(updateKeys.includes(key), true);
+}
+assert.deepEqual(createKeys.filter((key) => !updateKeys.includes(key)), ['replacesNodeId']);
 const durationPatch = { type: 'update_node_params' as const, nodeId: 'video-1', patch: { duration: 6 } };
 assert.doesNotThrow(() => rejectUnknownCanvasParamKeys([durationPatch]));
 const staleAfterGate = invalidationActions(snapshot, [durationPatch]);
