@@ -106,7 +106,10 @@ export function CoverHomeWorkspace() {
   }, [attachments.length, expanded, menu, prompt, scriptFile]);
 
   useEffect(() => {
-    if (!expanded) return;
+    if (!expanded) {
+      textareaRef.current?.blur();
+      return;
+    }
     const frame = requestAnimationFrame(() => textareaRef.current?.focus());
     return () => cancelAnimationFrame(frame);
   }, [expanded]);
@@ -271,43 +274,28 @@ export function CoverHomeWorkspace() {
     <div className="relative z-10 flex min-h-[100dvh] w-full flex-col">
       <div className="cover-home-main mx-auto flex w-full max-w-[980px] flex-1 flex-col px-6 md:px-10">
         <h1 className="cover-home-title font-headline">把脑海里的画面，直接拍成电影</h1>
-        <div ref={dockRef} className="cover-home-agent-dock-wrap">
-          <AnimatePresence initial={false} mode="wait">
-            {!expanded ? (
-              <motion.button
-                key="cover-agent-capsule"
-                type="button"
-                layout
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={spring}
-                className="cover-home-agent-capsule"
-                onClick={() => setExpanded(true)}
-                aria-label="打开 Agent 创作输入"
-              >
-                <span className="cover-home-agent-badge" aria-hidden="true">
-                  <Sparkles className="h-4 w-4" strokeWidth={1.6} />
-                </span>
-                <span className="cover-home-agent-capsule-copy">
-                  <span>描述想法、上传参考图或输入</span>
-                  <kbd className="cover-home-agent-kbd">/</kbd>
-                  <span>调用技能，让 Agent 帮你开始画布创作</span>
-                </span>
-                <span className={cn('cover-home-agent-send-btn', canSend && 'is-ready')} aria-hidden="true">
-                  <ArrowUp className="h-4 w-4" strokeWidth={2.25} />
-                </span>
-              </motion.button>
-            ) : (
-              <motion.div
-                key="cover-agent-dock"
-                layout
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: 8 }}
-                transition={spring}
-                className="cover-home-prompt-shell cover-home-agent-dock"
-              >
+        <div ref={dockRef} className={cn('cover-home-agent-dock-wrap', expanded && 'is-expanded')}>
+          <div className={cn('cover-home-agent-shell', expanded && 'is-expanded')}>
+            <button
+              type="button"
+              className="cover-home-agent-capsule cover-home-agent-capsule-row"
+              onClick={() => setExpanded(true)}
+              aria-label="打开 Agent 创作输入"
+              tabIndex={expanded ? -1 : 0}
+            >
+              <span className="cover-home-agent-badge" aria-hidden="true">
+                <Sparkles className="h-4 w-4" strokeWidth={1.6} />
+              </span>
+              <span className="cover-home-agent-capsule-copy">
+                <span>描述想法、上传参考图或输入</span>
+                <kbd className="cover-home-agent-kbd">/</kbd>
+                <span>调用技能，让 Agent 帮你开始画布创作</span>
+              </span>
+              <span className={cn('cover-home-agent-send-btn', canSend && 'is-ready')} aria-hidden="true">
+                <ArrowUp className="h-4 w-4" strokeWidth={2.25} />
+              </span>
+            </button>
+            <div className="cover-home-agent-expanded" aria-hidden={!expanded}>
                 {(selectedSkill || attachments.length || scriptFile) ? (
                   <div className="cover-home-agent-chips">
                     {selectedSkill ? (
@@ -355,8 +343,14 @@ export function CoverHomeWorkspace() {
                       return;
                     }
                     if (e.key === '/') {
-                      e.preventDefault();
-                      setMenu('skills');
+                      const beforeSlash = prompt.slice(
+                        0,
+                        e.currentTarget.selectionStart ?? prompt.length,
+                      );
+                      if (!prompt || /\s$/.test(beforeSlash)) {
+                        e.preventDefault();
+                        setMenu('skills');
+                      }
                     }
                   }}
                   rows={3}
@@ -478,9 +472,8 @@ export function CoverHomeWorkspace() {
                     handleScriptFile(file);
                   }}
                 />
-              </motion.div>
-            )}
-          </AnimatePresence>
+            </div>
+          </div>
         </div>
 
         <motion.div
