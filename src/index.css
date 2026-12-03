@@ -1743,10 +1743,12 @@ html[data-theme="light"] body {
   }
 
   /* 主页 Agent 输入坞：未聚焦单行胶囊 → 聚焦展开 */
+  /* 144px 槽位必须容纳 58px 胶囊与 ~143px 展开坞；shell 不得改回 absolute。 */
   .cover-home-agent-dock-wrap {
     position: relative;
     z-index: 35;
     width: 100%;
+    flex: 0 0 auto;
     min-height: 144px;
     display: flex;
     align-items: center;
