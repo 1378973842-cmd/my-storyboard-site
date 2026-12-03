@@ -124,6 +124,20 @@ function extractPreviewUrl(doc: CanvasDocument): string {
     }
   };
 
+  // 自承载节点：九宫格切图/整板、批量海报成功槽、精修复刻生成结果。
+  for (const node of nodes) {
+    if (Array.isArray(node.croppedUrls)) {
+      for (const url of node.croppedUrls as unknown[]) push(url);
+    }
+    if (node.gridUrl) push(node.gridUrl);
+    if (Array.isArray(node.lastBatchSlots)) {
+      for (const slot of node.lastBatchSlots as Record<string, unknown>[]) {
+        if (String(slot?.status || '') === 'succeeded') push(slot?.url);
+      }
+    }
+  }
+  if (urls.length) return urls[urls.length - 1];
+
   for (const node of nodes) {
     if (node.type === "output" && Array.isArray(node.images)) {
       for (const img of node.images as Record<string, unknown>[]) push(img?.url);

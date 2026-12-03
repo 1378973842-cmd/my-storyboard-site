@@ -17128,14 +17128,16 @@ async function applyImageGridSplit(){
     if(!blobs.length) return;
     const files = await uploadImageBlobs(blobs);
     if(files.length){
-        const out = imageEditorOutputNode(node);
         const urls = files.map(file => file.url).filter(Boolean);
-        const layout = gridLayoutFromRects(rects);
-        appendOutputImages(out, urls, {url:node.url, name:node.name || 'source image'}, urls.map((url, i) => ({
-            runMs:0,
-            run:{prompt:'宫格切分', refs:[{url:node.url, name:node.name || 'source image'}]},
-            grid:{...layout, row:rects[i]?.row || 0, col:rects[i]?.col || 0, w:rects[i]?.w || 1, h:rects[i]?.h || 1}
-        })), layout);
+        if(urls.length === 1){
+            await spawnImageFromImageUrl(node, {
+                url:urls[0],
+                title:`${base}_split`,
+                statusText:langIsEn() ? 'Grid split image added.' : '已拆出宫格图片。',
+            });
+        } else {
+            spawnImagesFromUrls(node, urls, { titlePrefix:base, columns:3 });
+        }
         closeImageEditor();
         render();
         scheduleSave();
@@ -22015,6 +22017,7 @@ async function runBatchPosterImageSlot(genStub, themeSlot, basePrompt, posterRef
         canvasTaskId:taskInfo.task_id,
         canvasTaskType:'online-image',
         batchPosterRunToken:runToken,
+        appendGenerated:true,
     });
     if(out){
         noteCanvasAgentOutputHost(ownerNodeId, out);
@@ -22083,6 +22086,7 @@ async function runBatchPosterImageSlotPlanB(genStub, themeSlot, basePrompt, post
         canvasTaskType:'online-image',
         batchPosterRunToken:runToken,
         stageLabel:langIsEn() ? 'Refining titles (gpt-image-2)…' : '标题精修 (gpt-image-2)…',
+        appendGenerated:true,
     });
     if(out){
         noteCanvasAgentOutputHost(ownerNodeId, out);
@@ -22201,6 +22205,7 @@ async function executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPending
                 slot.lastError = result.status === 'succeeded' && result.url
                     ? ''
                     : (result.error || (langIsEn() ? 'No poster URL returned' : '未返回海报 URL'));
+                if(slot.status === 'succeeded' && slot.url) mergeGeneratedOutputs(node, [slot.url], true);
                 const done = slots.filter(s => s.status === 'succeeded').length;
                 updateBatchPosterRunProgress(node, runToken, {phase:'image', current:done, total:count});
                 persistBatchPosterSlots(node, slots, ctx.pipelineMode);
@@ -22308,23 +22313,24 @@ async function runBatchPosterAgent(nodeId, opts={}){
             : (langIsEn() ? 'Batch Poster Agent (Plan B)' : 'Batch Poster B计划'))
         : (langIsEn() ? 'Batch Poster Agent' : 'Batch Poster 批量海报'), refs);
     let out = outputForNode(node, 460);
+    const host = out || node;
     const llmStageLabel = batchPosterBrainstormStatusLabelFromCfg(ctx.brainstorm);
-    if(out){
-        noteCanvasAgentOutputHost(node, out);
-        out._pending = [
-            ...(out._pending || []),
+    if(host){
+        if(out) noteCanvasAgentOutputHost(node, host);
+        host._pending = [
+            ...(host._pending || []),
             ...llmPendingIds.map(id => makePending(id, run, {
                 stageLabel:llmStageLabel,
                 batchPosterRunToken:runToken,
             })),
         ];
     }
-    refreshRunNodes(node, out);
+    refreshRunNodes(node, host);
     scheduleSave();
     refreshNodes([nodeId]);
     setStatus(batchPosterBrainstormStatusLabelFromCfg(ctx.brainstorm));
-    if(opts.cascade) await executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPendingIds, true);
-    else void executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPendingIds, false);
+    if(opts.cascade) await executeBatchPosterRun(nodeId, runToken, ctx, run, host, llmPendingIds, true);
+    else void executeBatchPosterRun(nodeId, runToken, ctx, run, host, llmPendingIds, false);
 }
 async function retryBatchPosterSlot(nodeId, slotIndex){
     const node = nodes.find(n => n.id === nodeId);
@@ -22345,6 +22351,7 @@ async function retryBatchPosterSlot(nodeId, slotIndex){
     const basePrompt = String(node.base_prompt || BATCH_POSTER_BASE_PROMPT);
     const genStub = snapshotBatchPosterGenStub(node);
     const out = outputForNode(node, 460);
+    const host = out || node;
     const refs = [{url:posterRef.url, name:posterRef.name || 'poster'}];
     const runToken = uid('bpr');
     const run = runSnapshot(node, langIsEn() ? 'Batch Poster retry' : 'Batch Poster 单张重试', refs);
@@ -22370,16 +22377,21 @@ async function retryBatchPosterSlot(nodeId, slotIndex){
             }
         }
         const result = planB
-            ? await runBatchPosterImageSlotPlanB(genStub, slot, basePrompt, posterRef, planBTitleCopy, run, out, node.id, runToken, {
+            ? await runBatchPosterImageSlotPlanB(genStub, slot, basePrompt, posterRef, planBTitleCopy, run, host, node.id, runToken, {
                 planBThemeCopy,
                 retryAttempt:0,
             })
-            : await runBatchPosterImageSlot(genStub, slot, basePrompt, posterRef, run, out, node.id, runToken, 0);
+            : await runBatchPosterImageSlot(genStub, slot, basePrompt, posterRef, run, host, node.id, runToken, 0);
         if(result.status === 'succeeded' && result.url){
             saved.status = 'succeeded';
             saved.url = result.url;
             saved.error = '';
-            setStatus(langIsEn() ? 'Poster retried and added to output.' : '海报已重试成功并追加到 Output。');
+            mergeGeneratedOutputs(node, [result.url], true);
+            if(out?.type === 'output') {
+                setStatus(langIsEn() ? 'Poster retried and added to output.' : '海报已重试成功并追加到 Output。');
+            } else {
+                setStatus(langIsEn() ? 'Poster retried and added to the node.' : '海报已重试成功并写入节点。');
+            }
         } else {
             saved.status = 'failed';
             saved.url = '';
@@ -22680,6 +22692,7 @@ async function syncNineGridSpawnedOutputs(node, croppedUrls, opts={}){
         appendOutputImages(out, croppedUrls, refs[0] || null, metas, layout);
     }
     node.croppedUrls = croppedUrls.slice();
+    mergeGeneratedOutputs(node, croppedUrls, true);
     const refreshIds = [node.id];
     if(out) refreshIds.push(out.id);
     refreshNodes(refreshIds);
@@ -22702,6 +22715,7 @@ async function syncNineGridBoardOutput(node, gridUrl){
         }]);
     }
     node.croppedUrls = [];
+    mergeGeneratedOutputs(node, [url], true);
     const refreshIds = [node.id];
     if(out) refreshIds.push(out.id);
     refreshNodes(refreshIds);
@@ -22920,23 +22934,22 @@ function findRightSpawnPoint(anchor, width, height, gap=48, minVisualWidth=0){
 function syncNineGridCellOutput(node, idx, url){
     if(!node || node.type !== 'nineGridAgent' || !url) return false;
     const out = outputForNode(node, 460);
-    if(!out) return false;
     const row = Math.floor(idx / 3);
     const col = idx % 3;
     if(!node.lastOutputGroupId) node.lastOutputGroupId = uid('ngrid');
     const groupId = String(node.lastOutputGroupId || '');
-    const target = (Array.isArray(out.images) ? out.images : []).find(item => (
+    const target = out ? (Array.isArray(out.images) ? out.images : []).find(item => (
         item?.grid
         && Number(item.grid.row) === row
         && Number(item.grid.col) === col
         && (!item.grid.groupId || String(item.grid.groupId) === groupId)
-    ));
+    )) : null;
     const prompt = String(node.shots?.[idx]?.prompt || '').trim();
     if(target){
         target.url = url;
         target.prompt = prompt;
         target.model = resolveImageModel(node.model);
-    } else {
+    } else if(out){
         const layout = {type:'grid-split', groupId, rows:3, cols:3};
         const refs = nineGridAgentRefs(node);
         appendOutputImages(out, [url], refs[0] || null, [{
@@ -22947,9 +22960,50 @@ function syncNineGridCellOutput(node, idx, url){
             grid:{...layout, row, col, w:16, h:9},
         }], layout);
     }
-    refreshNodes([node.id, out.id]);
+    mergeGeneratedOutputs(node, [url], true);
+    const refreshIds = [node.id];
+    if(out) refreshIds.push(out.id);
+    refreshNodes(refreshIds);
     scheduleSave();
     return true;
+}
+function spawnImagesFromUrls(anchorNode, urls, { titlePrefix='Image', columns=3 } = {}){
+    const list = (Array.isArray(urls) ? urls : []).map(url => String(url || '').trim()).filter(Boolean);
+    if(!anchorNode || !list.length) return [];
+    const tileW = 260;
+    const tileH = 180;
+    const gap = 18;
+    const start = findRightSpawnPoint(anchorNode, tileW, tileH);
+    const created = [];
+    pushUndo();
+    withSilentAddNode(() => {
+        list.forEach((url, index) => {
+            const col = index % Math.max(1, columns);
+            const row = Math.floor(index / Math.max(1, columns));
+            const imageNode = addImageNode({
+                x:start.x + col * (tileW + gap),
+                y:start.y + row * (tileH + gap),
+            });
+            imageNode.w = tileW;
+            imageNode.h = tileH;
+            imageNode.url = url;
+            imageNode.name = `${titlePrefix} ${String(index + 1).padStart(2, '0')}`;
+            imageNode.title = imageNode.name;
+            imageNode.previewRoundUrls = [url];
+            imageNode.runStatus = 'done';
+            if(canConnect(anchorNode.id, imageNode.id)){
+                connections.push({id:uid('c'), from:anchorNode.id, to:imageNode.id});
+            }
+            created.push(imageNode);
+        });
+    });
+    if(!created.length) return [];
+    commitStructureDomPatch({addedIds:created.map(node => node.id), refreshIds:created.map(node => node.id)});
+    selected.clear();
+    created.forEach(node => selected.add(node.id));
+    refreshSelectionVisuals();
+    scheduleSave();
+    return created;
 }
 async function spawnImageFromImageUrl(anchorNode, { url, title, statusText } = {}){
     const imageUrl = String(url || '').trim();
@@ -23554,10 +23608,15 @@ function bindBatchPosterAgentControls(wrap, node){
     syncBatchPosterThemeControls(wrap, node);
     const posterOut = batchPosterOutputForNode(node);
     const posterRefUrl = batchPosterAgentPosterRef(node)?.url || '';
+    const succeededUrls = [...new Set((Array.isArray(node.lastBatchSlots) ? node.lastBatchSlots : [])
+        .filter(slot => slot?.status === 'succeeded' && slot?.url)
+        .map(slot => String(slot.url).trim())
+        .filter(Boolean))];
     const openPoster = (tile) => {
         const url = String(tile?.dataset?.batchPosterUrl || '').trim();
         if(!url) return;
-        if(posterOut) openOutputLightbox(url, posterOut, posterRefUrl);
+        if(posterOut) openOutputLightbox(url, posterOut, posterRefUrl, succeededUrls);
+        else if(succeededUrls.length) openOutputLightbox(url, null, '', succeededUrls);
         else openCanvasLightboxForUrl(url);
     };
     wrap.querySelectorAll('.batch-poster-tile.is-success').forEach(tile => {
@@ -36936,8 +36995,8 @@ function agentResultPreviewUrls(node){
 }
 function renderAgentResultStageHtml(node){
     if(!node || isGenConsoleNode(node)) return '';
-    // App #3/#4 使用卡内自承载双栏对比，避免顶部再叠加一层大图与双份导航。
-    if(node.type === 'imageRepairAgent' || node.type === 'replicaAgent') return '';
+    // App #1/#3/#4 使用卡内自承载预览，避免顶部再叠加一层大图与双份导航。
+    if(node.type === 'nineGridAgent' || node.type === 'imageRepairAgent' || node.type === 'replicaAgent') return '';
     // RH 自带三栏输出区，勿再挂顶部结果台（会与右侧输出重复并撑出滚动条）
     if(node.type === 'rh') return '';
     if(!CANVAS_GENERATOR_TYPES.includes(node.type)) return '';
@@ -37039,9 +37098,8 @@ function hasDownstreamGenerator(nodeId){
 function shouldCreateOutputForNode(node){
     if(!node) return false;
     if(hasExplicitOutputConnection(node.id)) return true;
-    // 轻量 Gen Console：媒体生成类结果落本节点，不自动建 Output（仅手连才双写）
-    // 九宫格整板仍由 outputForNode 落到 Output，不能跟着这条短路。
-    if(CANVAS_GENERATOR_TYPES.includes(node.type) && node.type !== 'nineGridAgent') return false;
+    // 轻量 Gen Console / 批量海报 / 九宫格均自承载；仅老画布显式连线 Output 才双写。
+    if(CANVAS_GENERATOR_TYPES.includes(node.type) || node.type === 'batchPosterAgent') return false;
     return !hasDownstreamGenerator(node.id);
 }
 function outputForNode(node, dx=460){
@@ -41682,7 +41740,7 @@ function navigateOutputLightbox(direction){
     const next = items[(idx + direction + items.length) % items.length];
     const nextOut = next.outId ? nodes.find(n => n.id === next.outId) : null;
     if(nextOut && isGenConsoleNode(nextOut)) openGeneratorHistoryLightbox(nextOut, next.url);
-    else openOutputLightbox(next.url, nextOut, undefined, currentOutputGalleryUrls);
+    else openOutputLightbox(next.url, nextOut, !nextOut ? currentOutputCompareUrl : undefined, currentOutputGalleryUrls);
     return true;
 }
 function bindOutputLightboxFavorite(url, out, meta){
