@@ -75,9 +75,6 @@ const AGENT_FLYOUT_GROUPS: FlyoutGroup[] = [
       { icon: 'wand-sparkles', label: '四步精修', desc: '局部修复与润色', action: () => canvasWin['addImageRepairAgentNode']?.() },
       { icon: 'layout-grid', label: '批量海报', desc: '批量海报编排', action: () => canvasWin['addBatchPosterAgentNode']?.() },
       { icon: 'grid-3x3', label: '九宫格分镜', desc: '分镜九宫格生成', action: () => canvasWin['addNineGridAgentNode']?.() },
-      { icon: 'repeat-2', label: 'Slots 循环视频', desc: '槽位循环成片', action: () => canvasWin['addSlotsLoopVideoAgentNode']?.() },
-      { icon: 'film', label: 'Mx-Shell 提示词', desc: '影壳提示词编排', action: () => canvasWin['addMxShellPromptAgentNode']?.() },
-      { icon: 'clapperboard', label: 'DeepWhite 分镜', desc: '导演分镜编排', action: () => canvasWin['addDeepWhiteShotAgentNode']?.() },
     ],
   },
 ];
@@ -835,41 +832,6 @@ export const InfiniteCanvasShell = memo(function InfiniteCanvasShell({
                           <span className="menu-btn-copy">
                               <span className="menu-btn-title">九宫格分镜</span>
                               <span className="menu-btn-desc">分镜九宫格生成</span>
-                          </span>
-                      </button>
-                      <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('slotsLoopVideoAgent')}>
-                          <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="repeat-2" className="w-4 h-4"></i></span>
-                          <span className="menu-btn-copy">
-                              <span className="menu-btn-title">Slots 循环视频</span>
-                              <span className="menu-btn-desc">槽位循环成片</span>
-                          </span>
-                      </button>
-                      <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('mxShellPromptAgent')}>
-                          <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="film" className="w-4 h-4"></i></span>
-                          <span className="menu-btn-copy">
-                              <span className="menu-btn-title">Mx-Shell 提示词</span>
-                              <span className="menu-btn-desc">影壳提示词编排</span>
-                          </span>
-                      </button>
-                      <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('mxShellPolishAgent')}>
-                          <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="wand-sparkles" className="w-4 h-4"></i></span>
-                          <span className="menu-btn-copy">
-                              <span className="menu-btn-title">Mx-Shell 润色</span>
-                              <span className="menu-btn-desc">提示词润色优化</span>
-                          </span>
-                      </button>
-                      <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('deepWhiteShotAgent')}>
-                          <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="clapperboard" className="w-4 h-4"></i></span>
-                          <span className="menu-btn-copy">
-                              <span className="menu-btn-title">DeepWhite 分镜</span>
-                              <span className="menu-btn-desc">导演分镜编排</span>
-                          </span>
-                      </button>
-                      <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('pixarAdScriptAgent')}>
-                          <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="sparkles" className="w-4 h-4"></i></span>
-                          <span className="menu-btn-copy">
-                              <span className="menu-btn-title">故事动画分镜</span>
-                              <span className="menu-btn-desc">故事动画分镜脚本</span>
                           </span>
                       </button>
                       <div className="menu-section-title">输出</div>
