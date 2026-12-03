@@ -88,6 +88,7 @@ export function CoverHomeWorkspace() {
 
   const canSend = Boolean(prompt.trim() || attachments.length || scriptFile);
   const selectedSkill = agentPlaybooks.find((item) => item.id === skillId);
+  const hasChips = Boolean(selectedSkill || attachments.length || scriptFile);
 
   useEffect(() => {
     if (!expanded) return;
@@ -275,7 +276,7 @@ export function CoverHomeWorkspace() {
       <div className="cover-home-main mx-auto flex w-full max-w-[980px] flex-1 flex-col px-6 md:px-10">
         <h1 className="cover-home-title font-headline">把脑海里的画面，直接拍成电影</h1>
         <div ref={dockRef} className={cn('cover-home-agent-dock-wrap', expanded && 'is-expanded')}>
-          <div className={cn('cover-home-agent-shell', expanded && 'is-expanded')}>
+          <div className={cn('cover-home-agent-shell', expanded && 'is-expanded', hasChips && 'has-chips')}>
             <button
               type="button"
               className="cover-home-agent-capsule cover-home-agent-capsule-row"
@@ -296,7 +297,7 @@ export function CoverHomeWorkspace() {
               </span>
             </button>
             <div className="cover-home-agent-expanded" aria-hidden={!expanded}>
-                {(selectedSkill || attachments.length || scriptFile) ? (
+                {hasChips ? (
                   <div className="cover-home-agent-chips">
                     {selectedSkill ? (
                       <span className="cover-home-agent-chip is-skill">
@@ -400,56 +401,6 @@ export function CoverHomeWorkspace() {
                   </button>
                 </div>
 
-                <AnimatePresence>
-                  {menu === 'plus' ? (
-                    <motion.div
-                      key="cover-agent-plus-menu"
-                      initial={{ opacity: 0, y: 6, scale: 0.98 }}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={{ opacity: 0, y: 4, scale: 0.98 }}
-                      className="cover-home-agent-menu cover-home-agent-menu-plus"
-                    >
-                      <button type="button" onClick={() => attachmentInputRef.current?.click()}>
-                        <ImagePlus className="h-4 w-4" strokeWidth={1.7} />
-                        <span>上传参考图 / 视频</span>
-                      </button>
-                      <button type="button" onClick={() => scriptInputRef.current?.click()}>
-                        <FileText className="h-4 w-4" strokeWidth={1.7} />
-                        <span>上传脚本文档（txt/md/docx/pdf）</span>
-                      </button>
-                    </motion.div>
-                  ) : null}
-                  {menu === 'skills' ? (
-                    <motion.div
-                      key="cover-agent-skill-menu"
-                      initial={{ opacity: 0, y: 6, scale: 0.98 }}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={{ opacity: 0, y: 4, scale: 0.98 }}
-                      className="cover-home-agent-menu cover-home-agent-menu-skills"
-                    >
-                      <div className="cover-home-agent-menu-head">选择技能</div>
-                      {agentPlaybooks.map((item) => (
-                        <button
-                          key={item.id}
-                          type="button"
-                          className={item.id === skillId ? 'is-active' : ''}
-                          onClick={() => {
-                            setSkillId(item.id);
-                            setMenu(null);
-                            textareaRef.current?.focus();
-                          }}
-                        >
-                          <Sparkles className="h-4 w-4" strokeWidth={1.7} />
-                          <span>
-                            <strong>{item.title}</strong>
-                            <small>{item.when}</small>
-                          </span>
-                        </button>
-                      ))}
-                    </motion.div>
-                  ) : null}
-                </AnimatePresence>
-
                 <input
                   ref={attachmentInputRef}
                   type="file"
@@ -474,6 +425,55 @@ export function CoverHomeWorkspace() {
                 />
             </div>
           </div>
+          <AnimatePresence>
+            {menu === 'plus' ? (
+              <motion.div
+                key="cover-agent-plus-menu"
+                initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                className="cover-home-agent-menu cover-home-agent-menu-plus"
+              >
+                <button type="button" onClick={() => attachmentInputRef.current?.click()}>
+                  <ImagePlus className="h-4 w-4" strokeWidth={1.7} />
+                  <span>上传参考图 / 视频</span>
+                </button>
+                <button type="button" onClick={() => scriptInputRef.current?.click()}>
+                  <FileText className="h-4 w-4" strokeWidth={1.7} />
+                  <span>上传脚本文档（txt/md/docx/pdf）</span>
+                </button>
+              </motion.div>
+            ) : null}
+            {menu === 'skills' ? (
+              <motion.div
+                key="cover-agent-skill-menu"
+                initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                className="cover-home-agent-menu cover-home-agent-menu-skills"
+              >
+                <div className="cover-home-agent-menu-head">选择技能</div>
+                {agentPlaybooks.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={item.id === skillId ? 'is-active' : ''}
+                    onClick={() => {
+                      setSkillId(item.id);
+                      setMenu(null);
+                      textareaRef.current?.focus();
+                    }}
+                  >
+                    <Sparkles className="h-4 w-4" strokeWidth={1.7} />
+                    <span>
+                      <strong>{item.title}</strong>
+                      <small>{item.when}</small>
+                    </span>
+                  </button>
+                ))}
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
         </div>
 
         <motion.div

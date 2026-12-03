@@ -1750,17 +1750,15 @@ html[data-theme="light"] body {
     width: 100%;
     flex: 0 0 auto;
     min-height: 144px;
-    display: flex;
-    align-items: center;
   }
 
   .cover-home-agent-shell {
     box-sizing: border-box;
     position: relative;
     width: 100%;
-    display: grid;
-    grid-template-rows: 1fr 0fr;
+    height: 58px;
     border-radius: 29px;
+    overflow: hidden;
     background: rgba(24, 24, 28, 0.78);
     color: #e5e2e1;
     backdrop-filter: blur(32px) saturate(150%);
@@ -1771,15 +1769,15 @@ html[data-theme="light"] body {
       inset 0 1px 0 rgba(255, 255, 255, 0.07),
       0 24px 56px -28px rgba(0, 0, 0, 0.72);
     transition:
-      grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      height 220ms cubic-bezier(0.22, 1, 0.36, 1),
       border-radius 220ms cubic-bezier(0.22, 1, 0.36, 1),
-      background 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      background 220ms ease,
       outline-color 220ms ease,
-      box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1);
+      box-shadow 220ms ease;
   }
 
   .cover-home-agent-shell.is-expanded {
-    grid-template-rows: 0fr 1fr;
+    height: 144px;
     border-radius: 22px;
     background: rgba(24, 24, 28, 0.84);
     outline-color: rgba(255, 184, 102, 0.22);
@@ -1787,6 +1785,10 @@ html[data-theme="light"] body {
       inset 0 1px 0 rgba(255, 255, 255, 0.08),
       0 34px 80px -26px rgba(0, 0, 0, 0.86),
       0 18px 42px -24px rgba(0, 0, 0, 0.62);
+  }
+
+  .cover-home-agent-shell.is-expanded.has-chips {
+    height: 178px;
   }
 
   .cover-home-agent-shell:not(.is-expanded):hover {
@@ -1807,8 +1809,12 @@ html[data-theme="light"] body {
 
   .cover-home-agent-capsule {
     box-sizing: border-box;
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 2;
     width: 100%;
-    min-height: 58px;
     height: 58px;
     display: flex;
     align-items: center;
@@ -1824,14 +1830,10 @@ html[data-theme="light"] body {
     box-shadow: none;
     overflow: hidden;
     opacity: 1;
-    transition: opacity 150ms ease;
+    transition: opacity 130ms ease;
   }
 
   .cover-home-agent-shell.is-expanded .cover-home-agent-capsule {
-    min-height: 0;
-    height: 0;
-    padding-top: 0;
-    padding-bottom: 0;
     opacity: 0;
     pointer-events: none;
   }
@@ -1915,22 +1917,20 @@ html[data-theme="light"] body {
   }
 
   .cover-home-agent-expanded {
-    min-height: 0;
+    box-sizing: border-box;
+    position: relative;
+    z-index: 1;
+    height: 100%;
+    padding: 13px;
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 0 13px;
-    overflow: hidden;
     opacity: 0;
     pointer-events: none;
-    transition:
-      opacity 140ms ease,
-      padding 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: opacity 160ms ease 40ms;
   }
 
   .cover-home-agent-shell.is-expanded .cover-home-agent-expanded {
-    padding: 13px;
-    overflow: visible;
     opacity: 1;
     pointer-events: auto;
   }
