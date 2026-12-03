@@ -22361,6 +22361,7 @@ function normalizeNineGridAgentNode(node){
     if(!node || node.type !== 'nineGridAgent') return;
     if(!node.refNames || typeof node.refNames !== 'object') node.refNames = {};
     if(!Array.isArray(node.refLooks)) node.refLooks = [];
+    node.activeShotIndex = Math.max(0, Math.min(8, Math.floor(Number(node.activeShotIndex) || 0)));
     if(!node.apiProvider) node.apiProvider = imageApiProviders()[0]?.id || managedProviderId || 'runninghub';
     if(!node.resolution) node.resolution = '4k';
     if(!node.ratio) node.ratio = 'wide';
@@ -22436,6 +22437,7 @@ function addNineGridAgentNode(point){
         h:0,
         story:'',
         shots:[],
+        activeShotIndex:0,
         refLooks:[],
         gridUrl:null,
         croppedUrls:[],
@@ -22769,6 +22771,104 @@ async function runNineGridCrop(nodeId){
         scheduleSave();
     }
 }
+function nineGridSpawnPoint(anchor, width, height, gap=48){
+    const ax = Number(anchor?.x || 0);
+    const ay = Number(anchor?.y || 0);
+    const aw = Number(anchor?.w || 300);
+    const x = ax + aw + gap;
+    let y = ay;
+    const overlaps = (px, py) => nodes.some(n => (
+        n.id !== anchor?.id
+        && px < Number(n.x || 0) + Number(n.w || 260) + 40
+        && px + width > Number(n.x || 0) - 40
+        && py < Number(n.y || 0) + Number(n.h || 180) + 40
+        && py + height > Number(n.y || 0) - 40
+    ));
+    for(let i = 0; i < 40 && overlaps(x, y); i++) y += height + 28;
+    return {x, y};
+}
+function syncNineGridCellOutput(node, idx, url){
+    if(!node || node.type !== 'nineGridAgent' || !url) return false;
+    const out = outputForNode(node, 460);
+    if(!out) return false;
+    const row = Math.floor(idx / 3);
+    const col = idx % 3;
+    if(!node.lastOutputGroupId) node.lastOutputGroupId = uid('ngrid');
+    const groupId = String(node.lastOutputGroupId || '');
+    const target = (Array.isArray(out.images) ? out.images : []).find(item => (
+        item?.grid
+        && Number(item.grid.row) === row
+        && Number(item.grid.col) === col
+        && (!item.grid.groupId || String(item.grid.groupId) === groupId)
+    ));
+    const prompt = String(node.shots?.[idx]?.prompt || '').trim();
+    if(target){
+        target.url = url;
+        target.prompt = prompt;
+        target.model = resolveImageModel(node.model);
+    } else {
+        const layout = {type:'grid-split', groupId, rows:3, cols:3};
+        const refs = nineGridAgentRefs(node);
+        appendOutputImages(out, [url], refs[0] || null, [{
+            runMs:0,
+            run:runSnapshot(node, langIsEn() ? 'Nine Grid Agent' : '九宫格 Agent', refs),
+            model:resolveImageModel(node.model),
+            prompt,
+            grid:{...layout, row, col, w:16, h:9},
+        }], layout);
+    }
+    refreshNodes([node.id, out.id]);
+    scheduleSave();
+    return true;
+}
+async function spawnVideoFromNineGridCell(nodeId, cellIndex){
+    const node = nodes.find(n => n.id === nodeId);
+    if(!node || node.type !== 'nineGridAgent') return null;
+    const idx = Number(cellIndex);
+    if(!Number.isFinite(idx) || idx < 0 || idx > 8) return null;
+    const cellUrl = String(node.croppedUrls?.[idx] || '').trim();
+    if(!cellUrl){
+        setStatus(node.gridUrl
+            ? (langIsEn() ? 'Crop the board into 9 cells first, then set a cell as the first frame.' : '请先点击「切 9 张」得到单格图，再把单格设为视频首帧。')
+            : (langIsEn() ? 'Generate a nine-grid and crop 9 cells first.' : '请先生成九宫格并切出 9 张单格图。'));
+        return null;
+    }
+    const shot = node.shots?.[idx] || {};
+    const title = `分镜 ${String(idx + 1).padStart(2, '0')} 首帧`;
+    const imagePoint = nineGridSpawnPoint(node, 260, 180);
+    pushUndo();
+    let imageNode = null;
+    let videoNode = null;
+    withSilentAddNode(() => {
+        imageNode = addImageNode(imagePoint);
+        imageNode.w = 260;
+        imageNode.h = 180;
+        imageNode.url = cellUrl;
+        imageNode.name = title;
+        imageNode.title = title;
+        imageNode.previewRoundUrls = [cellUrl];
+        imageNode.runStatus = 'done';
+        const videoPoint = nineGridSpawnPoint(imageNode, 360, 300);
+        videoNode = addVideoNode(videoPoint, {aspectRatio:'adaptive'});
+        videoNode.useFrameRoles = true;
+        videoNode.prompt = String(shot.prompt || '').trim();
+        if(canConnect(imageNode.id, videoNode.id)){
+            connections.push({id:uid('c'), from:imageNode.id, to:videoNode.id});
+        }
+    });
+    if(!imageNode || !videoNode) return null;
+    node.activeShotIndex = idx;
+    commitStructureDomPatch({addedIds:[imageNode.id, videoNode.id], refreshIds:[imageNode.id, videoNode.id]});
+    syncGeneratorInputs();
+    selected.clear();
+    selected.add(videoNode.id);
+    refreshSelectionVisuals();
+    scheduleSave();
+    setStatus(langIsEn()
+        ? `Shot ${String(idx + 1).padStart(2, '0')} pushed as video first frame.`
+        : `已将分镜 ${String(idx + 1).padStart(2, '0')} 推送为视频首帧。`);
+    return {imageNode, videoNode};
+}
 async function runNineGridCellEdit(nodeId, idx){
     const node = nodes.find(n => n.id === nodeId);
     if(!node || node.type !== 'nineGridAgent') return;
@@ -22823,7 +22923,10 @@ async function runNineGridCellEdit(nodeId, idx){
             ? node.croppedUrls.slice()
             : Array.from({length:9}, () => '');
         next[i] = url;
-        await syncNineGridSpawnedOutputs(node, next);
+        node.croppedUrls = next;
+        syncNineGridCellOutput(node, i, url);
+        refreshNodes([node.id]);
+        scheduleSave();
     } catch(err) {
         node.runStatus = 'failed';
         node.runError = err.message || String(err);
@@ -22839,7 +22942,8 @@ function renderNineGridShotCells(node){
     if(!shots.length) {
         return `<div class="nine-grid-empty">${langIsEn() ? 'Run Phase A to generate 9 shot prompts.' : '运行 Phase A 后显示 9 格分镜面板。'}</div>`;
     }
-    return `<div class="nine-grid-shot-grid">${shots.map((shot, idx) => {
+    const activeIdx = Math.max(0, Math.min(8, Math.floor(Number(node.activeShotIndex) || 0)));
+    const cards = shots.map((shot, idx) => {
         const cropped = node.croppedUrls?.[idx] || '';
         const pos = nineGridFallbackSlicePosition(idx);
         const editing = Boolean(node.cellEditing?.[idx]);
@@ -22847,16 +22951,39 @@ function renderNineGridShotCells(node){
             ? `<img src="${escapeAttr(cropped)}" alt="" referrerpolicy="no-referrer" />`
             : node.gridUrl
                 ? `<div class="nine-grid-slice-wrap"><img src="${escapeAttr(node.gridUrl)}" alt="" referrerpolicy="no-referrer" style="left:-${pos.col * 100}%;top:-${pos.row * 100}%;" /></div>`
-                : `<div class="nine-grid-shot-placeholder">${langIsEn() ? 'Waiting' : '等待'}</div>`;
-        return `<div class="nine-grid-shot-cell" data-shot-idx="${idx}">
+                : `<div class="nine-grid-shot-placeholder">${langIsEn() ? 'No image yet' : '待出图'}</div>`;
+        const summary = String(shot.prompt || '').replace(/\s+/g, ' ').trim();
+        const isActive = idx === activeIdx;
+        return `<div class="nine-grid-shot-cell${isActive ? ' is-active' : ''}${editing ? ' is-editing' : ''}" data-shot-idx="${idx}" role="button" tabindex="0" aria-pressed="${isActive}">
             <div class="nine-grid-shot-head">
-                <span>${langIsEn() ? 'Cell' : '格子'} ${shot.n}</span>
-                <button type="button" class="nine-grid-cell-edit-btn ${editing ? 'running' : ''}" data-ngrid-edit="${idx}" ${editing ? 'disabled' : ''}>${editing ? (langIsEn() ? 'Editing…' : '编辑中…') : (langIsEn() ? 'Edit' : '编辑')}</button>
+                <span class="nine-grid-shot-index">${String(idx + 1).padStart(2, '0')}</span>
+                <div class="nine-grid-shot-actions">
+                    <button type="button" class="nine-grid-shot-action-btn nine-grid-cell-edit-btn ${editing ? 'running' : ''}" data-ngrid-edit="${idx}" title="${editing ? (langIsEn() ? 'Editing…' : '编辑中…') : (langIsEn() ? 'Repaint this cell' : '重绘此格')}" ${editing ? 'disabled' : ''}><i data-lucide="wand-sparkles" aria-hidden="true"></i></button>
+                    <button type="button" class="nine-grid-shot-action-btn" data-ngrid-to-video="${idx}" title="${langIsEn() ? 'Set as video first frame' : '设为视频首帧'}"><i data-lucide="film" aria-hidden="true"></i></button>
+                </div>
             </div>
             <div class="nine-grid-shot-preview">${preview}</div>
-            <textarea class="nine-grid-shot-prompt" data-ngrid-prompt="${idx}" rows="3">${escapeHtml(shot.prompt || '')}</textarea>
+            <div class="nine-grid-shot-summary">${escapeHtml(summary || (langIsEn() ? 'No prompt yet' : '尚未填写提示词'))}</div>
+            ${editing ? `<div class="nine-grid-shot-loading"><span class="nine-grid-shot-spinner"></span><span>${langIsEn() ? 'Repainting…' : '编辑中…'}</span></div>` : ''}
         </div>`;
-    }).join('')}</div>`;
+    }).join('');
+    const activeShot = shots[activeIdx] || shots[0];
+    const activeNumber = String(activeShot.n || activeIdx + 1).padStart(2, '0');
+    const editing = Boolean(node.cellEditing?.[activeIdx]);
+    return `<div class="nine-grid-shot-grid">${cards}</div>
+        <div class="nine-grid-shot-inspector">
+            <div class="nine-grid-shot-inspector-head">
+                <div class="nine-grid-shot-inspector-title">
+                    <span class="nine-grid-shot-index">${langIsEn() ? 'Shot' : '镜头'} ${activeNumber}</span>
+                    <span class="nine-grid-shot-inspector-meta">${langIsEn() ? 'Selected cell' : '当前选中格'}</span>
+                </div>
+                <div class="nine-grid-shot-inspector-actions">
+                    <button type="button" class="nine-grid-shot-inspector-btn nine-grid-cell-edit-btn ${editing ? 'running' : ''}" data-ngrid-edit="${activeIdx}" ${editing ? 'disabled' : ''}>${editing ? (langIsEn() ? 'Editing…' : '编辑中…') : (langIsEn() ? `Repaint 0${activeIdx + 1}` : `重绘第 ${activeIdx + 1} 格`)}</button>
+                    <button type="button" class="nine-grid-shot-inspector-btn" data-ngrid-to-video="${activeIdx}">${langIsEn() ? 'Set as first frame' : '设为视频首帧'}</button>
+                </div>
+            </div>
+            <textarea class="nine-grid-shot-prompt-inspector" data-ngrid-prompt="${activeIdx}" rows="5" placeholder="${escapeAttr(langIsEn() ? 'Describe this shot…' : '精修这一格的分镜提示词…')}">${escapeHtml(activeShot.prompt || '')}</textarea>
+        </div>`;
 }
 function renderNineGridAgentBody(node){
     normalizeNineGridAgentNode(node);
@@ -23040,7 +23167,41 @@ function bindNineGridAgentControls(wrap, node){
         btn.onmousedown = e => e.stopPropagation();
         btn.onclick = e => {
             e.stopPropagation();
+            const idx = Number(btn.dataset.ngridEdit);
+            if(Number.isFinite(idx)) node.activeShotIndex = Math.max(0, Math.min(8, idx));
+            scheduleSave();
             void runNineGridCellEdit(node.id, btn.dataset.ngridEdit);
+        };
+    });
+    wrap.querySelectorAll('[data-ngrid-to-video]').forEach(btn => {
+        btn.onmousedown = e => e.stopPropagation();
+        btn.onclick = e => {
+            e.stopPropagation();
+            const idx = Number(btn.dataset.ngridToVideo);
+            if(Number.isFinite(idx)) node.activeShotIndex = Math.max(0, Math.min(8, idx));
+            scheduleSave();
+            void spawnVideoFromNineGridCell(node.id, idx);
+        };
+    });
+    wrap.querySelectorAll('[data-shot-idx]').forEach(cell => {
+        const selectCell = e => {
+            if(e.target.closest?.('button')) return;
+            e.stopPropagation();
+            const idx = Number(cell.dataset.shotIdx);
+            if(!Number.isFinite(idx) || idx === node.activeShotIndex) return;
+            node.activeShotIndex = Math.max(0, Math.min(8, idx));
+            scheduleSave();
+            refreshNodes([node.id]);
+        };
+        cell.onmousedown = e => {
+            if(e.target.closest?.('button')) return;
+            e.stopPropagation();
+        };
+        cell.onclick = selectCell;
+        cell.onkeydown = e => {
+            if(e.key !== 'Enter' && e.key !== ' ') return;
+            e.preventDefault();
+            selectCell(e);
         };
     });
     const estBtn = wrap.querySelector('.nine-grid-estimate-gap-btn');
