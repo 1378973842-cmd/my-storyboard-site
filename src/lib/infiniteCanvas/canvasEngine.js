@@ -19653,10 +19653,15 @@ function renderSlotsLoopVideoAgentBody(node){
                     <input class="setting-input slots-loop-duration" type="number" min="${SLOTS_LOOP_VIDEO_DURATION_MIN}" max="${SLOTS_LOOP_VIDEO_DURATION_MAX}" step="1" value="${normalizeSlotsLoopVideoDuration(node.duration)}">
                     <span class="batch-poster-field-hint">${langIsEn() ? `Custom ${SLOTS_LOOP_VIDEO_DURATION_MIN}–${SLOTS_LOOP_VIDEO_DURATION_MAX}s` : `可自定义 ${SLOTS_LOOP_VIDEO_DURATION_MIN}–${SLOTS_LOOP_VIDEO_DURATION_MAX} 秒`}</span>
                 </label>
-                <label class="field">
-                    <div class="setting-title">${langIsEn() ? 'Text model' : '文本模型'}</div>
-                    <select class="select-lite slots-loop-text-model">${agentTextModelOptions(resolveBatchPosterChatModel(node))}</select>
-                </label>
+                <details class="agent-advanced-fold">
+                    <summary>${langIsEn() ? 'Advanced settings' : '高级设置'}</summary>
+                    <div class="agent-advanced-fold-body">
+                        <label class="field">
+                            <div class="setting-title">${langIsEn() ? 'Text model' : '文本模型'}</div>
+                            <select class="select-lite slots-loop-text-model">${agentTextModelOptions(resolveBatchPosterChatModel(node))}</select>
+                        </label>
+                    </div>
+                </details>
             </div>
         </div>
         <div class="agent-h-foot">
@@ -19717,6 +19722,7 @@ function renderSlotsLoopVideoAgentBody(node){
         .map(src => ({...src, refs:imageRefsOnly(src.refs || [])}))
         .filter(src => src.refs?.length);
     renderImageInputList(wrap.querySelector('.slots-loop-input-list'), node, imageInputs, langIsEn() ? 'Connect Slots static image' : '请连接 Slots 静态图');
+    bindAgentAdvancedFold(wrap, node);
     return wrap;
 }
 async function runSlotsLoopVideoAgent(nodeId, opts={}){
@@ -19987,39 +19993,44 @@ function renderMxShellPromptAgentBody(node){
                     ${upstreamStory && !String(node.story || '').trim() ? `<div class="mx-shell-upstream-preview">${escapeHtml(upstreamStory.slice(0, 220))}${upstreamStory.length > 220 ? '…' : ''}</div>` : ''}
                     <textarea class="mx-shell-story" placeholder="${escapeHtml(storyPh)}">${escapeHtml(node.story || '')}</textarea>
                 </label>
-                ${polish ? '' : `
-                <label class="field">
-                    <div class="setting-title">${langIsEn() ? 'Atmosphere (optional)' : '氛围（可选）'}</div>
-                    <textarea class="mx-shell-atmosphere" placeholder="${langIsEn() ? 'Look / grade…' : '画质 / 氛围…'}">${escapeHtml(node.atmosphere || '')}</textarea>
-                </label>
-                <details class="agent-refs-fold" ${imageUrls.length ? 'open' : ''}>
-                    <summary>${langIsEn() ? 'Reference images (optional)' : '参考图（可选）'}</summary>
-                    <div class="mx-shell-ref-list"></div>
-                </details>`}
                 ${node.runError && !(node.runStatus === 'failed' && !outputText) ? `<div class="replica-run-error">${escapeHtml(node.runError)}</div>` : ''}
             </div>
             <div class="agent-h-col agent-h-col-right agent-h-col-scroll">
-                <div class="agent-console-grid">
-                    <label class="field">
-                        <div class="setting-title">${langIsEn() ? 'Mode' : '模式'}</div>
-                        <select class="select-lite mx-shell-mode">
-                            <option value="multi_cam" ${node.mode === 'multi_cam' ? 'selected' : ''}>${langIsEn() ? 'Multi-cam' : '多机位'}</option>
-                            <option value="one_shot" ${node.mode === 'one_shot' ? 'selected' : ''}>${langIsEn() ? 'One-shot' : '一镜到底'}</option>
-                        </select>
-                    </label>
-                    <label class="field">
-                        <div class="setting-title">${langIsEn() ? 'Camera intensity' : '运镜强度'}</div>
-                        <select class="select-lite mx-shell-camera-intensity">
-                            <option value="restrained" ${node.cameraIntensity === 'restrained' ? 'selected' : ''}>${langIsEn() ? 'Restrained' : '克制'}</option>
-                            <option value="standard" ${node.cameraIntensity === 'standard' ? 'selected' : ''}>${langIsEn() ? 'Standard' : '标准'}</option>
-                            <option value="flashy" ${node.cameraIntensity === 'flashy' ? 'selected' : ''}>${langIsEn() ? 'Flashy' : '炫技'}</option>
-                        </select>
-                    </label>
-                    <label class="field">
-                        <div class="setting-title">${langIsEn() ? 'Model' : '模型'}</div>
-                        <select class="select-lite mx-shell-text-model">${agentTextModelOptions(resolveBatchPosterChatModel(node))}</select>
-                    </label>
-                </div>
+                <details class="agent-advanced-fold">
+                    <summary>${langIsEn() ? 'Advanced settings' : '高级设置'}</summary>
+                    <div class="agent-advanced-fold-body">
+                        ${polish ? '' : `
+                        <label class="field">
+                            <div class="setting-title">${langIsEn() ? 'Atmosphere (optional)' : '氛围（可选）'}</div>
+                            <textarea class="mx-shell-atmosphere" placeholder="${langIsEn() ? 'Look / grade…' : '画质 / 氛围…'}">${escapeHtml(node.atmosphere || '')}</textarea>
+                        </label>
+                        <details class="agent-refs-fold" ${imageUrls.length ? 'open' : ''}>
+                            <summary>${langIsEn() ? 'Reference images (optional)' : '参考图（可选）'}</summary>
+                            <div class="mx-shell-ref-list"></div>
+                        </details>`}
+                        <div class="agent-console-grid">
+                            <label class="field">
+                                <div class="setting-title">${langIsEn() ? 'Mode' : '模式'}</div>
+                                <select class="select-lite mx-shell-mode">
+                                    <option value="multi_cam" ${node.mode === 'multi_cam' ? 'selected' : ''}>${langIsEn() ? 'Multi-cam' : '多机位'}</option>
+                                    <option value="one_shot" ${node.mode === 'one_shot' ? 'selected' : ''}>${langIsEn() ? 'One-shot' : '一镜到底'}</option>
+                                </select>
+                            </label>
+                            <label class="field">
+                                <div class="setting-title">${langIsEn() ? 'Camera intensity' : '运镜强度'}</div>
+                                <select class="select-lite mx-shell-camera-intensity">
+                                    <option value="restrained" ${node.cameraIntensity === 'restrained' ? 'selected' : ''}>${langIsEn() ? 'Restrained' : '克制'}</option>
+                                    <option value="standard" ${node.cameraIntensity === 'standard' ? 'selected' : ''}>${langIsEn() ? 'Standard' : '标准'}</option>
+                                    <option value="flashy" ${node.cameraIntensity === 'flashy' ? 'selected' : ''}>${langIsEn() ? 'Flashy' : '炫技'}</option>
+                                </select>
+                            </label>
+                            <label class="field">
+                                <div class="setting-title">${langIsEn() ? 'Model' : '模型'}</div>
+                                <select class="select-lite mx-shell-text-model">${agentTextModelOptions(resolveBatchPosterChatModel(node))}</select>
+                            </label>
+                        </div>
+                    </div>
+                </details>
             </div>
         </div>
         <div class="agent-h-foot">
@@ -20094,6 +20105,7 @@ function renderMxShellPromptAgentBody(node){
     if(refList){
         renderMxShellRefList(refList, node, langIsEn() ? 'Optional: connect reference images' : '可选：连接角色/道具/场景参考图');
     }
+    bindAgentAdvancedFold(wrap, node);
     return wrap;
 }
 function renderTextOutputBody(node){
@@ -20512,28 +20524,33 @@ function renderDeepWhiteShotAgentBody(node){
                     ${upstreamScene && !String(node.scene || '').trim() ? `<div class="mx-shell-upstream-preview">${escapeHtml(upstreamScene.slice(0, 220))}${upstreamScene.length > 220 ? '…' : ''}</div>` : ''}
                     <textarea class="deepwhite-scene" placeholder="${langIsEn() ? 'Paste scene…' : '粘贴场景 / 剧本…'}">${escapeHtml(node.scene || '')}</textarea>
                 </label>
-                <details class="agent-refs-fold" ${imageUrls.length ? 'open' : ''}>
-                    <summary>${langIsEn() ? 'Reference images (optional)' : '参考图（可选）'}</summary>
-                    <div class="mx-shell-ref-list"></div>
-                </details>
                 ${node.runError && !(node.runStatus === 'failed' && !outputText) ? `<div class="replica-run-error">${escapeHtml(node.runError)}</div>` : ''}
             </div>
             <div class="agent-h-col agent-h-col-right agent-h-col-scroll">
-                <div class="agent-console-grid">
-                    <label class="field">
-                        <div class="setting-title">${langIsEn() ? 'Model' : '模型'}</div>
-                        <select class="select-lite deepwhite-text-model">${agentTextModelOptions(resolveBatchPosterChatModel(node))}</select>
-                    </label>
-                    <label class="field">
-                        <div class="setting-title">${langIsEn() ? 'Scene name' : '场景名'}</div>
-                        <input class="setting-input deepwhite-scene-name" type="text" maxlength="40" value="${escapeHtml(node.scene_name || '')}" placeholder="${escapeAttr(langIsEn() ? 'Optional' : '可选')}">
-                    </label>
-                </div>
-                <label class="field">
-                    <div class="setting-title">${langIsEn() ? 'Director hint (optional)' : '导演倾向（可选）'}</div>
-                    <input class="setting-input deepwhite-director-hint" type="text" maxlength="120" value="${escapeHtml(node.director_hint || '')}" placeholder="${escapeAttr(langIsEn() ? 'e.g. Hitchcock' : '如：希区柯克')}">
-                    <span class="batch-poster-field-hint">${langIsEn() ? 'Blank = auto-pick by dramatic function (not random).' : '留空则按戏剧功能自动选主规则（非随机）。'}</span>
-                </label>
+                <details class="agent-advanced-fold">
+                    <summary>${langIsEn() ? 'Advanced settings' : '高级设置'}</summary>
+                    <div class="agent-advanced-fold-body">
+                        <div class="agent-console-grid">
+                            <label class="field">
+                                <div class="setting-title">${langIsEn() ? 'Model' : '模型'}</div>
+                                <select class="select-lite deepwhite-text-model">${agentTextModelOptions(resolveBatchPosterChatModel(node))}</select>
+                            </label>
+                            <label class="field">
+                                <div class="setting-title">${langIsEn() ? 'Scene name' : '场景名'}</div>
+                                <input class="setting-input deepwhite-scene-name" type="text" maxlength="40" value="${escapeHtml(node.scene_name || '')}" placeholder="${escapeAttr(langIsEn() ? 'Optional' : '可选')}">
+                            </label>
+                        </div>
+                        <label class="field">
+                            <div class="setting-title">${langIsEn() ? 'Director hint (optional)' : '导演倾向（可选）'}</div>
+                            <input class="setting-input deepwhite-director-hint" type="text" maxlength="120" value="${escapeHtml(node.director_hint || '')}" placeholder="${escapeAttr(langIsEn() ? 'e.g. Hitchcock' : '如：希区柯克')}">
+                            <span class="batch-poster-field-hint">${langIsEn() ? 'Blank = auto-pick by dramatic function (not random).' : '留空则按戏剧功能自动选主规则（非随机）。'}</span>
+                        </label>
+                        <details class="agent-refs-fold" ${imageUrls.length ? 'open' : ''}>
+                            <summary>${langIsEn() ? 'Reference images (optional)' : '参考图（可选）'}</summary>
+                            <div class="mx-shell-ref-list"></div>
+                        </details>
+                    </div>
+                </details>
             </div>
         </div>
         <div class="agent-h-foot">
@@ -20605,6 +20622,7 @@ function renderDeepWhiteShotAgentBody(node){
         void runDeepWhiteShotAgent(node.id);
     };
     renderMxShellRefList(wrap.querySelector('.mx-shell-ref-list'), node, langIsEn() ? 'Optional: connect reference images' : '可选：连接角色/道具/场景参考图');
+    bindAgentAdvancedFold(wrap, node);
     return wrap;
 }
 async function runDeepWhiteShotAgent(nodeId, opts={}){
@@ -22864,43 +22882,48 @@ function renderNineGridAgentBody(node){
                 ${node.runError ? `<div class="replica-run-error">${escapeHtml(node.runError)}</div>` : ''}
             </div>
             <div class="agent-h-col agent-h-col-right agent-h-col-scroll">
-                <div class="nine-grid-section nine-grid-crop-row">
-                    <label class="nine-grid-autocrop-label">
-                        <input type="checkbox" class="nine-grid-autocrop" ${node.autoCrop ? 'checked' : ''}>
-                        <span>${langIsEn() ? 'Auto-crop 9 after board' : '生成大图后自动切 9 张'}</span>
-                    </label>
-                    <label><span>Padding</span><input type="number" class="nine-grid-padding setting-input" min="0" max="200" value="${Number(node.cropPadding || 0)}"></label>
-                    <label><span>Gap</span><input type="number" class="nine-grid-gap setting-input" min="0" max="200" value="${Number(node.cropGap || 0)}"></label>
-                    <button type="button" class="nine-grid-estimate-gap-btn">${langIsEn() ? 'Estimate seam' : '估算 seam'}</button>
-                </div>
-                ${node.promptSource === 'deepWhite' ? `<div class="nine-grid-hint">${langIsEn() ? 'Prompts from DeepWhite · auto-crop off by default' : '分镜来自 DeepWhite · 默认不自动切格'}</div>` : ''}
-                <div class="nine-grid-section">
-                    <label class="nine-grid-model-field">
-                        <span>${langIsEn() ? 'Text model' : '文本模型'}</span>
-                        <select class="nine-grid-text-model setting-input">${agentTextModelOptions(resolveNineGridAgentTextModel(node))}</select>
-                    </label>
-                    <label class="nine-grid-model-field">
-                        <span>${langIsEn() ? 'Image model' : '生图模型'}</span>
-                        <select class="nine-grid-model setting-input">${nineGridImageModelOptions(node)}</select>
-                    </label>
-                    ${isGptImage2Model(node.model) ? `
-                    <label class="nine-grid-model-field">
-                        <span>${langIsEn() ? 'Quality' : '质量'}</span>
-                        <select class="nine-grid-quality setting-input">
-                            <option value="low" ${node.quality === 'low' ? 'selected' : ''}>low</option>
-                            <option value="medium" ${node.quality === 'medium' ? 'selected' : ''}>medium</option>
-                            <option value="high" ${node.quality === 'high' ? 'selected' : ''}>high</option>
-                        </select>
-                    </label>` : ''}
-                    <label class="nine-grid-model-field">
-                        <span>${langIsEn() ? 'Resolution' : '分辨率'}</span>
-                        <select class="nine-grid-resolution setting-input">
-                            <option value="1k" ${node.resolution === '1k' ? 'selected' : ''}>1K</option>
-                            <option value="2k" ${node.resolution === '2k' ? 'selected' : ''}>2K</option>
-                            <option value="4k" ${node.resolution === '4k' ? 'selected' : ''}>4K</option>
-                        </select>
-                    </label>
-                </div>
+                <details class="agent-advanced-fold">
+                    <summary>${langIsEn() ? 'Advanced settings' : '高级设置'}</summary>
+                    <div class="agent-advanced-fold-body">
+                        <div class="nine-grid-section nine-grid-crop-row">
+                            <label class="nine-grid-autocrop-label">
+                                <input type="checkbox" class="nine-grid-autocrop" ${node.autoCrop ? 'checked' : ''}>
+                                <span>${langIsEn() ? 'Auto-crop 9 after board' : '生成大图后自动切 9 张'}</span>
+                            </label>
+                            <label><span>Padding</span><input type="number" class="nine-grid-padding setting-input" min="0" max="200" value="${Number(node.cropPadding || 0)}"></label>
+                            <label><span>Gap</span><input type="number" class="nine-grid-gap setting-input" min="0" max="200" value="${Number(node.cropGap || 0)}"></label>
+                            <button type="button" class="nine-grid-estimate-gap-btn">${langIsEn() ? 'Estimate seam' : '估算 seam'}</button>
+                        </div>
+                        ${node.promptSource === 'deepWhite' ? `<div class="nine-grid-hint">${langIsEn() ? 'Prompts from DeepWhite · auto-crop off by default' : '分镜来自 DeepWhite · 默认不自动切格'}</div>` : ''}
+                        <div class="nine-grid-section">
+                            <label class="nine-grid-model-field">
+                                <span>${langIsEn() ? 'Text model' : '文本模型'}</span>
+                                <select class="nine-grid-text-model setting-input">${agentTextModelOptions(resolveNineGridAgentTextModel(node))}</select>
+                            </label>
+                            <label class="nine-grid-model-field">
+                                <span>${langIsEn() ? 'Image model' : '生图模型'}</span>
+                                <select class="nine-grid-model setting-input">${nineGridImageModelOptions(node)}</select>
+                            </label>
+                            ${isGptImage2Model(node.model) ? `
+                            <label class="nine-grid-model-field">
+                                <span>${langIsEn() ? 'Quality' : '质量'}</span>
+                                <select class="nine-grid-quality setting-input">
+                                    <option value="low" ${node.quality === 'low' ? 'selected' : ''}>low</option>
+                                    <option value="medium" ${node.quality === 'medium' ? 'selected' : ''}>medium</option>
+                                    <option value="high" ${node.quality === 'high' ? 'selected' : ''}>high</option>
+                                </select>
+                            </label>` : ''}
+                            <label class="nine-grid-model-field">
+                                <span>${langIsEn() ? 'Resolution' : '分辨率'}</span>
+                                <select class="nine-grid-resolution setting-input">
+                                    <option value="1k" ${node.resolution === '1k' ? 'selected' : ''}>1K</option>
+                                    <option value="2k" ${node.resolution === '2k' ? 'selected' : ''}>2K</option>
+                                    <option value="4k" ${node.resolution === '4k' ? 'selected' : ''}>4K</option>
+                                </select>
+                            </label>
+                        </div>
+                    </div>
+                </details>
             </div>
         </div>
         <div class="agent-h-foot">
@@ -22918,6 +22941,7 @@ function renderNineGridAgentBody(node){
         .map(src => ({...src, refs:imageRefsOnly(src.refs || [])}))
         .filter(src => src.refs?.length);
     renderNineGridRefList(wrap.querySelector('.nine-grid-input-list'), node, langIsEn() ? 'Connect reference images' : '请连接参考图');
+    bindAgentAdvancedFold(wrap, node);
     return wrap;
 }
 function bindNineGridAgentControls(wrap, node){
@@ -23195,12 +23219,6 @@ function renderBatchPosterAgentBody(node){
                     <div class="batch-poster-section-title">${langIsEn() ? 'Image input' : '图片输入'}</div>
                     <div class="input-list batch-poster-input-list"></div>
                 </div>
-                <div class="batch-poster-section">
-                    <label class="batch-poster-field">
-                        <span class="batch-poster-field-label">Base Prompt</span>
-                        <textarea class="batch-poster-base-prompt replica-style-input" rows="5" readonly tabindex="-1">${escapeHtml(node.base_prompt || BATCH_POSTER_BASE_PROMPT)}</textarea>
-                    </label>
-                </div>
                 ${node.runError ? `<div class="replica-run-error">${escapeHtml(node.runError)}</div>` : ''}
             </div>
             <div class="agent-h-col agent-h-col-right agent-h-col-scroll">
@@ -23210,18 +23228,29 @@ function renderBatchPosterAgentBody(node){
                         <input class="batch-poster-count setting-input" type="number" min="1" max="10" step="1" value="${Math.max(1, Math.min(10, Number(node.batch_count || 3)))}">
                     </label>
                     ${batchPosterThemeSectionHtml(node)}
-                    ${batchPosterPipelineSelectHtml(node)}
-                    ${batchPosterPlanBCopySectionHtml(node)}
-                    <label class="batch-poster-field">
-                        <span class="batch-poster-field-label">${langIsEn() ? 'Text model' : '文本模型'}</span>
-                        <select class="batch-poster-text-model setting-input">${agentTextModelOptions(resolveBatchPosterChatModel(node))}</select>
-                    </label>
-                    <label class="batch-poster-field batch-poster-image-model-field">
-                        <span class="batch-poster-field-label">${langIsEn() ? 'Image model' : '生图模型'}</span>
-                        <select class="batch-poster-image-model setting-input">${batchPosterImageModelOptions(node)}</select>
-                    </label>
                 </div>
-                ${replicaAgentSizeSettingsHtml(node)}
+                <details class="agent-advanced-fold">
+                    <summary>${langIsEn() ? 'Advanced settings' : '高级设置'}</summary>
+                    <div class="agent-advanced-fold-body">
+                        <div class="batch-poster-section">
+                            <label class="batch-poster-field">
+                                <span class="batch-poster-field-label">Base Prompt</span>
+                                <textarea class="batch-poster-base-prompt replica-style-input" rows="5" readonly tabindex="-1">${escapeHtml(node.base_prompt || BATCH_POSTER_BASE_PROMPT)}</textarea>
+                            </label>
+                        </div>
+                        ${batchPosterPipelineSelectHtml(node)}
+                        ${batchPosterPlanBCopySectionHtml(node)}
+                        <label class="batch-poster-field">
+                            <span class="batch-poster-field-label">${langIsEn() ? 'Text model' : '文本模型'}</span>
+                            <select class="batch-poster-text-model setting-input">${agentTextModelOptions(resolveBatchPosterChatModel(node))}</select>
+                        </label>
+                        <label class="batch-poster-field batch-poster-image-model-field">
+                            <span class="batch-poster-field-label">${langIsEn() ? 'Image model' : '生图模型'}</span>
+                            <select class="batch-poster-image-model setting-input">${batchPosterImageModelOptions(node)}</select>
+                        </label>
+                        ${replicaAgentSizeSettingsHtml(node)}
+                    </div>
+                </details>
             </div>
         </div>
         <div class="agent-h-foot">
@@ -23238,6 +23267,7 @@ function renderBatchPosterAgentBody(node){
         .filter(src => src.refs?.length);
     renderImageInputList(wrap.querySelector('.batch-poster-input-list'), node, imageInputs, langIsEn() ? 'Connect a reference poster image' : '请连接参考海报图');
     void prefetchBatchPosterTitleCopyForNode(node);
+    bindAgentAdvancedFold(wrap, node);
     return wrap;
 }
 function imageRepairAgentSourceImage(node, ctx=loopContext){
@@ -23300,20 +23330,25 @@ function renderImageRepairAgentBody(node){
                 </div>
             </div>
             <div class="agent-h-col agent-h-col-right agent-h-col-scroll">
-                <label class="replica-field">
-                    <span class="replica-field-label">${langIsEn() ? 'Text model (reverse prompt)' : '文本模型（反推提示词）'}</span>
-                    <select class="image-repair-text-model setting-input">${agentTextModelOptions(resolveImageRepairAgentTextModel(node))}</select>
-                </label>
-                <label class="replica-field">
-                    <span class="replica-field-label">${langIsEn() ? 'Image model (lineart & composite)' : '生图模型（线稿与合成）'}</span>
-                    <select class="image-repair-image-model setting-input">${imageRepairAgentImageModelOptions(node)}</select>
-                </label>
-                ${replicaAgentSizeSettingsHtml(node)}
                 <div class="replica-section">
                     <div class="replica-section-title">${langIsEn() ? 'Batch count' : '批量数量'}</div>
                     <div class="replica-marker-hint">${langIsEn() ? 'Each click runs this many repairs; you can click again while tasks are running.' : '每次点击按此数量启动修复；运行中可继续点击追加任务。'}</div>
                     ${agentCountStepperHtml(node, 'image-repair-count-input setting-input', 'data-repair-step')}
                 </div>
+                <details class="agent-advanced-fold">
+                    <summary>${langIsEn() ? 'Advanced settings' : '高级设置'}</summary>
+                    <div class="agent-advanced-fold-body">
+                        <label class="replica-field">
+                            <span class="replica-field-label">${langIsEn() ? 'Text model (reverse prompt)' : '文本模型（反推提示词）'}</span>
+                            <select class="image-repair-text-model setting-input">${agentTextModelOptions(resolveImageRepairAgentTextModel(node))}</select>
+                        </label>
+                        <label class="replica-field">
+                            <span class="replica-field-label">${langIsEn() ? 'Image model (lineart & composite)' : '生图模型（线稿与合成）'}</span>
+                            <select class="image-repair-image-model setting-input">${imageRepairAgentImageModelOptions(node)}</select>
+                        </label>
+                        ${replicaAgentSizeSettingsHtml(node)}
+                    </div>
+                </details>
             </div>
         </div>
         <div class="agent-h-foot">
@@ -23324,6 +23359,7 @@ function renderImageRepairAgentBody(node){
     `;
     bindImageRepairAgentControls(wrap, node);
     bindCascadeButtons(wrap, node.id);
+    bindAgentAdvancedFold(wrap, node);
     return wrap;
 }
 function renderReplicaAgentBody(node){
@@ -23360,24 +23396,29 @@ function renderReplicaAgentBody(node){
                     <div class="replica-section-title">${langIsEn() ? 'Style constraints' : '风格限定'}</div>
                     <textarea class="replica-style-input" placeholder="${langIsEn() ? 'Describe style constraints…' : '输入风格限定词…'}">${escapeHtml(node.style_prompt || '')}</textarea>
                 </div>
-                <div class="replica-section">
-                    <div class="replica-section-title">${langIsEn() ? 'Swap targets (multi-select)' : '换人目标（可多选）'}</div>
-                    <div class="replica-marker-chips">
-                        ${[1,2,3,4,5].map(n => `<button type="button" class="replica-marker-chip ${targetMarkers.includes(n) ? 'active' : ''}" data-marker="${n}">${circledNumber(n)}</button>`).join('')}
-                    </div>
-                    <div class="replica-marker-hint">${langIsEn() ? 'Use brush → Place label → ①②③ on each character in BOTH keyframe and ref sheet (not emoji). Numbers must match: ① on pig in frame = ① on pig in ref. Select all target numbers below. Do not use tiny stickers the model cannot read.' : '请用「编辑图片 → 画笔 → 放置编号 → ①②③」分别标在关键帧与角色对照表的每个角色上（不要用 emoji）。编号必须一一对应：关键帧猪=①，对照表猪也=①。下方换人目标请全选要换的编号。编号请足够大，避免过小贴纸模型无法识别。'}</div>
-                </div>
                 <div class="replica-section replica-section-roles">
                     <div class="replica-section-title">${langIsEn() ? 'Role mapping' : '角色映射'}${images.length ? ` · ${images.length}` : ''}</div>
                     <div class="replica-role-list"></div>
                 </div>
             </div>
             <div class="agent-h-col agent-h-col-right agent-h-col-scroll">
-                <label class="replica-field">
-                    <span class="replica-field-label">${langIsEn() ? 'Text model (vision)' : '文本模型（画面分析）'}</span>
-                    <select class="replica-text-model setting-input">${agentTextModelOptions(resolveReplicaAgentTextModel(node))}</select>
-                </label>
-                ${replicaAgentSizeSettingsHtml(node)}
+                <details class="agent-advanced-fold">
+                    <summary>${langIsEn() ? 'Advanced settings' : '高级设置'}</summary>
+                    <div class="agent-advanced-fold-body">
+                        <div class="replica-section">
+                            <div class="replica-section-title">${langIsEn() ? 'Swap targets (multi-select)' : '换人目标（可多选）'}</div>
+                            <div class="replica-marker-chips">
+                                ${[1,2,3,4,5].map(n => `<button type="button" class="replica-marker-chip ${targetMarkers.includes(n) ? 'active' : ''}" data-marker="${n}">${circledNumber(n)}</button>`).join('')}
+                            </div>
+                            <div class="replica-marker-hint">${langIsEn() ? 'Use brush → Place label → ①②③ on each character in BOTH keyframe and ref sheet (not emoji). Numbers must match: ① on pig in frame = ① on pig in ref. Select all target numbers below. Do not use tiny stickers the model cannot read.' : '请用「编辑图片 → 画笔 → 放置编号 → ①②③」分别标在关键帧与角色对照表的每个角色上（不要用 emoji）。编号必须一一对应：关键帧猪=①，对照表猪也=①。下方换人目标请全选要换的编号。编号请足够大，避免过小贴纸模型无法识别。'}</div>
+                        </div>
+                        <label class="replica-field">
+                            <span class="replica-field-label">${langIsEn() ? 'Text model (vision)' : '文本模型（画面分析）'}</span>
+                            <select class="replica-text-model setting-input">${agentTextModelOptions(resolveReplicaAgentTextModel(node))}</select>
+                        </label>
+                        ${replicaAgentSizeSettingsHtml(node)}
+                    </div>
+                </details>
             </div>
         </div>
         <div class="agent-h-foot">
@@ -23425,6 +23466,7 @@ function renderReplicaAgentBody(node){
     });
     renderReplicaAgentRoleMapper(wrap.querySelector('.replica-role-list'), node);
     bindReplicaAgentSizeControls(wrap, node, background?.url || '');
+    bindAgentAdvancedFold(wrap, node);
     return wrap;
 }
 function runReplicaAgentFromButton(nodeId, event){
@@ -39188,6 +39230,15 @@ function resetTransientNodeRunState(){
         if(n.runStatus === 'running' || n.runStatus === 'queued'){
             n.runStatus = 'idle';
         }
+    });
+}
+function bindAgentAdvancedFold(wrap,node){
+    const fold = wrap?.querySelector?.('details.agent-advanced-fold');
+    if(!fold || !node) return;
+    fold.open = Boolean(node.agentAdvancedOpen);
+    fold.addEventListener('toggle', () => {
+        node.agentAdvancedOpen = fold.open;
+        scheduleSave();
     });
 }
 function agentCountStepperHtml(node, inputClass='gen-count-input', stepAttr='data-step'){
