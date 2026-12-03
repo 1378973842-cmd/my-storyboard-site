@@ -51,6 +51,8 @@ import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReact
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { latestActiveConversationError, shouldAutoExpireRunApproval } from './core/conversationUiState';
+import { AGENT_MODEL_OPTIONS, AGENT_MODEL_STORAGE_KEY } from './core/agentModelOptions';
+import { HOME_AGENT_LAUNCH_EVENT, consumePendingHomeAgentLaunch, setPendingHomeAgentLaunch } from './core/homeAgentHandoff';
 import { AskCardView } from './ui/AskCardView';
 import { AskPager } from './ui/AskPager';
 import { citationsForApply, citationsInUserMessage, droppedConnectCount, imageModelAcceptsReferenceInput, readableReferencePrompt, REFERENCE_IMAGE_FALLBACK_MODEL, referenceCapsuleLabel, referenceConnectionOrder, mentionTitleToStore, referenceClampLabels, settleReferenceActions } from './core/referencePrompt';
@@ -3646,6 +3648,24 @@ assert.equal(shouldAutoExpireRunApproval(approvalNodes, ['gen-pending'], 'discar
 assert.match(approvalPanelSource, /latestActiveConversationError\(data\.messages\)/);
 assert.match(approvalPanelSource, /shouldAutoExpireRunApproval/);
 assert.match(approvalPanelSource, /expireRunApproval/);
+
+// 主页 → Agent 一次性交接：不能误消费其它画布，也不能重复消费。
+assert.equal(AGENT_MODEL_STORAGE_KEY, 'canvas-agent:agent-model');
+assert.ok(AGENT_MODEL_OPTIONS.length >= 4);
+setPendingHomeAgentLaunch({
+  canvasId: 'home-canvas-a',
+  prompt: '画一条雨夜地铁',
+  agentModel: AGENT_MODEL_OPTIONS[0].id,
+  attachments: [{ id: 'a1', name: 'ref.png', url: 'data:image/png;base64,AA', media: 'image' }],
+});
+assert.equal(consumePendingHomeAgentLaunch('home-canvas-b'), null);
+const homeLaunch = consumePendingHomeAgentLaunch('home-canvas-a');
+assert.equal(homeLaunch?.prompt, '画一条雨夜地铁');
+assert.equal(homeLaunch?.attachments?.[0]?.name, 'ref.png');
+assert.equal(consumePendingHomeAgentLaunch('home-canvas-a'), null);
+assert.equal(HOME_AGENT_LAUNCH_EVENT, 'canvas-agent:launch-from-home');
+assert.match(approvalPanelSource, /consumePendingHomeAgentLaunch/);
+assert.match(approvalPanelSource, /HOME_AGENT_LAUNCH_EVENT/);
 const askPagerSource = readFileSync(new URL('./ui/AskPager.tsx', import.meta.url), 'utf8');
 assert.match(askPagerSource, /询问中…/);
 // 自己写：点一下先点亮再输入，单选时清掉其它选项

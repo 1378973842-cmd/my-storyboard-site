@@ -110,6 +110,8 @@ import type {
 import type { AskAnswer, AskCard } from '../core/askCard';
 import { runScopeDigest, runScopeMatches, actionsReleasedForApproval, type RunScope } from '../core/runApproval';
 import { settleRunCardAnswer } from '../core/runCardSettlement';
+import { AGENT_MODEL_OPTIONS, readStoredAgentModel, writeStoredAgentModel, type AgentModelId } from '../core/agentModelOptions';
+import { HOME_AGENT_LAUNCH_EVENT, consumePendingHomeAgentLaunch, type HomeAgentLaunchPayload, type HomeAgentScriptMention } from '../core/homeAgentHandoff';
 import './canvas-agent.css';
 
 const spring = { type: 'spring' as const, stiffness: 300, damping: 30 };
@@ -152,22 +154,6 @@ function appliedStageOutcome(playbookId: string, current: ActionProposal) {
   };
 }
 type AgentMode = 'confirm' | 'auto';
-const AGENT_MODEL_STORAGE_KEY = 'canvas-agent:agent-model';
-const AGENT_MODEL_OPTIONS = [
-  { id: 'runninghub:anthropic/claude-sonnet-5.5', label: 'RunningHub · Sonnet 5.5' },
-  { id: 'apimart:claude-sonnet-5-5', label: 'APIMart · Sonnet 5.5' },
-  { id: 'apimart:claude-opus-5-5', label: 'APIMart · Opus 5.5' },
-  { id: 'apimart:gpt-6.1-sol', label: 'APIMart · GPT-6.1 Sol' },
-] as const;
-type AgentModelId = typeof AGENT_MODEL_OPTIONS[number]['id'];
-
-function readStoredAgentModel(): AgentModelId {
-  try {
-    const stored = localStorage.getItem(AGENT_MODEL_STORAGE_KEY);
-    if (AGENT_MODEL_OPTIONS.some((item) => item.id === stored)) return stored as AgentModelId;
-  } catch { /* localStorage 不可用时用默认 */ }
-  return AGENT_MODEL_OPTIONS[0].id;
-}
 type ChatTurn = AgentChatMessage & {
   elapsedMs?: number;
   contextRatio?: number;
@@ -689,7 +675,10 @@ export function AgentFloatingPanel({
   const [width, setWidth] = useState(420);
   const [title, setTitle] = useState('探索创作方向');
   const [conversationId, setConversationId] = useState('');
+  const [homeLaunchNonce, setHomeLaunchNonce] = useState(0);
+  const [homeScriptMention, setHomeScriptMention] = useState<HomeAgentScriptMention | null>(null);
   const conversationIdRef = useRef('');
+  const homeLaunchRef = useRef<HomeAgentLaunchPayload | null>(null);
   const citedNodesRef = useRef<string[]>([]);
   const effectedRef = useRef<Array<{ id: string; nodeType: string; label?: string }>>([]);
   const playbookIdRef = useRef('');
@@ -1128,6 +1117,49 @@ export function AgentFloatingPanel({
     setConversations(items);
     return items;
   }, []);
+
+  const applyHomeLaunch = useCallback((payload: HomeAgentLaunchPayload) => {
+    setOpen(true);
+    setExpanded(false);
+    setMenu('');
+    if (payload.agentModel && AGENT_MODEL_OPTIONS.some((item) => item.id === payload.agentModel)) {
+      setAgentModel(writeStoredAgentModel(payload.agentModel));
+    }
+    if (payload.skillId && agentPlaybooks.some((item) => item.id === payload.skillId)) {
+      setPlaybookId(payload.skillId);
+    }
+    if (payload.attachments?.length) {
+      setAttachments(payload.attachments.map((file) => ({
+        id: file.id,
+        name: file.name,
+        url: file.url,
+        media: file.media,
+      })));
+    }
+    if (payload.scriptMention) setHomeScriptMention(payload.scriptMention);
+    setInput(payload.prompt || '');
+    homeLaunchRef.current = payload;
+    setHomeLaunchNonce((value) => value + 1);
+  }, []);
+
+  useEffect(() => {
+    const onLaunch = (event: Event) => {
+      const detail = (event as CustomEvent<{ canvasId?: unknown }>).detail;
+      const canvasId = String(detail?.canvasId || getCanvasSnapshot().canvasId || '');
+      const payload = consumePendingHomeAgentLaunch(canvasId);
+      if (payload) applyHomeLaunch(payload);
+    };
+    window.addEventListener(HOME_AGENT_LAUNCH_EVENT, onLaunch);
+    return () => window.removeEventListener(HOME_AGENT_LAUNCH_EVENT, onLaunch);
+  }, [applyHomeLaunch]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const canvasId = activeCanvasId || getCanvasSnapshot().canvasId;
+    if (!canvasId) return;
+    const payload = consumePendingHomeAgentLaunch(canvasId);
+    if (payload) applyHomeLaunch(payload);
+  }, [activeCanvasId, applyHomeLaunch, visible]);
 
   useEffect(() => {
     if (!visible) return;
@@ -1576,7 +1608,7 @@ export function AgentFloatingPanel({
   const sendText = useCallback(
     async (raw: string, history: ChatTurn[], continueJobId?: string, regenerate = false) => {
       const text = raw.trim();
-      if (streaming || (!text && !playbookId && !continueJobId)) return;
+      if (streaming || (!text && !playbookId && !continueJobId && !attachments.length)) return;
       const sentPlaybookId = playbookId;
       if (sentPlaybookId) sessionPlaybookRef.current = sentPlaybookId;
       // 上一轮作业如果还挂着，这一条新消息就意味着它已经结束（作业账本不留悬空）。
@@ -1684,6 +1716,7 @@ export function AgentFloatingPanel({
       refreshConversations,
       playbookId,
       agentModel,
+      attachments,
       streaming,
       title,
       updateProposal,
@@ -2145,6 +2178,34 @@ export function AgentFloatingPanel({
     setInput(composerPlainText(root));
     setMentionQuery(null);
   }, []);
+
+  useEffect(() => {
+    if (!visible || !open || !homeScriptMention) return;
+    addMention({
+      kind: 'node',
+      id: homeScriptMention.id,
+      label: homeScriptMention.title,
+      ...(homeScriptMention.thumb ? { thumb: homeScriptMention.thumb } : {}),
+      ...(homeScriptMention.preview ? { preview: homeScriptMention.preview } : {}),
+    });
+    setHomeScriptMention(null);
+  }, [addMention, homeScriptMention, open, visible]);
+
+  useEffect(() => {
+    if (!visible || !open || streaming || !homeLaunchRef.current) return;
+    const payload = homeLaunchRef.current;
+    if (getCanvasSnapshot().canvasId !== payload.canvasId) return;
+    // canvasId 变化可能触发 clearConversationView；把 home 选择的 skill 再兜一次。
+    if (payload.skillId && playbookId !== payload.skillId) {
+      setPlaybookId(payload.skillId);
+      return;
+    }
+    homeLaunchRef.current = null;
+    void sendText(payload.prompt || '', messages, undefined, false).finally(() => {
+      setAttachments([]);
+      setHomeScriptMention(null);
+    });
+  }, [activeCanvasId, homeLaunchNonce, messages, open, playbookId, sendText, streaming, visible]);
 
   useEffect(() => {
     const onAttach = (event: Event) => {
@@ -3483,9 +3544,7 @@ export function AgentFloatingPanel({
                     title="Agent 模型"
                     value={agentModel}
                     onChange={(event) => {
-                      const next = event.target.value as AgentModelId;
-                      setAgentModel(next);
-                      try { localStorage.setItem(AGENT_MODEL_STORAGE_KEY, next); } catch { /* ignore */ }
+                      setAgentModel(writeStoredAgentModel(event.target.value));
                     }}
                   >
                     {AGENT_MODEL_OPTIONS.map((option) => (

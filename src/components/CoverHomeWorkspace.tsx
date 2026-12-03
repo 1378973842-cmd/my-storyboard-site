@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { motion } from 'motion/react';
-import { ArrowRight, ArrowUp, LayoutGrid, Loader2, Plus } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import { ArrowRight, ArrowUp, FileText, ImagePlus, LayoutGrid, Loader2, Plus, Sparkles, Video, X } from 'lucide-react';
 import { useShellNavigation } from '../shell/ShellNavigation';
 import { useAuthStore } from '../stores/authStore';
 import { useStore } from '../store/useStore';
@@ -10,6 +10,20 @@ import {
   openExistingCanvas,
   type CanvasListItem,
 } from '../lib/homeCanvasBridge';
+import { applyServerCanvasMutation } from '../lib/infiniteCanvas/canvasEngine.js';
+import { agentPlaybooks } from '../features/canvas-agent/tools/skillRegistry';
+import {
+  AGENT_MODEL_OPTIONS,
+  readStoredAgentModel,
+  writeStoredAgentModel,
+  type AgentModelId,
+} from '../features/canvas-agent/core/agentModelOptions';
+import {
+  HOME_AGENT_LAUNCH_EVENT,
+  setPendingHomeAgentLaunch,
+  type HomeAgentAttachment,
+  type HomeAgentScriptMention,
+} from '../features/canvas-agent/core/homeAgentHandoff';
 import { HomeCarouselStrip } from './HomeCarouselStrip';
 import { cn } from '../lib/utils';
 
@@ -56,10 +70,86 @@ export function CoverHomeWorkspace() {
   const user = useAuthStore((s) => s.user);
   const addNotice = useStore((s) => s.addNotice);
   const [prompt, setPrompt] = useState('');
+  const [expanded, setExpanded] = useState(false);
+  const [skillId, setSkillId] = useState('');
+  const [agentModel, setAgentModel] = useState<AgentModelId>(() => readStoredAgentModel());
+  const [attachments, setAttachments] = useState<HomeAgentAttachment[]>([]);
+  const [scriptFile, setScriptFile] = useState<File | null>(null);
+  const [sending, setSending] = useState(false);
+  const [menu, setMenu] = useState<'plus' | 'skills' | null>(null);
   const [recent, setRecent] = useState<CanvasListItem[]>([]);
   const [loadingRecent, setLoadingRecent] = useState(false);
   const [creating, setCreating] = useState(false);
   const [openingId, setOpeningId] = useState<string | null>(null);
+  const dockRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const attachmentInputRef = useRef<HTMLInputElement | null>(null);
+  const scriptInputRef = useRef<HTMLInputElement | null>(null);
+
+  const canSend = Boolean(prompt.trim() || attachments.length || scriptFile);
+  const selectedSkill = agentPlaybooks.find((item) => item.id === skillId);
+
+  useEffect(() => {
+    if (!expanded) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (dockRef.current?.contains(event.target as Node)) return;
+      if (menu) {
+        setMenu(null);
+        return;
+      }
+      if (!prompt.trim() && !attachments.length && !scriptFile) {
+        setExpanded(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [attachments.length, expanded, menu, prompt, scriptFile]);
+
+  useEffect(() => {
+    if (!expanded) return;
+    const frame = requestAnimationFrame(() => textareaRef.current?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [expanded]);
+
+  const addAttachment = (file: File) => {
+    const media = file.type.startsWith('video/') ? 'video' as const : 'image' as const;
+    const id = `home-attachment-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    if (media === 'image') {
+      const reader = new FileReader();
+      reader.onload = () => {
+        setAttachments((items) => [...items, { id, name: file.name, url: String(reader.result || ''), media }]);
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
+    setAttachments((items) => [
+      ...items,
+      { id, name: file.name, url: URL.createObjectURL(file), media },
+    ]);
+  };
+
+  const handleAttachmentFile = (file: File | undefined) => {
+    if (!file) return;
+    addAttachment(file);
+    setExpanded(true);
+    setMenu(null);
+  };
+
+  const handleScriptFile = (file: File | undefined) => {
+    if (!file) return;
+    const ext = (file.name.match(/\.([^.]+)$/)?.[1] || '').toLowerCase();
+    if (!['txt', 'md', 'docx', 'pdf'].includes(ext)) {
+      addNotice('只支持 .txt、.md、.docx、.pdf 脚本文档。', 'error');
+      return;
+    }
+    setScriptFile(file);
+    setExpanded(true);
+    setMenu(null);
+  };
+
+  const updateAgentModel = (next: string) => {
+    setAgentModel(writeStoredAgentModel(next));
+  };
 
   const reloadRecent = useCallback(async () => {
     if (!user) {
@@ -80,13 +170,73 @@ export function CoverHomeWorkspace() {
     void reloadRecent();
   }, [reloadRecent]);
 
-  const handleSend = () => {
-    if (!prompt.trim()) return;
+  const handleSend = async () => {
+    if (!canSend || sending) return;
     if (!user) {
       addNotice('请先登录后再使用创作输入', 'error');
       return;
     }
-    addNotice('模型接入即将开放', 'info');
+    setSending(true);
+    try {
+      const canvasId = await createAndOpenCanvas({ warmInfiniteCanvas, openInfiniteCanvas });
+      let scriptMention: HomeAgentScriptMention | undefined;
+      if (scriptFile) {
+        const form = new FormData();
+        form.append('file', scriptFile);
+        form.append('canvasId', canvasId);
+        const response = await fetch('/api/canvas-agent/upload-script', {
+          method: 'POST',
+          credentials: 'same-origin',
+          body: form,
+        });
+        const data = await response.json() as {
+          nodeId?: string;
+          title?: string;
+          preview?: string;
+          error?: string;
+          node?: Record<string, unknown>;
+        };
+        if (!response.ok || !data.nodeId || !data.title) {
+          throw new Error(data.error || '脚本文档上传失败。');
+        }
+        if (data.node) applyServerCanvasMutation({ nodes: [data.node] });
+        scriptMention = {
+          id: data.nodeId,
+          title: data.title,
+          type: 'prompt',
+          ...(data.preview ? { preview: data.preview } : {}),
+        };
+      }
+      const launchPrompt = prompt.trim() || (
+        scriptMention
+          ? `请阅读这份脚本文档「${scriptMention.title}」，开始创作。`
+          : attachments.length
+            ? '请参考上传的素材开始创作。'
+            : ''
+      );
+      if (!launchPrompt && !attachments.length) throw new Error('请输入创作内容或上传参考素材。');
+      setPendingHomeAgentLaunch({
+        canvasId,
+        prompt: launchPrompt,
+        ...(skillId ? { skillId } : {}),
+        agentModel,
+        ...(attachments.length ? { attachments } : {}),
+        ...(scriptMention ? { scriptMention } : {}),
+      });
+      window.dispatchEvent(new CustomEvent(HOME_AGENT_LAUNCH_EVENT, {
+        detail: { canvasId },
+      }));
+      setPrompt('');
+      setAttachments([]);
+      setScriptFile(null);
+      setSkillId('');
+      setExpanded(false);
+      setMenu(null);
+    } catch (error) {
+      addNotice(error instanceof Error ? error.message : '创建画布失败', 'error');
+    } finally {
+      setSending(false);
+    }
   };
 
   const handleCreate = async () => {
@@ -121,34 +271,217 @@ export function CoverHomeWorkspace() {
     <div className="relative z-10 flex min-h-[100dvh] w-full flex-col">
       <div className="cover-home-main mx-auto flex w-full max-w-[980px] flex-1 flex-col px-6 md:px-10">
         <h1 className="cover-home-title font-headline">把脑海里的画面，直接拍成电影</h1>
-        <motion.div
-          initial={{ opacity: 0, y: 20 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={spring}
-          className="cover-home-prompt-shell"
-        >
-          <textarea
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                handleSend();
-              }
-            }}
-            rows={3}
-            placeholder="描述你想创造的画面…"
-            className="cover-home-prompt-input"
-          />
-          <button
-            type="button"
-            onClick={handleSend}
-            className="cover-home-prompt-send"
-            aria-label="发送"
-          >
-            <ArrowUp className="h-4 w-4" strokeWidth={2.25} />
-          </button>
-        </motion.div>
+        <div ref={dockRef} className="cover-home-agent-dock-wrap">
+          <AnimatePresence initial={false} mode="wait">
+            {!expanded ? (
+              <motion.button
+                key="cover-agent-capsule"
+                type="button"
+                layout
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={spring}
+                className="cover-home-agent-capsule"
+                onClick={() => setExpanded(true)}
+                aria-label="打开 Agent 创作输入"
+              >
+                <span className="cover-home-agent-badge" aria-hidden="true">
+                  <Sparkles className="h-4 w-4" strokeWidth={1.6} />
+                </span>
+                <span className="cover-home-agent-capsule-copy">
+                  <span>描述想法、上传参考图或输入</span>
+                  <kbd className="cover-home-agent-kbd">/</kbd>
+                  <span>调用技能，让 Agent 帮你开始画布创作</span>
+                </span>
+                <span className={cn('cover-home-agent-send-btn', canSend && 'is-ready')} aria-hidden="true">
+                  <ArrowUp className="h-4 w-4" strokeWidth={2.25} />
+                </span>
+              </motion.button>
+            ) : (
+              <motion.div
+                key="cover-agent-dock"
+                layout
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 8 }}
+                transition={spring}
+                className="cover-home-prompt-shell cover-home-agent-dock"
+              >
+                {(selectedSkill || attachments.length || scriptFile) ? (
+                  <div className="cover-home-agent-chips">
+                    {selectedSkill ? (
+                      <span className="cover-home-agent-chip is-skill">
+                        <Sparkles className="h-3.5 w-3.5" strokeWidth={1.7} aria-hidden="true" />
+                        <span>{selectedSkill.title}</span>
+                        <button type="button" onClick={() => setSkillId('')} aria-label="移除技能"><X className="h-3 w-3" /></button>
+                      </span>
+                    ) : null}
+                    {attachments.map((file) => (
+                      <span className="cover-home-agent-chip is-attachment" key={file.id}>
+                        {file.media === 'image' ? (
+                          <img src={file.url} alt="" />
+                        ) : (
+                          <Video className="h-3.5 w-3.5" strokeWidth={1.7} aria-hidden="true" />
+                        )}
+                        <span>{file.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => setAttachments((items) => items.filter((item) => item.id !== file.id))}
+                          aria-label={`移除 ${file.name}`}
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                    {scriptFile ? (
+                      <span className="cover-home-agent-chip is-script">
+                        <FileText className="h-3.5 w-3.5" strokeWidth={1.7} aria-hidden="true" />
+                        <span>{scriptFile.name}</span>
+                        <button type="button" onClick={() => setScriptFile(null)} aria-label="移除脚本文档"><X className="h-3 w-3" /></button>
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <textarea
+                  ref={textareaRef}
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleSend();
+                      return;
+                    }
+                    if (e.key === '/') {
+                      e.preventDefault();
+                      setMenu('skills');
+                    }
+                  }}
+                  rows={3}
+                  placeholder="描述你想创造的画面…"
+                  className="cover-home-prompt-input cover-home-agent-textarea"
+                />
+
+                <div className="cover-home-agent-toolbar">
+                  <div className="cover-home-agent-tools">
+                    <button
+                      type="button"
+                      className="cover-home-agent-tool-btn"
+                      aria-label="添加素材或脚本文档"
+                      aria-expanded={menu === 'plus'}
+                      onClick={() => setMenu((value) => (value === 'plus' ? null : 'plus'))}
+                    >
+                      <Plus className="h-4 w-4" strokeWidth={2} />
+                    </button>
+                    <button
+                      type="button"
+                      className={cn('cover-home-agent-tool-btn cover-home-agent-skill-btn', skillId && 'is-active')}
+                      aria-expanded={menu === 'skills'}
+                      onClick={() => setMenu((value) => (value === 'skills' ? null : 'skills'))}
+                    >
+                      <Sparkles className="h-3.5 w-3.5" strokeWidth={1.7} />
+                      <span>{selectedSkill?.title || '技能'}</span>
+                    </button>
+                    <select
+                      className="cover-home-agent-model"
+                      value={agentModel}
+                      onChange={(e) => updateAgentModel(e.target.value)}
+                      aria-label="Agent 模型"
+                    >
+                      {AGENT_MODEL_OPTIONS.map((option) => (
+                        <option key={option.id} value={option.id}>{option.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    className={cn('cover-home-prompt-send', canSend && 'is-ready')}
+                    onClick={() => void handleSend()}
+                    disabled={!canSend || sending}
+                    aria-label={sending ? '发送中' : '发送'}
+                  >
+                    {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUp className="h-4 w-4" strokeWidth={2.25} />}
+                  </button>
+                </div>
+
+                <AnimatePresence>
+                  {menu === 'plus' ? (
+                    <motion.div
+                      key="cover-agent-plus-menu"
+                      initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                      className="cover-home-agent-menu cover-home-agent-menu-plus"
+                    >
+                      <button type="button" onClick={() => attachmentInputRef.current?.click()}>
+                        <ImagePlus className="h-4 w-4" strokeWidth={1.7} />
+                        <span>上传参考图 / 视频</span>
+                      </button>
+                      <button type="button" onClick={() => scriptInputRef.current?.click()}>
+                        <FileText className="h-4 w-4" strokeWidth={1.7} />
+                        <span>上传脚本文档（txt/md/docx/pdf）</span>
+                      </button>
+                    </motion.div>
+                  ) : null}
+                  {menu === 'skills' ? (
+                    <motion.div
+                      key="cover-agent-skill-menu"
+                      initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                      className="cover-home-agent-menu cover-home-agent-menu-skills"
+                    >
+                      <div className="cover-home-agent-menu-head">选择技能</div>
+                      {agentPlaybooks.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className={item.id === skillId ? 'is-active' : ''}
+                          onClick={() => {
+                            setSkillId(item.id);
+                            setMenu(null);
+                            textareaRef.current?.focus();
+                          }}
+                        >
+                          <Sparkles className="h-4 w-4" strokeWidth={1.7} />
+                          <span>
+                            <strong>{item.title}</strong>
+                            <small>{item.when}</small>
+                          </span>
+                        </button>
+                      ))}
+                    </motion.div>
+                  ) : null}
+                </AnimatePresence>
+
+                <input
+                  ref={attachmentInputRef}
+                  type="file"
+                  accept="image/*,video/*"
+                  hidden
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = '';
+                    handleAttachmentFile(file);
+                  }}
+                />
+                <input
+                  ref={scriptInputRef}
+                  type="file"
+                  accept=".txt,.md,.docx,.pdf"
+                  hidden
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = '';
+                    handleScriptFile(file);
+                  }}
+                />
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
 
         <motion.div
           initial={{ opacity: 0, y: 18 }}
