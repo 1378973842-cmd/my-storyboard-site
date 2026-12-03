@@ -1947,6 +1947,7 @@ let outputPreviewPanDrag = null;
 let currentOutputCompareUrl = '';
 let currentOutputCompareRefs = [];
 let currentOutputCompareIndex = 0;
+let currentOutputGalleryUrls = [];
 let outputCompareDocDelegated = false;
 let outputCompareToggleAt = 0;
 let currentOutputMeta = null;
@@ -6525,7 +6526,7 @@ async function loadCanvasList(openFirst=true){
     }
 }
 let workflowTemplates = [];
-const WORKFLOW_RUNTIME_DROP = ['running','runStatus','runError','_cascadeIdx','_cascadeFailed','_cascadeIdx','generatedOutputs','outputText','frameOutputId','history','previewRoundUrls','previewIndex','historyOpen','_pending','_stageAspect'];
+const WORKFLOW_RUNTIME_DROP = ['running','runStatus','runError','_cascadeIdx','_cascadeFailed','_cascadeIdx','generatedOutputs','outputText','stageLabel','stagePreviews','compareUrl','frameOutputId','history','previewRoundUrls','previewIndex','historyOpen','_pending','_stageAspect'];
 function stripNodeForWorkflowTemplate(node){
     const copy = {...(node || {})};
     WORKFLOW_RUNTIME_DROP.forEach(key => delete copy[key]);
@@ -8763,6 +8764,10 @@ function addReplicaAgentNode(point){
         inputs:[],
         runStatus:'idle',
         generatedOutputs:[],
+        outputText:'',
+        stageLabel:'',
+        stagePreviews:null,
+        compareUrl:'',
         running:false
     });
 }
@@ -8785,6 +8790,10 @@ function addImageRepairAgentNode(point){
         inputs:[],
         runStatus:'idle',
         generatedOutputs:[],
+        outputText:'',
+        stageLabel:'',
+        stagePreviews:null,
+        compareUrl:'',
         count:1,
         running:false,
         runError:''
@@ -22942,6 +22951,35 @@ function syncNineGridCellOutput(node, idx, url){
     scheduleSave();
     return true;
 }
+async function spawnImageFromImageUrl(anchorNode, { url, title, statusText } = {}){
+    const imageUrl = String(url || '').trim();
+    if(!anchorNode || !imageUrl) return null;
+    const imageTitle = String(title || (langIsEn() ? 'Image result' : '图片成品')).trim();
+    const imagePoint = findRightSpawnPoint(anchorNode, 260, 180);
+    pushUndo();
+    let imageNode = null;
+    withSilentAddNode(() => {
+        imageNode = addImageNode(imagePoint);
+        imageNode.w = 260;
+        imageNode.h = 180;
+        imageNode.url = imageUrl;
+        imageNode.name = imageTitle;
+        imageNode.title = imageTitle;
+        imageNode.previewRoundUrls = [imageUrl];
+        imageNode.runStatus = 'done';
+        if(canConnect(anchorNode.id, imageNode.id)){
+            connections.push({id:uid('c'), from:anchorNode.id, to:imageNode.id});
+        }
+    });
+    if(!imageNode) return null;
+    commitStructureDomPatch({addedIds:[imageNode.id], refreshIds:[imageNode.id]});
+    selected.clear();
+    selected.add(imageNode.id);
+    refreshSelectionVisuals();
+    scheduleSave();
+    if(statusText) setStatus(String(statusText));
+    return imageNode;
+}
 async function spawnVideoFromImageUrl(anchorNode, { url, title, prompt, statusText } = {}){
     const imageUrl = String(url || '').trim();
     if(!anchorNode || !imageUrl) return null;
@@ -23094,8 +23132,8 @@ function renderNineGridShotCells(node){
             <div class="nine-grid-shot-head">
                 <span class="nine-grid-shot-index">${String(idx + 1).padStart(2, '0')}</span>
                 <div class="nine-grid-shot-actions">
-                    <button type="button" class="nine-grid-shot-action-btn nine-grid-cell-edit-btn ${editing ? 'running' : ''}" data-ngrid-edit="${idx}" title="${editing ? (langIsEn() ? 'Editing…' : '编辑中…') : (langIsEn() ? 'Repaint this cell' : '重绘此格')}" ${editing ? 'disabled' : ''}><i data-lucide="wand-sparkles" aria-hidden="true"></i></button>
-                    <button type="button" class="nine-grid-shot-action-btn" data-ngrid-to-video="${idx}" title="${langIsEn() ? 'Set as video first frame' : '设为视频首帧'}"><i data-lucide="film" aria-hidden="true"></i></button>
+                    <button type="button" class="nine-grid-shot-action-btn nine-grid-cell-edit-btn ${editing ? 'running' : ''}" data-ngrid-edit="${idx}" data-no-drag title="${editing ? (langIsEn() ? 'Editing…' : '编辑中…') : (langIsEn() ? 'Repaint this cell' : '重绘此格')}" ${editing ? 'disabled' : ''}><i data-lucide="wand-sparkles" aria-hidden="true"></i></button>
+                    <button type="button" class="nine-grid-shot-action-btn" data-ngrid-to-video="${idx}" data-no-drag title="${langIsEn() ? 'Set as video first frame' : '设为视频首帧'}"><i data-lucide="film" aria-hidden="true"></i></button>
                 </div>
             </div>
             <div class="nine-grid-shot-preview">${preview}</div>
@@ -23105,6 +23143,7 @@ function renderNineGridShotCells(node){
     }).join('');
     const activeShot = shots[activeIdx] || shots[0];
     const activeNumber = String(activeShot.n || activeIdx + 1).padStart(2, '0');
+    const activeCropped = String(node.croppedUrls?.[activeIdx] || '').trim();
     const editing = Boolean(node.cellEditing?.[activeIdx]);
     return `<div class="nine-grid-shot-grid">${cards}</div>
         <div class="nine-grid-shot-inspector">
@@ -23114,8 +23153,9 @@ function renderNineGridShotCells(node){
                     <span class="nine-grid-shot-inspector-meta">${langIsEn() ? 'Selected cell' : '当前选中格'}</span>
                 </div>
                 <div class="nine-grid-shot-inspector-actions">
-                    <button type="button" class="nine-grid-shot-inspector-btn nine-grid-cell-edit-btn ${editing ? 'running' : ''}" data-ngrid-edit="${activeIdx}" ${editing ? 'disabled' : ''}>${editing ? (langIsEn() ? 'Editing…' : '编辑中…') : (langIsEn() ? `Repaint 0${activeIdx + 1}` : `重绘第 ${activeIdx + 1} 格`)}</button>
-                    <button type="button" class="nine-grid-shot-inspector-btn" data-ngrid-to-video="${activeIdx}">${langIsEn() ? 'Set as first frame' : '设为视频首帧'}</button>
+                    <button type="button" class="nine-grid-shot-inspector-btn nine-grid-cell-edit-btn ${editing ? 'running' : ''}" data-ngrid-edit="${activeIdx}" data-no-drag ${editing ? 'disabled' : ''}>${editing ? (langIsEn() ? 'Editing…' : '编辑中…') : (langIsEn() ? `Repaint 0${activeIdx + 1}` : `重绘第 ${activeIdx + 1} 格`)}</button>
+                    ${activeCropped ? `<button type="button" class="nine-grid-shot-inspector-btn" data-ngrid-split="${activeIdx}" data-no-drag>${langIsEn() ? 'Split image' : '拆出图片'}</button>` : ''}
+                    <button type="button" class="nine-grid-shot-inspector-btn" data-ngrid-to-video="${activeIdx}" data-no-drag>${langIsEn() ? 'Set as first frame' : '设为视频首帧'}</button>
                 </div>
             </div>
             <textarea class="nine-grid-shot-prompt-inspector" data-ngrid-prompt="${activeIdx}" rows="5" placeholder="${escapeAttr(langIsEn() ? 'Describe this shot…' : '精修这一格的分镜提示词…')}">${escapeHtml(activeShot.prompt || '')}</textarea>
@@ -23317,6 +23357,22 @@ function bindNineGridAgentControls(wrap, node){
             if(Number.isFinite(idx)) node.activeShotIndex = Math.max(0, Math.min(8, idx));
             scheduleSave();
             void spawnVideoFromNineGridCell(node.id, idx);
+        };
+    });
+    wrap.querySelectorAll('[data-ngrid-split]').forEach(btn => {
+        btn.onmousedown = e => e.stopPropagation();
+        btn.onclick = e => {
+            e.stopPropagation();
+            const idx = Number(btn.dataset.ngridSplit);
+            const url = String(node.croppedUrls?.[idx] || '').trim();
+            if(!url) return;
+            node.activeShotIndex = Math.max(0, Math.min(8, idx));
+            scheduleSave();
+            void spawnImageFromImageUrl(node, {
+                url,
+                title:langIsEn() ? `Shot ${String(idx + 1).padStart(2, '0')}` : `分镜 ${String(idx + 1).padStart(2, '0')}`,
+                statusText:langIsEn() ? `Shot ${String(idx + 1).padStart(2, '0')} split into an image node.` : `已将分镜 ${String(idx + 1).padStart(2, '0')} 拆出为独立图片节点。`,
+            });
         };
     });
     wrap.querySelectorAll('[data-shot-idx]').forEach(cell => {
@@ -23536,6 +23592,23 @@ function bindBatchPosterAgentControls(wrap, node){
                 });
             };
         }
+        const splitBtn = tile.querySelector('[data-batch-poster-split]');
+        if(splitBtn){
+            splitBtn.onmousedown = e => e.stopPropagation();
+            splitBtn.onclick = e => {
+                e.stopPropagation();
+                const url = String(tile.dataset.batchPosterUrl || '').trim();
+                if(!url) return;
+                const label = String(tile.dataset.batchPosterLabel || '01');
+                void spawnImageFromImageUrl(node, {
+                    url,
+                    title:`海报 ${label} 成品`,
+                    statusText:langIsEn()
+                        ? `Poster ${label} split into an image node.`
+                        : `已将海报 ${label} 拆出为独立图片节点。`,
+                });
+            };
+        }
     });
     wrap.querySelectorAll('[data-batch-poster-retry]').forEach(btn => {
         btn.onmousedown = e => e.stopPropagation();
@@ -23596,11 +23669,12 @@ function renderBatchPosterGallery(node, out){
         const label = String(idx + 1).padStart(2, '0');
         const prompt = String(slot.theme_prompt || slot.title_copy?.headline || '').trim();
         if(slot.status === 'succeeded' && slot.url){
-            return `<div class="batch-poster-tile is-success" data-batch-poster-url="${escapeAttr(slot.url)}" data-batch-poster-prompt="${escapeAttr(prompt)}" data-batch-poster-label="${label}" data-batch-poster-slot="${idx}">
+            return `<div class="batch-poster-tile is-success" data-batch-poster-url="${escapeAttr(slot.url)}" data-batch-poster-prompt="${escapeAttr(prompt)}" data-batch-poster-label="${label}" data-batch-poster-slot="${idx}" data-no-drag>
                 <span class="batch-poster-tile-index">${label}</span>
                 <div class="batch-poster-tile-actions">
-                    <button type="button" class="batch-poster-tile-btn" data-batch-poster-preview="1" title="${langIsEn() ? 'Open preview' : '放大预览'}"><i data-lucide="maximize-2" aria-hidden="true"></i></button>
-                    <button type="button" class="batch-poster-tile-btn" data-batch-poster-video="1" title="${langIsEn() ? 'Set as video first frame' : '设为视频首帧'}"><i data-lucide="film" aria-hidden="true"></i></button>
+                    <button type="button" class="batch-poster-tile-btn" data-batch-poster-preview="1" data-no-drag title="${langIsEn() ? 'Open preview' : '放大预览'}"><i data-lucide="maximize-2" aria-hidden="true"></i></button>
+                    <button type="button" class="batch-poster-tile-btn" data-batch-poster-split="1" data-no-drag title="${langIsEn() ? 'Split image' : '拆出图片'}"><i data-lucide="image" aria-hidden="true"></i></button>
+                    <button type="button" class="batch-poster-tile-btn" data-batch-poster-video="1" data-no-drag title="${langIsEn() ? 'Set as video first frame' : '设为视频首帧'}"><i data-lucide="film" aria-hidden="true"></i></button>
                 </div>
                 <img src="${escapeAttr(slot.url)}" alt="" referrerpolicy="no-referrer" loading="lazy" />
             </div>`;
@@ -23727,10 +23801,154 @@ function bindImageRepairAgentControls(wrap, node){
     }
     bindReplicaAgentSizeControls(wrap, node, imageRepairAgentSourceImage(node)?.url || '');
     bindAgentCountControls(wrap, node, {inputSelector: '.image-repair-count-input', stepAttr: 'data-repair-step'});
+    const sourceUrl = String(imageRepairAgentSourceImage(node)?.url || node.compareUrl || '').trim();
+    bindAgentResultPreviewControls(wrap, node, {
+        sourceUrl,
+        splitTitle:langIsEn() ? 'Repaired image' : '精修成品',
+        splitStatus:langIsEn() ? 'Repaired image split into an image node.' : '已将精修成品拆出为独立图片节点。',
+        videoTitle:langIsEn() ? 'Repair first frame' : '精修首帧',
+        videoPrompt:String(node.outputText || '').trim(),
+        videoStatus:langIsEn() ? 'Repaired image set as video first frame.' : '已将精修成品设为视频首帧。',
+    });
+}
+function agentConnectedOutput(node){
+    if(!node) return null;
+    return connections
+        .filter(c => c.from === node.id)
+        .map(c => nodes.find(n => n.id === c.to))
+        .find(n => n?.type === 'output') || null;
+}
+function agentRecentResultUrls(node, limit=6){
+    const own = Array.isArray(node?.generatedOutputs)
+        ? node.generatedOutputs.map(outputUrlValue).filter(Boolean)
+        : [];
+    let urls = own;
+    if(!urls.length){
+        const out = agentConnectedOutput(node);
+        urls = Array.isArray(out?.images)
+            ? out.images.map(outputUrlValue).filter(Boolean)
+            : [];
+    }
+    return [...new Set(urls)].slice(-Math.max(1, limit));
+}
+function agentResultIndex(node, urls){
+    if(!urls.length) return -1;
+    const raw = Number(node?.resultPreviewIndex);
+    const index = Number.isFinite(raw) ? raw : urls.length - 1;
+    return Math.max(0, Math.min(urls.length - 1, Math.floor(index)));
+}
+function agentActiveResult(node, urls){
+    const index = agentResultIndex(node, urls);
+    return index >= 0 ? urls[index] : '';
+}
+function imageRepairStageIndex(node){
+    if(!node?.running){
+        return (node?.stagePreviews?.lineart || node?.stagePreviews?.blur || (Array.isArray(node?.generatedOutputs) && node.generatedOutputs.length)) ? 4 : -1;
+    }
+    const text = String(node.stageLabel || '').toLowerCase();
+    if(/线稿|lineart|line art|轮廓/.test(text)) return 1;
+    if(/模糊|blur|固有色|color/.test(text)) return 2;
+    if(/合成|composite|restore|修复/.test(text)) return 3;
+    return 0;
+}
+function renderImageRepairStageSteps(node){
+    const active = imageRepairStageIndex(node);
+    const steps = langIsEn()
+        ? ['Reverse', 'Line art', 'Blur color', 'Composite']
+        : ['反推', '线稿', '模糊色', '合成'];
+    return `<div class="agent-stage-progress" data-no-drag>
+        ${steps.map((label, index) => {
+            const state = index < active ? ' is-done' : (index === active ? ' is-active' : '');
+            return `<div class="agent-stage-step${state}"><span class="agent-stage-step-index">${String(index + 1).padStart(2, '0')}</span><span>${label}</span></div>`;
+        }).join('')}
+    </div>`;
+}
+function renderAgentStagePreviews(node, entries, labelPrefix=''){
+    const items = (entries || []).filter(item => item && item.url);
+    if(!items.length) return '';
+    return `<div class="agent-stage-previews" data-no-drag>
+        ${items.map(item => `<button type="button" class="agent-stage-preview-btn" data-agent-stage-preview="${escapeAttr(item.url)}" data-no-drag title="${escapeAttr(item.label)}">
+            <img src="${escapeAttr(item.url)}" alt="" referrerpolicy="no-referrer" loading="lazy" />
+            <span>${escapeHtml(item.label)}</span>
+        </button>`).join('')}
+    </div>`;
+}
+function renderAgentResultPreview(node, { sourceUrl, activeUrl, recentUrls, runningLabel, sourceLabel, resultLabel, compareAction, splitAction, videoAction }){
+    const running = Boolean(node?.running);
+    return `<div class="agent-result-compare" data-no-drag>
+        <div class="agent-result-pane ${sourceUrl ? 'has-image' : 'is-empty'}">
+            <span class="agent-result-label">${escapeHtml(sourceLabel)}</span>
+            ${sourceUrl ? `<img src="${escapeAttr(sourceUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" />` : `<div class="agent-result-placeholder">${langIsEn() ? 'No source image' : '未连接原图'}</div>`}
+        </div>
+        <div class="agent-result-pane ${activeUrl ? 'has-image' : 'is-empty'}">
+            <span class="agent-result-label">${escapeHtml(resultLabel)}</span>
+            ${activeUrl ? `<img src="${escapeAttr(activeUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" data-agent-result-image="1" />` : `<div class="agent-result-placeholder">${langIsEn() ? 'No result yet' : '尚无成品'}</div>`}
+            ${running ? `<div class="agent-result-overlay"><span class="agent-result-spinner"></span><span>${escapeHtml(node.stageLabel || runningLabel)}</span></div>` : ''}
+        </div>
+    </div>
+    ${recentUrls.length > 1 ? `<div class="agent-result-thumbs" data-no-drag>
+        ${recentUrls.map((url, index) => `<button type="button" class="agent-result-thumb ${url === activeUrl ? 'is-active' : ''}" data-agent-result-index="${index}" data-no-drag title="${langIsEn() ? `Preview ${index + 1}` : `预览第 ${index + 1} 张`}"><img src="${escapeAttr(url)}" alt="" referrerpolicy="no-referrer" loading="lazy" /></button>`).join('')}
+    </div>` : ''}
+    ${activeUrl ? `<div class="agent-result-actions" data-no-drag>
+        <button type="button" class="agent-result-action" data-agent-action="compare" data-no-drag>${compareAction}</button>
+        <button type="button" class="agent-result-action" data-agent-action="split" data-no-drag>${splitAction}</button>
+        <button type="button" class="agent-result-action" data-agent-action="video" data-no-drag>${videoAction}</button>
+    </div>` : ''}`;
+}
+function bindAgentResultPreviewControls(wrap, node, { sourceUrl, splitTitle, splitStatus, videoTitle, videoPrompt, videoStatus }){
+    if(!wrap || !node) return;
+    const recentUrls = agentRecentResultUrls(node, 6);
+    const activeUrl = agentActiveResult(node, recentUrls);
+    const stageUrls = [...wrap.querySelectorAll('[data-agent-stage-preview]')]
+        .map(el => String(el.dataset.agentStagePreview || '').trim())
+        .filter(Boolean);
+    wrap.querySelectorAll('[data-agent-result-index]').forEach(btn => {
+        btn.onmousedown = e => e.stopPropagation();
+        btn.onclick = e => {
+            e.stopPropagation();
+            const index = Number(btn.dataset.agentResultIndex);
+            if(!Number.isFinite(index)) return;
+            node.resultPreviewIndex = Math.max(0, Math.min(Math.max(0, recentUrls.length - 1), index));
+            scheduleSave();
+            refreshNodes([node.id]);
+        };
+    });
+    wrap.querySelectorAll('[data-agent-result-image]').forEach(img => {
+        img.onmousedown = e => e.stopPropagation();
+        img.onclick = e => {
+            e.stopPropagation();
+            if(activeUrl) openOutputLightbox(activeUrl, null, sourceUrl, recentUrls);
+        };
+    });
+    wrap.querySelectorAll('[data-agent-action]').forEach(btn => {
+        btn.onmousedown = e => e.stopPropagation();
+        btn.onclick = e => {
+            e.stopPropagation();
+            const action = String(btn.dataset.agentAction || '');
+            if(!activeUrl) return;
+            if(action === 'compare'){
+                openOutputLightbox(activeUrl, null, sourceUrl, recentUrls);
+            } else if(action === 'split'){
+                void spawnImageFromImageUrl(node, { url:activeUrl, title:splitTitle, statusText:splitStatus });
+            } else if(action === 'video'){
+                void spawnVideoFromImageUrl(node, { url:activeUrl, title:videoTitle, prompt:videoPrompt, statusText:videoStatus });
+            }
+        };
+    });
+    wrap.querySelectorAll('[data-agent-stage-preview]').forEach(btn => {
+        btn.onmousedown = e => e.stopPropagation();
+        btn.onclick = e => {
+            e.stopPropagation();
+            const url = String(btn.dataset.agentStagePreview || '').trim();
+            if(!url) return;
+            openOutputLightbox(url, null, '', stageUrls);
+        };
+    });
 }
 function renderImageRepairAgentBody(node){
     if(node.running){
-        const hasPending = nodes.some(n => n.type === 'output' && (n._pending || []).some(p => p.run?.node?.id === node.id));
+        const hasPending = (node._pending || []).length > 0
+            || nodes.some(n => n.type === 'output' && (n._pending || []).some(p => p.run?.node?.id === node.id));
         if(!hasPending){
             node.running = false;
             if(node.runStatus === 'running') node.runStatus = 'idle';
@@ -23738,6 +23956,12 @@ function renderImageRepairAgentBody(node){
     }
     const source = imageRepairAgentSourceImage(node);
     const srcOk = Boolean(source?.url);
+    const sourceUrl = String(source?.url || node.compareUrl || '').trim();
+    const recentUrls = agentRecentResultUrls(node, 6);
+    const activeUrl = agentActiveResult(node, recentUrls);
+    const stagePreviews = [];
+    if(node.stagePreviews?.lineart) stagePreviews.push({url:node.stagePreviews.lineart, label:langIsEn() ? 'Line art' : '线稿'});
+    if(node.stagePreviews?.blur) stagePreviews.push({url:node.stagePreviews.blur, label:langIsEn() ? 'Blur color' : '模糊色'});
     const runError = String(node.runError || '').trim();
     const pendingN = agentPendingCount(node.id);
     const btnLabel = pendingN > 0
@@ -23754,8 +23978,20 @@ function renderImageRepairAgentBody(node){
                 ${runError ? `<div class="replica-run-error">${escapeHtml(runError)}</div>` : ''}
                 <div class="replica-section">
                     <div class="replica-section-title">${langIsEn() ? 'Pipeline' : '修复流程'}</div>
-                    <div class="replica-marker-hint">${langIsEn() ? '1) Reverse generation logic → 2) Line art → 3) Blur color ref (gpt-image-2) → 4) Composite restore' : '1）反推生成逻辑 → 2）提取线稿 → 3）模糊固有色参考（gpt-image-2）→ 4）线稿+模糊合成修复'}</div>
+                    ${renderImageRepairStageSteps(node)}
+                    ${renderAgentStagePreviews(node, stagePreviews)}
                 </div>
+                ${renderAgentResultPreview(node, {
+                    sourceUrl,
+                    activeUrl,
+                    recentUrls,
+                    runningLabel:langIsEn() ? 'Repairing…' : '精修中…',
+                    sourceLabel:langIsEn() ? 'Source' : '待修原图',
+                    resultLabel:langIsEn() ? 'Repaired result' : '精修成品',
+                    compareAction:langIsEn() ? 'Before / After' : '前后对比',
+                    splitAction:langIsEn() ? 'Split image' : '拆出图片',
+                    videoAction:langIsEn() ? 'Set as first frame' : '设为视频首帧',
+                })}
             </div>
             <div class="agent-h-col agent-h-col-right agent-h-col-scroll">
                 <div class="replica-section">
@@ -23793,7 +24029,8 @@ function renderImageRepairAgentBody(node){
 function renderReplicaAgentBody(node){
     syncReplicaAgentRoles(node);
     if(node.running){
-        const hasPending = nodes.some(n => n.type === 'output' && (n._pending || []).some(p => p.run?.node?.id === node.id));
+        const hasPending = (node._pending || []).length > 0
+            || nodes.some(n => n.type === 'output' && (n._pending || []).some(p => p.run?.node?.id === node.id));
         if(!hasPending){
             node.running = false;
             if(node.runStatus === 'running') node.runStatus = 'idle';
@@ -23803,6 +24040,10 @@ function renderReplicaAgentBody(node){
     const bgOk = Boolean(background?.url);
     const charCount = characters.length;
     const charOk = charCount > 0;
+    const backgroundUrl = String(background?.url || node.compareUrl || '').trim();
+    const recentUrls = agentRecentResultUrls(node, 6);
+    const activeUrl = agentActiveResult(node, recentUrls);
+    const washedUrl = String(node.stagePreviews?.washed || '').trim();
     const targetMarkers = normalizeReplicaTargetMarkers(node);
     const runError = String(node.runError || '').trim();
     const wrap = document.createElement('div');
@@ -23828,6 +24069,18 @@ function renderReplicaAgentBody(node){
                     <div class="replica-section-title">${langIsEn() ? 'Role mapping' : '角色映射'}${images.length ? ` · ${images.length}` : ''}</div>
                     <div class="replica-role-list"></div>
                 </div>
+                ${washedUrl ? `<div class="replica-section replica-stage-section"><div class="replica-section-title">${langIsEn() ? 'Stage preview' : '阶段预览'}</div>${renderAgentStagePreviews(node, [{url:washedUrl, label:langIsEn() ? 'Washed plate' : '去人底图'}])}</div>` : ''}
+                ${renderAgentResultPreview(node, {
+                    sourceUrl:backgroundUrl,
+                    activeUrl,
+                    recentUrls,
+                    runningLabel:langIsEn() ? 'Replicating…' : '复刻中…',
+                    sourceLabel:langIsEn() ? 'Background keyframe' : '背景关键帧',
+                    resultLabel:langIsEn() ? 'Replica result' : '复刻成品',
+                    compareAction:langIsEn() ? 'Compare original' : '对比原画面',
+                    splitAction:langIsEn() ? 'Split image' : '拆出图片',
+                    videoAction:langIsEn() ? 'Set as first frame' : '设为视频首帧',
+                })}
             </div>
             <div class="agent-h-col agent-h-col-right agent-h-col-scroll">
                 <details class="agent-advanced-fold">
@@ -23894,6 +24147,14 @@ function renderReplicaAgentBody(node){
     });
     renderReplicaAgentRoleMapper(wrap.querySelector('.replica-role-list'), node);
     bindReplicaAgentSizeControls(wrap, node, background?.url || '');
+    bindAgentResultPreviewControls(wrap, node, {
+        sourceUrl:backgroundUrl,
+        splitTitle:langIsEn() ? 'Replica image' : '复刻成品',
+        splitStatus:langIsEn() ? 'Replica image split into an image node.' : '已将复刻成品拆出为独立图片节点。',
+        videoTitle:langIsEn() ? 'Replica first frame' : '复刻首帧',
+        videoPrompt:String(node.outputText || node.style_prompt || node.stylePrompt || '').trim(),
+        videoStatus:langIsEn() ? 'Replica image set as video first frame.' : '已将复刻成品设为视频首帧。',
+    });
     bindAgentAdvancedFold(wrap, node);
     return wrap;
 }
@@ -36675,6 +36936,8 @@ function agentResultPreviewUrls(node){
 }
 function renderAgentResultStageHtml(node){
     if(!node || isGenConsoleNode(node)) return '';
+    // App #3/#4 使用卡内自承载双栏对比，避免顶部再叠加一层大图与双份导航。
+    if(node.type === 'imageRepairAgent' || node.type === 'replicaAgent') return '';
     // RH 自带三栏输出区，勿再挂顶部结果台（会与右侧输出重复并撑出滚动条）
     if(node.type === 'rh') return '';
     if(!CANVAS_GENERATOR_TYPES.includes(node.type)) return '';
@@ -40028,6 +40291,13 @@ async function createCanvasVideoTask(payload){
     return res.json();
 }
 function sleep(ms){ return new Promise(resolve => setTimeout(resolve, ms)); }
+function syncAgentStageLabel(gen, label){
+    if(!gen) return;
+    const next = String(label || '').trim();
+    if(!next || String(gen.stageLabel || '') === next) return;
+    gen.stageLabel = next;
+    if(typeof refreshNodes === 'function') refreshNodes([gen.id]);
+}
 async function pollReplicaAgentTask(taskId){
     if(!taskId) return 'failed';
     if(activeCanvasTaskPolls.has(taskId)) return 'running';
@@ -40040,6 +40310,7 @@ async function pollReplicaAgentTask(taskId){
             const found = findPendingTask(taskId);
             if(found?.pending && data.stage_label){
                 found.pending.stageLabel = data.stage_label;
+                syncAgentStageLabel(found.gen, data.stage_label);
                 refreshOutputTimer();
             }
             if(data.status === 'completed'){
@@ -40094,6 +40365,11 @@ function completeReplicaAgentTask(taskId, data){
     if(!pending._recovered) out._pending = (out._pending || []).filter(p => p.id !== pending.id);
     const gen = ctx.gen || nodes.find(n => n.id === meta.run?.node?.id);
     if(gen) gen.outputText = data.reverse_prompt || '';
+    if(gen){
+        gen.stageLabel = '';
+        gen.stagePreviews = { washed: data.washed_image_url || '' };
+        gen.compareUrl = meta.run?.refs?.[0]?.url || '';
+    }
     commitMediaOutputs(out, gen || (out.type !== 'output' ? out : null), images, meta.run?.refs?.[0], [meta], {
         appendGenerated:Boolean(pending.appendGenerated),
     });
@@ -40102,6 +40378,7 @@ function completeReplicaAgentTask(taskId, data){
     }
     addGenerationLog({run:meta.run, outputs:images, runMs:meta.runMs || 0});
     refreshRunNodes(gen, out);
+    if(gen && typeof refreshNodes === 'function') refreshNodes([gen.id]);
     unregisterCanvasTaskLedger(taskId);
     scheduleSaveNow();
 }
@@ -40136,6 +40413,16 @@ function completeImageRepairAgentTask(taskId, data){
     if(!pending._recovered) out._pending = (out._pending || []).filter(p => p.id !== pending.id);
     const gen = ctx.gen || nodes.find(n => n.id === meta.run?.node?.id);
     if(gen) gen.outputText = data.reversed_prompt || '';
+    if(gen){
+        gen.stageLabel = '';
+        gen.stagePreviews = {
+            lineart: data.lineart_image_url || '',
+            blur: data.blur_image_url || '',
+        };
+        gen.compareUrl = meta.run?.refs?.[0]?.url
+            || (typeof imageRepairAgentSourceImage === 'function' ? imageRepairAgentSourceImage(gen)?.url : '')
+            || '';
+    }
     commitMediaOutputs(out, gen || (out.type !== 'output' ? out : null), images, meta.run?.refs?.[0], [meta], {
         appendGenerated:Boolean(pending.appendGenerated),
     });
@@ -40144,6 +40431,7 @@ function completeImageRepairAgentTask(taskId, data){
     }
     addGenerationLog({run:meta.run, outputs:images, runMs:meta.runMs || 0});
     refreshRunNodes(gen, out);
+    if(gen && typeof refreshNodes === 'function') refreshNodes([gen.id]);
     unregisterCanvasTaskLedger(taskId);
     scheduleSaveNow();
 }
@@ -40159,6 +40447,7 @@ async function pollImageRepairAgentTask(taskId){
             const found = findPendingTask(taskId);
             if(found?.pending && data.stage_label){
                 found.pending.stageLabel = data.stage_label;
+                syncAgentStageLabel(found.gen, data.stage_label);
                 refreshOutputTimer();
             }
             if(data.status === 'completed'){
@@ -41372,6 +41661,9 @@ function outputLightboxItems(out=null){
     if(sourceOut){
         return outputLightboxSourceList(sourceOut).map(item => normalize(item, sourceOut)).filter(Boolean);
     }
+    if(currentOutputGalleryUrls.length){
+        return currentOutputGalleryUrls.map(url => normalize({url}, null)).filter(Boolean);
+    }
     const outputNodeItems = nodes
         .filter(n => n.type === 'output' || n.type === 'frameStack')
         .flatMap(n => (n.images || []).map(item => normalize(item, n)).filter(Boolean));
@@ -41390,7 +41682,7 @@ function navigateOutputLightbox(direction){
     const next = items[(idx + direction + items.length) % items.length];
     const nextOut = next.outId ? nodes.find(n => n.id === next.outId) : null;
     if(nextOut && isGenConsoleNode(nextOut)) openGeneratorHistoryLightbox(nextOut, next.url);
-    else openOutputLightbox(next.url, nextOut);
+    else openOutputLightbox(next.url, nextOut, undefined, currentOutputGalleryUrls);
     return true;
 }
 function bindOutputLightboxFavorite(url, out, meta){
@@ -42004,8 +42296,15 @@ function liveNodePreviewSrc(out){
     const img = nodesEl.querySelector(`.node[data-id="${CSS.escape(out.id)}"] .image-preview-wrap > img, .node[data-id="${CSS.escape(out.id)}"] .gen-stage-hero img, .node[data-id="${CSS.escape(out.id)}"] .gen-stage-stack-hero img`);
     return String(img?.currentSrc || img?.getAttribute('src') || out._previewObjectUrl || '').trim();
 }
-function openOutputLightbox(url, out, compareUrl){
+function normalizeOutputGalleryUrls(list){
+    const seen = new Set();
+    return (Array.isArray(list) ? list : [])
+        .map(item => outputUrlValue(item))
+        .filter(url => url && !seen.has(url) && seen.add(url));
+}
+function openOutputLightbox(url, out, compareUrl, galleryUrls){
     if(!url) return;
+    currentOutputGalleryUrls = normalizeOutputGalleryUrls(galleryUrls);
     refreshOutputCompareDom();
     resetOutputPreviewZoom();
     currentOutputLightboxOutId = out?.id || '';
@@ -42150,6 +42449,7 @@ function closeOutputLightbox(){
     currentOutputCompareUrl = '';
     currentOutputCompareRefs = [];
     currentOutputCompareIndex = 0;
+    currentOutputGalleryUrls = [];
     currentOutputMeta = null;
     currentOutputLightboxOutId = '';
     currentOutputLightboxUrl = '';
