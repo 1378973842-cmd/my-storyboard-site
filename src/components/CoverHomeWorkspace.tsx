@@ -429,9 +429,9 @@ export function CoverHomeWorkspace() {
             {menu === 'plus' ? (
               <motion.div
                 key="cover-agent-plus-menu"
-                initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                initial={{ opacity: 0, y: -6, scale: 0.98 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                exit={{ opacity: 0, y: -4, scale: 0.98 }}
                 className="cover-home-agent-menu cover-home-agent-menu-plus"
               >
                 <button type="button" onClick={() => attachmentInputRef.current?.click()}>
@@ -447,9 +447,9 @@ export function CoverHomeWorkspace() {
             {menu === 'skills' ? (
               <motion.div
                 key="cover-agent-skill-menu"
-                initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                initial={{ opacity: 0, y: -6, scale: 0.98 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                exit={{ opacity: 0, y: -4, scale: 0.98 }}
                 className="cover-home-agent-menu cover-home-agent-menu-skills"
               >
                 <div className="cover-home-agent-menu-head">选择技能</div>

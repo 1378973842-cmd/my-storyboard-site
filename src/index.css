@@ -2072,8 +2072,9 @@ html[data-theme="light"] body {
   .cover-home-agent-menu {
     position: absolute;
     left: 10px;
-    bottom: calc(100% + 8px);
-    z-index: 45;
+    top: calc(100% + 8px);
+    bottom: auto;
+    z-index: 60;
     min-width: 240px;
     max-height: 300px;
     overflow: auto;
@@ -2090,10 +2091,12 @@ html[data-theme="light"] body {
   }
 
   .cover-home-agent-menu-plus {
+    left: 12px;
     min-width: 250px;
   }
 
   .cover-home-agent-menu-skills {
+    left: 48px;
     width: min(340px, calc(100vw - 48px));
   }
 
