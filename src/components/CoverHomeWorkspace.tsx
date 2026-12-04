@@ -102,8 +102,24 @@ export function CoverHomeWorkspace() {
         setExpanded(false);
       }
     };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (menu) {
+        event.preventDefault();
+        setMenu(null);
+        return;
+      }
+      if (!prompt.trim() && !attachments.length && !scriptFile) {
+        event.preventDefault();
+        setExpanded(false);
+      }
+    };
     document.addEventListener('pointerdown', onPointerDown, true);
-    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [attachments.length, expanded, menu, prompt, scriptFile]);
 
   useEffect(() => {
@@ -557,7 +573,7 @@ export function CoverHomeWorkspace() {
             <button
               type="button"
               onClick={openCanvasWorkspace}
-              className="inline-flex items-center gap-1 text-[13px] font-medium text-[#e5e2e1]/55 transition-colors hover:text-[#e5e2e1]"
+              className="cover-home-all-projects-btn inline-flex items-center gap-1 text-[13px] font-medium text-[#e5e2e1]/55 transition-colors hover:text-[#e5e2e1]"
             >
               所有项目
               <ArrowRight className="h-3.5 w-3.5" strokeWidth={2} aria-hidden />

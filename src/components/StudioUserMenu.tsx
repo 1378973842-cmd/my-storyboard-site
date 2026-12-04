@@ -97,7 +97,7 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
   const [profileError, setProfileError] = useState('');
   const [avatarVersion, setAvatarVersion] = useState(0);
   const [appVersion, setAppVersion] = useState('');
-  const [menuPos, setMenuPos] = useState({ top: 0, right: 16 });
+  const [menuPos, setMenuPos] = useState({ top: 0, right: 16, maxHeight: 540 });
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -120,7 +120,9 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
     const el = triggerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    setMenuPos({ top: rect.bottom + 10, right: Math.max(12, window.innerWidth - rect.right) });
+    const top = rect.bottom + 10;
+    const maxHeight = Math.max(240, window.innerHeight - top - 12);
+    setMenuPos({ top, right: Math.max(12, window.innerWidth - rect.right), maxHeight });
   }, []);
 
   useEffect(() => {
@@ -150,12 +152,17 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
       if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
       setOpen(false);
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
     const id = window.setTimeout(() => {
       attached = true;
       document.addEventListener('click', onDoc);
     }, 0);
+    window.addEventListener('keydown', onKeyDown);
     return () => {
       window.clearTimeout(id);
+      window.removeEventListener('keydown', onKeyDown);
       if (attached) document.removeEventListener('click', onDoc);
     };
   }, [open]);
@@ -247,10 +254,11 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   exit={{ opacity: 0, y: 6, scale: 0.98 }}
                   transition={spring}
-                  className="fixed z-[200] w-[min(268px,calc(100vw-2rem))] overflow-hidden rounded-2xl bg-[#16161a]/92 backdrop-blur-2xl ring-1 ring-inset ring-white/10 shadow-[0_20px_56px_-16px_rgba(0,0,0,.7)]"
+                  className="studio-user-menu-popover fixed z-[200] w-[min(268px,calc(100vw-2rem))] overflow-x-hidden overflow-y-auto overscroll-contain rounded-2xl bg-[#16161a]/92 backdrop-blur-2xl ring-1 ring-inset ring-white/10 shadow-[0_20px_56px_-16px_rgba(0,0,0,.7)]"
                   style={{
                     top: menuPos.top,
                     right: menuPos.right,
+                    maxHeight: menuPos.maxHeight,
                     outline: '0.5px solid rgba(69,70,77,.28)',
                     outlineOffset: '-0.5px',
                   }}
@@ -260,40 +268,40 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
                   <div className="flex items-center gap-3 px-4 pt-4 pb-3">
                     <UserAvatar user={user} size="md" version={avatarVersion} />
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-[14px] font-semibold text-[#e5e2e1]">{displayName}</p>
-                      <p className="mt-0.5 truncate text-[12px] text-[#e5e2e1]/40">{user.email}</p>
+                      <p className="studio-user-menu-title truncate text-[14px] font-semibold text-[#e5e2e1]">{displayName}</p>
+                      <p className="studio-user-menu-muted mt-0.5 truncate text-[12px] text-[#e5e2e1]/40">{user.email}</p>
                     </div>
                   </div>
 
                   {/* 状态卡（参考站额度卡结构） */}
                   <div className="px-3 pb-2">
-                    <div className="rounded-xl bg-[#242424] px-3.5 py-3">
+                    <div className="studio-user-menu-card rounded-xl bg-[#242424] px-3.5 py-3">
                       <div className="flex items-center gap-2">
-                        <span className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-white/[0.06]">
-                          <Settings className="h-3 w-3 text-[#e5e2e1]/55" strokeWidth={1.75} aria-hidden />
+                        <span className="studio-user-menu-icon-chip inline-flex h-5 w-5 items-center justify-center rounded-md bg-white/[0.06]">
+                          <Settings className="studio-user-menu-muted h-3 w-3 text-[#e5e2e1]/55" strokeWidth={1.75} aria-hidden />
                         </span>
-                        <span className="text-[13px] font-semibold text-[#e5e2e1]">
+                        <span className="studio-user-menu-title text-[13px] font-semibold text-[#e5e2e1]">
                           {isAdmin ? 'Admin' : 'Member'}
                         </span>
                         <span
                           className={cn(
                             'rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.06em]',
                             isAdmin
-                              ? 'bg-[#ffb866]/12 text-[#ffb866]'
-                              : 'bg-white/[0.06] text-[#e5e2e1]/50',
+                              ? 'studio-user-menu-badge bg-[#ffb866]/12 text-[#ffb866]'
+                              : 'studio-user-menu-badge-muted bg-white/[0.06] text-[#e5e2e1]/50',
                           )}
                         >
                           {isAdmin ? 'ADMIN' : 'USER'}
                         </span>
                       </div>
                       <div className="mt-2.5 flex items-center justify-between gap-2">
-                        <span className="text-[12px] font-medium text-[#ffb866]">
+                        <span className="studio-user-menu-accent text-[12px] font-medium text-[#ffb866]">
                           {isAdmin ? '全站管理权限' : '团队成员权限'}
                         </span>
-                        <span className="text-[14px] font-semibold leading-none text-[#ffb866]">∞</span>
+                        <span className="studio-user-menu-accent text-[14px] font-semibold leading-none text-[#ffb866]">∞</span>
                       </div>
                       <div className="mt-2.5 h-[3px] overflow-hidden rounded-full bg-[#ffb866]/15">
-                        <div className="h-full w-full rounded-full bg-[#ffb866]" />
+                        <div className="studio-user-menu-bar h-full w-full rounded-full bg-[#ffb866]" />
                       </div>
                     </div>
                   </div>
@@ -301,7 +309,7 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
                   {/* 强调操作 */}
                   <button
                     type="button"
-                    className="flex w-full items-center gap-2 px-4 py-2.5 text-left text-[13px] font-medium text-[#ffb866] transition-colors hover:bg-white/[0.03]"
+                    className="studio-user-menu-accent studio-user-menu-action-btn flex w-full items-center gap-2 px-4 py-2.5 text-left text-[13px] font-medium text-[#ffb866] transition-colors hover:bg-white/[0.03]"
                     onClick={() => {
                       setProfileError('');
                       setProfileEdit((v) => !v);
@@ -321,7 +329,7 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
                         transition={spring}
                         className="overflow-hidden"
                       >
-                        <div className="mx-3 mb-2 space-y-3 rounded-xl bg-[#242424] px-3.5 py-3">
+                        <div className="studio-user-menu-card mx-3 mb-2 space-y-3 rounded-xl bg-[#242424] px-3.5 py-3">
                           <div className="flex items-center gap-3">
                             <button
                               type="button"
@@ -340,11 +348,11 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
                                 type="button"
                                 onClick={onPickAvatar}
                                 disabled={avatarUploading}
-                                className="text-[12px] font-medium text-[#ffb866] disabled:opacity-50"
+                                className="studio-user-menu-accent text-[12px] font-medium text-[#ffb866] disabled:opacity-50"
                               >
                                 {avatarUploading ? '上传中…' : '上传头像'}
                               </button>
-                              <p className="mt-1 text-[10px] text-[#e5e2e1]/35">JPG / PNG / WebP，最大 5MB</p>
+                              <p className="studio-user-menu-muted mt-1 text-[10px] text-[#e5e2e1]/35">JPG / PNG / WebP，最大 5MB</p>
                             </div>
                           </div>
                           <input
@@ -352,7 +360,7 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
                             onChange={(e) => setDraftName(e.target.value)}
                             maxLength={80}
                             placeholder="显示名称"
-                            className="w-full rounded-lg bg-[#1a1a1a] px-3 py-2 text-[12px] text-[#e5e2e1] placeholder:text-[#e5e2e1]/30 focus:outline-none"
+                            className="studio-user-menu-input w-full rounded-lg bg-[#1a1a1a] px-3 py-2 text-[12px] text-[#e5e2e1] placeholder:text-[#e5e2e1]/30 focus:outline-none"
                             style={{ outline: '0.5px solid rgba(69,70,77,.35)', outlineOffset: '-0.5px' }}
                           />
                           {profileError ? <p className="text-[11px] text-[#fca5a5]">{profileError}</p> : null}
@@ -364,7 +372,7 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
                                 setDraftName(user.display_name);
                                 setProfileError('');
                               }}
-                              className="rounded-lg px-2.5 py-1.5 text-[11px] text-[#e5e2e1]/45 hover:text-[#e5e2e1]"
+                              className="studio-user-menu-muted rounded-lg px-2.5 py-1.5 text-[11px] text-[#e5e2e1]/45 hover:text-[#e5e2e1]"
                             >
                               取消
                             </button>
@@ -382,7 +390,7 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
                     ) : null}
                   </AnimatePresence>
 
-                  <div className="mx-3 h-px bg-white/[0.07]" />
+                  <div className="studio-user-menu-sep mx-3 h-px bg-white/[0.07]" />
 
                   <div className="py-1.5">
                     {onPersonal ? (
@@ -455,7 +463,7 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
                     ) : null}
                   </div>
 
-                  <div className="mx-3 h-px bg-white/[0.07]" />
+                  <div className="studio-user-menu-sep mx-3 h-px bg-white/[0.07]" />
 
                   <div className="py-1.5 pb-2">
                     <MenuRow
@@ -470,7 +478,7 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
 
                   {appVersion ? (
                     <div className="px-4 pb-3 pt-0.5 text-right">
-                      <span className="select-none text-[10px] tracking-[0.04em] text-[#e5e2e1]/28">
+                      <span className="studio-user-menu-muted select-none text-[10px] tracking-[0.04em] text-[#e5e2e1]/28">
                         {appVersion}
                       </span>
                     </div>
@@ -500,9 +508,9 @@ function MenuRow({
       type="button"
       role="menuitem"
       onClick={onClick}
-      className="flex w-full items-center gap-3 px-4 py-[11px] text-left text-[13px] text-white transition-colors hover:bg-white/[0.04]"
+      className="studio-user-menu-row flex w-full items-center gap-3 px-4 py-[11px] text-left text-[13px] text-white transition-colors hover:bg-white/[0.04]"
     >
-      <Icon className="h-[18px] w-[18px] shrink-0 text-white/85" strokeWidth={1.6} aria-hidden />
+      <Icon className="studio-user-menu-row-icon h-[18px] w-[18px] shrink-0 text-white/85" strokeWidth={1.6} aria-hidden />
       {label}
     </button>
   );

@@ -67,12 +67,21 @@ export function mountCanvasCustomSelect(selectEl) {
     const portalRoot = document.body;
     let activeIndex = -1;
     let outsideHandler = null;
+    let dismissOnViewportChange = null;
 
     function syncMenuTheme(){
-        const dark = themeRoot.classList.contains('theme-dark')
-            || themeRoot.classList.contains('studio-theme-dark')
-            || Boolean(selectEl.closest('.theme-dark'));
-        menu.classList.toggle('canvas-custom-select-menu--dark', dark || menu.classList.contains('canvas-custom-select-menu-portal'));
+        const rootEl = selectEl.closest('.infinite-canvas-root') || themeRoot;
+        const explicitLightCanvas = Boolean(
+            (rootEl?.classList?.contains('infinite-canvas-root') && !rootEl.classList.contains('theme-dark'))
+            || document.body?.dataset?.canvasTheme === 'light'
+        );
+        const dark = !explicitLightCanvas && (
+            Boolean(rootEl?.classList?.contains('theme-dark'))
+            || Boolean(rootEl?.classList?.contains('studio-theme-dark'))
+            || Boolean(selectEl.closest('.theme-dark'))
+            || document.documentElement?.getAttribute('data-theme') === 'dark'
+        );
+        menu.classList.toggle('canvas-custom-select-menu--dark', dark);
     }
 
     function visibleOptions() {
@@ -131,9 +140,15 @@ export function mountCanvasCustomSelect(selectEl) {
     }
 
     function detachOutside() {
-        if(!outsideHandler) return;
-        portalRoot.removeEventListener('mousedown', outsideHandler, true);
-        outsideHandler = null;
+        if(outsideHandler){
+            portalRoot.removeEventListener('mousedown', outsideHandler, true);
+            outsideHandler = null;
+        }
+        if(dismissOnViewportChange){
+            window.removeEventListener('wheel', dismissOnViewportChange, true);
+            window.removeEventListener('resize', dismissOnViewportChange);
+            dismissOnViewportChange = null;
+        }
     }
 
     function resetMenuPosition() {
@@ -196,6 +211,12 @@ export function mountCanvasCustomSelect(selectEl) {
             close();
         };
         portalRoot.addEventListener('mousedown', outsideHandler, true);
+        dismissOnViewportChange = e => {
+            if(e?.type === 'wheel' && menu.contains(e.target)) return;
+            close();
+        };
+        window.addEventListener('wheel', dismissOnViewportChange, { capture: true, passive: true });
+        window.addEventListener('resize', dismissOnViewportChange);
     }
 
     function toggle() {

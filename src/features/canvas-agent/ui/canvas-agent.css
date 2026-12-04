@@ -352,13 +352,21 @@ html.canvas-image-edit-open .canvas-agent-layer {
 
 .canvas-agent-message .canvas-agent-md blockquote {
   padding: 8px 12px;
+  border-radius: 10px;
+  border-left: 2px solid rgba(255, 184, 102, 0.45);
+  outline: 0.5px solid rgba(229, 226, 225, 0.08);
+  outline-offset: -0.5px;
   background: #1c1b1b;
   color: #c8c4c2;
   white-space: pre-wrap;
 }
 
 .canvas-agent-message .canvas-agent-md :not(pre) > code {
-  padding: 0 4px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  outline: 0.5px solid rgba(229, 226, 225, 0.08);
+  outline-offset: -0.5px;
   background: #131313;
   font-size: 12px;
 }
@@ -366,6 +374,10 @@ html.canvas-image-edit-open .canvas-agent-layer {
 .canvas-agent-message .canvas-agent-md pre {
   margin: 0;
   padding: 10px 12px;
+  border-radius: 12px;
+  font-family: var(--font-mono);
+  outline: 0.5px solid rgba(229, 226, 225, 0.10);
+  outline-offset: -0.5px;
   background: #131313;
   overflow: auto;
   white-space: pre-wrap;
@@ -381,6 +393,10 @@ html.canvas-image-edit-open .canvas-agent-layer {
 }
 
 .canvas-agent-message .canvas-agent-md table {
+  display: block;
+  max-width: 100%;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
   width: 100%;
   border-collapse: separate;
   border-spacing: 0 2px;
@@ -392,6 +408,16 @@ html.canvas-image-edit-open .canvas-agent-layer {
   padding: 8px 10px;
   text-align: left;
   vertical-align: top;
+}
+
+.canvas-agent-message .canvas-agent-md th:first-child,
+.canvas-agent-message .canvas-agent-md td:first-child {
+  border-radius: 8px 0 0 8px;
+}
+
+.canvas-agent-message .canvas-agent-md th:last-child,
+.canvas-agent-message .canvas-agent-md td:last-child {
+  border-radius: 0 8px 8px 0;
 }
 
 .canvas-agent-message .canvas-agent-md th {
@@ -2203,7 +2229,7 @@ details.canvas-agent-turn-label[open] > summary::after {
   font-size: 13px;
   line-height: 1.7;
 }
-.canvas-agent-artifacts-content table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.canvas-agent-artifacts-content table { display: block; max-width: 100%; overflow: auto; width: 100%; border-collapse: collapse; font-size: 12px; }
 .canvas-agent-artifacts-content th,
 .canvas-agent-artifacts-content td { padding: 6px 8px; text-align: left; border-bottom: 1px solid rgba(255, 255, 255, 0.07); }
 .canvas-agent-artifacts-content code { color: #ffb866; }
@@ -2647,4 +2673,393 @@ details.canvas-agent-turn-label[open] > summary::after {
 .canvas-agent-ask-summary strong {
   color: #e5e2e1;
   font-weight: 500;
+}
+
+/* ── 画布亮色模式（暖纸浅色玻璃 + 深墨正文 + 深琥珀强调）── */
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-layer {
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-panel,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-toggle {
+  color: #1c1917;
+  background: rgba(252, 248, 242, 0.92);
+  outline-color: rgba(28, 25, 23, 0.12);
+  box-shadow: 0 24px 60px rgba(28, 25, 23, 0.14);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-title > span {
+  color: #9a5612;
+  background: rgba(180, 112, 30, 0.12);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-title small,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message > span,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-head span,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-tool-logs small,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-empty,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-meta,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message-tools,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-processed,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-processed > button,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-notice,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-time,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal > p,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-actions small,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-action-copy small,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-shortcut,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-summary,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-summary summary {
+  color: #5c554c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-empty h3,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-session,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-title-input,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-summary strong {
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-icon,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-header-actions button,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-composer-bar button,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-icon {
+  color: #5c554c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-icon:hover,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-header-actions button:hover,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-composer-bar button:hover,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-icon:hover {
+  color: #9a5612;
+  background: rgba(180, 112, 30, 0.10);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-header-actions .canvas-agent-dock-toggle {
+  background: rgba(28, 25, 23, 0.06);
+  color: #44403c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-header-actions .canvas-agent-dock-toggle:hover {
+  background: rgba(180, 112, 30, 0.12);
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-body {
+  scrollbar-color: rgba(28, 25, 23, 0.18) transparent;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message.is-user p {
+  background: rgba(180, 112, 30, 0.12);
+  color: #1c1917;
+  outline: 0.5px solid rgba(180, 112, 30, 0.24);
+  outline-offset: -0.5px;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message .canvas-agent-md,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message .canvas-agent-md h2,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message .canvas-agent-md h3,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message .canvas-agent-md h4,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message .canvas-agent-md strong {
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message .canvas-agent-md blockquote {
+  background: rgba(28, 25, 23, 0.045);
+  color: #44403c;
+  border-left-color: rgba(154, 86, 18, 0.55);
+  outline-color: rgba(28, 25, 23, 0.10);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message .canvas-agent-md :not(pre) > code,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message .canvas-agent-md pre {
+  background: rgba(28, 25, 23, 0.055);
+  color: #1c1917;
+  outline-color: rgba(28, 25, 23, 0.10);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message .canvas-agent-md hr {
+  background: rgba(28, 25, 23, 0.12);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message .canvas-agent-md th {
+  background: rgba(28, 25, 23, 0.08);
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message .canvas-agent-md td {
+  background: rgba(255, 253, 249, 0.84);
+  color: #292524;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-tool-logs > div,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-changelog,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-prompt-index,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-history,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-inline-artifact,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-job {
+  background: rgba(28, 25, 23, 0.045);
+  color: #292524;
+  outline: 0.5px solid rgba(28, 25, 23, 0.08);
+  outline-offset: -0.5px;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-changelog summary,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-prompt-index summary,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-history summary,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-changelog li,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-prompt-index th,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-prompt-index td,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-history li {
+  color: #292524;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-changelog li span:first-child,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-history-status {
+  background: rgba(28, 25, 23, 0.08);
+  color: #44403c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-changelog li time,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-prompt-index-meta,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-history li time,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-history li button,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-inline-artifact small {
+  color: #5c554c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-impact {
+  background: rgba(255, 253, 249, 0.92);
+  color: #1c1917;
+  outline-color: rgba(180, 112, 30, 0.28);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal.is-pending,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal.is-applying {
+  background: rgba(255, 253, 249, 0.98);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal.is-pending .canvas-agent-proposal-state,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal.is-applying .canvas-agent-proposal-state {
+  background: rgba(180, 112, 30, 0.14);
+  color: #8a4b0e;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal.is-expired {
+  background: rgba(28, 25, 23, 0.04);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal.is-expired h4,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal.is-expired .canvas-agent-proposal-state,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal.is-expired .canvas-agent-proposal-time {
+  color: #78716c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-head h4,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-impact h4 {
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-state {
+  background: rgba(28, 25, 23, 0.07);
+  color: #44403c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-state.is-applied {
+  color: #15803d;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-state.is-partial,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-state.is-exec_failed,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-clamp {
+  color: #9a5612;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-state.is-failed,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-error,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-error {
+  color: #b91c1c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-error,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-error {
+  background: rgba(220, 38, 38, 0.09);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-buttons button:last-child {
+  background: rgba(28, 25, 23, 0.07);
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-impact p,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-impact small,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-impact-skip {
+  color: #5c554c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-composer {
+  background: rgba(255, 253, 249, 0.96);
+  outline-color: rgba(28, 25, 23, 0.14);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-composer:focus-within {
+  outline-color: rgba(154, 86, 18, 0.45);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-composer-input,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-mention-name {
+  color: #1c1917;
+  caret-color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-composer-input.is-empty:after,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-mention-name::placeholder {
+  color: #78716c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-agent-model {
+  background: rgba(28, 25, 23, 0.055);
+  color: #292524;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-chip,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-skill-chip,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-apps-hint {
+  background: rgba(28, 25, 23, 0.06);
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-user-skill-chip {
+  color: #9a5612;
+  background: rgba(180, 112, 30, 0.12);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-send {
+  background: #1c1917;
+  color: #fffdf9;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-send.is-streaming {
+  background: rgba(28, 25, 23, 0.08);
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-send-spinner {
+  border-color: rgba(28, 25, 23, 0.18);
+  border-top-color: #9a5612;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-send-stop {
+  background: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-scroll-down {
+  color: #1c1917;
+  background: rgba(255, 253, 249, 0.96);
+  border-color: rgba(28, 25, 23, 0.14);
+  box-shadow: 0 8px 22px rgba(28, 25, 23, 0.14);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-scroll-down:hover {
+  color: #9a5612;
+  background: #fffdf9;
+  border-color: rgba(154, 86, 18, 0.42);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-context-tip {
+  color: #1c1917;
+  background: rgba(255, 253, 249, 0.98);
+  outline-color: rgba(28, 25, 23, 0.14);
+  box-shadow: 0 12px 28px rgba(28, 25, 23, 0.14);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-context-tip small {
+  color: #5c554c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-menu,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-mentions,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-mention-preview {
+  color: #1c1917;
+  background: rgba(255, 253, 249, 0.96);
+  outline-color: rgba(28, 25, 23, 0.12);
+  box-shadow: 0 20px 52px -16px rgba(28, 25, 23, 0.22);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-menu button,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-mentions button,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-mention-preview span,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-model-row strong,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-skill-row strong,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-history-head button {
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-menu button:hover,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-mentions button:hover {
+  background: rgba(180, 112, 30, 0.10);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-menu-head input,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-history-search {
+  background: rgba(28, 25, 23, 0.05);
+  color: #1c1917;
+  outline-color: rgba(28, 25, 23, 0.12);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-menu-tabs button,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-history-head,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-history-list button small,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-model-row small,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-skill-row small,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-skill-row em,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-menu-mode small,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-menu-mode .canvas-agent-menu-note,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-mentions h5,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-mentions small {
+  color: #5c554c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-menu-tabs button.is-active,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-history-list > div.is-active > button:first-child span {
+  color: #9a5612;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-dock,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask {
+  background: rgba(255, 253, 249, 0.96);
+  outline-color: rgba(180, 112, 30, 0.26);
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-dock .canvas-agent-ask {
+  background: transparent;
+  outline: 0;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask h4,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-list button,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-list label,
+.infinite-canvas-root:not(.theme-dark) .is-pager .canvas-agent-ask-pager button {
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-nodes,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-context,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-answer,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-pager,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-dock-head small {
+  color: #5c554c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-dock-head,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-state {
+  color: #9a5612;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-options button,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-write button,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-pager button,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-nav button {
+  background: rgba(28, 25, 23, 0.06);
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-options button.is-picked,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-nav button:last-child {
+  background: rgba(180, 112, 30, 0.16);
+  color: #8a4b0e;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-list button:hover,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-list label:hover {
+  background: rgba(28, 25, 23, 0.05);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-list button.is-picked,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-list label.is-picked,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-list label:focus-within {
+  background: rgba(180, 112, 30, 0.12);
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-list i,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-list .canvas-agent-ask-list-write {
+  background: rgba(28, 25, 23, 0.08);
+  color: #5c554c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-list .is-picked i,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-list .is-picked .canvas-agent-ask-list-write {
+  background: #9a5612;
+  color: #fffdf9;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-options input,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-write input {
+  background: rgba(28, 25, 23, 0.055);
+  color: #1c1917;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-drawer {
+  color: #1c1917;
+  background: #faf6f0;
+  box-shadow: 0 18px 50px rgba(28, 25, 23, 0.18), 0 0 0 0.5px rgba(28, 25, 23, 0.12);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-head small,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-empty,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-nav small {
+  color: #5c554c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-actions button {
+  color: #1c1917;
+  background: rgba(28, 25, 23, 0.06);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-nav {
+  background: rgba(28, 25, 23, 0.035);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-nav button {
+  color: #44403c;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-nav button.is-active,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-content code {
+  color: #9a5612;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-content th,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-content td {
+  border-bottom-color: rgba(28, 25, 23, 0.10);
 }

@@ -113,8 +113,10 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
   {
     title: '编辑',
     rows: [
-      { label: '打组（多选时选类型）', keys: ['Ctrl', 'G'] },
+      { label: '打组（纯图一步成图片组）', keys: ['Ctrl', 'G'] },
       { label: '全选画布节点', keys: ['Ctrl', 'A'] },
+      { label: '选中节点发给 Agent', keys: ['Alt', 'A'] },
+      { label: '切换生图 / 视频版本', keys: ['[', ']'], joiner: '/' },
       { label: '复制节点', keys: ['Ctrl', 'C'] },
       { label: '快速复制并偏移', keys: ['Ctrl', 'D'] },
       { label: '粘贴节点', keys: ['Ctrl', 'V'] },
@@ -159,6 +161,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
     rows: [
       { label: '取消拉线 / 关闭弹窗', keys: ['Esc'] },
       { label: '大图预览上一张 / 下一张', keys: ['←', '→'], joiner: '/' },
+      { label: '灯箱长按对比原图 / 上一版', keys: ['\\'] },
     ],
   },
 ];
