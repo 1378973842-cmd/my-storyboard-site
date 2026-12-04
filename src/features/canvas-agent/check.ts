@@ -8,6 +8,7 @@ import Database from 'better-sqlite3';
 import sharp from 'sharp';
 import { createCanvas, getCanvas, initInfiniteCanvasStore, patchCanvas, saveCanvas } from '../../services/infiniteCanvasStore';
 import { canvasEventBus, createInMemoryCanvasEventBus, type CanvasRealtimeEvent } from '../../services/canvasEventBus';
+import { bumpCanvasMutation, resetCanvasBridge, syncCanvasBridge, useCanvasBridgeStore } from '../../stores/useCanvasBridgeStore';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
@@ -7324,6 +7325,44 @@ try {
     canvasEventBus.clear();
     rmSync(patchBusRoot, { recursive: true, force: true });
   }
+
+  // 7. useCanvasBridgeStore 状态同步、选区去重、mutationRevision 单调递增及依赖隔离
+  const bridgeStoreSource = readFileSync(new URL('../../stores/useCanvasBridgeStore.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(bridgeStoreSource, /canvasEngine/);
+  resetCanvasBridge();
+  assert.deepEqual(
+    {
+      canvasId: useCanvasBridgeStore.getState().canvasId,
+      editorVisible: useCanvasBridgeStore.getState().editorVisible,
+      selectedNodeIds: useCanvasBridgeStore.getState().selectedNodeIds,
+      mutationRevision: useCanvasBridgeStore.getState().mutationRevision,
+    },
+    { canvasId: '', editorVisible: false, selectedNodeIds: [], mutationRevision: 0 },
+  );
+  syncCanvasBridge({
+    canvasId: ' c1 ',
+    editorVisible: true,
+    selectedNodeIds: ['n1', 'n1', ' n2 ', ''],
+  });
+  const afterSync = useCanvasBridgeStore.getState();
+  assert.equal(afterSync.canvasId, 'c1');
+  assert.equal(afterSync.editorVisible, true);
+  assert.deepEqual(afterSync.selectedNodeIds, ['n1', 'n2']);
+  const prevSelectedRef = afterSync.selectedNodeIds;
+  syncCanvasBridge({
+    canvasId: 'c1',
+    editorVisible: true,
+    selectedNodeIds: ['n1', 'n2'],
+  });
+  assert.equal(useCanvasBridgeStore.getState().selectedNodeIds, prevSelectedRef);
+  bumpCanvasMutation();
+  bumpCanvasMutation();
+  assert.equal(useCanvasBridgeStore.getState().mutationRevision, 2);
+  resetCanvasBridge();
+  assert.equal(useCanvasBridgeStore.getState().canvasId, '');
+  assert.equal(useCanvasBridgeStore.getState().editorVisible, false);
+  assert.deepEqual(useCanvasBridgeStore.getState().selectedNodeIds, []);
+  assert.equal(useCanvasBridgeStore.getState().mutationRevision, 0);
 }
 
 console.log('canvas-agent self-check: ok');

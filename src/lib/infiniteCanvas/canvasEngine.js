@@ -32,6 +32,7 @@ import {
     refreshCanvasAgentAssets,
 } from '../../features/canvas-agent/core/assetLibraryCache.ts';
 import { coerceReferenceImageModel, referenceCapsuleLabel, referenceConnectionOrder } from '../../features/canvas-agent/core/referencePrompt.ts';
+import { bumpCanvasMutation, resetCanvasBridge, syncCanvasBridge } from '../../stores/useCanvasBridgeStore.ts';
 import {
     enrichLiveNodesFromRemote,
     mergeCanvasConnectionLists,
@@ -4572,6 +4573,11 @@ function setCanvasMode(open, { clearEditor = false, force = false } = {}){
         syncSaveSubtitleTime();
     }
     syncCanvasPageMarkers();
+    syncCanvasBridge({
+        canvasId: canvas?.id ? String(canvas.id) : '',
+        editorVisible: isInfiniteCanvasEditorOpen(),
+        selectedNodeIds: [...selected],
+    });
     if(wasEditor !== open) refreshIcons();
 }
 function ensureCanvas(){
@@ -8248,6 +8254,7 @@ async function returnToCanvasManager(){
     syncCanvasPinHub();
     beginCollectionBrowseResume();
     showCanvasGateView({ clearEditor: true });
+    syncCanvasBridge({ canvasId: '', editorVisible: false, selectedNodeIds: [] });
     trashMode = false;
     pendingPurgeCanvasId = null;
     refreshGateViewControls();
@@ -17590,6 +17597,7 @@ function refreshNodes(ids=[]){
     syncLinkFlowForNodes(uniqueIds);
     syncImageGenDock();
     syncCanvasPinHub();
+    if(!dragNode && !resizeNode) bumpCanvasMutation();
 }
 /** 运行态徽章 HTML（与 renderNode 一致） */
 function nodeRunStatusHtml(node){
@@ -38883,6 +38891,8 @@ export function applyServerCanvasMutation(mutation = {}){
     sanitizeConnections();
     render({force:true});
     syncCanvasEmptyGuide();
+    if(removedNodeIds.length) syncCanvasBridge({ selectedNodeIds: [...selected] });
+    bumpCanvasMutation();
 }
 
 export function applyCanvasAgentActions(rawActions=[], session){
@@ -46857,6 +46867,7 @@ function refreshSelectionVisuals(){
     syncFrameGroupActionBar();
     syncImageBatchActionBar();
     if(touch.size) scheduleLinkGeometryRefresh(touch);
+    syncCanvasBridge({ selectedNodeIds: [...selected] });
 }
 /** 单击/拖拽前更新选中态（Ctrl/Cmd 多选） */
 function applyNodeSelection(nodeId, e){
@@ -48270,6 +48281,7 @@ export function setInfiniteCanvasShellSuspended(suspended) {
     stopCanvasRemotePolling();
     canvasRoot.dataset.shellSuspended = '1';
     canvasRoot.dataset.shellActive = '0';
+    syncCanvasBridge({ editorVisible: false });
   } else {
     delete canvasRoot.dataset.shellSuspended;
     canvasRoot.dataset.shellActive = '1';
@@ -48280,6 +48292,11 @@ export function setInfiniteCanvasShellSuspended(suspended) {
     });
     if(canvas) startCanvasRemotePolling();
     else if(!trashMode && creatingCanvas) setCreateMode(false);
+    syncCanvasBridge({
+      canvasId: canvas?.id ? String(canvas.id) : '',
+      editorVisible: isInfiniteCanvasEditorOpen(),
+      selectedNodeIds: [...selected],
+    });
   }
 }
 
@@ -48371,4 +48388,6 @@ export function disposeInfiniteCanvasEngine({ preserveEditor = false } = {}) {
   minimapState = null;
   minimapRenderQueued = false;
   minimapNeedsFull = false;
+  if(preserveEditor) syncCanvasBridge({ editorVisible: false });
+  else resetCanvasBridge();
 }

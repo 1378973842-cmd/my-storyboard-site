@@ -113,6 +113,7 @@ import { runScopeDigest, runScopeMatches, actionsReleasedForApproval, type RunSc
 import { settleRunCardAnswer } from '../core/runCardSettlement';
 import { AGENT_MODEL_OPTIONS, readStoredAgentModel, writeStoredAgentModel, type AgentModelId } from '../core/agentModelOptions';
 import { HOME_AGENT_LAUNCH_EVENT, clearPendingHomeAgentLaunch, consumePendingHomeAgentLaunch, type HomeAgentLaunchPayload, type HomeAgentScriptMention } from '../core/homeAgentHandoff';
+import { syncCanvasBridge, useCanvasBridgeStore } from '../../../stores/useCanvasBridgeStore';
 import './canvas-agent.css';
 
 const spring = { type: 'spring' as const, stiffness: 300, damping: 30 };
@@ -537,23 +538,14 @@ function insertMentionPill(root: HTMLElement, item: MentionInsert) {
 }
 
 function useCanvasEditorVisible(active: boolean): boolean {
-  const [visible, setVisible] = useState(false);
+  const editorVisible = useCanvasBridgeStore((s) => s.editorVisible);
   useEffect(() => {
-    const sync = () => setVisible(active && isInfiniteCanvasEditorOpen());
-    sync();
-    const observer = new MutationObserver(sync);
-    observer.observe(document.body, {
-      attributes: true,
-      attributeFilter: ['data-infinite-canvas-editor'],
-      subtree: true,
+    syncCanvasBridge({
+      editorVisible: isInfiniteCanvasEditorOpen(),
+      canvasId: getCanvasSnapshot().canvasId || '',
     });
-    window.addEventListener('canvas-board-bg-change', sync);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener('canvas-board-bg-change', sync);
-    };
   }, [active]);
-  return visible;
+  return active && editorVisible;
 }
 
 function beginAgentImageDrag(event: ReactDragEvent<HTMLImageElement>, url: string, title: string) {
@@ -749,7 +741,8 @@ export function AgentFloatingPanel({
   const [anchorHistory, setAnchorHistory] = useState<Array<{ role: string; from: string; to: string; at: number }>>([]);
   const [promptIndexes, setPromptIndexes] = useState<Record<string, PromptIndex>>({});
   const [conversations, setConversations] = useState<AgentConversation[]>([]);
-  const [activeCanvasId, setActiveCanvasId] = useState('');
+  const activeCanvasId = useCanvasBridgeStore((s) => s.canvasId);
+  const canvasMutationRevision = useCanvasBridgeStore((s) => s.mutationRevision);
   const [renaming, setRenaming] = useState(false);
   const [input, setInput] = useState('');
   const [playbookId, setPlaybookId] = useState('');
@@ -1280,14 +1273,11 @@ export function AgentFloatingPanel({
 
   useEffect(() => {
     if (!visible) return;
-    const syncCanvasId = () => {
-      const next = getCanvasSnapshot().canvasId || '';
-      setActiveCanvasId((current) => (current === next ? current : next));
-    };
-    syncCanvasId();
-    const timer = window.setInterval(syncCanvasId, 750);
-    return () => window.clearInterval(timer);
-  }, [visible]);
+    const next = getCanvasSnapshot().canvasId || '';
+    if (next && next !== activeCanvasId) {
+      syncCanvasBridge({ canvasId: next });
+    }
+  }, [activeCanvasId, visible]);
 
   useEffect(() => {
     if (!visible) return;
@@ -1889,77 +1879,80 @@ export function AgentFloatingPanel({
 
   // 批准后盯着运行结果：全部生成完/失败后自动给模型发一条系统通知，
   // 避免模型在图片还没出来时就问「是否满意」。
+  const runAutoWakeCheck = useCallback(() => {
+    if ((!autoWatchRef.current.size && !anchorWatchRef.current) || streaming) return;
+    const currentMessages = messagesRef.current;
+    const currentAnswers = askAnswersRef.current;
+    // 还有没答完的提问卡时别插一条自动通知，否则会把新一轮回复怼到用户答题中间。
+    const latestAssistant = [...currentMessages].reverse().find((message) => message.role === 'assistant');
+    const waitingForAnswer = Boolean(latestAssistant?.asks?.some((card) => (
+      card.mode !== 'approve_run_node'
+      && !currentAnswers[`${latestAssistant.id}:${card.id}`]
+    )));
+    if (waitingForAnswer) return;
+    const nodes = getCanvasSnapshot().nodes;
+    const watched = [...autoWatchRef.current].filter((nodeId) => (
+      nodes.some((node) => node.id === nodeId)
+    ));
+    // 审批卡上的 id 可能对不上（临时 id/换版本）：退化为按标题盯锚点节点。
+    const anchorNodes = nodes.filter((node) => {
+      const type = String(node.type || '');
+      if (type !== 'generator' && type !== 'image') return false;
+      if (mediaRunState(node) !== 'created') return false;
+      if (anchorWatchBaselineRef.current.has(String(node.id || ''))) return false;
+      return /三视图|主角|角色|对手|反派|邪修|场景|背景|神殿|废墟/.test(String(node.title || ''));
+    }).map((node) => node.id);
+    const pendingApproval = [...currentMessages].reverse().find((message) => (
+      message.role === 'assistant'
+      && message.asks?.some((card) => (
+        card.mode === 'approve_run_node'
+        && !currentAnswers[`${message.id}:${card.id}`]
+      ))
+    ));
+    const fallbackIds = anchorWatchRef.current && Date.now() - anchorWatchStartedAt.current > 6000 ? anchorNodes : [];
+    const wakeCandidates = watched.length ? watched : fallbackIds;
+    const decision = evaluateAutoWake({
+      watchedIds: watched,
+      fallbackIds,
+      nodes,
+      hasPendingQuestion: waitingForAnswer,
+      hasPendingApproval: Boolean(pendingApproval),
+      streaming,
+      wakeInFlight: autoWakeupRef.current,
+      alreadyWoken: wokenBatchSignaturesRef.current.has([...wakeCandidates].sort().join(',')),
+    });
+    if (decision.action !== 'wake') return;
+    autoWatchRef.current.clear();
+    anchorWatchRef.current = false;
+    anchorWatchBaselineRef.current.clear();
+    const labelOf = (nodeId: string) => nodes.find((node) => node.id === nodeId)?.title || nodeId;
+    const typeOf = (nodeId: string) => String(nodes.find((node) => node.id === nodeId)?.type || '');
+    const parts = [
+      ...decision.done.map((nodeId) => `已生成：${labelOf(nodeId)}（id=${nodeId}，type=${typeOf(nodeId)}）`),
+      ...decision.failed.map((nodeId) => `生成失败：${labelOf(nodeId)}`),
+    ];
+    if (!parts.length) return;
+    // 让下一轮真的能看到生成结果：把这些节点加进本次会话引用，
+    // visionImages 会带上它们，模型才能做画风/比例自查。
+    citedNodesRef.current = [...new Set([...citedNodesRef.current, ...decision.done])];
+    const batchSignature = decision.signature;
+    autoWakeupRef.current = true;
+    if (batchSignature) wokenBatchSignaturesRef.current.add(batchSignature);
+    const suffix = decision.failed.length
+      ? ''
+      : '。已批准并完成节点生成，请立即做像素级视觉自检；若全部通过且无需用户拍板，请遵循「默认继续」原则，在同一轮直接完成账本登记、分镜写入、视频节点创建与连线，并提交视频运行审批，不要停在口头预告。';
+    void sendText(
+      `[[自动]] ${parts.join('；')}${suffix}`,
+      currentMessages,
+    ).finally(() => { autoWakeupRef.current = false; });
+  }, [sendText, streaming]);
+
   useEffect(() => {
     if (!visible) return;
-    const timer = window.setInterval(() => {
-      if ((!autoWatchRef.current.size && !anchorWatchRef.current) || streaming) return;
-      const currentMessages = messagesRef.current;
-      const currentAnswers = askAnswersRef.current;
-      // 还有没答完的提问卡时别插一条自动通知，否则会把新一轮回复怼到用户答题中间。
-      const latestAssistant = [...currentMessages].reverse().find((message) => message.role === 'assistant');
-      const waitingForAnswer = Boolean(latestAssistant?.asks?.some((card) => (
-        card.mode !== 'approve_run_node'
-        && !currentAnswers[`${latestAssistant.id}:${card.id}`]
-      )));
-      if (waitingForAnswer) return;
-      const nodes = getCanvasSnapshot().nodes;
-      const watched = [...autoWatchRef.current].filter((nodeId) => (
-        nodes.some((node) => node.id === nodeId)
-      ));
-      // 审批卡上的 id 可能对不上（临时 id/换版本）：退化为按标题盯锚点节点。
-      const anchorNodes = nodes.filter((node) => {
-        const type = String(node.type || '');
-        if (type !== 'generator' && type !== 'image') return false;
-        if (mediaRunState(node) !== 'created') return false;
-        if (anchorWatchBaselineRef.current.has(String(node.id || ''))) return false;
-        return /三视图|主角|角色|对手|反派|邪修|场景|背景|神殿|废墟/.test(String(node.title || ''));
-      }).map((node) => node.id);
-      const pendingApproval = [...currentMessages].reverse().find((message) => (
-        message.role === 'assistant'
-        && message.asks?.some((card) => (
-          card.mode === 'approve_run_node'
-          && !currentAnswers[`${message.id}:${card.id}`]
-        ))
-      ));
-      const fallbackIds = anchorWatchRef.current && Date.now() - anchorWatchStartedAt.current > 6000 ? anchorNodes : [];
-      const wakeCandidates = watched.length ? watched : fallbackIds;
-      const decision = evaluateAutoWake({
-        watchedIds: watched,
-        fallbackIds,
-        nodes,
-        hasPendingQuestion: waitingForAnswer,
-        hasPendingApproval: Boolean(pendingApproval),
-        streaming,
-        wakeInFlight: autoWakeupRef.current,
-        alreadyWoken: wokenBatchSignaturesRef.current.has([...wakeCandidates].sort().join(',')),
-      });
-      if (decision.action !== 'wake') return;
-      autoWatchRef.current.clear();
-      anchorWatchRef.current = false;
-      anchorWatchBaselineRef.current.clear();
-      const labelOf = (nodeId: string) => nodes.find((node) => node.id === nodeId)?.title || nodeId;
-      const typeOf = (nodeId: string) => String(nodes.find((node) => node.id === nodeId)?.type || '');
-      const parts = [
-        ...decision.done.map((nodeId) => `已生成：${labelOf(nodeId)}（id=${nodeId}，type=${typeOf(nodeId)}）`),
-        ...decision.failed.map((nodeId) => `生成失败：${labelOf(nodeId)}`),
-      ];
-      if (!parts.length) return;
-      // 让下一轮真的能看到生成结果：把这些节点加进本次会话引用，
-      // visionImages 会带上它们，模型才能做画风/比例自查。
-      citedNodesRef.current = [...new Set([...citedNodesRef.current, ...decision.done])];
-      const batchSignature = decision.signature;
-      autoWakeupRef.current = true;
-      if (batchSignature) wokenBatchSignaturesRef.current.add(batchSignature);
-      const suffix = decision.failed.length
-        ? ''
-        : '。已批准并完成节点生成，请立即做像素级视觉自检；若全部通过且无需用户拍板，请遵循「默认继续」原则，在同一轮直接完成账本登记、分镜写入、视频节点创建与连线，并提交视频运行审批，不要停在口头预告。';
-      void sendText(
-        `[[自动]] ${parts.join('；')}${suffix}`,
-        currentMessages,
-      ).finally(() => { autoWakeupRef.current = false; });
-    }, 3000);
+    runAutoWakeCheck();
+    const timer = window.setInterval(runAutoWakeCheck, 5000);
     return () => window.clearInterval(timer);
-  }, [sendText, streaming, visible]);
+  }, [canvasMutationRevision, runAutoWakeCheck, visible]);
 
   // 刷新/切回会话后只读地问一次服务端：生成批次是否已完成但还没审图。
   // 只在非 streaming 时触发，按 conversationId + watchingNodeIds 去重，避免重复补发。
@@ -2005,47 +1998,50 @@ export function AgentFloatingPanel({
   }, [conversationId, sendText, streaming, visible]);
 
   // 用户在画布上手动运行/跑完后，旧审批卡不能继续挂在面板里。
+  const runManualApprovalCheck = useCallback(() => {
+    if (streaming) return;
+    const nodes = getCanvasSnapshot().nodes;
+    const currentMessages = messagesRef.current;
+    const currentAnswers = askAnswersRef.current;
+    for (const message of currentMessages) {
+      if (message.role !== 'assistant' || !message.asks?.length) continue;
+      for (const card of message.asks) {
+        if (card.mode !== 'approve_run_node') continue;
+        const key = `${message.id}:${card.id}`;
+        if (currentAnswers[key] || manualRunSettledRef.current.has(key)) continue;
+        const cardIds = (card.node_keys || [])
+          .map((id) => lastIdMapRef.current[id] || id)
+          .filter(Boolean);
+        const proposal = proposalsRef.current.find((item) => (
+          item.messageId === message.id
+          && item.actions.some((action) => (
+            action.type === 'execute_node_skill'
+            && (!cardIds.length
+              || cardIds.includes(String(action.nodeId || ''))
+              || cardIds.includes(lastIdMapRef.current[String(action.nodeId || '')] || ''))
+          ))
+        ));
+        const targetIds = approvalTargetIds(
+          card,
+          proposal,
+          (nodeId) => lastIdMapRef.current[nodeId] || nodeId,
+        );
+        if (shouldAutoExpireRunApproval(nodes, targetIds, proposal?.status)) {
+          expireRunApproval(message.id, card, proposal);
+          continue;
+        }
+        if (!allNodesAlreadyRunForApproval(nodes, targetIds)) continue;
+        settleManualRunApproval(message.id, card, proposal);
+      }
+    }
+  }, [expireRunApproval, settleManualRunApproval, streaming]);
+
   useEffect(() => {
     if (!visible) return;
-    const timer = window.setInterval(() => {
-      if (streaming) return;
-      const nodes = getCanvasSnapshot().nodes;
-      const currentMessages = messagesRef.current;
-      const currentAnswers = askAnswersRef.current;
-      for (const message of currentMessages) {
-        if (message.role !== 'assistant' || !message.asks?.length) continue;
-        for (const card of message.asks) {
-          if (card.mode !== 'approve_run_node') continue;
-          const key = `${message.id}:${card.id}`;
-          if (currentAnswers[key] || manualRunSettledRef.current.has(key)) continue;
-          const cardIds = (card.node_keys || [])
-            .map((id) => lastIdMapRef.current[id] || id)
-            .filter(Boolean);
-          const proposal = proposalsRef.current.find((item) => (
-            item.messageId === message.id
-            && item.actions.some((action) => (
-              action.type === 'execute_node_skill'
-              && (!cardIds.length
-                || cardIds.includes(String(action.nodeId || ''))
-                || cardIds.includes(lastIdMapRef.current[String(action.nodeId || '')] || ''))
-            ))
-          ));
-          const targetIds = approvalTargetIds(
-            card,
-            proposal,
-            (nodeId) => lastIdMapRef.current[nodeId] || nodeId,
-          );
-          if (shouldAutoExpireRunApproval(nodes, targetIds, proposal?.status)) {
-            expireRunApproval(message.id, card, proposal);
-            continue;
-          }
-          if (!allNodesAlreadyRunForApproval(nodes, targetIds)) continue;
-          settleManualRunApproval(message.id, card, proposal);
-        }
-      }
-    }, 2000);
+    runManualApprovalCheck();
+    const timer = window.setInterval(runManualApprovalCheck, 5000);
     return () => window.clearInterval(timer);
-  }, [expireRunApproval, settleManualRunApproval, streaming, visible]);
+  }, [canvasMutationRevision, runManualApprovalCheck, visible]);
 
   const submitAsk = useCallback((messageId: string, answer: AskAnswer) => {
     const key = `${messageId}:${answer.cardId}`;

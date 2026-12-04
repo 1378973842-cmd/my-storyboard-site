@@ -65,7 +65,7 @@ export default defineConfig(({ mode }) => {
               return 'vendor-react';
             }
             if (normId.includes('/node_modules/')) {
-              if (/\/node_modules\/(react|react-dom|scheduler)\//.test(normId)) {
+              if (/\/node_modules\/(react|react-dom|scheduler|zustand|use-sync-external-store)\//.test(normId)) {
                 return 'vendor-react';
               }
               if (/\/node_modules\/(three|@react-three\/|three-stdlib|troika-|maath|camera-controls|meshline|suspend-react|its-fine|react-use-measure)\//.test(normId)) {
