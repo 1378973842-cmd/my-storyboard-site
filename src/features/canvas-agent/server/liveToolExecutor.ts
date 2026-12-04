@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import type Database from 'better-sqlite3';
 import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
 import type { CanvasPatchOp } from '../../../services/infiniteCanvasStore.js';
@@ -9,7 +10,7 @@ import { groundedSearch } from '../core/groundedSearch.js';
 import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/assetImport.js';
 import type { CanvasNodeLike } from '../core/declaredNodes.js';
-import type { AgentPlaybook } from '../tools/skillRegistry.js';
+import { IMMUTABLE_NODE_MEDIA_FIELDS, UPDATE_PARAM_KEYS, type AgentPlaybook } from '../tools/skillRegistry.js';
 import type { LiveToolCall, LiveToolOutcome } from './liveReactEngine.js';
 import { executeInspectionTool, validateSaveAssetNode } from './mediaInspector.js';
 import { upsertAgentMemory, deleteAgentMemory } from './agentMemoryStore.js';
@@ -68,6 +69,101 @@ type Handler = {
   run: (ctx: LiveToolContext, args: Record<string, unknown>, call: LiveToolCall) => Promise<LiveToolOutcome>;
 };
 
+const UPDATE_PARAM_KEY_SET = new Set<string>(UPDATE_PARAM_KEYS);
+const IMMUTABLE_MEDIA_FIELD_SET = new Set<string>(IMMUTABLE_NODE_MEDIA_FIELDS);
+const SAVE_ASSET_TIMEOUT_MS = 30_000;
+const SAVE_ASSET_MAX_BYTES = 32 * 1024 * 1024;
+let runtimeIdSeq = 0;
+
+function nextRuntimeId(prefix: string): string {
+  runtimeIdSeq = (runtimeIdSeq + 1) % 1_000_000;
+  return `${prefix}_${Date.now()}_${runtimeIdSeq.toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((part) => Number(part));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function isPrivateIpOrHost(rawHostname: string): boolean {
+  const host = rawHostname.replace(/^\[|\]$/g, '').trim().toLowerCase();
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  const ipVersion = isIP(host);
+  if (ipVersion === 4) return isPrivateIpv4(host);
+  if (ipVersion === 6) {
+    if (host === '::1' || host === '::') return true;
+    if (/^(?:fc|fd|fe8|fe9|fea|feb)/i.test(host)) return true;
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(host);
+    if (mapped) return isPrivateIpv4(mapped[1]);
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+    }
+  }
+  return false;
+}
+
+function assertSafeExternalMediaUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`save_asset 媒体 URL 非法：${rawUrl.slice(0, 120)}`);
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error(`save_asset 不支持的协议：${parsed.protocol}`);
+  }
+  if (isPrivateIpOrHost(parsed.hostname)) {
+    throw new Error(`save_asset 拒绝访问内网或本地地址：${parsed.hostname}`);
+  }
+  return parsed;
+}
+
+async function readResponseBufferWithLimit(response: Response, maxBytes: number): Promise<Buffer> {
+  const declared = Number(response.headers.get('content-length') || 0);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new Error(`save_asset 媒体体积超过 ${Math.round(maxBytes / (1024 * 1024))}MB 上限`);
+  }
+  if (!response.body) {
+    const buf = Buffer.from(await response.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`save_asset 媒体体积超过 ${Math.round(maxBytes / (1024 * 1024))}MB 上限`);
+    }
+    return buf;
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`save_asset 媒体体积超过 ${Math.round(maxBytes / (1024 * 1024))}MB 上限`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 function objectArgs(args: Record<string, unknown>, key: string): Array<Record<string, unknown>> {
   const value = args[key];
   return Array.isArray(value) ? value.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object') : [];
@@ -94,9 +190,14 @@ async function saveAssetHandler(ctx: LiveToolContext, args: Record<string, unkno
   if (/^\/uploads\//i.test(url)) {
     item = (await addAssetItem({ category_id: categoryId, url, name }, { userId: ctx.userId })).item;
   } else {
-    const response = await fetch(url);
+    const safeUrl = assertSafeExternalMediaUrl(url);
+    const response = await fetch(safeUrl.toString(), {
+      signal: AbortSignal.timeout(SAVE_ASSET_TIMEOUT_MS),
+      redirect: 'follow',
+    });
+    if (response.url) assertSafeExternalMediaUrl(response.url);
     if (!response.ok) throw new Error(`save_asset 读取媒体失败：HTTP ${response.status}`);
-    const buffer = Buffer.from(await response.arrayBuffer());
+    const buffer = await readResponseBufferWithLimit(response, SAVE_ASSET_MAX_BYTES);
     item = (await addAssetItemFromBuffer({
       category_id: categoryId,
       buffer,
@@ -158,7 +259,7 @@ async function rememberProjectFactHandler(ctx: LiveToolContext, args: Record<str
     return { content: JSON.stringify({ ok: deleted, action, scope, kind: String(args.kind || ''), key: String(args.key || '') }) };
   }
   if (!String(args.value || '').trim()) {
-    return { content: JSON.stringify({ ok: false, action, scope, error: 'save 需要 value' }) };
+    return { content: JSON.stringify({ ok: false, status: 'error', action, scope, error: 'save 需要 value' }) };
   }
   const saved = ctx.db
     ? upsertAgentMemory(ctx.db, ctx.userId, targetCanvasId, {
@@ -220,7 +321,7 @@ async function importLibraryAssetNodeHandler(ctx: LiveToolContext, args: Record<
   const assetUrl = validateLibraryAssetSource(assetId, asset.url).url;
   const { nodes, connections } = readCanvasDoc(ctx);
   const node: Record<string, unknown> = {
-    id: `img_${Date.now()}`,
+    id: nextRuntimeId('img'),
     type: 'image',
     title: String(args.title || asset.name || '素材库参考图'),
     url: assetUrl,
@@ -341,7 +442,7 @@ async function connectWorkflowEdgesHandler(ctx: LiveToolContext, args: Record<st
     const to = ctx.turnIdMap[String(raw.targetNodeId || '')] || String(raw.targetNodeId || '');
     if (!ids.has(from) || !ids.has(to)) throw new Error(`连线节点不存在：${from} → ${to}`);
     if (!connections.some((edge) => edge.from === from && edge.to === to)) {
-      const edge = { id: `c_${Date.now()}`, from, to };
+      const edge = { id: nextRuntimeId('c'), from, to };
       connections.push(edge);
       newEdges.push(edge);
     }
@@ -354,9 +455,7 @@ async function connectWorkflowEdgesHandler(ctx: LiveToolContext, args: Record<st
 }
 
 async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
-  const { nodes, connections } = readCanvasDoc(ctx);
-  const updated: Array<Record<string, unknown>> = [];
-  const ops: CanvasPatchOp[] = [];
+  const { nodes } = readCanvasDoc(ctx);
   const executingNodeIds = new Set<string>();
   if (ctx.db) {
     try {
@@ -368,8 +467,10 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
       /* 老库未建 job 表时只依赖节点运行态字段 */
     }
   }
+  const planned: Array<{ target: Record<string, unknown>; targetId: string; patch: Record<string, unknown> }> = [];
   for (const raw of objectArgs(args, 'updates')) {
-    const target = nodes.find((node) => String(node.id || '') === (ctx.turnIdMap[String(raw.nodeId || '')] || String(raw.nodeId || '')));
+    const resolvedId = ctx.turnIdMap[String(raw.nodeId || '')] || String(raw.nodeId || '');
+    const target = nodes.find((node) => String(node.id || '') === resolvedId);
     if (!target) throw new Error(`节点不存在：${String(raw.nodeId || '')}`);
     const targetId = String(target.id || '');
     const runStatus = String(target.runStatus || '').toLowerCase();
@@ -383,21 +484,37 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
       };
     }
     const patch = { ...((raw.patch && typeof raw.patch === 'object' ? raw.patch : {}) as Record<string, unknown>) };
-    if (String(patch.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
-    for (const immutable of ['url', 'imageUrl', 'videoUrl', 'mediaUrl', 'resultUrl', 'generatedOutputs', 'history']) {
-      if (patch[immutable] !== undefined) throw new Error(`不可变媒体引用 ${immutable} 禁止通过 update_node_config 修改`);
-    }
     delete patch.id;
     delete patch.type;
-    Object.assign(target, patch);
-    updated.push(target);
-    ops.push({ op: 'patch_node', nodeId: String(target.id || ''), patch });
+    if (String(patch.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
+    for (const key of Object.keys(patch)) {
+      if (IMMUTABLE_MEDIA_FIELD_SET.has(key)) {
+        throw new Error(`不可变媒体引用 ${key} 禁止通过 update_node_config 修改`);
+      }
+    }
+    const unknownKeys = Object.keys(patch).filter((key) => !UPDATE_PARAM_KEY_SET.has(key));
+    if (unknownKeys.length) {
+      throw new Error(`update_node_config 的 patch 里有未知键：${unknownKeys.join('、')}。参数键直接放顶层，不要包一层。`);
+    }
+    planned.push({ target, targetId, patch });
   }
-  if (ops.length) {
+  if (planned.length) {
+    const ops: CanvasPatchOp[] = planned.map((item) => ({
+      op: 'patch_node',
+      nodeId: item.targetId,
+      patch: item.patch,
+    }));
     const patched = ctx.patchCanvas(ops);
-    ctx.notifyCanvasMutation(updated, patched.connections, patched.updated_at);
+    for (const item of planned) {
+      Object.assign(item.target, item.patch);
+    }
+    ctx.notifyCanvasMutation(
+      planned.map((item) => item.target),
+      patched.connections,
+      patched.updated_at,
+    );
   }
-  return { content: JSON.stringify({ ok: true, idMap: {}, createdNodes: [], updatedNodeIds: updated.map((node) => node.id) }) };
+  return { content: JSON.stringify({ ok: true, idMap: {}, createdNodes: [], updatedNodeIds: planned.map((item) => item.targetId) }) };
 }
 
 async function extractVideoFramesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
@@ -410,7 +527,7 @@ async function extractVideoFramesHandler(ctx: LiveToolContext, args: Record<stri
   } as Parameters<typeof extractVideoFrame>[0]);
   const media = { imageUrl: frame.imageUrl, url: frame.imageUrl, width: frame.width, height: frame.height };
   const node: Record<string, unknown> = {
-    id: `img_${Date.now()}`,
+    id: nextRuntimeId('img'),
     type: 'image',
     title: `尾帧参考 · ${String(args.sourceVideoPath || '').split('/').pop() || 'video'}`,
     runStatus: 'done',
@@ -453,7 +570,7 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
     height: composite.height,
   };
   const node: Record<string, unknown> = {
-    id: `vid_${Date.now()}`,
+    id: nextRuntimeId('vid'),
     type: 'video',
     title: '成片拼接 · FFmpeg',
     runStatus: 'done',
@@ -512,12 +629,23 @@ export const LIVE_INLINE_TOOL_HANDLERS: Record<string, Handler> = {
   import_library_asset_node: { run: importLibraryAssetNodeHandler },
   create_canvas_nodes: { run: createCanvasNodesHandler },
   connect_workflow_edges: { run: connectWorkflowEdgesHandler },
+  update_node_config: { run: updateNodeParamsHandler },
   update_node_params: { run: updateNodeParamsHandler },
   extract_video_frames: { run: extractVideoFramesHandler },
   composite_video: { run: compositeVideoHandler },
 };
 
 export const LIVE_INLINE_HANDLER_NAMES = Object.freeze(Object.keys(LIVE_INLINE_TOOL_HANDLERS));
+
+export const LIVE_INSPECTION_TOOL_NAMES = new Set([
+  'skill_assistant',
+  'view_image',
+  'view_video',
+  'frame_grid',
+  'search_canvas_nodes',
+  'recall_memory',
+  'get_node_details',
+]);
 
 const TOOL_TEXT_LIMIT = 24_000;
 const TOOL_TRUNCATED = '...[truncated]';
@@ -543,9 +671,20 @@ function parseArgs(call: LiveToolCall): Record<string, unknown> {
 export async function executeLiveTool(call: LiveToolCall, ctx: LiveToolContext): Promise<LiveToolOutcome> {
   const args = parseArgs(call);
   const handler = LIVE_INLINE_TOOL_HANDLERS[call.function.name];
-  const outcome = handler
-    ? await handler.run(ctx, args, call)
-    : await inspectionFallback(ctx, args, call);
+  let outcome: LiveToolOutcome;
+  if (handler) {
+    outcome = await handler.run(ctx, args, call);
+  } else if (LIVE_INSPECTION_TOOL_NAMES.has(call.function.name)) {
+    outcome = await inspectionFallback(ctx, args, call);
+  } else {
+    outcome = {
+      content: JSON.stringify({
+        ok: false,
+        status: 'error',
+        error: `未知或不支持的 live 工具：${call.function.name}`,
+      }),
+    };
+  }
   if (call.function.name === 'load_skill' || call.function.name === 'read_skill_file') return outcome;
   return { ...outcome, content: sanitizeToolContent(outcome.content) };
 }

@@ -412,6 +412,8 @@ export function parseTextLlmResponseBody(raw: string): Record<string, unknown> {
   return { error: { message: trimmed.slice(0, 500) } };
 }
 
+const apimartAgentCache = new Map<string, { ip: string; agent: Agent }>();
+
 async function fetchApimartWithDnsFix(url: string, init: RequestInit): Promise<Response> {
   const proxy = apimartProxyDispatcher();
   if (proxy) {
@@ -421,19 +423,28 @@ async function fetchApimartWithDnsFix(url: string, init: RequestInit): Promise<R
   const ip = await resolveApimartConnectIp(parsed.hostname);
   if (!ip) return fetch(url, init);
 
-  type LookupCallback = (
-    err: NodeJS.ErrnoException | null,
-    address: string | Array<{ address: string; family: number }>,
-    family?: number
-  ) => void;
-  const lookup = (_hostname: string, _options: unknown, callback: LookupCallback) => {
-    callback(null, [{ address: ip, family: 4 }]);
-  };
-
-  const dispatcher = new Agent({
-    connect: { lookup, servername: parsed.hostname },
-  });
-  return undiciFetch(url, { ...(init as Record<string, unknown>), dispatcher }) as Promise<Response>;
+  let cached = apimartAgentCache.get(parsed.hostname);
+  if (!cached || cached.ip !== ip) {
+    if (cached) {
+      void cached.agent.close().catch(() => {});
+    }
+    type LookupCallback = (
+      err: NodeJS.ErrnoException | null,
+      address: string | Array<{ address: string; family: number }>,
+      family?: number
+    ) => void;
+    const lookup = (_hostname: string, _options: unknown, callback: LookupCallback) => {
+      callback(null, [{ address: ip, family: 4 }]);
+    };
+    cached = {
+      ip,
+      agent: new Agent({
+        connect: { lookup, servername: parsed.hostname },
+      }),
+    };
+    apimartAgentCache.set(parsed.hostname, cached);
+  }
+  return undiciFetch(url, { ...(init as Record<string, unknown>), dispatcher: cached.agent }) as Promise<Response>;
 }
 
 export async function postTextLlm(

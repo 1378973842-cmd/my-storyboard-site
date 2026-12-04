@@ -45,8 +45,9 @@ import { runtimeInspectionTools, executeInspectionTool, validateImageCrop, aspec
 import { groundedSearch } from './core/groundedSearch';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
-import { LIVE_INLINE_HANDLER_NAMES, executeLiveTool } from './server/liveToolExecutor';
-import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, formatFetchErrorDetail, normalizeResponsesToolResponse, shouldUseResponsesApiForTools } from './server/llmClient';
+import { LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, executeLiveTool } from './server/liveToolExecutor';
+import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, shouldUseResponsesApiForTools } from './server/llmClient';
+import { buildStaticSystemPrefix } from './server/turnContextBuilder';
 import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -141,7 +142,7 @@ import {
 } from './server/agentApiKeyStore';
 import { extractPdfText, INVALID_PDF_ERROR, SCANNED_PDF_ERROR, ScriptDocumentError } from './server/scriptDocumentText';
 import { writeCanvasTaskResult } from '../../services/canvasTaskWriteback';
-import { createMediaTaskQueue } from './server/mediaTaskQueue';
+import { createMediaTaskQueue, ffmpegQueueSnapshot } from './server/mediaTaskQueue';
 import { ProposalPreviewCard } from './ui/ProposalPreviewCard';
 import { AssistantMarkdown } from './ui/assistantMarkdown';
 import { proposalDefaultOpen, PROPOSAL_OPEN_CAP, sortProposalsForDisplay } from './ui/proposalOrder';
@@ -6847,6 +6848,259 @@ try {
   assert.deepEqual(new Set(patched.mutatedNodes.map((node) => node.id)), new Set(['node-b', 'node-c']));
 } finally {
   rmSync(patchRoot, { recursive: true, force: true });
+}
+
+// ---- Commit 1A 回归断言：update_node_config 落盘/原子双硬锁、FFmpeg 串行队列、唯一边 ID、LLM 传输、写回护栏、静态前缀幂等 ----
+{
+  // 1. update_node_config 正常落盘 + 原子预检防部分写入 + 不可变媒体字段与未知工具名拦截
+  const idleNode = { id: 'idle-node', type: 'generator', runStatus: 'done', prompt: '旧提示词' };
+  const busyNode = { id: 'busy-node', type: 'generator', runStatus: 'running', prompt: '生成中提示词' };
+  let patchCount = 0;
+  const updateCtx = {
+    ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+    readCanvasDoc: () => ({ nodes: [idleNode, busyNode], connections: [] }),
+    patchCanvas: (ops: Array<{ nodeId?: string; patch?: Record<string, unknown> }>) => {
+      patchCount += 1;
+      return { updated_at: Date.now(), nodes: ops.map((op) => ({ id: op.nodeId, ...op.patch })), connections: [] };
+    },
+  } as never;
+  const atomicBlocked = JSON.parse((await executeLiveTool({
+    id: 'atomic-lock-check',
+    type: 'function',
+    function: {
+      name: 'update_node_config',
+      arguments: JSON.stringify({
+        updates: [
+          { nodeId: 'idle-node', patch: { prompt: '不应被改写' } },
+          { nodeId: 'busy-node', patch: { prompt: '触发硬锁' } },
+        ],
+      }),
+    },
+  }, updateCtx)).content);
+  assert.equal(atomicBlocked.ok, false);
+  assert.equal(patchCount, 0);
+  assert.equal(idleNode.prompt, '旧提示词');
+
+  const validUpdate = JSON.parse((await executeLiveTool({
+    id: 'valid-config-update',
+    type: 'function',
+    function: {
+      name: 'update_node_config',
+      arguments: JSON.stringify({ updates: [{ nodeId: 'idle-node', patch: { prompt: '已更新提示词' } }] }),
+    },
+  }, updateCtx)).content);
+  assert.equal(validUpdate.ok, true);
+  assert.deepEqual(validUpdate.updatedNodeIds, ['idle-node']);
+  assert.equal(patchCount, 1);
+  assert.equal(idleNode.prompt, '已更新提示词');
+
+  await assert.rejects(
+    () => executeLiveTool({
+      id: 'immutable-ref-reject',
+      type: 'function',
+      function: {
+        name: 'update_node_config',
+        arguments: JSON.stringify({ updates: [{ nodeId: 'idle-node', patch: { referenceNodeIds: ['other'] } }] }),
+      },
+    }, updateCtx),
+    /不可变媒体引用 referenceNodeIds/,
+  );
+
+  const unknownToolResult = JSON.parse((await executeLiveTool({
+    id: 'unknown-tool-reject',
+    type: 'function',
+    function: { name: 'nonexistent_live_tool', arguments: '{}' },
+  }, updateCtx)).content);
+  assert.equal(unknownToolResult.ok, false);
+  assert.equal(unknownToolResult.status, 'error');
+  assert.match(String(unknownToolResult.error || ''), /未知或不支持的 live 工具/);
+
+  // 2. FFmpeg 工具统一接入串行队列
+  const ffmpegToolsSource = readFileSync('src/services/ffmpegMediaTools.ts', 'utf8');
+  assert.match(ffmpegToolsSource, /runFfmpegTask\(\(\) => extractVideoFrameUnlocked/);
+  assert.match(ffmpegToolsSource, /runFfmpegTask\(\(\) => compositeVideosUnlocked/);
+  assert.equal(ffmpegQueueSnapshot().limit, 1);
+
+  // 3. 同毫秒批量 connect_workflow_edges 边 ID 唯一
+  const edgeNodes = [
+    { id: 'n-src-1', type: 'image' },
+    { id: 'n-dst-1', type: 'video' },
+    { id: 'n-src-2', type: 'image' },
+    { id: 'n-dst-2', type: 'video' },
+    { id: 'n-src-3', type: 'image' },
+    { id: 'n-dst-3', type: 'video' },
+  ];
+  let addedEdges: Array<Record<string, unknown>> = [];
+  await executeLiveTool({
+    id: 'unique-edge-ids',
+    type: 'function',
+    function: {
+      name: 'connect_workflow_edges',
+      arguments: JSON.stringify({
+        edges: [
+          { sourceNodeId: 'n-src-1', targetNodeId: 'n-dst-1' },
+          { sourceNodeId: 'n-src-2', targetNodeId: 'n-dst-2' },
+          { sourceNodeId: 'n-src-3', targetNodeId: 'n-dst-3' },
+        ],
+      }),
+    },
+  }, {
+    ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+    readCanvasDoc: () => ({ nodes: edgeNodes, connections: [] }),
+    patchCanvas: (ops: Array<{ op: string; edges?: Array<Record<string, unknown>> }>) => {
+      addedEdges = ops.flatMap((op) => op.edges || []);
+      return { updated_at: Date.now(), nodes: edgeNodes, connections: addedEdges };
+    },
+  } as never);
+  assert.equal(addedEdges.length, 3);
+  assert.equal(new Set(addedEdges.map((edge) => String(edge.id || ''))).size, 3);
+
+  // 4. callModel 不污染入参 messages + readLlmResponseBody 尾帧无换行解析
+  const sseChunks = [
+    'data: {"choices":[{"delta":{"content":"head-"}}]}\n',
+    'data: {"choices":[{"delta":{"content":"tail"},"finish_reason":"stop"}]}',
+  ];
+  const sseResponse = new Response(new ReadableStream({
+    start(controller) {
+      const encoder = new TextEncoder();
+      for (const chunk of sseChunks) controller.enqueue(encoder.encode(chunk));
+      controller.close();
+    },
+  }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  const parsedSse = await readLlmResponseBody(sseResponse);
+  assert.equal((parsedSse.data.choices as Array<{ message: { content: string } }>)[0].message.content, 'head-tail');
+
+  const prevProvider = process.env.TEXT_LLM_PROVIDER;
+  const prevScenario = process.env.TEXT_LLM_FAKE_SCENARIO;
+  process.env.TEXT_LLM_PROVIDER = 'fake';
+  process.env.TEXT_LLM_FAKE_SCENARIO = 'direct';
+  try {
+    const callerMessages: Array<Record<string, unknown>> = [
+      { role: 'system', content: 'system-prefix' },
+      { role: 'user', content: 'hello' },
+    ];
+    const callerSnapshot = JSON.stringify(callerMessages);
+    await callModel('apimart:claude-sonnet-5-5', callerMessages, true, new AbortController().signal);
+    assert.equal(JSON.stringify(callerMessages), callerSnapshot);
+  } finally {
+    if (prevProvider === undefined) delete process.env.TEXT_LLM_PROVIDER;
+    else process.env.TEXT_LLM_PROVIDER = prevProvider;
+    if (prevScenario === undefined) delete process.env.TEXT_LLM_FAKE_SCENARIO;
+    else process.env.TEXT_LLM_FAKE_SCENARIO = prevScenario;
+  }
+
+  // 5. 数组型 reasoning.summary 解析
+  const normalizedArrayReasoning = normalizeResponsesToolResponse({
+    output: [
+      {
+        type: 'reasoning',
+        summary: [
+          { type: 'summary_text', text: '第一步思考；' },
+          { type: 'summary_text', text: '第二步思考。' },
+        ],
+      },
+      {
+        type: 'message',
+        content: [{ type: 'output_text', text: '最终回复' }],
+      },
+    ],
+  });
+  const reasoningMsg = (normalizedArrayReasoning.choices as Array<{ message: Record<string, unknown> }>)[0].message;
+  assert.equal(reasoningMsg.reasoning_content, '第一步思考；第二步思考。');
+  assert.equal(reasoningMsg.content, '最终回复');
+
+  // 6. 多图写回 previewIndex 对齐首图 + mediaUrl 同步 + 晚到失败不覆写已完成新产物
+  const multiWriteRoot = mkdtempSync(path.join(tmpdir(), 'canvas-writeback-guard-'));
+  try {
+    initInfiniteCanvasStore(multiWriteRoot);
+    const wbCtx = { userId: 'wb-guard-user' };
+    const wbDoc = createCanvas({ title: 'wb-guard-test' }, wbCtx);
+    saveCanvas(wbDoc.id, {
+      nodes: [{ id: 'gen-multi', type: 'generator', x: 10, y: 20, prompt: 'multi' }],
+      connections: [],
+    }, wbCtx);
+    const multiOk = writeCanvasTaskResult({
+      canvasId: wbDoc.id,
+      nodeId: 'gen-multi',
+      userId: wbCtx.userId,
+      kind: 'image',
+      urls: ['/uploads/first-cover.png', '/uploads/second-shot.png'],
+      taskId: 'task-new',
+      taskStartedAt: 2000,
+    });
+    assert.equal(multiOk.mutated, true);
+    const afterMulti = (getCanvas(wbDoc.id, true, wbCtx).nodes as Array<Record<string, unknown>>).find((n) => n.id === 'gen-multi') || {};
+    assert.equal(afterMulti.url, '/uploads/first-cover.png');
+    assert.equal(afterMulti.imageUrl, '/uploads/first-cover.png');
+    assert.equal(afterMulti.mediaUrl, '/uploads/first-cover.png');
+    assert.equal(afterMulti.previewIndex, 0);
+
+    const staleFail = writeCanvasTaskResult({
+      canvasId: wbDoc.id,
+      nodeId: 'gen-multi',
+      userId: wbCtx.userId,
+      kind: 'failure',
+      error: '迟到旧任务超时',
+      taskId: 'task-old',
+      taskStartedAt: 1000,
+    });
+    assert.equal(staleFail.mutated, false);
+    const afterStaleFail = (getCanvas(wbDoc.id, true, wbCtx).nodes as Array<Record<string, unknown>>).find((n) => n.id === 'gen-multi') || {};
+    assert.equal(afterStaleFail.runStatus, 'done');
+    assert.equal(afterStaleFail.url, '/uploads/first-cover.png');
+  } finally {
+    rmSync(multiWriteRoot, { recursive: true, force: true });
+  }
+
+  // 7. 排队中 AbortSignal 释放 + maxPending 保护
+  const abortQueue = createMediaTaskQueue(1);
+  let releaseFirst!: () => void;
+  const firstPending = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const task1 = abortQueue.run(() => firstPending);
+  const ctrl2 = new AbortController();
+  let task2Ran = false;
+  const task2 = abortQueue.run(async () => {
+    task2Ran = true;
+    return 'never';
+  }, { signal: ctrl2.signal });
+  assert.equal(abortQueue.snapshot().pending, 1);
+  ctrl2.abort();
+  await assert.rejects(() => task2, /已取消/);
+  assert.equal(abortQueue.snapshot().pending, 0);
+  await assert.rejects(
+    () => abortQueue.run(async () => 'overflow', { maxPending: 0 }),
+    /繁忙/,
+  );
+  releaseFirst();
+  await task1;
+  assert.equal(task2Ran, false);
+
+  // 8. coreCanvasTools live handler 全覆盖
+  for (const tool of coreCanvasTools) {
+    const name = tool.function.name;
+    if (name === 'ask_user' || name === 'trigger_skill_execution') continue;
+    assert.ok(
+      LIVE_INLINE_HANDLER_NAMES.includes(name) || LIVE_INSPECTION_TOOL_NAMES.has(name),
+      `coreCanvasTools 工具 ${name} 缺少 live handler 覆盖`,
+    );
+  }
+
+  // 9. buildStaticSystemPrefix 幂等与无动态字段断言
+  const prefixA = buildStaticSystemPrefix({
+    isSelfCheckRuntime: false,
+    effectivePlaybookId: '',
+    activePlaybookText: '',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  const prefixB = buildStaticSystemPrefix({
+    isSelfCheckRuntime: false,
+    effectivePlaybookId: '',
+    activePlaybookText: '',
+  });
+  assert.equal(prefixA, prefixB);
+  assert.ok(prefixA.length > 500);
+  const todayIso = new Date().toISOString().slice(0, 10);
+  assert.equal(prefixA.includes(todayIso), false);
 }
 
 console.log('canvas-agent self-check: ok');

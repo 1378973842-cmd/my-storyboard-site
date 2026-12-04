@@ -9,6 +9,8 @@ export type CanvasTaskWritebackInput = {
   prompt?: string;
   model?: string;
   error?: string;
+  taskId?: string;
+  taskStartedAt?: number;
 };
 
 export type CanvasTaskWritebackResult = {
@@ -66,6 +68,29 @@ export function writeCanvasTaskResult(input: CanvasTaskWritebackInput): CanvasTa
 
   let patch: Record<string, unknown>;
   if (input.kind === 'failure') {
+    const hasCompletedArtifact = String(node.runStatus || '') === 'done' && (
+      Boolean(outputUrl(node))
+      || (Array.isArray(node.generatedOutputs) && node.generatedOutputs.length > 0)
+    );
+    const incomingStartedAt = Number(input.taskStartedAt || 0);
+    const lastCompletedTaskAt = Number(node.lastCompletedTaskAt || 0);
+    const lastCompletedTaskId = String(node.lastCompletedTaskId || '');
+    const incomingTaskId = String(input.taskId || '').trim();
+    const isStaleFailure = hasCompletedArtifact && (
+      (Number.isFinite(incomingStartedAt) && incomingStartedAt > 0 && lastCompletedTaskAt > incomingStartedAt)
+      || (Boolean(incomingTaskId) && Boolean(lastCompletedTaskId) && incomingTaskId !== lastCompletedTaskId && lastCompletedTaskAt >= incomingStartedAt)
+    );
+    if (isStaleFailure) {
+      console.warn('[canvas-task-writeback] stale failure ignored', {
+        canvasId,
+        nodeId,
+        taskId: incomingTaskId,
+        incomingStartedAt,
+        lastCompletedTaskId,
+        lastCompletedTaskAt,
+      });
+      return { mutated: false, updatedAt: 0 };
+    }
     const error = String(input.error || '生成失败').trim() || '生成失败';
     patch = {
       runStatus: 'failed',
@@ -112,17 +137,28 @@ export function writeCanvasTaskResult(input: CanvasTaskWritebackInput): CanvasTa
       });
     }
     const previewUrls = mergeUniqueUrls(node.previewRoundUrls, urls);
+    const firstUrlIndex = previewUrls.indexOf(firstUrl);
+    const completedTaskAt = Math.max(
+      Number(node.lastCompletedTaskAt) || 0,
+      Number.isFinite(Number(input.taskStartedAt)) && Number(input.taskStartedAt) > 0
+        ? Number(input.taskStartedAt)
+        : Date.now(),
+    );
+    const taskId = String(input.taskId || '').trim();
     patch = {
       url: firstUrl,
+      mediaUrl: firstUrl,
       ...(input.kind === 'image' ? { imageUrl: firstUrl } : { videoUrl: firstUrl }),
       generatedOutputs: generated,
       history,
       previewRoundUrls: previewUrls,
-      previewIndex: Math.max(0, previewUrls.length - 1),
+      previewIndex: firstUrlIndex >= 0 ? firstUrlIndex : 0,
       runStatus: 'done',
       running: false,
       runError: '',
       agentLastError: '',
+      lastCompletedTaskAt: completedTaskAt,
+      ...(taskId ? { lastCompletedTaskId: taskId } : {}),
     };
   }
 

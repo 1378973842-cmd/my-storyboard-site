@@ -27,59 +27,71 @@ export async function readLlmResponseBody(
   let finishReason: unknown = '';
   let usage: unknown;
   const toolCalls = new Map<number, { id?: string; type?: string; function: { name?: string; arguments: string } }>();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    onChunk?.();
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() || '';
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('data:')) continue;
-      const payload = trimmed.slice(5).trim();
-      if (!payload || payload === '[DONE]') continue;
-      let chunk: Record<string, unknown>;
-      try { chunk = JSON.parse(payload) as Record<string, unknown>; } catch { continue; }
-      if (chunk.usage) usage = chunk.usage;
-      const nativeType = String(chunk.type || '');
-      if (nativeType === 'content_block_delta') {
-        const nativeDelta = (chunk.delta || {}) as Record<string, unknown>;
-        if (nativeDelta.type === 'text_delta' && typeof nativeDelta.text === 'string') {
-          content += nativeDelta.text;
-          onTextDelta?.(nativeDelta.text);
-        } else if (nativeDelta.type === 'thinking_delta' && typeof nativeDelta.thinking === 'string') {
-          reasoning += nativeDelta.thinking;
-          onThinkingDelta?.(nativeDelta.thinking);
-        }
-        continue;
+  const processLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) return;
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+    let chunk: Record<string, unknown>;
+    try { chunk = JSON.parse(payload) as Record<string, unknown>; } catch { return; }
+    if (chunk.usage) usage = chunk.usage;
+    const nativeType = String(chunk.type || '');
+    if (nativeType === 'content_block_delta') {
+      const nativeDelta = (chunk.delta || {}) as Record<string, unknown>;
+      if (nativeDelta.type === 'text_delta' && typeof nativeDelta.text === 'string') {
+        content += nativeDelta.text;
+        onTextDelta?.(nativeDelta.text);
+      } else if (nativeDelta.type === 'thinking_delta' && typeof nativeDelta.thinking === 'string') {
+        reasoning += nativeDelta.thinking;
+        onThinkingDelta?.(nativeDelta.thinking);
       }
-      const choices = Array.isArray(chunk.choices) ? chunk.choices as Array<Record<string, unknown>> : [];
-      const choice = choices[0];
-      if (!choice) continue;
-      if (choice.finish_reason) finishReason = choice.finish_reason;
-      const delta = (choice.delta || choice.message || {}) as Record<string, unknown>;
-      if (typeof delta.content === 'string') {
-        content += delta.content;
-        onTextDelta?.(delta.content);
-      }
-      const reasoningDelta = delta.reasoning_content ?? delta.reasoning;
-      if (typeof reasoningDelta === 'string') {
-        reasoning += reasoningDelta;
-        onThinkingDelta?.(reasoningDelta);
-      }
-      const calls = Array.isArray(delta.tool_calls) ? delta.tool_calls as Array<Record<string, unknown>> : [];
-      for (const rawCall of calls) {
-        const index = Number(rawCall.index ?? 0);
-        const current = toolCalls.get(index) || { function: { arguments: '' } };
-        const fn = (rawCall.function || {}) as Record<string, unknown>;
-        if (typeof rawCall.id === 'string') current.id = rawCall.id;
-        if (typeof rawCall.type === 'string') current.type = rawCall.type;
-        if (typeof fn.name === 'string' && fn.name) current.function.name = fn.name;
-        if (typeof fn.arguments === 'string') current.function.arguments += fn.arguments;
-        toolCalls.set(index, current);
-      }
+      return;
     }
+    const choices = Array.isArray(chunk.choices) ? chunk.choices as Array<Record<string, unknown>> : [];
+    const choice = choices[0];
+    if (!choice) return;
+    if (choice.finish_reason) finishReason = choice.finish_reason;
+    const delta = (choice.delta || choice.message || {}) as Record<string, unknown>;
+    if (typeof delta.content === 'string') {
+      content += delta.content;
+      onTextDelta?.(delta.content);
+    }
+    const reasoningDelta = delta.reasoning_content ?? delta.reasoning;
+    if (typeof reasoningDelta === 'string') {
+      reasoning += reasoningDelta;
+      onThinkingDelta?.(reasoningDelta);
+    }
+    const calls = Array.isArray(delta.tool_calls) ? delta.tool_calls as Array<Record<string, unknown>> : [];
+    for (const rawCall of calls) {
+      const index = Number(rawCall.index ?? 0);
+      const current = toolCalls.get(index) || { function: { arguments: '' } };
+      const fn = (rawCall.function || {}) as Record<string, unknown>;
+      if (typeof rawCall.id === 'string') current.id = rawCall.id;
+      if (typeof rawCall.type === 'string') current.type = rawCall.type;
+      if (typeof fn.name === 'string' && fn.name) current.function.name = fn.name;
+      if (typeof fn.arguments === 'string') current.function.arguments += fn.arguments;
+      toolCalls.set(index, current);
+    }
+  };
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      onChunk?.();
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) processLine(line);
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const tail of buffer.split(/\r?\n/)) processLine(tail);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
   }
   const message: Record<string, unknown> = { role: 'assistant', content };
   if (reasoning) message.reasoning_content = reasoning;
@@ -310,8 +322,18 @@ export function normalizeResponsesToolResponse(data: Record<string, unknown>): R
       });
       continue;
     }
-    if (item?.type === 'reasoning' && typeof item.summary === 'string') {
-      reasoning += item.summary;
+    if (item?.type === 'reasoning') {
+      if (typeof item.summary === 'string') {
+        reasoning += item.summary;
+      } else if (Array.isArray(item.summary)) {
+        for (const part of item.summary as Array<unknown>) {
+          if (typeof part === 'string') {
+            reasoning += part;
+          } else if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
+            reasoning += String((part as { text: string }).text);
+          }
+        }
+      }
       continue;
     }
     const content = Array.isArray(item?.content) ? item.content as Array<Record<string, unknown>> : [];
@@ -347,13 +369,26 @@ export function formatFetchErrorDetail(error: unknown): string {
 }
 
 function isRetryableResponsesError(error: unknown): boolean {
-  const row = (error || {}) as { message?: unknown; cause?: { code?: unknown; message?: unknown } };
-  const text = `${String(row.message || '')} ${String(row.cause?.code || '')} ${String(row.cause?.message || '')}`;
-  return /ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR_(?:CONNECT|HEADERS|SOCKET)|socket disconnected|fetch failed/i.test(text);
+  const row = (error || {}) as { name?: unknown; message?: unknown; cause?: { code?: unknown; message?: unknown } };
+  const name = String(row.name || '');
+  if (name === 'TimeoutError' || name === 'AbortError') return true;
+  const text = `${name} ${String(row.message || '')} ${String(row.cause?.code || '')} ${String(row.cause?.message || '')}`;
+  return /ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR_(?:CONNECT|HEADERS|SOCKET)|TimeoutError|AbortError|timed out|aborted due to timeout|socket disconnected|fetch failed/i.test(text);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new Error('请求已中止'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('请求已中止'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 async function callModelViaResponses(
@@ -362,25 +397,35 @@ async function callModelViaResponses(
   tools: typeof allCanvasAITools,
   forceAsk: boolean,
   signal: AbortSignal,
+  stage = '',
   onUsage?: (model: string, usage: Record<string, unknown>) => void,
   onTextDelta?: (text: string) => void,
   onThinkingDelta?: (text: string) => void,
 ): Promise<Record<string, unknown>> {
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
+  const fallbackModel = String(process.env.CANVAS_AGENT_FALLBACK_MODEL || '').trim();
+  const hasFallback = Boolean(fallbackModel && model !== fallbackModel);
   const body = buildResponsesToolRequest(model, messages, tools, forceAsk);
   let lastError: unknown = null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (signal.aborted) throw new Error('请求已中止');
     const attemptSignal = typeof AbortSignal.any === 'function'
       ? AbortSignal.any([signal, AbortSignal.timeout(180_000)])
       : signal;
     try {
       const response = await postApimartResponses(apiBase, apiKey, body, { signal: attemptSignal });
       const raw = await response.text();
-      if ([429, 500, 502, 503, 504].includes(response.status) && attempt < 2) {
+      if ([429, 500, 502, 503, 504].includes(response.status)) {
         lastError = new Error(`GPT-6.1 responses HTTP ${response.status}`);
-        await sleep(attempt === 0 ? 800 : 1800);
-        continue;
+        if (attempt < 2) {
+          await abortableSleep(attempt === 0 ? 800 : 1800, signal);
+          continue;
+        }
+        if ([502, 503, 504].includes(response.status) && hasFallback) {
+          return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta);
+        }
+        throw lastError;
       }
       let parsed: Record<string, unknown>;
       try {
@@ -400,10 +445,15 @@ async function callModelViaResponses(
       return data;
     } catch (error) {
       lastError = error;
-      if (signal.aborted) throw new Error('请求已中止');
+      if (signal.aborted || (error instanceof Error && error.message === '请求已中止')) {
+        throw new Error('请求已中止');
+      }
       if (attempt < 2 && isRetryableResponsesError(error)) {
-        await sleep(attempt === 0 ? 800 : 1800);
+        await abortableSleep(attempt === 0 ? 800 : 1800, signal);
         continue;
+      }
+      if (hasFallback && isRetryableResponsesError(error)) {
+        return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta);
       }
       throw new Error(`GPT-6.1 responses 请求失败：${formatFetchErrorDetail(error)}`);
     }
@@ -451,26 +501,26 @@ export async function callModel(
       allowedTools,
       forceAsk,
       signal,
+      stage,
       onUsage,
       onTextDelta,
       onThinkingDelta,
     );
   }
-  let outboundMessages = messages;
-  if (!isAnthropicTextModel(routedModel)) {
-    outboundMessages = messages.map((message, index) => {
-      if (index !== 0 || !Array.isArray(message.content)) return message;
+  const outboundMessages = isAnthropicTextModel(routedModel)
+    ? messages.map((message) => ({ ...message }))
+    : messages.map((message, index) => {
+      if (index !== 0 || !Array.isArray(message.content)) return { ...message };
       const text = (message.content as Array<Record<string, unknown>>)
         .map((part) => String(part.text || ''))
         .filter(Boolean)
         .join('\n');
       return { ...message, content: text };
     });
-  }
   const fallbackModel = String(process.env.CANVAS_AGENT_FALLBACK_MODEL || '').trim();
   const body = applyChatCompletionsToolReasoning(augmentChatCompletionsBody(routedModel, {
     model: routedModel,
-    messages: outboundMessages,
+    messages: outboundMessages.slice(),
     max_tokens: Number(process.env.CANVAS_AGENT_MAX_TOKENS || 16384),
     stream: true,
     ...(!includeThinking ? { anthropicThinking: false } : {}),
@@ -512,11 +562,22 @@ export async function callModel(
     stream: (body as { stream?: unknown }).stream,
   });
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (signal.aborted) throw new Error('请求已中止');
     const attemptCtrl = new AbortController();
     const attemptStartedAt = Date.now();
     let timedOut = false;
     let timeoutKind = '';
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let emittedText = false;
+    let emittedThinking = false;
+    const attemptOnTextDelta = (text: string) => {
+      if (text) emittedText = true;
+      onTextDelta?.(text);
+    };
+    const attemptOnThinkingDelta = (text: string) => {
+      if (text) emittedThinking = true;
+      onThinkingDelta?.(text);
+    };
     const onAbort = () => attemptCtrl.abort();
     signal.addEventListener('abort', onAbort, { once: true });
     const resetIdle = () => {
@@ -527,7 +588,7 @@ export async function callModel(
     resetIdle();
     try {
       response = await postTextLlm(routedModel, apiBase, apiKey, body, { signal: attemptCtrl.signal });
-      const parsedResponse = await readLlmResponseBody(response, resetIdle, onTextDelta, onThinkingDelta);
+      const parsedResponse = await readLlmResponseBody(response, resetIdle, attemptOnTextDelta, attemptOnThinkingDelta);
       raw = parsedResponse.raw;
       data = parsedResponse.data;
     } catch (error) {
@@ -537,9 +598,12 @@ export async function callModel(
           model,
           timeoutKind,
           waitedSec: Math.round((Date.now() - attemptStartedAt) / 1000),
-          receivedThinking: /thinking|reasoning/i.test(raw),
-          failover: hasFallback ? fallbackModel : 'none',
+          receivedThinking: emittedThinking || /thinking|reasoning/i.test(raw),
+          failover: hasFallback && !emittedText ? fallbackModel : 'none',
         });
+        if (emittedText) {
+          throw new Error('模型请求超时（已接收部分输出，已停止重试以避免正文重复）。');
+        }
         if (hasFallback) {
           return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta);
         }
@@ -549,20 +613,21 @@ export async function callModel(
           const bodyMessages = Array.isArray((body as { messages?: unknown }).messages)
             ? (body as { messages: Array<Record<string, unknown>> }).messages
             : [];
-          bodyMessages.push({
-            role: 'system',
-            content: '本次请求超时。请直接用纯文本输出结论与《分镜摘要表》，并把完整 800-1200 字四层视频提示词放在 <video_prompt>...</video_prompt> 标签中；不要调用任何工具，服务端会自动创建并连接成片视频节点。',
-          });
-          (body as { messages: unknown }).messages = bodyMessages;
-          await new Promise((resolve) => setTimeout(resolve, 800));
+          (body as { messages: unknown }).messages = [
+            ...bodyMessages,
+            {
+              role: 'system',
+              content: '本次请求超时。请直接用纯文本输出结论与《分镜摘要表》，并把完整 800-1200 字四层视频提示词放在 <video_prompt>...</video_prompt> 标签中；不要调用任何工具，服务端会自动创建并连接成片视频节点。',
+            },
+          ];
+          await abortableSleep(800, signal);
           continue;
         }
         throw new Error('模型请求超时（120s 无数据 / 240s 总时长）。');
       }
-      if (attempt === 2) throw error;
+      if (emittedText || attempt === 2) throw error;
       if (signal.aborted) throw new Error('请求已中止');
-      await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 800 : 1800));
-      if (signal.aborted) throw new Error('请求已中止');
+      await abortableSleep(attempt === 0 ? 800 : 1800, signal);
       continue;
     } finally {
       if (idleTimer) clearTimeout(idleTimer);
@@ -579,31 +644,31 @@ export async function callModel(
       [429, 502, 503, 504].includes(response.status)
       || /temporarily unavailable|overloaded|rate limit/i.test(raw)
     );
-    if (!response.ok && fallbackModel && model !== fallbackModel && [502, 503, 504].includes(response.status)) {
+    if (!emittedText && !response.ok && fallbackModel && model !== fallbackModel && [502, 503, 504].includes(response.status)) {
       return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta);
     }
     if (refused) {
-      if (fallbackModel && model !== fallbackModel) {
+      if (!emittedText && fallbackModel && model !== fallbackModel) {
         return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta);
       }
       throw new Error('模型拒绝生成，请调整描述后重试。');
     }
-    if ((malformed || transient) && attempt < 2) {
+    if (!emittedText && (malformed || transient) && attempt < 2) {
       if (malformed) {
         delete (body as Record<string, unknown>).tools;
         delete (body as Record<string, unknown>).tool_choice;
         const bodyMessages = Array.isArray((body as { messages?: unknown }).messages)
           ? (body as { messages: Array<Record<string, unknown>> }).messages
           : [];
-        bodyMessages.push({
-          role: 'system',
-          content: '请直接用纯文本输出：①《锚点像素级核验结论》与《分镜摘要表》，②将完整的 800-1200 字四层视频提示词包裹在 <video_prompt>...</video_prompt> 标签内。无需调用任何工具，服务端会自动为你创建并连接成片视频节点。',
-        });
-        (body as { messages: unknown }).messages = bodyMessages;
+        (body as { messages: unknown }).messages = [
+          ...bodyMessages,
+          {
+            role: 'system',
+            content: '请直接用纯文本输出：①《锚点像素级核验结论》与《分镜摘要表》，②将完整的 800-1200 字四层视频提示词包裹在 <video_prompt>...</video_prompt> 标签内。无需调用任何工具，服务端会自动为你创建并连接成片视频节点。',
+          },
+        ];
       }
-      if (signal.aborted) throw new Error('请求已中止');
-      await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 800 : 1800));
-      if (signal.aborted) throw new Error('请求已中止');
+      await abortableSleep(attempt === 0 ? 800 : 1800, signal);
       continue;
     }
     break;

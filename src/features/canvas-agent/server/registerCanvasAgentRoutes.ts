@@ -11,7 +11,7 @@ import { compositeVideos, extractVideoFrame, postProductionTools } from '../../.
 import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
 import { extractTextLlmMessageContent, isAnthropicTextModel } from '../../../services/canvasTextLlmBridge.js';
 
-import { agentPlaybooks, allCanvasAITools } from '../tools/skillRegistry.js';
+import { agentPlaybooks, allCanvasAITools, IMMUTABLE_NODE_MEDIA_FIELDS } from '../tools/skillRegistry.js';
 import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
 
 
@@ -2171,7 +2171,7 @@ export function registerCanvasAgentRoutes(
           for (const raw of updates) {
             const update = raw as Record<string, unknown>;
             const patch = (update.patch && typeof update.patch === 'object') ? update.patch as Record<string, unknown> : {};
-            for (const field of ['referenceNodeIds', 'startFrameImageNodeId', 'endFrameImageNodeId', 'url', 'previewRoundUrls', 'generatedOutputs']) {
+            for (const field of IMMUTABLE_NODE_MEDIA_FIELDS) {
               if (field in patch) {
                 return `update_node_config 不允许原地修改媒体引用字段 ${field}。媒体引用变化必须新建 v2 节点替代，并对下游级联作废；不能把已生效节点改成幽灵状态。`;
               }

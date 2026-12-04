@@ -151,6 +151,20 @@ export const UPDATE_PARAM_KEYS = [...LISTED_PARAM_KEYS, 'url', 'name', 'title', 
 const CREATE_PARAM_KEY_SET = new Set<string>(CREATE_PARAM_KEYS);
 const UPDATE_PARAM_KEY_SET = new Set<string>(UPDATE_PARAM_KEYS);
 
+export const IMMUTABLE_NODE_MEDIA_FIELDS = Object.freeze([
+  'url',
+  'imageUrl',
+  'videoUrl',
+  'mediaUrl',
+  'resultUrl',
+  'generatedOutputs',
+  'history',
+  'previewRoundUrls',
+  'referenceNodeIds',
+  'startFrameImageNodeId',
+  'endFrameImageNodeId',
+] as const);
+
 const CREATE_NODES_LEAD = 'Propose one or more workflow nodes. Use stable tempId values so later tools can connect them. Video nodes sourced from dialogue must carry strict fidelity metadata; never invent measured speech duration. Node type selection: use "generator" for text-to-image, "video" for text-to-video, "prompt" for text content. "image" is a static display node for existing images — it cannot be executed. Do not propose execution for image nodes. For video nodes, put the complete final video prompt directly in initialParams.prompt; never use the literal __FROM_VIDEO_PROMPT_TAG__.';
 const CREATE_NODES_TAIL = '不填 model 时使用该 provider 的默认模型。同一批新建的节点如果不指定 model，会全部落到同一个默认值。可选值见上下文的 availableModels。';
 

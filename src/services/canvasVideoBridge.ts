@@ -389,6 +389,8 @@ async function runCanvasVideoTask(
       urls: [result.url, ...result.videos.map((item) => item.url)],
       prompt: String(payload.prompt || ""),
       model: result.model,
+      taskId: task.id,
+      taskStartedAt: task.created_at,
     });
     task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistVideoTask(task, deps);
@@ -402,6 +404,8 @@ async function runCanvasVideoTask(
       userId: task.userId,
       kind: "failure",
       error: task.error,
+      taskId: task.id,
+      taskStartedAt: task.created_at,
     });
     task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistVideoTask(task, deps);

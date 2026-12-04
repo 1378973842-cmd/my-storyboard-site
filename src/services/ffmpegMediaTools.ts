@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { runFfmpegTask } from '../features/canvas-agent/server/mediaTaskQueue.js';
 
 const execFile = promisify(execFileCb);
 const require = createRequire(import.meta.url);
@@ -98,6 +99,15 @@ export async function extractVideoFrame(params: {
   frames?: 'last' | 'first' | 'index';
   frameIndex?: number;
 }): Promise<{ imageUrl: string; width: number; height: number; filePath: string }> {
+  return runFfmpegTask(() => extractVideoFrameUnlocked(params));
+}
+
+async function extractVideoFrameUnlocked(params: {
+  projectRoot: string;
+  sourceVideoPath: string;
+  frames?: 'last' | 'first' | 'index';
+  frameIndex?: number;
+}): Promise<{ imageUrl: string; width: number; height: number; filePath: string }> {
   await assertFfmpegAvailable();
   const input = resolveUploadsMediaPath(params.projectRoot, params.sourceVideoPath);
   const info = await probe(input);
@@ -125,6 +135,17 @@ export async function extractVideoFrame(params: {
 }
 
 export async function compositeVideos(params: {
+  projectRoot: string;
+  videoList: VideoSegment[];
+  audioList?: AudioSegment[];
+  width?: number;
+  height?: number;
+  fps?: number;
+}): Promise<{ videoUrl: string; durationSec: number; width: number; height: number; filePath: string }> {
+  return runFfmpegTask(() => compositeVideosUnlocked(params));
+}
+
+async function compositeVideosUnlocked(params: {
   projectRoot: string;
   videoList: VideoSegment[];
   audioList?: AudioSegment[];

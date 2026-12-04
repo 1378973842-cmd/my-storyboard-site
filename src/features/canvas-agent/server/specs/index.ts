@@ -151,8 +151,8 @@ export function getAuditSpec(): string {
 export function getPromptVideoSpec(): string {
   return [
     '【prompt-video 规范 · 五段式分镜视频 Prompt】',
-    '## 长提示词文本通道（防工具 JSON 损坏）',
-    '创建/更新 video 节点时，完整 800–1500 字四层/五段式提示词必须写在聊天正文的 `<video_prompt>...</video_prompt>` 标签中；`create_canvas_nodes` / `update_node_config` 的 JSON 参数里把 `prompt` 设为 `"__FROM_VIDEO_PROMPT_TAG__"` 或一句短摘要。服务端会提取标签内容并在落板前回填到节点 prompt。不要在工具 arguments 里塞长 prompt，否则会触发 malformed_function_call。',
+    '## 长提示词写入通道（与工具契约对齐）',
+    '创建/更新 video 节点时，将完整 800–1500 字四层/五段式提示词直接写入 `create_canvas_nodes` 的 `initialParams.prompt` 或 `update_node_config` 的 `patch.prompt`；严禁在工具 JSON 中填写字面占位符 `__FROM_VIDEO_PROMPT_TAG__`（live 模式会直接拒绝未解析占位符落盘）。`<video_prompt>...</video_prompt>` 仅保留作非工具调用降级通道的后端兼容兜底。',
     '',
     '## 1. 承接开头',
     '仅承接标记非「无」的后镜：固定 `向后延长画面{{nodeId}}，进行续写：`（尾帧承接）或 `向后延长视频{{nodeId}}，进行续写：`（视频续写），只替换 {{nodeId}}，不增删改句，后接本分镜完整 prompt。',
@@ -180,7 +180,7 @@ export function getPromptVideoSpec(): string {
     '## 提交前自检',
     '遮住风格与镜头描述，仅凭其余内容能还原原文全部情节与台词；每个引用锚点都有职责行；台词 {} 段数等于分镜表台词轮次；无原文外旁白、无 BGM 要求；承接前缀固定。',
     '聊天正文只展示 4 列《分镜摘要表》（镜号/时长/核心画面与运镜/冲击帧）；7/8 列完整表只写 storyboard.md，不在聊天正文塞多列或 <br>。',
-    '长 prompt 必须走 `<video_prompt>` 标签，工具 JSON 只放 `__FROM_VIDEO_PROMPT_TAG__`；标签内容不向用户展示。',
+    '完整 video prompt 直接写入工具参数 `initialParams.prompt` / `patch.prompt`，不要在工具参数中写入 `__FROM_VIDEO_PROMPT_TAG__`；若正文使用 `<video_prompt>` 降级标签，标签内容不向用户展示。',
     '',
     '## 四级承接落位',
     '- 尾帧承接：`extract_video_frames(frames="last", last_frame_index=0)` → 尾帧图进下一镜 `start_frame_image_node`；省略 aspect_ratio；不入 reference_nodes 重复。',

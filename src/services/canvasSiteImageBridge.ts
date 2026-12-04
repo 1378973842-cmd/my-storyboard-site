@@ -731,6 +731,8 @@ async function runCanvasImageTask(
       urls: result.images,
       prompt: String(payload.prompt || ""),
       model: String(payload.model || ""),
+      taskId: task.id,
+      taskStartedAt: task.created_at,
     });
     task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistImageTask(task, deps);
@@ -744,6 +746,8 @@ async function runCanvasImageTask(
       userId: task.userId,
       kind: "failure",
       error: task.error,
+      taskId: task.id,
+      taskStartedAt: task.created_at,
     });
     task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistImageTask(task, deps);
