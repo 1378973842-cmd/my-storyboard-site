@@ -135,6 +135,18 @@ function extractPreviewUrl(doc: CanvasDocument): string {
         if (String(slot?.status || '') === 'succeeded') push(slot?.url);
       }
     }
+    if (
+      (node.type === "imageRepairAgent" || node.type === "replicaAgent")
+      && Array.isArray(node.generatedOutputs)
+    ) {
+      for (const out of node.generatedOutputs as unknown[]) {
+        if (out && typeof out === "object" && "url" in (out as object)) {
+          push((out as { url?: unknown }).url);
+        } else {
+          push(out);
+        }
+      }
+    }
   }
   if (urls.length) return urls[urls.length - 1];
 

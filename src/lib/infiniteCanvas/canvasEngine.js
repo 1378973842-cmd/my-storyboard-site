@@ -446,6 +446,8 @@ function isCanvasTextEditing(){
 function touchBoardInteraction(){
     lastBoardInteractionAt = Date.now();
 }
+const pendingRefreshNodeIds = new Set();
+let canvasTextEditGuardsCleanup = null;
 /** 全局捕获：任意画布输入都刷新交互时间（避免漏绑 oninput） */
 function wireCanvasTextEditGuards(){
     if(typeof window === 'undefined' || window.__canvasTextEditGuardsWired) return;
@@ -456,9 +458,32 @@ function wireCanvasTextEditGuards(){
         if(!t.closest?.('.infinite-canvas-root, #shell, .image-gen-dock-host, .gen-dock, .text-node-dock-host, .text-format-bar-host, .text-expand-modal, .asset-lib-save-modal, .canvas-custom-select-menu')) return;
         touchBoardInteraction();
     };
+    const flushPendingEditRefreshes = () => {
+        if(!pendingRefreshNodeIds.size) return;
+        setTimeout(() => {
+            if(!pendingRefreshNodeIds.size || !nodesEl) return;
+            const editingId = editingFocusContext()?.nodeId || null;
+            const ready = [];
+            for(const id of pendingRefreshNodeIds){
+                if(id === editingId) continue;
+                ready.push(id);
+            }
+            if(!ready.length) return;
+            ready.forEach(id => pendingRefreshNodeIds.delete(id));
+            refreshNodes(ready);
+        }, 0);
+    };
     document.addEventListener('focusin', mark, true);
     document.addEventListener('input', mark, true);
     document.addEventListener('compositionupdate', mark, true);
+    document.addEventListener('focusout', flushPendingEditRefreshes, true);
+    canvasTextEditGuardsCleanup = () => {
+        document.removeEventListener('focusin', mark, true);
+        document.removeEventListener('input', mark, true);
+        document.removeEventListener('compositionupdate', mark, true);
+        document.removeEventListener('focusout', flushPendingEditRefreshes, true);
+        if(typeof window !== 'undefined') window.__canvasTextEditGuardsWired = false;
+    };
 }
 /** 删除/撤销等编辑操作前清掉可能卡住的拖拽态，避免 render() 被 isCanvasInteracting 挡掉 */
 function endLinkDragListeners(){
@@ -6090,17 +6115,19 @@ function flushCanvasSaveKeepalive(){
         console.warn('[infinite-canvas] keepalive save failed', e);
     }
 }
+let canvasSaveLifecycleCleanup = null;
 function wireCanvasSaveLifecycle(){
     if(typeof window === 'undefined' || window.__canvasSaveLifecycleWired) return;
     window.__canvasSaveLifecycleWired = true;
     loadCanvasTaskLedger();
     wireCanvasTextEditGuards();
     const flush = () => flushCanvasSaveKeepalive();
+    const onVisibilityChange = () => {
+        if(document.hidden) flush();
+    };
     window.addEventListener('pagehide', flush);
     window.addEventListener('beforeunload', flush);
-    document.addEventListener('visibilitychange', () => {
-        if(document.hidden) flush();
-    });
+    document.addEventListener('visibilitychange', onVisibilityChange);
     // 硬关机时 pagehide/keepalive 来不及跑；脏画布每 8s 强制落盘，缩短丢失窗口
     if(!window.__canvasDirtySaveHeartbeat){
         window.__canvasDirtySaveHeartbeat = setInterval(() => {
@@ -6111,6 +6138,16 @@ function wireCanvasSaveLifecycle(){
             scheduleSaveNow();
         }, 8000);
     }
+    canvasSaveLifecycleCleanup = () => {
+        window.removeEventListener('pagehide', flush);
+        window.removeEventListener('beforeunload', flush);
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+        if(window.__canvasDirtySaveHeartbeat){
+            clearInterval(window.__canvasDirtySaveHeartbeat);
+            window.__canvasDirtySaveHeartbeat = null;
+        }
+        window.__canvasSaveLifecycleWired = false;
+    };
 }
 /** 拖节点/改尺寸：松手立刻落盘，缩短刷新丢失窗口；文案走「保存中…→已保存到云端」 */
 function scheduleNodeDragSave(){
@@ -6128,13 +6165,11 @@ function scheduleViewportSave(){
     }, 2000);
 }
 function refreshOutputTimer(){
-    const hasPending = nodes.some(n =>
-        ((n.type === 'output' || n.type === 'generator') && (n._pending || []).length)
-    );
+    const hasPending = nodes.some(n => (n._pending || []).length > 0);
     if(hasPending && !outputTimer){
         outputTimer = setInterval(() => {
             const pendingById = new Map();
-            nodes.filter(n => n.type === 'output' || n.type === 'generator').forEach(node => {
+            nodes.forEach(node => {
                 (node._pending || []).forEach(p => pendingById.set(p.id, p));
             });
             if(pendingById.size){
@@ -6526,7 +6561,14 @@ async function loadCanvasList(openFirst=true){
     }
 }
 let workflowTemplates = [];
-const WORKFLOW_RUNTIME_DROP = ['running','runStatus','runError','_cascadeIdx','_cascadeFailed','_cascadeIdx','generatedOutputs','outputText','stageLabel','stagePreviews','compareUrl','frameOutputId','history','previewRoundUrls','previewIndex','historyOpen','_pending','_stageAspect'];
+const WORKFLOW_RUNTIME_DROP = [
+    'running','runStatus','runError','_cascadeIdx','_cascadeFailed',
+    'generatedOutputs','outputText','stageLabel','stagePreviews',
+    'compareUrl','frameOutputId','history','previewRoundUrls',
+    'previewIndex','historyOpen','_pending','_stageAspect',
+    'croppedUrls','gridUrl','lastBatchSlots','lastOutputGroupId',
+    'activeShotIndex','cellEditing','_batchProgress',
+];
 function stripNodeForWorkflowTemplate(node){
     const copy = {...(node || {})};
     WORKFLOW_RUNTIME_DROP.forEach(key => delete copy[key]);
@@ -17387,23 +17429,25 @@ function renderOffViewportNodes(nodesList){
         if(token !== offViewportRenderToken) return;
         if(!nodesEl) return;
         const deadline = performance.now() + 8; // 每帧 ≤8ms 增量
-        let appended = 0;
+        const batch = [];
         while(pending.length && performance.now() < deadline){
             const node = pending.shift();
             if(!node) continue;
             const fresh = renderNode(node);
             nodesEl.appendChild(fresh);
-            appended++;
+            batch.push(fresh);
         }
-        if(appended){
+        if(batch.length){
+            batch.forEach(el => {
+                unwrapPortDotShells(el);
+                refreshIcons(el);
+            });
             scheduleLinkGeometryRefresh();
-            refreshIcons(nodesEl);
         }
         if(pending.length){
             requestAnimationFrame(step);
         } else {
-            refreshGeometry();
-            refreshGeometryAfterLayout();
+            scheduleLinkGeometryRefresh();
         }
     };
     requestAnimationFrame(step);
@@ -17414,6 +17458,8 @@ function refreshNodes(ids=[]){
     const outputScrolls = captureOutputScrolls();
     const editing = editingFocusContext();
     applyViewport();
+    const touchedNodes = [];
+    const touchedExtraScopes = [];
     for(const id of uniqueIds){
         const node = nodes.find(n => n.id === id);
         if(!node) continue;
@@ -17425,12 +17471,29 @@ function refreshNodes(ids=[]){
             }
             continue;
         }
-        if(node.type === 'output' && refreshOutputNodeContent(node)) continue;
-        if(node.type === 'rh' && refreshRhNodeContent(node)) continue;
-        if(isGenConsoleNode(node) && refreshGeneratorNodeContent(node)) continue;
+        if(node.type === 'output' && refreshOutputNodeContent(node)){
+            pendingRefreshNodeIds.delete(id);
+            const current = nodesEl.querySelector(`.node[data-id="${CSS.escape(id)}"]`);
+            if(current) touchedNodes.push(current);
+            continue;
+        }
+        if(node.type === 'rh' && refreshRhNodeContent(node)){
+            pendingRefreshNodeIds.delete(id);
+            const current = nodesEl.querySelector(`.node[data-id="${CSS.escape(id)}"]`);
+            if(current) touchedNodes.push(current);
+            continue;
+        }
+        if(isGenConsoleNode(node) && refreshGeneratorNodeContent(node)){
+            pendingRefreshNodeIds.delete(id);
+            const current = nodesEl.querySelector(`.node[data-id="${CSS.escape(id)}"]`);
+            if(current) touchedNodes.push(current);
+            if(imageGenDockNodeId === node.id && imageGenDockEl) touchedExtraScopes.push(imageGenDockEl);
+            continue;
+        }
         const current = nodesEl.querySelector(`.node[data-id="${CSS.escape(id)}"]`);
-        // 焦点在该节点或对应 dock：禁止 replaceWith 整颗重建
+        // 焦点在该节点或对应 dock：禁止 replaceWith 整颗重建，并记录待失焦后补刷
         if(editing?.nodeId === id){
+            pendingRefreshNodeIds.add(id);
             if(current){
                 try { patchNodeHeadStatus(current, node); } catch(_){ /* ignore */ }
             }
@@ -17440,15 +17503,19 @@ function refreshNodes(ids=[]){
             if(!isCanvasTextEditing()) render();
             return;
         }
+        pendingRefreshNodeIds.delete(id);
         const fresh = renderNode(node);
         transplantNodeMediaElement(current, fresh);
         current.replaceWith(fresh);
+        touchedNodes.push(fresh);
     }
     restoreOutputScrolls(outputScrolls);
-    unwrapPortDotShells(nodesEl);
-    refreshIcons(nodesEl);
-    refreshGeometry();
-    refreshGeometryAfterLayout();
+    touchedNodes.forEach(el => {
+        unwrapPortDotShells(el);
+        refreshIcons(el);
+    });
+    touchedExtraScopes.forEach(scope => refreshIcons(scope));
+    scheduleLinkGeometryRefresh(uniqueIds);
     refreshOutputTimer();
     syncLinkFlowForNodes(uniqueIds);
     syncImageGenDock();
@@ -23051,7 +23118,10 @@ async function spawnVideoFromImageUrl(anchorNode, { url, title, prompt, statusTe
         imageNode.title = imageTitle;
         imageNode.previewRoundUrls = [imageUrl];
         imageNode.runStatus = 'done';
-        const videoPoint = findRightSpawnPoint(imageNode, 360, 300, 48, 900);
+        if(canConnect(anchorNode.id, imageNode.id)){
+            connections.push({id:uid('c'), from:anchorNode.id, to:imageNode.id});
+        }
+        const videoPoint = findRightSpawnPoint(imageNode, 360, 300, 48, 0);
         videoNode = addVideoNode(videoPoint, {aspectRatio:'adaptive'});
         videoNode.useFrameRoles = true;
         videoNode.prompt = String(prompt || '').trim();
@@ -41661,6 +41731,33 @@ function outputCompareRefListFor(url, out){
         }
     }
     if(live) push(imageNodeSourceUrl(live));
+    const multiHost = [node, gen].find(n => n && (n.type === 'generator' || n.type === 'imageRepairAgent' || n.type === 'replicaAgent')) || null;
+    if(multiHost){
+        const rawVersions = multiHost.type === 'generator'
+            ? (() => {
+                const slotUrls = outputLightboxSourceList(multiHost).map(item => outputUrlValue(item)).filter(Boolean);
+                return slotUrls.length ? slotUrls : generatorPreviewUrls(multiHost);
+            })()
+            : (Array.isArray(multiHost.generatedOutputs) ? multiHost.generatedOutputs.map(item => outputUrlValue(item)).filter(Boolean) : []);
+        const versionUrls = [];
+        rawVersions.forEach(u => {
+            const clean = String(u || '').trim();
+            if(!clean || mediaKindForRef({url:clean}) !== 'image') return;
+            if(versionUrls.some(existing => sameImageAsset(existing, clean))) return;
+            versionUrls.push(clean);
+        });
+        if(versionUrls.length){
+            const curIdx = versionUrls.findIndex(u => sameImageAsset(u, result));
+            const prevLabel = langIsEn() ? 'Previous version' : '上一版本';
+            if(curIdx >= 0){
+                if(curIdx > 0) push(versionUrls[curIdx - 1], prevLabel);
+                for(let i = curIdx - 2; i >= 0; i--) push(versionUrls[i], prevLabel);
+                for(let i = curIdx + 1; i < versionUrls.length; i++) push(versionUrls[i], prevLabel);
+            } else {
+                for(let i = versionUrls.length - 1; i >= 0; i--) push(versionUrls[i], prevLabel);
+            }
+        }
+    }
     return list;
 }
 function markOutputViewed(out, url){
@@ -44191,8 +44288,15 @@ function cloneCanvasHistoryPayload(){
         connections: JSON.parse(JSON.stringify(connSnap)),
     };
 }
-function pushUndo(){
+const ARROW_NUDGE_UNDO_WINDOW_MS = 400;
+let lastArrowNudgeUndoAt = 0;
+let lastArrowNudgeSelKey = '';
+function pushUndo(opts = null){
     if(!canvas) return;
+    if(!opts?.fromArrowNudge){
+        lastArrowNudgeUndoAt = 0;
+        lastArrowNudgeSelKey = '';
+    }
     // 必须在调用方 mutate 前同步快照；structuredClone 通常比 JSON round-trip 轻
     undoStack.push(cloneCanvasHistoryPayload());
     if(undoStack.length > UNDO_MAX) undoStack.shift();
@@ -44202,6 +44306,12 @@ function snapshotCanvasState(){
     return cloneCanvasHistoryPayload();
 }
 function applyCanvasHistoryState(state){
+    lastArrowNudgeUndoAt = 0;
+    lastArrowNudgeSelKey = '';
+    try { removeImageActionBar(); } catch(_) {}
+    try { removeSelectionActionBar(); } catch(_) {}
+    try { closeGenHistoryPanel(); } catch(_) {}
+    try { closeLinkCreateMenu(); } catch(_) {}
     nodes = Array.isArray(state?.nodes) ? state.nodes : [];
     connections = Array.isArray(state?.connections) ? state.connections : [];
     if(nodes.length > 0) dismissCurrentEmptyGuide();
@@ -45252,6 +45362,7 @@ function canConnect(fromId, toId){
     if(from.type === 'group' || to.type === 'group') return false;
     if(to.type === 'replicaAgent'){
         if(['image','prompt','llm','frameStack','imageBatch','output','group','loop'].includes(from.type)) return true;
+        if(['batchPosterAgent','nineGridAgent'].includes(from.type)) return !wouldCreateGeneratorCycle(fromId, toId);
         return CANVAS_MEDIA_OUTPUT_TYPES.includes(from.type);
     }
     if(to.type === 'batchPosterAgent'){
@@ -45316,9 +45427,21 @@ function canConnect(fromId, toId){
         if(CANVAS_GENERATOR_TYPES.includes(to.type)) return !wouldCreateGeneratorCycle(fromId, toId);
         return false;
     }
-    // replica / repair 与其它媒体生成类一样：可手连 Output，或直连下游生成节点
-    if(from.type === 'batchPosterAgent') return to.type === 'output';
-    if(from.type === 'nineGridAgent') return to.type === 'output' || to.type === 'imageBatch';
+    // replica / repair 与其它媒体生成类一样：可手连 Output / 独立图片，或直连下游生成节点
+    if(from.type === 'batchPosterAgent'){
+        if(to.type === 'output' || to.type === 'image') return true;
+        if(['generator','video','imageRepairAgent','replicaAgent'].includes(to.type)){
+            return !wouldCreateGeneratorCycle(fromId, toId);
+        }
+        return false;
+    }
+    if(from.type === 'nineGridAgent'){
+        if(to.type === 'output' || to.type === 'imageBatch' || to.type === 'image') return true;
+        if(['generator','video','imageRepairAgent','replicaAgent'].includes(to.type)){
+            return !wouldCreateGeneratorCycle(fromId, toId);
+        }
+        return false;
+    }
     if(from.type === 'slotsLoopVideoAgent') return to.type === 'prompt' || to.type === 'promptGroup' || to.type === 'llm';
     if(isMxShellFamilyAgent(from)) return to.type === 'textOutput' || to.type === 'mxShellPromptView' || to.type === 'prompt' || to.type === 'promptGroup' || to.type === 'llm' || to.type === 'video';
     if(from.type === 'screenwritingAgent') return to.type === 'textOutput' || to.type === 'prompt' || to.type === 'promptGroup' || to.type === 'llm' || to.type === 'deepWhiteShotAgent';
@@ -46008,9 +46131,11 @@ function scheduleLinkGeometryRefresh(onlyNodeIds=null){
     if(linkGeomQueued) return;
     linkGeomQueued = true;
     requestAnimationFrame(() => {
-        updateLinksGeometry(linkGeomFilter);
+        const filter = linkGeomFilter;
         linkGeomFilter = null;
         linkGeomQueued = false;
+        if(linksGeometryStale()) renderLinks();
+        else updateLinksGeometry(filter);
     });
 }
 function linkSemanticLabel(connection, fromNode, toNode){
@@ -47388,7 +47513,13 @@ on(window, 'keydown', e => {
         const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
         const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
         if(dx || dy){
-            pushUndo();
+            const now = Date.now();
+            const selKey = [...selected].sort().join(',');
+            if(!lastArrowNudgeUndoAt || (now - lastArrowNudgeUndoAt) > ARROW_NUDGE_UNDO_WINDOW_MS || selKey !== lastArrowNudgeSelKey){
+                pushUndo({ fromArrowNudge: true });
+            }
+            lastArrowNudgeUndoAt = now;
+            lastArrowNudgeSelKey = selKey;
             getSelectedLayoutNodes().forEach(node => {
                 node.x = Number(node.x || 0) + dx;
                 node.y = Number(node.y || 0) + dy;
@@ -47825,10 +47956,18 @@ export function setInfiniteCanvasShellSuspended(suspended) {
 }
 
 export function disposeInfiniteCanvasEngine({ preserveEditor = false } = {}) {
+  offViewportRenderToken++;
+  pendingRefreshNodeIds.clear();
+  lastArrowNudgeUndoAt = 0;
+  lastArrowNudgeSelKey = '';
   hideCustomTooltip();
   clearBoardPanListeners();
   pendingNodeDrag = null;
   endDrag();
+  if(selectDragCleanup){
+    try { selectDragCleanup(); } catch(_) {}
+    selectDragCleanup = null;
+  }
   // HMR / 卸载：只清编辑态 chrome，不做视口动画（DOM 即将拆掉）
   try {
     cancelImageEditViewportAnim();
@@ -47862,6 +48001,18 @@ export function disposeInfiniteCanvasEngine({ preserveEditor = false } = {}) {
     try { d(); } catch (_) {}
   });
   disposers.length = 0;
+  if(canvasSaveLifecycleCleanup){
+    try { canvasSaveLifecycleCleanup(); } catch(_) {}
+    canvasSaveLifecycleCleanup = null;
+  }
+  if(canvasTextEditGuardsCleanup){
+    try { canvasTextEditGuardsCleanup(); } catch(_) {}
+    canvasTextEditGuardsCleanup = null;
+  }
+  if(typeof window !== 'undefined' && window.__canvasDirtySaveHeartbeat){
+    clearInterval(window.__canvasDirtySaveHeartbeat);
+    window.__canvasDirtySaveHeartbeat = null;
+  }
   boardEventsWired = false;
   imageEditorUiWired = false;
   setSpacePanArmed(false);
