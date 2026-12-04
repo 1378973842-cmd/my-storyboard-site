@@ -647,6 +647,28 @@ export const LIVE_INSPECTION_TOOL_NAMES = new Set([
   'get_node_details',
 ]);
 
+/**
+ * 明确允许同批次受控并发执行的纯只读轻量工具白名单。
+ * 排除所有画布/账本/记忆/素材/落盘写工具（含可能落盘 SKILL.md 的 skill_assistant）
+ * 以及依赖 FFmpeg 串行队列的重型媒体检验工具（view_video / frame_grid）。
+ */
+export const CONCURRENCY_SAFE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'search_canvas_nodes',
+  'get_node_details',
+  'recall_memory',
+  'load_skill',
+  'read_skill_file',
+  'read_task_artifact',
+  'grounded_search',
+  'view_image',
+]);
+
+export const CONCURRENCY_SAFE_LIVE_TOOLS: ReadonlySet<string> = CONCURRENCY_SAFE_TOOL_NAMES;
+
+export function isConcurrencySafeLiveTool(name: string): boolean {
+  return CONCURRENCY_SAFE_TOOL_NAMES.has(name);
+}
+
 const TOOL_TEXT_LIMIT = 24_000;
 const TOOL_TRUNCATED = '...[truncated]';
 const INLINE_IMAGE_RE = /data:image\/[^;,\s]+;base64,[A-Za-z0-9+/=\s]+/gi;

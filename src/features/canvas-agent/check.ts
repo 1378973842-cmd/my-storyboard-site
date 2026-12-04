@@ -47,7 +47,7 @@ import { runtimeInspectionTools, executeInspectionTool, validateImageCrop, aspec
 import { groundedSearch } from './core/groundedSearch';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
-import { LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, executeLiveTool } from './server/liveToolExecutor';
+import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, executeLiveTool, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, shouldStreamResponsesApi, shouldUseResponsesApiForTools } from './server/llmClient';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
 import { buildStaticSystemPrefix } from './server/turnContextBuilder';
@@ -7457,6 +7457,219 @@ try {
   } finally {
     metaDb.close();
     rmSync(metaRoot, { recursive: true, force: true });
+  }
+}
+
+// 2.2A ReAct 引擎只读工具并发安全白名单、受控并发提速与读写保序屏障回归断言
+{
+  const expectedSafe = [
+    'search_canvas_nodes',
+    'get_node_details',
+    'recall_memory',
+    'load_skill',
+    'read_skill_file',
+    'read_task_artifact',
+    'grounded_search',
+    'view_image',
+  ];
+  for (const name of expectedSafe) {
+    assert.equal(CONCURRENCY_SAFE_TOOL_NAMES.has(name), true, `${name} 应位于 CONCURRENCY_SAFE_TOOL_NAMES`);
+    assert.equal(CONCURRENCY_SAFE_LIVE_TOOLS.has(name), true, `${name} 应位于 CONCURRENCY_SAFE_LIVE_TOOLS`);
+    assert.equal(isConcurrencySafeLiveTool(name), true, `${name} 应允许只读并发`);
+  }
+
+  const expectedSerial = [
+    'create_canvas_nodes',
+    'connect_workflow_edges',
+    'update_node_config',
+    'update_node_params',
+    'import_library_asset_node',
+    'save_asset',
+    'remember_project_fact',
+    'write_task_artifact',
+    'extract_video_frames',
+    'composite_video',
+    'skill_assistant',
+    'view_video',
+    'frame_grid',
+  ];
+  for (const name of expectedSerial) {
+    assert.equal(isConcurrencySafeLiveTool(name), false, `${name} 严禁并入并发组`);
+  }
+
+  const parseAssistantCalls = (result: Record<string, unknown>) => {
+    const choices = (result as {
+      choices?: Array<{ message?: { tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }> } }>;
+    }).choices;
+    return choices?.[0]?.message?.tool_calls?.map((call) => ({
+      id: call.id,
+      type: 'function',
+      function: call.function,
+    })) || [];
+  };
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  // 用例 1：纯只读 3 工具并发执行且严格保持返回顺序（后发先完时依然按原 tool_call_id 顺序回填）
+  {
+    const delays: Record<string, number> = {
+      'call-r1': 60,
+      'call-r2': 20,
+      'call-r3': 40,
+    };
+    let active = 0;
+    let peakActive = 0;
+    const loggedIds: string[] = [];
+    const startedAt = Date.now();
+    const parallelRes = await runLiveReactEngine({
+      first: {
+        choices: [{
+          message: {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              { id: 'call-r1', type: 'function', function: { name: 'get_node_details', arguments: '{}' } },
+              { id: 'call-r2', type: 'function', function: { name: 'search_canvas_nodes', arguments: '{}' } },
+              { id: 'call-r3', type: 'function', function: { name: 'recall_memory', arguments: '{}' } },
+            ],
+          },
+        }],
+      },
+      messages: [],
+      callTurnModel: async () => ({ choices: [{ message: { role: 'assistant', content: '并发检索完毕' } }] }),
+      parseToolCalls: parseAssistantCalls,
+      visibleText: (r) => String((r as { choices?: Array<{ message?: { content?: string } }> }).choices?.[0]?.message?.content || ''),
+      captureThinking: () => {},
+      executeTool: async (call) => {
+        active += 1;
+        peakActive = Math.max(peakActive, active);
+        await sleep(delays[call.id] ?? 20);
+        active -= 1;
+        return { content: JSON.stringify({ id: call.id, tool: call.function.name }) };
+      },
+      onToolLog: (call) => {
+        loggedIds.push(call.id);
+      },
+      hadToolExecution: () => true,
+      closingPrompt: '收口',
+      signal: new AbortController().signal,
+    });
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(peakActive, 3, '3 个连续只读工具应真实并发执行');
+    assert.ok(elapsedMs < 115, `并发总耗时应明显低于串行总和 120ms，实际 ${elapsedMs}ms`);
+    assert.deepEqual(loggedIds, ['call-r1', 'call-r2', 'call-r3']);
+    const toolMsgs = parallelRes.messages.filter((m) => m.role === 'tool');
+    assert.deepEqual(
+      toolMsgs.map((m) => m.tool_call_id),
+      ['call-r1', 'call-r2', 'call-r3'],
+    );
+    assert.deepEqual(
+      toolMsgs.map((m) => JSON.parse(String(m.content)).id),
+      ['call-r1', 'call-r2', 'call-r3'],
+    );
+  }
+
+  // 用例 2：读写混合 [readA, readB, writeC, readD] 严格保序屏障
+  {
+    const delays: Record<string, number> = {
+      'mix-read-a': 35,
+      'mix-read-b': 25,
+      'mix-write-c': 20,
+      'mix-read-d': 15,
+    };
+    const timeline: string[] = [];
+    let active = 0;
+    let readPhasePeak = 0;
+    let writeCActiveCount = 0;
+    const mixedBarrierRes = await runLiveReactEngine({
+      first: {
+        choices: [{
+          message: {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              { id: 'mix-read-a', type: 'function', function: { name: 'get_node_details', arguments: '{}' } },
+              { id: 'mix-read-b', type: 'function', function: { name: 'search_canvas_nodes', arguments: '{}' } },
+              { id: 'mix-write-c', type: 'function', function: { name: 'create_canvas_nodes', arguments: '{}' } },
+              { id: 'mix-read-d', type: 'function', function: { name: 'recall_memory', arguments: '{}' } },
+            ],
+          },
+        }],
+      },
+      messages: [],
+      callTurnModel: async () => ({ choices: [{ message: { role: 'assistant', content: '混合批次完成' } }] }),
+      parseToolCalls: parseAssistantCalls,
+      visibleText: (r) => String((r as { choices?: Array<{ message?: { content?: string } }> }).choices?.[0]?.message?.content || ''),
+      captureThinking: () => {},
+      executeTool: async (call) => {
+        active += 1;
+        if (call.id === 'mix-read-a' || call.id === 'mix-read-b') {
+          readPhasePeak = Math.max(readPhasePeak, active);
+        }
+        if (call.id === 'mix-write-c') {
+          writeCActiveCount = active;
+        }
+        timeline.push(`start:${call.id}`);
+        await sleep(delays[call.id] ?? 15);
+        timeline.push(`end:${call.id}`);
+        active -= 1;
+        return { content: JSON.stringify({ id: call.id }) };
+      },
+      hadToolExecution: () => true,
+      closingPrompt: '收口',
+      signal: new AbortController().signal,
+    });
+    assert.equal(readPhasePeak, 2, 'readA 与 readB 应在 writeC 之前并发');
+    assert.equal(writeCActiveCount, 1, '写工具执行期间不得有任何并发工具');
+    assert.ok(timeline.indexOf('end:mix-read-a') < timeline.indexOf('start:mix-write-c'), 'readA 必须在 writeC 开始前结束');
+    assert.ok(timeline.indexOf('end:mix-read-b') < timeline.indexOf('start:mix-write-c'), 'readB 必须在 writeC 开始前结束');
+    assert.ok(timeline.indexOf('end:mix-write-c') < timeline.indexOf('start:mix-read-d'), 'writeC 必须在 readD 开始前结束');
+    assert.deepEqual(
+      mixedBarrierRes.messages.filter((m) => m.role === 'tool').map((m) => m.tool_call_id),
+      ['mix-read-a', 'mix-read-b', 'mix-write-c', 'mix-read-d'],
+    );
+  }
+
+  // 用例 3：并发上限受控（maxReadConcurrency: 2）
+  {
+    let active = 0;
+    let peakActive = 0;
+    const boundedRes = await runLiveReactEngine({
+      first: {
+        choices: [{
+          message: {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              { id: 'lim-1', type: 'function', function: { name: 'get_node_details', arguments: '{}' } },
+              { id: 'lim-2', type: 'function', function: { name: 'search_canvas_nodes', arguments: '{}' } },
+              { id: 'lim-3', type: 'function', function: { name: 'recall_memory', arguments: '{}' } },
+              { id: 'lim-4', type: 'function', function: { name: 'read_task_artifact', arguments: '{}' } },
+            ],
+          },
+        }],
+      },
+      messages: [],
+      maxReadConcurrency: 2,
+      callTurnModel: async () => ({ choices: [{ message: { role: 'assistant', content: '限流完成' } }] }),
+      parseToolCalls: parseAssistantCalls,
+      visibleText: (r) => String((r as { choices?: Array<{ message?: { content?: string } }> }).choices?.[0]?.message?.content || ''),
+      captureThinking: () => {},
+      executeTool: async (call) => {
+        active += 1;
+        peakActive = Math.max(peakActive, active);
+        await sleep(20);
+        active -= 1;
+        return { content: JSON.stringify({ id: call.id }) };
+      },
+      hadToolExecution: () => true,
+      closingPrompt: '收口',
+      signal: new AbortController().signal,
+    });
+    assert.equal(peakActive, 2, '并发上限为 2 时峰值并发必须恰好为 2');
+    assert.deepEqual(
+      boundedRes.messages.filter((m) => m.role === 'tool').map((m) => m.tool_call_id),
+      ['lim-1', 'lim-2', 'lim-3', 'lim-4'],
+    );
   }
 }
 

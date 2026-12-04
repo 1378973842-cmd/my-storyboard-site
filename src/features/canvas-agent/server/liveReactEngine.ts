@@ -4,6 +4,7 @@ import {
   REACT_BREAK_TOOL_NAMES,
   REACT_CONTINUABLE_TOOL_NAMES,
 } from '../core/reactLoopTools.js';
+import { isConcurrencySafeLiveTool } from './liveToolExecutor.js';
 
 export type LiveToolCall = {
   id: string;
@@ -44,6 +45,8 @@ export type LiveReactDeps = {
   signal: AbortSignal;
   onToolLog?: (call: LiveToolCall, outcome: LiveToolOutcome) => void;
   maxToolRounds?: number;
+  /** 同批次连续只读安全工具的最大并发度，默认 4。 */
+  maxReadConcurrency?: number;
 };
 
 export type LiveReactResult = {
@@ -95,6 +98,52 @@ export function isLiveInlineTool(name: string): boolean {
   return !isLiveStopTool(name) && LIVE_DISPATCH_TOOL_NAMES.has(name);
 }
 
+const DEFAULT_READ_TOOL_CONCURRENCY = 4;
+
+type InlineToolSegment = {
+  concurrent: boolean;
+  calls: LiveToolCall[];
+};
+
+/**
+ * 将同批 inline 工具拆分为连续的「并发安全只读段」与「独占串行段」，
+ * 保证任何写工具/重型 FFmpeg 工具前后存在严格执行屏障。
+ */
+function partitionInlineToolCalls(calls: LiveToolCall[]): InlineToolSegment[] {
+  const segments: InlineToolSegment[] = [];
+  for (const call of calls) {
+    const safe = isConcurrencySafeLiveTool(call.function.name);
+    const prev = segments[segments.length - 1];
+    if (safe && prev?.concurrent) {
+      prev.calls.push(call);
+    } else {
+      segments.push({ concurrent: safe, calls: [call] });
+    }
+  }
+  return segments;
+}
+
+/** 按受控并发上限执行任务，并返回与输入严格同序的结果数组。 */
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= items.length) break;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 /**
  * 单一 live ReAct 循环。循环只负责：调用模型、把非停机工具交给 dispatcher、
  * 回填 tool_result、清理临时视觉消息。停机工具不执行，交给外层提案/提问收口。
@@ -107,6 +156,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   let stopReason: LiveReactResult['stopReason'] = 'none';
   let truncatedRetried = false;
   const maxRounds = Math.max(12, Math.min(20, deps.maxToolRounds ?? 12));
+  const readConcurrency = Math.max(1, Math.min(8, Math.floor(deps.maxReadConcurrency ?? DEFAULT_READ_TOOL_CONCURRENCY)));
 
   deps.captureThinking(first);
 
@@ -174,29 +224,52 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     let visionAdded = false;
     let visionStartIndex = Number.MAX_SAFE_INTEGER;
     let highDetail = false;
-    for (const call of inlineCalls) {
-      let outcome: LiveToolOutcome;
-      try {
-        outcome = await deps.executeTool(call, { round });
-      } catch (error) {
-        outcome = { content: JSON.stringify({ status: 'error', error: error instanceof Error ? error.message : String(error) }) };
+    const runSingleTool = async (call: LiveToolCall): Promise<LiveToolOutcome> => {
+      if (deps.signal.aborted) {
+        return { content: JSON.stringify({ status: 'error', error: 'aborted' }) };
       }
+      try {
+        return await deps.executeTool(call, { round });
+      } catch (error) {
+        return { content: JSON.stringify({ status: 'error', error: error instanceof Error ? error.message : String(error) }) };
+      }
+    };
+    const recordOutcome = (call: LiveToolCall, outcome: LiveToolOutcome) => {
+      outcomeByCall.set(call, outcome);
       visionAdded = visionAdded || Boolean(outcome.visionAdded);
       if (outcome.visionStartIndex != null) visionStartIndex = Math.min(visionStartIndex, outcome.visionStartIndex);
       highDetail = highDetail || Boolean(outcome.highDetail);
       deps.onToolLog?.(call, outcome);
-      results.push({
-        role: 'tool',
-        tool_call_id: call.id,
-        content: outcome.content,
-      });
+    };
+    const outcomeByCall = new Map<LiveToolCall, LiveToolOutcome>();
+    for (const segment of partitionInlineToolCalls(inlineCalls)) {
+      if (segment.concurrent && segment.calls.length > 1) {
+        const outcomes = await runWithConcurrency(segment.calls, readConcurrency, (call) => runSingleTool(call));
+        for (let i = 0; i < segment.calls.length; i += 1) {
+          recordOutcome(segment.calls[i], outcomes[i]);
+        }
+      } else {
+        for (const call of segment.calls) {
+          const outcome = await runSingleTool(call);
+          recordOutcome(call, outcome);
+        }
+      }
     }
-    for (const call of stopCalls) {
-      results.push({
-        role: 'tool',
-        tool_call_id: call.id,
-        content: JSON.stringify({ status: 'pending_user_approval', tool: call.function.name }),
-      });
+    for (const call of calls) {
+      if (isLiveStopTool(call.function.name)) {
+        results.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: JSON.stringify({ status: 'pending_user_approval', tool: call.function.name }),
+        });
+      } else {
+        const outcome = outcomeByCall.get(call)!;
+        results.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: outcome.content,
+        });
+      }
     }
     deps.messages.push(assistantToolMessage, ...results);
     executedToolThisTurn = true;
