@@ -20,6 +20,7 @@ import {
   Bot,
   Check,
   ChevronDown,
+  ChevronUp,
   Copy,
   FileText,
   Hand,
@@ -158,6 +159,14 @@ type ChatTurn = AgentChatMessage & {
   elapsedMs?: number;
   contextRatio?: number;
   reaction?: 'up' | 'down';
+};
+type ComposerAttachment = { id: string; name: string; url: string; media: 'image' | 'video' };
+/** 流式输出期间用户追加的待发送消息：流结束后按顺序自动发出。 */
+type QueuedFollowupMessage = {
+  id: string;
+  text: string;
+  attachments: ComposerAttachment[];
+  playbookId: string;
 };
 
 function uid(prefix: string): string {
@@ -845,7 +854,14 @@ export function AgentFloatingPanel({
   const [modelTab, setModelTab] = useState<'image' | 'video'>('image');
   const [skillSearch, setSkillSearch] = useState('');
   const [skillTab, setSkillTab] = useState<'all' | 'mine'>('all');
-  const [attachments, setAttachments] = useState<Array<{ id: string; name: string; url: string; media: 'image' | 'video' }>>([]);
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [queuedMessages, setQueuedMessages] = useState<QueuedFollowupMessage[]>([]);
+  const [queueOpen, setQueueOpen] = useState(true);
+  const [prioritySendNonce, setPrioritySendNonce] = useState(0);
+  const queuedMessagesRef = useRef<QueuedFollowupMessage[]>([]);
+  const pendingPrioritySendRef = useRef<QueuedFollowupMessage | null>(null);
+  const manualStopRef = useRef(false);
+  const streamingRef = useRef(false);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const scriptInputRef = useRef<HTMLInputElement | null>(null);
   const [scriptUploading, setScriptUploading] = useState(false);
@@ -859,7 +875,7 @@ export function AgentFloatingPanel({
   const approvalModeRef = useRef(approvalMode);
   const messagesRef = useRef<ChatTurn[]>([]);
   const askAnswersRef = useRef<Record<string, AskAnswer>>({});
-  const attachmentsRef = useRef<Array<{ id: string; name: string; url: string; media: 'image' | 'video' }>>([]);
+  const attachmentsRef = useRef<ComposerAttachment[]>([]);
   const loadedCanvasIdRef = useRef('');
   const visible = useCanvasEditorVisible(active);
   modeRef.current = mode;
@@ -867,6 +883,22 @@ export function AgentFloatingPanel({
   messagesRef.current = messages;
   askAnswersRef.current = askAnswers;
   attachmentsRef.current = attachments;
+  queuedMessagesRef.current = queuedMessages;
+  streamingRef.current = streaming;
+
+  /** 清空待发送队列并释放其中的 blob: 附件，避免跨会话串台与内存泄漏。 */
+  const clearQueuedMessages = useCallback(() => {
+    queuedMessagesRef.current.forEach((item) => {
+      if (item.attachments.length) revokeAttachmentUrls(item.attachments);
+    });
+    if (pendingPrioritySendRef.current?.attachments.length) {
+      revokeAttachmentUrls(pendingPrioritySendRef.current.attachments);
+    }
+    pendingPrioritySendRef.current = null;
+    manualStopRef.current = false;
+    queuedMessagesRef.current = [];
+    setQueuedMessages([]);
+  }, []);
 
   useLayoutEffect(() => {
     if (!active) {
@@ -918,6 +950,14 @@ export function AgentFloatingPanel({
       abortRef.current?.abort();
       abortRef.current = null;
       revokeAttachmentUrls(attachmentsRef.current);
+      queuedMessagesRef.current.forEach((item) => {
+        if (item.attachments.length) revokeAttachmentUrls(item.attachments);
+      });
+      if (pendingPrioritySendRef.current?.attachments.length) {
+        revokeAttachmentUrls(pendingPrioritySendRef.current.attachments);
+      }
+      pendingPrioritySendRef.current = null;
+      queuedMessagesRef.current = [];
       closeMentionPreviews();
       clearPendingHomeAgentLaunch();
     },
@@ -1027,6 +1067,7 @@ export function AgentFloatingPanel({
     runScopeRef.current.clear();
     lastIdMapRef.current = {};
     revokeAttachmentUrls(attachmentsRef.current);
+    clearQueuedMessages();
     setAttachments([]);
     setAskAnswers({});
     setConversationId('');
@@ -1043,6 +1084,7 @@ export function AgentFloatingPanel({
     setImpactChoice(null);
     setLocalRunCards({});
     setRollbackConfirmId('');
+    streamingRef.current = false;
     setStreaming(false);
     setRenaming(false);
     setMenu('');
@@ -1050,14 +1092,16 @@ export function AgentFloatingPanel({
     appliedSkillRef.current = '';
     setPlaybookId('');
     if (composerRef.current) ensureSkillChip(composerRef.current, null);
-  }, [replaceProposals]);
+  }, [clearQueuedMessages, replaceProposals]);
 
   const showConversation = useCallback(async (id: string) => {
     const epoch = ++sessionEpochRef.current;
     activeStreamIdRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
+    streamingRef.current = false;
     setStreaming(false);
+    clearQueuedMessages();
     hydratedConversationRef.current = '';
     checkedWakeupConversationRef.current = '';
     pendingFeedbackIdRef.current = '';
@@ -1183,7 +1227,7 @@ export function AgentFloatingPanel({
     setNotice('');
     setMenu('');
     hydratedConversationRef.current = data.conversation.id;
-  }, []);
+  }, [clearQueuedMessages]);
 
   const refreshConversations = useCallback(async (canvasId: string) => {
     const items = await listAgentConversations(canvasId);
@@ -1668,6 +1712,7 @@ export function AgentFloatingPanel({
         // 模型侧失败（比如余额不足）时别再挂「这一轮还在进行中」。
         setActiveJob(null);
         jobIdRef.current = '';
+        streamingRef.current = false;
         setStreaming(false);
         finishTurn(assistantId);
       } else if (event.type === 'done') {
@@ -1690,11 +1735,24 @@ export function AgentFloatingPanel({
 
   // 流结束后，如果只是状态行、没有卡/提案，自动再推一步；最多两次，避免死循环。
   const sendText = useCallback(
-    async (raw: string, history: ChatTurn[], continueJobId?: string, regenerate = false) => {
+    async (
+      raw: string,
+      history: ChatTurn[],
+      continueJobId?: string,
+      regenerate = false,
+      options?: {
+        attachments?: ComposerAttachment[];
+        playbookId?: string;
+        preserveComposer?: boolean;
+      },
+    ) => {
       const text = raw.trim();
-      const sentAttachments = attachmentsRef.current.slice();
-      if (streaming || (!text && !playbookId && !continueJobId && !sentAttachments.length)) return;
-      const sentPlaybookId = playbookId;
+      const isFromQueue = Boolean(options?.preserveComposer);
+      const sentAttachments = options?.attachments !== undefined
+        ? options.attachments.slice()
+        : attachmentsRef.current.slice();
+      const sentPlaybookId = options?.playbookId !== undefined ? options.playbookId : playbookId;
+      if (streaming || streamingRef.current || (!text && !sentPlaybookId && !continueJobId && !sentAttachments.length)) return;
       if (sentPlaybookId) sessionPlaybookRef.current = sentPlaybookId;
       // 上一轮作业如果还挂着，这一条新消息就意味着它已经结束（作业账本不留悬空）。
       // 但「继续下一步」是在同一份作业上推进，不能把它收掉。
@@ -1705,12 +1763,14 @@ export function AgentFloatingPanel({
       }
       setActiveJob(null);
       setJobNoticeHidden(false);
-      closeMentionPreviews();
-      if (composerRef.current) {
-        replaceComposerText(composerRef.current, '');
-        ensureSkillChip(composerRef.current, null);
+      if (!isFromQueue) {
+        closeMentionPreviews();
+        if (composerRef.current) {
+          replaceComposerText(composerRef.current, '');
+          ensureSkillChip(composerRef.current, null);
+        }
+        setPlaybookId('');
       }
-      setPlaybookId('');
       const snapshot = getCanvasSnapshot();
       const contextRatio = Math.min(
         100,
@@ -1734,12 +1794,16 @@ export function AgentFloatingPanel({
       };
       if (title === '探索创作方向' && text) setTitle(text.slice(0, 16));
       setMessages((items) => (text && !regenerate ? [...items, userMessage, assistantMessage] : [...items, assistantMessage]));
-      setInput('');
-      setMentionQuery(null);
+      if (!isFromQueue) {
+        setInput('');
+        setMentionQuery(null);
+      }
       setError('');
       setNotice('');
       setToolLogs([]);
       setMenu('');
+      manualStopRef.current = false;
+      streamingRef.current = true;
       setStreaming(true);
       startedAt.current = Date.now();
       const streamId = ++activeStreamIdRef.current;
@@ -1785,12 +1849,15 @@ export function AgentFloatingPanel({
         });
         if (activeStreamIdRef.current === streamId && !controller.signal.aborted && sentAttachments.length) {
           revokeAttachmentUrls(sentAttachments);
-          const sentIds = new Set(sentAttachments.map((file) => file.id));
-          setAttachments((items) => items.filter((file) => !sentIds.has(file.id)));
+          if (!isFromQueue) {
+            const sentIds = new Set(sentAttachments.map((file) => file.id));
+            setAttachments((items) => items.filter((file) => !sentIds.has(file.id)));
+          }
         }
       } catch (streamError) {
         if (activeStreamIdRef.current === streamId) {
           pendingFeedbackIdRef.current = '';
+          if (isFromQueue && sentAttachments.length) revokeAttachmentUrls(sentAttachments);
           if (!controller.signal.aborted) {
             setError(streamError instanceof Error ? streamError.message : String(streamError));
           }
@@ -1799,6 +1866,7 @@ export function AgentFloatingPanel({
       } finally {
         if (activeStreamIdRef.current === streamId) {
           if (abortRef.current === controller) abortRef.current = null;
+          streamingRef.current = false;
           setStreaming(false);
           void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* keep current chat visible */ });
         }
@@ -2572,17 +2640,72 @@ export function AgentFloatingPanel({
 
   const stopStreaming = useCallback(() => {
     const wasStreaming = Boolean(abortRef.current);
+    manualStopRef.current = true;
     activeStreamIdRef.current += 1;
     pendingFeedbackIdRef.current = '';
     abortRef.current?.abort();
     abortRef.current = null;
     pendingCancelMarkerRef.current = true;
+    streamingRef.current = false;
     setStreaming(false);
     // 取消要留痕：下一轮读得到，才不会按被取消的旧计划默默续跑。
     if (wasStreaming && conversationIdRef.current) {
       void cancelAgentTurn(conversationIdRef.current).catch(() => { /* 留痕失败不阻断本地停止 */ });
     }
   }, []);
+
+  /** 流式输出期间入队一条待发送消息，保留当前流并清空输入框与草稿附件（不 revoke blob URL）。 */
+  const enqueueComposerMessage = useCallback(() => {
+    const text = composerRef.current ? composerPlainText(composerRef.current) : input.trim();
+    const queuedAttachments = attachmentsRef.current.slice();
+    const queuedPlaybookId = playbookIdRef.current;
+    if (!text && !queuedAttachments.length) return;
+    const item: QueuedFollowupMessage = {
+      id: uid('queue'),
+      text,
+      attachments: queuedAttachments,
+      playbookId: queuedPlaybookId,
+    };
+    const nextQueue = [...queuedMessagesRef.current, item];
+    queuedMessagesRef.current = nextQueue;
+    setQueuedMessages(nextQueue);
+    closeMentionPreviews();
+    if (composerRef.current) {
+      replaceComposerText(composerRef.current, '');
+      ensureSkillChip(composerRef.current, null);
+    }
+    setInput('');
+    setMentionQuery(null);
+    setAttachments([]);
+    setPlaybookId('');
+    setMenu('');
+  }, [input]);
+
+  const removeQueuedMessage = useCallback((id: string) => {
+    const target = queuedMessagesRef.current.find((item) => item.id === id);
+    if (target?.attachments.length) revokeAttachmentUrls(target.attachments);
+    const nextQueue = queuedMessagesRef.current.filter((item) => item.id !== id);
+    queuedMessagesRef.current = nextQueue;
+    setQueuedMessages(nextQueue);
+  }, []);
+
+  /** 立即插队发送指定队列项：若当前仍在流式生成，先中止当前流并在状态稳定后立即发送。 */
+  const sendQueuedNow = useCallback((id: string) => {
+    const target = queuedMessagesRef.current.find((item) => item.id === id);
+    if (!target) return;
+    const nextQueue = queuedMessagesRef.current.filter((item) => item.id !== id);
+    queuedMessagesRef.current = nextQueue;
+    setQueuedMessages(nextQueue);
+    if (pendingPrioritySendRef.current?.attachments.length) {
+      revokeAttachmentUrls(pendingPrioritySendRef.current.attachments);
+    }
+    pendingPrioritySendRef.current = target;
+    if (streamingRef.current) {
+      stopStreaming();
+    }
+    manualStopRef.current = false;
+    setPrioritySendNonce((value) => value + 1);
+  }, [stopStreaming]);
 
   const toggleFloating = useCallback(() => {
     if (floating) {
@@ -2772,6 +2895,42 @@ export function AgentFloatingPanel({
     [expanded, floating, floatingHeight, floatingPosition, portalRoot, width],
   );
 
+  const pendingAskMessage = [...messages].reverse().find((message) => (
+    message.asks?.some((card) => !askAnswers[`${message.id}:${card.id}`])
+  ));
+  const pendingDockCards = (pendingAskMessage?.asks || []).filter((card) => !askAnswers[`${pendingAskMessage?.id}:${card.id}`]);
+  const pendingDockAskCards = pendingDockCards.filter((card) => card.mode !== 'approve_run_node');
+  const pendingDockApprovalCards = pendingDockCards.filter((card) => card.mode === 'approve_run_node');
+  const hasAskDock = Boolean(pendingAskMessage && pendingDockCards.length);
+  const hasPendingLocalApproval = Object.keys(localRunCards).length > 0;
+
+  // 自动消费待发送队列：优先处理插队立即发送，否则等流自然结束且无提问/审批/报错后逐条发出。
+  useEffect(() => {
+    if (!visible || streaming) return;
+    const priority = pendingPrioritySendRef.current;
+    if (priority) {
+      pendingPrioritySendRef.current = null;
+      manualStopRef.current = false;
+      void sendText(priority.text, messagesRef.current, undefined, false, {
+        attachments: priority.attachments,
+        playbookId: priority.playbookId,
+        preserveComposer: true,
+      });
+      return;
+    }
+    if (manualStopRef.current) return;
+    if (!queuedMessages.length || hasAskDock || hasPendingLocalApproval || Boolean(error) || Boolean(impactChoice?.length)) return;
+    const [next, ...rest] = queuedMessages;
+    if (!next) return;
+    queuedMessagesRef.current = rest;
+    setQueuedMessages(rest);
+    void sendText(next.text, messagesRef.current, undefined, false, {
+      attachments: next.attachments,
+      playbookId: next.playbookId,
+      preserveComposer: true,
+    });
+  }, [error, hasAskDock, hasPendingLocalApproval, impactChoice, prioritySendNonce, queuedMessages, sendText, streaming, visible]);
+
   if (!portalRoot || !visible) return null;
   const renderSnapshot = getCanvasSnapshot();
   const renderNodes = renderSnapshot.nodes;
@@ -2805,13 +2964,9 @@ export function AgentFloatingPanel({
   const contextRemaining = Math.max(0, Math.min(100, contextUsage?.remainingPercent ?? 100));
   const contextRingRadius = 7;
   const contextRingCircumference = 2 * Math.PI * contextRingRadius;
-  const pendingAskMessage = [...messages].reverse().find((message) => (
-    message.asks?.some((card) => !askAnswers[`${message.id}:${card.id}`])
-  ));
-  const pendingDockCards = (pendingAskMessage?.asks || []).filter((card) => !askAnswers[`${pendingAskMessage?.id}:${card.id}`]);
-  const pendingDockAskCards = pendingDockCards.filter((card) => card.mode !== 'approve_run_node');
-  const pendingDockApprovalCards = pendingDockCards.filter((card) => card.mode === 'approve_run_node');
-  const hasAskDock = Boolean(pendingAskMessage && pendingDockCards.length);
+  const hasDraftToQueue = Boolean(input.trim() || attachments.length > 0);
+  const showQueueAction = streaming && hasDraftToQueue;
+  const showStopAction = streaming && !hasDraftToQueue;
 
   return createPortal(
     <div
@@ -3479,6 +3634,69 @@ export function AgentFloatingPanel({
                   ) : null}
                 </div>
               ) : null}
+              <button
+                type="button"
+                className={`canvas-agent-scroll-down${showScrollDown ? ' is-visible' : ''}`}
+                aria-label="回到底部"
+                title="回到底部"
+                onClick={() => {
+                  autoFollowRef.current = true;
+                  setShowScrollDown(false);
+                  bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight, behavior: 'smooth' });
+                }}
+              >
+                ↓
+              </button>
+              {queuedMessages.length ? (
+                <div className="canvas-agent-queue" aria-label="待发送消息队列">
+                  <button
+                    type="button"
+                    className="canvas-agent-queue-head"
+                    aria-expanded={queueOpen}
+                    onClick={() => setQueueOpen((value) => !value)}
+                  >
+                    <span>{queuedMessages.length} 条待发送</span>
+                    <ChevronUp
+                      className={`canvas-agent-queue-chevron${queueOpen ? '' : ' is-collapsed'}`}
+                      aria-hidden="true"
+                    />
+                  </button>
+                  {queueOpen ? (
+                    <div className="canvas-agent-queue-list">
+                      {queuedMessages.map((item) => {
+                        const displayText = item.text ? replaceNodeTokens(item.text, renderNodes) : '';
+                        const summary = displayText
+                          ? (item.attachments.length ? `${displayText} · ${item.attachments.length} 个附件` : displayText)
+                          : `${item.attachments.length} 个附件`;
+                        return (
+                          <div key={item.id} className="canvas-agent-queue-item">
+                            <span className="canvas-agent-queue-prefix" aria-hidden="true">↳</span>
+                            <span className="canvas-agent-queue-text" title={summary}>{summary}</span>
+                            <span className="canvas-agent-queue-actions">
+                              <button
+                                type="button"
+                                aria-label="立即发送"
+                                title="立即发送"
+                                onClick={() => sendQueuedNow(item.id)}
+                              >
+                                <ArrowUp aria-hidden="true" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label="删除此条待发送"
+                                title="删除"
+                                onClick={() => removeQueuedMessage(item.id)}
+                              >
+                                <Trash2 aria-hidden="true" />
+                              </button>
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
               {hasAskDock ? (
                 <div className="canvas-agent-ask-dock">
                   <div className="canvas-agent-ask-dock-head">
@@ -3507,19 +3725,6 @@ export function AgentFloatingPanel({
                 </div>
               ) : (
               <div className="canvas-agent-composer">
-                <button
-                  type="button"
-                  className={`canvas-agent-scroll-down${showScrollDown ? ' is-visible' : ''}`}
-                  aria-label="回到底部"
-                  title="回到底部"
-                  onClick={() => {
-                    autoFollowRef.current = true;
-                    setShowScrollDown(false);
-                    bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight, behavior: 'smooth' });
-                  }}
-                >
-                  ↓
-                </button>
                 {playbookId ? (() => {
                   const currentTitle = conversations.find((item) => item.id === conversationId)?.title || '';
                   const skillName = agentPlaybooks.find((item) => item.id === playbookId)?.title || playbookId;
@@ -3669,7 +3874,11 @@ export function AgentFloatingPanel({
                           return;
                         }
                         if (event.ctrlKey || event.metaKey || event.altKey) return;
-                        if (streaming || (!input.trim() && !playbookId && attachments.length === 0)) return;
+                        if (streaming) {
+                          if (input.trim() || attachments.length > 0) enqueueComposerMessage();
+                          return;
+                        }
+                        if (!input.trim() && !playbookId && attachments.length === 0) return;
                         sendMessage();
                         return;
                       }
@@ -3830,13 +4039,13 @@ export function AgentFloatingPanel({
                   </span>
                   <button
                     type="button"
-                    className={`canvas-agent-send${streaming ? ' is-streaming' : ''}`}
-                    onClick={streaming ? stopStreaming : sendMessage}
+                    className={`canvas-agent-send${showStopAction ? ' is-streaming' : ''}${showQueueAction ? ' is-enqueue' : ''}`}
+                    onClick={showStopAction ? stopStreaming : showQueueAction ? enqueueComposerMessage : sendMessage}
                     disabled={!streaming && !input.trim() && !playbookId && attachments.length === 0}
-                    aria-label={streaming ? '停止生成' : '发送'}
-                    title={streaming ? '点击停止生成' : '发送'}
+                    aria-label={showStopAction ? '停止生成' : showQueueAction ? '加入待发送队列' : '发送'}
+                    title={showStopAction ? '点击停止生成' : showQueueAction ? '加入待发送队列' : '发送'}
                   >
-                    {streaming ? (
+                    {showStopAction ? (
                       <>
                         <span className="canvas-agent-send-spinner" aria-hidden="true" />
                         <span className="canvas-agent-send-stop" aria-hidden="true" />

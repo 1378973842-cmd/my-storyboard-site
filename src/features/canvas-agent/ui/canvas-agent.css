@@ -2675,6 +2675,128 @@ details.canvas-agent-turn-label[open] > summary::after {
   font-weight: 500;
 }
 
+/* ── 待发送消息队列（Follow-up Queue）── */
+.canvas-agent-queue {
+  display: grid;
+  border-radius: 14px;
+  background: rgba(27, 26, 26, 0.90);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  outline: 0.5px solid rgba(229, 226, 225, 0.12);
+  outline-offset: -0.5px;
+  overflow: hidden;
+}
+
+.canvas-agent-queue-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  border: 0;
+  background: transparent;
+  color: #a8a3a1;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.canvas-agent-queue-head:hover {
+  background: rgba(255, 184, 102, 0.06);
+  color: #e5e2e1;
+}
+
+.canvas-agent-queue-chevron {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  transition: transform 0.16s ease;
+}
+
+.canvas-agent-queue-chevron.is-collapsed {
+  transform: rotate(180deg);
+}
+
+.canvas-agent-queue-list {
+  display: grid;
+  max-height: 152px;
+  overflow-y: auto;
+  border-top: 0.5px solid rgba(229, 226, 225, 0.08);
+}
+
+.canvas-agent-queue-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 6px 8px 6px 12px;
+  color: #e5e2e1;
+  font-size: 12px;
+  transition: background 0.14s ease;
+}
+
+.canvas-agent-queue-item + .canvas-agent-queue-item {
+  border-top: 0.5px solid rgba(229, 226, 225, 0.06);
+}
+
+.canvas-agent-queue-item:hover {
+  background: rgba(255, 184, 102, 0.06);
+}
+
+.canvas-agent-queue-prefix {
+  flex: none;
+  color: #8d8886;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.canvas-agent-queue-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.canvas-agent-queue-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.canvas-agent-queue-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #8d8886;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.canvas-agent-queue-actions button svg {
+  width: 13px;
+  height: 13px;
+}
+
+.canvas-agent-queue-actions button:first-child:hover {
+  color: #ffb866;
+  background: rgba(255, 184, 102, 0.12);
+}
+
+.canvas-agent-queue-actions button:last-child:hover {
+  color: #f0a8a8;
+  background: rgba(240, 168, 168, 0.12);
+}
+
 /* ── 画布亮色模式（暖纸浅色玻璃 + 深墨正文 + 深琥珀强调）── */
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-layer {
   color: #1c1917;
@@ -3062,4 +3184,40 @@ details.canvas-agent-turn-label[open] > summary::after {
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-content th,
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-artifacts-content td {
   border-bottom-color: rgba(28, 25, 23, 0.10);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-queue {
+  background: rgba(255, 253, 249, 0.96);
+  outline-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 4px 14px -6px rgba(15, 23, 42, 0.08);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-queue-head {
+  color: #52525b;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-queue-head:hover {
+  color: #18181b;
+  background: rgba(15, 23, 42, 0.04);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-queue-list {
+  border-top-color: rgba(15, 23, 42, 0.08);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-queue-item {
+  color: #18181b;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-queue-item + .canvas-agent-queue-item {
+  border-top-color: rgba(15, 23, 42, 0.06);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-queue-item:hover {
+  background: rgba(15, 23, 42, 0.04);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-queue-prefix,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-queue-actions button {
+  color: #71717a;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-queue-actions button:first-child:hover {
+  color: #9a5612;
+  background: rgba(180, 112, 30, 0.10);
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-queue-actions button:last-child:hover {
+  color: #dc2626;
+  background: rgba(220, 38, 38, 0.09);
 }
