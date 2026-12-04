@@ -684,6 +684,9 @@ async function startServer() {
    * - generated_images：每次后端落盘的 AI 生成图元数据（路径与 projects.data_json 中的 /uploads/... 对应）。
    */
   const db = new Database(path.join(projectRoot, "projects.db"));
+  db.pragma("journal_mode = WAL");
+  db.pragma("synchronous = NORMAL");
+  db.pragma("busy_timeout = 5000");
   db.exec(`
     CREATE TABLE IF NOT EXISTS projects (
       id TEXT PRIMARY KEY,

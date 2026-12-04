@@ -10,7 +10,6 @@ import {
   openExistingCanvas,
   type CanvasListItem,
 } from '../lib/homeCanvasBridge';
-import { applyServerCanvasMutation } from '../lib/infiniteCanvas/canvasEngine.js';
 import { agentPlaybooks } from '../features/canvas-agent/tools/skillRegistry';
 import {
   AGENT_MODEL_OPTIONS,
@@ -219,7 +218,10 @@ export function CoverHomeWorkspace() {
         if (!response.ok || !data.nodeId || !data.title) {
           throw new Error(data.error || '脚本文档上传失败。');
         }
-        if (data.node) applyServerCanvasMutation({ nodes: [data.node] });
+        if (data.node) {
+          const { applyServerCanvasMutation } = await import('../lib/infiniteCanvas/canvasEngine.js');
+          applyServerCanvasMutation({ nodes: [data.node] });
+        }
         scriptMention = {
           id: data.nodeId,
           title: data.title,

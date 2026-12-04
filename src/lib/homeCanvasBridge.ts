@@ -1,9 +1,4 @@
 import { readJsonResponse } from './readJsonResponse';
-import {
-  isInfiniteCanvasEditorOpen,
-  requestCanvasGateView,
-  returnToCanvasManager,
-} from './infiniteCanvas/canvasEngine.js';
 
 type CanvasListItem = {
   id: string;
@@ -95,6 +90,11 @@ export async function openCanvasSelectionGate(opts: {
   warmInfiniteCanvas: () => void;
   openInfiniteCanvas: () => void;
 }): Promise<void> {
+  const {
+    isInfiniteCanvasEditorOpen,
+    requestCanvasGateView,
+    returnToCanvasManager,
+  } = await import('./infiniteCanvas/canvasEngine.js');
   requestCanvasGateView();
   opts.warmInfiniteCanvas();
   opts.openInfiniteCanvas();

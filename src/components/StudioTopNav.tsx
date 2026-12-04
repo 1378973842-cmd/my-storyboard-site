@@ -21,15 +21,38 @@ import { useShellNavigation } from '../shell/ShellNavigation';
 import { useAuthStore } from '../stores/authStore';
 import { StudioAnnouncementsBell } from './StudioAnnouncementsBell';
 import { StudioUserMenu } from './StudioUserMenu';
-import {
-  getCurrentCanvasId,
-  isInfiniteCanvasEditorOpen,
-  returnToCanvasManager,
-  updateCurrentCanvasTitle,
-} from '../lib/infiniteCanvas/canvasEngine.js';
 import { StudioBackgroundRevealControl } from './StudioBackgroundRevealControl';
 import { StudioBrandMark, BRAND_NAME } from './StudioBrand';
 import { cn } from '../lib/utils';
+
+type CanvasEngineModule = typeof import('../lib/infiniteCanvas/canvasEngine.js');
+let loadedCanvasEngine: CanvasEngineModule | null = null;
+let loadingCanvasEngine: Promise<CanvasEngineModule> | null = null;
+
+function loadCanvasEngine(): Promise<CanvasEngineModule> {
+  if (loadedCanvasEngine) return Promise.resolve(loadedCanvasEngine);
+  if (!loadingCanvasEngine) {
+    loadingCanvasEngine = import('../lib/infiniteCanvas/canvasEngine.js')
+      .then((mod) => {
+        loadedCanvasEngine = mod;
+        return mod;
+      })
+      .catch((err) => {
+        loadingCanvasEngine = null;
+        throw err;
+      });
+  }
+  return loadingCanvasEngine;
+}
+
+function readCanvasEditorOpen(): boolean {
+  if (loadedCanvasEngine) return loadedCanvasEngine.isInfiniteCanvasEditorOpen();
+  return typeof document !== 'undefined' && document.body?.dataset?.infiniteCanvasEditor === '1';
+}
+
+function readCurrentCanvasId(): string {
+  return loadedCanvasEngine ? loadedCanvasEngine.getCurrentCanvasId() : '';
+}
 
 type CanvasListItem = {
   id: string;
@@ -208,11 +231,15 @@ function CanvasHeaderCluster({
   const renameBusyRef = useRef(false);
 
   const syncMeta = useCallback(() => {
-    if (!isInfiniteCanvasEditorOpen()) {
+    const editorOpenNow = readCanvasEditorOpen();
+    if (!editorOpenNow) {
       setMeta(null);
       setEditing(false);
       setSwitcherOpen(false);
       return;
+    }
+    if (!loadedCanvasEngine) {
+      void loadCanvasEngine().then(() => syncMeta()).catch(() => {});
     }
     const titleEl = document.getElementById('currentCanvasTitle');
     const saveEl = document.getElementById('saveState');
@@ -223,7 +250,7 @@ function CanvasHeaderCluster({
     setMeta(prev => {
       const next = {
         title: titleEl.textContent?.trim() || 'Untitled',
-        canvasId: getCurrentCanvasId(),
+        canvasId: readCurrentCanvasId(),
         status: saveEl.textContent?.trim() || '已保存到云端',
         statusKind: saveEl.dataset.kind || '',
       };
@@ -238,7 +265,16 @@ function CanvasHeaderCluster({
   }, []);
 
   useEffect(() => {
-    const syncEditor = () => setEditorOpen(isInfiniteCanvasEditorOpen());
+    const syncEditor = () => {
+      const openNow = readCanvasEditorOpen();
+      setEditorOpen(openNow);
+      if (openNow && !loadedCanvasEngine) {
+        void loadCanvasEngine().then(() => {
+          syncEditor();
+          syncMeta();
+        }).catch(() => {});
+      }
+    };
     syncEditor();
     syncMeta();
     const obs = new MutationObserver(() => {
@@ -348,7 +384,8 @@ function CanvasHeaderCluster({
     renameBusyRef.current = true;
     setEditing(false);
     try {
-      await updateCurrentCanvasTitle(trimmed);
+      const engine = await loadCanvasEngine();
+      await engine.updateCurrentCanvasTitle(trimmed);
       invalidateCanvasSwitcherCache();
       syncMeta();
     } finally {
@@ -367,7 +404,8 @@ function CanvasHeaderCluster({
       return;
     }
     if (id === 'gate') {
-      await returnToCanvasManager();
+      const engine = await loadCanvasEngine();
+      await engine.returnToCanvasManager();
       return;
     }
     if (id === 'personal') {
@@ -761,11 +799,11 @@ export const StudioTopNav: React.FC<StudioTopNavProps> = ({
   const isAdmin = useAuthStore((s) => s.isAdmin());
   const [coverNavGlass, setCoverNavGlass] = useState(false);
   /** 已打开具体画布板时隐藏四链，选画布闸门仍保留 */
-  const [canvasBoardOpen, setCanvasBoardOpen] = useState(() => isInfiniteCanvasEditorOpen());
+  const [canvasBoardOpen, setCanvasBoardOpen] = useState(() => readCanvasEditorOpen());
 
   const isOverlayNav = variant === 'overlay';
   useEffect(() => {
-    const sync = () => setCanvasBoardOpen(isInfiniteCanvasEditorOpen());
+    const sync = () => setCanvasBoardOpen(readCanvasEditorOpen());
     sync();
     const obs = new MutationObserver(sync);
     obs.observe(document.body, {

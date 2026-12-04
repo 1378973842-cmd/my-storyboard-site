@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef, useMemo } from 'react';
+import React, { lazy, Suspense, useEffect, useState, useRef, useMemo } from 'react';
 import { motion, AnimatePresence, Reorder } from 'motion/react';
 import { useStore } from './store/useStore';
 import { 
@@ -37,19 +37,60 @@ import { ProjectManager } from './components/ProjectManager';
 import { StudioTopNav } from './components/StudioTopNav';
 import { FrameDetail } from './components/FrameDetail';
 import { ImageEditorModal } from './components/ImageEditorModal';
-import { StandaloneImageEditorPage } from './components/StandaloneImageEditorPage';
-import { NineGridPage } from './components/NineGridPage';
-import { DirectorWorkbenchPage } from './pages/DirectorWorkbenchPage';
-import { InfiniteCanvasPage } from './pages/InfiniteCanvasPage';
-import { MyFavoritesPage } from './pages/MyFavoritesPage';
-import { PersonalSpacePage } from './pages/PersonalSpacePage';
-import { GalleryPage } from './pages/GalleryPage';
-import { AdminUsersPage } from './pages/AdminUsersPage';
-import { AdminPlatformErrorsPage } from './pages/AdminPlatformErrorsPage';
-import { AdminAnnouncementsPage } from './pages/AdminAnnouncementsPage';
-import { AdminRunningHubWorkflowsPage } from './pages/AdminRunningHubWorkflowsPage';
-import { AdminHomeCarouselPage } from './pages/AdminHomeCarouselPage';
 import { ZoomableLightboxImage } from './components/ZoomableLightboxImage';
+
+const StandaloneImageEditorPage = lazy(() =>
+  import('./components/StandaloneImageEditorPage').then((m) => ({ default: m.StandaloneImageEditorPage })),
+);
+const NineGridPage = lazy(() =>
+  import('./components/NineGridPage').then((m) => ({ default: m.NineGridPage })),
+);
+const DirectorWorkbenchPage = lazy(() =>
+  import('./pages/DirectorWorkbenchPage').then((m) => ({ default: m.DirectorWorkbenchPage })),
+);
+const InfiniteCanvasPage = lazy(() =>
+  import('./pages/InfiniteCanvasPage').then((m) => ({ default: m.InfiniteCanvasPage })),
+);
+const MyFavoritesPage = lazy(() =>
+  import('./pages/MyFavoritesPage').then((m) => ({ default: m.MyFavoritesPage })),
+);
+const PersonalSpacePage = lazy(() =>
+  import('./pages/PersonalSpacePage').then((m) => ({ default: m.PersonalSpacePage })),
+);
+const GalleryPage = lazy(() =>
+  import('./pages/GalleryPage').then((m) => ({ default: m.GalleryPage })),
+);
+const AdminUsersPage = lazy(() =>
+  import('./pages/AdminUsersPage').then((m) => ({ default: m.AdminUsersPage })),
+);
+const AdminPlatformErrorsPage = lazy(() =>
+  import('./pages/AdminPlatformErrorsPage').then((m) => ({ default: m.AdminPlatformErrorsPage })),
+);
+const AdminAnnouncementsPage = lazy(() =>
+  import('./pages/AdminAnnouncementsPage').then((m) => ({ default: m.AdminAnnouncementsPage })),
+);
+const AdminRunningHubWorkflowsPage = lazy(() =>
+  import('./pages/AdminRunningHubWorkflowsPage').then((m) => ({ default: m.AdminRunningHubWorkflowsPage })),
+);
+const AdminHomeCarouselPage = lazy(() =>
+  import('./pages/AdminHomeCarouselPage').then((m) => ({ default: m.AdminHomeCarouselPage })),
+);
+
+function RoutePageFallback() {
+  return (
+    <div
+      className="studio-page-shell flex h-full w-full min-h-screen items-center justify-center"
+      style={{ background: 'var(--studio-bg, transparent)', color: 'var(--cover-fg-muted, currentColor)' }}
+      role="status"
+      aria-live="polite"
+    >
+      <div className="flex items-center gap-2 text-xs opacity-75">
+        <Loader2 className="h-4 w-4 animate-spin" />
+        <span>加载页面中…</span>
+      </div>
+    </div>
+  );
+}
 import { GlobalNoticeCenter } from './components/GlobalNoticeCenter';
 import { Folder, Save } from 'lucide-react';
 import { parseApiResponse } from './lib/http';
@@ -675,24 +716,60 @@ export default function App() {
         showCanvasBrandMenu={showInfiniteCanvasPage && !showCoverPage}
         onHome={showInfiniteCanvasPage && !showCoverPage ? handleCanvasExitHome : undefined}
       />
-      <MyFavoritesPage shellActive={showMyFavoritesPage} />
-      <PersonalSpacePage shellActive={showPersonalPage} />
-      <GalleryPage shellActive={showGalleryPage} />
-      <AdminUsersPage shellActive={showAdminUsersPage} />
-      <AdminRunningHubWorkflowsPage shellActive={showAdminRhWorkflowsPage} />
-      <AdminHomeCarouselPage shellActive={showAdminHomeCarouselPage} />
-      <AdminAnnouncementsPage shellActive={showAdminAnnouncementsPage} />
-      <AdminPlatformErrorsPage shellActive={showAdminPlatformErrorsPage} />
+      {showMyFavoritesPage && (
+        <Suspense fallback={<RoutePageFallback />}>
+          <MyFavoritesPage shellActive />
+        </Suspense>
+      )}
+      {showPersonalPage && (
+        <Suspense fallback={<RoutePageFallback />}>
+          <PersonalSpacePage shellActive />
+        </Suspense>
+      )}
+      {showGalleryPage && (
+        <Suspense fallback={<RoutePageFallback />}>
+          <GalleryPage shellActive />
+        </Suspense>
+      )}
+      {showAdminUsersPage && (
+        <Suspense fallback={<RoutePageFallback />}>
+          <AdminUsersPage shellActive />
+        </Suspense>
+      )}
+      {showAdminRhWorkflowsPage && (
+        <Suspense fallback={<RoutePageFallback />}>
+          <AdminRunningHubWorkflowsPage shellActive />
+        </Suspense>
+      )}
+      {showAdminHomeCarouselPage && (
+        <Suspense fallback={<RoutePageFallback />}>
+          <AdminHomeCarouselPage shellActive />
+        </Suspense>
+      )}
+      {showAdminAnnouncementsPage && (
+        <Suspense fallback={<RoutePageFallback />}>
+          <AdminAnnouncementsPage shellActive />
+        </Suspense>
+      )}
+      {showAdminPlatformErrorsPage && (
+        <Suspense fallback={<RoutePageFallback />}>
+          <AdminPlatformErrorsPage shellActive />
+        </Suspense>
+      )}
       {/* Keep editor mounted after first open (cover / main studio), so draft persists */}
       {(showImageEditorPage || imageEditorKeepAlive) && (
         <StudioHeroShell active={showImageEditorPage && !showCoverPage}>
-          <StandaloneImageEditorPage enterKey={studioTransitionKeys['image-editor']} />
+          <Suspense fallback={<RoutePageFallback />}>
+            <StandaloneImageEditorPage enterKey={studioTransitionKeys['image-editor']} />
+          </Suspense>
         </StudioHeroShell>
       )}
 
       {(showDirectorWorkbenchPage || directorWorkbenchKeepAlive) && (
         <StudioHeroShell active={showDirectorWorkbenchPage && !showCoverPage}>
-          <DirectorWorkbenchPage enterKey={studioTransitionKeys.director} />
+          <Suspense fallback={<RoutePageFallback />}>
+            <DirectorWorkbenchPage enterKey={studioTransitionKeys.director} />
+          </Suspense>
         </StudioHeroShell>
       )}
 
@@ -701,17 +778,21 @@ export default function App() {
           active={showInfiniteCanvasPage && !showCoverPage}
           className="studio-shell-canvas"
         >
-          <InfiniteCanvasPage
-            enterKey={studioTransitionKeys['infinite-canvas']}
-            shellActive={showInfiniteCanvasPage && !showCoverPage}
-            onBack={openCover}
-          />
+          <Suspense fallback={<RoutePageFallback />}>
+            <InfiniteCanvasPage
+              enterKey={studioTransitionKeys['infinite-canvas']}
+              shellActive={showInfiniteCanvasPage && !showCoverPage}
+              onBack={openCover}
+            />
+          </Suspense>
         </StudioHeroShell>
       )}
 
       {(showNineGridPage || nineGridKeepAlive) && (
         <StudioHeroShell active={showNineGridPage && !showCoverPage}>
-          <NineGridPage enterKey={studioTransitionKeys['nine-grid']} />
+          <Suspense fallback={<RoutePageFallback />}>
+            <NineGridPage enterKey={studioTransitionKeys['nine-grid']} />
+          </Suspense>
         </StudioHeroShell>
       )}
 

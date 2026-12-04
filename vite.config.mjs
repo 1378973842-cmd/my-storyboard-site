@@ -55,6 +55,46 @@ export default defineConfig(({ mode }) => {
     optimizeDeps: {
       exclude: ['@huggingface/transformers'],
     },
+    build: {
+      chunkSizeWarningLimit: 2500,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            const normId = id.replace(/\\/g, '/');
+            if (normId.includes('vite/preload-helper') || normId.includes('commonjsHelpers')) {
+              return 'vendor-react';
+            }
+            if (normId.includes('/node_modules/')) {
+              if (/\/node_modules\/(react|react-dom|scheduler)\//.test(normId)) {
+                return 'vendor-react';
+              }
+              if (/\/node_modules\/(three|@react-three\/|three-stdlib|troika-|maath|camera-controls|meshline|suspend-react|its-fine|react-use-measure)\//.test(normId)) {
+                return 'vendor-three';
+              }
+              if (/\/node_modules\/(motion|motion-dom|motion-utils|framer-motion)\//.test(normId)) {
+                return 'vendor-motion';
+              }
+              if (/\/node_modules\/lucide-react\//.test(normId)) {
+                return 'vendor-icons';
+              }
+              if (/\/node_modules\/(ag-psd|jszip)\//.test(normId)) {
+                return 'vendor-media-io';
+              }
+              return undefined;
+            }
+            if (
+              normId.includes('/src/lib/infiniteCanvas/canvasEngine.js')
+              || normId.includes('/src/lib/infiniteCanvas/layerGroupNode.ts')
+              || normId.includes('/src/lib/infiniteCanvas/boxRepaintBlendMatch.js')
+              || normId.includes('/src/lib/infiniteCanvas/canvasGateCollections.js')
+            ) {
+              return 'canvas-engine';
+            }
+            return undefined;
+          },
+        },
+      },
+    },
     server: {
       origin: `http://localhost:${devHttpPort}`,
       hmr:
