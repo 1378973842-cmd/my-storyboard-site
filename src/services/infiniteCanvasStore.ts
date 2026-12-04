@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import path from "path";
+import type Database from "better-sqlite3";
 import { v4 as uuidv4 } from "uuid";
 import { canvasEventBus } from "./canvasEventBus.js";
 
@@ -48,10 +49,184 @@ export type CanvasPatchOp =
   | { op: "replace_edges"; edges: Array<Record<string, unknown>> };
 
 let canvasDir = "";
+let metaDb: InstanceType<typeof Database> | null = null;
 
-export function initInfiniteCanvasStore(projectRoot: string) {
+type CanvasMetaRow = {
+  id: string;
+  owner_id: string;
+  title: string;
+  icon: string;
+  kind: string;
+  node_count: number;
+  preview_url: string;
+  collection_id: string;
+  created_at: number;
+  updated_at: number;
+  deleted_at: number;
+  mtime_ms: number;
+};
+
+function ensureCanvasesMetaSchema(db: InstanceType<typeof Database>): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS canvases_meta (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL DEFAULT 'Untitled',
+      icon TEXT NOT NULL DEFAULT '🧩',
+      kind TEXT NOT NULL DEFAULT 'classic',
+      node_count INTEGER NOT NULL DEFAULT 0,
+      preview_url TEXT NOT NULL DEFAULT '',
+      collection_id TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      deleted_at INTEGER NOT NULL DEFAULT 0,
+      mtime_ms REAL NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_canvases_meta_owner_updated
+      ON canvases_meta(owner_id, deleted_at, updated_at DESC);
+  `);
+}
+
+function upsertCanvasMetaRow(
+  db: InstanceType<typeof Database>,
+  doc: CanvasDocument,
+  mtimeMs?: number,
+): void {
+  const rec = toRecord(doc);
+  let resolvedMtime = Number(mtimeMs || 0);
+  if (!resolvedMtime) {
+    try {
+      const fp = filePath(rec.id);
+      if (existsSync(fp)) resolvedMtime = statSync(fp).mtimeMs;
+    } catch {
+      resolvedMtime = 0;
+    }
+  }
+  db.prepare(`
+    INSERT INTO canvases_meta (
+      id, owner_id, title, icon, kind, node_count, preview_url, collection_id,
+      created_at, updated_at, deleted_at, mtime_ms
+    ) VALUES (
+      @id, @owner_id, @title, @icon, @kind, @node_count, @preview_url, '',
+      @created_at, @updated_at, @deleted_at, @mtime_ms
+    )
+    ON CONFLICT(id) DO UPDATE SET
+      owner_id = excluded.owner_id,
+      title = excluded.title,
+      icon = excluded.icon,
+      kind = excluded.kind,
+      node_count = excluded.node_count,
+      preview_url = excluded.preview_url,
+      created_at = excluded.created_at,
+      updated_at = excluded.updated_at,
+      deleted_at = excluded.deleted_at,
+      mtime_ms = excluded.mtime_ms
+  `).run({
+    id: rec.id,
+    owner_id: String(doc.owner_id || "").trim(),
+    title: rec.title,
+    icon: rec.icon,
+    kind: rec.kind,
+    node_count: rec.node_count,
+    preview_url: rec.preview_url || "",
+    created_at: rec.created_at,
+    updated_at: rec.updated_at,
+    deleted_at: rec.deleted_at || 0,
+    mtime_ms: resolvedMtime,
+  });
+}
+
+function deleteCanvasMetaRow(id: string): void {
+  if (!metaDb) return;
+  try {
+    metaDb.prepare("DELETE FROM canvases_meta WHERE id = ?").run(String(id || "").trim());
+  } catch {
+    /* ignore */
+  }
+}
+
+function rowToRecord(row: CanvasMetaRow): CanvasRecord {
+  return {
+    id: row.id,
+    title: row.title || "Untitled",
+    icon: row.icon || "🧩",
+    kind: normalizeKind(row.kind),
+    created_at: Number(row.created_at || 0),
+    updated_at: Number(row.updated_at || 0),
+    deleted_at: Number(row.deleted_at || 0),
+    node_count: Number(row.node_count || 0),
+    ...(row.preview_url ? { preview_url: row.preview_url } : {}),
+  };
+}
+
+function reconcileCanvasesMeta(db: InstanceType<typeof Database>): void {
+  const existingRows = db.prepare("SELECT id, mtime_ms FROM canvases_meta").all() as Array<{
+    id: string;
+    mtime_ms: number;
+  }>;
+  const existingMap = new Map<string, number>();
+  for (const row of existingRows) {
+    existingMap.set(row.id, Number(row.mtime_ms || 0));
+  }
+
+  const seenIds = new Set<string>();
+  const toUpsert: Array<{ doc: CanvasDocument; mtimeMs: number }> = [];
+
+  for (const name of readdirSync(canvasDir)) {
+    if (!name.endsWith(".json")) continue;
+    const fileId = name.slice(0, -".json".length);
+    const full = path.join(canvasDir, name);
+    let mtimeMs = 0;
+    try {
+      mtimeMs = statSync(full).mtimeMs;
+    } catch {
+      continue;
+    }
+    const prevMtime = existingMap.get(fileId);
+    if (prevMtime !== undefined && Math.abs(prevMtime - mtimeMs) < 1) {
+      seenIds.add(fileId);
+      continue;
+    }
+    try {
+      const doc = JSON.parse(readFileSync(full, "utf8")) as CanvasDocument;
+      if (!doc || !doc.id) continue;
+      seenIds.add(doc.id);
+      seenIds.add(fileId);
+      toUpsert.push({ doc, mtimeMs });
+    } catch {
+      /* ignore corrupt files */
+    }
+  }
+
+  const toDelete: string[] = [];
+  for (const id of existingMap.keys()) {
+    if (!seenIds.has(id)) toDelete.push(id);
+  }
+
+  if (!toUpsert.length && !toDelete.length) return;
+  const applySync = db.transaction(() => {
+    for (const item of toUpsert) {
+      upsertCanvasMetaRow(db, item.doc, item.mtimeMs);
+    }
+    if (toDelete.length) {
+      const delStmt = db.prepare("DELETE FROM canvases_meta WHERE id = ?");
+      for (const id of toDelete) delStmt.run(id);
+    }
+  });
+  applySync();
+}
+
+export function initInfiniteCanvasStore(
+  projectRoot: string,
+  db?: InstanceType<typeof Database> | null,
+) {
   canvasDir = path.join(projectRoot, "data", "canvases");
   mkdirSync(canvasDir, { recursive: true });
+  metaDb = db ?? null;
+  if (metaDb) {
+    ensureCanvasesMetaSchema(metaDb);
+    reconcileCanvasesMeta(metaDb);
+  }
 }
 
 function nowMs() {
@@ -333,6 +508,14 @@ function writeDocAtomic(doc: CanvasDocument, { bumpUpdatedAt }: { bumpUpdatedAt:
       /* ignore */
     }
   }
+  if (metaDb) {
+    try {
+      const mtimeMs = existsSync(fp) ? statSync(fp).mtimeMs : nowMs();
+      upsertCanvasMetaRow(metaDb, doc, mtimeMs);
+    } catch {
+      /* ignore meta index sync failure */
+    }
+  }
 }
 
 function writeDoc(doc: CanvasDocument) {
@@ -358,6 +541,21 @@ function toRecord(doc: CanvasDocument): CanvasRecord {
 
 function cleanupTrash() {
   const cutoff = nowMs() - TRASH_RETENTION_MS;
+  if (metaDb) {
+    const expired = metaDb
+      .prepare("SELECT id FROM canvases_meta WHERE deleted_at > 0 AND deleted_at < ?")
+      .all(cutoff) as Array<{ id: string }>;
+    for (const row of expired) {
+      try {
+        const fp = filePath(row.id);
+        if (existsSync(fp)) unlinkSync(fp);
+      } catch {
+        /* ignore */
+      }
+      deleteCanvasMetaRow(row.id);
+    }
+    return;
+  }
   for (const name of readdirSync(canvasDir)) {
     if (!name.endsWith(".json")) continue;
     try {
@@ -373,6 +571,25 @@ function cleanupTrash() {
 
 function iterRecords(deleted: boolean, ctx?: CanvasAccessContext | null): CanvasRecord[] {
   cleanupTrash();
+  if (metaDb) {
+    if (ctx && !ctx.userId) return [];
+    const where: string[] = [deleted ? "deleted_at > 0" : "deleted_at = 0"];
+    const params: unknown[] = [];
+    if (ctx) {
+      if (ctx.isAdmin === true) {
+        where.push("(owner_id = '' OR owner_id = ?)");
+        params.push(ctx.userId);
+      } else {
+        where.push("owner_id = ?");
+        params.push(ctx.userId);
+      }
+    }
+    const orderBy = deleted ? "deleted_at DESC" : "updated_at DESC";
+    const rows = metaDb
+      .prepare(`SELECT * FROM canvases_meta WHERE ${where.join(" AND ")} ORDER BY ${orderBy}`)
+      .all(...params) as CanvasMetaRow[];
+    return rows.map(rowToRecord);
+  }
   const out: CanvasRecord[] = [];
   for (const name of readdirSync(canvasDir)) {
     if (!name.endsWith(".json")) continue;
@@ -760,5 +977,6 @@ export function purgeCanvas(id: string, ctx?: CanvasAccessContext | null) {
   assertCanvasAccess(doc, ctx ?? null);
   const fp = filePath(id);
   if (existsSync(fp)) unlinkSync(fp);
+  deleteCanvasMetaRow(doc.id);
   return { ok: true as const };
 }

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import sharp from 'sharp';
-import { createCanvas, getCanvas, initInfiniteCanvasStore, patchCanvas, saveCanvas } from '../../services/infiniteCanvasStore';
+import { createCanvas, getCanvas, initInfiniteCanvasStore, listCanvases, listDeletedCanvases, patchCanvas, purgeCanvas, restoreCanvas, saveCanvas, softDeleteCanvas } from '../../services/infiniteCanvasStore';
 import { canvasEventBus, createInMemoryCanvasEventBus, type CanvasRealtimeEvent } from '../../services/canvasEventBus';
 import { bumpCanvasMutation, resetCanvasBridge, syncCanvasBridge, useCanvasBridgeStore } from '../../stores/useCanvasBridgeStore';
 import { createElement } from 'react';
@@ -7363,6 +7363,101 @@ try {
   assert.equal(useCanvasBridgeStore.getState().editorVisible, false);
   assert.deepEqual(useCanvasBridgeStore.getState().selectedNodeIds, []);
   assert.equal(useCanvasBridgeStore.getState().mutationRevision, 0);
+
+  // 8. SQLite canvases_meta 索引表：启动回填、孤儿清理、全写路径双写、权限过滤与无 DB 回退
+  const metaRoot = mkdtempSync(path.join(tmpdir(), 'canvas-meta-index-'));
+  const metaDb = new Database(':memory:');
+  try {
+    // 先在无 DB 下写入一块历史画布与一块无 owner 旧画布
+    initInfiniteCanvasStore(metaRoot);
+    const preExisting = createCanvas({ title: '预存画布' }, { userId: 'u-alpha' });
+    const legacyNoOwnerId = 'legacy-shared-board';
+    writeFileSync(
+      path.join(metaRoot, 'data', 'canvases', `${legacyNoOwnerId}.json`),
+      JSON.stringify({
+        id: legacyNoOwnerId,
+        title: '历史共享画布',
+        icon: '🗂️',
+        kind: 'classic',
+        created_at: 1000,
+        updated_at: 2000,
+        nodes: [{ id: 'n-legacy', type: 'image', url: '/uploads/legacy.png' }],
+        connections: [],
+        viewport: { x: 0, y: 0, scale: 1 },
+      }),
+      'utf8',
+    );
+    // 预先在 DB 中塞一条孤儿索引行
+    metaDb.exec(`
+      CREATE TABLE IF NOT EXISTS canvases_meta (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT 'Untitled',
+        icon TEXT NOT NULL DEFAULT '🧩',
+        kind TEXT NOT NULL DEFAULT 'classic',
+        node_count INTEGER NOT NULL DEFAULT 0,
+        preview_url TEXT NOT NULL DEFAULT '',
+        collection_id TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        deleted_at INTEGER NOT NULL DEFAULT 0,
+        mtime_ms REAL NOT NULL DEFAULT 0
+      );
+      INSERT INTO canvases_meta (id, owner_id, title, mtime_ms) VALUES ('ghost-canvas-id', 'u-alpha', '孤儿', 123);
+    `);
+
+    // 注入 DB 启动对齐
+    initInfiniteCanvasStore(metaRoot, metaDb);
+    const orphanAfterBoot = metaDb.prepare('SELECT id FROM canvases_meta WHERE id = ?').get('ghost-canvas-id');
+    assert.equal(orphanAfterBoot, undefined);
+
+    const alphaListBoot = listCanvases({ userId: 'u-alpha' });
+    assert.deepEqual(alphaListBoot.map((c) => c.id), [preExisting.id]);
+    const adminListBoot = listCanvases({ userId: 'u-admin', isAdmin: true });
+    assert.deepEqual(adminListBoot.map((c) => c.id), [legacyNoOwnerId]);
+    assert.equal(adminListBoot[0].preview_url, '/uploads/legacy.png');
+
+    // createCanvas + saveCanvas + patchCanvas 双写同步
+    const betaBoard = createCanvas({ title: '初始标题' }, { userId: 'u-beta' });
+    saveCanvas(
+      betaBoard.id,
+      {
+        title: '改名后画布',
+        nodes: [{ id: 'img-1', type: 'image', url: '/uploads/beta-cover.png' }],
+        connections: [],
+      },
+      { userId: 'u-beta' },
+    );
+    patchCanvas(
+      betaBoard.id,
+      [{ op: 'upsert_node', node: { id: 'prompt-1', type: 'prompt', prompt: 'hi' } }],
+      { userId: 'u-beta' },
+    );
+    const betaRows = listCanvases({ userId: 'u-beta' });
+    assert.equal(betaRows.length, 1);
+    assert.equal(betaRows[0].title, '改名后画布');
+    assert.equal(betaRows[0].node_count, 2);
+    assert.equal(betaRows[0].preview_url, '/uploads/beta-cover.png');
+
+    // softDeleteCanvas -> restoreCanvas -> purgeCanvas
+    softDeleteCanvas(betaBoard.id, { userId: 'u-beta' });
+    assert.equal(listCanvases({ userId: 'u-beta' }).length, 0);
+    assert.deepEqual(listDeletedCanvases({ userId: 'u-beta' }).map((c) => c.id), [betaBoard.id]);
+    restoreCanvas(betaBoard.id, { userId: 'u-beta' });
+    assert.deepEqual(listCanvases({ userId: 'u-beta' }).map((c) => c.id), [betaBoard.id]);
+    assert.equal(listDeletedCanvases({ userId: 'u-beta' }).length, 0);
+    purgeCanvas(betaBoard.id, { userId: 'u-beta' });
+    assert.equal(listCanvases({ userId: 'u-beta' }).length, 0);
+    assert.equal(metaDb.prepare('SELECT id FROM canvases_meta WHERE id = ?').get(betaBoard.id), undefined);
+
+    // 未注入 DB 回退目录扫描路径仍与索引结果完全一致
+    initInfiniteCanvasStore(metaRoot);
+    assert.deepEqual(listCanvases({ userId: 'u-alpha' }).map((c) => c.id), [preExisting.id]);
+    assert.deepEqual(listCanvases({ userId: 'u-admin', isAdmin: true }).map((c) => c.id), [legacyNoOwnerId]);
+  } finally {
+    metaDb.close();
+    rmSync(metaRoot, { recursive: true, force: true });
+  }
 }
 
 console.log('canvas-agent self-check: ok');

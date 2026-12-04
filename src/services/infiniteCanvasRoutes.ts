@@ -209,7 +209,7 @@ export function registerInfiniteCanvasRoutes(
   projectRoot: string,
   deps?: InfiniteCanvasRouteDeps
 ) {
-  initInfiniteCanvasStore(projectRoot);
+  initInfiniteCanvasStore(projectRoot, deps?.db);
   initCanvasWorkflowTemplatesStore(projectRoot);
   initCanvasCollectionsStore(projectRoot);
   initAssetLibraryStore(projectRoot);
