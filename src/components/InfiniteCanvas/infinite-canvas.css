@@ -17678,3 +17678,326 @@ html[data-theme="light"] .output-preview.is-instant-compare::after {
   outline-color:rgba(180,112,30,.36);
   box-shadow:0 6px 18px rgba(15,23,42,.12);
 }
+
+/* ── Workspace (#canvasGate) light mode: clean neutral #f7f7f9 + pure white cards ── */
+html[data-theme="light"] .infinite-canvas-root .canvas-gate {
+  background:#f7f7f9;
+  background-image:none;
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-title {
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-count-pill {
+  background:rgba(15,23,42,.06);
+  color:#52525b;
+  outline:0.5px solid rgba(15,23,42,.08);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-subtitle,
+html[data-theme="light"] .infinite-canvas-root .gate-section-title,
+html[data-theme="light"] .infinite-canvas-root .gate-section-sub,
+html[data-theme="light"] .infinite-canvas-root .gate-collections-head {
+  color:#71717a;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-back-link {
+  background:#ffffff;
+  color:#3f3f46;
+  outline:0.5px solid rgba(15,23,42,.10);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-back-link:hover {
+  background:#f4f4f5;
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-scope-tab {
+  color:#71717a;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-scope-tab:hover:not(:disabled) {
+  color:#3f3f46;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-scope-tab.is-active {
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-scope-tab.is-active::after {
+  background:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-toolbar-search,
+html[data-theme="light"] .infinite-canvas-root .gate-toolbar-filter,
+html[data-theme="light"] .infinite-canvas-root .gate-toolbar-view,
+html[data-theme="light"] .infinite-canvas-root .gate-toolbar-icon-btn {
+  background:#ffffff;
+  outline:0.5px solid rgba(15,23,42,.10);
+  outline-offset:-0.5px;
+  color:#3f3f46;
+  box-shadow:0 1px 2px rgba(15,23,42,.04);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-toolbar-search input {
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-toolbar-search input::placeholder {
+  color:#a1a1aa;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-toolbar-filter:hover,
+html[data-theme="light"] .infinite-canvas-root .gate-toolbar-icon-btn:hover {
+  background:#f4f4f5;
+  color:#18181b;
+  outline-color:rgba(15,23,42,.16);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-toolbar-view-btn {
+  color:#71717a;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-toolbar-view-btn:hover {
+  color:#18181b;
+  background:rgba(15,23,42,.05);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-toolbar-view-btn.is-active {
+  background:rgba(15,23,42,.08);
+  color:#18181b;
+  outline:none;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-toolbar-sep {
+  background:rgba(15,23,42,.10);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-toolbar-create-btn {
+  background:#18181b;
+  color:#ffffff;
+  box-shadow:0 2px 6px rgba(15,23,42,.14);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-toolbar-create-btn:hover {
+  background:#27272a;
+  color:#ffffff;
+  box-shadow:0 4px 12px rgba(15,23,42,.18);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-filter-menu {
+  background:#ffffff;
+  outline:0.5px solid rgba(15,23,42,.10);
+  box-shadow:0 16px 40px -14px rgba(15,23,42,.16), 0 2px 8px rgba(15,23,42,.06);
+  backdrop-filter:none;
+  -webkit-backdrop-filter:none;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-filter-section-label {
+  color:#71717a;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-filter-divider {
+  background:rgba(15,23,42,.08);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-filter-menu button {
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-filter-menu button:hover {
+  background:rgba(15,23,42,.05);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-filter-menu .gate-filter-check {
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list:not(.is-list-view) .canvas-item,
+html[data-theme="light"] .infinite-canvas-root .gate-list:not(.is-list-view) .canvas-create-card {
+  background:#ffffff;
+  border:none;
+  outline:0.5px solid rgba(15,23,42,.08);
+  outline-offset:-0.5px;
+  box-shadow:0 2px 8px -2px rgba(15,23,42,.06), 0 1px 2px rgba(15,23,42,.03);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list:not(.is-list-view) .canvas-item:hover,
+html[data-theme="light"] .infinite-canvas-root .gate-list:not(.is-list-view) .canvas-create-card:hover {
+  outline-color:rgba(15,23,42,.18);
+  box-shadow:0 12px 28px -10px rgba(15,23,42,.12), 0 2px 6px rgba(15,23,42,.04);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list:not(.is-list-view) .canvas-item.active {
+  background:#ffffff;
+  outline:1px solid rgba(15,23,42,.24);
+  box-shadow:0 10px 26px -10px rgba(15,23,42,.14);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-card-body {
+  background:#ffffff;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-card-preview {
+  background:#f4f4f5;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-card-preview-bg {
+  background:
+    radial-gradient(circle at 1px 1px, rgba(15,23,42,.07) 1px, transparent 0),
+    linear-gradient(180deg, #f8f8fa 0%, #f1f2f5 100%);
+  background-size:14px 14px, auto;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-card-preview.has-preview .canvas-card-preview-bg {
+  background:#f4f4f5;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-card-title,
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-item.active .canvas-card-title {
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-card-edited,
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-card-time,
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-item.active .canvas-card-time {
+  color:#71717a;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-create-card-shell {
+  color:#52525b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-create-card-plus {
+  background:#f4f4f5;
+  color:#18181b;
+  box-shadow:none;
+  outline:0.5px solid rgba(15,23,42,.08);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-create-card-label {
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-create-card-kicker {
+  color:#71717a;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-create-card-input {
+  background:#f4f4f5;
+  color:#18181b;
+  outline-color:rgba(15,23,42,.12);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-create-card-input::placeholder {
+  color:#a1a1aa;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-create-card-input:focus {
+  background:#ffffff;
+  outline-color:rgba(15,23,42,.28);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-create-card-cancel {
+  background:#f4f4f5;
+  color:#52525b;
+  outline-color:rgba(15,23,42,.10);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-create-card-cancel:hover {
+  background:#e4e4e7;
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-create-card-submit {
+  background:#18181b;
+  color:#ffffff;
+  box-shadow:none;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list .canvas-create-card-submit:hover {
+  background:#27272a;
+  color:#ffffff;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-collection-head.gate-collection-card {
+  background:#ffffff;
+  outline:0.5px solid rgba(15,23,42,.08);
+  box-shadow:0 2px 8px -2px rgba(15,23,42,.06);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-collection-head.gate-collection-card:hover {
+  outline-color:rgba(15,23,42,.18);
+  box-shadow:0 12px 28px -10px rgba(15,23,42,.12);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-collection-preview,
+html[data-theme="light"] .infinite-canvas-root .gate-list:not(.is-list-view) .gate-collection-item .gate-collection-preview {
+  background:#f1f2f5;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-collection-folder-glass {
+  background:linear-gradient(180deg, rgba(255,255,255,.94) 0%, rgba(244,244,247,.96) 100%);
+  outline:0.5px solid rgba(15,23,42,.10);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.95), 0 -4px 16px -8px rgba(15,23,42,.12);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-collection-card-body {
+  background:#ffffff;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-collection-name {
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-collection-count {
+  color:#71717a;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-board-shell.is-list-view {
+  background:#ffffff;
+  outline:0.5px solid rgba(15,23,42,.08);
+  box-shadow:0 2px 10px -2px rgba(15,23,42,.05);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list-table-head {
+  color:#71717a;
+  border-bottom:0.5px solid rgba(15,23,42,.08);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list.is-list-view .canvas-item {
+  background:transparent;
+  border-bottom:0.5px solid rgba(15,23,42,.08);
+  outline:none;
+  box-shadow:none;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list.is-list-view .canvas-item:hover {
+  background:#f4f4f6;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list.is-list-view .canvas-item:last-child {
+  border-bottom:none;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list.is-list-view .canvas-item:not(.gate-collection-item):not(.canvas-create-card) .canvas-card-preview,
+html[data-theme="light"] .infinite-canvas-root .gate-list.is-list-view .gate-collection-item .gate-collection-preview {
+  background:#f4f4f5;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list.is-list-view .canvas-card-title,
+html[data-theme="light"] .infinite-canvas-root .gate-list.is-list-view .gate-list-cell-name {
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list.is-list-view .canvas-card-edited,
+html[data-theme="light"] .infinite-canvas-root .gate-list.is-list-view .gate-list-cell-type,
+html[data-theme="light"] .infinite-canvas-root .gate-list.is-list-view .gate-list-cell-content,
+html[data-theme="light"] .infinite-canvas-root .gate-list.is-list-view .gate-list-cell-created,
+html[data-theme="light"] .infinite-canvas-root .gate-list.is-list-view .gate-list-cell-updated {
+  color:#71717a;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list-empty,
+html[data-theme="light"] .infinite-canvas-root .gate-list-empty-compact,
+html[data-theme="light"] .infinite-canvas-root .gate-collection-browse-empty {
+  color:#71717a;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list-empty-icon {
+  background:#ffffff;
+  outline:0.5px solid rgba(15,23,42,.10);
+  color:#71717a;
+  box-shadow:0 4px 16px -6px rgba(15,23,42,.10);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list-skeleton {
+  background:#ebedf0;
+  outline-color:rgba(15,23,42,.06);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-list-skeleton::after {
+  background:linear-gradient(100deg, rgba(255,255,255,0) 36%, rgba(255,255,255,.72) 50%, rgba(255,255,255,0) 64%);
+  background-size:200% 100%;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-context-menu {
+  background:#ffffff;
+  outline:0.5px solid rgba(15,23,42,.10);
+  box-shadow:0 18px 44px -14px rgba(15,23,42,.18);
+  backdrop-filter:none;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-context-item {
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-context-item:hover:not(:disabled) {
+  background:rgba(15,23,42,.05);
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-context-sep {
+  background:rgba(15,23,42,.08);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-collection-modal {
+  background:rgba(15,23,42,.22);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-collection-modal-panel,
+html[data-theme="light"] .infinite-canvas-root .gate-collection-browse-panel {
+  background:#ffffff;
+  outline:0.5px solid rgba(15,23,42,.10);
+  box-shadow:0 24px 64px -16px rgba(15,23,42,.20);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-collection-browse-head {
+  background:linear-gradient(180deg, rgba(15,23,42,.025), transparent);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-collection-modal-title,
+html[data-theme="light"] .infinite-canvas-root .gate-collection-browse-title {
+  color:#18181b;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-collection-browse-count {
+  color:#71717a;
+}
+html[data-theme="light"] .infinite-canvas-root .gate-collection-browse-modal {
+  background:rgba(15,23,42,.22);
+}
+html[data-theme="light"] .infinite-canvas-root .gate-trash-badge {
+  background:#18181b;
+  color:#ffffff;
+  border-color:#ffffff;
+}

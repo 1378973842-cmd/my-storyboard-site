@@ -318,15 +318,16 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
   return (
     <div
       ref={pageScrollRef}
-      className="shell-slim-scrollbar fixed inset-0 z-[62] min-h-[100dvh] overflow-y-auto overscroll-y-auto bg-[#0e0e0e] text-[#e5e2e1] [overflow-anchor:none]"
+      className="personal-space-page shell-slim-scrollbar fixed inset-0 z-[62] min-h-[100dvh] overflow-y-auto overscroll-y-auto bg-[#0e0e0e] text-[#e5e2e1] [overflow-anchor:none]"
     >
       {/* 全宽可更换背景 */}
       <section
-        className="group/cover relative w-full overflow-hidden"
+        className="personal-cover-section group/cover relative w-full overflow-hidden"
+        data-has-cover={coverSrc ? '1' : '0'}
         style={{ height: 'clamp(200px, 28vw, 300px)' }}
       >
         <div
-          className="absolute inset-0"
+          className="personal-cover-fallback absolute inset-0"
           style={{
             background:
               'linear-gradient(180deg, #12141a 0%, #0e0e0e 55%, #0e0e0e 100%)',
@@ -342,7 +343,7 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
         ) : null}
         {/* 底部压暗：衔接下方内容，悬停不收 */}
         <div
-          className="pointer-events-none absolute inset-0 z-[1]"
+          className="personal-cover-bottom-scrim pointer-events-none absolute inset-0 z-[1]"
           style={{
             background:
               'linear-gradient(180deg, transparent 0%, transparent 42%, rgba(14,14,14,0.5) 78%, rgba(14,14,14,0.92) 100%)',
@@ -381,7 +382,7 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
             aria-label="更换背景图片"
           >
             <span
-              className="flex h-11 w-11 items-center justify-center rounded-full bg-black/35 text-[#e5e2e1]/88 backdrop-blur-[20px] transition-[background,transform] group-hover:bg-black/45 group-hover:scale-[1.03]"
+              className="personal-cover-upload-icon flex h-11 w-11 items-center justify-center rounded-full bg-black/35 text-[#e5e2e1]/88 backdrop-blur-[20px] transition-[background,transform] group-hover:bg-black/45 group-hover:scale-[1.03]"
               style={{ outline: '0.5px solid rgba(255,255,255,0.14)', outlineOffset: '-0.5px' }}
             >
               {coverUploading ? (
@@ -390,7 +391,7 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                 <RefreshCw className="h-5 w-5" strokeWidth={1.75} aria-hidden />
               )}
             </span>
-            <span className="text-[13.5px] font-medium tracking-[-0.01em] text-[#e5e2e1]/88 drop-shadow-[0_1px_8px_rgba(0,0,0,0.55)]">
+            <span className="personal-cover-upload-label text-[13.5px] font-medium tracking-[-0.01em] text-[#e5e2e1]/88 drop-shadow-[0_1px_8px_rgba(0,0,0,0.55)]">
               {coverUploading ? '上传中…' : '更换背景图片'}
             </span>
           </button>
@@ -412,15 +413,15 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
               aria-selected={spaceTab === 'portfolio'}
               onClick={() => setSpaceTab('portfolio')}
               className={cn(
-                'relative pb-2.5 text-[15px] font-medium tracking-[-0.01em] transition-colors',
-                spaceTab === 'portfolio' ? 'text-[#e5e2e1]' : 'text-[#e5e2e1]/42 hover:text-[#e5e2e1]/72',
+                'personal-space-tab relative pb-2.5 text-[15px] font-medium tracking-[-0.01em] transition-colors',
+                spaceTab === 'portfolio' ? 'is-active text-[#e5e2e1]' : 'text-[#e5e2e1]/42 hover:text-[#e5e2e1]/72',
               )}
             >
               我的作品集
               {spaceTab === 'portfolio' ? (
                 <motion.span
                   layoutId="personal-space-top-underline"
-                  className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-[#e5e2e1]"
+                  className="personal-space-tab-underline absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-[#e5e2e1]"
                   transition={spring}
                 />
               ) : null}
@@ -431,8 +432,8 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
               aria-selected={spaceTab === 'favorites'}
               onClick={() => setSpaceTab('favorites')}
               className={cn(
-                'relative inline-flex items-center gap-1.5 pb-2.5 text-[15px] font-medium tracking-[-0.01em] transition-colors',
-                spaceTab === 'favorites' ? 'text-[#e5e2e1]' : 'text-[#e5e2e1]/42 hover:text-[#e5e2e1]/72',
+                'personal-space-tab relative inline-flex items-center gap-1.5 pb-2.5 text-[15px] font-medium tracking-[-0.01em] transition-colors',
+                spaceTab === 'favorites' ? 'is-active text-[#e5e2e1]' : 'text-[#e5e2e1]/42 hover:text-[#e5e2e1]/72',
               )}
             >
               我的收藏
@@ -440,7 +441,7 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
               {spaceTab === 'favorites' ? (
                 <motion.span
                   layoutId="personal-space-top-underline"
-                  className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-[#e5e2e1]"
+                  className="personal-space-tab-underline absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-[#e5e2e1]"
                   transition={spring}
                 />
               ) : null}
@@ -460,11 +461,11 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                 {/* 代表作：三格横排铺满宽度 */}
                 <section className="flex flex-col gap-3.5">
                   <div className="flex flex-wrap items-end justify-between gap-2">
-                    <h2 className="text-[15px] font-medium tracking-[-0.01em] text-[#e5e2e1]/88">
+                    <h2 className="personal-section-title text-[15px] font-medium tracking-[-0.01em] text-[#e5e2e1]/88">
                       代表作{' '}
-                      <span className="text-[#e5e2e1]/45">(0/3)</span>
+                      <span className="personal-section-muted text-[#e5e2e1]/45">(0/3)</span>
                     </h2>
-                    <p className="text-[12.5px] text-[#e5e2e1]/38">
+                    <p className="personal-section-muted text-[12.5px] text-[#e5e2e1]/38">
                       向全世界展示你最得意的创作
                     </p>
                   </div>
@@ -474,13 +475,13 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                         key={slot}
                         type="button"
                         onClick={() => soon('代表作挑选即将开放')}
-                        className="group flex aspect-[16/10] flex-col items-center justify-center gap-2 rounded-[18px] bg-[#1c1b1b] transition-[background,transform] hover:bg-[#222221] active:scale-[0.99] md:rounded-[20px]"
+                        className="personal-surface-card group flex aspect-[16/10] flex-col items-center justify-center gap-2 rounded-[18px] bg-[#1c1b1b] transition-[background,transform] hover:bg-[#222221] active:scale-[0.99] md:rounded-[20px]"
                         style={{ outline: '0.5px solid rgba(255,255,255,0.06)', outlineOffset: '-0.5px' }}
                       >
-                        <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#2a2a2a] text-[#e5e2e1]/55 transition-colors group-hover:text-[#e5e2e1]/85">
+                        <span className="personal-surface-card-icon flex h-9 w-9 items-center justify-center rounded-full bg-[#2a2a2a] text-[#e5e2e1]/55 transition-colors group-hover:text-[#e5e2e1]/85">
                           <Plus className="h-4 w-4" strokeWidth={1.75} aria-hidden />
                         </span>
-                        <span className="text-[13px] font-medium text-[#e5e2e1]/45 group-hover:text-[#e5e2e1]/75">
+                        <span className="personal-surface-card-label text-[13px] font-medium text-[#e5e2e1]/45 group-hover:text-[#e5e2e1]/75">
                           添加代表作
                         </span>
                       </button>
@@ -492,7 +493,7 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                 <section className="flex flex-col gap-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div
-                      className="inline-flex items-center gap-1 rounded-full bg-[#161616] p-1"
+                      className="personal-pill-bar inline-flex items-center gap-1 rounded-full bg-[#161616] p-1"
                       role="tablist"
                       aria-label="作品分类"
                     >
@@ -511,14 +512,14 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                             aria-selected={active}
                             onClick={() => setWorkTab(id)}
                             className={cn(
-                              'relative rounded-full px-3.5 py-1.5 text-[13.5px] font-medium transition-colors',
-                              active ? 'text-[#e5e2e1]' : 'text-[#e5e2e1]/42 hover:text-[#e5e2e1]/70',
+                              'personal-pill-btn relative rounded-full px-3.5 py-1.5 text-[13.5px] font-medium transition-colors',
+                              active ? 'is-active text-[#e5e2e1]' : 'text-[#e5e2e1]/42 hover:text-[#e5e2e1]/70',
                             )}
                           >
                             {active ? (
                               <motion.span
                                 layoutId="personal-work-subtab"
-                                className="absolute inset-0 rounded-full bg-[#2a2a2a]"
+                                className="personal-pill-active-bg absolute inset-0 rounded-full bg-[#2a2a2a]"
                                 transition={spring}
                                 style={{ outline: '0.5px solid rgba(255,255,255,0.06)', outlineOffset: '-0.5px' }}
                               />
@@ -534,7 +535,7 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                     <button
                       type="button"
                       onClick={() => soon('筛选即将开放')}
-                      className="inline-flex items-center gap-1 rounded-full px-2.5 py-1.5 text-[13px] text-[#e5e2e1]/55 transition-colors hover:text-[#e5e2e1]/85"
+                      className="personal-filter-btn inline-flex items-center gap-1 rounded-full px-2.5 py-1.5 text-[13px] text-[#e5e2e1]/55 transition-colors hover:text-[#e5e2e1]/85"
                     >
                       全部
                       <ChevronDown className="h-3.5 w-3.5 opacity-80" strokeWidth={2} aria-hidden />
@@ -543,7 +544,7 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
 
                   {workTab === 'works' ? (
                     worksLoading ? (
-                      <div className="flex min-h-[180px] items-center justify-center text-[#e5e2e1]/55">
+                      <div className="personal-loading flex min-h-[180px] items-center justify-center text-[#e5e2e1]/55">
                         <Loader2 className="h-7 w-7 animate-spin" aria-hidden />
                       </div>
                     ) : (
@@ -551,13 +552,13 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                         <button
                           type="button"
                           onClick={() => openPublish(null)}
-                          className="group flex aspect-[16/10] flex-col items-center justify-center gap-2 rounded-[18px] bg-[#1c1b1b] transition-[background,transform] hover:bg-[#222221] active:scale-[0.99] md:rounded-[20px]"
+                          className="personal-surface-card group flex aspect-[16/10] flex-col items-center justify-center gap-2 rounded-[18px] bg-[#1c1b1b] transition-[background,transform] hover:bg-[#222221] active:scale-[0.99] md:rounded-[20px]"
                           style={{ outline: '0.5px solid rgba(255,255,255,0.06)', outlineOffset: '-0.5px' }}
                         >
-                          <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#2a2a2a] text-[#e5e2e1]/75 transition-colors group-hover:text-[#e5e2e1]">
+                          <span className="personal-surface-card-icon flex h-9 w-9 items-center justify-center rounded-full bg-[#2a2a2a] text-[#e5e2e1]/75 transition-colors group-hover:text-[#e5e2e1]">
                             <Plus className="h-5 w-5" strokeWidth={1.75} aria-hidden />
                           </span>
-                          <span className="text-[13.5px] font-medium text-[#e5e2e1]/55 group-hover:text-[#e5e2e1]/85">
+                          <span className="personal-surface-card-label text-[13.5px] font-medium text-[#e5e2e1]/55 group-hover:text-[#e5e2e1]/85">
                             发布作品
                           </span>
                         </button>
@@ -566,7 +567,7 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                           return (
                             <article
                               key={work.id}
-                              className="group relative aspect-[16/10] overflow-hidden rounded-[18px] bg-[#1c1b1b] md:rounded-[20px]"
+                              className="personal-work-card group relative aspect-[16/10] overflow-hidden rounded-[18px] bg-[#1c1b1b] md:rounded-[20px]"
                               style={{ outline: '0.5px solid rgba(255,255,255,0.06)', outlineOffset: '-0.5px' }}
                             >
                               <button
@@ -612,7 +613,7 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                     )
                   ) : (
                     <div
-                      className="flex min-h-[180px] flex-col items-center justify-center gap-3 rounded-[22px] bg-[#1c1b1b]/70 px-6 py-12"
+                      className="personal-empty-box flex min-h-[180px] flex-col items-center justify-center gap-3 rounded-[22px] bg-[#1c1b1b]/70 px-6 py-12"
                       style={{ outline: '0.5px solid rgba(255,255,255,0.05)', outlineOffset: '-0.5px' }}
                     >
                       <Images className="h-7 w-7 text-[#e5e2e1]/28" strokeWidth={1.5} aria-hidden />
@@ -620,7 +621,7 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                       <button
                         type="button"
                         onClick={() => soon('系列功能即将开放')}
-                        className="text-[13px] font-medium text-[#ffb866]/85 hover:text-[#ffb866]"
+                        className="personal-empty-cta text-[13px] font-medium text-[#ffb866]/85 hover:text-[#ffb866]"
                       >
                         + 创建系列
                       </button>
@@ -638,12 +639,12 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                 className="flex flex-col gap-4"
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2 text-[13px] text-[#e5e2e1]/45">
+                  <div className="personal-section-muted flex items-center gap-2 text-[13px] text-[#e5e2e1]/45">
                     <Lock className="h-3.5 w-3.5" strokeWidth={2} aria-hidden />
                     仅自己可见
                   </div>
                   <div
-                    className="inline-flex items-center gap-1 rounded-full bg-[#161616] p-1"
+                    className="personal-pill-bar inline-flex items-center gap-1 rounded-full bg-[#161616] p-1"
                     role="tablist"
                     aria-label="收藏分类"
                   >
@@ -668,9 +669,9 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                             switchFavFilter(id);
                           }}
                           className={cn(
-                            'rounded-full px-3 py-1.5 text-[12.5px] font-medium transition-colors',
+                            'personal-pill-btn rounded-full px-3 py-1.5 text-[12.5px] font-medium transition-colors',
                             active
-                              ? 'bg-[#2a2a2a] text-[#e5e2e1]'
+                              ? 'is-active bg-[#2a2a2a] text-[#e5e2e1]'
                               : 'text-[#e5e2e1]/42 hover:text-[#e5e2e1]/70',
                           )}
                           style={
@@ -687,12 +688,12 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                 </div>
 
                 {favLoading ? (
-                  <div className="flex min-h-[240px] items-center justify-center text-[#e5e2e1]/55">
+                  <div className="personal-loading flex min-h-[240px] items-center justify-center text-[#e5e2e1]/55">
                     <Loader2 className="h-7 w-7 animate-spin" aria-hidden />
                   </div>
                 ) : favorites.length === 0 && galleryFavorites.length === 0 ? (
                   <div
-                    className="flex min-h-[260px] flex-col items-center justify-center gap-3 rounded-[22px] bg-[#1c1b1b] px-6 py-14 md:rounded-[28px]"
+                    className="personal-empty-box flex min-h-[260px] flex-col items-center justify-center gap-3 rounded-[22px] bg-[#1c1b1b] px-6 py-14 md:rounded-[28px]"
                     style={{ outline: '0.5px solid rgba(255,255,255,0.06)', outlineOffset: '-0.5px' }}
                   >
                     <FeaturedEmptyIcon />
@@ -712,13 +713,13 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                         return (
                           <article
                             key={`g_${item.id}`}
-                            className="overflow-hidden rounded-[18px] bg-[#1c1b1b] md:rounded-[20px]"
+                            className="personal-fav-card overflow-hidden rounded-[18px] bg-[#1c1b1b] md:rounded-[20px]"
                             style={{ outline: '0.5px solid rgba(255,255,255,0.06)', outlineOffset: '-0.5px' }}
                           >
                             <button
                               type="button"
                               onClick={() => setDetail(item)}
-                              className="group relative block aspect-[4/3] w-full cursor-zoom-in bg-[#161616] text-left"
+                              className="personal-fav-thumb group relative block aspect-[4/3] w-full cursor-zoom-in bg-[#161616] text-left"
                               aria-label={`查看 ${item.title}`}
                             >
                               <img
@@ -730,13 +731,13 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                               />
                             </button>
                             <div className="space-y-2 px-4 py-3.5">
-                              <p className="truncate text-[14px] font-semibold tracking-[-0.01em] text-[#e5e2e1]">
+                              <p className="personal-fav-title truncate text-[14px] font-semibold tracking-[-0.01em] text-[#e5e2e1]">
                                 {item.title || '未命名作品'}
                               </p>
-                              <p className="line-clamp-3 text-[13px] leading-relaxed text-[#e5e2e1]/55">
+                              <p className="personal-fav-desc line-clamp-3 text-[13px] leading-relaxed text-[#e5e2e1]/55">
                                 {item.description?.trim() || '作者未填写描述'}
                               </p>
-                              <p className="text-[12px] text-[#ffb866]/85">
+                              <p className="personal-fav-author text-[12px] text-[#ffb866]/85">
                                 来自 {`@${String(item.owner_name || '同事').replace(/\s+/g, '_')}`}
                               </p>
                             </div>
@@ -753,12 +754,12 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                           <article
                             key={`m_${item.id}`}
                             className={cn(
-                              'rounded-[18px] bg-[#1c1b1b] md:rounded-[20px]',
+                              'personal-fav-card rounded-[18px] bg-[#1c1b1b] md:rounded-[20px]',
                               menuOpen ? 'relative z-[5] overflow-visible' : 'overflow-hidden',
                             )}
                             style={{ outline: '0.5px solid rgba(255,255,255,0.06)', outlineOffset: '-0.5px' }}
                           >
-                            <div className="group relative aspect-[4/3] w-full rounded-t-[18px] bg-[#161616] md:rounded-t-[20px]">
+                            <div className="personal-fav-thumb group relative aspect-[4/3] w-full rounded-t-[18px] bg-[#161616] md:rounded-t-[20px]">
                               <button
                                 type="button"
                                 onClick={() => setPreviewUrl(src)}
@@ -799,7 +800,7 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                                 {menuOpen ? (
                                   <div
                                     role="menu"
-                                    className="absolute right-0 top-[calc(100%+6px)] z-[3] min-w-[168px] overflow-hidden rounded-xl bg-[#1a1919]/97 py-1 shadow-[0_18px_40px_-18px_rgba(0,0,0,0.75)] backdrop-blur-xl"
+                                    className="personal-fav-menu absolute right-0 top-[calc(100%+6px)] z-[3] min-w-[168px] overflow-hidden rounded-xl bg-[#1a1919]/97 py-1 shadow-[0_18px_40px_-18px_rgba(0,0,0,0.75)] backdrop-blur-xl"
                                     style={{
                                       outline: '0.5px solid rgba(255,255,255,0.12)',
                                       outlineOffset: '-0.5px',
@@ -814,10 +815,10 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                                         locateFavoriteOnCanvas(item);
                                       }}
                                       className={cn(
-                                        'flex w-full items-center gap-2 px-3 py-2.5 text-left text-[13px] transition-colors',
+                                        'personal-fav-menu-item flex w-full items-center gap-2 px-3 py-2.5 text-left text-[13px] transition-colors',
                                         canLocate
                                           ? 'text-[#e5e2e1] hover:bg-white/[0.06]'
-                                          : 'cursor-not-allowed text-[#e5e2e1]/35',
+                                          : 'is-disabled cursor-not-allowed text-[#e5e2e1]/35',
                                       )}
                                     >
                                       <MapPin className="h-3.5 w-3.5 shrink-0 text-[#ffb866]" />
@@ -831,13 +832,13 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                                         e.stopPropagation();
                                         void removeFavorite(item);
                                       }}
-                                      className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-[13px] text-[#e5e2e1]/85 transition-colors hover:bg-white/[0.06] hover:text-[#ff8a8a]"
+                                      className="personal-fav-menu-item is-danger flex w-full items-center gap-2 px-3 py-2.5 text-left text-[13px] text-[#e5e2e1]/85 transition-colors hover:bg-white/[0.06] hover:text-[#ff8a8a]"
                                     >
                                       <StarOff className="h-3.5 w-3.5 shrink-0" />
                                       取消收藏
                                     </button>
                                     {!canLocate ? (
-                                      <p className="px-3 pb-2 text-[11px] leading-relaxed text-[#e5e2e1]/45">
+                                      <p className="personal-fav-menu-hint px-3 pb-2 text-[11px] leading-relaxed text-[#e5e2e1]/45">
                                         旧收藏无定位信息，请在画布中重新收藏
                                       </p>
                                     ) : null}
@@ -848,10 +849,10 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
                             <div className="space-y-2.5 px-4 py-3.5">
                               <CopyablePromptText text={item.prompt || ''} />
                               <div className="flex items-center justify-between gap-2">
-                                <p className="font-[Manrope,sans-serif] text-[10px] font-semibold uppercase tracking-[0.12em] text-[#e5e2e1]/42">
+                                <p className="personal-fav-meta font-[Manrope,sans-serif] text-[10px] font-semibold uppercase tracking-[0.12em] text-[#e5e2e1]/42">
                                   {item.model || '未知模型'}
                                 </p>
-                                <p className="text-[11.5px] text-[#e5e2e1]/45">来自 我的创作</p>
+                                <p className="personal-fav-meta text-[11.5px] text-[#e5e2e1]/45">来自 我的创作</p>
                               </div>
                             </div>
                           </article>
@@ -860,7 +861,7 @@ export const PersonalSpacePage = memo(function PersonalSpacePage({
 
                     {((favFilter === 'mine' && favorites.length === 0) ||
                       (favFilter === 'gallery' && galleryFavorites.length === 0)) && (
-                      <div className="col-span-full flex min-h-[180px] flex-col items-center justify-center gap-2 rounded-[18px] bg-[#1c1b1b]/55 px-6 py-10 text-center">
+                      <div className="personal-empty-box col-span-full flex min-h-[180px] flex-col items-center justify-center gap-2 rounded-[18px] bg-[#1c1b1b]/55 px-6 py-10 text-center">
                         <p className="text-[14px] text-[#e5e2e1]/55">这一类还没有收藏</p>
                         <p className="text-[12.5px] text-[#e5e2e1]/35">
                           {favFilter === 'gallery'

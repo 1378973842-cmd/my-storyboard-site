@@ -133,7 +133,7 @@ export const GalleryPage = memo(function GalleryPage({ shellActive }: { shellAct
   if (!shellActive) return null;
 
   return (
-    <div className="shell-slim-scrollbar fixed inset-0 z-[62] min-h-[100dvh] overflow-y-auto overscroll-y-auto bg-[#0e0e0e] text-[#e5e2e1]">
+    <div className="gallery-page shell-slim-scrollbar fixed inset-0 z-[62] min-h-[100dvh] overflow-y-auto overscroll-y-auto bg-[#0e0e0e] text-[#e5e2e1]">
       <main className="mx-auto w-full max-w-[1520px] px-5 pb-20 pt-[5.75rem] md:px-8 md:pt-24 lg:px-10">
         <motion.div
           initial={{ opacity: 0, y: 16 }}
@@ -153,15 +153,15 @@ export const GalleryPage = memo(function GalleryPage({ shellActive }: { shellAct
                     aria-selected={active}
                     onClick={() => setFeedTab(tab.id)}
                     className={cn(
-                      'relative pb-2.5 text-[15px] font-medium tracking-[-0.01em] transition-colors',
-                      active ? 'text-[#e5e2e1]' : 'text-[#e5e2e1]/42 hover:text-[#e5e2e1]/72',
+                      'gallery-feed-tab relative pb-2.5 text-[15px] font-medium tracking-[-0.01em] transition-colors',
+                      active ? 'is-active text-[#e5e2e1]' : 'text-[#e5e2e1]/42 hover:text-[#e5e2e1]/72',
                     )}
                   >
                     {tab.label}
                     {active ? (
                       <motion.span
                         layoutId="gallery-feed-underline"
-                        className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-[#e5e2e1]"
+                        className="gallery-feed-underline absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-[#e5e2e1]"
                         transition={spring}
                       />
                     ) : null}
@@ -173,7 +173,7 @@ export const GalleryPage = memo(function GalleryPage({ shellActive }: { shellAct
             <div className="flex flex-wrap items-center gap-2.5">
               <label className="relative min-w-[200px] flex-1 sm:max-w-[260px] sm:flex-none">
                 <Search
-                  className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#e5e2e1]/40"
+                  className="gallery-search-icon pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#e5e2e1]/40"
                   strokeWidth={1.75}
                   aria-hidden
                 />
@@ -182,14 +182,14 @@ export const GalleryPage = memo(function GalleryPage({ shellActive }: { shellAct
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder="搜索作品、作者或分类"
-                  className="h-10 w-full rounded-full bg-[#1c1b1b] pl-10 pr-4 text-[13.5px] text-[#e5e2e1] placeholder:text-[#e5e2e1]/35 outline-none transition-[background] focus:bg-[#222221]"
+                  className="gallery-search-input h-10 w-full rounded-full bg-[#1c1b1b] pl-10 pr-4 text-[13.5px] text-[#e5e2e1] placeholder:text-[#e5e2e1]/35 outline-none transition-[background] focus:bg-[#222221]"
                   style={{ outline: '0.5px solid rgba(255,255,255,0.08)', outlineOffset: '-0.5px' }}
                 />
               </label>
               <button
                 type="button"
                 onClick={() => setPublishOpen(true)}
-                className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[#e5e2e1] px-4 text-[13.5px] font-medium text-[#141414] transition-[transform,background] hover:bg-white active:scale-[0.98]"
+                className="gallery-publish-btn inline-flex h-10 items-center gap-1.5 rounded-full bg-[#e5e2e1] px-4 text-[13.5px] font-medium text-[#141414] transition-[transform,background] hover:bg-white active:scale-[0.98]"
               >
                 <Plus className="h-4 w-4" strokeWidth={2} aria-hidden />
                 发布作品
@@ -212,9 +212,9 @@ export const GalleryPage = memo(function GalleryPage({ shellActive }: { shellAct
                   aria-selected={active}
                   onClick={() => setCategory(cat.id)}
                   className={cn(
-                    'shrink-0 rounded-lg px-3.5 py-1.5 text-[13px] font-medium transition-colors',
+                    'gallery-cat-tab shrink-0 rounded-lg px-3.5 py-1.5 text-[13px] font-medium transition-colors',
                     active
-                      ? 'bg-[#2a2a2a] text-[#e5e2e1] outline outline-[0.5px] outline-offset-[-0.5px] outline-white/22'
+                      ? 'is-active bg-[#2a2a2a] text-[#e5e2e1] outline outline-[0.5px] outline-offset-[-0.5px] outline-white/22'
                       : 'text-[#e5e2e1]/48 hover:text-[#e5e2e1]/80',
                   )}
                 >
@@ -231,18 +231,18 @@ export const GalleryPage = memo(function GalleryPage({ shellActive }: { shellAct
           ) : null}
 
           {loading ? (
-            <div className="flex min-h-[280px] items-center justify-center text-[#e5e2e1]/55">
+            <div className="gallery-loading flex min-h-[280px] items-center justify-center text-[#e5e2e1]/55">
               <Loader2 className="h-8 w-8 animate-spin" aria-hidden />
             </div>
           ) : feedTab === 'following' ? (
-            <div className="flex min-h-[280px] flex-col items-center justify-center gap-2 rounded-[22px] bg-[#1c1b1b]/55 px-6 py-16 text-center">
+            <div className="gallery-empty-box flex min-h-[280px] flex-col items-center justify-center gap-2 rounded-[22px] bg-[#1c1b1b]/55 px-6 py-16 text-center">
               <p className="text-[15px] font-medium text-[#e5e2e1]/75">关注功能即将开放</p>
               <p className="max-w-sm text-[13px] leading-relaxed text-[#e5e2e1]/40">
                 之后可以在这里看你关注的作者新作。
               </p>
             </div>
           ) : visible.length === 0 ? (
-            <div className="flex min-h-[280px] flex-col items-center justify-center gap-2 rounded-[22px] bg-[#1c1b1b]/55 px-6 py-16 text-center">
+            <div className="gallery-empty-box flex min-h-[280px] flex-col items-center justify-center gap-2 rounded-[22px] bg-[#1c1b1b]/55 px-6 py-16 text-center">
               <p className="text-[15px] font-medium text-[#e5e2e1]/75">
                 {items.length === 0 ? '画廊还是空的' : '没有符合筛选的作品'}
               </p>
@@ -263,7 +263,7 @@ export const GalleryPage = memo(function GalleryPage({ shellActive }: { shellAct
                     initial={{ opacity: 0, y: 14 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={spring}
-                    className="group relative overflow-hidden rounded-[18px] bg-[#161616] md:rounded-[20px]"
+                    className="gallery-work-card group relative overflow-hidden rounded-[18px] bg-[#161616] md:rounded-[20px]"
                   >
                     <button
                       type="button"

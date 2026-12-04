@@ -860,6 +860,7 @@ export const StudioTopNav: React.FC<StudioTopNavProps> = ({
     <header
       className={cn(
         'cover-hero-nav-bar',
+        isCoverHomeNav && 'cover-hero-nav-bar--shell',
         isOverlayNav &&
           'fixed inset-x-0 top-0 z-[70] pointer-events-none',
         variant === 'embedded' &&
@@ -900,12 +901,12 @@ export const StudioTopNav: React.FC<StudioTopNavProps> = ({
           <button
             type="button"
             onClick={goBack}
-            className="pointer-events-auto inline-flex items-center gap-2 rounded-full bg-[#131313]/75 px-3 py-1.5 text-[13px] text-white/90 transition-colors hover:bg-[#1c1b1b] hover:text-white"
+            className="studio-subpage-back-btn pointer-events-auto inline-flex items-center gap-2 rounded-full bg-[#131313]/75 px-3 py-1.5 text-[13px] text-white/90 transition-colors hover:bg-[#1c1b1b] hover:text-white"
           >
             <ArrowLeft className="h-4 w-4" aria-hidden />
             返回
           </button>
-          <span className="hidden text-sm text-[#e5e2e1]/55 sm:inline">
+          <span className="studio-subpage-title hidden text-sm text-[#e5e2e1]/55 sm:inline">
             {SUB_PAGE_TITLES[subPage]}
           </span>
         </div>

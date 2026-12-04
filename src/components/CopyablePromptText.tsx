@@ -38,7 +38,7 @@ export function CopyablePromptText({
     <div className={cn('space-y-2', className)}>
       <p
         className={cn(
-          'select-text whitespace-pre-wrap break-words text-sm leading-relaxed text-[#e5e2e1]/82',
+          'copyable-prompt-text select-text whitespace-pre-wrap break-words text-sm leading-relaxed text-[#e5e2e1]/82',
           lineClamp === 4 && 'line-clamp-4',
           lineClamp === 5 && 'line-clamp-5',
         )}
@@ -49,7 +49,7 @@ export function CopyablePromptText({
         <button
           type="button"
           onClick={(e) => void handleCopy(e)}
-          className="inline-flex items-center gap-1.5 rounded-full bg-[#1c1b1b]/85 px-3 py-1.5 text-[11px] tracking-[0.06em] text-[#e5e2e1]/55 transition-colors hover:text-[#ffb866]"
+          className="copyable-prompt-btn inline-flex items-center gap-1.5 rounded-full bg-[#1c1b1b]/85 px-3 py-1.5 text-[11px] tracking-[0.06em] text-[#e5e2e1]/55 transition-colors hover:text-[#ffb866]"
         >
           {copied ? <Check className="h-3.5 w-3.5 text-[#ffb866]" aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
           {copied ? '已复制' : '复制提示词'}
