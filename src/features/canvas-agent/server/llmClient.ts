@@ -1,6 +1,7 @@
 
 import { allCanvasAITools } from '../tools/skillRegistry.js';
 import { augmentChatCompletionsBody, isAnthropicTextModel, isApimartTextModel, normalizeTextLlmModel, parseTextLlmResponseBody, postApimartResponses, postTextLlm, resolveTextLlmEnv, textLlmConfigError } from '../../../services/canvasTextLlmBridge.js';
+import { normalizeResponsesUsage, readResponsesSseBody } from './providers/openaiResponsesStream.js';
 export type ToolCall = {
   id: string;
   type: 'function';
@@ -281,6 +282,12 @@ function buildResponsesInput(messages: Array<Record<string, unknown>>): Array<Re
   return input;
 }
 
+/** GPT-6.1 /v1/responses 默认开启原生 SSE 流式；置 GPT61_RESPONSES_STREAM=0|false 可一键回退整包模式。 */
+export function shouldStreamResponsesApi(): boolean {
+  const raw = String(process.env.GPT61_RESPONSES_STREAM ?? '').trim().toLowerCase();
+  return raw !== '0' && raw !== 'false';
+}
+
 export function buildResponsesToolRequest(
   model: string,
   messages: Array<Record<string, unknown>>,
@@ -297,7 +304,7 @@ export function buildResponsesToolRequest(
       parameters: tool.function.parameters,
     })),
     tool_choice: forceAsk ? { type: 'function', name: 'ask_user' } : 'auto',
-    stream: false,
+    stream: shouldStreamResponsesApi(),
     max_output_tokens: Number(process.env.CANVAS_AGENT_MAX_TOKENS || 16384),
   };
 }
@@ -347,17 +354,11 @@ export function normalizeResponsesToolResponse(data: Record<string, unknown>): R
   const message: Record<string, unknown> = { role: 'assistant', content: text };
   if (reasoning) message.reasoning_content = reasoning;
   if (toolCalls.length) message.tool_calls = toolCalls;
-  const usage = data.usage && typeof data.usage === 'object' ? data.usage as Record<string, unknown> : undefined;
+  const rawUsage = data.usage && typeof data.usage === 'object' ? data.usage as Record<string, unknown> : undefined;
+  const usage = normalizeResponsesUsage(rawUsage);
   return {
     choices: [{ message, finish_reason: toolCalls.length ? 'tool_calls' : 'stop' }],
-    ...(usage ? {
-      usage: {
-        prompt_tokens: usage.input_tokens,
-        completion_tokens: usage.output_tokens,
-        total_tokens: usage.total_tokens,
-        ...usage,
-      },
-    } : {}),
+    ...(usage ? { usage } : {}),
   };
 }
 
@@ -407,26 +408,61 @@ async function callModelViaResponses(
   const fallbackModel = String(process.env.CANVAS_AGENT_FALLBACK_MODEL || '').trim();
   const hasFallback = Boolean(fallbackModel && model !== fallbackModel);
   const body = buildResponsesToolRequest(model, messages, tools, forceAsk);
+  const streamEnabled = Boolean(body.stream);
   let lastError: unknown = null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (signal.aborted) throw new Error('请求已中止');
-    const attemptSignal = typeof AbortSignal.any === 'function'
-      ? AbortSignal.any([signal, AbortSignal.timeout(180_000)])
-      : signal;
+    const attemptCtrl = new AbortController();
+    let timedOut = false;
+    let timeoutKind = '';
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let emittedText = false;
+    let emittedThinking = false;
+    const attemptOnTextDelta = (text: string) => {
+      if (text) emittedText = true;
+      onTextDelta?.(text);
+    };
+    const attemptOnThinkingDelta = (text: string) => {
+      if (text) emittedThinking = true;
+      onThinkingDelta?.(text);
+    };
+    const onAbort = () => attemptCtrl.abort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    const resetIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => { timedOut = true; timeoutKind = 'idle'; attemptCtrl.abort(); }, 120_000);
+    };
+    const totalTimer = setTimeout(() => { timedOut = true; timeoutKind = 'total'; attemptCtrl.abort(); }, 240_000);
+    resetIdle();
     try {
-      const response = await postApimartResponses(apiBase, apiKey, body, { signal: attemptSignal });
-      const raw = await response.text();
+      const response = await postApimartResponses(apiBase, apiKey, body, {
+        signal: attemptCtrl.signal,
+        ...(streamEnabled ? { headers: { Accept: 'text/event-stream, application/json' } } : {}),
+      });
       if ([429, 500, 502, 503, 504].includes(response.status)) {
+        await response.body?.cancel().catch(() => {});
         lastError = new Error(`GPT-6.1 responses HTTP ${response.status}`);
-        if (attempt < 2) {
+        if (!emittedText && attempt < 2) {
           await abortableSleep(attempt === 0 ? 800 : 1800, signal);
           continue;
         }
-        if ([502, 503, 504].includes(response.status) && hasFallback) {
+        if (!emittedText && [502, 503, 504].includes(response.status) && hasFallback) {
           return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta);
         }
         throw lastError;
       }
+      const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+      if (response.ok && contentType.includes('text/event-stream') && response.body) {
+        const parsedSse = await readResponsesSseBody(response, {
+          onChunk: resetIdle,
+          onTextDelta: attemptOnTextDelta,
+          onThinkingDelta: attemptOnThinkingDelta,
+        });
+        if (parsedSse.data.usage) onUsage?.(model, parsedSse.data.usage as Record<string, unknown>);
+        return parsedSse.data;
+      }
+      const raw = await response.text();
+      resetIdle();
       let parsed: Record<string, unknown>;
       try {
         parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -439,14 +475,36 @@ async function callModelViaResponses(
       }
       const data = normalizeResponsesToolResponse(parsed);
       const message = (data.choices as Array<{ message?: { content?: unknown; reasoning_content?: unknown } }>)[0]?.message;
-      if (typeof message?.content === 'string' && message.content) onTextDelta?.(message.content);
-      if (typeof message?.reasoning_content === 'string' && message.reasoning_content) onThinkingDelta?.(message.reasoning_content);
+      if (typeof message?.content === 'string' && message.content) attemptOnTextDelta(message.content);
+      if (typeof message?.reasoning_content === 'string' && message.reasoning_content) attemptOnThinkingDelta(message.reasoning_content);
       if (data.usage) onUsage?.(model, data.usage as Record<string, unknown>);
       return data;
     } catch (error) {
       lastError = error;
       if (signal.aborted || (error instanceof Error && error.message === '请求已中止')) {
         throw new Error('请求已中止');
+      }
+      if (timedOut) {
+        console.warn('[canvas-agent] responses llm timeout', {
+          model,
+          timeoutKind,
+          receivedThinking: emittedThinking,
+          emittedText,
+        });
+        if (emittedText) {
+          throw new Error('模型请求超时（已接收部分输出，已停止重试以避免正文重复）。');
+        }
+        if (hasFallback) {
+          return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta);
+        }
+        if (attempt < 2) {
+          await abortableSleep(attempt === 0 ? 800 : 1800, signal);
+          continue;
+        }
+        throw new Error('GPT-6.1 responses 请求超时（120s 无数据 / 240s 总时长）。');
+      }
+      if (emittedText) {
+        throw new Error(`GPT-6.1 responses 流式中断（已接收部分输出，已停止重试以避免正文重复）：${formatFetchErrorDetail(error)}`);
       }
       if (attempt < 2 && isRetryableResponsesError(error)) {
         await abortableSleep(attempt === 0 ? 800 : 1800, signal);
@@ -456,6 +514,10 @@ async function callModelViaResponses(
         return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta);
       }
       throw new Error(`GPT-6.1 responses 请求失败：${formatFetchErrorDetail(error)}`);
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer);
+      clearTimeout(totalTimer);
+      signal.removeEventListener('abort', onAbort);
     }
   }
   throw new Error(`GPT-6.1 responses 请求失败：${formatFetchErrorDetail(lastError)}`);

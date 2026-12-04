@@ -46,7 +46,8 @@ import { groundedSearch } from './core/groundedSearch';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
 import { LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, executeLiveTool } from './server/liveToolExecutor';
-import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, shouldUseResponsesApiForTools } from './server/llmClient';
+import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, shouldStreamResponsesApi, shouldUseResponsesApiForTools } from './server/llmClient';
+import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
 import { buildStaticSystemPrefix } from './server/turnContextBuilder';
 import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
@@ -7149,6 +7150,105 @@ try {
   setPendingHomeAgentLaunch({ canvasId: 'clear-canvas', prompt: 'world' }, 10_000);
   clearPendingHomeAgentLaunch();
   assert.equal(consumePendingHomeAgentLaunch('clear-canvas', 11_000), null);
+
+  // 5. Responses 原生 SSE 流式解析 + 多 tool_call 分片 + 无尾换行 flush + 灰度回退开关
+  const makeSseStream = (chunks: string[]) => new Response(new ReadableStream({
+    start(controller) {
+      const encoder = new TextEncoder();
+      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+      controller.close();
+    },
+  }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+
+  // 5.1 流式思考 + 正文 + usage + 终帧兜底不重复叠加
+  const streamedThinking: string[] = [];
+  const streamedText: string[] = [];
+  let chunkCount = 0;
+  const textSseRes = makeSseStream([
+    'event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","delta":"先看"}\n\n',
+    'data: {"type":"response.reasoning_summary_text.delta","delta":"分镜"}\n\n',
+    'data: {"type":"response.output_text.delta","delta":"第一段"}\n\n',
+    'data: {"type":"response.output_text.delta","delta":"正文"}\n\n',
+    'data: {"type":"response.completed","response":{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"先看分镜"}]},{"type":"message","content":[{"type":"output_text","text":"第一段正文"}]}],"usage":{"input_tokens":120,"output_tokens":30,"total_tokens":150,"input_tokens_details":{"cached_tokens":80}}}}\n\n',
+  ]);
+  const parsedTextSse = await readResponsesSseBody(textSseRes, {
+    onChunk: () => { chunkCount += 1; },
+    onTextDelta: (t) => streamedText.push(t),
+    onThinkingDelta: (t) => streamedThinking.push(t),
+  });
+  assert.ok(chunkCount > 0);
+  assert.deepEqual(streamedThinking, ['先看', '分镜']);
+  assert.deepEqual(streamedText, ['第一段', '正文']);
+  const sseTextChoice = (parsedTextSse.data.choices as Array<{ message: Record<string, unknown>; finish_reason: string }>)[0];
+  assert.equal(sseTextChoice.finish_reason, 'stop');
+  assert.equal(sseTextChoice.message.reasoning_content, '先看分镜');
+  assert.equal(sseTextChoice.message.content, '第一段正文');
+  const sseUsage = parsedTextSse.data.usage as Record<string, unknown>;
+  assert.equal(sseUsage.prompt_tokens, 120);
+  assert.equal(sseUsage.completion_tokens, 30);
+  assert.equal(sseUsage.cache_read_input_tokens, 80);
+
+  // 5.2 多个 function_call 分片拼装
+  const toolSseRes = makeSseStream([
+    'data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_0","type":"function_call","call_id":"call_a","name":"search_canvas_nodes"}}\n\n',
+    'data: {"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1","type":"function_call","call_id":"call_b","name":"get_node_details"}}\n\n',
+    'data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_0","delta":"{\\"query\\":\\""}\n\n',
+    'data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"{\\"nodeIds\\":[\\"n1\\"]}"}\n\n',
+    'data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_0","delta":"hero\\"}"}\n\n',
+    'data: {"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_0","arguments":"{\\"query\\":\\"hero\\"}"}\n\n',
+    'data: {"type":"response.completed","response":{"output":[],"usage":{"input_tokens":50,"output_tokens":20,"total_tokens":70}}}\n\n',
+  ]);
+  const parsedToolSse = await readResponsesSseBody(toolSseRes);
+  const sseToolChoice = (parsedToolSse.data.choices as Array<{
+    finish_reason: string;
+    message: { tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }> };
+  }>)[0];
+  assert.equal(sseToolChoice.finish_reason, 'tool_calls');
+  assert.equal(sseToolChoice.message.tool_calls?.length, 2);
+  assert.equal(sseToolChoice.message.tool_calls?.[0]?.id, 'call_a');
+  assert.equal(sseToolChoice.message.tool_calls?.[0]?.function.name, 'search_canvas_nodes');
+  assert.equal(sseToolChoice.message.tool_calls?.[0]?.function.arguments, '{"query":"hero"}');
+  assert.equal(sseToolChoice.message.tool_calls?.[1]?.id, 'call_b');
+  assert.equal(sseToolChoice.message.tool_calls?.[1]?.function.name, 'get_node_details');
+  assert.equal(sseToolChoice.message.tool_calls?.[1]?.function.arguments, '{"nodeIds":["n1"]}');
+
+  // 5.3 无尾换行最后一条帧完整 flush
+  const tailDeltas: string[] = [];
+  const noNewlineTailRes = makeSseStream([
+    'data: {"type":"response.output_text.delta","delta":"头-"}\n',
+    'data: {"type":"response.output_text.delta","delta":"尾"}',
+  ]);
+  const parsedTailSse = await readResponsesSseBody(noNewlineTailRes, {
+    onTextDelta: (t) => tailDeltas.push(t),
+  });
+  assert.deepEqual(tailDeltas, ['头-', '尾']);
+  assert.equal((parsedTailSse.data.choices as Array<{ message: { content: string } }>)[0].message.content, '头-尾');
+
+  // 5.4 GPT61_RESPONSES_STREAM 开关与 buildResponsesToolRequest 回退行为
+  const prevGpt61Stream = process.env.GPT61_RESPONSES_STREAM;
+  try {
+    delete process.env.GPT61_RESPONSES_STREAM;
+    assert.equal(shouldStreamResponsesApi(), true);
+    assert.equal(
+      buildResponsesToolRequest('apimart:gpt-6.1-sol', [{ role: 'user', content: 'hi' }], [] as never).stream,
+      true,
+    );
+    process.env.GPT61_RESPONSES_STREAM = '0';
+    assert.equal(shouldStreamResponsesApi(), false);
+    assert.equal(
+      buildResponsesToolRequest('apimart:gpt-6.1-sol', [{ role: 'user', content: 'hi' }], [] as never).stream,
+      false,
+    );
+    process.env.GPT61_RESPONSES_STREAM = 'false';
+    assert.equal(shouldStreamResponsesApi(), false);
+    assert.equal(
+      buildResponsesToolRequest('apimart:gpt-6.1-sol', [{ role: 'user', content: 'hi' }], [] as never).stream,
+      false,
+    );
+  } finally {
+    if (prevGpt61Stream === undefined) delete process.env.GPT61_RESPONSES_STREAM;
+    else process.env.GPT61_RESPONSES_STREAM = prevGpt61Stream;
+  }
 }
 
 console.log('canvas-agent self-check: ok');
