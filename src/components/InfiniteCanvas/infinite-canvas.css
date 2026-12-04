@@ -17505,3 +17505,162 @@ html[data-theme="light"] .agent-result-thumb { outline-color:rgba(15,23,42,.10);
   .agent-result-compare { grid-template-columns:1fr; }
   .agent-stage-progress { grid-template-columns:repeat(2, minmax(0,1fr)); }
 }
+
+/* Commit 2B: TapNow-style quick Add-to-Chat, version switcher & instant compare */
+.node-head-agent-btn {
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  height:24px;
+  padding:0 8px;
+  border:0;
+  border-radius:999px;
+  background:rgba(255,255,255,.07);
+  color:rgba(229,226,225,.82);
+  font-family:var(--font-label);
+  font-size:11px;
+  font-weight:600;
+  cursor:pointer;
+  outline:0.5px solid rgba(255,255,255,.12);
+  outline-offset:-0.5px;
+  transition:background .15s ease, color .15s ease, outline-color .15s ease;
+}
+.node-head-agent-btn:hover {
+  background:rgba(255,184,102,.18);
+  color:#ffb866;
+  outline-color:rgba(255,184,102,.38);
+}
+html[data-theme="light"] .node-head-agent-btn {
+  background:rgba(15,23,42,.05);
+  color:rgba(28,25,23,.74);
+  outline-color:rgba(15,23,42,.12);
+}
+html[data-theme="light"] .node-head-agent-btn:hover {
+  background:rgba(180,112,30,.12);
+  color:#8a4b0e;
+  outline-color:rgba(180,112,30,.32);
+}
+
+.gen-stage-grid-topbar {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:8px;
+  padding:2px 2px 0;
+}
+.gen-stage-grid-agent-btn {
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  height:28px;
+  padding:0 11px;
+  border:0;
+  border-radius:999px;
+  background:rgba(255,255,255,.08);
+  color:rgba(229,226,225,.88);
+  font-family:var(--font-label);
+  font-size:12px;
+  font-weight:600;
+  cursor:pointer;
+  outline:0.5px solid rgba(255,255,255,.14);
+  outline-offset:-0.5px;
+  transition:background .15s ease, color .15s ease, outline-color .15s ease;
+}
+.gen-stage-grid-agent-btn:hover {
+  background:rgba(255,184,102,.20);
+  color:#ffb866;
+  outline-color:rgba(255,184,102,.42);
+}
+html[data-theme="light"] .gen-stage-grid-agent-btn {
+  background:rgba(15,23,42,.05);
+  color:rgba(28,25,23,.78);
+  outline-color:rgba(15,23,42,.12);
+}
+html[data-theme="light"] .gen-stage-grid-agent-btn:hover {
+  background:rgba(180,112,30,.14);
+  color:#8a4b0e;
+  outline-color:rgba(180,112,30,.34);
+}
+
+.gen-stage-version-nav {
+  position:absolute;
+  top:66px;
+  right:14px;
+  z-index:7;
+  display:inline-flex;
+  align-items:center;
+  gap:2px;
+  height:28px;
+  padding:0 4px;
+  border-radius:999px;
+  background:rgba(10,10,10,.62);
+  backdrop-filter:blur(14px);
+  color:#e5e2e1;
+  outline:0.5px solid rgba(229,226,225,.14);
+  outline-offset:-0.5px;
+  pointer-events:auto;
+}
+.video-node .gen-stage.is-busy:not(.is-grid) .gen-stage-version-nav {
+  pointer-events:auto;
+  z-index:12;
+}
+.gen-stage-ver-btn {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  width:22px;
+  height:22px;
+  border:0;
+  border-radius:999px;
+  background:transparent;
+  color:inherit;
+  cursor:pointer;
+  transition:background .14s ease, color .14s ease;
+}
+.gen-stage-ver-btn:hover {
+  background:rgba(255,184,102,.22);
+  color:#ffb866;
+}
+.gen-stage-ver-idx {
+  padding:0 5px;
+  font-family:var(--font-label);
+  font-size:11px;
+  font-weight:700;
+  font-variant-numeric:tabular-nums;
+  user-select:none;
+}
+html[data-theme="light"] .gen-stage-version-nav {
+  background:rgba(255,253,249,.86);
+  color:#1c1917;
+  outline-color:rgba(15,23,42,.12);
+  box-shadow:0 4px 12px rgba(15,23,42,.08);
+}
+html[data-theme="light"] .gen-stage-ver-btn:hover {
+  background:rgba(180,112,30,.14);
+  color:#8a4b0e;
+}
+
+.output-preview.is-instant-compare::after {
+  content:"原图 / 上一版对比中（松开 \\\\ 返回）";
+  position:absolute;
+  top:58px;
+  left:50%;
+  transform:translateX(-50%);
+  z-index:9;
+  padding:4px 12px;
+  border-radius:999px;
+  background:rgba(10,10,10,.72);
+  backdrop-filter:blur(12px);
+  color:#ffb866;
+  font-family:var(--font-label);
+  font-size:12px;
+  font-weight:600;
+  outline:0.5px solid rgba(255,184,102,.38);
+  pointer-events:none;
+}
+html[data-theme="light"] .output-preview.is-instant-compare::after {
+  background:rgba(255,253,249,.92);
+  color:#8a4b0e;
+  outline-color:rgba(180,112,30,.36);
+  box-shadow:0 6px 18px rgba(15,23,42,.12);
+}

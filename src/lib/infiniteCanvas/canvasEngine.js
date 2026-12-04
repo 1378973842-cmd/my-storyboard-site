@@ -11033,18 +11033,24 @@ function openSelectionMenu(clientX, clientY){
     }
     refreshIcons();
 }
+function topMediaExtendOptions(){
+    const en = langIsEn();
+    return [
+        {type:'generator', label: en ? 'Continue image' : '继续生图', icon:'wand-sparkles'},
+        {type:'video', label: en ? 'Image to video' : '转视频', icon:'clapperboard'},
+        {type:'imageRepairAgent', label: en ? '4-Step Repair' : '四步精修', icon:'wand-sparkles'},
+        {type:'replicaAgent', label: en ? 'Replica' : '画面复刻', icon:'bot'},
+    ];
+}
 function linkCreateOptions(state){
     const node = nodes.find(n => n.id === state?.originId);
     if(!node) return [];
     if(state.originKind === 'out'){
-        // 从图片/图片组/提示词等拖出：可选各类生成节点
+        // 从图片/图片组/提示词等拖出：置顶四大高频下游，其余次要项下沉
         if(['image','prompt','loop','group','promptGroup','llm','imageBatch','output','frameStack'].includes(node.type)){
             return filterCanvasNodeOptions([
-                {type:'generator', label:tr('canvas.apiGenerate'), icon:'wand-sparkles'},
+                ...topMediaExtendOptions(),
                 {type:'rh', label:tr('canvas.rhGenerate'), icon:'workflow'},
-                {type:'video', label:tr('canvas.videoGenerateNode'), icon:'clapperboard'},
-                {type:'replicaAgent', label:'复刻 Agent', icon:'bot'},
-                {type:'imageRepairAgent', label:langIsEn() ? 'Repair Agent' : '修图 Agent', icon:'wand-sparkles'},
                 {type:'batchPosterAgent', label:'Batch Poster Agent', icon:'layout-grid'},
                 {type:'nineGridAgent', label:langIsEn() ? 'Nine Grid Agent' : '九宫格 Agent', icon:'grid-3x3'},
                 {type:'slotsLoopVideoAgent', label:langIsEn() ? 'Slots Loop Video Agent' : 'Slots 循环视频 Agent', icon:'repeat-2'},
@@ -11058,16 +11064,20 @@ function linkCreateOptions(state){
                 {type:'loop', label:tr('canvas.loopNode'), icon:'repeat-2'}
             ]);
         }
-        // 从生成节点拖出：自选下游（生图作参考 / Output 等），禁止默认强塞 Output
-        // 九宫格出边只允许 Output / 图片组，走 canConnect 自己的分支，不套这张生图菜单。
-        if(node.type !== 'nineGridAgent' && (CANVAS_GENERATOR_TYPES.includes(node.type) || node.type === 'videoReverse' || node.type === 'imageRepairAgent')){
+        if(node.type === 'batchPosterAgent'){
+            return filterCanvasNodeOptions(topMediaExtendOptions());
+        }
+        if(node.type === 'nineGridAgent'){
             return filterCanvasNodeOptions([
-                {type:'generator', label:tr('canvas.apiGenerate'), icon:'wand-sparkles'},
-                {type:'video', label:tr('canvas.videoGenerateNode'), icon:'clapperboard'},
+                ...topMediaExtendOptions(),
+                {type:'imageBatch', label:tr('canvas.imageBatchNode'), icon:'images'},
+            ]);
+        }
+        // 从生成节点拖出：四大高频下游置顶，不再推荐新建 Output
+        if(CANVAS_GENERATOR_TYPES.includes(node.type) || node.type === 'videoReverse' || node.type === 'imageRepairAgent' || node.type === 'replicaAgent'){
+            return filterCanvasNodeOptions([
+                ...topMediaExtendOptions(),
                 {type:'rh', label:tr('canvas.rhGenerate'), icon:'workflow'},
-                {type:'replicaAgent', label:'复刻 Agent', icon:'bot'},
-                {type:'imageRepairAgent', label:langIsEn() ? 'Repair Agent' : '修图 Agent', icon:'wand-sparkles'},
-                {type:'output', label:'Output', icon:'circle-dot'},
                 {type:'llm', label:'LLM', icon:'message-square-text'}
             ]);
         }
@@ -11111,13 +11121,7 @@ function openGeneratorNodeMenu(nodeId, clientX, clientY){
     const rect = el?.getBoundingClientRect();
     const point = screenToWorld(clientX, clientY);
     const inputOptions = linkCreateOptions({originId:nodeId, originKind:'in', point});
-    const outputOptions = filterCanvasNodeOptions([
-        ...(CANVAS_IMAGE_OUTPUT_TYPES.includes(node.type) && node.type !== 'replicaAgent' && node.type !== 'imageRepairAgent' ? [
-            {type:'generator', label:tr('canvas.apiGenerate'), icon:'wand-sparkles'},
-            {type:'video', label:tr('canvas.videoGenerateNode'), icon:'clapperboard'}
-        ] : []),
-        {type:'output', label:'Output', icon:'circle-dot'},
-    ]);
+    const outputOptions = linkCreateOptions({originId:nodeId, originKind:'out', point});
     const buttonsHtml = (options, kind) => `<div class="node-port-menu-grid">${options.map(opt => `<button class="menu-btn" data-link-create="${escapeAttr(opt.type)}" data-link-kind="${kind}" title="${escapeAttr(opt.label)}"><i data-lucide="${escapeAttr(opt.icon)}"></i><span>${escapeHtml(opt.label.replace('生成', ''))}</span></button>`).join('')}</div>`;
     linkCreateState = {originId:nodeId, originKind:'in', point};
     createMenu.classList.remove('open');
@@ -11440,6 +11444,14 @@ async function downloadOutputNodeImages(nodeId){
         softAlert(err.message || tr('canvas.outputDownloadEmpty'));
     }
 }
+function estimateLinkedNodeSize(type){
+    if(type === 'replicaAgent' || type === 'imageRepairAgent' || type === 'nineGridAgent') return { w: 560, h: 540 };
+    if(type === 'batchPosterAgent') return { w: 440, h: 500 };
+    if(type === 'video') return { w: 360, h: 320 };
+    if(type === 'generator' || type === 'msgen') return { w: 320, h: 360 };
+    if(type === 'image') return { w: 260, h: 180 };
+    return { w: 320, h: 280 };
+}
 function createLinkedNode(type){
     const state = linkCreateState;
     closeLinkCreateMenu();
@@ -11454,9 +11466,14 @@ function createLinkedNode(type){
     const videoFromImage = type === 'video'
         && state.originKind === 'out'
         && isVideoAspectSourceNode(origin);
+    const est = estimateLinkedNodeSize(type);
+    const originVisualW = Math.max(Number(origin?.w || 0), Number(origin?._layoutW || 0), 300);
+    const spawnPoint = state.originKind === 'out'
+        ? findRightSpawnPoint(origin, est.w, est.h, 48, originVisualW)
+        : state.point;
     const created = withSilentAddNode(() => createNodeByType(
         type,
-        state.point,
+        spawnPoint,
         videoFromImage ? {aspectRatio:'adaptive'} : undefined
     ));
     if(!created) return;
@@ -17683,6 +17700,7 @@ function isImageNodeFloatChromeTarget(target){
     return Boolean(target?.closest?.('.canvas-float-title, .gen-float-title, .image-edit-origin-badge, .float-title-label, .float-title-input'));
 }
 function isNodeControl(target){
+    if(target?.closest?.('[data-no-drag]')) return true;
     // 图台/轻量结果台主媒体：允许拖节点与 Alt 复制（含 video 结果）
     if(target?.closest?.('.gen-stage-hero, .gen-stage-frame, .agent-result-hero, .agent-result-frame')) return false;
     // 注意：.gen-stage / 图台主图不计入控件，单击需选中节点以唤出下方控制台
@@ -17769,6 +17787,9 @@ function renderNode(node){
         ? `<span class="node-disabled-badge" title="${escapeAttr(node.supersededBy ? `已被 ${node.supersededBy} 替代` : '已废弃')}">已废弃</span>`
         : '';
     const promptGroupHeadToggle = node.type === 'promptGroup' ? promptGroupHeadToggleHtml(node) : '';
+    const sendAgentHeadBtn = ['nineGridAgent','batchPosterAgent','imageRepairAgent','replicaAgent','prompt'].includes(node.type)
+        ? `<button type="button" class="node-head-agent-btn" data-node-send-agent="1" data-no-drag="1" title="${escapeAttr(langIsEn() ? 'Send to Agent (Alt+A)' : '发给 Agent (Alt+A)')}" aria-label="${escapeAttr(langIsEn() ? 'Send to Agent' : '发给 Agent')}"><i data-lucide="sparkles" class="w-3.5 h-3.5"></i><span>Agent</span></button>`
+        : '';
     const headIcon = NODE_TYPE_ICON[node.type] || 'zap';
     const rhLiveDot = node.type === 'rh'
         ? `<span class="rh-status-dot rh-head-dot ${(agentPendingCount(node.id) > 0 || Boolean(node.running)) ? 'is-on' : ''}" aria-hidden="true"></span>`
@@ -17785,10 +17806,20 @@ function renderNode(node){
         const deleteBtn = el.querySelector('.node-delete-btn');
         if(deleteBtn) deleteBtn.onmousedown = e => e.stopPropagation();
     } else {
-        el.innerHTML = `<div class="node-head"><span class="node-head-icon"><i data-lucide="${headIcon}" class="w-3 h-3"></i></span><span class="node-title">${displayTitle}</span>${rhLiveDot}<div style="display:flex;align-items:center;gap:8px;margin-left:auto">${promptGroupHeadToggle}${deprecatedBadge}${disabledBadge}${statusHtml}<button type="button" class="node-delete-btn text-gray-300 hover:text-red-500" aria-label="${escapeAttr(tr('common.delete'))}"><i data-lucide="x" class="w-4 h-4"></i></button></div></div>`;
+        el.innerHTML = `<div class="node-head"><span class="node-head-icon"><i data-lucide="${headIcon}" class="w-3 h-3"></i></span><span class="node-title">${displayTitle}</span>${rhLiveDot}<div style="display:flex;align-items:center;gap:8px;margin-left:auto">${promptGroupHeadToggle}${sendAgentHeadBtn}${deprecatedBadge}${disabledBadge}${statusHtml}<button type="button" class="node-delete-btn text-gray-300 hover:text-red-500" aria-label="${escapeAttr(tr('common.delete'))}"><i data-lucide="x" class="w-4 h-4"></i></button></div></div>`;
         const deleteBtn = el.querySelector('.node-delete-btn');
         if(deleteBtn){
             deleteBtn.onmousedown = e => e.stopPropagation();
+        }
+        const headAgentBtn = el.querySelector('[data-node-send-agent]');
+        if(headAgentBtn){
+            headAgentBtn.onpointerdown = e => e.stopPropagation();
+            headAgentBtn.onmousedown = e => e.stopPropagation();
+            headAgentBtn.onclick = e => {
+                e.preventDefault();
+                e.stopPropagation();
+                attachNodesToAgent([node.id]);
+            };
         }
         if(node.type === 'promptGroup'){
             const headToggle = el.querySelector('[data-pg-head-toggle]');
@@ -18348,6 +18379,7 @@ function genHistoryCardActionsHtml(url, item){
     return `<div class="gen-history-card-actions">
         <button type="button" class="gen-history-mini-btn output-fav-btn${favActive ? ' is-active' : ''}" data-action="fav" data-url="${escapeAttr(url)}" title="${escapeAttr(favTitle)}" aria-pressed="${favActive ? 'true' : 'false'}"><i data-lucide="star" class="w-3.5 h-3.5"></i></button>
         <button type="button" class="gen-history-mini-btn" data-action="download" data-url="${escapeAttr(url)}" title="${escapeAttr(langIsEn() ? 'Download' : '下载')}"><i data-lucide="download" class="w-3.5 h-3.5"></i></button>
+        <button type="button" class="gen-history-mini-btn" data-action="split-canvas" data-url="${escapeAttr(url)}" data-no-drag="1" title="${escapeAttr(langIsEn() ? 'Split to canvas' : '拆出到画布')}"><i data-lucide="external-link" class="w-3.5 h-3.5"></i></button>
         <button type="button" class="gen-history-mini-btn" data-action="zoom" data-url="${escapeAttr(url)}" title="${escapeAttr(langIsEn() ? 'Enlarge' : '放大')}"><i data-lucide="maximize-2" class="w-3.5 h-3.5"></i></button>
     </div>`;
 }
@@ -18404,6 +18436,25 @@ function bindGenHistoryMediaActions(root, node){
             e.preventDefault();
             e.stopPropagation();
             openGeneratorHistoryLightbox(node, btn.dataset.url || '');
+        };
+    });
+    root.querySelectorAll('[data-action="split-canvas"][data-url]').forEach(btn => {
+        btn.onpointerdown = e => e.stopPropagation();
+        btn.onmousedown = e => e.stopPropagation();
+        btn.onclick = e => {
+            e.preventDefault();
+            e.stopPropagation();
+            const url = btn.dataset.url || '';
+            if(!url) return;
+            const item = generatorHistoryItems(node).find(x => x.url === url) || {};
+            const cardIdx = Number(btn.closest('[data-history-index]')?.dataset?.historyIndex);
+            const title = `${node.title || (node.type === 'video' ? 'Video' : 'Image')}${Number.isFinite(cardIdx) ? ` #${cardIdx + 1}` : ''}`;
+            void spawnImageFromImageUrl(node, {
+                url,
+                title,
+                prompt: String(item.prompt || '').trim(),
+                statusText: langIsEn() ? 'Split version to canvas' : '已拆出为独立图片节点',
+            });
         };
     });
     // 节点结果缩略图：拖出复制到画布
@@ -24998,6 +25049,29 @@ function setGeneratorPrimaryByDisplaySwap(gen, displayIndex, preferredUrl=''){
     gen.primaryUrl = next[anchor] || pinUrl;
     return true;
 }
+function stepGeneratorVersion(node, delta){
+    if(!node || !isGenConsoleNode(node)) return false;
+    const urls = generatorPreviewUrls(node).map(outputUrlValue).filter(Boolean);
+    if(urls.length < 2) return false;
+    const currentUrl = genStageCollapsedDisplayUrl(node, urls);
+    let curIdx = genStageFindPreviewIndex(urls, currentUrl);
+    if(curIdx < 0) curIdx = Math.max(0, Math.min(urls.length - 1, Number(node.previewIndex ?? urls.length - 1)));
+    const nextIdx = (curIdx + delta + urls.length) % urls.length;
+    const nextUrl = urls[nextIdx];
+    if(!nextUrl) return false;
+    try { pushUndo(); } catch(_) {}
+    node.previewRoundUrls = urls.slice();
+    node.previewIndex = nextIdx;
+    node.primaryUrl = nextUrl;
+    node.primaryPinned = true;
+    node._lightboxFocusUrl = nextUrl;
+    refreshNodes([node.id]);
+    refreshDownstreamGenConsumers(node.id);
+    syncImageActionBar();
+    syncImageGenDock();
+    scheduleSave();
+    return true;
+}
 function appendGeneratorHistory(gen, outputs, meta={}){
     if(!isGenConsoleNode(gen)) return;
     const urls = (outputs || []).map(outputUrlValue).filter(Boolean);
@@ -25640,7 +25714,7 @@ function bindGenStageInteractions(root, node){
             return Boolean(stage?.classList.contains('is-busy') && !stage.classList.contains('is-grid'));
         };
         hero.ondblclick = e => {
-            if(e.target.closest('.gen-stage-video-top, .gen-stage-video-bar, .gen-stage-stack-expand, button, input')) return;
+            if(e.target.closest('.gen-stage-video-top, .gen-stage-video-bar, .gen-stage-stack-expand, .gen-stage-version-nav, button, input')) return;
             // 视频生成中：收起态禁止双击进灯箱，只留展开
             if(node?.type === 'video' && stageBusyCollapsed()) return;
             e.preventDefault();
@@ -25729,6 +25803,27 @@ function bindGenStageInteractions(root, node){
             setGenStageHistoryOpen(node, false);
         };
     }
+    const gridSendAgentBtn = root?.querySelector?.('[data-action="grid-send-agent"]');
+    if(gridSendAgentBtn){
+        gridSendAgentBtn.onpointerdown = e => e.stopPropagation();
+        gridSendAgentBtn.onmousedown = e => e.stopPropagation();
+        gridSendAgentBtn.onclick = e => {
+            e.preventDefault();
+            e.stopPropagation();
+            attachNodesToAgent([node.id]);
+        };
+    }
+    root?.querySelectorAll?.('[data-action="ver-prev"], [data-action="ver-next"]').forEach(btn => {
+        btn.onpointerdown = e => e.stopPropagation();
+        btn.onmousedown = e => e.stopPropagation();
+        btn.onclick = e => {
+            e.preventDefault();
+            e.stopPropagation();
+            applyNodeSelection(node.id, e);
+            const delta = btn.getAttribute('data-action') === 'ver-prev' ? -1 : 1;
+            stepGeneratorVersion(node, delta);
+        };
+    });
     root?.querySelectorAll?.('.gen-stage-tile[data-preview-index]').forEach(tile => {
         tile.onmousedown = e => {
             if(e.target.closest('button')) e.stopPropagation();
@@ -25788,6 +25883,19 @@ function bindGenStageInteractions(root, node){
             const idx = Number(tile?.dataset.previewIndex || 0);
             if(action === 'download'){
                 if(url) downloadUrl(url, outputDownloadName(url)).catch(err => softAlert(err.message || tr('canvas.outputDownloadEmpty')));
+                return;
+            }
+            if(action === 'split-canvas'){
+                if(url){
+                    const item = generatorHistoryItems(node).find(x => x.url === url) || {};
+                    const title = `${node.title || (node.type === 'video' ? 'Video' : 'Image')} #${idx + 1}`;
+                    void spawnImageFromImageUrl(node, {
+                        url,
+                        title,
+                        prompt: String(item.prompt || '').trim(),
+                        statusText: langIsEn() ? 'Split version to canvas' : '已拆出为独立图片节点',
+                    });
+                }
                 return;
             }
             if(action === 'set-primary'){
@@ -26127,6 +26235,7 @@ function renderGenStageTileHtml(node, url, previewIndex, primaryUrl){
         </div>`;
     }
     const downloadLabel = langIsEn() ? 'Download' : '下载';
+    const splitLabel = langIsEn() ? 'Split to canvas' : '拆出到画布';
     const primaryLabel = langIsEn() ? 'Set primary' : '设为主图';
     const favActive = isOutputUrlFavorited(url);
     const favTitle = favActive
@@ -26137,6 +26246,7 @@ function renderGenStageTileHtml(node, url, previewIndex, primaryUrl){
         <div class="gen-stage-tile-actions gen-stage-tile-actions-left">
             <button type="button" class="gen-stage-tile-btn gen-stage-tile-btn-icon${favActive ? ' is-active' : ''}" data-action="fav" data-url="${escapeAttr(url)}" title="${escapeAttr(favTitle)}" aria-pressed="${favActive ? 'true' : 'false'}"><i data-lucide="star" class="w-5 h-5"></i></button>
             <button type="button" class="gen-stage-tile-btn gen-stage-tile-btn-icon" data-action="download" data-url="${escapeAttr(url)}" title="${escapeAttr(downloadLabel)}"><i data-lucide="download" class="w-5 h-5"></i></button>
+            <button type="button" class="gen-stage-tile-btn gen-stage-tile-btn-icon" data-action="split-canvas" data-url="${escapeAttr(url)}" data-no-drag="1" title="${escapeAttr(splitLabel)}"><i data-lucide="external-link" class="w-5 h-5"></i></button>
         </div>
         <div class="gen-stage-tile-actions gen-stage-tile-actions-right">
             <button type="button" class="gen-stage-tile-btn is-accent" data-action="set-primary" data-url="${escapeAttr(url)}" title="${escapeAttr(primaryLabel)}"><span>${escapeHtml(primaryLabel)}</span></button>
@@ -26194,12 +26304,21 @@ function renderGenStageStackHtml(node, urls, primary, busyOverlay, pendingCount 
     const refPickOverlay = isGenRefPicking(node)
         ? `<div class="gen-stage-ref-pick-dim" aria-live="polite"><span class="gen-stage-ref-pick-exit">${escapeHtml(langIsEn() ? 'esc Exit' : 'esc 退出')}</span></div>`
         : '';
+    const curIdx = Math.max(0, genStageFindPreviewIndex(urls, primary));
+    const versionNavHtml = count > 1
+        ? `<div class="gen-stage-version-nav" data-no-drag="1">
+            <button type="button" class="gen-stage-ver-btn" data-action="ver-prev" data-no-drag="1" title="${escapeAttr(langIsEn() ? 'Previous version ([)' : '上一版本 ([)')}" aria-label="Previous version"><i data-lucide="chevron-left" class="w-4 h-4"></i></button>
+            <span class="gen-stage-ver-idx">${curIdx + 1}/${count}</span>
+            <button type="button" class="gen-stage-ver-btn" data-action="ver-next" data-no-drag="1" title="${escapeAttr(langIsEn() ? 'Next version (])' : '下一版本 (])')}" aria-label="Next version"><i data-lucide="chevron-right" class="w-4 h-4"></i></button>
+        </div>`
+        : '';
     return `<div class="gen-stage has-images is-stack${busyClass}${refPickClass}" style="--stack-peeks:${peekN}">
         <div class="gen-stage-frame is-stack">
             <div class="gen-stage-stack">
                 ${peekHtml}
                 <div class="gen-stage-stack-hero" data-preview-url="${escapeAttr(primary)}" role="img" style="--gen-tile-ar:${ar}">
                     ${genStageHeroMediaHtml(node, primary)}
+                    ${versionNavHtml}
                     <button type="button" class="gen-stage-stack-expand" data-action="expand-grid" title="${escapeAttr(expandTitle)}">
                         <i data-lucide="maximize-2" class="w-6 h-6"></i>
                         <span>${escapeHtml(badgeText)}</span>
@@ -26285,10 +26404,15 @@ function renderGenStageHtml(node){
             .join('');
         const total = Math.max(1, slots.length + (orphanPending ? pendings.filter(p => !slottedPending.has(String(p.id))).length : 0));
         const cols = genStageGridCols(total, node);
+        const gridTopBar = `<div class="gen-stage-grid-topbar" data-no-drag="1">
+            <button type="button" class="gen-stage-grid-agent-btn" data-action="grid-send-agent" data-no-drag="1" title="${escapeAttr(langIsEn() ? 'Send to Agent (Alt+A)' : '发给 Agent (Alt+A)')}">
+                <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>
+                <span>${escapeHtml(langIsEn() ? 'Send to Agent' : '发给 Agent')}</span>
+            </button>
+        </div>`;
         // 不再挂「收起」胶囊：点画布空白 / 设为主图即可回叠卡，避免盖住图左上角说明
         return `<div class="gen-stage has-images history-open is-grid ${isBusy ? 'is-busy' : ''}${isGenBatchPicking(node) ? ' is-batch-picking' : ''}${refPickClass}">
-            <div class="gen-stage-frame is-grid" style="--gen-grid-cols:${cols}">
-                <div class="gen-stage-grid" role="listbox">${tiles}${orphanPending}</div>
+            <div class="gen-stage-frame is-grid" style="--gen-grid-cols:${cols}">${gridTopBar}<div class="gen-stage-grid" role="listbox">${tiles}${orphanPending}</div>
                 ${refPickOverlay}
             </div>
         </div>`;
@@ -41827,6 +41951,7 @@ function outputLightboxItems(out=null){
         .flatMap(log => (log.outputs || []).map(url => normalize(url, null)).filter(Boolean));
 }
 function navigateOutputLightbox(direction){
+    endOutputInstantCompare();
     if(!outputLightbox.classList.contains('open') || !currentOutputLightboxUrl) return false;
     const out = currentOutputLightboxOutId ? nodes.find(n => n.id === currentOutputLightboxOutId) : null;
     const items = outputLightboxItems(out);
@@ -42054,6 +42179,46 @@ function setOutputCompareMode(active){
         hideOutputCompareRefPicker();
     }
     syncOutputCompareBtn(active);
+}
+let outputInstantCompareActive = false;
+let outputInstantCompareSavedSrc = '';
+let outputInstantCompareWasCompareMode = false;
+function beginOutputInstantCompare(){
+    if(outputInstantCompareActive) return false;
+    if(!outputLightbox?.classList.contains('open') || !currentOutputLightboxUrl) return false;
+    if(isVideoUrl(currentOutputLightboxUrl)) return false;
+    refreshOutputCompareDom();
+    if(!currentOutputCompareUrl) primeOutputCompareRefs();
+    if(!currentOutputCompareUrl || sameImageAsset(currentOutputCompareUrl, currentOutputLightboxUrl)) return false;
+    outputInstantCompareActive = true;
+    outputInstantCompareWasCompareMode = Boolean(outputPreview?.classList.contains('compare-mode'));
+    outputInstantCompareSavedSrc = outputLightboxImg?.getAttribute('src') || currentOutputLightboxUrl;
+    if(outputInstantCompareWasCompareMode) outputPreview?.classList.remove('compare-mode');
+    outputPreview?.classList.add('is-instant-compare');
+    const instantUrl = currentOutputCompareUrl;
+    const warmSrc = outputCompareOriginal?.currentSrc || outputCompareOriginal?.getAttribute('src') || '';
+    if(outputLightboxImg){
+        outputLightboxImg.src = warmSrc || (String(instantUrl).startsWith('blob:') ? instantUrl : canvasThumbUrl(instantUrl));
+        void resolveDisplayMediaUrl(instantUrl).then(full => {
+            if(!outputInstantCompareActive || currentOutputCompareUrl !== instantUrl || !outputLightboxImg) return;
+            if(full && outputLightboxImg.src !== full) outputLightboxImg.src = full;
+        });
+    }
+    return true;
+}
+function endOutputInstantCompare(){
+    if(!outputInstantCompareActive) return;
+    outputInstantCompareActive = false;
+    outputPreview?.classList.remove('is-instant-compare');
+    if(outputLightboxImg && outputInstantCompareSavedSrc){
+        outputLightboxImg.src = outputInstantCompareSavedSrc;
+    }
+    if(outputInstantCompareWasCompareMode && outputPreview){
+        outputPreview.classList.add('compare-mode');
+        layoutOutputCompareImages();
+    }
+    outputInstantCompareSavedSrc = '';
+    outputInstantCompareWasCompareMode = false;
 }
 /** 对比以结果图 contain 框为准铺原图；原图用裁切窗口而不是 clip-path，避免左边透出结果图 */
 function layoutOutputCompareImages(){
@@ -42568,6 +42733,7 @@ function openOutputLightbox(url, out, compareUrl, galleryUrls){
     refreshIcons();
 }
 function closeOutputLightbox(){
+    endOutputInstantCompare();
     outputLightbox.classList.remove('open');
     syncOutputLightboxPortal(false);
     setOutputCompareMode(false);
@@ -43435,13 +43601,48 @@ function organizeSelectedNodes(){
     pushUndo();
     const idSet = new Set(layoutNodes.map(n => n.id));
     const internalEdges = connections.filter(c => idSet.has(c.from) && idSet.has(c.to));
-    const components = findConnectedComponents([...idSet], internalEdges);
-    let offsetX = Math.min(...layoutNodes.map(n => Number(n.x || 0)));
+    const startX = Math.min(...layoutNodes.map(n => Number(n.x || 0)));
     const startY = Math.min(...layoutNodes.map(n => Number(n.y || 0)));
-    components.forEach(component => {
-        const width = layoutFlowComponent(component, offsetX, startY, internalEdges);
-        offsetX += width + 96;
-    });
+    if(!internalEdges.length){
+        const sorted = layoutNodes.slice().sort((a, b) => {
+            const ay = Number(a.y || 0);
+            const by = Number(b.y || 0);
+            if(Math.abs(ay - by) > 48) return ay - by;
+            return Number(a.x || 0) - Number(b.x || 0);
+        });
+        const cols = Math.min(4, Math.ceil(Math.sqrt(sorted.length)));
+        const GAP_X = 32;
+        const GAP_Y = 32;
+        const rows = [];
+        for(let i = 0; i < sorted.length; i += cols){
+            rows.push(sorted.slice(i, i + cols));
+        }
+        const colWidths = Array(cols).fill(0);
+        rows.forEach(row => {
+            row.forEach((n, c) => {
+                colWidths[c] = Math.max(colWidths[c], nodeRect(n).w);
+            });
+        });
+        let curY = startY;
+        rows.forEach(row => {
+            let curX = startX;
+            let rowH = 0;
+            row.forEach((n, c) => {
+                const r = nodeRect(n);
+                moveNodeWithChildren(n, curX, curY);
+                curX += colWidths[c] + GAP_X;
+                rowH = Math.max(rowH, r.h);
+            });
+            curY += rowH + GAP_Y;
+        });
+    } else {
+        const components = findConnectedComponents([...idSet], internalEdges);
+        let offsetX = startX;
+        components.forEach(component => {
+            const width = layoutFlowComponent(component, offsetX, startY, internalEdges);
+            offsetX += width + 96;
+        });
+    }
     updateGroupMembership(layoutNodes);
     render();
     requestAnimationFrame(() => {
@@ -43778,6 +43979,27 @@ function collectSelectedMediaItems(){
         if(n.type === 'imageBatch'){
             imageBatchAllChildImages(n).forEach(img => push(img.url, img.name));
         }
+        if(n.type === 'nineGridAgent'){
+            const crops = Array.isArray(n.croppedUrls) ? n.croppedUrls.filter(Boolean) : [];
+            if(crops.length){
+                crops.forEach((url, idx) => push(url, `${n.title || 'nine-grid'}-${String(idx + 1).padStart(2, '0')}`));
+            } else if(n.gridUrl){
+                push(n.gridUrl, n.title || 'nine-grid');
+            }
+        }
+        if(n.type === 'batchPosterAgent' && Array.isArray(n.lastBatchSlots)){
+            n.lastBatchSlots.forEach((slot, idx) => {
+                if(String(slot?.status || '') === 'succeeded' && slot?.url){
+                    push(slot.url, slot.title || `${n.title || 'poster'}-${String(idx + 1).padStart(2, '0')}`);
+                }
+            });
+        }
+        if((n.type === 'imageRepairAgent' || n.type === 'replicaAgent') && Array.isArray(n.generatedOutputs)){
+            n.generatedOutputs.forEach((item, idx) => {
+                const url = outputUrlValue(item);
+                if(url) push(url, `${n.title || n.type}-${String(idx + 1).padStart(2, '0')}`);
+            });
+        }
     });
     return out;
 }
@@ -43959,19 +44181,26 @@ function remountSelectionActionBar(){
     host.onclick = e => e.stopPropagation();
     host.innerHTML = `
         <div class="image-action-bar selection-action-bar" role="toolbar" aria-label="${escapeAttr(en ? 'Selection actions' : '多选操作')}">
-            <button type="button" class="image-action-bar-btn is-labeled" data-action="group" title="${escapeAttr(en ? 'Group' : '打组')}">
+            <button type="button" class="image-action-bar-btn is-labeled" data-action="group" data-no-drag="1" title="${escapeAttr(en ? 'Group' : '打组')}">
                 <i data-lucide="group"></i><span>${escapeHtml(en ? 'Group' : '打组')}</span>
             </button>
-            <button type="button" class="image-action-bar-btn is-labeled is-agent" data-action="send-agent" title="${escapeAttr(en ? 'Send to Agent' : '发给 Agent')}">
+            <button type="button" class="image-action-bar-btn is-labeled" data-action="organize" data-no-drag="1" title="${escapeAttr(en ? 'Tidy grid (Ctrl+L)' : '网格整理 (Ctrl+L)')}">
+                <i data-lucide="layout-grid"></i><span>${escapeHtml(en ? 'Tidy grid' : '网格整理')}</span>
+            </button>
+            <button type="button" class="image-action-bar-btn is-labeled is-agent" data-action="send-agent" data-no-drag="1" title="${escapeAttr(en ? 'Send to Agent' : '发给 Agent')}">
                 <i data-lucide="sparkles"></i><span>${escapeHtml(en ? 'Send to Agent' : '发给 Agent')}</span>
             </button>
             <span class="image-action-bar-sep" aria-hidden="true"></span>
-            <button type="button" class="image-action-bar-btn" data-action="save-library" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}" aria-label="save-library"><i data-lucide="folder-plus"></i></button>
-            <button type="button" class="image-action-bar-btn" data-action="download" title="${escapeAttr(en ? 'Batch download' : '批量下载')}" aria-label="download"><i data-lucide="download"></i></button>
+            <button type="button" class="image-action-bar-btn" data-action="save-library" data-no-drag="1" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}" aria-label="save-library"><i data-lucide="folder-plus"></i></button>
+            <button type="button" class="image-action-bar-btn" data-action="download" data-no-drag="1" title="${escapeAttr(en ? 'Batch download' : '批量下载')}" aria-label="download"><i data-lucide="download"></i></button>
         </div>`;
     host.querySelector('[data-action="group"]')?.addEventListener('click', e => {
         e.stopPropagation();
         groupSelectedFromToolbar(e.currentTarget);
+    });
+    host.querySelector('[data-action="organize"]')?.addEventListener('click', e => {
+        e.stopPropagation();
+        organizeSelectedNodes();
     });
     host.querySelector('[data-action="send-agent"]')?.addEventListener('click', e => {
         e.stopPropagation();
@@ -47464,6 +47693,11 @@ on(window, 'keydown', e => {
         return;
     }
     if(e.key === 'Escape' && isImageEditOpen()) { closeImageEditor(); return; }
+    if(outputLightbox?.classList.contains('open') && (e.code === 'Backslash' || e.key === '\\') && !isEditableTarget(document.activeElement)){
+        e.preventDefault();
+        if(!e.repeat) beginOutputInstantCompare();
+        return;
+    }
     if(outputLightbox?.classList.contains('open') && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')){
         if(navigateOutputLightbox(e.key === 'ArrowRight' ? 1 : -1)){
             e.preventDefault();
@@ -47480,8 +47714,25 @@ on(window, 'keydown', e => {
     }
     if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'g') {
         e.preventDefault();
-        if(selected.size >= 2) groupSelectedFromToolbar();
-        else groupSelectedImages();
+        if(selected.size >= 2){
+            const selectedNodes = [...selected].map(id => nodes.find(n => n.id === id)).filter(Boolean);
+            const pureImages = selectedNodes.length >= 2
+                && selectedNodes.every(n => n.type === 'image' && mediaKindForNode(n) === 'image');
+            if(pureImages && selectionImagesForBatch().length >= 2){
+                createImageBatchFromSelection();
+            } else {
+                groupSelectedFromToolbar();
+            }
+        } else {
+            groupSelectedImages();
+        }
+    }
+    if(e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.code === 'KeyA' || e.key.toLowerCase() === 'a')) {
+        if(isEditableTarget(document.activeElement) || outputLightbox?.classList.contains('open')) return;
+        if(!selected.size) return;
+        e.preventDefault();
+        attachNodesToAgent([...selected]);
+        return;
     }
     if((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'a') {
         if(isEditableTarget(document.activeElement)) return;
@@ -47504,6 +47755,20 @@ on(window, 'keydown', e => {
         if(isEditableTarget(document.activeElement)) return;
         e.preventDefault();
         resetCanvasViewportZoom();
+    }
+    if(!e.ctrlKey && !e.metaKey && !e.altKey
+        && (e.code === 'BracketLeft' || e.code === 'BracketRight' || e.key === '[' || e.key === ']')
+        && selected.size === 1 && !isEditableTarget(document.activeElement)
+        && !outputLightbox?.classList.contains('open')) {
+        const onlyId = [...selected][0];
+        const onlyNode = nodes.find(n => n.id === onlyId);
+        if(onlyNode && (onlyNode.type === 'generator' || onlyNode.type === 'video' || onlyNode.type === 'msgen')){
+            const delta = (e.code === 'BracketLeft' || e.key === '[') ? -1 : 1;
+            if(stepGeneratorVersion(onlyNode, delta)){
+                e.preventDefault();
+                return;
+            }
+        }
     }
     if(!e.ctrlKey && !e.metaKey && !e.altKey && ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)
         && selected.size && !isEditableTarget(document.activeElement)
@@ -47612,6 +47877,7 @@ on(window, 'keydown', e => {
     }
 });
 on(window, 'keyup', e => {
+    if(e.code === 'Backslash' || e.key === '\\') endOutputInstantCompare();
     if(e.key === 'Alt'){
         altModifierArmed = false;
         withCanvasRootClass(list => list.remove('canvas-alt-modifier'));
@@ -47622,6 +47888,7 @@ on(window, 'keyup', e => {
     if(e.key === 'Shift') setKnifeMode(false);
 });
 on(window, 'blur', () => {
+    endOutputInstantCompare();
     setSpacePanArmed(false);
     altModifierArmed = false;
     withCanvasRootClass(list => list.remove('canvas-alt-modifier'));
