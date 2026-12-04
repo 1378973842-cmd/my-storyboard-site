@@ -17681,8 +17681,8 @@ html[data-theme="light"] .output-preview.is-instant-compare::after {
 
 /* ── Workspace (#canvasGate) light mode: clean neutral #f7f7f9 + pure white cards ── */
 html[data-theme="light"] .infinite-canvas-root .canvas-gate {
-  background:#f7f7f9;
-  background-image:none;
+  background:#f7f7f9 !important;
+  background-image:none !important;
   color:#18181b;
 }
 html[data-theme="light"] .infinite-canvas-root .gate-title {
@@ -17709,16 +17709,16 @@ html[data-theme="light"] .infinite-canvas-root .gate-back-link:hover {
   color:#18181b;
 }
 html[data-theme="light"] .infinite-canvas-root .gate-scope-tab {
-  color:#71717a;
+  color:#71717a !important;
 }
 html[data-theme="light"] .infinite-canvas-root .gate-scope-tab:hover:not(:disabled) {
-  color:#3f3f46;
+  color:#3f3f46 !important;
 }
 html[data-theme="light"] .infinite-canvas-root .gate-scope-tab.is-active {
-  color:#18181b;
+  color:#18181b !important;
 }
 html[data-theme="light"] .infinite-canvas-root .gate-scope-tab.is-active::after {
-  background:#18181b;
+  background:#18181b !important;
 }
 html[data-theme="light"] .infinite-canvas-root .gate-toolbar-search,
 html[data-theme="light"] .infinite-canvas-root .gate-toolbar-filter,

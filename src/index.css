@@ -3840,6 +3840,23 @@ html[data-theme="dark"] [data-cover-page][data-studio-page].studio-page-shell {
   background: transparent !important;
 }
 
+html[data-theme="light"] .studio-shell-canvas[data-shell-active='1']:has(.shell.no-canvas) {
+  background-color: #f7f7f9;
+}
+
+html[data-theme="light"] [data-cover-page].canvas-page:has(.shell.no-canvas) {
+  background-color: #f7f7f9;
+  color: #18181b;
+  --studio-page-bg-image: none;
+}
+
+html[data-theme="light"] [data-cover-page].canvas-page .infinite-canvas-root .canvas-gate,
+html[data-theme="light"] [data-cover-page].canvas-page:has(.shell.no-canvas) .infinite-canvas-root .canvas-gate {
+  background: #f7f7f9 !important;
+  background-image: none !important;
+  color: #18181b;
+}
+
 [data-cover-page].canvas-page:has(.shell.no-canvas) .infinite-canvas-root .gate-panel {
   margin-top: 0;
   margin-inline: auto;
