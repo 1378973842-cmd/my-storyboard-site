@@ -4422,6 +4422,17 @@ html[data-theme="light"] .studio-user-menu-input {
 html[data-theme="light"] .studio-user-menu-input::placeholder {
   color: rgba(28, 25, 23, 0.42) !important;
 }
+html[data-theme="light"] .studio-user-menu-appearance-opt {
+  color: rgba(28, 25, 23, 0.78) !important;
+}
+html[data-theme="light"] .studio-user-menu-appearance-opt:hover {
+  background: rgba(28, 25, 23, 0.05) !important;
+  color: #1c1917 !important;
+}
+html[data-theme="light"] .studio-user-menu-appearance-opt.is-active {
+  background: rgba(180, 112, 30, 0.14) !important;
+  color: #9a5612 !important;
+}
 
 @media print {
   @page {

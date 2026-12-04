@@ -3,12 +3,18 @@ import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Camera,
+  Check,
+  ChevronRight,
   Images,
   LogOut,
   Megaphone,
+  Monitor,
+  Moon,
   Plus,
   Receipt,
   Settings,
+  Sun,
+  SunMoon,
   UserRound,
   Users,
   Workflow,
@@ -17,11 +23,23 @@ import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
 import type { AuthUser } from '../stores/authStore';
 import { useAuthStore } from '../stores/authStore';
+import { useStore } from '../store/useStore';
+import type { UiThemePreference } from '../types';
 import { logoutSession } from '../lib/authSession';
 import { updateProfile, uploadAvatar } from '../lib/profileApi';
 import { fetchAppVersionInfo } from '../lib/appVersion';
 import { BillingStatsDialog } from './BillingStatsDialog';
 const spring = { type: 'spring' as const, stiffness: 300, damping: 30 };
+
+const APPEARANCE_OPTIONS: ReadonlyArray<{
+  id: UiThemePreference;
+  label: string;
+  icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+}> = [
+  { id: 'system', label: '跟随系统', icon: Monitor },
+  { id: 'light', label: '亮色', icon: Sun },
+  { id: 'dark', label: '暗色', icon: Moon },
+];
 
 function avatarInitials(user: AuthUser): string {
   const name = String(user.display_name || user.email || '?').trim();
@@ -88,7 +106,10 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
   onAdminPlatformErrors,
 }) => {
   const setUser = useAuthStore((s) => s.setUser);
+  const uiThemePreference = useStore((s) => s.uiThemePreference);
+  const setUiThemePreference = useStore((s) => s.setUiThemePreference);
   const [open, setOpen] = useState(false);
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [billingOpen, setBillingOpen] = useState(false);
   const [profileEdit, setProfileEdit] = useState(false);
   const [draftName, setDraftName] = useState(user.display_name);
@@ -140,6 +161,7 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
   useEffect(() => {
     if (!open) {
       setProfileEdit(false);
+      setAppearanceOpen(false);
       setProfileError('');
     }
   }, [open]);
@@ -411,6 +433,69 @@ export const StudioUserMenu: React.FC<StudioUserMenuProps> = ({
                         setBillingOpen(true);
                       }}
                     />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      aria-expanded={appearanceOpen}
+                      onClick={() => setAppearanceOpen((v) => !v)}
+                      className="studio-user-menu-row flex w-full items-center gap-3 px-4 py-[11px] text-left text-[13px] text-white transition-colors hover:bg-white/[0.04]"
+                    >
+                      <SunMoon className="studio-user-menu-row-icon h-[18px] w-[18px] shrink-0 text-white/85" strokeWidth={1.6} aria-hidden />
+                      <span className="flex-1">外观</span>
+                      <span className="studio-user-menu-muted text-[11px] text-[#e5e2e1]/45">
+                        {APPEARANCE_OPTIONS.find((opt) => opt.id === uiThemePreference)?.label ?? '暗色'}
+                      </span>
+                      <ChevronRight
+                        className={cn(
+                          'studio-user-menu-muted h-3.5 w-3.5 shrink-0 text-[#e5e2e1]/45 transition-transform duration-200',
+                          appearanceOpen && 'rotate-90',
+                        )}
+                        strokeWidth={1.75}
+                        aria-hidden
+                      />
+                    </button>
+                    <AnimatePresence initial={false}>
+                      {appearanceOpen ? (
+                        <motion.div
+                          key="appearance-picker"
+                          initial={{ opacity: 0, height: 0 }}
+                          animate={{ opacity: 1, height: 'auto' }}
+                          exit={{ opacity: 0, height: 0 }}
+                          transition={spring}
+                          className="overflow-hidden"
+                        >
+                          <div
+                            className="studio-user-menu-card mx-3 mb-1.5 space-y-0.5 rounded-xl bg-[#242424] p-1.5"
+                            role="radiogroup"
+                            aria-label="外观模式"
+                          >
+                            {APPEARANCE_OPTIONS.map((opt) => {
+                              const Icon = opt.icon;
+                              const active = uiThemePreference === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  role="menuitemradio"
+                                  aria-checked={active}
+                                  onClick={() => setUiThemePreference(opt.id)}
+                                  className={cn(
+                                    'studio-user-menu-appearance-opt flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] transition-colors',
+                                    active
+                                      ? 'is-active bg-[#ffb866]/12 font-medium text-[#ffb866]'
+                                      : 'text-[#e5e2e1]/80 hover:bg-white/[0.05] hover:text-white',
+                                  )}
+                                >
+                                  <Icon className="h-4 w-4 shrink-0" strokeWidth={1.65} aria-hidden />
+                                  <span className="flex-1">{opt.label}</span>
+                                  {active ? <Check className="h-3.5 w-3.5 shrink-0" strokeWidth={2.2} aria-hidden /> : null}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </motion.div>
+                      ) : null}
+                    </AnimatePresence>
                     {isAdmin ? (
                       <>
                         {onAdminPlatformErrors ? (

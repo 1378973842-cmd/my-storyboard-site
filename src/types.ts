@@ -66,6 +66,8 @@ export type RunningHubG2AspectRatio =
 
 /** 日间：高对比、浅色底；夜间：深色底、降低刺眼 */
 export type UiTheme = 'light' | 'dark';
+export type UiThemePreference = 'system' | 'light' | 'dark';
+export const UI_THEME_STORAGE_KEY = 'dreamgrid_ui_theme';
 export type SystemNotice = {
   id: string;
   message: string;
@@ -90,7 +92,9 @@ export interface AppState {
   data: GenerationResponse | null;
   references: ReferenceImage[];
   selectedShotNumber: string | null;
+  uiThemePreference: UiThemePreference;
   uiTheme: UiTheme;
+  setUiThemePreference: (pref: UiThemePreference) => void;
   imageEditor: {
     isOpen: boolean;
     target:
@@ -152,7 +156,28 @@ export interface SceneDataCharacter {
   posePreset?: string;
 }
 
-/** 站点固定暗色电影感；不再提供日/夜切换 */
-export function readStoredUiTheme(): UiTheme {
+export function readStoredUiThemePreference(): UiThemePreference {
+  try {
+    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(UI_THEME_STORAGE_KEY) : null;
+    if (saved === 'system' || saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    /* ignore */
+  }
   return 'dark';
+}
+
+export function resolveUiTheme(preference: UiThemePreference): UiTheme {
+  if (preference === 'light' || preference === 'dark') return preference;
+  try {
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    }
+  } catch {
+    /* ignore */
+  }
+  return 'dark';
+}
+
+export function readStoredUiTheme(): UiTheme {
+  return resolveUiTheme(readStoredUiThemePreference());
 }

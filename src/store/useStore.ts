@@ -1,5 +1,43 @@
 import { create } from 'zustand';
-import { AppState, readStoredUiTheme } from '../types';
+import {
+  AppState,
+  readStoredUiThemePreference,
+  resolveUiTheme,
+  UI_THEME_STORAGE_KEY,
+  type UiTheme,
+  type UiThemePreference,
+} from '../types';
+
+function applyRootUiTheme(resolved: UiTheme) {
+  if (typeof document !== 'undefined') {
+    document.documentElement.setAttribute('data-theme', resolved);
+  }
+}
+
+function syncCanvasThemeWithSite(resolved: UiTheme) {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem('canvas_theme', resolved);
+  } catch {
+    /* ignore */
+  }
+  if (typeof document !== 'undefined') {
+    document.body.dataset.canvasTheme = resolved;
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('canvas-theme-change', { detail: { mode: resolved } }));
+  }
+  void import('../lib/infiniteCanvas/canvasEngine.js')
+    .then((mod) => {
+      mod.setCanvasThemeMode?.(resolved);
+    })
+    .catch(() => {
+      /* ignore */
+    });
+}
+
+const initialThemePreference: UiThemePreference = readStoredUiThemePreference();
+const initialResolvedTheme: UiTheme = resolveUiTheme(initialThemePreference);
+applyRootUiTheme(initialResolvedTheme);
 
 function defaultShotNumber(index: number): string {
   return `镜头 ${String(index + 1).padStart(2, '0')}`;
@@ -17,7 +55,19 @@ export const useStore = create<AppState>()((set, get) => ({
   data: null,
   references: [],
   selectedShotNumber: null,
-  uiTheme: readStoredUiTheme(),
+  uiThemePreference: initialThemePreference,
+  uiTheme: initialResolvedTheme,
+  setUiThemePreference: (pref) => {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(UI_THEME_STORAGE_KEY, pref);
+    } catch {
+      /* ignore */
+    }
+    const resolved = resolveUiTheme(pref);
+    applyRootUiTheme(resolved);
+    syncCanvasThemeWithSite(resolved);
+    set({ uiThemePreference: pref, uiTheme: resolved });
+  },
   imageEditor: { isOpen: false, target: null },
   notices: [],
 
@@ -202,6 +252,22 @@ export const useStore = create<AppState>()((set, get) => ({
       data: null,
       references: [],
       uiTheme: state.uiTheme,
+      uiThemePreference: state.uiThemePreference,
       imageEditor: { isOpen: false, target: null },
     })),
 }));
+
+if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+  const mq = window.matchMedia('(prefers-color-scheme: dark)');
+  const w = window as unknown as { __dreamgridThemeMqCleanup?: () => void };
+  w.__dreamgridThemeMqCleanup?.();
+  const onSystemThemeChange = () => {
+    if (useStore.getState().uiThemePreference !== 'system') return;
+    const resolved = resolveUiTheme('system');
+    applyRootUiTheme(resolved);
+    syncCanvasThemeWithSite(resolved);
+    useStore.setState({ uiTheme: resolved });
+  };
+  mq.addEventListener?.('change', onSystemThemeChange);
+  w.__dreamgridThemeMqCleanup = () => mq.removeEventListener?.('change', onSystemThemeChange);
+}
