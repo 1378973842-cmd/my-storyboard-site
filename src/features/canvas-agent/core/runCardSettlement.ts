@@ -23,6 +23,9 @@ export function settleRunCardAnswer(answer: AskAnswer, live: boolean): RunCardSe
   if (answer.mode !== 'approve_run_node') {
     return { answer, discard: false, send: true, expired: false };
   }
+  if (answer.skipped === true) {
+    return { answer, discard: false, send: true, expired: false };
+  }
   if (answer.selected[0] === '批准') {
     if (live) return { answer, discard: false, send: true, expired: false };
     return {

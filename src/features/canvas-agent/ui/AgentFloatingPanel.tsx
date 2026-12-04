@@ -111,7 +111,7 @@ import type { AskAnswer, AskCard } from '../core/askCard';
 import { runScopeDigest, runScopeMatches, actionsReleasedForApproval, type RunScope } from '../core/runApproval';
 import { settleRunCardAnswer } from '../core/runCardSettlement';
 import { AGENT_MODEL_OPTIONS, readStoredAgentModel, writeStoredAgentModel, type AgentModelId } from '../core/agentModelOptions';
-import { HOME_AGENT_LAUNCH_EVENT, consumePendingHomeAgentLaunch, type HomeAgentLaunchPayload, type HomeAgentScriptMention } from '../core/homeAgentHandoff';
+import { HOME_AGENT_LAUNCH_EVENT, clearPendingHomeAgentLaunch, consumePendingHomeAgentLaunch, type HomeAgentLaunchPayload, type HomeAgentScriptMention } from '../core/homeAgentHandoff';
 import './canvas-agent.css';
 
 const spring = { type: 'spring' as const, stiffness: 300, damping: 30 };
@@ -560,11 +560,33 @@ function beginAgentImageDrag(event: ReactDragEvent<HTMLImageElement>, url: strin
   event.dataTransfer.effectAllowed = 'copy';
 }
 
-function UserMessageBody({ content, skillLabel, onLocateNode }: { content: string; skillLabel?: string; onLocateNode?: (nodeId: string) => void }) {
-  const snapshot = getCanvasSnapshot();
-  const nodes = new Map(snapshot.nodes.map((node) => [node.id, node]));
+function revokeAttachmentUrls(items: ReadonlyArray<{ url: string }>): void {
+  for (const item of items) {
+    if (typeof item.url === 'string' && item.url.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(item.url);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function UserMessageBody({
+  content,
+  skillLabel,
+  onLocateNode,
+  snapshot,
+}: {
+  content: string;
+  skillLabel?: string;
+  onLocateNode?: (nodeId: string) => void;
+  snapshot?: ReturnType<typeof getCanvasSnapshot>;
+}) {
+  const snap = snapshot ?? getCanvasSnapshot();
+  const nodes = new Map(snap.nodes.map((node) => [node.id, node]));
   const models = new Map(
-    mentionModelCandidates(snapshot.availableModels).map((item) => [item.id, item.label]),
+    mentionModelCandidates(snap.availableModels).map((item) => [item.id, item.label]),
   );
   const pieces = historyPieces(content);
   const nodePieces = pieces.filter((piece) => piece.type === 'node');
@@ -684,7 +706,10 @@ export function AgentFloatingPanel({
   const playbookIdRef = useRef('');
   const sessionPlaybookRef = useRef('');
   const appliedSkillRef = useRef('');
-  const runApprovalRef = useRef<string[] | null>(null);
+  const sessionEpochRef = useRef(0);
+  const activeStreamIdRef = useRef(0);
+  const checkedWakeupConversationRef = useRef('');
+  const pendingFeedbackIdRef = useRef('');
   /** 服务端作业 id：这一轮 Agent 任务的账本，不随页面刷新消失。 */
   const jobIdRef = useRef('');
   const proposalJobRef = useRef<Map<string, string>>(new Map());
@@ -832,15 +857,22 @@ export function AgentFloatingPanel({
   const startedAt = useRef(0);
   const modeRef = useRef(mode);
   const approvalModeRef = useRef(approvalMode);
+  const messagesRef = useRef<ChatTurn[]>([]);
+  const askAnswersRef = useRef<Record<string, AskAnswer>>({});
+  const attachmentsRef = useRef<Array<{ id: string; name: string; url: string; media: 'image' | 'video' }>>([]);
   const loadedCanvasIdRef = useRef('');
   const visible = useCanvasEditorVisible(active);
   modeRef.current = mode;
   approvalModeRef.current = approvalMode;
+  messagesRef.current = messages;
+  askAnswersRef.current = askAnswers;
+  attachmentsRef.current = attachments;
 
   useLayoutEffect(() => {
     if (!active) {
       setPortalRoot(null);
       setOpen(false);
+      clearPendingHomeAgentLaunch();
       return;
     }
     // 根节点可能晚于这一帧才挂上。只排一次 rAF 会在 current 仍为空时停住，浮窗再也出不来。
@@ -882,7 +914,12 @@ export function AgentFloatingPanel({
 
   useEffect(
     () => () => {
+      activeStreamIdRef.current += 1;
       abortRef.current?.abort();
+      abortRef.current = null;
+      revokeAttachmentUrls(attachmentsRef.current);
+      closeMentionPreviews();
+      clearPendingHomeAgentLaunch();
     },
     [],
   );
@@ -965,17 +1002,32 @@ export function AgentFloatingPanel({
   }, [floating, floatingHeight, floatingPosition, portalRoot]);
 
   const clearConversationView = useCallback(() => {
+    sessionEpochRef.current += 1;
+    activeStreamIdRef.current += 1;
     abortRef.current?.abort();
+    abortRef.current = null;
     conversationIdRef.current = '';
     hydratedConversationRef.current = '';
+    checkedWakeupConversationRef.current = '';
+    pendingFeedbackIdRef.current = '';
+    jobIdRef.current = '';
+    proposalJobRef.current.clear();
     citedNodesRef.current = [];
     effectedRef.current = [];
     sessionPlaybookRef.current = '';
     askHistoryRef.current = [];
     askedRef.current = new Set();
     manualRunSettledRef.current.clear();
+    autoWatchRef.current.clear();
+    anchorWatchRef.current = false;
+    anchorWatchBaselineRef.current.clear();
+    autoWakeupRef.current = false;
+    pendingWakeupRef.current.clear();
+    wokenBatchSignaturesRef.current.clear();
     runScopeRef.current.clear();
     lastIdMapRef.current = {};
+    revokeAttachmentUrls(attachmentsRef.current);
+    setAttachments([]);
     setAskAnswers({});
     setConversationId('');
     setContextUsage(null);
@@ -986,6 +1038,11 @@ export function AgentFloatingPanel({
     setToolLogs([]);
     setError('');
     setNotice('');
+    setActiveJob(null);
+    setJobNoticeHidden(false);
+    setImpactChoice(null);
+    setLocalRunCards({});
+    setRollbackConfirmId('');
     setStreaming(false);
     setRenaming(false);
     setMenu('');
@@ -993,11 +1050,27 @@ export function AgentFloatingPanel({
     appliedSkillRef.current = '';
     setPlaybookId('');
     if (composerRef.current) ensureSkillChip(composerRef.current, null);
-  }, []);
+  }, [replaceProposals]);
 
   const showConversation = useCallback(async (id: string) => {
+    const epoch = ++sessionEpochRef.current;
+    activeStreamIdRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setStreaming(false);
     hydratedConversationRef.current = '';
+    checkedWakeupConversationRef.current = '';
+    pendingFeedbackIdRef.current = '';
+    autoWatchRef.current.clear();
+    anchorWatchRef.current = false;
+    anchorWatchBaselineRef.current.clear();
+    autoWakeupRef.current = false;
+    setImpactChoice(null);
+    setLocalRunCards({});
+    setRollbackConfirmId('');
+    setActiveJob(null);
     const data = await loadAgentConversation(id);
+    if (sessionEpochRef.current !== epoch) return;
     runScopeRef.current.clear();
     lastIdMapRef.current = {};
     const liveNodes = getCanvasSnapshot().nodes;
@@ -1177,11 +1250,15 @@ export function AgentFloatingPanel({
     const canvasId = activeCanvasId || getCanvasSnapshot().canvasId;
     if (!canvasId || loadedCanvasIdRef.current === canvasId) return;
     loadedCanvasIdRef.current = canvasId;
-    autoWatchRef.current.clear();
     clearConversationView();
+    const loadEpoch = sessionEpochRef.current;
     void refreshConversations(canvasId)
-      .then((items) => items[0] && showConversation(items[0].id))
+      .then((items) => {
+        if (sessionEpochRef.current !== loadEpoch) return;
+        if (items[0]) void showConversation(items[0].id);
+      })
       .catch((loadError) => {
+        if (sessionEpochRef.current !== loadEpoch) return;
         loadedCanvasIdRef.current = '';
         setError(loadError instanceof Error ? loadError.message : String(loadError));
       });
@@ -1228,12 +1305,11 @@ export function AgentFloatingPanel({
   }, [replaceProposals]);
 
   const applyProposal = useCallback(
-    async (proposal: ActionProposal) => {
+    async (proposal: ActionProposal, approvedNodeIds?: string[]) => {
       if (proposal.status !== 'pending' && proposal.status !== 'exec_failed') return;
       const retryingFailed = proposal.status === 'exec_failed';
       if (retryingFailed) updateProposal(proposal.id, { status: 'applying', error: '' });
-      const approval = runApprovalRef.current;
-      runApprovalRef.current = null;
+      const approval = approvedNodeIds && approvedNodeIds.length ? approvedNodeIds : null;
       const released = new Set(approval || []);
       const actions = actionsReleasedForApproval(proposal.actions, released);
       if (!actions.length) return;
@@ -1453,8 +1529,8 @@ export function AgentFloatingPanel({
   }, [updateProposal]);
 
   /**
-   * 本地重做提案自己的审批卡。批准后走和聊天审批卡同一条一次性放行：
-   * runApprovalRef 只给这一次 apply 用，用完即清。拒绝就放弃提案。
+   * 本地重做提案自己的审批卡。批准后显式传入本次放行的节点集：
+   * 拒绝就放弃提案。
    */
   const answerLocalRun = useCallback((proposalId: string, approved: boolean) => {
     const card = localRunCards[proposalId];
@@ -1470,9 +1546,8 @@ export function AgentFloatingPanel({
       discardProposal(proposal);
       return;
     }
-    runApprovalRef.current = [...(card.node_keys || [])];
-    void applyRef.current(proposal);
-  }, [discardProposal, jobIdOfProposal, localRunCards]);
+    void applyRef.current(proposal, [...(card.node_keys || [])]);
+  }, [discardProposal, localRunCards]);
 
   const refreshArtifacts = useCallback(async () => {
     if (!conversationId) {
@@ -1502,8 +1577,15 @@ export function AgentFloatingPanel({
   }, []);
 
   const handleAgentEvent = useCallback(
-    (assistantId: string, event: CanvasAgentStreamEvent) => {
-      if (event.type === 'meta' || event.type === 'delta' || event.type === 'done') setError('');
+    (assistantId: string, event: CanvasAgentStreamEvent, streamId?: number) => {
+      if (streamId !== undefined && activeStreamIdRef.current !== streamId) return;
+      if (event.type === 'meta' || event.type === 'delta' || event.type === 'done') {
+        setError('');
+        if (pendingFeedbackIdRef.current) {
+          updateProposal(pendingFeedbackIdRef.current, { feedbackDeliveredAt: Date.now() });
+          pendingFeedbackIdRef.current = '';
+        }
+      }
       if (event.type === 'meta') {
         if (event.conversationId) {
           conversationIdRef.current = event.conversationId;
@@ -1566,7 +1648,9 @@ export function AgentFloatingPanel({
         }
         const autoApproveGenerated = approvalModeRef.current === 'auto'
           && event.proposal.actions.some((action) => action.type === 'execute_node_skill');
-        if (autoApproveGenerated || !proposalWaitsForClick(modeRef.current, event.proposal)) {
+        if (autoApproveGenerated) {
+          void applyRef.current(event.proposal, runNodeIdsOf(event.proposal.actions));
+        } else if (!proposalWaitsForClick(modeRef.current, event.proposal)) {
           void applyRef.current(event.proposal);
         }
       } else if (event.type === 'tool') {
@@ -1601,14 +1685,15 @@ export function AgentFloatingPanel({
         refreshActiveJob();
       }
     },
-    [finishTurn, refreshActiveJob, rememberRunScope],
+    [finishTurn, refreshActiveJob, refreshArtifacts, rememberRunScope, replaceProposals, updateProposal],
   );
 
   // 流结束后，如果只是状态行、没有卡/提案，自动再推一步；最多两次，避免死循环。
   const sendText = useCallback(
     async (raw: string, history: ChatTurn[], continueJobId?: string, regenerate = false) => {
       const text = raw.trim();
-      if (streaming || (!text && !playbookId && !continueJobId && !attachments.length)) return;
+      const sentAttachments = attachmentsRef.current.slice();
+      if (streaming || (!text && !playbookId && !continueJobId && !sentAttachments.length)) return;
       const sentPlaybookId = playbookId;
       if (sentPlaybookId) sessionPlaybookRef.current = sentPlaybookId;
       // 上一轮作业如果还挂着，这一条新消息就意味着它已经结束（作业账本不留悬空）。
@@ -1657,6 +1742,7 @@ export function AgentFloatingPanel({
       setMenu('');
       setStreaming(true);
       startedAt.current = Date.now();
+      const streamId = ++activeStreamIdRef.current;
       const controller = new AbortController();
       abortRef.current = controller;
       // 执行反馈只在同一会话内、刷新前有效。重开会话时 proposal 变为 expired 且 error 被删，失败信息不可恢复。这是已知边界，不是遗漏。
@@ -1675,7 +1761,7 @@ export function AgentFloatingPanel({
           : history),
         ...askHistoryRef.current,
       ];
-      if (feedback) updateProposal(feedback.id, { feedbackDeliveredAt: Date.now() });
+      pendingFeedbackIdRef.current = feedback ? feedback.id : '';
       const pendingCancelMarker = pendingCancelMarkerRef.current;
       pendingCancelMarkerRef.current = false;
       try {
@@ -1686,53 +1772,66 @@ export function AgentFloatingPanel({
           snapshot,
           conversationId: conversationId || undefined,
           playbookId: sentPlaybookId || undefined,
-        mode: modeRef.current,
-        approvalMode,
-        ...(preferredModel ? { preferredModel } : {}),
-        ...(attachments.length ? { attachments: attachments.map((file) => ({ url: file.url, media: file.media })) } : {}),
+          mode: modeRef.current,
+          approvalMode,
+          ...(preferredModel ? { preferredModel } : {}),
+          ...(sentAttachments.length ? { attachments: sentAttachments.map((file) => ({ url: file.url, media: file.media })) } : {}),
           citedNodeIds: citedNodesRef.current,
           ...(continueJobId ? { continueJobId } : {}),
           ...(regenerate ? { regenerate: true } : {}),
           ...(pendingCancelMarker ? { cancelMarker: { reason: 'user' } } : {}),
           signal: controller.signal,
-          onEvent: (event) => handleAgentEvent(assistantMessage.id, event),
+          onEvent: (event) => handleAgentEvent(assistantMessage.id, event, streamId),
         });
-      } catch (streamError) {
-        if (!controller.signal.aborted) {
-          setError(streamError instanceof Error ? streamError.message : String(streamError));
+        if (activeStreamIdRef.current === streamId && !controller.signal.aborted && sentAttachments.length) {
+          revokeAttachmentUrls(sentAttachments);
+          const sentIds = new Set(sentAttachments.map((file) => file.id));
+          setAttachments((items) => items.filter((file) => !sentIds.has(file.id)));
         }
-        finishTurn(assistantMessage.id);
+      } catch (streamError) {
+        if (activeStreamIdRef.current === streamId) {
+          pendingFeedbackIdRef.current = '';
+          if (!controller.signal.aborted) {
+            setError(streamError instanceof Error ? streamError.message : String(streamError));
+          }
+          finishTurn(assistantMessage.id);
+        }
       } finally {
-        if (abortRef.current === controller) abortRef.current = null;
-        setStreaming(false);
-        void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* keep current chat visible */ });
+        if (activeStreamIdRef.current === streamId) {
+          if (abortRef.current === controller) abortRef.current = null;
+          setStreaming(false);
+          void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* keep current chat visible */ });
+        }
       }
     },
     [
+      agentModel,
+      approvalMode,
       conversationId,
       finishTurn,
       handleAgentEvent,
+      playbookId,
+      preferredModel,
       proposals,
       refreshConversations,
-      playbookId,
-      agentModel,
-      attachments,
       streaming,
       title,
-      updateProposal,
     ],
   );
 
   // 批准后盯着运行结果：全部生成完/失败后自动给模型发一条系统通知，
   // 避免模型在图片还没出来时就问「是否满意」。
   useEffect(() => {
+    if (!visible) return;
     const timer = window.setInterval(() => {
       if ((!autoWatchRef.current.size && !anchorWatchRef.current) || streaming) return;
+      const currentMessages = messagesRef.current;
+      const currentAnswers = askAnswersRef.current;
       // 还有没答完的提问卡时别插一条自动通知，否则会把新一轮回复怼到用户答题中间。
-      const latestAssistant = [...messages].reverse().find((message) => message.role === 'assistant');
+      const latestAssistant = [...currentMessages].reverse().find((message) => message.role === 'assistant');
       const waitingForAnswer = Boolean(latestAssistant?.asks?.some((card) => (
         card.mode !== 'approve_run_node'
-        && !askAnswers[`${latestAssistant.id}:${card.id}`]
+        && !currentAnswers[`${latestAssistant.id}:${card.id}`]
       )));
       if (waitingForAnswer) return;
       const nodes = getCanvasSnapshot().nodes;
@@ -1747,11 +1846,11 @@ export function AgentFloatingPanel({
         if (anchorWatchBaselineRef.current.has(String(node.id || ''))) return false;
         return /三视图|主角|角色|对手|反派|邪修|场景|背景|神殿|废墟/.test(String(node.title || ''));
       }).map((node) => node.id);
-      const pendingApproval = [...messages].reverse().find((message) => (
+      const pendingApproval = [...currentMessages].reverse().find((message) => (
         message.role === 'assistant'
         && message.asks?.some((card) => (
           card.mode === 'approve_run_node'
-          && !askAnswers[`${message.id}:${card.id}`]
+          && !currentAnswers[`${message.id}:${card.id}`]
         ))
       ));
       const fallbackIds = anchorWatchRef.current && Date.now() - anchorWatchStartedAt.current > 6000 ? anchorNodes : [];
@@ -1788,16 +1887,26 @@ export function AgentFloatingPanel({
         : '。已批准并完成节点生成，请立即做像素级视觉自检；若全部通过且无需用户拍板，请遵循「默认继续」原则，在同一轮直接完成账本登记、分镜写入、视频节点创建与连线，并提交视频运行审批，不要停在口头预告。';
       void sendText(
         `[[自动]] ${parts.join('；')}${suffix}`,
-        messages,
+        currentMessages,
       ).finally(() => { autoWakeupRef.current = false; });
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [askAnswers, messages, sendText, streaming]);
+  }, [sendText, streaming, visible]);
 
   // 刷新/切回会话后只读地问一次服务端：生成批次是否已完成但还没审图。
   // 只在非 streaming 时触发，按 conversationId + watchingNodeIds 去重，避免重复补发。
   useEffect(() => {
-    if (!conversationId || streaming || hydratedConversationRef.current !== conversationId) return;
+    if (!visible || !conversationId || streaming || hydratedConversationRef.current !== conversationId) return;
+    if (checkedWakeupConversationRef.current === conversationId) return;
+    const currentMessages = messagesRef.current;
+    const currentAnswers = askAnswersRef.current;
+    const latestAssistant = [...currentMessages].reverse().find((message) => message.role === 'assistant');
+    const waitingForAnswer = Boolean(latestAssistant?.asks?.some((card) => (
+      card.mode !== 'approve_run_node'
+      && !currentAnswers[`${latestAssistant.id}:${card.id}`]
+    )));
+    if (waitingForAnswer) return;
+    checkedWakeupConversationRef.current = conversationId;
     let cancelled = false;
     const checkPendingWakeup = async () => {
       const pending = await getPendingAgentWakeup(conversationId);
@@ -1821,23 +1930,26 @@ export function AgentFloatingPanel({
       const suffix = pending.failedIds.length
         ? ''
         : '。已批准并完成节点生成，请立即做像素级视觉自检；若全部通过且无需用户拍板，请遵循「默认继续」原则，在同一轮直接完成账本登记、分镜写入、视频节点创建与连线，并提交视频运行审批，不要停在口头预告。';
-      void sendText(`[[自动]] ${parts.join('；')}${suffix}`, messages);
+      void sendText(`[[自动]] ${parts.join('；')}${suffix}`, messagesRef.current);
     };
     void checkPendingWakeup().catch(() => { /* 静默续接失败不影响当前会话 */ });
     return () => { cancelled = true; };
-  }, [conversationId, messages, sendText, streaming]);
+  }, [conversationId, sendText, streaming, visible]);
 
   // 用户在画布上手动运行/跑完后，旧审批卡不能继续挂在面板里。
   useEffect(() => {
+    if (!visible) return;
     const timer = window.setInterval(() => {
       if (streaming) return;
       const nodes = getCanvasSnapshot().nodes;
-      for (const message of messages) {
+      const currentMessages = messagesRef.current;
+      const currentAnswers = askAnswersRef.current;
+      for (const message of currentMessages) {
         if (message.role !== 'assistant' || !message.asks?.length) continue;
         for (const card of message.asks) {
           if (card.mode !== 'approve_run_node') continue;
           const key = `${message.id}:${card.id}`;
-          if (askAnswers[key] || manualRunSettledRef.current.has(key)) continue;
+          if (currentAnswers[key] || manualRunSettledRef.current.has(key)) continue;
           const cardIds = (card.node_keys || [])
             .map((id) => lastIdMapRef.current[id] || id)
             .filter(Boolean);
@@ -1865,7 +1977,7 @@ export function AgentFloatingPanel({
       }
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [askAnswers, expireRunApproval, messages, settleManualRunApproval, streaming]);
+  }, [expireRunApproval, settleManualRunApproval, streaming, visible]);
 
   const submitAsk = useCallback((messageId: string, answer: AskAnswer) => {
     const key = `${messageId}:${answer.cardId}`;
@@ -1887,10 +1999,10 @@ export function AgentFloatingPanel({
       .filter((action) => action.type === 'execute_node_skill')
       .map((action) => String(action.nodeId || ''))
       .filter(Boolean);
-    let runNodes = answer.mode === 'approve_run_node' && answer.selected[0] === '批准'
+    let runNodes = answer.mode === 'approve_run_node' && answer.selected[0] === '批准' && !answer.skipped
       ? [...new Set([...cardNodeKeys, ...proposalRunIds])]
       : [];
-    if (answer.mode === 'approve_run_node' && answer.selected[0] === '批准' && card) {
+    if (answer.mode === 'approve_run_node' && answer.selected[0] === '批准' && !answer.skipped && card) {
       const approvalSnapshot = getCanvasSnapshot();
       const liveRunIds = runNodes.map((id) => lastIdMapRef.current[id] || id);
       if (allNodesAlreadyRunForApproval(
@@ -1943,6 +2055,11 @@ export function AgentFloatingPanel({
         runNodes = [];
       } else if (settlement.discard) {
         setAskAnswers((current) => ({ ...current, [key]: effectiveAnswer }));
+        runNodes = [];
+      } else if (effectiveAnswer.skipped) {
+        setAskAnswers((current) => ({ ...current, [key]: effectiveAnswer }));
+        setNotice('已跳过本次运行审批，节点保持待运行状态。');
+        runNodes = [];
       } else {
         setNotice('已批准，开始生成…');
         autoWatchRef.current.clear();
@@ -1977,8 +2094,10 @@ export function AgentFloatingPanel({
     setStreaming(true);
     setError('');
     startedAt.current = Date.now();
+    const streamId = ++activeStreamIdRef.current;
     const controller = new AbortController();
     abortRef.current = controller;
+    let nodesDispatched = false;
     void (async () => {
       if (runNodes.length) {
         const pending = proposalsRef.current.find((proposal) => (
@@ -1988,9 +2107,9 @@ export function AgentFloatingPanel({
             && (runNodes.includes(action.nodeId) || runNodes.includes(lastIdMapRef.current[action.nodeId] || ''))
           ))
         ));
+        nodesDispatched = true;
         if (pending) {
-          runApprovalRef.current = runNodes;
-          await applyRef.current(pending);
+          await applyRef.current(pending, runNodes);
         } else {
           // 混合提案的结构已经落板，没有 pending 提案可挂。上面那张活卡校验保证：
           // 跑的就是卡上列出的这批节点，且内容仍是发出卡时的那一份。
@@ -2025,30 +2144,47 @@ export function AgentFloatingPanel({
         ...(preferredModel ? { preferredModel } : {}),
         citedNodeIds: citedNodesRef.current,
         signal: controller.signal,
-        onEvent: (event) => handleAgentEvent(assistantMessage.id, event),
+        onEvent: (event) => handleAgentEvent(assistantMessage.id, event, streamId),
       });
     })().catch((streamError) => {
-      if (!controller.signal.aborted) {
-        setError(streamError instanceof Error ? streamError.message : String(streamError));
-        const cid = conversationIdRef.current;
-        if (cid) void showConversation(cid).catch(() => { /* 恢复失败保留当前视图 */ });
+      if (activeStreamIdRef.current === streamId) {
+        if (!controller.signal.aborted) {
+          setError(streamError instanceof Error ? streamError.message : String(streamError));
+          if (!nodesDispatched) {
+            askedRef.current.delete(key);
+            setAskAnswers((current) => {
+              const next = { ...current };
+              delete next[key];
+              return next;
+            });
+            askHistoryRef.current = prior;
+          }
+          setMessages((items) => items.filter((item) => (
+            item.id !== assistantMessage.id || Boolean(item.content) || Boolean(item.thinking)
+          )));
+        }
+        finishTurn(assistantMessage.id);
       }
-      finishTurn(assistantMessage.id);
     }).finally(() => {
-      if (abortRef.current === controller) abortRef.current = null;
-      setStreaming(false);
-      void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* keep current chat visible */ });
+      if (activeStreamIdRef.current === streamId) {
+        if (abortRef.current === controller) abortRef.current = null;
+        setStreaming(false);
+        void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* keep current chat visible */ });
+      }
     });
   }, [
-    askAnswers,
+    agentModel,
+    approvalMode,
     conversationId,
     discardProposal,
     finishTurn,
     handleAgentEvent,
     messages,
     playbookId,
-    agentModel,
+    preferredModel,
     refreshConversations,
+    rememberRunScope,
+    settleManualRunApproval,
     streaming,
   ]);
 
@@ -2061,6 +2197,13 @@ export function AgentFloatingPanel({
       answers.forEach((answer) => { next[`${messageId}:${answer.cardId}`] = answer; });
       return next;
     });
+    const previousJob = jobIdRef.current;
+    if (previousJob) {
+      jobIdRef.current = '';
+      void ackAgentJob(previousJob, 'finish', { result: { answered: true } }).catch(() => {});
+    }
+    setActiveJob(null);
+    setJobNoticeHidden(false);
     const historyItem: ChatTurn = {
       id: uid('ask'),
       role: 'user',
@@ -2080,6 +2223,7 @@ export function AgentFloatingPanel({
     setStreaming(true);
     setError('');
     startedAt.current = Date.now();
+    const streamId = ++activeStreamIdRef.current;
     const controller = new AbortController();
     abortRef.current = controller;
     const snapshot = getCanvasSnapshot();
@@ -2092,28 +2236,44 @@ export function AgentFloatingPanel({
       conversationId: conversationId || undefined,
       playbookId: sessionPlaybookRef.current || playbookId || undefined,
       mode: modeRef.current,
+      approvalMode,
+      ...(preferredModel ? { preferredModel } : {}),
       citedNodeIds: citedNodesRef.current,
       signal: controller.signal,
-      onEvent: (event) => handleAgentEvent(assistantMessage.id, event),
+      onEvent: (event) => handleAgentEvent(assistantMessage.id, event, streamId),
     }).catch((streamError) => {
-      if (!controller.signal.aborted) {
-        setError(streamError instanceof Error ? streamError.message : String(streamError));
-        const cid = conversationIdRef.current;
-        if (cid) void showConversation(cid).catch(() => { /* 恢复失败保留当前视图 */ });
+      if (activeStreamIdRef.current === streamId) {
+        if (!controller.signal.aborted) {
+          setError(streamError instanceof Error ? streamError.message : String(streamError));
+          keys.forEach((key) => askedRef.current.delete(key));
+          setAskAnswers((current) => {
+            const next = { ...current };
+            keys.forEach((key) => { delete next[key]; });
+            return next;
+          });
+          askHistoryRef.current = prior;
+          setMessages((items) => items.filter((item) => (
+            item.id !== assistantMessage.id || Boolean(item.content) || Boolean(item.thinking)
+          )));
+        }
+        finishTurn(assistantMessage.id);
       }
-      finishTurn(assistantMessage.id);
     }).finally(() => {
-      if (abortRef.current === controller) abortRef.current = null;
-      setStreaming(false);
-      void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* keep current chat visible */ });
+      if (activeStreamIdRef.current === streamId) {
+        if (abortRef.current === controller) abortRef.current = null;
+        setStreaming(false);
+        void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* keep current chat visible */ });
+      }
     });
   }, [
+    agentModel,
+    approvalMode,
     conversationId,
     finishTurn,
     handleAgentEvent,
     messages,
     playbookId,
-    agentModel,
+    preferredModel,
     refreshConversations,
     streaming,
   ]);
@@ -2412,6 +2572,8 @@ export function AgentFloatingPanel({
 
   const stopStreaming = useCallback(() => {
     const wasStreaming = Boolean(abortRef.current);
+    activeStreamIdRef.current += 1;
+    pendingFeedbackIdRef.current = '';
     abortRef.current?.abort();
     abortRef.current = null;
     pendingCancelMarkerRef.current = true;
@@ -2610,21 +2772,21 @@ export function AgentFloatingPanel({
     [expanded, floating, floatingHeight, floatingPosition, portalRoot, width],
   );
 
+  if (!portalRoot || !visible) return null;
+  const renderSnapshot = getCanvasSnapshot();
+  const renderNodes = renderSnapshot.nodes;
   const mentionQueryText = (mentionQuery || '').toLowerCase();
   const mentionMatches = (label: string, id: string) => (
     !mentionQueryText || label.toLowerCase().includes(mentionQueryText) || id.toLowerCase().includes(mentionQueryText)
   );
-  const mentionSnapshot = mentionQuery === null ? null : getCanvasSnapshot();
-  const mentionNodes = mentionSnapshot
-    ? mentionCandidates(mentionSnapshot).filter((item) => mentionMatches(item.label, item.id))
-    : [];
-  const mentionModels = mentionSnapshot
-    ? mentionModelCandidates(mentionSnapshot.availableModels).filter((item) => mentionMatches(item.label, item.id))
-    : [];
+  const mentionNodes = mentionQuery === null
+    ? []
+    : mentionCandidates(renderSnapshot).filter((item) => mentionMatches(item.label, item.id));
+  const mentionModels = mentionQuery === null
+    ? []
+    : mentionModelCandidates(renderSnapshot.availableModels).filter((item) => mentionMatches(item.label, item.id));
   const mentionItems = [...mentionNodes, ...mentionModels];
-  const pickerModels = mentionModelCandidates(getCanvasSnapshot().availableModels);
-
-  if (!portalRoot || !visible) return null;
+  const pickerModels = mentionModelCandidates(renderSnapshot.availableModels);
   const floatingWidth = expanded
     ? Math.min(640, Math.max(360, portalRoot.clientWidth - 24))
     : width;
@@ -2978,13 +3140,13 @@ export function AgentFloatingPanel({
                   })()}
                   {message.role === 'assistant' && message.thinking ? (
                     <ThinkingFold text={message.thinking}>
-                      <AssistantMarkdown text={replaceNodeTokens(message.thinking, getCanvasSnapshot().nodes)} />
+                      <AssistantMarkdown text={replaceNodeTokens(message.thinking, renderNodes)} />
                     </ThinkingFold>
                   ) : null}
                   {message.role === 'user' ? (
-                    <p>{message.content ? <UserMessageBody content={message.content} skillLabel={message.skillLabel} onLocateNode={locateNodeOnCanvas} /> : null}</p>
+                    <p>{message.content ? <UserMessageBody content={message.content} skillLabel={message.skillLabel} onLocateNode={locateNodeOnCanvas} snapshot={renderSnapshot} /> : null}</p>
                   ) : message.content ? (
-                    <AssistantMarkdown text={replaceNodeTokens(message.content, getCanvasSnapshot().nodes)} />
+                    <AssistantMarkdown text={replaceNodeTokens(message.content, renderNodes)} />
                   ) : (
                     <AssistantMarkdown text={streaming && !message.asks?.length ? '正在构思…' : ''} />
                   )}
@@ -3082,16 +3244,10 @@ export function AgentFloatingPanel({
                       .filter((action) => action.type === 'execute_node_skill')
                       .map((action) => String(action.nodeId || ''))
                       .filter(Boolean);
-                    let targetsGone = false;
-                    try {
-                      const liveNodes = getCanvasSnapshot().nodes;
-                      targetsGone = targetIds.length > 0 && targetIds.every((nodeId) => {
-                        const node = liveNodes.find((item) => item.id === nodeId);
-                        return !node || String(node.runStatus || '') === 'done' || mediaRunState(node) === 'generated';
-                      });
-                    } catch {
-                      targetsGone = false;
-                    }
+                    const targetsGone = targetIds.length > 0 && targetIds.every((nodeId) => {
+                      const node = renderNodes.find((item) => item.id === nodeId);
+                      return !node || String(node.runStatus || '') === 'done' || mediaRunState(node) === 'generated';
+                    });
                     if (newerExists || targetsGone) return false;
                   }
                   const runIds = proposal.actions
@@ -3109,13 +3265,12 @@ export function AgentFloatingPanel({
                     {visibleActiveRows.map(({ proposal, open }) => {
                 let clampLines: string[] = [];
                 try {
-                  const snapshot = getCanvasSnapshot();
                   clampLines = referenceClampLabels(
                     proposal.actions,
-                    snapshot.nodes,
+                    renderSnapshot.nodes,
                     CANVAS_GENERATOR_TYPES,
                     proposal.userMessage,
-                    snapshot.connections,
+                    renderSnapshot.connections,
                     conversationId,
                     citedNodesRef.current,
                   );
@@ -3394,7 +3549,16 @@ export function AgentFloatingPanel({
                           />
                         ) : <Film aria-hidden="true" />}
                         {file.name}
-                        <button type="button" aria-label={`移除 ${file.name}`} onClick={() => setAttachments((items) => items.filter((item) => item.id !== file.id))}><X aria-hidden="true" /></button>
+                        <button
+                          type="button"
+                          aria-label={`移除 ${file.name}`}
+                          onClick={() => {
+                            revokeAttachmentUrls([file]);
+                            setAttachments((items) => items.filter((item) => item.id !== file.id));
+                          }}
+                        >
+                          <X aria-hidden="true" />
+                        </button>
                       </span>
                     ))}
                   </div>
@@ -3668,7 +3832,7 @@ export function AgentFloatingPanel({
                     type="button"
                     className={`canvas-agent-send${streaming ? ' is-streaming' : ''}`}
                     onClick={streaming ? stopStreaming : sendMessage}
-                    disabled={!streaming && !input.trim() && !playbookId}
+                    disabled={!streaming && !input.trim() && !playbookId && attachments.length === 0}
                     aria-label={streaming ? '停止生成' : '发送'}
                     title={streaming ? '点击停止生成' : '发送'}
                   >
@@ -3699,7 +3863,7 @@ export function AgentFloatingPanel({
                   </button>
                   {menu === 'materials' ? (
                     <div className="canvas-agent-submenu">
-                      {getCanvasSnapshot().nodes
+                      {renderNodes
                         .filter((node) => ['image', 'video', 'generator'].includes(String(node.type || '')))
                         .filter((node) => node.thumb || node.preview_url || node.output || node.imageUrl || node.videoUrl)
                         .slice(0, 20)

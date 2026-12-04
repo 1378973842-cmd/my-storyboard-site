@@ -31,6 +31,7 @@ export type AskAnswer = {
 const APPROVE = '批准';
 const REJECT = '拒绝';
 export const RUN_EDIT_FIRST = '先改提示词';
+export const RUN_EXPIRED = '已过期';
 export const ASK_DEFAULT = '用默认';
 
 function record(value: unknown): Record<string, unknown> {
@@ -155,6 +156,54 @@ function actionArguments(action: Record<string, unknown>): Record<string, unknow
   return action;
 }
 
+function extractJsonCandidates(source: string): string[] {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    candidates.push(trimmed);
+  };
+  for (const match of source.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    if (match[1]) add(match[1]);
+  }
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start >= 0) {
+          add(source.slice(start, i + 1));
+          start = -1;
+        }
+      }
+    }
+  }
+  return candidates;
+}
+
 /**
  * 模型有时不走原生 tool call，而是把 {"actions":[{"type":"ask_user",...}]}
  * 当正文吐出来。这里把它捞成卡片，避免用户看到一屏 JSON。
@@ -163,44 +212,45 @@ export function parseInlineAskCards(text: string): AskCard[] {
   const source = String(text || '').trim();
   // 除了 ask_user，也接受裸卡片：{card:{...}} / {cards:[...]} / {question,options}
   if (!/"ask_user"|"card"|"cards"|"question"/.test(source)) return [];
-  const start = source.indexOf('{');
-  const end = source.lastIndexOf('}');
-  if (start < 0 || end <= start) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(source.slice(start, end + 1));
-  } catch {
-    return [];
+  for (const candidate of extractJsonCandidates(source)) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(candidate);
+    } catch {
+      continue;
+    }
+    const root = record(parsed);
+    const cards: AskCard[] = [];
+    const pushCard = (entry: unknown, index: number) => {
+      const raw = record(entry);
+      const card = oneCard({ ...raw, mode: raw.mode || 'single' }, index);
+      if (card) cards.push(card);
+    };
+    const actions = Array.isArray(root.actions) ? root.actions as unknown[] : [];
+    if (!actions.length) {
+      const direct = root.cards ?? root.card ?? (root.question ? root : null);
+      const list = Array.isArray(direct) ? direct : direct ? [direct] : [];
+      list.forEach((entry, index) => pushCard(entry, index));
+      if (cards.length) return cards;
+      continue;
+    }
+    actions.forEach((item, index) => {
+      const action = record(item);
+      // 两种形态都认：{type:'ask_user',question,...} 和
+      // {name:'ask_user',arguments:{cards:[...]}}（OpenAI function-call 形状）
+      const name = String(action.type || action.name || '');
+      if (name !== 'ask_user') return;
+      const argsRecord = actionArguments(action);
+      const list = Array.isArray(argsRecord.cards)
+        ? argsRecord.cards
+        : Array.isArray(argsRecord.asks)
+          ? argsRecord.asks
+          : [argsRecord];
+      list.forEach((entry, offset) => pushCard(entry, index + offset));
+    });
+    if (cards.length) return cards;
   }
-  const root = record(parsed);
-  const cards: AskCard[] = [];
-  const pushCard = (entry: unknown, index: number) => {
-    const raw = record(entry);
-    const card = oneCard({ ...raw, mode: raw.mode || 'single' }, index);
-    if (card) cards.push(card);
-  };
-  const actions = Array.isArray(root.actions) ? root.actions as unknown[] : [];
-  if (!actions.length) {
-    const direct = root.cards ?? root.card ?? (root.question ? root : null);
-    const list = Array.isArray(direct) ? direct : direct ? [direct] : [];
-    list.forEach((entry, index) => pushCard(entry, index));
-    return cards;
-  }
-  actions.forEach((item, index) => {
-    const action = record(item);
-    // 两种形态都认：{type:'ask_user',question,...} 和
-    // {name:'ask_user',arguments:{cards:[...]}}（OpenAI function-call 形状）
-    const name = String(action.type || action.name || '');
-    if (name !== 'ask_user') return;
-    const argsRecord = actionArguments(action);
-    const list = Array.isArray(argsRecord.cards)
-      ? argsRecord.cards
-      : Array.isArray(argsRecord.asks)
-        ? argsRecord.asks
-        : [argsRecord];
-    list.forEach((entry, offset) => pushCard(entry, index + offset));
-  });
-  return cards;
+  return [];
 }
 
 export function approveRunCard(nodeKeys: string[]): AskCard | null {
@@ -227,14 +277,17 @@ export function withRunApproval(cards: AskCard[], executeNodeIds: string[]): Ask
 }
 
 function asksFromProse(text: string): AskCard[] {
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
-  if (start < 0 || end <= start) return [];
-  try {
-    return normalizeAskCards(JSON.parse(text.slice(start, end + 1)));
-  } catch {
-    return [];
+  const source = String(text || '').trim();
+  if (!source) return [];
+  for (const candidate of extractJsonCandidates(source)) {
+    try {
+      const cards = normalizeAskCards(JSON.parse(candidate));
+      if (cards.length) return cards;
+    } catch {
+      /* ignore invalid candidate */
+    }
   }
+  return [];
 }
 
 export function collectAskCards(toolAsks: unknown[], prose: string, executeNodeIds: string[]): AskCard[] {
@@ -277,7 +330,7 @@ export function parseAskAnswer(value: unknown): AskAnswer | null {
   const input = String(raw.input || '').trim();
   if (mode === 'approve_run_node') {
     if (selected.length !== 1
-      || (selected[0] !== APPROVE && selected[0] !== REJECT && selected[0] !== RUN_EDIT_FIRST)
+      || (selected[0] !== APPROVE && selected[0] !== REJECT && selected[0] !== RUN_EDIT_FIRST && selected[0] !== RUN_EXPIRED)
       || input) return null;
     return { cardId, mode, selected, ...(question ? { question } : {}) };
   }
@@ -301,7 +354,7 @@ export function formatAskAnswerForLlm(answer: AskAnswer): string {
   }
   if (answer.mode !== 'approve_run_node') return `askAnswer:${JSON.stringify(answer)}`;
   const selected = String(answer.selected[0] || '');
-  if (selected === '已过期') {
+  if (selected === RUN_EXPIRED) {
     return '[运行审批已失效] 上一张运行审批卡已过期作废（节点参数或上游在批准前已变更，或页面已刷新）。本次并未提交运行、未扣费，严禁声称「已批准运行」；请先核对节点当前最新参数，如需运行请直接重新发起运行审批。';
   }
   if (selected === REJECT) {

@@ -53,7 +53,7 @@ import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { latestActiveConversationError, shouldAutoExpireRunApproval } from './core/conversationUiState';
 import { AGENT_MODEL_OPTIONS, AGENT_MODEL_STORAGE_KEY } from './core/agentModelOptions';
-import { HOME_AGENT_LAUNCH_EVENT, consumePendingHomeAgentLaunch, setPendingHomeAgentLaunch } from './core/homeAgentHandoff';
+import { HOME_AGENT_LAUNCH_EVENT, HOME_AGENT_LAUNCH_TTL_MS, clearPendingHomeAgentLaunch, consumePendingHomeAgentLaunch, setPendingHomeAgentLaunch } from './core/homeAgentHandoff';
 import { AskCardView } from './ui/AskCardView';
 import { AskPager } from './ui/AskPager';
 import { citationsForApply, citationsInUserMessage, droppedConnectCount, imageModelAcceptsReferenceInput, readableReferencePrompt, REFERENCE_IMAGE_FALLBACK_MODEL, referenceCapsuleLabel, referenceConnectionOrder, mentionTitleToStore, referenceClampLabels, settleReferenceActions } from './core/referencePrompt';
@@ -7101,6 +7101,54 @@ try {
   assert.ok(prefixA.length > 500);
   const todayIso = new Date().toISOString().slice(0, 10);
   assert.equal(prefixA.includes(todayIso), false);
+}
+
+// ---- Commit 1B 回归断言：审批卡跳过语义、已过期持久化、含 {{nodeId}} 内联卡片解析、首页交接 TTL ----
+{
+  // 1. settleRunCardAnswer 对 skipped: true 绝不 discard
+  const skippedRunSettlement = settleRunCardAnswer({
+    cardId: 'ask-run',
+    mode: 'approve_run_node',
+    selected: [],
+    skipped: true,
+  }, true);
+  assert.equal(skippedRunSettlement.discard, false);
+  assert.equal(skippedRunSettlement.send, true);
+  assert.equal(skippedRunSettlement.expired, false);
+  assert.equal(skippedRunSettlement.answer.skipped, true);
+
+  // 2. parseAskAnswer 保留系统终态「已过期」
+  const parsedExpired = parseAskAnswer({
+    cardId: 'ask-run',
+    mode: 'approve_run_node',
+    selected: ['已过期'],
+  });
+  assert.ok(parsedExpired);
+  assert.deepEqual(parsedExpired?.selected, ['已过期']);
+
+  // 3. parseInlineAskCards 在正文含 {{nodeId}} 等多组大括号时能正确捞取卡片
+  const proseWithNodeBraces = [
+    '先参考主角节点 {{node-anchor-1}} 和场景 {{node-scene-2}} 的风格设定。',
+    '```json',
+    '{"actions":[{"type":"ask_user","cards":[{"mode":"single","question":"是否采用冷色调（引用{{node-anchor-1}}）？","options":[{"type":"text","label":"采用（推荐）"}]}]}]}',
+    '```',
+  ].join('\n');
+  const fencedBraceCards = parseInlineAskCards(proseWithNodeBraces);
+  assert.equal(fencedBraceCards.length, 1);
+  assert.match(fencedBraceCards[0].question, /是否采用冷色调/);
+
+  const rawBraceProse = '说明：以 {{node-anchor-1}} 为主参考。 {"cards":[{"mode":"single","question":"确认镜头节拍？","options":[{"type":"text","label":"15秒（推荐）"}]}]} 完毕。';
+  const balancedBraceCards = parseInlineAskCards(rawBraceProse);
+  assert.equal(balancedBraceCards.length, 1);
+  assert.equal(balancedBraceCards[0].question, '确认镜头节拍？');
+
+  // 4. homeAgentHandoff 60s TTL 过期回收与主动清理
+  assert.equal(HOME_AGENT_LAUNCH_TTL_MS, 60_000);
+  setPendingHomeAgentLaunch({ canvasId: 'ttl-canvas', prompt: 'hello' }, 1_000);
+  assert.equal(consumePendingHomeAgentLaunch('ttl-canvas', 62_000), null);
+  setPendingHomeAgentLaunch({ canvasId: 'clear-canvas', prompt: 'world' }, 10_000);
+  clearPendingHomeAgentLaunch();
+  assert.equal(consumePendingHomeAgentLaunch('clear-canvas', 11_000), null);
 }
 
 console.log('canvas-agent self-check: ok');
