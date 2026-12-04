@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import path from "path";
 import { v4 as uuidv4 } from "uuid";
+import { canvasEventBus } from "./canvasEventBus.js";
 
 const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -630,6 +631,8 @@ export function patchCanvas(
   const nodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
   const connections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
   const mutated = new Map<string, Record<string, unknown>>();
+  const removedNodeIds: string[] = [];
+  let edgesMutated = false;
 
   const edgeEndpoints = (edge: Record<string, unknown>) => ({
     from: String(edge.from ?? edge.sourceNodeId ?? edge.source ?? "").trim(),
@@ -680,28 +683,55 @@ export function patchCanvas(
     if (op.op === "remove_node") {
       const nodeId = String(op.nodeId || "").trim();
       if (!nodeId) continue;
+      let removed = false;
       for (let index = nodes.length - 1; index >= 0; index -= 1) {
-        if (String(nodes[index]?.id || "") === nodeId) nodes.splice(index, 1);
+        if (String(nodes[index]?.id || "") === nodeId) {
+          nodes.splice(index, 1);
+          removed = true;
+        }
+      }
+      if (removed && !removedNodeIds.includes(nodeId)) {
+        removedNodeIds.push(nodeId);
+        mutated.delete(nodeId);
       }
       for (let index = connections.length - 1; index >= 0; index -= 1) {
         const { from, to } = edgeEndpoints(connections[index]);
-        if (from === nodeId || to === nodeId) connections.splice(index, 1);
+        if (from === nodeId || to === nodeId) {
+          connections.splice(index, 1);
+          edgesMutated = true;
+        }
       }
       continue;
     }
     if (op.op === "add_edges") {
       appendEdges(op.edges);
+      edgesMutated = true;
       continue;
     }
     if (op.op === "replace_edges") {
       connections.splice(0, connections.length);
       appendEdges(op.edges);
+      edgesMutated = true;
     }
   }
 
   doc.nodes = nodes;
   doc.connections = connections;
   writeDoc(doc);
+  if (mutated.size > 0 || removedNodeIds.length > 0 || edgesMutated) {
+    canvasEventBus.publish({
+      canvasId: doc.id,
+      type: "canvas.ops",
+      updatedAt: Number(doc.updated_at || 0),
+      nodes: [...mutated.values()],
+      connections: edgesMutated || removedNodeIds.length > 0 ? connections : [],
+      ...(removedNodeIds.length ? { removedNodeIds } : {}),
+      actor: {
+        kind: "server",
+        ...(ctx?.userId ? { userId: ctx.userId } : {}),
+      },
+    });
+  }
   return {
     canvas: doc,
     updated_at: Number(doc.updated_at || 0),

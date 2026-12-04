@@ -7,6 +7,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import sharp from 'sharp';
 import { createCanvas, getCanvas, initInfiniteCanvasStore, patchCanvas, saveCanvas } from '../../services/infiniteCanvasStore';
+import { canvasEventBus, createInMemoryCanvasEventBus, type CanvasRealtimeEvent } from '../../services/canvasEventBus';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
@@ -7248,6 +7249,80 @@ try {
   } finally {
     if (prevGpt61Stream === undefined) delete process.env.GPT61_RESPONSES_STREAM;
     else process.env.GPT61_RESPONSES_STREAM = prevGpt61Stream;
+  }
+
+  // 6. canvasEventBus 环形缓冲、断线补发、LRU 淘汰与 patchCanvas 自动广播
+  const testBus = createInMemoryCanvasEventBus({ maxBufferPerCanvas: 200, maxCachedCanvases: 3 });
+  const receivedA: CanvasRealtimeEvent[] = [];
+  const unsubA = testBus.subscribe('canvas-a', (ev) => receivedA.push(ev));
+  assert.equal(testBus.subscriberCount('canvas-a'), 1);
+  for (let i = 1; i <= 205; i += 1) {
+    testBus.publish({
+      canvasId: 'canvas-a',
+      type: 'canvas.ops',
+      updatedAt: 1000 + i,
+      nodes: [{ id: `n-${i}` }],
+      connections: [],
+      actor: { kind: 'server' },
+    });
+  }
+  assert.equal(receivedA.length, 205);
+  unsubA();
+  unsubA(); // 幂等退订
+  assert.equal(testBus.subscriberCount('canvas-a'), 0);
+  testBus.publish({
+    canvasId: 'canvas-a',
+    type: 'canvas.ops',
+    updatedAt: 2000,
+    nodes: [{ id: 'after-unsub' }],
+    connections: [],
+    actor: { kind: 'server' },
+  });
+  assert.equal(receivedA.length, 205);
+
+  const fullReplay = testBus.replaySince('canvas-a', 0);
+  assert.equal(fullReplay.length, 200);
+  assert.equal(fullReplay[0].seq, 7);
+  assert.equal(fullReplay[199].seq, 206);
+  const tailReplay = testBus.replaySince('canvas-a', 203);
+  assert.deepEqual(tailReplay.map((e) => e.seq), [204, 205, 206]);
+
+  // LRU 淘汰空闲缓冲，但不淘汰有活跃订阅者的画布
+  const unsubKeep = testBus.subscribe('canvas-a', () => {});
+  testBus.publish({ canvasId: 'canvas-b', type: 'canvas.ops', updatedAt: 3001, nodes: [], connections: [], actor: { kind: 'server' } });
+  testBus.publish({ canvasId: 'canvas-c', type: 'canvas.ops', updatedAt: 3002, nodes: [], connections: [], actor: { kind: 'server' } });
+  testBus.publish({ canvasId: 'canvas-d', type: 'canvas.ops', updatedAt: 3003, nodes: [], connections: [], actor: { kind: 'server' } });
+  assert.ok(testBus.replaySince('canvas-a', 0).length > 0);
+  assert.equal(testBus.replaySince('canvas-b', 0).length, 0);
+  unsubKeep();
+
+  const patchBusRoot = mkdtempSync(path.join(tmpdir(), 'canvas-event-bus-patch-'));
+  let unsubPatch: (() => void) | null = null;
+  try {
+    initInfiniteCanvasStore(patchBusRoot);
+    const createdDoc = createCanvas({ title: 'SSE 广播测试板' }, { userId: 'u-sse' });
+    const patchEvents: CanvasRealtimeEvent[] = [];
+    unsubPatch = canvasEventBus.subscribe(createdDoc.id, (ev) => patchEvents.push(ev));
+    const patchedDoc = patchCanvas(
+      createdDoc.id,
+      [
+        { op: 'upsert_node', node: { id: 'node-sse-1', type: 'prompt', prompt: 'hello' } },
+        { op: 'upsert_node', node: { id: 'node-sse-2', type: 'generator', prompt: 'world' } },
+        { op: 'add_edges', edges: [{ from: 'node-sse-1', to: 'node-sse-2' }] },
+      ],
+      { userId: 'u-sse' },
+    );
+    assert.equal(patchEvents.length, 1);
+    assert.equal(patchEvents[0].canvasId, createdDoc.id);
+    assert.equal(patchEvents[0].type, 'canvas.ops');
+    assert.equal(patchEvents[0].updatedAt, patchedDoc.updated_at);
+    assert.equal(patchEvents[0].nodes.length, 2);
+    assert.equal(patchEvents[0].connections.length, 1);
+    assert.equal(patchEvents[0].actor.userId, 'u-sse');
+  } finally {
+    unsubPatch?.();
+    canvasEventBus.clear();
+    rmSync(patchBusRoot, { recursive: true, force: true });
   }
 }
 

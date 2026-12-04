@@ -1508,6 +1508,8 @@ let imageFitDirty = false;
 let remoteSyncTimer = null;
 let remoteSyncInterval = null;
 let remoteSyncBusy = false;
+let canvasEventSource = null;
+let canvasEventSourceCanvasId = '';
 let lastCanvasUpdatedAt = 0;
 /** 后端任务终态已原子写回画布：只推进版本基座，不碰任何本地节点坐标。 */
 function syncCanvasTaskUpdatedAt(value, taskCanvasId=''){
@@ -7837,6 +7839,7 @@ async function openCanvas(id, options = {}){
     }
     if (!fromCollectionBrowse) clearGateReturnCollection();
     // 先停旧板解码/onload，切板才不会被出图队列堵住
+    stopCanvasRemotePolling();
     abortCanvasMediaLoads();
     clearTimeout(saveTimer);
     saveTimer = null;
@@ -8134,6 +8137,14 @@ async function syncRemoteCanvasNow(){
 }
 async function checkRemoteCanvasVersion(){
     if(!canvas || applyingRemoteCanvas || remoteSyncBusy) return;
+    if(
+        typeof EventSource !== 'undefined'
+        && canvasEventSource
+        && canvasEventSourceCanvasId === canvas.id
+        && canvasEventSource.readyState === EventSource.OPEN
+    ) {
+        return;
+    }
     if(document.hidden) return;
     if(isImageEditOpen()) return;
     if(isCanvasInteracting() || isCanvasTextEditing()) return;
@@ -8153,11 +8164,53 @@ async function checkRemoteCanvasVersion(){
         remoteSyncBusy = false;
     }
 }
+function closeCanvasEventSource(){
+    if(canvasEventSource){
+        try { canvasEventSource.close(); } catch(_) {}
+        canvasEventSource = null;
+    }
+    canvasEventSourceCanvasId = '';
+}
+function openCanvasEventSource(canvasId){
+    const targetId = String(canvasId || '').trim();
+    if(!targetId || typeof EventSource === 'undefined') return;
+    if(
+        canvasEventSource
+        && canvasEventSourceCanvasId === targetId
+        && canvasEventSource.readyState !== EventSource.CLOSED
+    ) {
+        return;
+    }
+    closeCanvasEventSource();
+    const es = new EventSource(`/api/canvases/${encodeURIComponent(targetId)}/events`, { withCredentials: true });
+    canvasEventSource = es;
+    canvasEventSourceCanvasId = targetId;
+    es.addEventListener('canvas.ops', (ev) => {
+        if(!canvas || String(canvas.id) !== targetId) return;
+        let payload = null;
+        try {
+            payload = JSON.parse(String(ev.data || '{}'));
+        } catch(_) {
+            return;
+        }
+        if(!payload || String(payload.canvasId || '') !== targetId) return;
+        const remoteUpdatedAt = Number(payload.updatedAt || 0);
+        if(remoteUpdatedAt && remoteUpdatedAt <= Number(lastCanvasUpdatedAt || 0)) return;
+        applyServerCanvasMutation({
+            nodes: Array.isArray(payload.nodes) ? payload.nodes : [],
+            connections: Array.isArray(payload.connections) ? payload.connections : [],
+            removedNodeIds: Array.isArray(payload.removedNodeIds) ? payload.removedNodeIds : [],
+            updatedAt: remoteUpdatedAt,
+        });
+    });
+}
 function startCanvasRemotePolling(){
     stopCanvasRemotePolling();
+    if(canvas?.id) openCanvasEventSource(canvas.id);
     remoteSyncInterval = setInterval(checkRemoteCanvasVersion, 2500);
 }
 function stopCanvasRemotePolling(){
+    closeCanvasEventSource();
     if(remoteSyncInterval){
         clearInterval(remoteSyncInterval);
         remoteSyncInterval = null;
@@ -38789,12 +38842,20 @@ export function setHideDeprecatedNodes(hidden){
 export function applyServerCanvasMutation(mutation = {}){
     const incomingNodes = Array.isArray(mutation.nodes) ? mutation.nodes : [];
     const incomingConnections = Array.isArray(mutation.connections) ? mutation.connections : [];
-    if(!incomingNodes.length && !incomingConnections.length) return;
+    const removedNodeIds = Array.isArray(mutation.removedNodeIds)
+        ? mutation.removedNodeIds.map((id) => String(id || '').trim()).filter(Boolean)
+        : [];
+    if(!incomingNodes.length && !incomingConnections.length && !removedNodeIds.length) return;
     const hotNodeIds = new Set();
     if(dragNode?.node?.id) hotNodeIds.add(String(dragNode.node.id));
     (dragNode?.children || []).forEach(child => { if(child?.node?.id) hotNodeIds.add(String(child.node.id)); });
     if(pendingNodeDrag?.node?.id) hotNodeIds.add(String(pendingNodeDrag.node.id));
     if(resizeNode?.node?.id) hotNodeIds.add(String(resizeNode.node.id));
+    if(removedNodeIds.length){
+        const removeSet = new Set(removedNodeIds);
+        nodes = nodes.filter(node => !removeSet.has(String(node?.id || '')));
+        removedNodeIds.forEach(id => selected.delete(id));
+    }
     for(const raw of incomingNodes){
         if(!raw || !raw.id) continue;
         const existing = nodes.find(node => node.id === raw.id);

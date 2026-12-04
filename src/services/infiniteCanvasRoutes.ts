@@ -17,6 +17,7 @@ import {
   softDeleteCanvas,
   type CanvasAccessContext,
 } from "./infiniteCanvasStore.js";
+import { canvasEventBus, type CanvasRealtimeEvent } from "./canvasEventBus.js";
 import { registerCanvasSiteImageRoutes } from "./canvasSiteImageBridge.js";
 import { registerCanvasLlmRoutes } from "./canvasLlmBridge.js";
 import { agentPlaybooks } from "../features/canvas-agent/tools/skillRegistry.js";
@@ -251,6 +252,69 @@ export function registerInfiniteCanvasRoutes(
     } catch (err) {
       canvasError(res, err);
     }
+  });
+
+  app.get("/api/canvases/:id/events", gate, (req, res) => {
+    let meta: ReturnType<typeof getCanvasMeta>;
+    try {
+      meta = getCanvasMeta(req.params.id, canvasAccessCtx(req));
+    } catch (err) {
+      canvasError(res, err);
+      return;
+    }
+
+    res.status(200);
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    let closed = false;
+    let sentMaxSeq = 0;
+    const flush = () => {
+      (res as Response & { flush?: () => void }).flush?.();
+    };
+    const writeEvent = (event: CanvasRealtimeEvent) => {
+      if (closed || res.writableEnded) return;
+      res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      flush();
+    };
+
+    res.write(": connected\n\n");
+    flush();
+
+    const rawLastId = req.get("Last-Event-ID") ?? req.query.lastEventId;
+    const parsedLastSeq = rawLastId !== undefined ? Number(String(rawLastId).trim()) : NaN;
+    if (Number.isInteger(parsedLastSeq) && parsedLastSeq >= 0) {
+      for (const missed of canvasEventBus.replaySince(meta.id, parsedLastSeq)) {
+        if (missed.seq > sentMaxSeq) sentMaxSeq = missed.seq;
+        writeEvent(missed);
+      }
+    }
+
+    const unsubscribe = canvasEventBus.subscribe(meta.id, (event) => {
+      if (event.seq <= sentMaxSeq) return;
+      sentMaxSeq = event.seq;
+      writeEvent(event);
+    });
+
+    const heartbeat = setInterval(() => {
+      if (closed || res.writableEnded) return;
+      res.write(": heartbeat\n\n");
+      flush();
+    }, 25_000);
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      unsubscribe();
+    };
+
+    req.on("close", cleanup);
+    res.on("close", cleanup);
+    res.on("error", cleanup);
   });
 
   app.get("/api/canvases/:id", gate, (req, res) => {
