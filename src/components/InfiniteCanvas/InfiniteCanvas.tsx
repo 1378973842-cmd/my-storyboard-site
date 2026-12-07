@@ -1,6 +1,6 @@
 import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { InfiniteCanvasShell } from './InfiniteCanvasShell';
-import { BRAND_BOOT_SPLASH_SRC, CanvasBootSplash } from './CanvasBootSplash';
+import { CanvasBootSplash } from './CanvasBootSplash';
 import { installStudioI18n } from '../../lib/infiniteCanvas/studioI18n';
 import {
   disposeInfiniteCanvasEngine,
@@ -41,8 +41,10 @@ function ensureCanvasScripts(): Promise<void> {
   if (!scriptsReadyPromise) {
     scriptsReadyPromise = (async () => {
       installStudioI18n();
-      await loadScript('/canvas/i18n-canvas.js');
-      await loadScript('/canvas/lucide.js');
+      await Promise.all([
+        loadScript('/canvas/i18n-canvas.js'),
+        loadScript('/canvas/lucide.js'),
+      ]);
       scriptsReadyDone = true;
     })();
   }
@@ -63,8 +65,6 @@ async function bootEngineOnRoot(root: HTMLDivElement): Promise<void> {
     await ensureCanvasScripts();
     await mountInfiniteCanvasEngine(root);
     activeRoot = root;
-    const lucide = (window as unknown as { lucide?: { createIcons: () => void } }).lucide;
-    lucide?.createIcons?.();
     window.StudioI18n?.apply(root);
   })();
   try {
@@ -92,7 +92,8 @@ export const InfiniteCanvas = memo(function InfiniteCanvas({
 }) {
   const [error, setError] = useState<string | null>(null);
   const [materialLibraryOpen, setMaterialLibraryOpen] = useState(false);
-  /** 仅画布页整页刷新：黑底开屏视频；播完即渐隐揭开 */
+  const [engineReady, setEngineReady] = useState(false);
+  /** 仅画布页整页刷新：轻量静态过渡；就绪或超时即揭开 */
   const [bootSplash, setBootSplash] = useState(
     () => Boolean(shellActive) && isDocumentReload(),
   );
@@ -142,16 +143,6 @@ export const InfiniteCanvas = memo(function InfiniteCanvas({
     };
   }, []);
 
-  // 仅刷新场景预载开屏片
-  useLayoutEffect(() => {
-    if (!bootSplash) return;
-    const v = document.createElement('video');
-    v.preload = 'auto';
-    v.muted = true;
-    v.src = BRAND_BOOT_SPLASH_SRC;
-    v.load();
-  }, [bootSplash]);
-
   useLayoutEffect(() => {
     if (!shellActive) return;
 
@@ -192,6 +183,7 @@ export const InfiniteCanvas = memo(function InfiniteCanvas({
   const assignRootRef = useCallback((node: HTMLDivElement | null) => {
     rootRef.current = node;
     if (!node) {
+      setEngineReady(false);
       if (activeRoot && isInfiniteCanvasEngineMountedOn(activeRoot)) {
         disposeInfiniteCanvasEngine({ preserveEditor: true });
       }
@@ -201,6 +193,7 @@ export const InfiniteCanvas = memo(function InfiniteCanvas({
     if (activeRoot === node && isInfiniteCanvasEngineMountedOn(node)) {
       node.dataset.shellActive = shellActiveRef.current ? '1' : '0';
       applyShellActiveState(shellActiveRef.current);
+      setEngineReady(true);
       return;
     }
 
@@ -209,6 +202,7 @@ export const InfiniteCanvas = memo(function InfiniteCanvas({
     void bootEngineOnRoot(node)
       .then(() => {
         setError(null);
+        setEngineReady(true);
         applyShellActiveState(shellActiveRef.current);
       })
       .catch((err) => {
@@ -242,6 +236,7 @@ export const InfiniteCanvas = memo(function InfiniteCanvas({
       <AgentFloatingPanel rootRef={rootRef} active={shellActive} />
       <CanvasBootSplash
         visible={bootSplash && shellActive}
+        ready={engineReady}
         onCanDismiss={dismissBootSplash}
       />
     </div>

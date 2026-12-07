@@ -25025,28 +25025,33 @@ function fillGeneratorPendingSlot(gen, pendingId, urls, aspect=''){
     if(!Array.isArray(gen._stageSlots) || !gen._stageSlots.length){
         reserveGeneratorPendingSlots(gen, [pendingId]);
     }
-    let idx = gen._stageSlots.findIndex(s => s?.kind === 'pending' && String(s.id) === String(pendingId));
-    const stamp = String(aspect || gen._stageSlots[idx]?.aspect || '').trim();
+    const existingUrls = new Set(
+        gen._stageSlots
+            .filter(s => s?.kind === 'url')
+            .map(s => outputUrlValue(s.url))
+            .filter(Boolean)
+    );
+    const freshUrls = [];
+    for(const url of list){
+        if(existingUrls.has(url)) continue;
+        existingUrls.add(url);
+        freshUrls.push(url);
+    }
+    const idx = gen._stageSlots.findIndex(s => s?.kind === 'pending' && String(s.id) === String(pendingId));
+    const stamp = String(aspect || (idx >= 0 ? gen._stageSlots[idx]?.aspect : '') || '').trim();
     const asUrlSlot = (url) => (stamp ? { kind: 'url', url, aspect: stamp } : { kind: 'url', url });
     if(idx < 0){
         // 槽位已填过时勿再 push，否则视频台会出现两条相同结果
-        const existing = new Set(
-            gen._stageSlots
-                .filter(s => s?.kind === 'url')
-                .map(s => outputUrlValue(s.url))
-                .filter(Boolean)
-        );
-        list.forEach(url => {
-            if(existing.has(url)) return;
-            existing.add(url);
+        freshUrls.forEach(url => {
             gen._stageSlots.push(asUrlSlot(url));
         });
+    } else if(!freshUrls.length){
+        // SSE 已先填入同一张图时，移除残留的冗余 pending 占位槽
+        gen._stageSlots.splice(idx, 1);
     } else {
-        gen._stageSlots[idx] = asUrlSlot(list[0]);
-        for(let i = 1; i < list.length; i += 1){
-            const url = list[i];
-            if(gen._stageSlots.some(s => s?.kind === 'url' && outputUrlValue(s.url) === url)) continue;
-            gen._stageSlots.splice(idx + i, 0, asUrlSlot(url));
+        gen._stageSlots[idx] = asUrlSlot(freshUrls[0]);
+        for(let i = 1; i < freshUrls.length; i += 1){
+            gen._stageSlots.splice(idx + i, 0, asUrlSlot(freshUrls[i]));
         }
     }
     syncPreviewRoundUrlsFromStageSlots(gen);
@@ -25151,7 +25156,17 @@ function appendGeneratorHistory(gen, outputs, meta={}){
     const next = [...existing];
     const added = [];
     urls.forEach((url, ui) => {
-        if(seen.has(url)) return;
+        if(seen.has(url)){
+            const hit = next.find(item => item.url === url);
+            if(hit){
+                if(!hit.runMs && runMs > 0) hit.runMs = runMs;
+                if(!hit.pendingId && pendingId) hit.pendingId = pendingId;
+                if(!hit.run && run) hit.run = run;
+                if(!hit.aspect && aspect) hit.aspect = aspect;
+                if(hit.slotIndex == null && Number.isFinite(slotIndex)) hit.slotIndex = slotIndex + ui;
+            }
+            return;
+        }
         seen.add(url);
         added.push(url);
         next.push({
@@ -25229,6 +25244,21 @@ function appendGeneratorHistory(gen, outputs, meta={}){
                 gen.primaryUrl = primaryUrl;
                 gen.primaryPinned = true;
             } else {
+                gen.previewIndex = Math.max(0, order.length - 1);
+            }
+        }
+    } else if(pendingId && urls.length){
+        // SSE 可能已抢先把 URL 写入 gen.history，此时仍需把内存中转圈的 pending 槽原地替换成真实图片槽
+        if(gen.previewLayout !== 'anchor') gen.previewLayout = 'time';
+        const primaryUrl = outputUrlValue(gen.primaryUrl) || null;
+        fillGeneratorPendingSlot(gen, pendingId, urls, aspect);
+        if(generatorUsesTimeLayout(gen)){
+            const order = (gen.previewRoundUrls || []).map(outputUrlValue).filter(Boolean);
+            if((gen.primaryPinned || gen.primaryUrl) && primaryUrl && order.includes(primaryUrl)){
+                gen.previewIndex = order.indexOf(primaryUrl);
+                gen.primaryUrl = primaryUrl;
+                gen.primaryPinned = true;
+            } else if(order.length){
                 gen.previewIndex = Math.max(0, order.length - 1);
             }
         }
@@ -34898,11 +34928,17 @@ function videoPromptCapsule(id, host){
         const img = document.createElement('img');
         img.className = 'canvas-agent-mention-pill-thumb';
         img.alt = '';
+        img.dataset.fullSrc = url;
         img.src = canvasThumbUrl(url);
         img.addEventListener('error', () => {
             if(img.dataset.fallback) return;
             img.dataset.fallback = '1';
-            img.src = url;
+            void resolveDisplayMediaUrl(url).then(src => {
+                if(!img.isConnected) return;
+                const next = String(src || url);
+                if(next !== url && !next.startsWith('/uploads/')) img.dataset.ossDirect = '1';
+                if(img.getAttribute('src') !== next) img.setAttribute('src', next);
+            });
         });
         span.append(img);
     }
@@ -38874,7 +38910,39 @@ export function applyServerCanvasMutation(mutation = {}){
                 delete incoming.x;
                 delete incoming.y;
             }
+            const wasGenConsole = isGenConsoleNode(existing);
+            const prevUrls = wasGenConsole
+                ? new Set(generatorPreviewUrls(existing).map(outputUrlValue).filter(Boolean))
+                : null;
             Object.assign(existing, incoming);
+            if(wasGenConsole){
+                const nextUrls = generatorPreviewUrls(existing).map(outputUrlValue).filter(Boolean);
+                const newlyArrived = prevUrls ? nextUrls.filter(u => !prevUrls.has(u)) : [];
+                const hasActivePending = agentPendingCount(existing.id) > 0;
+                if(hasActivePending && (incoming.running === false || incoming.runStatus === 'done')){
+                    existing.running = true;
+                    existing.runStatus = 'running';
+                }
+                if(Array.isArray(existing._stageSlots) && existing._stageSlots.length){
+                    for(const url of newlyArrived){
+                        if(existing._stageSlots.some(s => s?.kind === 'url' && outputUrlValue(s.url) === url)) continue;
+                        const pendingIdx = existing._stageSlots.findIndex(s => s?.kind === 'pending');
+                        if(pendingIdx >= 0){
+                            const stamp = String(existing._stageSlots[pendingIdx]?.aspect || '').trim();
+                            existing._stageSlots[pendingIdx] = stamp ? { kind: 'url', url, aspect: stamp } : { kind: 'url', url };
+                        } else {
+                            existing._stageSlots.push({ kind: 'url', url });
+                        }
+                    }
+                    if(incoming.running === false && !hasActivePending){
+                        existing._stageSlots = existing._stageSlots.filter(s => s?.kind !== 'pending');
+                    }
+                    syncPreviewRoundUrlsFromStageSlots(existing);
+                    if(newlyArrived.length > 0 && generatorUsesTimeLayout(existing) && !existing.primaryPinned && !existing.primaryUrl && existing.previewRoundUrls?.length){
+                        existing.previewIndex = Math.max(0, existing.previewRoundUrls.length - 1);
+                    }
+                }
+            }
         } else nodes.push({ ...raw });
     }
     for(const edge of incomingConnections){
@@ -39624,10 +39692,24 @@ window.addEventListener('error', (e) => {
     if(!full) return;
     if(t.dataset.thumbWait === '1' || t.dataset.ossBind === '1') return;
     if(isCanvasThumbDisplaySrc(t) && retryCanvasThumbDisplay(t, full)) return;
-    if(t.dataset.ossFallback === '1') return;
+    if(t.dataset.ossFallback === '1'){
+        if(t.dataset.ossDirect === '1' && t.dataset.localFallback !== '1'){
+            t.dataset.localFallback = '1';
+            delete t.dataset.ossDirect;
+            if(t.getAttribute('src') !== full) t.setAttribute('src', full);
+        }
+        return;
+    }
     t.dataset.ossFallback = '1';
+    const isEditorCanvasImg = t.id === 'cropImage' || Boolean(t.closest?.('#cropCanvas, .image-edit-modal, .crop-canvas'));
+    if(isEditorCanvasImg){
+        if(t.getAttribute('src') !== full) t.setAttribute('src', full);
+        return;
+    }
     void resolveDisplayMediaUrl(full).then(src => {
+        if(!t.isConnected) return;
         const next = String(src || full);
+        if(next !== full && !next.startsWith('/uploads/')) t.dataset.ossDirect = '1';
         if(t.getAttribute('src') !== next) t.setAttribute('src', next);
     });
 }, true);
