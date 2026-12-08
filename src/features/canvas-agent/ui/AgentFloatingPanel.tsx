@@ -916,7 +916,12 @@ export function AgentFloatingPanel({
     if (!menu) return;
     const closeOnOutside = (event: PointerEvent) => {
       const target = event.target as HTMLElement | null;
-      if (target?.closest('.canvas-agent-menu') || target?.closest('.canvas-agent-composer-bar')) return;
+      const trigger = target?.closest<HTMLElement>('[data-agent-menu-trigger]')?.dataset.agentMenuTrigger;
+      if (
+        target?.closest('.canvas-agent-menu') ||
+        target?.closest('.canvas-agent-composer-bar') ||
+        (trigger && trigger === menu)
+      ) return;
       setMenu('');
     };
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -3256,8 +3261,12 @@ export function AgentFloatingPanel({
                 <button
                   type="button"
                   className="canvas-agent-session"
+                  data-agent-menu-trigger="history"
                   title={title ? `${title}（点击切换历史，双击重命名）` : '未命名对话（点击切换历史，双击重命名）'}
-                  onClick={() => setMenu((value) => (value === 'history' ? '' : 'history'))}
+                  onClick={() => {
+                    setArtifactsOpen(false);
+                    setMenu((value) => (value === 'history' ? '' : 'history'));
+                  }}
                   onDoubleClick={() => {
                     setMenu('');
                     setRenaming(true);
@@ -3383,12 +3392,17 @@ export function AgentFloatingPanel({
                 </button>
                 <button
                   type="button"
-                  className="canvas-agent-artifacts-icon"
+                  className={`canvas-agent-artifacts-icon${artifactsOpen ? ' is-active' : ''}`}
+                  data-agent-menu-trigger="artifacts"
                   aria-label={`任务产物${artifactFiles.length ? ` (${artifactFiles.length})` : ''}`}
                   title={`任务产物${artifactFiles.length ? ` (${artifactFiles.length})` : ''}`}
                   onClick={() => {
-                    setArtifactsOpen(true);
-                    setArtifactPath((current) => current || artifactFiles[0]?.path || '');
+                    setMenu('');
+                    setArtifactsOpen((openState) => {
+                      const next = !openState;
+                      if (next) setArtifactPath((current) => current || artifactFiles[0]?.path || '');
+                      return next;
+                    });
                   }}
                 >
                   <FileText strokeWidth={1.65} aria-hidden="true" />
@@ -3399,8 +3413,8 @@ export function AgentFloatingPanel({
                 <button
                   type="button"
                   className={expanded && !floating ? 'is-active' : undefined}
-                  aria-label={expanded && !floating ? '还原右侧侧栏' : '展开居中大窗'}
-                  title={expanded && !floating ? '还原右侧侧栏' : '展开居中大窗'}
+                  aria-label={expanded && !floating ? '停靠回右侧' : '展开居中浮窗'}
+                  title={expanded && !floating ? '停靠回右侧' : '展开居中浮窗'}
                   onClick={() => {
                     if (floating) {
                       setMenu('');
@@ -3427,9 +3441,13 @@ export function AgentFloatingPanel({
                 <button
                   type="button"
                   className={menu === 'more' ? 'is-active' : undefined}
+                  data-agent-menu-trigger="more"
                   aria-label="更多"
                   title="更多"
-                  onClick={() => setMenu((value) => (value === 'more' ? '' : 'more'))}
+                  onClick={() => {
+                    setArtifactsOpen(false);
+                    setMenu((value) => (value === 'more' ? '' : 'more'));
+                  }}
                 >
                   <MoreHorizontal strokeWidth={1.65} aria-hidden="true" />
                 </button>
