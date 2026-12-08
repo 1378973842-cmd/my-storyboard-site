@@ -681,6 +681,12 @@ export function AgentFloatingPanel({
   const [portalRoot, setPortalRoot] = useState<HTMLDivElement | null>(null);
   const [open, setOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [expandedRect, setExpandedRect] = useState<{
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  } | null>(null);
   const [floating, setFloating] = useState(false);
   const [floatingPosition, setFloatingPosition] = useState({ x: 24, y: 84 });
   const [floatingHeight, setFloatingHeight] = useState(560);
@@ -981,6 +987,70 @@ export function AgentFloatingPanel({
     setRenamingHistoryDraft('');
   }, [menu]);
 
+  const exitExpanded = useCallback(() => {
+    setMenu('');
+    setExpanded(false);
+    setExpandedRect(null);
+  }, []);
+
+  useEffect(() => {
+    if (!open || !expanded || floating) {
+      setExpandedRect(null);
+    }
+  }, [expanded, floating, open]);
+
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!panel || floating) return;
+    if (!open || !expanded || !expandedRect) {
+      panel.style.left = '';
+      panel.style.top = '';
+      panel.style.right = '';
+      panel.style.bottom = '';
+      panel.style.height = '';
+      panel.style.marginInline = '';
+      panel.style.transform = '';
+      if (expanded && !expandedRect) {
+        panel.style.width = '';
+      }
+    }
+  }, [expanded, expandedRect, floating, open]);
+
+  useEffect(() => {
+    if (!open || !expanded || floating || !expandedRect) return;
+    const clampToViewport = () => {
+      if (window.matchMedia('(max-width: 720px)').matches) {
+        setExpandedRect(null);
+        return;
+      }
+      const root = portalRoot;
+      if (!root) return;
+      const maxWidth = Math.max(360, root.clientWidth - 24);
+      const maxHeight = Math.max(320, root.clientHeight - 24);
+      setExpandedRect((prev) => {
+        if (!prev) return prev;
+        const nextWidth = Math.min(maxWidth, Math.max(360, prev.width));
+        const nextHeight = Math.min(maxHeight, Math.max(320, prev.height));
+        const maxX = Math.max(12, root.clientWidth - nextWidth - 12);
+        const maxY = Math.max(12, root.clientHeight - nextHeight - 12);
+        const nextX = Math.min(maxX, Math.max(12, prev.x));
+        const nextY = Math.min(maxY, Math.max(12, prev.y));
+        if (
+          nextWidth === prev.width &&
+          nextHeight === prev.height &&
+          nextX === prev.x &&
+          nextY === prev.y
+        ) {
+          return prev;
+        }
+        return { x: nextX, y: nextY, width: nextWidth, height: nextHeight };
+      });
+    };
+    clampToViewport();
+    window.addEventListener('resize', clampToViewport);
+    return () => window.removeEventListener('resize', clampToViewport);
+  }, [expanded, expandedRect, floating, open, portalRoot]);
+
   useEffect(() => {
     if (!open || !expanded || floating) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -989,14 +1059,13 @@ export function AgentFloatingPanel({
       if (target?.closest?.('.canvas-agent-history-rename-input, .canvas-agent-title-input')) return;
       event.preventDefault();
       event.stopPropagation();
-      setMenu('');
-      setExpanded(false);
+      exitExpanded();
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [expanded, floating, open]);
+  }, [exitExpanded, expanded, floating, open]);
 
   useEffect(() => {
     const sync = () => {
@@ -1256,6 +1325,7 @@ export function AgentFloatingPanel({
   const applyHomeLaunch = useCallback((payload: HomeAgentLaunchPayload) => {
     setOpen(true);
     setExpanded(false);
+    setExpandedRect(null);
     setMenu('');
     if (payload.agentModel && AGENT_MODEL_OPTIONS.some((item) => item.id === payload.agentModel)) {
       setAgentModel(writeStoredAgentModel(payload.agentModel));
@@ -2801,19 +2871,33 @@ export function AgentFloatingPanel({
 
   const beginPanelDrag = useCallback(
     (event: ReactPointerEvent<HTMLElement>) => {
-      if (!floating || event.button !== 0) return;
-      if ((event.target as HTMLElement).closest('button,input,textarea,.canvas-agent-composer-input')) return;
+      if ((!floating && !expanded) || event.button !== 0) return;
+      if (expanded && !floating && window.matchMedia('(max-width: 720px)').matches) return;
+      if ((event.target as HTMLElement).closest('button,input,textarea,.canvas-agent-composer-input,.canvas-agent-menu')) return;
       const root = portalRoot;
       const panel = panelRef.current;
       if (!root || !panel) return;
       event.preventDefault();
       event.stopPropagation();
+      const isExpandedFloating = expanded && !floating;
+      const rootRect = root.getBoundingClientRect();
+      const panelRect = panel.getBoundingClientRect();
+      const panelWidth = Math.round(panelRect.width);
+      const panelHeight = Math.round(panelRect.height);
       const startX = event.clientX;
       const startY = event.clientY;
-      const start = { ...floatingPosition };
-      const maxX = Math.max(12, root.clientWidth - panel.offsetWidth - 12);
-      const maxY = Math.max(72, root.clientHeight - panel.offsetHeight - 12);
+      const start = isExpandedFloating
+        ? {
+            x: Math.round(panelRect.left - rootRect.left),
+            y: Math.round(panelRect.top - rootRect.top),
+          }
+        : { ...floatingPosition };
+      const minX = 12;
+      const minY = isExpandedFloating ? 12 : 72;
+      const maxX = Math.max(minX, root.clientWidth - (isExpandedFloating ? panelWidth : panel.offsetWidth) - 12);
+      const maxY = Math.max(minY, root.clientHeight - (isExpandedFloating ? panelHeight : panel.offsetHeight) - 12);
       let latest = start;
+      let moved = false;
       let frame = 0;
       let finished = false;
       const capture = event.currentTarget;
@@ -2834,6 +2918,22 @@ export function AgentFloatingPanel({
         window.removeEventListener('blur', finish);
         capture.removeEventListener('lostpointercapture', finish);
         try { capture.releasePointerCapture(event.pointerId); } catch { /* already released */ }
+        if (isExpandedFloating) {
+          if (moved) {
+            panel.style.transform = '';
+            panel.style.left = `${latest.x}px`;
+            panel.style.top = `${latest.y}px`;
+            panel.style.width = `${panelWidth}px`;
+            panel.style.height = `${panelHeight}px`;
+            panel.style.right = 'auto';
+            panel.style.bottom = 'auto';
+            panel.style.marginInline = '0';
+            setExpandedRect({ x: latest.x, y: latest.y, width: panelWidth, height: panelHeight });
+          }
+          panel.style.willChange = '';
+          panel.classList.remove('is-dragging');
+          return;
+        }
         const placement = resolveFloatingPlacement(
           root,
           panel,
@@ -2858,11 +2958,15 @@ export function AgentFloatingPanel({
         }
         moveEvent.preventDefault();
         moveEvent.stopPropagation();
-        latest = {
-          x: Math.min(maxX, Math.max(12, start.x + moveEvent.clientX - startX)),
-          y: Math.min(maxY, Math.max(72, start.y + moveEvent.clientY - startY)),
+        const next = {
+          x: Math.min(maxX, Math.max(minX, Math.round(start.x + moveEvent.clientX - startX))),
+          y: Math.min(maxY, Math.max(minY, Math.round(start.y + moveEvent.clientY - startY))),
         };
-        if (!frame) frame = requestAnimationFrame(paint);
+        if (next.x !== latest.x || next.y !== latest.y) {
+          moved = true;
+          latest = next;
+          if (!frame) frame = requestAnimationFrame(paint);
+        }
       };
       window.addEventListener('pointermove', move, true);
       window.addEventListener('pointerup', finish, true);
@@ -2870,28 +2974,39 @@ export function AgentFloatingPanel({
       window.addEventListener('blur', finish);
       capture.addEventListener('lostpointercapture', finish);
     },
-    [floating, floatingHeight, floatingPosition, portalRoot],
+    [expanded, floating, floatingHeight, floatingPosition, portalRoot],
   );
 
   const beginResize = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>, direction: 'left' | 'right' | 'bottom' | 'corner' = 'left') => {
-      if (event.button !== 0 || expanded) return;
+      if (event.button !== 0) return;
+      const isExpandedFloating = expanded && !floating;
+      if (isExpandedFloating && (direction === 'left' || window.matchMedia('(max-width: 720px)').matches)) return;
       event.preventDefault();
       event.stopPropagation();
       const root = portalRoot;
       const panel = panelRef.current;
       if (!panel) return;
+      const rootRect = root?.getBoundingClientRect();
+      const panelRect = panel.getBoundingClientRect();
+      const startLeft = rootRect ? Math.round(panelRect.left - rootRect.left) : 0;
+      const startTop = rootRect ? Math.round(panelRect.top - rootRect.top) : 72;
       const startX = event.clientX;
       const startY = event.clientY;
-      const startWidth = panel.offsetWidth;
-      const startHeight = panel.offsetHeight;
-      const maxWidth = floating
-        ? Math.max(360, Math.min(720, (root?.clientWidth || 900) - 24))
-        : 680;
-      const maxHeight = floating
-        ? Math.max(320, Math.min(760, (root?.clientHeight || 800) - 24))
-        : 760;
+      const startWidth = Math.round(panelRect.width);
+      const startHeight = Math.round(panelRect.height);
+      const maxWidth = isExpandedFloating
+        ? Math.max(360, (root?.clientWidth || window.innerWidth) - startLeft - 12)
+        : floating
+          ? Math.max(360, Math.min(720, (root?.clientWidth || 900) - 24))
+          : 680;
+      const maxHeight = isExpandedFloating
+        ? Math.max(320, (root?.clientHeight || window.innerHeight) - startTop - 12)
+        : floating
+          ? Math.max(320, Math.min(760, (root?.clientHeight || 800) - 24))
+          : 760;
       let finished = false;
+      let moved = false;
       const capture = event.currentTarget;
       try { capture.setPointerCapture(event.pointerId); } catch { /* best effort */ }
       panel.classList.add('is-resizing');
@@ -2900,6 +3015,16 @@ export function AgentFloatingPanel({
       let pendingHeight = startHeight;
       const paint = () => {
         frame = 0;
+        if (isExpandedFloating) {
+          panel.style.left = `${startLeft}px`;
+          panel.style.top = `${startTop}px`;
+          panel.style.right = 'auto';
+          panel.style.bottom = 'auto';
+          panel.style.marginInline = '0';
+          panel.style.width = `${pendingWidth}px`;
+          panel.style.height = `${pendingHeight}px`;
+          return;
+        }
         panel.style.width = `${pendingWidth}px`;
         if (floating) {
           panel.style.height = `${pendingHeight}px`;
@@ -2920,9 +3045,17 @@ export function AgentFloatingPanel({
         window.removeEventListener('blur', finish);
         capture.removeEventListener('lostpointercapture', finish);
         try { capture.releasePointerCapture(event.pointerId); } catch { /* already released */ }
+        panel.classList.remove('is-resizing');
+        if (isExpandedFloating) {
+          if (moved) {
+            const finalWidth = Math.max(360, Math.round(pendingWidth));
+            const finalHeight = Math.max(320, Math.round(pendingHeight));
+            setExpandedRect({ x: startLeft, y: startTop, width: finalWidth, height: finalHeight });
+          }
+          return;
+        }
         const finalWidth = panel.offsetWidth;
         const finalHeight = panel.offsetHeight;
-        panel.classList.remove('is-resizing');
         setWidth(Math.max(360, finalWidth));
         if (floating) {
           setFloatingHeight(Math.max(320, finalHeight));
@@ -2940,17 +3073,24 @@ export function AgentFloatingPanel({
         }
         moveEvent.preventDefault();
         moveEvent.stopPropagation();
-        if (!floating) {
-          pendingWidth = Math.max(360, Math.min(maxWidth, startWidth + startX - moveEvent.clientX));
+        let nextWidth = pendingWidth;
+        let nextHeight = pendingHeight;
+        if (!floating && !isExpandedFloating) {
+          nextWidth = Math.max(360, Math.min(maxWidth, startWidth + startX - moveEvent.clientX));
         } else if (direction === 'right' || direction === 'corner') {
-          pendingWidth = Math.max(360, Math.min(maxWidth, startWidth + moveEvent.clientX - startX));
+          nextWidth = Math.max(360, Math.min(maxWidth, Math.round(startWidth + moveEvent.clientX - startX)));
           if (direction === 'corner') {
-            pendingHeight = Math.max(320, Math.min(maxHeight, startHeight + moveEvent.clientY - startY));
+            nextHeight = Math.max(320, Math.min(maxHeight, Math.round(startHeight + moveEvent.clientY - startY)));
           }
         } else if (direction === 'bottom') {
-          pendingHeight = Math.max(320, Math.min(maxHeight, startHeight + moveEvent.clientY - startY));
+          nextHeight = Math.max(320, Math.min(maxHeight, Math.round(startHeight + moveEvent.clientY - startY)));
         }
-        if (!frame) frame = requestAnimationFrame(paint);
+        if (nextWidth !== pendingWidth || nextHeight !== pendingHeight) {
+          moved = true;
+          pendingWidth = nextWidth;
+          pendingHeight = nextHeight;
+          if (!frame) frame = requestAnimationFrame(paint);
+        }
       };
       window.addEventListener('pointermove', move, true);
       window.addEventListener('pointerup', finish, true);
@@ -3025,7 +3165,17 @@ export function AgentFloatingPanel({
         bottom: 'auto',
       }
     : expanded
-      ? undefined
+      ? expandedRect
+        ? {
+            left: expandedRect.x,
+            top: expandedRect.y,
+            width: expandedRect.width,
+            height: expandedRect.height,
+            right: 'auto',
+            bottom: 'auto',
+            marginInline: 0,
+          }
+        : undefined
       : { width };
   const contextRemaining = Math.max(0, Math.min(100, contextUsage?.remainingPercent ?? 100));
   const contextRingRadius = 7;
@@ -3065,8 +3215,7 @@ export function AgentFloatingPanel({
             exit={{ opacity: 0 }}
             transition={{ duration: 0.18 }}
             onMouseDown={() => {
-              setMenu('');
-              setExpanded(false);
+              exitExpanded();
             }}
           />
         ) : null}
@@ -3087,7 +3236,7 @@ export function AgentFloatingPanel({
                 className="canvas-agent-resize is-dock-left"
                 onPointerDown={(event) => beginResize(event, 'left')}
               />
-            ) : floating ? (
+            ) : floating || expanded ? (
               <>
                 <div
                   className="canvas-agent-resize is-floating-right"
@@ -3267,13 +3416,20 @@ export function AgentFloatingPanel({
                   aria-label={expanded && !floating ? '还原右侧侧栏' : '展开居中大窗'}
                   title={expanded && !floating ? '还原右侧侧栏' : '展开居中大窗'}
                   onClick={() => {
-                    setMenu('');
                     if (floating) {
+                      setMenu('');
                       setFloating(false);
+                      setExpandedRect(null);
                       setExpanded(true);
                       return;
                     }
-                    setExpanded((value) => !value);
+                    if (expanded) {
+                      exitExpanded();
+                      return;
+                    }
+                    setMenu('');
+                    setExpandedRect(null);
+                    setExpanded(true);
                   }}
                 >
                   {expanded && !floating ? (

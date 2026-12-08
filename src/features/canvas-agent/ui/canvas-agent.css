@@ -73,16 +73,24 @@ html.canvas-image-edit-open .canvas-agent-layer {
   max-height: calc(100% - 84px);
 }
 
-.canvas-agent-panel.is-floating .canvas-agent-header {
+.canvas-agent-panel.is-floating .canvas-agent-header,
+.canvas-agent-panel.is-expanded .canvas-agent-header {
   cursor: grab;
   touch-action: none;
 }
 
-.canvas-agent-panel.is-floating .canvas-agent-header:active {
+.canvas-agent-panel.is-floating .canvas-agent-header:active,
+.canvas-agent-panel.is-expanded .canvas-agent-header:active {
   cursor: grabbing;
 }
 
-.canvas-agent-panel.is-floating.is-dragging {
+.canvas-agent-panel.is-floating .canvas-agent-menu,
+.canvas-agent-panel.is-expanded .canvas-agent-menu {
+  cursor: default;
+}
+
+.canvas-agent-panel.is-floating.is-dragging,
+.canvas-agent-panel.is-expanded.is-dragging {
   transition: none;
   user-select: none;
 }
@@ -1374,6 +1382,10 @@ html.canvas-image-edit-open .canvas-agent-layer {
     display: none;
   }
 
+  .canvas-agent-panel.is-expanded .canvas-agent-header {
+    cursor: default;
+  }
+
   .canvas-agent-menu-more .canvas-agent-dock-toggle {
     display: none;
   }
@@ -2654,6 +2666,7 @@ details.canvas-agent-turn-label[open] > summary::after {
   bottom: 24px;
   width: 8px;
   cursor: ew-resize;
+  z-index: 5;
 }
 .canvas-agent-resize.is-floating-bottom {
   left: 20px;
@@ -2663,6 +2676,7 @@ details.canvas-agent-turn-label[open] > summary::after {
   width: auto;
   height: 8px;
   cursor: ns-resize;
+  z-index: 5;
 }
 .canvas-agent-resize.is-floating-corner {
   left: auto;
