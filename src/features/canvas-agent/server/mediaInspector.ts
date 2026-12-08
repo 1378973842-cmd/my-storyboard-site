@@ -25,6 +25,22 @@ export function sanitizeToolUrl(url: unknown): string {
   return /^data:/i.test(text) ? '[inline-image]' : text;
 }
 
+/** 剥离可能夹带的堆栈行与服务端绝对路径，避免向模型暴露服务器目录结构。 */
+export function sanitizeErrorForModel(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  let text = raw.replace(/\r?\n\s+at\s+[^\r\n]*/g, '').trim();
+  const cwd = process.cwd();
+  if (cwd) {
+    text = text.split(cwd).join('[server-path]');
+    const posixCwd = cwd.replace(/\\/g, '/');
+    if (posixCwd !== cwd) text = text.split(posixCwd).join('[server-path]');
+  }
+  text = text
+    .replace(/(?<![A-Za-z0-9_:])[A-Za-z]:[\\/][^\s'"`),\]}]+/g, '[server-path]')
+    .replace(/(?<![A-Za-z0-9_.:/])\/(?:root|home|Users|var|opt|etc|tmp|srv|mnt|app|usr)\/[^\s'"`),\]}]+/g, '[server-path]');
+  return text.trim();
+}
+
 export function reconcileRealCanvasAnchors(
   canvasNodes: NodeLike[],
   _effectedNodes: unknown,
@@ -227,7 +243,7 @@ async function extractVideoFramesForVisionUnlocked(
       file = remote.path;
       cleanupRemote = remote.cleanup;
     } catch (error) {
-      return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: `远程视频下载失败：${error instanceof Error ? error.message : String(error)}` };
+      return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: `远程视频下载失败：${sanitizeErrorForModel(error)}` };
     }
   }
   if (!file) {
@@ -236,7 +252,7 @@ async function extractVideoFramesForVisionUnlocked(
   let outDir = '';
   try { outDir = agentFramesDir(visionRoot); } catch (error) {
     cleanupRemote();
-    return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: `无法创建抽帧目录：${error instanceof Error ? error.message : String(error)}` };
+    return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: `无法创建抽帧目录：${sanitizeErrorForModel(error)}` };
   }
   const duration = Number(latest.duration) > 0 ? Number(latest.duration) : 10;
   const atSec = Array.isArray(options.atSec)
@@ -285,7 +301,7 @@ async function extractVideoFramesForVisionUnlocked(
         join(outDir, `${prefix}%03d.jpg`),
       ], { timeout: 30000, maxBuffer: 10 * 1024 * 1024 });
     } catch (error) {
-      firstError = `ffmpeg 序列抽帧失败：${error instanceof Error ? error.message : String(error)}`;
+      firstError = `ffmpeg 序列抽帧失败：${sanitizeErrorForModel(error)}`;
     }
     const names = readdirSync(outDir).filter((name) => name.startsWith(prefix) && /\.jpg$/i.test(name)).sort();
     for (let i = 0; i < names.length; i += 1) {
@@ -305,7 +321,7 @@ async function extractVideoFramesForVisionUnlocked(
         if (existsSync(target) && statSync(target).size > 0) extracted.push({ path: target, time: sec });
         else if (!firstError) firstError = `ffmpeg 未生成有效帧 @ ${sec.toFixed(2)}s`;
       } catch (error) {
-        if (!firstError) firstError = `ffmpeg 抽帧失败 @ ${sec.toFixed(2)}s：${error instanceof Error ? error.message : String(error)}`;
+        if (!firstError) firstError = `ffmpeg 抽帧失败 @ ${sec.toFixed(2)}s：${sanitizeErrorForModel(error)}`;
       }
     }
   }
@@ -327,7 +343,7 @@ async function extractVideoFramesForVisionUnlocked(
         }
       }
     } catch (error) {
-      if (!firstError) firstError = `接触表生成失败：${error instanceof Error ? error.message : String(error)}`;
+      if (!firstError) firstError = `接触表生成失败：${sanitizeErrorForModel(error)}`;
       frames = frames.slice(0, 8);
       for (const item of framePaths.slice(8)) {
         try { unlinkSync(item); } catch { /* ignore */ }
@@ -669,7 +685,7 @@ export async function executeInspectionTool(
         taskSummary: context.taskSummary || '',
       }));
     } catch (error) {
-      return JSON.stringify({ status: 'error', msg: error instanceof Error ? error.message : String(error) });
+      return JSON.stringify({ status: 'error', msg: sanitizeErrorForModel(error) });
     }
   }
   const selectedKey = idOf(args.node_key ?? args.nodeId);
@@ -750,7 +766,7 @@ export async function executeInspectionTool(
             aspectRatio: aspectRatioLabel(metadataWidth, metadataHeight),
           } : {}),
           ...(crop ? { crop } : {}),
-          error: error instanceof Error ? error.message : String(error),
+          error: sanitizeErrorForModel(error),
         });
       }
     }

@@ -5,6 +5,7 @@ import {
   REACT_CONTINUABLE_TOOL_NAMES,
 } from '../core/reactLoopTools.js';
 import { isConcurrencySafeLiveTool } from './liveToolExecutor.js';
+import { sanitizeErrorForModel } from './mediaInspector.js';
 
 export type LiveToolCall = {
   id: string;
@@ -231,7 +232,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       try {
         return await deps.executeTool(call, { round });
       } catch (error) {
-        return { content: JSON.stringify({ status: 'error', error: error instanceof Error ? error.message : String(error) }) };
+        return { content: JSON.stringify({ status: 'error', error: sanitizeErrorForModel(error) }) };
       }
     };
     const recordOutcome = (call: LiveToolCall, outcome: LiveToolOutcome) => {
