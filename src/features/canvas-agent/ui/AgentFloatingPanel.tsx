@@ -28,18 +28,21 @@ import {
   Image as ImageIcon,
   ImagePlus,
   LayoutGrid,
-  MessageSquarePlus,
+  Maximize2,
   Mic,
+  Minimize2,
   MoreHorizontal,
   Move,
   Paperclip,
   PanelRight,
   PanelRightClose,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
   Sparkles,
+  SquarePen,
   Star,
   ThumbsDown,
   ThumbsUp,
@@ -3065,15 +3068,6 @@ export function AgentFloatingPanel({
               </>
             ) : null}
             <header className="canvas-agent-header" onPointerDown={beginPanelDrag}>
-              <button
-                type="button"
-                className="canvas-agent-icon"
-                aria-label="新对话"
-                title="新对话"
-                onClick={startNewConversation}
-              >
-                <MessageSquarePlus aria-hidden="true" />
-              </button>
               {renaming ? (
                 <input
                   className="canvas-agent-title-input"
@@ -3084,16 +3078,22 @@ export function AgentFloatingPanel({
                   onKeyDown={(event) => {
                     event.stopPropagation();
                     if (event.key === 'Enter') void persistTitle();
+                    else if (event.key === 'Escape') setRenaming(false);
                   }}
                 />
               ) : (
                 <button
                   type="button"
                   className="canvas-agent-session"
+                  title={title ? `${title}（点击切换历史，双击重命名）` : '未命名对话（点击切换历史，双击重命名）'}
                   onClick={() => setMenu((value) => (value === 'history' ? '' : 'history'))}
+                  onDoubleClick={() => {
+                    setMenu('');
+                    setRenaming(true);
+                  }}
                 >
                   <span>{title || '未命名对话'}</span>
-                  <ChevronDown aria-hidden="true" />
+                  <ChevronDown strokeWidth={1.65} aria-hidden="true" />
                 </button>
               )}
               {menu === 'history' ? (
@@ -3141,35 +3141,56 @@ export function AgentFloatingPanel({
               <div className="canvas-agent-header-actions">
                 <button
                   type="button"
+                  aria-label="新对话"
+                  title="新对话"
+                  onClick={startNewConversation}
+                >
+                  <SquarePen strokeWidth={1.65} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
                   className="canvas-agent-artifacts-icon"
-                  aria-label={`创作文本${artifactFiles.length ? ` (${artifactFiles.length})` : ''}`}
-                  title={`创作文本${artifactFiles.length ? ` (${artifactFiles.length})` : ''}`}
+                  aria-label={`任务产物${artifactFiles.length ? ` (${artifactFiles.length})` : ''}`}
+                  title={`任务产物${artifactFiles.length ? ` (${artifactFiles.length})` : ''}`}
                   onClick={() => {
                     setArtifactsOpen(true);
                     setArtifactPath((current) => current || artifactFiles[0]?.path || '');
                   }}
                 >
-                  <FileText aria-hidden="true" />
+                  <FileText strokeWidth={1.65} aria-hidden="true" />
                   {artifactFiles.length ? (
                     <span className="canvas-agent-artifacts-badge">{artifactFiles.length}</span>
                   ) : null}
                 </button>
                 <button
                   type="button"
-                  className="canvas-agent-dock-toggle"
-                  aria-label={floating ? '停靠在右侧' : '切换为浮窗'}
-                  title={floating ? '停靠在右侧' : '切换为浮窗'}
-                  onClick={toggleFloating}
+                  className={expanded && !floating ? 'is-active' : undefined}
+                  aria-label={expanded && !floating ? '还原右侧侧栏' : '展开居中大窗'}
+                  title={expanded && !floating ? '还原右侧侧栏' : '展开居中大窗'}
+                  onClick={() => {
+                    setMenu('');
+                    if (floating) {
+                      setFloating(false);
+                      setExpanded(true);
+                      return;
+                    }
+                    setExpanded((value) => !value);
+                  }}
                 >
-                  {floating ? <PanelRight aria-hidden="true" /> : <Move aria-hidden="true" />}
-                  <span>{floating ? '停靠在右侧' : '切换为浮窗'}</span>
+                  {expanded && !floating ? (
+                    <Minimize2 strokeWidth={1.65} aria-hidden="true" />
+                  ) : (
+                    <Maximize2 strokeWidth={1.65} aria-hidden="true" />
+                  )}
                 </button>
                 <button
                   type="button"
+                  className={menu === 'more' ? 'is-active' : undefined}
                   aria-label="更多"
+                  title="更多"
                   onClick={() => setMenu((value) => (value === 'more' ? '' : 'more'))}
                 >
-                  <MoreHorizontal aria-hidden="true" />
+                  <MoreHorizontal strokeWidth={1.65} aria-hidden="true" />
                 </button>
                 <button
                   type="button"
@@ -3177,11 +3198,35 @@ export function AgentFloatingPanel({
                   title="收起面板"
                   onClick={() => { setOpen(false); setMenu(''); }}
                 >
-                  <PanelRightClose aria-hidden="true" />
+                  <PanelRightClose strokeWidth={1.65} aria-hidden="true" />
                 </button>
               </div>
               {menu === 'more' ? (
                 <div className="canvas-agent-menu canvas-agent-menu-more">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenu('');
+                      setRenaming(true);
+                    }}
+                  >
+                    <span className="canvas-agent-menu-icon"><Pencil aria-hidden="true" /></span>
+                    重命名对话
+                  </button>
+                  <button
+                    type="button"
+                    className="canvas-agent-dock-toggle"
+                    aria-label={floating ? '停靠在右侧' : '切换为浮窗'}
+                    onClick={() => {
+                      toggleFloating();
+                      setMenu('');
+                    }}
+                  >
+                    <span className="canvas-agent-menu-icon">
+                      {floating ? <PanelRight aria-hidden="true" /> : <Move aria-hidden="true" />}
+                    </span>
+                    {floating ? '停靠在右侧' : '切换为浮窗'}
+                  </button>
                   <button
                     type="button"
                     className={hideDeprecated ? 'is-checked' : ''}
