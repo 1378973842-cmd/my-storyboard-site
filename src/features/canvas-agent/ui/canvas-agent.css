@@ -16,16 +16,6 @@ html.canvas-image-edit-open .canvas-agent-layer {
   display: none;
 }
 
-.canvas-agent-backdrop {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  pointer-events: auto;
-  background: rgba(0, 0, 0, 0.34);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
-}
-
 .canvas-agent-panel {
   position: absolute;
   top: 0;
@@ -2967,9 +2957,6 @@ details.canvas-agent-turn-label[open] > summary::after {
 /* ── 画布亮色模式（暖纸浅色玻璃 + 深墨正文 + 深琥珀强调）── */
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-layer {
   color: #1c1917;
-}
-.infinite-canvas-root:not(.theme-dark) .canvas-agent-backdrop {
-  background: rgba(15, 23, 42, 0.12);
 }
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-panel,
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-toggle {

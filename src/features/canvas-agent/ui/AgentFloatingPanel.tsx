@@ -3205,20 +3205,6 @@ export function AgentFloatingPanel({
       onKeyUpCapture={stopEvent}
     >
       <AnimatePresence initial={false}>
-        {open && expanded && !floating ? (
-          <motion.div
-            key="backdrop"
-            className="canvas-agent-backdrop"
-            aria-hidden="true"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.18 }}
-            onMouseDown={() => {
-              exitExpanded();
-            }}
-          />
-        ) : null}
         {open ? (
           <motion.aside
             ref={panelRef}
