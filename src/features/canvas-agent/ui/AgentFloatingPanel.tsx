@@ -1133,7 +1133,7 @@ export function AgentFloatingPanel({
     };
   }, [floating, floatingHeight, floatingPosition, portalRoot]);
 
-  const clearConversationView = useCallback(() => {
+  const clearConversationView = useCallback((options?: { clearList?: boolean }) => {
     sessionEpochRef.current += 1;
     activeStreamIdRef.current += 1;
     abortRef.current?.abort();
@@ -1167,7 +1167,7 @@ export function AgentFloatingPanel({
     setTitle('探索创作方向');
     setMessages([]);
     replaceProposals([]);
-    setConversations([]);
+    if (options?.clearList) setConversations([]);
     setToolLogs([]);
     setError('');
     setNotice('');
@@ -1384,7 +1384,7 @@ export function AgentFloatingPanel({
     const canvasId = activeCanvasId || getCanvasSnapshot().canvasId;
     if (!canvasId || loadedCanvasIdRef.current === canvasId) return;
     loadedCanvasIdRef.current = canvasId;
-    clearConversationView();
+    clearConversationView({ clearList: true });
     const loadEpoch = sessionEpochRef.current;
     void refreshConversations(canvasId)
       .then((items) => {
@@ -1400,6 +1400,7 @@ export function AgentFloatingPanel({
 
   const startNewConversation = useCallback(() => {
     clearConversationView();
+    setArtifactsOpen(false);
     setOpen(true);
   }, [clearConversationView]);
 
@@ -1411,7 +1412,7 @@ export function AgentFloatingPanel({
         const items = await refreshConversations(canvasId);
         if (conversationId === id) {
           if (items[0]) await showConversation(items[0].id);
-          else clearConversationView();
+          else clearConversationView({ clearList: true });
         }
       } catch (deleteError) {
         setError(deleteError instanceof Error ? deleteError.message : String(deleteError));
@@ -3264,8 +3265,15 @@ export function AgentFloatingPanel({
                   data-agent-menu-trigger="history"
                   title={title ? `${title}（点击切换历史，双击重命名）` : '未命名对话（点击切换历史，双击重命名）'}
                   onClick={() => {
+                    const nextMenu = menu === 'history' ? '' : 'history';
                     setArtifactsOpen(false);
-                    setMenu((value) => (value === 'history' ? '' : 'history'));
+                    setMenu(nextMenu);
+                    if (nextMenu === 'history') {
+                      const canvasId = activeCanvasId || getCanvasSnapshot().canvasId;
+                      if (canvasId) {
+                        void refreshConversations(canvasId).catch(() => { /* keep existing history visible */ });
+                      }
+                    }
                   }}
                   onDoubleClick={() => {
                     setMenu('');
