@@ -91,7 +91,7 @@ import { agentPlaybooks, canvasSkillRegistry } from '../tools/skillRegistry';
 import { AGENT_CREATABLE_NODE_TYPES } from '../types';
 import type { CanvasNodeSnapshot } from '../types';
 import { AskCardView } from './AskCardView';
-import { evaluateAutoWake } from '../core/autoWake';
+import { buildAutoWakeSuffix, evaluateAutoWake } from '../core/autoWake';
 import { mediaRunState, mergeEffectedNodes } from '../core/effectLedger';
 import { latestActiveConversationError, nodeAlreadyRunForApproval, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
@@ -709,6 +709,7 @@ export function AgentFloatingPanel({
   const effectedRef = useRef<Array<{ id: string; nodeType: string; label?: string }>>([]);
   const playbookIdRef = useRef('');
   const sessionPlaybookRef = useRef('');
+  const hasActiveWorkflowRef = useRef(false);
   const appliedSkillRef = useRef('');
   const sessionEpochRef = useRef(0);
   const activeStreamIdRef = useRef(0);
@@ -1158,6 +1159,7 @@ export function AgentFloatingPanel({
     citedNodesRef.current = [];
     effectedRef.current = [];
     sessionPlaybookRef.current = '';
+    hasActiveWorkflowRef.current = false;
     askHistoryRef.current = [];
     askedRef.current = new Set();
     manualRunSettledRef.current.clear();
@@ -1212,6 +1214,7 @@ export function AgentFloatingPanel({
     anchorWatchRef.current = false;
     anchorWatchBaselineRef.current.clear();
     autoWakeupRef.current = false;
+    hasActiveWorkflowRef.current = false;
     setImpactChoice(null);
     setLocalRunCards({});
     setRollbackConfirmId('');
@@ -1224,6 +1227,7 @@ export function AgentFloatingPanel({
     conversationIdRef.current = data.conversation.id;
     citedNodesRef.current = Array.isArray(data.citedNodes) ? data.citedNodes : [];
     effectedRef.current = Array.isArray(data.effectedNodes) ? data.effectedNodes : [];
+    hasActiveWorkflowRef.current = Boolean(data.hasActiveWorkflow);
     setAnchorHistory(Array.isArray(data.anchorHistory) ? data.anchorHistory : []);
     const restoredIndexes: Record<string, PromptIndex> = {};
     data.messages.forEach((message) => {
@@ -1795,6 +1799,7 @@ export function AgentFloatingPanel({
         }
         if (Array.isArray(event.citedNodes)) citedNodesRef.current = event.citedNodes;
         if (Array.isArray(event.effectedNodes)) effectedRef.current = event.effectedNodes;
+        if (typeof event.hasActiveWorkflow === 'boolean') hasActiveWorkflowRef.current = event.hasActiveWorkflow;
         if (event.jobId) jobIdRef.current = event.jobId;
       } else if (event.type === 'anchors') {
         setAnchorHistory(Array.isArray(event.history) ? event.history : []);
@@ -1830,6 +1835,7 @@ export function AgentFloatingPanel({
           updatedAt: event.updated_at,
         });
       } else if (event.type === 'artifacts_updated') {
+        hasActiveWorkflowRef.current = true;
         void refreshArtifacts();
       } else if (event.type === 'context_usage') {
         setContextUsage({
@@ -1911,7 +1917,10 @@ export function AgentFloatingPanel({
         : attachmentsRef.current.slice();
       const sentPlaybookId = options?.playbookId !== undefined ? options.playbookId : playbookId;
       if (streaming || streamingRef.current || (!text && !sentPlaybookId && !continueJobId && !sentAttachments.length)) return;
-      if (sentPlaybookId) sessionPlaybookRef.current = sentPlaybookId;
+      if (sentPlaybookId) {
+        sessionPlaybookRef.current = sentPlaybookId;
+        hasActiveWorkflowRef.current = true;
+      }
       // 上一轮作业如果还挂着，这一条新消息就意味着它已经结束（作业账本不留悬空）。
       // 但「继续下一步」是在同一份作业上推进，不能把它收掉。
       const previousJob = jobIdRef.current;
@@ -2059,17 +2068,20 @@ export function AgentFloatingPanel({
     )));
     if (waitingForAnswer) return;
     const nodes = getCanvasSnapshot().nodes;
+    const isWorkflowWakeup = Boolean(sessionPlaybookRef.current || playbookIdRef.current || hasActiveWorkflowRef.current);
     const watched = [...autoWatchRef.current].filter((nodeId) => (
       nodes.some((node) => node.id === nodeId)
     ));
-    // 审批卡上的 id 可能对不上（临时 id/换版本）：退化为按标题盯锚点节点。
-    const anchorNodes = nodes.filter((node) => {
-      const type = String(node.type || '');
-      if (type !== 'generator' && type !== 'image') return false;
-      if (mediaRunState(node) !== 'created') return false;
-      if (anchorWatchBaselineRef.current.has(String(node.id || ''))) return false;
-      return /三视图|主角|角色|对手|反派|邪修|场景|背景|神殿|废墟/.test(String(node.title || ''));
-    }).map((node) => node.id);
+    // 审批卡上的 id 可能对不上（临时 id/换版本）：仅在活跃制作流程中退化为按标题盯锚点节点。
+    const anchorNodes = isWorkflowWakeup
+      ? nodes.filter((node) => {
+        const type = String(node.type || '');
+        if (type !== 'generator' && type !== 'image') return false;
+        if (mediaRunState(node) !== 'created') return false;
+        if (anchorWatchBaselineRef.current.has(String(node.id || ''))) return false;
+        return /三视图|主角|角色|对手|反派|邪修|场景|背景|神殿|废墟/.test(String(node.title || ''));
+      }).map((node) => node.id)
+      : [];
     const pendingApproval = [...currentMessages].reverse().find((message) => (
       message.role === 'assistant'
       && message.asks?.some((card) => (
@@ -2077,7 +2089,7 @@ export function AgentFloatingPanel({
         && !currentAnswers[`${message.id}:${card.id}`]
       ))
     ));
-    const fallbackIds = anchorWatchRef.current && Date.now() - anchorWatchStartedAt.current > 6000 ? anchorNodes : [];
+    const fallbackIds = isWorkflowWakeup && anchorWatchRef.current && Date.now() - anchorWatchStartedAt.current > 6000 ? anchorNodes : [];
     const wakeCandidates = watched.length ? watched : fallbackIds;
     const decision = evaluateAutoWake({
       watchedIds: watched,
@@ -2106,9 +2118,10 @@ export function AgentFloatingPanel({
     const batchSignature = decision.signature;
     autoWakeupRef.current = true;
     if (batchSignature) wokenBatchSignaturesRef.current.add(batchSignature);
-    const suffix = decision.failed.length
-      ? ''
-      : '。已批准并完成节点生成，请立即做像素级视觉自检；若全部通过且无需用户拍板，请遵循「默认继续」原则，在同一轮直接完成账本登记、分镜写入、视频节点创建与连线，并提交视频运行审批，不要停在口头预告。';
+    const suffix = buildAutoWakeSuffix({
+      hasFailed: decision.failed.length > 0,
+      isWorkflowWakeup,
+    });
     void sendText(
       `[[自动]] ${parts.join('；')}${suffix}`,
       currentMessages,
@@ -2140,6 +2153,13 @@ export function AgentFloatingPanel({
     const checkPendingWakeup = async () => {
       const pending = await getPendingAgentWakeup(conversationId);
       if (cancelled || !pending.needsWakeup) return;
+      if (pending.hasActiveWorkflow) hasActiveWorkflowRef.current = true;
+      const isWorkflowWakeup = Boolean(
+        pending.hasActiveWorkflow
+        || sessionPlaybookRef.current
+        || playbookIdRef.current
+        || hasActiveWorkflowRef.current,
+      );
       const ids = [...pending.completedIds, ...pending.failedIds];
       if (!ids.length) return;
       const signature = `${conversationId}:${[...ids].sort().join(',')}`;
@@ -2156,9 +2176,10 @@ export function AgentFloatingPanel({
       if (pending.completedIds.length) {
         citedNodesRef.current = [...new Set([...citedNodesRef.current, ...pending.completedIds])];
       }
-      const suffix = pending.failedIds.length
-        ? ''
-        : '。已批准并完成节点生成，请立即做像素级视觉自检；若全部通过且无需用户拍板，请遵循「默认继续」原则，在同一轮直接完成账本登记、分镜写入、视频节点创建与连线，并提交视频运行审批，不要停在口头预告。';
+      const suffix = buildAutoWakeSuffix({
+        hasFailed: pending.failedIds.length > 0,
+        isWorkflowWakeup,
+      });
       void sendText(`[[自动]] ${parts.join('；')}${suffix}`, messagesRef.current);
     };
     void checkPendingWakeup().catch(() => { /* 静默续接失败不影响当前会话 */ });

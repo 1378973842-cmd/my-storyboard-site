@@ -70,3 +70,17 @@ export function evaluateAutoWake(input: AutoWakeInput): AutoWakeDecision {
   if (input.alreadyWoken) return { action: 'wait', reason: 'already-woken', targets, done, failed, waiting, signature };
   return { action: 'wake', reason: 'ready', targets, done, failed, waiting, signature };
 }
+
+export const WORKFLOW_AUTO_WAKE_SUFFIX =
+  '。已批准并完成节点生成，请立即做像素级视觉自检；若全部通过且无需用户拍板，请遵循「默认继续」原则，在同一轮直接完成账本登记、分镜写入、视频节点创建与连线，并提交视频运行审批，不要停在口头预告。';
+
+export const DIRECT_AUTO_WAKE_SUFFIX =
+  '。已批准并完成节点生成，请检查生成结果是否满足用户本次需求并简洁汇报；不要擅自启动制作账本或追加未要求的视频/分镜流程。';
+
+export function buildAutoWakeSuffix(options: {
+  hasFailed: boolean;
+  isWorkflowWakeup: boolean;
+}): string {
+  if (options.hasFailed) return '';
+  return options.isWorkflowWakeup ? WORKFLOW_AUTO_WAKE_SUFFIX : DIRECT_AUTO_WAKE_SUFFIX;
+}

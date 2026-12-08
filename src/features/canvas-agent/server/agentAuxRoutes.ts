@@ -34,7 +34,7 @@ import { listTaskArtifacts, readTaskState, restoreTaskStateFromBackup, setTaskNe
 
 
 import type { CanvasAction } from '../types.js';
-import { createCanvasAgentConversation, deleteCanvasAgentConversation, getOwnedCanvasAgentConversation, listCanvasAgentConversations, listCanvasAgentMessages, setConversationCancelMarker, readConversationCitedNodes, readConversationEffected, readConversationStageData, writeConversationStageData, readProposalRollbackContext, recordConversationEffected, recordConversationStage, renameCanvasAgentConversation, updateCanvasAgentProposalOutcome } from './conversationStore.js';
+import { createCanvasAgentConversation, deleteCanvasAgentConversation, getOwnedCanvasAgentConversation, listCanvasAgentConversations, listCanvasAgentMessages, setConversationCancelMarker, readConversationCitedNodes, readConversationEffected, readConversationStage, readConversationStageData, writeConversationStageData, readProposalRollbackContext, recordConversationEffected, recordConversationStage, renameCanvasAgentConversation, updateCanvasAgentProposalOutcome } from './conversationStore.js';
 import { queryBillingSummary } from './llmUsageStore.js';
 
 import { listRecentTraces, listTurnTraces, type AgentTraceRow } from './agentTraceStore.js';
@@ -65,6 +65,19 @@ export function registerCanvasAgentAuxRoutes(
     const snapshotRoot = path.join(path.dirname(String(db.name || '.')), 'data', 'canvas-snapshots');
     const safePathPart = (value: string) => String(value || '').replace(/[^a-zA-Z0-9_-]/g, '');
   const uploadScript = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+  const conversationHasActiveWorkflow = (userId: string, conversationId: string): boolean => {
+    const stageRow = readConversationStage(db, userId, conversationId);
+    const stageData = readConversationStageData(db, userId, conversationId);
+    let taskSkill = '';
+    try { taskSkill = String(readTaskState(conversationId)?.skill || '').trim(); } catch { /* ignore */ }
+    return Boolean(
+      String(stageRow.playbookId || '').trim()
+      || String(stageData.playbookId || '').trim()
+      || taskSkill
+      || (stageRow.stage !== null && stageRow.stage !== undefined)
+      || Boolean(stageData.stage && stageData.stage !== ''),
+    );
+  };
 
 async function extractDocxText(buffer: Buffer): Promise<string> {
   const zip = await JSZip.loadAsync(buffer);
@@ -396,7 +409,8 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
              LIMIT 1`,
           ).get(req.authUser?.id || '', proposalId) as { conversation_id?: string; metadata_json?: string } | undefined;
           const cid = String(row?.conversation_id || '');
-          if (cid && readTaskState(cid)) {
+          const landedTask = cid ? (() => { try { return readTaskState(cid); } catch { return null; } })() : null;
+          if (cid && Boolean(landedTask?.skill)) {
             const anchorFactPatch: Record<string, unknown> = {};
             const anchorLines: string[] = [];
             const assignedAnchorIds = new Set<string>();
@@ -584,20 +598,21 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
         const userId = req.authUser?.id || '';
         const conversation = getOwnedCanvasAgentConversation(db, userId, req.params.id);
         if (!conversation) return res.status(404).json({ error: 'Agent 会话不存在' });
+        const hasActiveWorkflow = conversationHasActiveWorkflow(userId, conversation.id);
         const job = listAgentJobs(db, userId, { conversationId: conversation.id, limit: 20 })
           .find((item) => item.watching_node_ids.length > 0);
-        if (!job) return res.json({ needsWakeup: false });
+        if (!job) return res.json({ needsWakeup: false, hasActiveWorkflow });
         const reviewed = db.prepare(
           `SELECT 1 AS ok FROM canvas_agent_turns
            WHERE user_id = ? AND conversation_id = ? AND started_at > ?
            LIMIT 1`,
         ).get(userId, conversation.id, job.watching_started_at || job.updated_at) as { ok?: number } | undefined;
-        if (reviewed?.ok) return res.json({ needsWakeup: false });
+        if (reviewed?.ok) return res.json({ needsWakeup: false, hasActiveWorkflow });
         let doc: { nodes?: unknown };
         try {
           doc = getCanvas(conversation.canvas_id, true, { userId });
         } catch {
-          return res.json({ needsWakeup: false });
+          return res.json({ needsWakeup: false, hasActiveWorkflow });
         }
         const nodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
         const completedIds: string[] = [];
@@ -618,14 +633,14 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           else pendingIds.push(nodeId);
         }
         if ((!completedIds.length && !failedIds.length) || pendingIds.length) {
-          return res.json({ needsWakeup: false });
+          return res.json({ needsWakeup: false, hasActiveWorkflow });
         }
         const labelOf = (nodeId: string) => String(nodes.find((item) => String(item.id || '') === nodeId)?.title || nodeId);
         const summary = [
           ...completedIds.map((nodeId) => `已生成：${labelOf(nodeId)}（${nodeId}）`),
           ...failedIds.map((nodeId) => `生成失败：${labelOf(nodeId)}（${nodeId}）`),
         ].join('；');
-        return res.json({ needsWakeup: true, completedIds, failedIds, summary });
+        return res.json({ needsWakeup: true, completedIds, failedIds, summary, hasActiveWorkflow });
       });
       app.get('/api/canvas-agent/conversations/:id/messages', ...protectedRoute, (req, res) => {
         const userId = req.authUser?.id || '';
@@ -636,6 +651,7 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           messages: listCanvasAgentMessages(db, userId, conversation.id),
           citedNodes: readConversationCitedNodes(db, userId, conversation.id),
           effectedNodes: readConversationEffected(db, userId, conversation.id),
+          hasActiveWorkflow: conversationHasActiveWorkflow(userId, conversation.id),
           anchorHistory: (() => {
             const stage = readConversationStageData(db, userId, conversation.id);
             return Array.isArray(stage.facts.anchor_history) ? stage.facts.anchor_history : [];

@@ -233,7 +233,7 @@ export type AnchorHistoryEntry = {
 export type { PromptIndex, PromptSection } from './core/promptIndex';
 
 export type CanvasAgentStreamEvent =
-  | { type: 'meta'; model: string; conversationId?: string; jobId?: string; citedNodes?: string[]; effectedNodes?: Array<{ id: string; nodeType: string; label?: string }> }
+  | { type: 'meta'; model: string; conversationId?: string; jobId?: string; citedNodes?: string[]; effectedNodes?: Array<{ id: string; nodeType: string; label?: string }>; hasActiveWorkflow?: boolean }
   | { type: 'anchors'; history: AnchorHistoryEntry[] }
   | { type: 'promptIndex'; index: PromptIndex }
   | { type: 'delta'; text: string }

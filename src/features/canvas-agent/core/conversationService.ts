@@ -39,7 +39,7 @@ export async function createAgentConversation(
 
 export async function loadAgentConversation(
   conversationId: string,
-): Promise<{ conversation: AgentConversation; messages: AgentStoredMessage[]; citedNodes?: string[]; effectedNodes?: EffectedNode[]; anchorHistory?: AnchorHistoryEntry[] }> {
+): Promise<{ conversation: AgentConversation; messages: AgentStoredMessage[]; citedNodes?: string[]; effectedNodes?: EffectedNode[]; anchorHistory?: AnchorHistoryEntry[]; hasActiveWorkflow?: boolean }> {
   return requestJson(`/api/canvas-agent/conversations/${encodeURIComponent(conversationId)}/messages`);
 }
 
@@ -145,11 +145,12 @@ export type AgentPendingWakeup = {
   completedIds: string[];
   failedIds: string[];
   summary: string;
+  hasActiveWorkflow: boolean;
 };
 
 /** 刷新/重开页面后，用服务端 job 的 watchingNodeIds 与画布真实状态补齐审图续接。 */
 export async function getPendingAgentWakeup(conversationId: string): Promise<AgentPendingWakeup> {
-  if (!conversationId) return { needsWakeup: false, completedIds: [], failedIds: [], summary: '' };
+  if (!conversationId) return { needsWakeup: false, completedIds: [], failedIds: [], summary: '', hasActiveWorkflow: false };
   const data = await requestJson<Partial<AgentPendingWakeup>>(
     `/api/canvas-agent/conversations/${encodeURIComponent(conversationId)}/pending-wakeup`,
   );
@@ -158,6 +159,7 @@ export async function getPendingAgentWakeup(conversationId: string): Promise<Age
     completedIds: Array.isArray(data?.completedIds) ? data.completedIds.map(String) : [],
     failedIds: Array.isArray(data?.failedIds) ? data.failedIds.map(String) : [],
     summary: String(data?.summary || ''),
+    hasActiveWorkflow: data?.hasActiveWorkflow === true,
   };
 }
 

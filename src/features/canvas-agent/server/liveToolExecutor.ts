@@ -15,7 +15,9 @@ import type { LiveToolCall, LiveToolOutcome } from './liveReactEngine.js';
 import { executeInspectionTool, validateSaveAssetNode } from './mediaInspector.js';
 import { upsertAgentMemory, deleteAgentMemory } from './agentMemoryStore.js';
 import { listAgentJobs } from './agentJobStore.js';
+import { writeConversationStageData } from './conversationStore.js';
 import {
+  TASK_STAGE,
   completeTaskStep,
   ensureTask,
   readTaskArtifactSlice,
@@ -227,13 +229,31 @@ async function readTaskArtifactHandler(ctx: LiveToolContext, args: Record<string
 }
 
 async function startProductionTaskHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
-  ensureTask(ctx.conversationId, {
+  const resolvedSkill = String(args.skill || ctx.effectivePlaybookId || '').trim() || 'basic-video-production';
+  const state = ensureTask(ctx.conversationId, {
     title: String(args.title || ''),
     goal: String(args.goal || ''),
-    skill: String(args.skill || ctx.effectivePlaybookId || ''),
+    skill: resolvedSkill,
     preparing: false,
   });
   setTaskPreparing(ctx.conversationId, false);
+  const persistedSkill = String(state.skill || resolvedSkill).trim();
+  if (ctx.db && ctx.conversationId) {
+    try {
+      writeConversationStageData(ctx.db, ctx.userId, ctx.conversationId, {
+        stage: TASK_STAGE[state.current] || 'direction',
+        ...(persistedSkill ? { playbookId: persistedSkill } : {}),
+      });
+      if (persistedSkill) {
+        ctx.db.prepare(
+          `UPDATE canvas_agent_conversations
+           SET agent_playbook_id = CASE WHEN coalesce(agent_playbook_id, '') = '' THEN ? ELSE agent_playbook_id END
+           WHERE id = ? AND user_id = ?`,
+        ).run(persistedSkill, ctx.conversationId, ctx.userId);
+      }
+    } catch { /* 兼容旧库字段 */ }
+  }
+  ctx.notifyArtifactsUpdated();
   return { content: JSON.stringify({ ok: true, action: 'start_production_task' }) };
 }
 

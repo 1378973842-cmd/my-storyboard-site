@@ -23,7 +23,7 @@ import { actionReasonText, interpretCanvasProposalText, normalizeCanvasActions, 
 import { assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
-import { completeTaskStep, ensureTask, nextActionForStep, readTaskArtifact, readTaskState, reopenTaskStep, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskStep } from './taskLedger.js';
+import { completeTaskStep, ensureTask, nextActionForStep, readTaskArtifact, readTaskState, reopenTaskStep, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
 import { deriveStoryboardFromDraft } from '../core/storyboardDerive.js';
 
@@ -269,15 +269,32 @@ export function registerCanvasAgentRoutes(
       : '';
     const controller = new AbortController();
     res.on('close', () => controller.abort());
+    const isSelfCheckRuntime = process.argv.some((arg) => arg.includes('check.ts'));
+    const metaHasActiveWorkflow = (() => {
+      if (requestedPlaybookId) return true;
+      if (!conversation) return false;
+      let taskSkill = '';
+      try { taskSkill = String(readTaskState(conversation.id)?.skill || '').trim(); } catch { /* ignore */ }
+      if (taskSkill) return true;
+      if (!db) return false;
+      const stageRow = readConversationStage(db, req.authUser?.id || '', conversation.id);
+      const stageJson = readConversationStageData(db, req.authUser?.id || '', conversation.id);
+      return Boolean(
+        String(stageRow.playbookId || '').trim()
+        || String(stageJson.playbookId || '').trim()
+        || (stageRow.stage !== null && stageRow.stage !== undefined)
+        || Boolean(stageJson.stage && stageJson.stage !== ''),
+      );
+    })();
     sendEvent(res, {
       type: 'meta',
       model,
       citedNodes,
       effectedNodes,
+      hasActiveWorkflow: metaHasActiveWorkflow,
       ...(conversation ? { conversationId: conversation.id } : {}),
       ...(jobId ? { jobId } : {}),
     });
-    const isSelfCheckRuntime = process.argv.some((arg) => arg.includes('check.ts'));
     let traceSeq = 0;
     let llmTraceRound = 0;
     /** 自检运行不写 Trace，避免把自检请求/假 DB 混入真实观测。 */
@@ -413,16 +430,38 @@ export function registerCanvasAgentRoutes(
       ? { ...(taskBefore.facts || {}) }
       : { ...stageData.facts };
     let gateStage = taskBefore ? TASK_STAGE[taskBefore.current] : stageData.stage;
+    const directIntent = !isSelfCheckRuntime
+      && !requestedPlaybookId
+      && !askAnswer
+      && !askBatch.length
+      && !continueJobId
+      && !/\[\[自动\]\]/.test(turnMessage)
+      && /优化|润色|改写|重写|提示词|prompt|文案|咨询|分析|只输出|不要.*视频|不.*视频/i.test(turnMessage)
+      && !/继续|接着|下一步|按刚才|按上面|生成视频|建.*视频|分镜/i.test(turnMessage);
+    const storedSkill = String(storedStage.playbookId || stageData.playbookId || taskBefore?.skill || '').trim();
+    const hasProductionWorkflowBeforeTurn = !directIntent && Boolean(
+      requestedPlaybookId
+      || storedSkill
+      || (storedStage.stage !== null && storedStage.stage !== undefined)
+      || (gateStage && gateStage !== ''),
+    );
     const persistFacts = (patch: Record<string, unknown>) => {
       if (!db || !conversation) return;
       writeConversationStageData(db, req.authUser?.id || '', conversation.id, { facts: patch });
-      // 锚点/审阅事实也要进账本；账本还没建就先建，避免文件里缺字段。
-      ensureTask(conversation.id, {
-        title: turnMessage.replace(/^\[\[自动\]\]\s*/, '').slice(0, 40) || '制作任务',
-        goal: turnMessage.slice(0, 2000),
-        skill: requestedPlaybookId || '',
-      });
-      updateTaskFacts(conversation.id, patch);
+      // 仅在已有制作账本或显式启用制作技能时同步到文件账本，严禁给无 skill 的轻量会话凭空建账本。
+      const activeSkill = String(requestedPlaybookId || storedSkill || taskBefore?.skill || '').trim();
+      let existingTask: TaskState | null = null;
+      try { existingTask = readTaskState(conversation.id); } catch { existingTask = null; }
+      if (existingTask || activeSkill) {
+        if (!existingTask) {
+          ensureTask(conversation.id, {
+            title: turnMessage.replace(/^\[\[自动\]\]\s*/, '').slice(0, 40) || '制作任务',
+            goal: turnMessage.slice(0, 2000),
+            skill: activeSkill,
+          });
+        }
+        updateTaskFacts(conversation.id, patch);
+      }
       Object.assign(gateFacts, patch);
     };
     // 客户端每轮都带节点状态：已生成的锚点图直接补锚点，别等自动通知被卡住。
@@ -438,35 +477,38 @@ export function registerCanvasAgentRoutes(
     };
     const autoAnchors: { protagonist?: string; opponent?: string; scene?: string } = {};
     const autoAnchorIds = new Set<string>();
-    if (turnMessage.startsWith('[[自动]]')) {
-      for (const match of turnMessage.matchAll(/已生成：(.+?)（id=([\w-]+)，type=([\w-]+)）/g)) {
-        const [, title, nodeId, nodeType] = match;
-        if (nodeType !== 'generator' && nodeType !== 'image') continue;
-        if (autoAnchorIds.has(nodeId)) continue;
-        const role = anchorRoleFor(title);
-        if (!role) continue;
-        autoAnchorIds.add(nodeId);
-        autoAnchors[role] ||= `three-view:${nodeId}`;
+    const detectedAnchors: { protagonist?: string; opponent?: string; scene?: string } = {};
+    if (hasProductionWorkflowBeforeTurn) {
+      if (turnMessage.startsWith('[[自动]]')) {
+        for (const match of turnMessage.matchAll(/已生成：(.+?)（id=([\w-]+)，type=([\w-]+)）/g)) {
+          const [, title, nodeId, nodeType] = match;
+          if (nodeType !== 'generator' && nodeType !== 'image') continue;
+          if (autoAnchorIds.has(nodeId)) continue;
+          const role = anchorRoleFor(title);
+          if (!role) continue;
+          autoAnchorIds.add(nodeId);
+          autoAnchors[role] ||= `three-view:${nodeId}`;
+        }
       }
-    }
-    const detectedAnchors: { protagonist?: string; opponent?: string; scene?: string } = { ...autoAnchors };
-    for (const node of effectedNodes) {
-      if (runStates[node.id] !== 'generated') continue;
-      const type = String(node.nodeType || '');
-      if (type !== 'generator' && type !== 'image') continue;
-      if (autoAnchorIds.has(node.id)) continue;
-      const label = String(node.label || '');
-      const role = anchorRoleFor(label);
-      if (!role) continue;
-      autoAnchorIds.add(node.id);
-      detectedAnchors[role] ||= `three-view:${node.id}`;
-    }
-    if (Object.keys(detectedAnchors).length && db && conversation) {
-      persistFacts({
-        ...(detectedAnchors.protagonist ? { character_anchor: detectedAnchors.protagonist, character_quality: 'good' } : {}),
-        ...(detectedAnchors.opponent ? { opponent_anchor: detectedAnchors.opponent, opponent_quality: 'good' } : {}),
-        ...(detectedAnchors.scene ? { scene_anchor: detectedAnchors.scene, scene_quality: 'good' } : {}),
-      });
+      Object.assign(detectedAnchors, autoAnchors);
+      for (const node of effectedNodes) {
+        if (runStates[node.id] !== 'generated') continue;
+        const type = String(node.nodeType || '');
+        if (type !== 'generator' && type !== 'image') continue;
+        if (autoAnchorIds.has(node.id)) continue;
+        const label = String(node.label || '');
+        const role = anchorRoleFor(label);
+        if (!role) continue;
+        autoAnchorIds.add(node.id);
+        detectedAnchors[role] ||= `three-view:${node.id}`;
+      }
+      if (Object.keys(detectedAnchors).length && db && conversation) {
+        persistFacts({
+          ...(detectedAnchors.protagonist ? { character_anchor: detectedAnchors.protagonist, character_quality: 'good' } : {}),
+          ...(detectedAnchors.opponent ? { opponent_anchor: detectedAnchors.opponent, opponent_quality: 'good' } : {}),
+          ...(detectedAnchors.scene ? { scene_anchor: detectedAnchors.scene, scene_quality: 'good' } : {}),
+        });
+      }
     }
     // 三个锚点到齐且还在参数阶段：自动推进到分镜。
     if (db && conversation
@@ -562,21 +604,12 @@ export function registerCanvasAgentRoutes(
       String(gateFacts[anchorKey] || '').startsWith('three-view:')
       && gateFacts[reviewKey] !== 'ok'
     ));
-    const directIntent = !isSelfCheckRuntime
-      && !requestedPlaybookId
-      && !askAnswer
-      && !askBatch.length
-      && !continueJobId
-      && !/\[\[自动\]\]/.test(turnMessage)
-      && /优化|润色|改写|重写|提示词|prompt|文案|咨询|分析|只输出|不要.*视频|不.*视频/i.test(turnMessage)
-      && !/继续|接着|下一步|按刚才|按上面|生成视频|建.*视频|分镜/i.test(turnMessage);
     // libTV live：不再用历史阶段/锚点把本轮劫持成打斗技能；只认本轮显式选择的 skill。
     const explicitNonCombatSkill = Boolean(requestedPlaybookId) && requestedPlaybookId !== 'canvas-combat-fx';
     const combatSession = isSelfCheckRuntime && !explicitNonCombatSkill && !directIntent && (requestedPlaybookId === 'canvas-combat-fx'
       || Boolean(gateStage)
       || Boolean(gateFacts.anchor_choice)
       || Boolean(gateFacts.character_anchor));
-    const storedSkill = String(storedStage.playbookId || taskBefore?.skill || '');
     const effectivePlaybookId = !isSelfCheckRuntime
       ? requestedPlaybookId
       : (directIntent
@@ -634,6 +667,22 @@ export function registerCanvasAgentRoutes(
       })
       : null;
     let taskForTurn = directIntent ? null : (autoTask || taskBefore);
+    const isProductionWorkflow = (): boolean => {
+      if (directIntent) return false;
+      let liveTaskSkill = '';
+      if (conversation) {
+        try { liveTaskSkill = String(readTaskState(conversation.id)?.skill || '').trim(); } catch { /* ignore */ }
+      }
+      return Boolean(
+        effectivePlaybookId
+        || storedSkill
+        || taskBefore?.skill
+        || taskForTurn?.skill
+        || liveTaskSkill
+        || (storedStage.stage !== null && storedStage.stage !== undefined)
+        || (gateStage && gateStage !== ''),
+      );
+    };
     if (conversation && taskForTurn?.current === 'compose') {
       try {
         const liveCanvas = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
@@ -1069,7 +1118,7 @@ export function registerCanvasAgentRoutes(
 
       return false;
     };
-    if (conversation) {
+    if (conversation && isProductionWorkflow()) {
       try {
         const liveCanvas = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
         const liveNodes = Array.isArray(liveCanvas.nodes) ? liveCanvas.nodes as Array<Record<string, unknown>> : [];
@@ -1122,7 +1171,7 @@ export function registerCanvasAgentRoutes(
     const userRequestedImageRework = reviewReworking || Boolean(
       allAnchorsGenerated && /重画|重新生成.*(?:图|锚点|角色|主角|对手|场景)|(?:主角|对手|场景|人物|三视图|空镜).*(?:不对|有问题|不好看|改一下|换一)/.test(turnMessage),
     );
-    if (conversation && allAnchorsGenerated && !userRequestedImageRework) {
+    if (conversation && isProductionWorkflow() && allAnchorsGenerated && !userRequestedImageRework) {
       const autoReviewPatch = { character_reviewed: 'pending_ai', opponent_reviewed: 'pending_ai', scene_reviewed: 'pending_ai', review_rework: '' };
       persistFacts(autoReviewPatch);
       updateTaskFacts(conversation.id, autoReviewPatch);
@@ -2390,11 +2439,28 @@ export function registerCanvasAgentRoutes(
           try {
             let label = '';
             if (call.function.name === 'start_production_task') {
+              const resolvedSkill = String(args.skill || effectivePlaybookId || '').trim() || 'basic-video-production';
               const state = ensureTask(conversation.id, {
                 title: String(args.title || ''),
                 goal: String(args.goal || ''),
-                skill: String(args.skill || effectivePlaybookId || ''),
+                skill: resolvedSkill,
               });
+              const persistedSkill = String(state.skill || resolvedSkill).trim();
+              if (db) {
+                try {
+                  writeConversationStageData(db, req.authUser?.id || '', conversation.id, {
+                    stage: TASK_STAGE[state.current] || 'direction',
+                    ...(persistedSkill ? { playbookId: persistedSkill } : {}),
+                  });
+                  if (persistedSkill) {
+                    db.prepare(
+                      `UPDATE canvas_agent_conversations
+                       SET agent_playbook_id = CASE WHEN coalesce(agent_playbook_id, '') = '' THEN ? ELSE agent_playbook_id END
+                       WHERE id = ? AND user_id = ?`,
+                    ).run(persistedSkill, conversation.id, req.authUser?.id || '');
+                  }
+                } catch { /* 兼容旧库字段 */ }
+              }
               label = `任务账本：${state.title}（当前 ${state.preparing ? '准备阶段' : stepLabel(state.current)}）`;
               taskNotice = `任务已建立：${state.title}。当前位置：${state.preparing ? '准备阶段（先确认参数）' : stepLabel(state.current)}。`;
             } else if (call.function.name === 'set_next_action') {
@@ -3199,7 +3265,7 @@ export function registerCanvasAgentRoutes(
         });
         actions.push({ type: 'execute_node_skill', nodeId: tempId });
       }
-      if (createdGenerators) {
+      if (createdGenerators && isProductionWorkflow()) {
         for (const node of createdGenerators) {
           const params = (node.initialParams || {}) as Record<string, unknown>;
           if (!String(params.title || '').trim() || /^[A-Za-z]/.test(String(params.title || ''))) {
@@ -3213,7 +3279,7 @@ export function registerCanvasAgentRoutes(
           }
         }
       }
-      if (conversation && !taskForTurn && createdGenerators.length > 0) {
+      if (conversation && isProductionWorkflow() && !taskForTurn && createdGenerators.length > 0) {
         taskForTurn = readTaskState(conversation.id) || ensureTask(conversation.id, {
           title: (turnMessage || '特效打斗任务').slice(0, 48),
           goal: (turnMessage || '特效打斗动画').slice(0, 120),
@@ -3221,7 +3287,7 @@ export function registerCanvasAgentRoutes(
           preparing: false,
         });
       }
-      if (conversation && taskForTurn && createdGenerators.length > 0) {
+      if (conversation && isProductionWorkflow() && taskForTurn && createdGenerators.length > 0) {
         if (!readTaskArtifact(conversation.id, 'draft').trim()) {
           writeTaskArtifact(conversation.id, 'draft', `<!-- 正文开始 -->\n${(safeFirstText || turnMessage || '特效打斗定稿').slice(0, 4000)}`, false);
           if (taskForTurn.current === 'draft') taskForTurn.current = completeTaskStep(conversation.id, 'draft').current;

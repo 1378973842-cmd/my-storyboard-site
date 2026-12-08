@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import express from 'express';
 import sharp from 'sharp';
 import { createCanvas, getCanvas, initInfiniteCanvasStore, listCanvases, listDeletedCanvases, patchCanvas, purgeCanvas, restoreCanvas, saveCanvas, softDeleteCanvas } from '../../services/infiniteCanvasStore';
 import { canvasEventBus, createInMemoryCanvasEventBus, type CanvasRealtimeEvent } from '../../services/canvasEventBus';
@@ -34,7 +36,7 @@ import { checkStoryboardAgainstDraft } from './core/planCheck';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from './core/knowledgeContext';
 import { completeTaskStep, ensureTask, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
 import { validateLibraryAssetId, validateLibraryAssetSource } from './core/assetImport';
-import { evaluateAutoWake } from './core/autoWake';
+import { buildAutoWakeSuffix, evaluateAutoWake } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
 import { toAnthropicRequest } from '../../services/anthropicMessagesAdapter';
 import { calculateMediaCost } from './core/mediaPricing';
@@ -52,6 +54,7 @@ import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
 import { buildStaticSystemPrefix } from './server/turnContextBuilder';
 import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
+import { registerCanvasAgentRoutes } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { latestActiveConversationError, shouldAutoExpireRunApproval } from './core/conversationUiState';
@@ -98,6 +101,7 @@ import {
   isStaleAgentJob,
   listAgentJobs,
   setAgentJobSteps,
+  setAgentJobWatchingNodeIds,
   touchAgentJob,
   transitionAgentJob,
 } from './server/agentJobStore';
@@ -7670,6 +7674,212 @@ try {
       boundedRes.messages.filter((m) => m.role === 'tool').map((m) => m.tool_call_id),
       ['lim-1', 'lim-2', 'lim-3', 'lim-4'],
     );
+  }
+}
+
+// 轻量单图/改图与制作流程唤醒/锚点守卫回归
+{
+  const directSuffix = buildAutoWakeSuffix({ hasFailed: false, isWorkflowWakeup: false });
+  assert.doesNotMatch(directSuffix, /账本登记|分镜写入|视频运行审批/);
+  assert.match(directSuffix, /不要擅自启动制作账本/);
+  const workflowSuffix = buildAutoWakeSuffix({ hasFailed: false, isWorkflowWakeup: true });
+  assert.match(workflowSuffix, /账本登记、分镜写入、视频节点创建与连线，并提交视频运行审批/);
+  assert.equal(buildAutoWakeSuffix({ hasFailed: true, isWorkflowWakeup: true }), '');
+
+  const guardRoot = mkdtempSync(path.join(tmpdir(), 'canvas-workflow-guard-'));
+  const guardTaskDir = mkdtempSync(path.join(tmpdir(), 'canvas-workflow-task-'));
+  const prevTaskDir = process.env.CANVAS_AGENT_TASK_DIR;
+  const prevProvider = process.env.TEXT_LLM_PROVIDER;
+  const prevScenario = process.env.TEXT_LLM_FAKE_SCENARIO;
+  const prevAllowFake = process.env.ALLOW_FAKE_PROVIDER;
+  process.env.CANVAS_AGENT_TASK_DIR = guardTaskDir;
+  process.env.TEXT_LLM_PROVIDER = 'fake';
+  process.env.TEXT_LLM_FAKE_SCENARIO = 'direct';
+  process.env.ALLOW_FAKE_PROVIDER = '1';
+
+  const guardDb = new Database(':memory:');
+  const guardApp = express();
+  guardApp.use(express.json({ limit: '2mb' }));
+  const guardGate: express.RequestHandler = (req, _res, next) => {
+    req.authUser = {
+      id: 'user-guard-1',
+      email: 'guard@local.dev',
+      role: 'user',
+      display_name: 'Guard User',
+      avatar_url: '',
+      cover_url: '',
+    };
+    next();
+  };
+  guardApp.use(guardGate);
+  registerCanvasAgentRoutes(guardApp, guardGate, guardDb);
+  const guardServer = createServer(guardApp);
+
+  try {
+    initInfiniteCanvasStore(guardRoot, guardDb);
+    const board = createCanvas({ title: '轻量改图测试画布' }, { userId: 'user-guard-1' });
+    const glassNodeId = 'gen_glass_daylight_1';
+    const sceneEditNodeId = 'gen_scene_bg_edit_2';
+    saveCanvas(
+      board.id,
+      {
+        title: '轻量改图测试画布',
+        nodes: [
+          {
+            id: glassNodeId,
+            type: 'generator',
+            title: '酒杯·白天版·净桌',
+            prompt: '白天自然光下的玻璃酒杯与桌面清理',
+            runStatus: 'done',
+            url: '/uploads/glass-day.png',
+          },
+          {
+            id: sceneEditNodeId,
+            type: 'generator',
+            title: '场景背景光影微调',
+            prompt: '调整室内背景光影氛围',
+            runStatus: 'done',
+            url: '/uploads/scene-edit.png',
+          },
+        ],
+        connections: [],
+      },
+      { userId: 'user-guard-1' },
+    );
+
+    await new Promise<void>((resolve) => {
+      guardServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = guardServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // 1) 无 playbookId 的轻量改图会话收到 [[自动]] 唤醒，不得写入锚点或建立幽灵 task
+    const conv = createCanvasAgentConversation(guardDb, 'user-guard-1', board.id, '帮我改下酒杯白天版');
+    const chatRes = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        canvasId: board.id,
+        conversationId: conv.id,
+        message: `[[自动]] 已生成：场景背景光影微调（id=${sceneEditNodeId}，type=generator）`,
+        runStates: {
+          [glassNodeId]: 'generated',
+          [sceneEditNodeId]: 'generated',
+        },
+      }),
+    });
+    assert.equal(chatRes.status, 200);
+    const chatBody = await chatRes.text();
+    assert.match(chatBody, /"hasActiveWorkflow":false/);
+
+    const stageAfterDirect = readConversationStageData(guardDb, 'user-guard-1', conv.id);
+    assert.equal(stageAfterDirect.stage, '');
+    assert.equal(stageAfterDirect.facts.character_anchor, undefined);
+    assert.equal(stageAfterDirect.facts.opponent_anchor, undefined);
+    assert.equal(stageAfterDirect.facts.scene_anchor, undefined);
+    assert.equal(readTaskState(conv.id), null, '无 playbookId 的轻量改图不得生成幽灵 task');
+
+    const msgRes = await fetch(`${baseUrl}/api/canvas-agent/conversations/${encodeURIComponent(conv.id)}/messages`);
+    assert.equal(msgRes.status, 200);
+    const msgJson = await msgRes.json() as { hasActiveWorkflow?: boolean };
+    assert.equal(msgJson.hasActiveWorkflow, false);
+
+    // 写入一条待唤醒 job 后查询 pending-wakeup，应返回 needsWakeup=true 且 hasActiveWorkflow=false
+    const job = createAgentJob(guardDb, {
+      userId: 'user-guard-1',
+      canvasId: board.id,
+      conversationId: conv.id,
+      request: { message: '轻量改图' },
+    });
+    transitionAgentJob(guardDb, 'user-guard-1', job.id, 'start');
+    setAgentJobWatchingNodeIds(guardDb, 'user-guard-1', job.id, [glassNodeId]);
+    // Ensure watching_started_at is after the turn's started_at so pending-wakeup triggers
+    guardDb.prepare('UPDATE canvas_agent_jobs SET watching_started_at = ?, updated_at = ? WHERE id = ?')
+      .run(Date.now() + 60_000, Date.now() + 60_000, job.id);
+    const wakeRes = await fetch(`${baseUrl}/api/canvas-agent/conversations/${encodeURIComponent(conv.id)}/pending-wakeup`);
+    assert.equal(wakeRes.status, 200);
+    const wakeJson = await wakeRes.json() as { needsWakeup?: boolean; hasActiveWorkflow?: boolean };
+    assert.equal(wakeJson.needsWakeup, true);
+    assert.equal(wakeJson.hasActiveWorkflow, false);
+
+    // 2) 真制作流程：调用 start_production_task 后必须同步落库 skill/stage 且不误杀
+    const wfConv = createCanvasAgentConversation(guardDb, 'user-guard-1', board.id, '做一个15秒国漫短片');
+    let notifiedArtifacts = false;
+    await executeLiveTool(
+      {
+        id: 'call-start-task-1',
+        function: {
+          name: 'start_production_task',
+          arguments: JSON.stringify({ title: '国漫短片任务', goal: '15秒角色出场与打斗' }),
+        },
+      },
+      {
+        userId: 'user-guard-1',
+        canvasId: board.id,
+        conversationId: wfConv.id,
+        requestedPlaybookId: '',
+        effectivePlaybookId: '',
+        runtimePlaybooks: [],
+        turnIdMap: {},
+        visionInputs: [],
+        liveCreatedNodeIds: [],
+        visionRoot: guardRoot,
+        taskSummary: '',
+        memoryItems: [],
+        gateFacts: {},
+        db: guardDb,
+        readCanvasNodes: () => [],
+        readCanvasDoc: () => ({ nodes: [], connections: [] }),
+        patchCanvas: () => ({ updated_at: Date.now(), nodes: [], connections: [] }),
+        notifyCanvasMutation: () => {},
+        notifyArtifactsUpdated: () => { notifiedArtifacts = true; },
+        notifyAnchorsHistory: () => {},
+        appendEffectedNodes: () => {},
+        resolveCleanNodePosition: () => ({ x: 0, y: 0 }),
+        assertAnchorNodesOnCanvas: () => '',
+        persistFacts: () => {},
+        normalizeArtifactKind: (raw) => String(raw || ''),
+        normalizeTaskStep: (raw) => String(raw || ''),
+      },
+    );
+    assert.equal(notifiedArtifacts, true);
+    assert.equal(readTaskState(wfConv.id)?.skill, 'basic-video-production');
+    assert.equal(readConversationStage(guardDb, 'user-guard-1', wfConv.id).playbookId, 'basic-video-production');
+    assert.equal(readConversationStageData(guardDb, 'user-guard-1', wfConv.id).stage, 'direction');
+
+    const wfMsgRes = await fetch(`${baseUrl}/api/canvas-agent/conversations/${encodeURIComponent(wfConv.id)}/messages`);
+    const wfMsgJson = await wfMsgRes.json() as { hasActiveWorkflow?: boolean };
+    assert.equal(wfMsgJson.hasActiveWorkflow, true);
+
+    const wfJob = createAgentJob(guardDb, {
+      userId: 'user-guard-1',
+      canvasId: board.id,
+      conversationId: wfConv.id,
+      request: { message: '制作短片' },
+    });
+    transitionAgentJob(guardDb, 'user-guard-1', wfJob.id, 'start');
+    setAgentJobWatchingNodeIds(guardDb, 'user-guard-1', wfJob.id, [glassNodeId]);
+    const wfWakeRes = await fetch(`${baseUrl}/api/canvas-agent/conversations/${encodeURIComponent(wfConv.id)}/pending-wakeup`);
+    const wfWakeJson = await wfWakeRes.json() as { needsWakeup?: boolean; hasActiveWorkflow?: boolean };
+    assert.equal(wfWakeJson.needsWakeup, true);
+    assert.equal(wfWakeJson.hasActiveWorkflow, true);
+  } finally {
+    await new Promise<void>((resolve) => {
+      if (!guardServer.listening) return resolve();
+      guardServer.close(() => resolve());
+    });
+    guardDb.close();
+    rmSync(guardRoot, { recursive: true, force: true });
+    rmSync(guardTaskDir, { recursive: true, force: true });
+    if (prevTaskDir === undefined) delete process.env.CANVAS_AGENT_TASK_DIR;
+    else process.env.CANVAS_AGENT_TASK_DIR = prevTaskDir;
+    if (prevProvider === undefined) delete process.env.TEXT_LLM_PROVIDER;
+    else process.env.TEXT_LLM_PROVIDER = prevProvider;
+    if (prevScenario === undefined) delete process.env.TEXT_LLM_FAKE_SCENARIO;
+    else process.env.TEXT_LLM_FAKE_SCENARIO = prevScenario;
+    if (prevAllowFake === undefined) delete process.env.ALLOW_FAKE_PROVIDER;
+    else process.env.ALLOW_FAKE_PROVIDER = prevAllowFake;
   }
 }
 
