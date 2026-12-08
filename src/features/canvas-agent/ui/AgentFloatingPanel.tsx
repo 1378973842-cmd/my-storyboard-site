@@ -185,19 +185,7 @@ function formatContextTokens(value: number): string {
 
 function formatHistoryTime(value: number): string {
   const date = new Date(Number(value) || Date.now());
-  const now = new Date();
-  const sameDay = date.getFullYear() === now.getFullYear()
-    && date.getMonth() === now.getMonth()
-    && date.getDate() === now.getDate();
-  if (sameDay) {
-    return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
-  }
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (date.getFullYear() === yesterday.getFullYear()
-    && date.getMonth() === yesterday.getMonth()
-    && date.getDate() === yesterday.getDate()) return '昨天';
-  return `${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')}`;
+  return `${date.getMonth() + 1}/${date.getDate()}`;
 }
 
 /** 消息头的时间：今天只给时分，更早给月/日。 */
@@ -828,6 +816,9 @@ export function AgentFloatingPanel({
   >('');
   const [showAppsHint, setShowAppsHint] = useState(true);
   const [historySearch, setHistorySearch] = useState('');
+  const [renamingHistoryId, setRenamingHistoryId] = useState('');
+  const [renamingHistoryDraft, setRenamingHistoryDraft] = useState('');
+  const renamingHistoryCommitRef = useRef(false);
   const [notice, setNotice] = useState('');
   /** 打开面板时找回「这轮还没结束」的作业。 */
   const [activeJob, setActiveJob] = useState<AgentJobView | null>(null);
@@ -986,9 +977,18 @@ export function AgentFloatingPanel({
   }, [active, expanded, floating, open, portalRoot, width]);
 
   useEffect(() => {
+    if (menu === 'history') return;
+    renamingHistoryCommitRef.current = false;
+    setRenamingHistoryId('');
+    setRenamingHistoryDraft('');
+  }, [menu]);
+
+  useEffect(() => {
     if (!open || !expanded || floating) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest?.('.canvas-agent-history-rename-input, .canvas-agent-title-input')) return;
       event.preventDefault();
       event.stopPropagation();
       setMenu('');
@@ -1360,6 +1360,44 @@ export function AgentFloatingPanel({
       setError(renameError instanceof Error ? renameError.message : String(renameError));
     }
   }, [conversationId, title]);
+
+  const startHistoryRename = useCallback((id: string, currentTitle: string) => {
+    renamingHistoryCommitRef.current = false;
+    setRenamingHistoryId(id);
+    setRenamingHistoryDraft(currentTitle || '');
+  }, []);
+
+  const cancelHistoryRename = useCallback(() => {
+    renamingHistoryCommitRef.current = true;
+    setRenamingHistoryId('');
+    setRenamingHistoryDraft('');
+  }, []);
+
+  const commitHistoryRename = useCallback(async (id: string) => {
+    if (renamingHistoryCommitRef.current) return;
+    renamingHistoryCommitRef.current = true;
+    const draft = renamingHistoryDraft.trim();
+    const existing = conversations.find((item) => item.id === id);
+    setRenamingHistoryId('');
+    setRenamingHistoryDraft('');
+    if (!id || !draft || (existing && draft === existing.title)) {
+      renamingHistoryCommitRef.current = false;
+      return;
+    }
+    try {
+      const updated = await renameAgentConversation(id, draft);
+      setConversations((items) =>
+        items.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      if (conversationIdRef.current === updated.id) {
+        setTitle(updated.title);
+      }
+    } catch (renameError) {
+      setError(renameError instanceof Error ? renameError.message : String(renameError));
+    } finally {
+      renamingHistoryCommitRef.current = false;
+    }
+  }, [conversations, renamingHistoryDraft]);
 
   const updateProposal = useCallback((id: string, patch: Partial<ActionProposal>) => {
     replaceProposals((items) => items.map((item) => (item.id === id ? { ...item, ...patch } : item)));
@@ -3101,37 +3139,100 @@ export function AgentFloatingPanel({
                   <div className="canvas-agent-history-head">
                     <span>历史对话</span>
                   </div>
-                  <input
-                    className="canvas-agent-history-search"
-                    value={historySearch}
-                    onChange={(event) => setHistorySearch(event.target.value)}
-                    placeholder="搜索历史对话"
-                    aria-label="搜索历史对话"
-                  />
+                  <div className="canvas-agent-history-search-wrap">
+                    <Search strokeWidth={1.65} aria-hidden="true" />
+                    <input
+                      className="canvas-agent-history-search"
+                      value={historySearch}
+                      onChange={(event) => setHistorySearch(event.target.value)}
+                      placeholder="搜索历史对话"
+                      aria-label="搜索历史对话"
+                    />
+                  </div>
                   <div className="canvas-agent-history-list">
                     {conversations
                       .filter((conversation) => !historySearch.trim() || conversation.title.toLowerCase().includes(historySearch.trim().toLowerCase()))
-                      .map((conversation) => (
-                        <div
-                          key={conversation.id}
-                          className={conversation.id === conversationId ? 'is-active' : ''}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => { void showConversation(conversation.id); setMenu(''); }}
+                      .map((conversation) => {
+                        const isActive = conversation.id === conversationId;
+                        const isEditing = renamingHistoryId === conversation.id;
+                        return (
+                          <div
+                            key={conversation.id}
+                            className={`canvas-agent-history-row${isActive ? ' is-active' : ''}${isEditing ? ' is-editing' : ''}`}
                           >
-                            <span>{conversation.title}</span>
-                            <small>{formatHistoryTime(conversation.updated_at)}</small>
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`删除${conversation.title}`}
-                            onClick={() => void removeConversation(conversation.id)}
-                          >
-                            <Trash2 aria-hidden="true" />
-                          </button>
-                        </div>
-                      ))}
+                            {isEditing ? (
+                              <input
+                                type="text"
+                                className="canvas-agent-history-rename-input"
+                                value={renamingHistoryDraft}
+                                autoFocus
+                                aria-label="重命名历史对话"
+                                onFocus={(event) => event.currentTarget.select()}
+                                onMouseDown={(event) => event.stopPropagation()}
+                                onClick={(event) => event.stopPropagation()}
+                                onChange={(event) => setRenamingHistoryDraft(event.target.value)}
+                                onBlur={() => void commitHistoryRename(conversation.id)}
+                                onKeyDown={(event) => {
+                                  event.stopPropagation();
+                                  if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                                    event.preventDefault();
+                                    void commitHistoryRename(conversation.id);
+                                  } else if (event.key === 'Escape') {
+                                    event.preventDefault();
+                                    cancelHistoryRename();
+                                  }
+                                }}
+                              />
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  className="canvas-agent-history-select"
+                                  onClick={() => {
+                                    void showConversation(conversation.id);
+                                    setMenu('');
+                                  }}
+                                >
+                                  <span className="canvas-agent-history-title">{conversation.title || '未命名对话'}</span>
+                                </button>
+                                <div className="canvas-agent-history-meta">
+                                  <small className="canvas-agent-history-date">
+                                    {formatHistoryTime(conversation.updated_at)}
+                                  </small>
+                                  <div className="canvas-agent-history-actions">
+                                    <button
+                                      type="button"
+                                      className="canvas-agent-history-action"
+                                      aria-label={`重命名${conversation.title}`}
+                                      title="重命名"
+                                      onMouseDown={(event) => event.stopPropagation()}
+                                      onClick={(event) => {
+                                        event.stopPropagation();
+                                        startHistoryRename(conversation.id, conversation.title);
+                                      }}
+                                    >
+                                      <Pencil strokeWidth={1.65} aria-hidden="true" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="canvas-agent-history-action is-danger"
+                                      aria-label={`删除${conversation.title}`}
+                                      title="删除"
+                                      onMouseDown={(event) => event.stopPropagation()}
+                                      onClick={(event) => {
+                                        event.stopPropagation();
+                                        void removeConversation(conversation.id);
+                                      }}
+                                    >
+                                      <Trash2 strokeWidth={1.65} aria-hidden="true" />
+                                    </button>
+                                  </div>
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
                     {!conversations.some((conversation) => !historySearch.trim() || conversation.title.toLowerCase().includes(historySearch.trim().toLowerCase())) ? (
                       <p>{conversations.length ? '没有匹配的对话' : '还没有已保存的对话'}</p>
                     ) : null}
