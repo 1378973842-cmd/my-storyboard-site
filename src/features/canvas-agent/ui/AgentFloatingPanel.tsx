@@ -32,9 +32,7 @@ import {
   Mic,
   Minimize2,
   MoreHorizontal,
-  Move,
   Paperclip,
-  PanelRight,
   PanelRightClose,
   Pencil,
   Plus,
@@ -3304,30 +3302,6 @@ export function AgentFloatingPanel({
               </div>
               {menu === 'more' ? (
                 <div className="canvas-agent-menu canvas-agent-menu-more">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMenu('');
-                      setRenaming(true);
-                    }}
-                  >
-                    <span className="canvas-agent-menu-icon"><Pencil aria-hidden="true" /></span>
-                    重命名对话
-                  </button>
-                  <button
-                    type="button"
-                    className="canvas-agent-dock-toggle"
-                    aria-label={floating ? '停靠在右侧' : '切换为浮窗'}
-                    onClick={() => {
-                      toggleFloating();
-                      setMenu('');
-                    }}
-                  >
-                    <span className="canvas-agent-menu-icon">
-                      {floating ? <PanelRight aria-hidden="true" /> : <Move aria-hidden="true" />}
-                    </span>
-                    {floating ? '停靠在右侧' : '切换为浮窗'}
-                  </button>
                   <button
                     type="button"
                     className={hideDeprecated ? 'is-checked' : ''}
