@@ -165,7 +165,7 @@ export const IMMUTABLE_NODE_MEDIA_FIELDS = Object.freeze([
   'endFrameImageNodeId',
 ] as const);
 
-const CREATE_NODES_LEAD = 'Propose one or more workflow nodes. Use stable tempId values so later tools can connect them. Video nodes sourced from dialogue must carry strict fidelity metadata; never invent measured speech duration. Node type selection: use "generator" for text-to-image, "video" for text-to-video, "prompt" for text content. "image" is a static display node for existing images — it cannot be executed. Do not propose execution for image nodes. For video nodes, put the complete final video prompt directly in initialParams.prompt; never use the literal __FROM_VIDEO_PROMPT_TAG__.';
+const CREATE_NODES_LEAD = 'Propose one or more workflow nodes. Use stable tempId values so later tools can connect them. Video nodes sourced from dialogue must carry strict fidelity metadata; never invent measured speech duration. Node type selection: use "generator" for text-to-image, "video" for text-to-video, "prompt" for text content. "image" is a static display node for existing images — it cannot be executed. Do not propose execution for image nodes. For video nodes, put the complete final video prompt directly in initialParams.prompt; never use the literal __FROM_VIDEO_PROMPT_TAG__. Write initialParams.prompt / text / story in the user\'s conversation language (or the script\'s language) — for Chinese chats, use natural, vivid, cinematic/photographic Chinese instead of translating to English unless explicitly requested or rendering literal English on-screen text/logos, while preserving {原文} dialogue and {{node_key}} tokens.';
 const CREATE_NODES_TAIL = '不填 model 时使用该 provider 的默认模型。同一批新建的节点如果不指定 model，会全部落到同一个默认值。可选值见上下文的 availableModels。';
 
 export function describeCreateCanvasNodes(keys: readonly string[]): string {
@@ -173,7 +173,7 @@ export function describeCreateCanvasNodes(keys: readonly string[]): string {
 }
 
 export function describeUpdateNodeConfig(keys: readonly string[]): string {
-  return `Propose safe configuration changes such as prompts, models, ratios or camera movement. Accepted patch keys: ${keys.join(', ')}.`;
+  return `Propose safe configuration changes such as prompts, models, ratios or camera movement. Write updated prompt/text/story in the user's conversation language (or script language) — use vivid cinematic/photographic Chinese for Chinese chats rather than translating to English unless requested or for literal English on-screen text/logos, while preserving {原文} dialogue and {{node_key}} tokens. Accepted patch keys: ${keys.join(', ')}.`;
 }
 
 export function rejectUnknownCanvasParamKeys(actions: CanvasAction[]): void {
