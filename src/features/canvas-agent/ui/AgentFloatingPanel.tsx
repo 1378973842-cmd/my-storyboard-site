@@ -2994,6 +2994,8 @@ export function AgentFloatingPanel({
   const hasDraftToQueue = Boolean(input.trim() || attachments.length > 0);
   const showQueueAction = streaming && hasDraftToQueue;
   const showStopAction = streaming && !hasDraftToQueue;
+  const isRightDockedPanel = !floating && !expanded;
+  const panelEase = [0.22, 1, 0.36, 1] as const;
 
   return createPortal(
     <div
@@ -3035,10 +3037,10 @@ export function AgentFloatingPanel({
             key="panel"
             className={`canvas-agent-panel${expanded ? ' is-expanded' : ''}${floating ? ' is-floating' : ''}`}
             style={panelStyle}
-            initial={{ opacity: 0, x: 24, y: 20 }}
-            animate={{ opacity: 1, x: 0, y: 0 }}
-            exit={{ opacity: 0, x: 20, y: 12 }}
-            transition={spring}
+            initial={isRightDockedPanel ? { opacity: 0, x: 88 } : { opacity: 0, scale: 0.97 }}
+            animate={{ opacity: 1, x: 0, scale: 1 }}
+            exit={isRightDockedPanel ? { opacity: 0, x: 88 } : { opacity: 0, scale: 0.97 }}
+            transition={{ duration: 0.26, ease: panelEase }}
             aria-label="Canvas Agent"
           >
             {!floating && !expanded ? (
