@@ -48,7 +48,14 @@ import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, sho
 import { createStreamTextFilter } from '../core/streamFilter.js';
 import { callModel, parseToolCalls, safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
 import { registerCanvasAgentAuxRoutes } from './agentAuxRoutes.js';
-import { buildStaticSystemPrefix } from './turnContextBuilder.js';
+import {
+  buildCanvasChangelogPrompt,
+  buildCanvasContextTruncatedReminder,
+  buildChangelogRuleText,
+  buildClosingPrompt,
+  buildCompactSummaryReminder,
+  buildStaticSystemPrefix,
+} from './turnContextBuilder.js';
 import { buildCleanAnchorPrompts, formatDirectorOverviewMarkdown } from './legacyStageCompat.js';
 import { actionsForTool, compressedVisionUrls, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent, streamText, toolLogLabel, userContentWithImages } from './routeHelpers.js';
 import { splitPromptSections, type PromptIndex } from '../core/promptIndex.js';
@@ -349,9 +356,6 @@ export function registerCanvasAgentRoutes(
       : Math.max(4, Number(process.env.CANVAS_AGENT_COMPACT_THRESHOLD) || 16);
     const compacted = compactHistory(mappedHistory, compactKeep);
     const history = compacted.kept;
-    const earlierText = compacted.digest
-      ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值。真值优先级：账本文件（anchors.md / storyboard.md） > task > 摘要。如需确认节点状态、引用关系或参数，必须先回读 task 与账本文件，不得凭摘要猜测。\n[earlier_turns]\n${compacted.digest}`
-      : '';
     const context = String(body.context || '');
     const playbookText = requestedPlaybookId && readPlaybookText ? readPlaybookText(requestedPlaybookId) : '';
     const knowledgeTextForPrompt = requestedPlaybookId && readPlaybookKnowledgeText
@@ -369,7 +373,7 @@ export function registerCanvasAgentRoutes(
       : null;
     const bodyCancelMarker = (req.body as { cancelMarker?: { reason?: string } })?.cancelMarker?.reason === 'user';
     const cancelMarker = bodyCancelMarker ? { reason: 'user' } : persistedCancelMarker;
-    let canvasObservationText = '';
+    let canvasObservationChangesJson = '';
     let affectedDownstreamText = '';
     if (conversation) {
       try {
@@ -403,7 +407,7 @@ export function registerCanvasAgentRoutes(
             });
             affectedDownstreamText = `\n\n[affected_downstream_nodes]\n${JSON.stringify(affected)}\n规则：必须用一张 ask_user 卡片列出以上全部节点，请用户在「在原节点重生成」与「新建 v2 节点并将原节点标废弃」中二选一，绝不擅自替用户决定。`;
           }
-          canvasObservationText = `\n\n[canvas_changelog]\n${JSON.stringify(changes)}\n规则：用户手动编辑优先信任；看到 updateNode 后用户直接要求运行，不要为了审计去回读节点；看到 deleteNode 涉及账本节点时，在账本标废弃并询问用户重建还是调整方案。`;
+          canvasObservationChangesJson = JSON.stringify(changes);
         }
         writeDigest(process.cwd(), conversation.id, currentDigest);
       } catch (error) {
@@ -1464,9 +1468,7 @@ export function registerCanvasAgentRoutes(
       ? `\n\n[anchor_lock] 当前锚点（生成节点必须引用这些，不要用旧版本）：${anchorEntries.map(([label, value]) => `${label}=${value}`).join('；')}`
       : '');
     // 账本存在时不再用数据库阶段文案：当前位置只由 task.md 的第一条未划掉 todo 给出。
-    const changelogRuleText = changelog
-      ? `\n\n[canvas_changelog]\n${changelog}\n[canvas_changelog_rule] 1. 若 changelog 显示用户手动修改了节点参数（updateNode），请直接信任用户的编辑，不回读覆盖；2. 若上游锚点被替换或重跑且下游成片 video 节点已生成过，下游结果一律作废，请调用 ask_user 询问用户是在原节点重生成还是新建替换。`
-      : '';
+    const changelogRuleText = buildChangelogRuleText(changelog, isProductionWorkflow());
     const stageText = taskForTurn
       ? changelogRuleText
       : `${canvasAgentStagePrefix(storedStage.playbookId, storedStage.stage, requestedPlaybookId, effectedNodes, parseRunStates(body.runStates))}${changelogRuleText}`;
@@ -1492,8 +1494,8 @@ export function registerCanvasAgentRoutes(
     ) && !/看图|检查画风|重画|锚点|像素|参考图|构图/.test(turnMessage);
     const visionInputs = Array.isArray(body.visionImages) ? [...body.visionImages] : [];
     const citedIdsForVision = citedNodes.map((node) => String((node as { id?: string }).id || node)).filter(Boolean);
-    if (conversation && !visionPromptEditOnly && (allAnchorsGenerated || reviewReworking || citedIdsForVision.length > 0
-      || String(gateFacts.character_anchor || '').startsWith('reference:'))) {
+    const workflowActiveForVision = isProductionWorkflow();
+    if (conversation && !visionPromptEditOnly && ((workflowActiveForVision && (allAnchorsGenerated || reviewReworking || String(gateFacts.character_anchor || '').startsWith('reference:'))) || citedIdsForVision.length > 0)) {
       try {
         const canvas = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
         const nodes = Array.isArray(canvas.nodes) ? canvas.nodes as Array<Record<string, unknown>> : [];
@@ -1517,16 +1519,18 @@ export function registerCanvasAgentRoutes(
           }
           return '';
         };
-        for (const key of ['character_anchor', 'opponent_anchor', 'scene_anchor'] as const) {
-          const id = String(liveFacts[key] || '').split(':').pop() || '';
-          let node = nodes.find((n) => String(n.id || '') === id);
-          let url = resolveNodeImageForVision(node);
-          if (!url) {
-            const prevId = String(liveFacts[`${key}_prev`] || '').split(':').pop() || String(node?.replacesNodeId || node?.agentReplaces || '');
-            const prevNode = nodes.find((n) => String(n.id || '') === prevId);
-            url = resolveNodeImageForVision(prevNode);
+        if (workflowActiveForVision) {
+          for (const key of ['character_anchor', 'opponent_anchor', 'scene_anchor'] as const) {
+            const id = String(liveFacts[key] || '').split(':').pop() || '';
+            let node = nodes.find((n) => String(n.id || '') === id);
+            let url = resolveNodeImageForVision(node);
+            if (!url) {
+              const prevId = String(liveFacts[`${key}_prev`] || '').split(':').pop() || String(node?.replacesNodeId || node?.agentReplaces || '');
+              const prevNode = nodes.find((n) => String(n.id || '') === prevId);
+              url = resolveNodeImageForVision(prevNode);
+            }
+            if (url && !visionInputs.includes(url)) visionInputs.push(url);
           }
-          if (url && !visionInputs.includes(url)) visionInputs.push(url);
         }
         for (const id of citedIdsForVision) {
           if (visionInputs.length >= 8) break;
@@ -1608,12 +1612,15 @@ export function registerCanvasAgentRoutes(
       total: Math.max(canvasIndexItems.length, Number(rawCanvasIndex?.total) || 0),
       truncated: Boolean(rawCanvasIndex?.truncated) || canvasIndexItems.length > 80,
     };
+    const workflowActiveForPrompt = isProductionWorkflow();
+    const earlierText = buildCompactSummaryReminder(compacted.digest, workflowActiveForPrompt);
+    const canvasObservationText = buildCanvasChangelogPrompt(canvasObservationChangesJson, workflowActiveForPrompt);
     const selectionText = !isSelfCheckRuntime ? selectionContext(selectedNodeIds, canvasIndex.items) : '';
-    const canvasIndexText = !isSelfCheckRuntime ? canvasIndexContext(canvasIndex) : '';
+    const canvasIndexText = !isSelfCheckRuntime ? canvasIndexContext(canvasIndex, { includeLedgerHint: workflowActiveForPrompt }) : '';
     const contextForPrompt = isStoryboardRunsStage
       ? context.slice(0, 6000)
       : (!isSelfCheckRuntime && canvasIndex.total > 20
-        ? `${context.slice(0, 12000)}\n\n[canvas_context_truncated] 画布节点超过 20 个，已截断上下文；请按 L1 账本 → L2 search_canvas_nodes → L3 get_node_details 按需检索，不要全量扫描。`
+        ? `${context.slice(0, 12000)}${buildCanvasContextTruncatedReminder(workflowActiveForPrompt)}`
         : context);
     const selectedSkillHint = !isSelfCheckRuntime && requestedPlaybookId
       ? `\n\n[user_selected_skill]\n用户本轮显式指定使用技能 \`${requestedPlaybookId}\`。请先调用 load_skill 读取主规范，再按主规范列出的 relative_path 调 read_skill_file 读取当前阶段子规范。`
@@ -1655,7 +1662,7 @@ export function registerCanvasAgentRoutes(
           : askAnswer
             ? formatAskAnswerForLlm(askAnswer)
             : [
-              allAnchorsGenerated ? `【附图1：主角锚点 {{${String(syncFacts.character_anchor || '').split(':').pop()}}}（主角三视图）】【附图2：对手锚点 {{${String(syncFacts.opponent_anchor || '').split(':').pop()}}}（对手三视图）】【附图3：场景锚点 {{${String(syncFacts.scene_anchor || '').split(':').pop()}}}（场景空镜）】` : '',
+              (workflowActiveForPrompt && allAnchorsGenerated) ? `【附图1：主角锚点 {{${String(syncFacts.character_anchor || '').split(':').pop()}}}（主角三视图）】【附图2：对手锚点 {{${String(syncFacts.opponent_anchor || '').split(':').pop()}}}（对手三视图）】【附图3：场景锚点 {{${String(syncFacts.scene_anchor || '').split(':').pop()}}}（场景空镜）】` : '',
               turnMessage,
             ].filter(Boolean).join('\n'),
         imageDataUrls,
@@ -2114,7 +2121,8 @@ export function registerCanvasAgentRoutes(
             persistedToolLogs.push(log);
             sendEvent(res, { type: 'tool', log });
           },
-          closingPrompt: '请结合本轮已完成的看图、账本写入与节点操作，用中文输出导演级完整汇报：①一句话结论；②节点状态表（节点名 | 状态 | 关键参数 | 引用关系，不粘贴完整长 prompt）；③像素级质检的具体发现，或不超过 8 行的分镜摘要表；④下一步与计费说明（创建/改参免费，运行计费）。若本轮处理了失败节点的重画/替代（如新建 v2），必须说明失败原因、已采取的补救动作，以及已通过节点的审图结论。不要只写一两句敷衍总结，不要调用任何工具。',
+          isProductionWorkflow: () => isProductionWorkflow(),
+          closingPrompt: () => buildClosingPrompt(isProductionWorkflow()),
           signal: controller.signal,
         });
         first = liveResult.first;

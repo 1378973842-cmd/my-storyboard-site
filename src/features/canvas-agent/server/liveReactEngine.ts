@@ -42,7 +42,8 @@ export type LiveReactDeps = {
     messages: Array<Record<string, unknown>>,
     context: { visionStartIndex: number; highDetail: boolean },
   ) => Promise<void>;
-  closingPrompt: string;
+  closingPrompt: string | (() => string);
+  isProductionWorkflow?: boolean | (() => boolean);
   signal: AbortSignal;
   onToolLog?: (call: LiveToolCall, outcome: LiveToolOutcome) => void;
   maxToolRounds?: number;
@@ -170,9 +171,14 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       }).choices?.[0]?.finish_reason || '');
       if (finishReason === 'length' && !truncatedRetried) {
         truncatedRetried = true;
+        const workflowActive = typeof deps.isProductionWorkflow === 'function'
+          ? deps.isProductionWorkflow()
+          : Boolean(deps.isProductionWorkflow);
         deps.messages.push({
           role: 'user',
-          content: '上一轮因输出超长被截断，工具调用没有发出。请精简说明文字，直接调用工具完成当前步骤（如先写账本再建节点），不要只输出解释。',
+          content: workflowActive
+            ? '上一轮因输出超长被截断，工具调用没有发出。请精简说明文字，直接调用工具完成当前步骤（如先写账本再建节点），不要只输出解释。'
+            : '上一轮因输出超长被截断，工具调用没有发出。请精简说明文字，直接调用所需工具完成当前操作，不要只输出解释。',
         });
         first = await deps.callTurnModel(deps.messages, true, deps.signal);
         deps.captureThinking(first);
@@ -293,8 +299,11 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   deps.stripTransientVision?.();
   const finalText = deps.visibleText(first).trim();
   if (executedToolThisTurn && !finalText && stopReason === 'none' && !isReactBreakTool(deps.parseToolCalls(first)[0]?.function.name || '')) {
+    const resolvedClosingPrompt = typeof deps.closingPrompt === 'function'
+      ? deps.closingPrompt()
+      : deps.closingPrompt;
     const closing = await deps.callTurnModel(
-      [...deps.messages, { role: 'user', content: deps.closingPrompt }],
+      [...deps.messages, { role: 'user', content: resolvedClosingPrompt }],
       false,
       deps.signal,
       false,

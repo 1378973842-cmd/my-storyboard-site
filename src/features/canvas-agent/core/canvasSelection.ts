@@ -59,10 +59,14 @@ export function selectionContext(
 
 export function canvasIndexContext(
   index: { items: CompactCanvasNode[]; total: number; truncated: boolean },
+  options?: { includeLedgerHint?: boolean },
 ): string {
   if (!index.total) return '';
+  const includeLedgerHint = options?.includeLedgerHint === true;
   const rule = index.total > 20
-    ? '\n大画布检索顺序：L1 先查账本（draft/anchors/storyboard）→ L2 用 search_canvas_nodes 收窄 → L3 仅对确认要用的单点调用 get_node_details。禁止为“看看画布上有什么”而全量读取 prompt 或批量看图。'
+    ? (includeLedgerHint
+      ? '\n大画布检索顺序：L1 先查账本（draft/anchors/storyboard）→ L2 用 search_canvas_nodes 收窄 → L3 仅对确认要用的单点调用 get_node_details。禁止为“看看画布上有什么”而全量读取 prompt 或批量看图。'
+      : '\n大画布检索顺序：请按 L1 现有上下文索引 → L2 search_canvas_nodes 收窄 → L3 get_node_details 按需读取，不要全量扫描。禁止为“看看画布上有什么”而全量读取 prompt 或批量看图。')
     : '';
   return `\n\n[canvas_index]\n共 ${index.total} 个节点${index.truncated ? `，此处只列前 ${index.items.length} 个` : ''}；紧凑索引仅含结构字段，不含 prompt 正文：\n${JSON.stringify(index.items)}${rule}`;
 }

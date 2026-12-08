@@ -52,7 +52,14 @@ import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './
 import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, executeLiveTool, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, shouldStreamResponsesApi, shouldUseResponsesApiForTools } from './server/llmClient';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
-import { buildStaticSystemPrefix } from './server/turnContextBuilder';
+import {
+  buildCanvasChangelogPrompt,
+  buildCanvasContextTruncatedReminder,
+  buildChangelogRuleText,
+  buildClosingPrompt,
+  buildCompactSummaryReminder,
+  buildStaticSystemPrefix,
+} from './server/turnContextBuilder';
 import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
 import { registerCanvasAgentRoutes } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
@@ -7881,6 +7888,119 @@ try {
     if (prevAllowFake === undefined) delete process.env.ALLOW_FAKE_PROVIDER;
     else process.env.ALLOW_FAKE_PROVIDER = prevAllowFake;
   }
+}
+
+// 第 3 类补查：6 处动态提醒按 isProductionWorkflow() 分流（轻量模式零账本/分镜/锚点污染）
+{
+  const directClosing = buildClosingPrompt(false);
+  assert.doesNotMatch(directClosing, /分镜摘要表|账本|导演级完整汇报|审图结论/);
+  assert.match(directClosing, /不要追加未要求的分镜或视频流程/);
+  const workflowClosing = buildClosingPrompt(true);
+  assert.match(workflowClosing, /导演级完整汇报/);
+  assert.match(workflowClosing, /分镜摘要表/);
+
+  const directCompact = buildCompactSummaryReminder('早期对话摘要', false);
+  assert.match(directCompact, /\[compact_summary_active\]/);
+  assert.match(directCompact, /get_node_details/);
+  assert.doesNotMatch(directCompact, /账本|anchors\.md|storyboard\.md|task/);
+  const workflowCompact = buildCompactSummaryReminder('早期对话摘要', true);
+  assert.match(workflowCompact, /anchors\.md \/ storyboard\.md/);
+  assert.equal(buildCompactSummaryReminder('', false), '');
+
+  const directObs = buildCanvasChangelogPrompt('[{"op":"deleteNode"}]', false);
+  assert.match(directObs, /\[canvas_changelog\]/);
+  assert.doesNotMatch(directObs, /账本/);
+  const workflowObs = buildCanvasChangelogPrompt('[{"op":"deleteNode"}]', true);
+  assert.match(workflowObs, /账本标废弃/);
+
+  const directRule = buildChangelogRuleText('修改了节点', false);
+  assert.match(directRule, /\[canvas_changelog_rule\]/);
+  assert.doesNotMatch(directRule, /账本|上游锚点|下游成片/);
+  const workflowRule = buildChangelogRuleText('修改了节点', true);
+  assert.match(workflowRule, /上游锚点被替换/);
+
+  const over20Index = compactCanvasIndex(
+    Array.from({ length: 22 }, (_, i) => ({
+      id: `n-${i + 1}`,
+      title: `节点${i + 1}`,
+      type: 'generator',
+      runStatus: 'done',
+    })),
+  );
+  const directIdxText = canvasIndexContext(over20Index, { includeLedgerHint: false });
+  assert.doesNotMatch(directIdxText, /账本|draft\/anchors\/storyboard/);
+  assert.match(directIdxText, /L1 现有上下文索引/);
+  const workflowIdxText = canvasIndexContext(over20Index, { includeLedgerHint: true });
+  assert.match(workflowIdxText, /L1 先查账本（draft\/anchors\/storyboard）/);
+
+  const directTrunc = buildCanvasContextTruncatedReminder(false);
+  assert.doesNotMatch(directTrunc, /L1 账本/);
+  assert.match(directTrunc, /L1 现有上下文索引/);
+  assert.match(buildCanvasContextTruncatedReminder(true), /L1 账本/);
+
+  // ReAct length 截断重试与函数式 closingPrompt 在轻量模式下不得注入账本/分镜摘要表
+  const directEngineMsgs: Array<Array<Record<string, unknown>>> = [];
+  let directStep = 0;
+  await runLiveReactEngine({
+    first: { choices: [{ finish_reason: 'length', message: { role: 'assistant', content: '半截思考' } }] },
+    messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '改个图片颜色' }],
+    isProductionWorkflow: false,
+    closingPrompt: () => buildClosingPrompt(false),
+    callTurnModel: async (msgs) => {
+      directEngineMsgs.push(msgs.map((m) => ({ ...m })));
+      directStep += 1;
+      if (directStep === 1) {
+        return {
+          choices: [{
+            finish_reason: 'tool_calls',
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'get_node_details', arguments: '{}' } }],
+            },
+          }],
+        };
+      }
+      if (directStep === 2) {
+        return { choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '' } }] };
+      }
+      return { choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '已汇报' } }] };
+    },
+    parseToolCalls: (res) => {
+      const msg = (res as { choices?: Array<{ message?: { tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }> } }> }).choices?.[0]?.message;
+      return Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+    },
+    visibleText: (res) => String((res as { choices?: Array<{ message?: { content?: string } }> }).choices?.[0]?.message?.content || ''),
+    captureThinking: () => {},
+    executeTool: async () => ({ content: JSON.stringify({ ok: true }) }),
+    hadToolExecution: () => true,
+    signal: new AbortController().signal,
+  });
+  const truncRetryMsg = String(directEngineMsgs[0]?.[directEngineMsgs[0].length - 1]?.content || '');
+  assert.match(truncRetryMsg, /上一轮因输出超长被截断/);
+  assert.doesNotMatch(truncRetryMsg, /账本/);
+  const closingMsg = String(directEngineMsgs[2]?.[directEngineMsgs[2].length - 1]?.content || '');
+  assert.doesNotMatch(closingMsg, /分镜摘要表|账本|导演级完整汇报/);
+
+  const wfEngineMsgs: Array<Array<Record<string, unknown>>> = [];
+  await runLiveReactEngine({
+    first: { choices: [{ finish_reason: 'length', message: { role: 'assistant', content: '半截思考' } }] },
+    messages: [{ role: 'system', content: 'sys' }],
+    isProductionWorkflow: true,
+    closingPrompt: () => buildClosingPrompt(true),
+    callTurnModel: async (msgs) => {
+      wfEngineMsgs.push(msgs.map((m) => ({ ...m })));
+      return { choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '继续' } }] };
+    },
+    parseToolCalls: () => [],
+    visibleText: (res) => String((res as { choices?: Array<{ message?: { content?: string } }> }).choices?.[0]?.message?.content || ''),
+    captureThinking: () => {},
+    executeTool: async () => ({ content: '{}' }),
+    hadToolExecution: () => false,
+    signal: new AbortController().signal,
+  });
+  const wfTruncMsg = String(wfEngineMsgs[0]?.[wfEngineMsgs[0].length - 1]?.content || '');
+  assert.match(wfTruncMsg, /先写账本再建节点/);
 }
 
 console.log('canvas-agent self-check: ok');

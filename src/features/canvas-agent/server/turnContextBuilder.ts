@@ -62,3 +62,36 @@ export function buildStaticSystemPrefix(input: {
     : '';
   return `${SYSTEM_PROMPT}\n${operatingPrompt('', '')}\n\n${CHANNEL_RULES}${skillBlock}`;
 }
+
+export function buildClosingPrompt(isProductionWorkflow: boolean): string {
+  return isProductionWorkflow
+    ? '请结合本轮已完成的看图、账本写入与节点操作，用中文输出导演级完整汇报：①一句话结论；②节点状态表（节点名 | 状态 | 关键参数 | 引用关系，不粘贴完整长 prompt）；③像素级质检的具体发现，或不超过 8 行的分镜摘要表；④下一步与计费说明（创建/改参免费，运行计费）。若本轮处理了失败节点的重画/替代（如新建 v2），必须说明失败原因、已采取的补救动作，以及已通过节点的审图结论。不要只写一两句敷衍总结，不要调用任何工具。'
+    : '请结合本轮已完成的看图或节点操作，用简洁清晰的中文直接汇报结果；不要编造未执行的步骤，不要追加未要求的分镜或视频流程，不要调用任何工具。';
+}
+
+export function buildCompactSummaryReminder(digest: string, isProductionWorkflow: boolean): string {
+  if (!digest) return '';
+  return isProductionWorkflow
+    ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值。真值优先级：账本文件（anchors.md / storyboard.md） > task > 摘要。如需确认节点状态、引用关系或参数，必须先回读 task 与账本文件，不得凭摘要猜测。\n[earlier_turns]\n${digest}`
+    : `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值；如需确认画布节点状态、引用关系或参数，请以实时画布上下文与 get_node_details 为准，不得凭摘要猜测。\n[earlier_turns]\n${digest}`;
+}
+
+export function buildCanvasChangelogPrompt(changesJson: string, isProductionWorkflow: boolean): string {
+  if (!changesJson) return '';
+  return isProductionWorkflow
+    ? `\n\n[canvas_changelog]\n${changesJson}\n规则：用户手动编辑优先信任；看到 updateNode 后用户直接要求运行，不要为了审计去回读节点；看到 deleteNode 涉及账本节点时，在账本标废弃并询问用户重建还是调整方案。`
+    : `\n\n[canvas_changelog]\n${changesJson}\n规则：用户手动编辑优先信任；看到 updateNode 后用户直接要求运行，不要为了审计去回读节点；若被删除或修改的节点有下游引用，请提示用户确认是否需要同步更新下游节点。`;
+}
+
+export function buildChangelogRuleText(changelog: string, isProductionWorkflow: boolean): string {
+  if (!changelog) return '';
+  return isProductionWorkflow
+    ? `\n\n[canvas_changelog]\n${changelog}\n[canvas_changelog_rule] 1. 若 changelog 显示用户手动修改了节点参数（updateNode），请直接信任用户的编辑，不回读覆盖；2. 若上游锚点被替换或重跑且下游成片 video 节点已生成过，下游结果一律作废，请调用 ask_user 询问用户是在原节点重生成还是新建替换。`
+    : `\n\n[canvas_changelog]\n${changelog}\n[canvas_changelog_rule] 1. 若 changelog 显示用户手动修改了节点参数（updateNode），请直接信任用户的编辑，不回读覆盖；2. 若被修改、替换或删除的节点存在已生效的下游引用，请提示用户确认是否需要同步更新或重跑下游节点。`;
+}
+
+export function buildCanvasContextTruncatedReminder(isProductionWorkflow: boolean): string {
+  return isProductionWorkflow
+    ? '\n\n[canvas_context_truncated] 画布节点超过 20 个，已截断上下文；请按 L1 账本 → L2 search_canvas_nodes → L3 get_node_details 按需检索，不要全量扫描。'
+    : '\n\n[canvas_context_truncated] 画布节点超过 20 个，已截断上下文；请按 L1 现有上下文索引 → L2 search_canvas_nodes 收窄 → L3 get_node_details 按需读取，不要全量扫描。';
+}
