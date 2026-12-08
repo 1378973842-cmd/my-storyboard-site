@@ -60,10 +60,36 @@ function isStillImageUrl(url: string): boolean {
   return !/\.(mp4|webm|mov|m4v|mkv|mp3|wav|m4a)$/.test(clean);
 }
 
+function urlOfMediaItem(item: unknown): string {
+  if (typeof item === 'string') return item.trim();
+  if (item && typeof item === 'object') {
+    const row = item as Record<string, unknown>;
+    return String(row.url || row.imageUrl || row.image_url || row.resultUrl || '').trim();
+  }
+  return '';
+}
+
 function currentImageUrl(node: CanvasNodeSnapshot): string {
-  for (const key of ['url', 'imageUrl', 'coverUrl'] as const) {
+  for (const key of ['url', 'imageUrl', 'coverUrl', 'mediaUrl', 'resultUrl'] as const) {
     const value = String(node[key] || '').trim();
     if (isStillImageUrl(value)) return value;
+  }
+  const previewUrls = Array.isArray(node.previewRoundUrls) ? node.previewRoundUrls : [];
+  if (previewUrls.length) {
+    const rawIdx = Number((node as Record<string, unknown>).previewIndex);
+    if (Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < previewUrls.length) {
+      const picked = urlOfMediaItem(previewUrls[rawIdx]);
+      if (isStillImageUrl(picked)) return picked;
+    }
+    for (let i = previewUrls.length - 1; i >= 0; i -= 1) {
+      const candidate = urlOfMediaItem(previewUrls[i]);
+      if (isStillImageUrl(candidate)) return candidate;
+    }
+  }
+  const outputs = Array.isArray(node.generatedOutputs) ? node.generatedOutputs : [];
+  for (let i = outputs.length - 1; i >= 0; i -= 1) {
+    const candidate = urlOfMediaItem(outputs[i]);
+    if (isStillImageUrl(candidate)) return candidate;
   }
   return '';
 }

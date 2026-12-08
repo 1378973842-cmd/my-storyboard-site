@@ -44,6 +44,7 @@ export type LiveReactDeps = {
   ) => Promise<void>;
   closingPrompt: string | (() => string);
   isProductionWorkflow?: boolean | (() => boolean);
+  guardUnexecutedClaims?: boolean;
   signal: AbortSignal;
   onToolLog?: (call: LiveToolCall, outcome: LiveToolOutcome) => void;
   maxToolRounds?: number;
@@ -102,6 +103,25 @@ export function isLiveInlineTool(name: string): boolean {
 
 const DEFAULT_READ_TOOL_CONCURRENCY = 4;
 
+const CANVAS_MUTATION_TOOL_NAMES = new Set([
+  'create_canvas_nodes',
+  'update_node_config',
+  'update_node_params',
+  'connect_workflow_edges',
+  'import_library_asset_node',
+  'extract_video_frames',
+  'composite_video',
+]);
+
+export const UNEXECUTED_ACTION_CLAIM_RE =
+  /已(?:经)?(?:为?[你您]|按[^，。；\n]{0,12})?(?:新建|创建|建好|建了|搭好|搭建了?|更新|修改|替换|重画|重建)[^，。；\n]{0,14}(?:节点|新版|v\d+)|已(?:经)?生成(?:了)?(?:新的?|替换)?(?:节点|新版)|请在[^，。；\n]{0,14}(?:确认卡|审批卡)[^，。；\n]{0,12}(?:批准|确认)|已(?:经)?提交[^，。；\n]{0,14}(?:新版|生成申请|运行审批|节点运行)/i;
+
+export function hasUnexecutedCanvasActionClaim(text: string): boolean {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return false;
+  return UNEXECUTED_ACTION_CLAIM_RE.test(trimmed);
+}
+
 type InlineToolSegment = {
   concurrent: boolean;
   calls: LiveToolCall[];
@@ -154,9 +174,11 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   let first = deps.first;
   let usedActionRounds = 0;
   let executedToolThisTurn = false;
+  let mutatedOrApprovedThisTurn = false;
   let closingText = '';
   let stopReason: LiveReactResult['stopReason'] = 'none';
   let truncatedRetried = false;
+  let unexecutedClaimRetried = false;
   const maxRounds = Math.max(12, Math.min(20, deps.maxToolRounds ?? 12));
   const readConcurrency = Math.max(1, Math.min(8, Math.floor(deps.maxReadConcurrency ?? DEFAULT_READ_TOOL_CONCURRENCY)));
 
@@ -184,6 +206,25 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         deps.captureThinking(first);
         continue;
       }
+      const candidateText = deps.visibleText(first).trim();
+      if (
+        deps.guardUnexecutedClaims !== false
+        && !mutatedOrApprovedThisTurn
+        && !unexecutedClaimRetried
+        && hasUnexecutedCanvasActionClaim(candidateText)
+      ) {
+        unexecutedClaimRetried = true;
+        deps.messages.push(
+          { role: 'assistant', content: candidateText },
+          {
+            role: 'user',
+            content: '【系统纠偏】你刚才在回复中声称已创建/修改节点或请用户在确认卡里批准，但本轮并未实际调用任何建节点、改节点或提交运行审批工具（画布没有任何变更，也没有发出确认卡）。请立即调用实际工具（如 create_canvas_nodes / connect_workflow_edges / update_node_config / trigger_skill_execution）完成你承诺的操作；如果并不打算改动画布，请如实说明仅提供建议，严禁声称已完成操作或存在确认卡。',
+          },
+        );
+        first = await deps.callTurnModel(deps.messages, true, deps.signal);
+        deps.captureThinking(first);
+        continue;
+      }
       break;
     }
 
@@ -191,6 +232,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     const inlineCalls = calls.filter((call) => !isLiveStopTool(call.function.name));
     if (!inlineCalls.length) {
       stopReason = stopCalls.some((call) => call.function.name === 'ask_user') ? 'ask' : 'run';
+      if (stopReason === 'run') mutatedOrApprovedThisTurn = true;
       break;
     }
 
@@ -246,6 +288,13 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       visionAdded = visionAdded || Boolean(outcome.visionAdded);
       if (outcome.visionStartIndex != null) visionStartIndex = Math.min(visionStartIndex, outcome.visionStartIndex);
       highDetail = highDetail || Boolean(outcome.highDetail);
+      if (
+        CANVAS_MUTATION_TOOL_NAMES.has(call.function.name)
+        && !outcome.content.includes('"status":"error"')
+        && !outcome.content.includes('"ok":false')
+      ) {
+        mutatedOrApprovedThisTurn = true;
+      }
       deps.onToolLog?.(call, outcome);
     };
     const outcomeByCall = new Map<LiveToolCall, LiveToolOutcome>();
@@ -283,6 +332,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     if (!allReadOnly) usedActionRounds += 1;
     if (stopCalls.length) {
       stopReason = stopCalls.some((call) => call.function.name === 'ask_user') ? 'ask' : 'run';
+      if (stopReason === 'run') mutatedOrApprovedThisTurn = true;
       break;
     }
     if (visionAdded) {

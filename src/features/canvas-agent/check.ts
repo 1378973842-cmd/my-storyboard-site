@@ -45,7 +45,7 @@ import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessag
 import { markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
 import { loadCustomAgentPlaybooks, safeSkillSlug, skillAssistant } from './core/skillAssistant';
 import { allCanvasAITools } from './tools/skillRegistry';
-import { runtimeInspectionTools, executeInspectionTool, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
+import { runtimeInspectionTools, executeInspectionTool, extractNodeImageUrl, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
 import { groundedSearch } from './core/groundedSearch';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
@@ -60,7 +60,7 @@ import {
   buildCompactSummaryReminder,
   buildStaticSystemPrefix,
 } from './server/turnContextBuilder';
-import { LIVE_DISPATCH_TOOL_NAMES, runLiveReactEngine } from './server/liveReactEngine';
+import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, runLiveReactEngine } from './server/liveReactEngine';
 import { registerCanvasAgentRoutes } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -8001,6 +8001,167 @@ try {
   });
   const wfTruncMsg = String(wfEngineMsgs[0]?.[wfEngineMsgs[0].length - 1]?.content || '');
   assert.match(wfTruncMsg, /先写账本再建节点/);
+}
+
+// 1) previewRoundUrls 读图修复 + 2) 防空宣称守卫回归
+{
+  // 前端 visionImageUrlsForTurn 在标量 url 为空时必须能读取 previewRoundUrls / generatedOutputs
+  const previewOnlySnap: CanvasSnapshot = {
+    canvasId: 'canvas-preview-check',
+    nodes: [
+      { id: 'ref-1', type: 'image', x: 0, y: 0, url: '/uploads/ref-white.jpg' },
+      {
+        id: 'gen-new-1',
+        type: 'generator',
+        x: 350,
+        y: 0,
+        previewRoundUrls: ['/uploads/new-r1.jpg', '/uploads/new-r2.jpg'],
+      } as unknown as CanvasNodeSnapshot,
+      {
+        id: 'gen-new-idx',
+        type: 'generator',
+        x: 700,
+        y: 0,
+        previewIndex: 0,
+        previewRoundUrls: ['/uploads/picked-0.jpg', '/uploads/picked-1.jpg'],
+      } as unknown as CanvasNodeSnapshot,
+    ],
+    connections: [],
+    selectedNodeIds: [],
+    viewport: { x: 0, y: 0, scale: 1 },
+    viewportCenter: { x: 400, y: 300 },
+    settings: {},
+  };
+  assert.deepEqual(
+    visionImageUrlsForTurn(previewOnlySnap, '检查', ['gen-new-1', 'ref-1']),
+    ['/uploads/new-r2.jpg', '/uploads/ref-white.jpg'],
+  );
+  assert.deepEqual(
+    visionImageUrlsForTurn(previewOnlySnap, '检查', ['gen-new-idx']),
+    ['/uploads/picked-0.jpg'],
+  );
+
+  // 服务端 extractNodeImageUrl 确定性优先级校验
+  assert.equal(
+    extractNodeImageUrl({ url: '/uploads/direct.jpg', previewRoundUrls: ['/uploads/p0.jpg'] }),
+    '/uploads/direct.jpg',
+  );
+  assert.equal(
+    extractNodeImageUrl({ previewRoundUrls: ['/uploads/p0.jpg', '/uploads/p1.jpg'] }),
+    '/uploads/p1.jpg',
+  );
+  assert.equal(
+    extractNodeImageUrl({ previewIndex: 0, previewRoundUrls: ['/uploads/p0.jpg', '/uploads/p1.jpg'] }),
+    '/uploads/p0.jpg',
+  );
+  assert.equal(
+    extractNodeImageUrl({ generatedOutputs: ['/uploads/out-1.png', '/uploads/out-2.png'] }),
+    '/uploads/out-2.png',
+  );
+
+  // SYSTEM_PROMPT 包含 11) NO UNEXECUTED CLAIMS
+  const staticSys = buildStaticSystemPrefix({
+    isSelfCheckRuntime: false,
+    effectivePlaybookId: '',
+    activePlaybookText: '',
+  });
+  assert.match(staticSys, /11\) NO UNEXECUTED CLAIMS/);
+
+  // hasUnexecutedCanvasActionClaim 正负样本
+  assert.equal(hasUnexecutedCanvasActionClaim('我已按这个思路建了替换节点（旧节点保留留档，不删）'), true);
+  assert.equal(hasUnexecutedCanvasActionClaim('请在上面的确认卡里批准，我就提交这个新版。'), true);
+  assert.equal(hasUnexecutedCanvasActionClaim('已为你新建节点并更新了提示词。'), true);
+  assert.equal(hasUnexecutedCanvasActionClaim('已提交新版生成申请。'), true);
+  assert.equal(hasUnexecutedCanvasActionClaim('你好，我可以帮你生图、改图与做设计。'), false);
+  assert.equal(hasUnexecutedCanvasActionClaim('建议新建一个替换节点并改成低机位，如同意我立即帮你建。'), false);
+  assert.equal(hasUnexecutedCanvasActionClaim('节点已生成完成，画面清晰自然，光影也贴合桌面。'), false);
+
+  // 空宣称触发 1 次系统纠偏并成功补发工具调用
+  const claimRetryMsgs: Array<Array<Record<string, unknown>>> = [];
+  let claimCallCount = 0;
+  const claimRes = await runLiveReactEngine({
+    first: {
+      choices: [{
+        finish_reason: 'tool_calls',
+        message: {
+          role: 'assistant',
+          content: '',
+          tool_calls: [{ id: 'read-1', type: 'function', function: { name: 'get_node_details', arguments: '{}' } }],
+        },
+      }],
+    },
+    messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '重画新版' }],
+    closingPrompt: '汇报',
+    callTurnModel: async (msgs) => {
+      claimRetryMsgs.push(msgs.map((m) => ({ ...m })));
+      claimCallCount += 1;
+      if (claimCallCount === 1) {
+        return {
+          choices: [{
+            finish_reason: 'stop',
+            message: {
+              role: 'assistant',
+              content: '我已按这个思路建了替换节点，请在上面的确认卡里批准，我就提交这个新版。',
+            },
+          }],
+        };
+      }
+      return {
+        choices: [{
+          finish_reason: 'tool_calls',
+          message: {
+            role: 'assistant',
+            content: '已为您创建新版替换节点并提交运行审批，请在确认卡批准。',
+            tool_calls: [
+              { id: 'create-1', type: 'function', function: { name: 'create_canvas_nodes', arguments: '{}' } },
+              { id: 'run-1', type: 'function', function: { name: 'trigger_skill_execution', arguments: '{}' } },
+            ],
+          },
+        }],
+      };
+    },
+    parseToolCalls: (res) => {
+      const msg = (res as { choices?: Array<{ message?: { tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }> } }> }).choices?.[0]?.message;
+      return Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+    },
+    visibleText: (res) => String((res as { choices?: Array<{ message?: { content?: string } }> }).choices?.[0]?.message?.content || ''),
+    captureThinking: () => {},
+    executeTool: async () => ({ content: JSON.stringify({ ok: true }) }),
+    hadToolExecution: () => true,
+    signal: new AbortController().signal,
+  });
+  assert.equal(claimCallCount, 2, '空宣称后应触发 1 次纠偏重试并补发工具');
+  assert.equal(claimRes.stopReason, 'run');
+  const correctionPrompt = String(claimRetryMsgs[1]?.[claimRetryMsgs[1].length - 1]?.content || '');
+  assert.match(correctionPrompt, /【系统纠偏】/);
+
+  // 正常纯聊天/纯建议不被误拦
+  let pureChatExtraCalls = 0;
+  const pureChatRes = await runLiveReactEngine({
+    first: {
+      choices: [{
+        finish_reason: 'stop',
+        message: {
+          role: 'assistant',
+          content: '建议新建一个替换节点并改成低机位斜俯视，如果你同意我就帮你创建并提交审批。',
+        },
+      }],
+    },
+    messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '给出改图建议' }],
+    closingPrompt: '汇报',
+    callTurnModel: async () => {
+      pureChatExtraCalls += 1;
+      return { choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'unexpected' } }] };
+    },
+    parseToolCalls: () => [],
+    visibleText: (res) => String((res as { choices?: Array<{ message?: { content?: string } }> }).choices?.[0]?.message?.content || ''),
+    captureThinking: () => {},
+    executeTool: async () => ({ content: '{}' }),
+    hadToolExecution: () => false,
+    signal: new AbortController().signal,
+  });
+  assert.equal(pureChatExtraCalls, 0, '正常纯建议不得触发纠偏重试');
+  assert.equal(pureChatRes.stopReason, 'none');
 }
 
 console.log('canvas-agent self-check: ok');

@@ -382,8 +382,52 @@ function findImageUrl(value: unknown, depth = 0): string {
   return '';
 }
 
+function isStillImageUrl(raw: string): boolean {
+  const value = raw.trim();
+  if (!value || value.startsWith('blob:')) return false;
+  if (/^data:image\//i.test(value)) return true;
+  if (!/^(?:https?:\/\/|\/uploads\/)/i.test(value)) return false;
+  return !/\.(mp4|webm|mov|m4v|mkv|mp3|wav|m4a)(?:[?#]|$)/i.test(value);
+}
+
+function urlOfMediaEntry(item: unknown): string {
+  if (typeof item === 'string') return item.trim();
+  if (item && typeof item === 'object') {
+    const row = item as Record<string, unknown>;
+    return String(row.url || row.imageUrl || row.image_url || row.resultUrl || '').trim();
+  }
+  return '';
+}
+
+/** 按确定性优先级提取节点当前静态图 URL：标量主字段 > previewRoundUrls（优先 previewIndex/最新项） > generatedOutputs 最新项 > 兜底递归搜索。 */
+export function extractNodeImageUrl(node: Record<string, unknown> | undefined): string {
+  if (!node || typeof node !== 'object') return '';
+  for (const key of ['url', 'imageUrl', 'coverUrl', 'mediaUrl', 'resultUrl'] as const) {
+    const val = String(node[key] || '').trim();
+    if (isStillImageUrl(val)) return val;
+  }
+  const previewUrls = Array.isArray(node.previewRoundUrls) ? node.previewRoundUrls : [];
+  if (previewUrls.length) {
+    const rawIdx = Number(node.previewIndex);
+    if (Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < previewUrls.length) {
+      const picked = urlOfMediaEntry(previewUrls[rawIdx]);
+      if (isStillImageUrl(picked)) return picked;
+    }
+    for (let i = previewUrls.length - 1; i >= 0; i -= 1) {
+      const candidate = urlOfMediaEntry(previewUrls[i]);
+      if (isStillImageUrl(candidate)) return candidate;
+    }
+  }
+  const outputs = Array.isArray(node.generatedOutputs) ? node.generatedOutputs : [];
+  for (let i = outputs.length - 1; i >= 0; i -= 1) {
+    const candidate = urlOfMediaEntry(outputs[i]);
+    if (isStillImageUrl(candidate)) return candidate;
+  }
+  return findImageUrl(node);
+}
+
 export function resolveNodeImageForVision(node: Record<string, unknown> | undefined): string {
-  const url = findImageUrl(node);
+  const url = extractNodeImageUrl(node);
   if (!url || url.startsWith('data:image/')) return url;
   if (/^https?:\/\//.test(url) && !/localhost|127\.0\.0\.1/.test(url)) return url;
   const rel = url.replace(/^https?:\/\/[^/]+/, '').replace(/^\//, '');

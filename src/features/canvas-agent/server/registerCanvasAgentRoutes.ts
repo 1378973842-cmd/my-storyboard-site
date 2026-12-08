@@ -1,7 +1,7 @@
 import type { Express, RequestHandler } from 'express';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
-import { extractVideoFramesForVision, formatAnchorLedgerMarkdown, reconcileRealCanvasAnchors, resolveNodeImageForVision, runtimeInspectionTools } from './mediaInspector.js';
+import { extractNodeImageUrl, extractVideoFramesForVision, formatAnchorLedgerMarkdown, reconcileRealCanvasAnchors, resolveNodeImageForVision, runtimeInspectionTools } from './mediaInspector.js';
 import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 
 import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
@@ -1492,59 +1492,91 @@ export function registerCanvasAgentRoutes(
       || /改.*提示词|修改.*提示词|调整.*提示词|提示词太空|帮我加长|改节奏/.test(turnMessage)
       || askBatch.some((item) => item.selected?.includes('先改提示词'))
     ) && !/看图|检查画风|重画|锚点|像素|参考图|构图/.test(turnMessage);
-    const visionInputs = Array.isArray(body.visionImages) ? [...body.visionImages] : [];
     const citedIdsForVision = citedNodes.map((node) => String((node as { id?: string }).id || node)).filter(Boolean);
     const workflowActiveForVision = isProductionWorkflow();
-    if (conversation && !visionPromptEditOnly && ((workflowActiveForVision && (allAnchorsGenerated || reviewReworking || String(gateFacts.character_anchor || '').startsWith('reference:'))) || citedIdsForVision.length > 0)) {
+    const autoWakeGenerated = turnMessage.startsWith('[[自动]]')
+      ? [...turnMessage.matchAll(/已生成：(.+?)（id=([\w-]+)，type=([\w-]+)）/g)]
+        .map((m) => ({
+          title: String(m[1] || '').trim(),
+          id: String(m[2] || '').trim(),
+          type: String(m[3] || '').trim(),
+        }))
+        .filter((item) => item.id && item.type !== 'video' && item.type !== 'audio')
+      : [];
+    const autoWakeGeneratedIds = new Set(autoWakeGenerated.map((item) => item.id));
+    const visionEntries: Array<{ url: string; label: string }> = [];
+    const seenVisionKeys = new Set<string>();
+    const visionUrlKey = (raw: string): string => {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed) return '';
+      if (/^data:/i.test(trimmed)) return trimmed;
+      return trimmed.replace(/^https?:\/\/[^/]+/i, '').split(/[?#]/)[0].trim();
+    };
+    const pushVisionEntry = (rawUrl: string, label: string) => {
+      const url = String(rawUrl || '').trim();
+      if (!url || url.startsWith('blob:')) return;
+      const key = visionUrlKey(url);
+      if (!key || seenVisionKeys.has(key) || visionEntries.length >= 8) return;
+      seenVisionKeys.add(key);
+      visionEntries.push({ url, label });
+    };
+    if (conversation && !visionPromptEditOnly && (autoWakeGenerated.length > 0 || (workflowActiveForVision && (allAnchorsGenerated || reviewReworking || String(gateFacts.character_anchor || '').startsWith('reference:'))) || citedIdsForVision.length > 0)) {
       try {
         const canvas = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
         const nodes = Array.isArray(canvas.nodes) ? canvas.nodes as Array<Record<string, unknown>> : [];
         const liveFacts = taskForTurn?.facts || gateFacts;
-        const ids = [liveFacts.character_anchor, liveFacts.opponent_anchor, liveFacts.scene_anchor]
-          .map((value) => String(value || '').split(':').pop() || '')
-          .filter(Boolean);
-        const extractNodeMediaUrl = (node: Record<string, unknown> | undefined): string => {
-          if (!node) return '';
-          for (const key of ['url', 'imageUrl', 'coverUrl']) {
-            const val = String(node[key] || '').trim();
-            if (val && !val.startsWith('blob:')) return val;
-          }
-          for (const arrKey of ['previewRoundUrls', 'history', 'generatedOutputs']) {
-            const arr = node[arrKey];
-            if (!Array.isArray(arr)) continue;
-            for (const item of arr) {
-              const u = String(typeof item === 'string' ? item : (item as Record<string, unknown>)?.url || (item as Record<string, unknown>)?.image_url || '').trim();
-              if (u && !u.startsWith('blob:')) return u;
-            }
-          }
-          return '';
-        };
+        for (const item of autoWakeGenerated) {
+          const node = nodes.find((n) => String(n.id || '') === item.id);
+          const url = extractNodeImageUrl(node) || resolveNodeImageForVision(node);
+          const title = String(node?.title || node?.name || item.title || item.id);
+          if (url) pushVisionEntry(url, `本次新生成的节点输出「${title}」（id=${item.id}）`);
+        }
         if (workflowActiveForVision) {
           for (const key of ['character_anchor', 'opponent_anchor', 'scene_anchor'] as const) {
             const id = String(liveFacts[key] || '').split(':').pop() || '';
-            let node = nodes.find((n) => String(n.id || '') === id);
-            let url = resolveNodeImageForVision(node);
+            if (!id || autoWakeGeneratedIds.has(id)) continue;
+            const node = nodes.find((n) => String(n.id || '') === id);
+            let url = extractNodeImageUrl(node) || resolveNodeImageForVision(node);
             if (!url) {
               const prevId = String(liveFacts[`${key}_prev`] || '').split(':').pop() || String(node?.replacesNodeId || node?.agentReplaces || '');
               const prevNode = nodes.find((n) => String(n.id || '') === prevId);
-              url = resolveNodeImageForVision(prevNode);
+              url = extractNodeImageUrl(prevNode) || resolveNodeImageForVision(prevNode);
             }
-            if (url && !visionInputs.includes(url)) visionInputs.push(url);
+            const roleName = key === 'character_anchor' ? '主角锚点' : key === 'opponent_anchor' ? '对手锚点' : '场景锚点';
+            if (url) pushVisionEntry(url, `${roleName}（id=${id}）`);
           }
         }
         for (const id of citedIdsForVision) {
-          if (visionInputs.length >= 8) break;
+          if (visionEntries.length >= 8) break;
+          if (autoWakeGeneratedIds.has(id)) continue;
           const node = nodes.find((n) => String(n.id || '') === id);
-          const url = resolveNodeImageForVision(node);
-          if (url && !visionInputs.includes(url)) visionInputs.push(url);
+          const url = extractNodeImageUrl(node) || resolveNodeImageForVision(node);
+          const title = String(node?.title || node?.name || id);
+          if (url) pushVisionEntry(url, `参考图节点「${title}」（id=${id}）`);
         }
         if (/视频|成片|画面|帧|问题|检查|看下/.test(turnMessage) || taskForTurn?.current === 'storyboard_runs' || taskForTurn?.current === 'compose') {
           const videoFrames = await extractVideoFramesForVision(visionRoot, nodes);
-          for (const frame of videoFrames.frames) if (visionInputs.length < 8 && !visionInputs.includes(frame)) visionInputs.push(frame);
+          for (const frame of videoFrames.frames) {
+            if (visionEntries.length >= 8) break;
+            pushVisionEntry(frame, '视频抽帧画面');
+          }
         }
       } catch { /* 读画布失败时保留原有 visionImages */ }
     }
-    const imageDataUrls = await compressedVisionUrls(visionRoot, visionInputs);
+    for (const rawImg of Array.isArray(body.visionImages) ? body.visionImages : []) {
+      if (visionEntries.length >= 8) break;
+      pushVisionEntry(String(rawImg || ''), '画布/附件参考图');
+    }
+    const visionInputs = visionEntries.map((entry) => entry.url);
+    const imageDataUrls: string[] = [];
+    const compressedVisionLabels: string[] = [];
+    for (const entry of visionEntries) {
+      const compressed = await compressedVisionUrls(visionRoot, [entry.url]);
+      if (compressed.length) {
+        imageDataUrls.push(compressed[0]);
+        compressedVisionLabels.push(entry.label);
+      }
+    }
     const historyForPrompt = isStoryboardRunsStage
       ? history.map((message) => {
         const content = typeof (message as { content?: unknown }).content === 'string'
@@ -1653,6 +1685,11 @@ export function registerCanvasAgentRoutes(
         { role: 'system', content: dynamicSystemSuffix },
       ]
       : [{ role: 'system', content: `${staticSystemPrefix}${dynamicSystemSuffix}` }];
+    const autoWakeVisionCaption = !(workflowActiveForPrompt && allAnchorsGenerated)
+      && autoWakeGenerated.length > 0
+      && compressedVisionLabels.length > 0
+      ? `[附图顺序说明（请严格按顺序对应查看，切勿将旧参考图误判为新生成图）]\n${compressedVisionLabels.map((label, idx) => `- 附图${idx + 1}：${label}`).join('\n')}`
+      : '';
     const messages: Array<Record<string, unknown>> = [
       ...systemMessages,
       ...historyForReplay,
@@ -1663,6 +1700,7 @@ export function registerCanvasAgentRoutes(
             ? formatAskAnswerForLlm(askAnswer)
             : [
               (workflowActiveForPrompt && allAnchorsGenerated) ? `【附图1：主角锚点 {{${String(syncFacts.character_anchor || '').split(':').pop()}}}（主角三视图）】【附图2：对手锚点 {{${String(syncFacts.opponent_anchor || '').split(':').pop()}}}（对手三视图）】【附图3：场景锚点 {{${String(syncFacts.scene_anchor || '').split(':').pop()}}}（场景空镜）】` : '',
+              autoWakeVisionCaption,
               turnMessage,
             ].filter(Boolean).join('\n'),
         imageDataUrls,
