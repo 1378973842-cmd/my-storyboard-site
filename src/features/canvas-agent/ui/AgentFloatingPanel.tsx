@@ -959,19 +959,43 @@ export function AgentFloatingPanel({
 
   useEffect(() => {
     const root = portalRoot;
-    if (!root) return;
+    const isDockedRight = Boolean(active && open && !floating && !expanded);
+    const reservedWidth = isDockedRight ? width : 0;
+    const dockWidth =
+      isDockedRight && (typeof window === 'undefined' || window.innerWidth > 720)
+        ? width
+        : 0;
+    document.documentElement.style.setProperty('--canvas-agent-dock-width', `${dockWidth}px`);
+    if (!root) {
+      return () => {
+        document.documentElement.style.removeProperty('--canvas-agent-dock-width');
+      };
+    }
     root.classList.toggle('canvas-agent-open', open && !floating);
     root.classList.toggle('canvas-agent-floating', open && floating);
     root.classList.toggle('canvas-agent-expanded', open && expanded && !floating);
-    root.style.setProperty(
-      '--canvas-agent-reserved-width',
-      `${open && !floating ? (expanded ? 664 : width + 32) : 0}px`,
-    );
+    root.style.setProperty('--canvas-agent-reserved-width', `${reservedWidth}px`);
     return () => {
       root.classList.remove('canvas-agent-open', 'canvas-agent-floating', 'canvas-agent-expanded');
       root.style.removeProperty('--canvas-agent-reserved-width');
+      document.documentElement.style.removeProperty('--canvas-agent-dock-width');
     };
-  }, [expanded, floating, open, portalRoot, width]);
+  }, [active, expanded, floating, open, portalRoot, width]);
+
+  useEffect(() => {
+    if (!open || !expanded || floating) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setMenu('');
+      setExpanded(false);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [expanded, floating, open]);
 
   useEffect(() => {
     const sync = () => {
@@ -2838,7 +2862,14 @@ export function AgentFloatingPanel({
       const paint = () => {
         frame = 0;
         panel.style.width = `${pendingWidth}px`;
-        if (floating) panel.style.height = `${pendingHeight}px`;
+        if (floating) {
+          panel.style.height = `${pendingHeight}px`;
+        } else {
+          root?.style.setProperty('--canvas-agent-reserved-width', `${pendingWidth}px`);
+          if (typeof window === 'undefined' || window.innerWidth > 720) {
+            document.documentElement.style.setProperty('--canvas-agent-dock-width', `${pendingWidth}px`);
+          }
+        }
       };
       const finish = () => {
         if (finished) return;
@@ -2983,6 +3014,21 @@ export function AgentFloatingPanel({
       onKeyUpCapture={stopEvent}
     >
       <AnimatePresence initial={false}>
+        {open && expanded && !floating ? (
+          <motion.div
+            key="backdrop"
+            className="canvas-agent-backdrop"
+            aria-hidden="true"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            onMouseDown={() => {
+              setMenu('');
+              setExpanded(false);
+            }}
+          />
+        ) : null}
         {open ? (
           <motion.aside
             ref={panelRef}
@@ -2995,12 +3041,12 @@ export function AgentFloatingPanel({
             transition={spring}
             aria-label="Canvas Agent"
           >
-            {!floating ? (
+            {!floating && !expanded ? (
               <div
                 className="canvas-agent-resize is-dock-left"
                 onPointerDown={(event) => beginResize(event, 'left')}
               />
-            ) : (
+            ) : floating ? (
               <>
                 <div
                   className="canvas-agent-resize is-floating-right"
@@ -3015,7 +3061,7 @@ export function AgentFloatingPanel({
                   onPointerDown={(event) => beginResize(event, 'corner')}
                 />
               </>
-            )}
+            ) : null}
             <header className="canvas-agent-header" onPointerDown={beginPanelDrag}>
               <button
                 type="button"

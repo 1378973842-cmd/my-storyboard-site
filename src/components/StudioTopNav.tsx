@@ -1043,7 +1043,7 @@ export const StudioTopNav: React.FC<StudioTopNavProps> = ({
       ) : null}
 
       {user && isOverlayNav && screen === 'infinite-canvas' && canvasBoardOpen ? (
-        <div className="pointer-events-auto absolute right-3 top-5 z-[4] flex h-11 items-center gap-1.5 md:right-5 md:top-6">
+        <div className="pointer-events-auto absolute top-5 z-[4] flex h-11 items-center gap-1.5 right-[calc(var(--canvas-agent-dock-width,0px)+12px)] md:top-6 md:right-[calc(var(--canvas-agent-dock-width,0px)+20px)] transition-[right] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]">
           <StudioAnnouncementsBell isAdmin={isAdmin} heroTone />
           <StudioUserMenu
             user={user}
