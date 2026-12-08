@@ -47,7 +47,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { isInfiniteCanvasEditorOpen, flushCanvasAgentSave, withCanvasAgentNode, applyServerCanvasMutation, setHideDeprecatedNodes } from '../../../lib/infiniteCanvas/canvasEngine.js';
+import { isInfiniteCanvasEditorOpen, flushCanvasAgentSave, withCanvasAgentNode, applyServerCanvasMutation, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
 import { CANVAS_GENERATOR_TYPES, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
 import { referenceClampLabels, mentionTitleToStore, referenceCapsuleLabel } from '../core/referencePrompt';
@@ -537,6 +537,14 @@ function useCanvasEditorVisible(active: boolean): boolean {
   return active && editorVisible;
 }
 
+function isExternalFileDrag(dt: DataTransfer | null): boolean {
+  if (!dt) return false;
+  const types = [...(dt.types || [])];
+  if (types.includes('application/x-canvas-agent-image')) return false;
+  if (types.includes('Files') || types.includes('application/x-moz-file')) return true;
+  return [...(dt.items || [])].some((item) => item?.kind === 'file');
+}
+
 function beginAgentImageDrag(event: ReactDragEvent<HTMLImageElement>, url: string, title: string) {
   const imageUrl = String(url || '').trim();
   if (!imageUrl) {
@@ -856,6 +864,9 @@ export function AgentFloatingPanel({
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const scriptInputRef = useRef<HTMLInputElement | null>(null);
   const [scriptUploading, setScriptUploading] = useState(false);
+  const [mediaUploading, setMediaUploading] = useState(false);
+  const [fileDragOver, setFileDragOver] = useState(false);
+  const dragDepthRef = useRef(0);
   const [pendingAttachIds, setPendingAttachIds] = useState<string[]>([]);
   const [pendingGuide, setPendingGuide] = useState<{ skillId: string; prompt: string } | null>(null);
   const [pendingScriptPicker, setPendingScriptPicker] = useState(false);
@@ -1397,6 +1408,24 @@ export function AgentFloatingPanel({
         setError(loadError instanceof Error ? loadError.message : String(loadError));
       });
   }, [activeCanvasId, clearConversationView, refreshConversations, showConversation, visible]);
+
+  useEffect(() => {
+    if (!open) {
+      dragDepthRef.current = 0;
+      setFileDragOver(false);
+      return;
+    }
+    const resetDrag = () => {
+      dragDepthRef.current = 0;
+      setFileDragOver(false);
+    };
+    window.addEventListener('dragend', resetDrag);
+    window.addEventListener('drop', resetDrag);
+    return () => {
+      window.removeEventListener('dragend', resetDrag);
+      window.removeEventListener('drop', resetDrag);
+    };
+  }, [open]);
 
   const startNewConversation = useCallback(() => {
     clearConversationView();
@@ -2655,6 +2684,110 @@ export function AgentFloatingPanel({
     return () => window.clearTimeout(timer);
   }, [open, pendingScriptPicker]);
 
+  const importFilesIntoComposer = useCallback(async (rawFiles: FileList | File[]) => {
+    const files = [...(rawFiles || [])].filter(Boolean);
+    if (!files.length) return;
+    const extOf = (file: File) => (file.name.match(/\.([^.]+)$/)?.[1] || '').toLowerCase();
+    const isScriptFile = (file: File) => ['txt', 'md', 'docx', 'pdf'].includes(extOf(file));
+    const isPsdFile = (file: File) => (
+      extOf(file) === 'psd' ||
+      file.type === 'image/vnd.adobe.photoshop' ||
+      file.type === 'image/x-photoshop'
+    );
+    const isMediaFile = (file: File) => !isPsdFile(file) && (
+      file.type.startsWith('image/') ||
+      file.type.startsWith('video/') ||
+      ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif', 'svg', 'mp4', 'webm', 'mov', 'm4v', 'avi', 'mkv'].includes(extOf(file))
+    );
+    const scriptFiles = files.filter(isScriptFile);
+    const mediaFiles = files.filter((file) => !isScriptFile(file) && isMediaFile(file));
+    const skippedCount = files.length - scriptFiles.length - mediaFiles.length;
+    if (!scriptFiles.length && !mediaFiles.length) {
+      setError('仅支持拖入或上传图片、视频及 .txt / .md / .docx / .pdf 文档。');
+      return;
+    }
+    setError('');
+    setMenu('');
+    const scriptSummaries: Array<{ title: string; chars: number; lineCount: number; pages?: number; longScript: boolean }> = [];
+    let importedMediaCount = 0;
+    try {
+      if (scriptFiles.length) {
+        setScriptUploading(true);
+        const canvasId = getCanvasSnapshot().canvasId;
+        for (const file of scriptFiles) {
+          const form = new FormData();
+          form.append('file', file);
+          form.append('canvasId', canvasId);
+          const response = await fetch('/api/canvas-agent/upload-script', {
+            method: 'POST',
+            credentials: 'same-origin',
+            body: form,
+          });
+          const data = await response.json() as {
+            nodeId?: string;
+            title?: string;
+            chars?: number;
+            lineCount?: number;
+            pages?: number;
+            longScript?: boolean;
+            error?: string;
+            node?: Record<string, unknown>;
+          };
+          if (!response.ok || !data.nodeId || !data.title) {
+            throw new Error(data.error || '脚本文档上传失败。');
+          }
+          if (data.node) applyServerCanvasMutation({ nodes: [data.node] });
+          addMention({
+            kind: 'node',
+            id: data.nodeId,
+            label: data.title,
+            thumb: '',
+            preview: '',
+          });
+          scriptSummaries.push({
+            title: data.title,
+            chars: data.chars || 0,
+            lineCount: data.lineCount || 0,
+            pages: data.pages,
+            longScript: Boolean(data.longScript),
+          });
+        }
+      }
+      if (mediaFiles.length) {
+        setMediaUploading(true);
+        setNotice('正在上传素材并同步到画布…');
+        const created = await importMediaFilesForAgent(mediaFiles);
+        for (const item of created) {
+          addMention({
+            kind: 'node',
+            id: item.id,
+            label: item.title,
+            ...(item.thumb ? { thumb: item.thumb } : {}),
+            preview: item.url,
+            media: item.media,
+          });
+        }
+        importedMediaCount = created.length;
+      }
+      const skipText = skippedCount ? `（已跳过 ${skippedCount} 个不支持的文件）` : '';
+      if (scriptSummaries.length === 1 && importedMediaCount === 0) {
+        const s = scriptSummaries[0];
+        setNotice(`已上传脚本节点「${s.title}」：${s.chars} 字符 / ${s.lineCount} 行${s.pages ? ` / ${s.pages} 页` : ''}${s.longScript ? '；超长剧本已完整保留，建议按集/幕拆分子文件' : ''}${skipText}`);
+      } else {
+        const parts: string[] = [];
+        if (importedMediaCount) parts.push(`${importedMediaCount} 个媒体节点`);
+        if (scriptSummaries.length) parts.push(`${scriptSummaries.length} 个脚本节点`);
+        setNotice(`已同步到画布并插入引用：${parts.join('、')}${skipText}`);
+      }
+      requestAnimationFrame(() => composerRef.current?.focus());
+    } catch (uploadError) {
+      setError(uploadError instanceof Error ? uploadError.message : String(uploadError));
+    } finally {
+      setScriptUploading(false);
+      setMediaUploading(false);
+    }
+  }, [addMention]);
+
   const sendMessage = useCallback(() => {
     const text = composerRef.current ? composerPlainText(composerRef.current) : input.trim();
     void sendText(text, messages);
@@ -3215,14 +3348,54 @@ export function AgentFloatingPanel({
           <motion.aside
             ref={panelRef}
             key="panel"
-            className={`canvas-agent-panel${expanded ? ' is-expanded' : ''}${floating ? ' is-floating' : ''}`}
+            className={`canvas-agent-panel${expanded ? ' is-expanded' : ''}${floating ? ' is-floating' : ''}${fileDragOver ? ' is-file-drag-over' : ''}`}
             style={panelStyle}
             initial={isRightDockedPanel ? { opacity: 0, x: 88 } : { opacity: 0, scale: 0.97 }}
             animate={{ opacity: 1, x: 0, scale: 1 }}
             exit={isRightDockedPanel ? { opacity: 0, x: 88 } : { opacity: 0, scale: 0.97 }}
             transition={{ duration: 0.26, ease: panelEase }}
             aria-label="Canvas Agent"
+            onDragEnter={(event) => {
+              if (!isExternalFileDrag(event.dataTransfer)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              dragDepthRef.current += 1;
+              setFileDragOver(true);
+            }}
+            onDragOver={(event) => {
+              if (!isExternalFileDrag(event.dataTransfer)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              event.dataTransfer.dropEffect = 'copy';
+              if (!fileDragOver) setFileDragOver(true);
+            }}
+            onDragLeave={(event) => {
+              if (!isExternalFileDrag(event.dataTransfer)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+              if (dragDepthRef.current === 0) setFileDragOver(false);
+            }}
+            onDrop={(event) => {
+              if (!isExternalFileDrag(event.dataTransfer)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              dragDepthRef.current = 0;
+              setFileDragOver(false);
+              const dropped = event.dataTransfer?.files?.length
+                ? [...event.dataTransfer.files]
+                : [...(event.dataTransfer?.items || [])]
+                    .filter((item) => item.kind === 'file')
+                    .map((item) => item.getAsFile())
+                    .filter((file): file is File => Boolean(file));
+              if (dropped.length) void importFilesIntoComposer(dropped);
+            }}
           >
+            {fileDragOver ? (
+              <div className="canvas-agent-drop-hint" aria-hidden="true">
+                <span>松手添加图片、视频或文档到画布与对话</span>
+              </div>
+            ) : null}
             {!floating && !expanded ? (
               <div
                 className="canvas-agent-resize is-dock-left"
@@ -4124,6 +4297,21 @@ export function AgentFloatingPanel({
                       });
                     }}
                     onPaste={(event) => {
+                      const directFiles = event.clipboardData?.files?.length
+                        ? [...event.clipboardData.files]
+                        : [];
+                      const itemFiles = directFiles.length
+                        ? directFiles
+                        : [...(event.clipboardData?.items || [])]
+                            .filter((item) => item.kind === 'file')
+                            .map((item) => item.getAsFile())
+                            .filter((file): file is File => Boolean(file));
+                      if (itemFiles.length) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        void importFilesIntoComposer(itemFiles);
+                        return;
+                      }
                       event.preventDefault();
                       const text = event.clipboardData.getData('text/plain');
                       const sel = window.getSelection();
@@ -4269,79 +4457,25 @@ export function AgentFloatingPanel({
                     ref={attachmentInputRef}
                     type="file"
                     accept="image/*,video/*"
+                    multiple
                     hidden
                     onChange={(event) => {
-                      const file = event.target.files?.[0];
+                      const files = event.target.files ? [...event.target.files] : [];
                       event.target.value = '';
-                      if (!file) return;
-                      const media = file.type.startsWith('video/') ? 'video' : 'image';
-                      const id = `attachment-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-                      if (media === 'image') {
-                        const reader = new FileReader();
-                        reader.onload = () => {
-                          setAttachments((items) => [...items, { id, name: file.name, url: String(reader.result || ''), media }]);
-                        };
-                        reader.readAsDataURL(file);
-                      } else {
-                        setAttachments((items) => [...items, { id, name: file.name, url: URL.createObjectURL(file), media }]);
-                      }
-                      setMenu('');
+                      if (files.length) void importFilesIntoComposer(files);
                     }}
                   />
                   <input
                     ref={scriptInputRef}
                     type="file"
                     accept=".txt,.md,.docx,.pdf"
+                    multiple
                     title="支持 .txt / .md / .docx / .pdf"
                     hidden
-                    onChange={async (event) => {
-                      const file = event.target.files?.[0];
+                    onChange={(event) => {
+                      const files = event.target.files ? [...event.target.files] : [];
                       event.target.value = '';
-                      if (!file) return;
-                      const ext = (file.name.match(/\.([^.]+)$/)?.[1] || '').toLowerCase();
-                      if (!['txt', 'md', 'docx', 'pdf'].includes(ext)) {
-                        setError('只支持 .txt、.md、.docx、.pdf 脚本文档。');
-                        return;
-                      }
-                      setScriptUploading(true);
-                      setError('');
-                      try {
-                        const form = new FormData();
-                        form.append('file', file);
-                        form.append('canvasId', getCanvasSnapshot().canvasId);
-                        const response = await fetch('/api/canvas-agent/upload-script', {
-                          method: 'POST',
-                          credentials: 'same-origin',
-                          body: form,
-                        });
-                        const data = await response.json() as {
-                          nodeId?: string;
-                          title?: string;
-                          chars?: number;
-                          lineCount?: number;
-                          pages?: number;
-                          longScript?: boolean;
-                          error?: string;
-                          node?: Record<string, unknown>;
-                        };
-                        if (!response.ok || !data.nodeId || !data.title) {
-                          throw new Error(data.error || '脚本文档上传失败。');
-                        }
-                        if (data.node) applyServerCanvasMutation({ nodes: [data.node] });
-                        addMention({
-                          kind: 'node',
-                          id: data.nodeId,
-                          label: data.title,
-                          thumb: '',
-                          preview: '',
-                        });
-                        setNotice(`已上传脚本节点「${data.title}」：${data.chars || 0} 字符 / ${data.lineCount || 0} 行${data.pages ? ` / ${data.pages} 页` : ''}${data.longScript ? '；超长剧本已完整保留，建议按集/幕拆分子文件' : ''}`);
-                        setMenu('');
-                      } catch (uploadError) {
-                        setError(uploadError instanceof Error ? uploadError.message : String(uploadError));
-                      } finally {
-                        setScriptUploading(false);
-                      }
+                      if (files.length) void importFilesIntoComposer(files);
                     }}
                   />
                   <span
@@ -4389,9 +4523,9 @@ export function AgentFloatingPanel({
               )}
               {menu === 'plus' || menu === 'materials' ? (
                 <div className="canvas-agent-menu canvas-agent-menu-plus">
-                  <button type="button" onClick={() => attachmentInputRef.current?.click()}>
+                  <button type="button" disabled={mediaUploading} onClick={() => attachmentInputRef.current?.click()}>
                     <Paperclip aria-hidden="true" />
-                    本地上传
+                    {mediaUploading ? '上传素材中…' : '本地上传'}
                   </button>
                   <button type="button" disabled={scriptUploading} onClick={() => scriptInputRef.current?.click()}>
                     <FileText aria-hidden="true" />

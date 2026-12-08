@@ -39189,6 +39189,86 @@ export function takeCanvasAgentOutputHost(nodeId){
 export function discardCanvasAgentOutputHost(nodeId){
     canvasAgentOutputHostBySource.delete(String(nodeId || ''));
 }
+function findSafeAgentMediaPoint(index = 0){
+    const base = defaultPoint(0, 0);
+    let x = (Number(base?.x) || 0) + index * 320;
+    let y = Number(base?.y) || 0;
+    const w = 280;
+    const h = 220;
+    const overlaps = (px, py) => nodes.some(node => {
+        if(!node || node.deprecated) return false;
+        const nx = Number(node.x) || 0;
+        const ny = Number(node.y) || 0;
+        const nw = Number(node.w) || 300;
+        const nh = Number(node.h) || 240;
+        return px < nx + nw + 40 && px + w > nx - 40 && py < ny + nh + 40 && py + h > ny - 40;
+    });
+    let guard = 0;
+    while(overlaps(x, y) && guard < 24){
+        x += 320;
+        guard += 1;
+    }
+    return { x, y };
+}
+export async function importMediaFilesForAgent(rawFiles){
+    if(!ensureCanvas()) throw new Error(langIsEn() ? 'Open a canvas before uploading media' : '请先打开画布后再上传媒体文件');
+    const supported = [...(rawFiles || [])].filter(file => {
+        if(!file || isPsdUploadFile(file)) return false;
+        const type = String(file.type || '').toLowerCase();
+        const name = String(file.name || '').toLowerCase();
+        const isImg = type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif|svg)(\?|$)/.test(name);
+        const isVid = type.startsWith('video/') || /\.(mp4|webm|mov|m4v|avi|mkv)(\?|$)/.test(name);
+        return isImg || isVid;
+    });
+    if(!supported.length) return [];
+    const createdNodes = [];
+    const results = [];
+    for(const file of supported){
+        const uploaded = await uploadFilesToCanvas([file]);
+        const info = Array.isArray(uploaded) ? uploaded[0] : null;
+        const url = String(info?.url || '').trim();
+        if(!url || url.startsWith('blob:')) continue;
+        const kind = mediaKindForUpload(file) === 'video' || info?.kind === 'video' || isVideoUrl(url) ? 'video' : 'image';
+        const displayName = String(file?.name || info?.name || '').trim() || outputImageName(url) || (kind === 'video' ? 'video' : 'image');
+        const point = findSafeAgentMediaPoint(createdNodes.length);
+        let node;
+        if(kind === 'video'){
+            node = buildUploadedVideoNode(url, point, displayName);
+            node.name = displayName;
+            node.title = displayName;
+            ensureNodeFloatIndex(node, 'video');
+        } else {
+            node = {
+                id: uid('img'),
+                type: 'image',
+                x: point.x,
+                y: point.y,
+                url,
+                name: displayName,
+                title: displayName,
+                mediaKind: 'image',
+            };
+        }
+        if(!createdNodes.length) pushUndo();
+        nodes.push(node);
+        createdNodes.push(node);
+        results.push({
+            id: node.id,
+            title: displayName,
+            url,
+            thumb: kind === 'image' ? url : '',
+            media: kind,
+        });
+    }
+    if(!results.length){
+        throw new Error(langIsEn() ? 'Media upload returned no persistent URL' : '媒体上传未返回可持久化地址');
+    }
+    render({ force: true });
+    syncCanvasEmptyGuide();
+    scheduleSave();
+    bumpCanvasMutation();
+    return results;
+}
 function canvasWorkflowEdges(){
     const runTypes = canvasRunTypes();
     const direct = [];
@@ -47752,10 +47832,15 @@ function safeDropPoint(e){
     return lastMouseBoard || defaultPoint(0, 0);
 }
 on(window, 'dragenter', e => {
+    if(e.target?.closest?.('.canvas-agent-panel')) return;
     if(!hasFileDrag(e.dataTransfer)) return;
     tracePsdDrop(e, 'dragenter');
 }, true);
 on(window, 'dragover', e => {
+    if(e.target?.closest?.('.canvas-agent-panel')){
+        if(dropOverlay) dropOverlay.classList.remove('active', 'output-copy-drag');
+        return;
+    }
     if(!hasFileDrag(e.dataTransfer)) return;
     // 无条件放行：不能依赖 image/* 或文件名（Windows 下 PSD 两者都拿不到）
     if(!e.defaultPrevented) e.preventDefault();
@@ -47767,6 +47852,10 @@ on(window, 'dragleave', e => {
     if(e.relatedTarget === null && dropOverlay) dropOverlay.classList.remove('active');
 }, true);
 on(window, 'drop', e => {
+    if(e.target?.closest?.('.canvas-agent-panel')){
+        if(dropOverlay) dropOverlay.classList.remove('active', 'output-copy-drag');
+        return;
+    }
     const files = [...(e.dataTransfer?.files || [])];
     if(files.length) tracePsdDrop(e, 'drop');
     if(dropOverlay) dropOverlay.classList.remove('active');

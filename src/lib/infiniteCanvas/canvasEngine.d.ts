@@ -108,3 +108,11 @@ export function canvasAgentExecutionTimeoutMs(node: { type?: string; count?: num
 export function canvasAgentBatchTimeoutMs(nodes: Array<{ type?: string; count?: number; batch_count?: number } | null | undefined>): number;
 export function takeCanvasAgentOutputHost(nodeId: string): string;
 export function discardCanvasAgentOutputHost(nodeId: string): void;
+export type AgentImportedMediaNode = {
+  id: string;
+  title: string;
+  url: string;
+  thumb: string;
+  media: 'image' | 'video';
+};
+export function importMediaFilesForAgent(files: FileList | File[]): Promise<AgentImportedMediaNode[]>;
