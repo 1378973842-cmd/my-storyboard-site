@@ -11,7 +11,7 @@ import { resolveLanePosition } from '../core/canvasLayout.js';
 
 
 
-import { agentPlaybooks } from '../tools/skillRegistry.js';
+import { agentPlaybooks, isCombatPlaybookId, isProductionPlaybook } from '../tools/skillRegistry.js';
 
 
 
@@ -71,9 +71,9 @@ export function registerCanvasAgentAuxRoutes(
     let taskSkill = '';
     try { taskSkill = String(readTaskState(conversationId)?.skill || '').trim(); } catch { /* ignore */ }
     return Boolean(
-      String(stageRow.playbookId || '').trim()
-      || String(stageData.playbookId || '').trim()
-      || taskSkill
+      isProductionPlaybook(stageRow.playbookId)
+      || isProductionPlaybook(stageData.playbookId)
+      || isProductionPlaybook(taskSkill)
       || (stageRow.stage !== null && stageRow.stage !== undefined)
       || Boolean(stageData.stage && stageData.stage !== ''),
     );
@@ -414,7 +414,8 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
             ? getOwnedCanvasAgentConversation(db, req.authUser?.id || '', cid)
             : null;
           const landedCanvasId = landedTask?.canvasId || landedConversation?.canvas_id || '';
-          if (cid && Boolean(landedTask?.skill)) {
+          if (cid && isProductionPlaybook(landedTask?.skill)) {
+            const landedIsCombat = isCombatPlaybookId(landedTask?.skill);
             const anchorFactPatch: Record<string, unknown> = {};
             const anchorLines: string[] = [];
             const assignedAnchorIds = new Set<string>();
@@ -424,7 +425,7 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
               const role = classifyAnchorRole(label);
               if (!role || assignedAnchorIds.has(item.id)) continue;
               assignedAnchorIds.add(item.id);
-              if (role === 'opponent') {
+              if (role === 'opponent' && landedIsCombat) {
                 anchorFactPatch.opponent_anchor = `three-view:${item.id}`;
                 anchorFactPatch.opponent_quality = 'good';
                 anchorLines.push(`- 对手锚点 节点：${item.id}`);
@@ -435,13 +436,13 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
               } else {
                 anchorFactPatch.character_anchor = `three-view:${item.id}`;
                 anchorFactPatch.character_quality = 'good';
-                anchorLines.push(`- 主角锚点 节点：${item.id}`);
+                anchorLines.push(`- ${landedIsCombat ? '主角锚点' : '角色锚点'} 节点：${item.id}`);
               }
             }
             if (Object.keys(anchorFactPatch).length) {
               updateTaskFacts(cid, anchorFactPatch);
               writeConversationStageData(db, req.authUser?.id || '', cid, { facts: anchorFactPatch });
-              if (anchorLines.length >= 3) {
+              if (anchorLines.length >= (landedIsCombat ? 3 : 2)) {
                 writeTaskArtifact(
                   cid,
                   'anchors',
@@ -458,7 +459,10 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
               const state = readTaskState(cid);
               if (state) {
                 const patch: Record<string, unknown> = {};
-                for (const key of ['character_anchor', 'opponent_anchor', 'scene_anchor'] as const) {
+                const anchorFactKeys = landedIsCombat
+                  ? (['character_anchor', 'opponent_anchor', 'scene_anchor'] as const)
+                  : (['character_anchor', 'scene_anchor'] as const);
+                for (const key of anchorFactKeys) {
                   const oldId = String(state.facts?.[key] || '').split(':').pop() || '';
                   const realId = landedIdMap[oldId];
                   if (realId) patch[key] = `three-view:${realId}`;
@@ -474,13 +478,16 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
                   updateTaskFacts(cid, patch);
                   writeConversationStageData(db, req.authUser?.id || '', cid, { facts: patch });
                   const merged = { ...(state.facts || {}), ...patch };
-                  const anchorIds = [merged.character_anchor, merged.opponent_anchor, merged.scene_anchor]
-                    .map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
+                  const anchorIds = (landedIsCombat
+                    ? [merged.character_anchor, merged.opponent_anchor, merged.scene_anchor]
+                    : [merged.character_anchor, merged.scene_anchor]
+                  ).map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
+                  const labels = landedIsCombat ? ['主角锚点', '对手锚点', '场景锚点'] : ['角色锚点', '场景锚点'];
                   if (anchorIds.length) {
                     writeTaskArtifact(
                       cid,
                       'anchors',
-                      ['# 锚点登记（真实节点映射）', ...anchorIds.map((id, i) => `- ${['主角锚点', '对手锚点', '场景锚点'][i] || '锚点'} 节点：${id}`)].join('\n'),
+                      ['# 锚点登记（真实节点映射）', ...anchorIds.map((id, i) => `- ${labels[i] || '锚点'} 节点：${id}`)].join('\n'),
                       false,
                       landedCanvasId ? { canvasId: landedCanvasId } : undefined,
                     );

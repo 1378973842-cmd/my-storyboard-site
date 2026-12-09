@@ -45,7 +45,8 @@ import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessag
 import { computeCanvasAutoLayout, estimateNodeSize, markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
 import { loadCustomAgentPlaybooks, safeSkillSlug, skillAssistant } from './core/skillAssistant';
 import { allCanvasAITools } from './tools/skillRegistry';
-import { runtimeInspectionTools, executeInspectionTool, extractNodeImageUrl, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
+import { runtimeInspectionTools, executeInspectionTool, extractNodeImageUrl, formatAnchorLedgerMarkdown, reconcileRealCanvasAnchors, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
+import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
@@ -137,6 +138,7 @@ import {
   listAgentMemory,
   listScopedAgentMemory,
   rankAgentMemories,
+  recallAgentMemory,
   upsertAgentMemory,
 } from './server/agentMemoryStore';
 import {
@@ -160,7 +162,7 @@ import { createMediaTaskQueue, ffmpegQueueSnapshot } from './server/mediaTaskQue
 import { ProposalPreviewCard } from './ui/ProposalPreviewCard';
 import { AssistantMarkdown } from './ui/assistantMarkdown';
 import { proposalDefaultOpen, PROPOSAL_OPEN_CAP, sortProposalsForDisplay } from './ui/proposalOrder';
-import { agentPlaybooks, convertSkillToAITool, canvasSkillRegistry, coreCanvasTools, CREATE_PARAM_KEYS, UPDATE_PARAM_KEYS, describeCreateCanvasNodes, describeUpdateNodeConfig, rejectUnknownCanvasParamKeys } from './tools/skillRegistry';
+import { agentPlaybooks, convertSkillToAITool, canvasSkillRegistry, coreCanvasTools, CREATE_PARAM_KEYS, UPDATE_PARAM_KEYS, describeCreateCanvasNodes, describeUpdateNodeConfig, isCombatPlaybookId, isProductionPlaybook, rejectUnknownCanvasParamKeys } from './tools/skillRegistry';
 import { readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText } from '../../services/infiniteCanvasRoutes';
 import { downstreamImpactPaths, invalidationActions, nodeHasGeneratedOutput, upstreamDigest } from './core/invalidation';
 import {
@@ -376,7 +378,13 @@ assert.equal(planList.ok, true);
 const tool = convertSkillToAITool(canvasSkillRegistry[0]);
 assert.equal(tool.type, 'function');
 assert.match(tool.function.name, /^run_/);
-assert.equal(coreCanvasTools.length, 14);
+assert.equal(coreCanvasTools.length, 15);
+const coreCanvasToolNames = new Set(allCanvasAITools.map((tool) => tool.function.name));
+assert.deepEqual(
+  runtimeInspectionTools.map((tool) => tool.function.name).filter((name) => coreCanvasToolNames.has(name)),
+  [],
+  'allCanvasAITools 与 runtimeInspectionTools 不得存在重名工具',
+);
 const allRegisteredTools = [...new Set([
   ...allCanvasAITools.map((tool) => tool.function.name),
   ...runtimeInspectionTools.map((tool) => tool.function.name),
@@ -8430,5 +8438,326 @@ try {
     rmSync(collabTempRoot, { recursive: true, force: true });
   }
 }
+
+// ---- 批次 C2：Pull-only recall_memory 回归断言 ----
+async function runBatchC2Regression(): Promise<void> {
+  // 1) 契约与 ReAct 分类校验
+  assert.ok(coreCanvasTools.some((item) => item.function.name === 'recall_memory'), 'coreCanvasTools 应包含 recall_memory');
+  assert.equal((REACT_CONTINUABLE_TOOL_NAMES as readonly string[]).includes('recall_memory'), true);
+  assert.equal(classifyReactTool('recall_memory'), 'continue');
+  assert.equal(isConcurrencySafeLiveTool('recall_memory'), true);
+  const recallContract = toolContract('recall_memory');
+  assert.ok(recallContract);
+  assert.equal(recallContract?.scope, 'meta');
+  assert.equal(recallContract?.mutatesCanvas, false);
+  assert.equal(recallContract?.requiresApproval, false);
+  assert.equal(recallContract?.idempotent, true);
+  assert.equal(recallContract?.resultStatus, 'read');
+  assert.equal(toolResultContent('recall_memory').status, 'read');
+
+  // 2) recallAgentMemory 关键词检索、作用域过滤与无 query 降序返回
+  const recallDb = new Database(':memory:');
+  try {
+    initCanvasAgentMemorySchema(recallDb);
+    upsertAgentMemory(recallDb, 'u-pull', 'canvas-pull-1', { kind: 'fact', key: '主角水墨画风', value: '古风青衫写意水墨，禁现代霓虹' });
+    upsertAgentMemory(recallDb, 'u-pull', 'canvas-pull-1', { kind: 'fact', key: '镜头节奏', value: '开场 3 秒慢推后再切水墨转场' });
+    upsertAgentMemory(recallDb, 'u-pull', 'canvas-pull-1', { kind: 'preference', key: 'Render Style', value: 'Cinematic Lighting & Ink Wash' });
+    upsertAgentMemory(recallDb, 'u-pull', 'canvas-pull-other', { kind: 'fact', key: '无关画布水墨', value: '不应跨画布串扰' });
+    upsertAgentMemory(recallDb, 'u-pull', '', { kind: 'preference', key: '默认画幅比例', value: '16:9 宽幅电影感' });
+    upsertAgentMemory(recallDb, 'u-pull', '', { kind: 'preference', key: '全局水墨偏好', value: '跨画布水墨基调偏好' });
+
+    const setTimeStmt = recallDb.prepare(
+      'UPDATE canvas_agent_memory SET updated_at = ? WHERE user_id = ? AND canvas_id = ? AND key = ?',
+    );
+    setTimeStmt.run(1000, 'u-pull', 'canvas-pull-1', '主角水墨画风');
+    setTimeStmt.run(3000, 'u-pull', 'canvas-pull-1', '镜头节奏');
+    setTimeStmt.run(2000, 'u-pull', 'canvas-pull-1', 'Render Style');
+    setTimeStmt.run(4000, 'u-pull', '', '默认画幅比例');
+    setTimeStmt.run(2500, 'u-pull', '', '全局水墨偏好');
+
+    // 关键词匹配：key 命中（主角水墨画风）应排在仅 value 命中（镜头节奏）和全局偏好之前
+    const inkHits = recallAgentMemory(recallDb, 'u-pull', 'canvas-pull-1', { query: '水墨', scope: 'all', limit: 10 });
+    assert.equal(inkHits.some((item) => item.key === '无关画布水墨'), false, '不得跨画布泄漏其他项目记忆');
+    assert.equal(inkHits[0]?.key, '主角水墨画风', '命中 key 的项目记忆应排在首位');
+    assert.ok(inkHits.some((item) => item.key === '镜头节奏'));
+    assert.ok(inkHits.some((item) => item.scope === 'user' && item.key === '全局水墨偏好'));
+
+    // 英文大小写不敏感匹配
+    const enHits = recallAgentMemory(recallDb, 'u-pull', 'canvas-pull-1', { query: 'CINEMATIC', scope: 'project' });
+    assert.equal(enHits.length, 1);
+    assert.equal(enHits[0].key, 'Render Style');
+
+    // scope 过滤与无 query 降序 + limit 截断
+    const projectOnly = recallAgentMemory(recallDb, 'u-pull', 'canvas-pull-1', { scope: 'project', limit: 2 });
+    assert.equal(projectOnly.length, 2);
+    assert.ok(projectOnly.every((item) => item.scope === 'project'));
+    assert.deepEqual(projectOnly.map((item) => item.key), ['镜头节奏', 'Render Style']);
+
+    const userOnly = recallAgentMemory(recallDb, 'u-pull', 'canvas-pull-1', { scope: 'user', limit: 10 });
+    assert.equal(userOnly.length, 2);
+    assert.ok(userOnly.every((item) => item.scope === 'user'));
+    assert.deepEqual(userOnly.map((item) => item.key), ['默认画幅比例', '全局水墨偏好']);
+
+    const allRecent = recallAgentMemory(recallDb, 'u-pull', 'canvas-pull-1', { scope: 'all', limit: 10 });
+    assert.equal(allRecent[0]?.scope, 'project', 'scope=all 无 query 时应项目记忆优先于全局偏好');
+    assert.equal(allRecent[0]?.key, '镜头节奏');
+    assert.equal(allRecent[3]?.scope, 'user');
+    assert.equal(allRecent[3]?.key, '默认画幅比例');
+
+    // 3) Pull-only 注入校验：主路由不再向系统上下文自动拼接 [project_memory] / [user_memory]
+    const routesSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/registerCanvasAgentRoutes.ts'), 'utf8');
+    assert.equal(routesSrc.includes('memoryPromptPrefix('), false, '路由不得再调用 memoryPromptPrefix 自动前置注入');
+    assert.equal(routesSrc.includes('[user_memory]'), false, '路由不得再自动拼入 [user_memory]');
+    assert.equal(routesSrc.includes('${memoryText}'), false, 'dynamicSystemSuffix 不得再自动拼入 memoryText');
+
+    // 4) executeLiveTool('recall_memory') 与 DB 联动（含 remember_project_fact 实时回读）
+    const recallCtx = {
+      userId: 'u-pull',
+      canvasId: 'canvas-pull-1',
+      conversationId: 'conv-pull-1',
+      requestedPlaybookId: '',
+      effectivePlaybookId: '',
+      runtimePlaybooks: [],
+      turnIdMap: {},
+      visionInputs: [],
+      liveCreatedNodeIds: [],
+      visionRoot: '',
+      taskSummary: '',
+      memoryItems: [],
+      gateFacts: {},
+      db: recallDb,
+      readCanvasNodes: () => [],
+      readCanvasDoc: () => ({ nodes: [], connections: [] }),
+      patchCanvas: () => ({ updated_at: Date.now(), nodes: [], connections: [] }),
+      notifyCanvasMutation: () => {},
+      notifyArtifactsUpdated: () => {},
+      notifyAnchorsHistory: () => {},
+      appendEffectedNodes: () => {},
+      resolveCleanNodePosition: () => ({ x: 0, y: 0 }),
+      assertAnchorNodesOnCanvas: () => '',
+      persistFacts: () => {},
+      normalizeArtifactKind: () => 'draft',
+      normalizeTaskStep: () => 'draft',
+    } as never;
+
+    await executeLiveTool({
+      id: 'call-remember-live',
+      type: 'function',
+      function: {
+        name: 'remember_project_fact',
+        arguments: JSON.stringify({ kind: 'fact', key: '声音设计', value: '古琴配乐配低沉古风旁白', scope: 'project' }),
+      },
+    }, recallCtx);
+
+    const liveRecall = JSON.parse((await executeLiveTool({
+      id: 'call-recall-live',
+      type: 'function',
+      function: {
+        name: 'recall_memory',
+        arguments: JSON.stringify({ query: '古琴 水墨', scope: 'all', limit: 5 }),
+      },
+    }, recallCtx)).content);
+
+    assert.equal(liveRecall.ok, true);
+    assert.ok(liveRecall.count >= 2);
+    assert.ok(liveRecall.items.some((item: { key: string }) => item.key === '声音设计'));
+    assert.ok(liveRecall.items.some((item: { key: string }) => item.key === '主角水墨画风'));
+    assert.match(String(liveRecall.note || ''), /以画布和文档为准/);
+  } finally {
+    recallDb.close();
+  }
+}
+
+// ---- 批次 D：纯提示词技能非生产流门控 & 打斗对手锚点收口回归断言 ----
+async function runBatchDRegression(): Promise<void> {
+  // 1) 工具函数与题材中立文案校验
+  assert.equal(isProductionPlaybook('sd25-pe-shot-director'), false);
+  assert.equal(isProductionPlaybook('mx-shell-prompt'), false);
+  assert.equal(isProductionPlaybook('seedance-group-character-reveal'), false);
+  assert.equal(isProductionPlaybook('canvas-video-piece'), true);
+  assert.equal(isProductionPlaybook('canvas-opening-animation'), true);
+  assert.equal(isProductionPlaybook('canvas-combat-fx'), true);
+  assert.equal(isProductionPlaybook('basic-video-production'), true);
+  assert.equal(isCombatPlaybookId('canvas-combat-fx'), true);
+  assert.equal(isCombatPlaybookId('canvas-video-piece'), false);
+  assert.equal(isCombatPlaybookId('sd25-pe-shot-director'), false);
+
+  const auditSpecText = getAuditSpec();
+  assert.match(auditSpecText, /同场各角色头身比\/画风一致性/);
+  assert.doesNotMatch(auditSpecText, /主角与对手/);
+
+  const basicPlaybook = agentPlaybooks.find((item) => item.id === 'basic-video-production');
+  assert.ok(basicPlaybook);
+  assert.equal(basicPlaybook?.hiddenInPicker, true, 'basic-video-production 应在前端选择器隐藏');
+  assert.equal(
+    (basicPlaybook?.knowledgeFiles || []).some((file) => file.path.includes('playbook_combat_fx.storyboard-spec.md')),
+    false,
+    'basic-video-production 不得再挂载打斗分镜子规范',
+  );
+  const panelPickerSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/AgentFloatingPanel.tsx'), 'utf8');
+  const homePickerSrc = readFileSync(path.join(process.cwd(), 'src/components/CoverHomeWorkspace.tsx'), 'utf8');
+  assert.match(panelPickerSrc, /agentPlaybooks\.filter\(\(item\)\s*=>\s*!item\.hiddenInPicker\)/);
+  assert.match(homePickerSrc, /agentPlaybooks\.filter\(\(item\)\s*=>\s*!item\.hiddenInPicker\)/);
+
+  const prodAnchorsDoc = readFileSync(path.join(process.cwd(), 'prompts/production-anchors.md'), 'utf8');
+  const prodStoryboardDoc = readFileSync(path.join(process.cwd(), 'prompts/production-storyboard.md'), 'utf8');
+  const prodAuditDoc = readFileSync(path.join(process.cwd(), 'prompts/production-audit.md'), 'utf8');
+  assert.doesNotMatch(prodAnchorsDoc, /阿波罗/);
+  assert.doesNotMatch(
+    prodStoryboardDoc,
+    /analyze_audio|extract_audio|edit_video_v4|multi_camera_grid_9|continuous_storyboard_grid_25|story_beat_grid_4|storyboard_panel|repaint/,
+  );
+  assert.doesNotMatch(prodAuditDoc, /韩立|默认的海螺模型不带音频开关|repaint/);
+
+  const nonCombatReconciled = reconcileRealCanvasAnchors(
+    [
+      { id: 'img-hero', type: 'image', title: '角色参考图' },
+      { id: 'img-opp', type: 'image', title: '反派风格参考' },
+      { id: 'img-scene', type: 'image', title: '古殿场景参考' },
+    ],
+    [],
+    {},
+    {},
+    { includeOpponent: false },
+  );
+  assert.equal(nonCombatReconciled.patch.opponent_anchor, undefined, '非打斗模式不得自动写入 opponent_anchor');
+  assert.equal(nonCombatReconciled.anchorIds.includes('img-opp'), false, '非打斗模式不得把反派图强行计入锚点集');
+  const nonCombatLedger = formatAnchorLedgerMarkdown(
+    { character_anchor: 'three-view:img-hero', scene_anchor: 'three-view:img-scene' },
+    [{ id: 'img-hero' }, { id: 'img-scene' }],
+    { includeOpponent: false },
+  );
+  assert.doesNotMatch(nonCombatLedger, /对手锚点/);
+  assert.match(nonCombatLedger, /角色锚点/);
+  assert.match(nonCombatLedger, /场景锚点/);
+
+  // 2) 端到端 HTTP 验证：sd25-pe-shot-director 与非打斗生产技能
+  const decoupleRoot = mkdtempSync(path.join(tmpdir(), 'canvas-decouple-root-'));
+  const decoupleTaskDir = mkdtempSync(path.join(tmpdir(), 'canvas-decouple-task-'));
+  const prevTaskDir = process.env.CANVAS_AGENT_TASK_DIR;
+  const prevProvider = process.env.TEXT_LLM_PROVIDER;
+  const prevScenario = process.env.TEXT_LLM_FAKE_SCENARIO;
+  const prevAllowFake = process.env.ALLOW_FAKE_PROVIDER;
+  process.env.CANVAS_AGENT_TASK_DIR = decoupleTaskDir;
+  process.env.TEXT_LLM_PROVIDER = 'fake';
+  process.env.TEXT_LLM_FAKE_SCENARIO = 'direct';
+  process.env.ALLOW_FAKE_PROVIDER = '1';
+
+  const decoupleDb = new Database(':memory:');
+  const decoupleApp = express();
+  decoupleApp.use(express.json({ limit: '2mb' }));
+  const decoupleGate: express.RequestHandler = (req, _res, next) => {
+    req.authUser = {
+      id: 'user-decouple-1',
+      email: 'decouple@local.dev',
+      role: 'user',
+      display_name: 'Decouple User',
+      avatar_url: '',
+      cover_url: '',
+    };
+    next();
+  };
+  decoupleApp.use(decoupleGate);
+  registerCanvasAgentRoutes(decoupleApp, decoupleGate, decoupleDb);
+  const decoupleServer = createServer(decoupleApp);
+
+  try {
+    initInfiniteCanvasStore(decoupleRoot, decoupleDb);
+    const board = createCanvas({ title: '技能隔离测试画布' }, { userId: 'user-decouple-1' });
+    saveCanvas(
+      board.id,
+      {
+        title: '技能隔离测试画布',
+        nodes: [
+          { id: 'img_opp_ref_1', type: 'image', title: '反派风格参考', url: '/uploads/opp-ref.png', runStatus: 'done' },
+          { id: 'img_scene_ref_2', type: 'image', title: '古殿场景参考', url: '/uploads/scene-ref.png', runStatus: 'done' },
+        ],
+        connections: [],
+      },
+      { userId: 'user-decouple-1' },
+    );
+
+    await new Promise<void>((resolve) => {
+      decoupleServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = decoupleServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // 场景 A：无 videoShape 的 sd25-pe-shot-director 发送包含时长/比例/剑与遗迹的请求，不得触发生产工作流或对手锚点
+    const sd25Conv = createCanvasAgentConversation(decoupleDb, 'user-decouple-1', board.id, 'SD25提示词优化');
+    const sd25Res = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        canvasId: board.id,
+        conversationId: sd25Conv.id,
+        playbookId: 'sd25-pe-shot-director',
+        message: '我想做一个ai动画，15秒 16:9 剑与遗迹场景',
+        runStates: {
+          img_opp_ref_1: 'generated',
+          img_scene_ref_2: 'generated',
+        },
+      }),
+    });
+    assert.equal(sd25Res.status, 200);
+    const sd25Body = await sd25Res.text();
+    assert.match(sd25Body, /"hasActiveWorkflow":false/, 'sd25-pe-shot-director 不得触发生产工作流');
+    assert.doesNotMatch(sd25Body, /对手锚点|对手参考怎么定/);
+
+    const sd25Stage = readConversationStageData(decoupleDb, 'user-decouple-1', sd25Conv.id);
+    assert.equal(sd25Stage.stage, '', 'sd25-pe-shot-director 不得写入 params/production stage');
+    assert.equal(sd25Stage.facts.opponent_anchor, undefined);
+    assert.equal(sd25Stage.facts.character_anchor, undefined);
+    assert.equal(readTaskState(sd25Conv.id), null, 'sd25-pe-shot-director 不得创建生产 task');
+
+    const sd25MsgRes = await fetch(`${baseUrl}/api/canvas-agent/conversations/${encodeURIComponent(sd25Conv.id)}/messages`);
+    assert.equal(sd25MsgRes.status, 200);
+    const sd25MsgJson = await sd25MsgRes.json() as { hasActiveWorkflow?: boolean };
+    assert.equal(sd25MsgJson.hasActiveWorkflow, false);
+
+    // 场景 B：非打斗生产技能 canvas-video-piece 不得触发对手锚点强制门控或写入 opponent_anchor
+    const storyConv = createCanvasAgentConversation(decoupleDb, 'user-decouple-1', board.id, '古风剧情动画');
+    const storyRes = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        canvasId: board.id,
+        conversationId: storyConv.id,
+        playbookId: 'canvas-video-piece',
+        message: '帮我制作一个30秒古风剧情动画，包含主角与古殿场景',
+        runStates: {
+          img_opp_ref_1: 'generated',
+          img_scene_ref_2: 'generated',
+        },
+      }),
+    });
+    assert.equal(storyRes.status, 200);
+    const storyBody = await storyRes.text();
+    assert.match(storyBody, /"hasActiveWorkflow":true/);
+    assert.doesNotMatch(storyBody, /对手参考怎么定|对手锚点/);
+
+    const storyStage = readConversationStageData(decoupleDb, 'user-decouple-1', storyConv.id);
+    assert.equal(storyStage.facts.opponent_anchor, undefined, '非打斗生产技能不得推断或写入 opponent_anchor');
+    const storyAnchorsArtifact = readTaskArtifact(storyConv.id, 'anchors', board.id);
+    assert.doesNotMatch(storyAnchorsArtifact, /对手锚点/);
+  } finally {
+    await new Promise<void>((resolve) => decoupleServer.close(() => resolve()));
+    decoupleDb.close();
+    if (prevTaskDir === undefined) delete process.env.CANVAS_AGENT_TASK_DIR;
+    else process.env.CANVAS_AGENT_TASK_DIR = prevTaskDir;
+    if (prevProvider === undefined) delete process.env.TEXT_LLM_PROVIDER;
+    else process.env.TEXT_LLM_PROVIDER = prevProvider;
+    if (prevScenario === undefined) delete process.env.TEXT_LLM_FAKE_SCENARIO;
+    else process.env.TEXT_LLM_FAKE_SCENARIO = prevScenario;
+    if (prevAllowFake === undefined) delete process.env.ALLOW_FAKE_PROVIDER;
+    else process.env.ALLOW_FAKE_PROVIDER = prevAllowFake;
+    rmSync(decoupleRoot, { recursive: true, force: true });
+    rmSync(decoupleTaskDir, { recursive: true, force: true });
+  }
+}
+
+await runBatchC2Regression();
+await runBatchDRegression();
 
 console.log('canvas-agent self-check: ok');

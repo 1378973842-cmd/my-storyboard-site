@@ -175,6 +175,117 @@ export function rankAgentMemories(
     .slice(0, Math.max(0, Math.min(50, Math.floor(limit) || 12)));
 }
 
+export type AgentMemoryRecallScope = "all" | "project" | "user";
+
+export type AgentMemoryRecallOptions = {
+  query?: string;
+  scope?: AgentMemoryRecallScope;
+  limit?: number;
+};
+
+export type RecalledAgentMemory = AgentMemoryRow & { scope: AgentMemoryScope };
+
+/**
+ * 纯函数记忆按需检索引擎：
+ * - 无 query 时返回作用域内最近更新的 limit 条（all 作用域下项目记忆优先）；
+ * - 有 query 时按空白/标点分词做大小写不敏感匹配，命中 key 权重高于 value/kind。
+ */
+export function recallFromMemoryItems(
+  items: ReadonlyArray<{
+    kind: string;
+    key: string;
+    value: string;
+    source?: string;
+    updated_at?: number;
+    scope?: AgentMemoryScope;
+  }>,
+  options?: AgentMemoryRecallOptions,
+): RecalledAgentMemory[] {
+  const scope: AgentMemoryRecallScope =
+    options?.scope === "project" || options?.scope === "user" ? options.scope : "all";
+  const rawLimit = options?.limit !== undefined ? Math.floor(Number(options.limit)) : 10;
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(30, rawLimit) : 10;
+
+  const candidates: RecalledAgentMemory[] = items
+    .map((item) => ({
+      kind: normalizeMemoryKind(item.kind) || "fact",
+      key: String(item.key || ""),
+      value: String(item.value || ""),
+      source: String(item.source || ""),
+      updated_at: Number(item.updated_at) || 0,
+      scope: (item.scope === "user" ? "user" : "project") as AgentMemoryScope,
+    }))
+    .filter((item) => item.key.trim() && item.value.trim())
+    .filter((item) => (scope === "all" ? true : item.scope === scope));
+
+  const query = String(options?.query || "").trim();
+  if (!query) {
+    return candidates
+      .sort((a, b) => {
+        if (scope === "all" && a.scope !== b.scope) {
+          return a.scope === "project" ? -1 : 1;
+        }
+        return b.updated_at - a.updated_at;
+      })
+      .slice(0, limit);
+  }
+
+  let tokens = memoryQueryTokens(query);
+  if (!tokens.length) {
+    const fallback = query
+      .toLowerCase()
+      .split(/[\s,，。；;、:：!！?？()（）\[\]【】"'“”‘’]+/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    tokens = fallback.length ? [...new Set(fallback)] : [query.toLowerCase()];
+  }
+
+  return candidates
+    .map((item) => {
+      const key = item.key.toLowerCase();
+      const value = item.value.toLowerCase();
+      const kind = item.kind.toLowerCase();
+      let base = 0;
+      for (const token of tokens) {
+        if (key.includes(token)) base += 3;
+        if (value.includes(token)) base += 2;
+        if (kind.includes(token)) base += 1;
+      }
+      if (!base) return null;
+      const scopeWeight = item.scope === "project" ? 1.15 : 1;
+      const score = Math.round(base * scopeWeight * 1000) / 1000;
+      return { item, score };
+    })
+    .filter((entry): entry is { item: RecalledAgentMemory; score: number } => Boolean(entry))
+    .sort((a, b) => (
+      b.score - a.score
+      || (a.item.scope === b.item.scope ? 0 : a.item.scope === "project" ? -1 : 1)
+      || b.item.updated_at - a.item.updated_at
+    ))
+    .slice(0, limit)
+    .map((entry) => entry.item);
+}
+
+/**
+ * Pull-only 数据库记忆检索入口：支持 scope=all/project/user、关键词匹配与最近更新降序。
+ */
+export function recallAgentMemory(
+  db: InstanceType<typeof Database>,
+  userId: string,
+  canvasId: string,
+  options?: AgentMemoryRecallOptions,
+): RecalledAgentMemory[] {
+  const scope: AgentMemoryRecallScope =
+    options?.scope === "project" || options?.scope === "user" ? options.scope : "all";
+  const project = scope !== "user" && canvasId
+    ? listAgentMemory(db, userId, canvasId, MAX_FACTS).map((row) => ({ ...row, scope: "project" as const }))
+    : [];
+  const user = scope !== "project"
+    ? listAgentMemory(db, userId, "", MAX_FACTS).map((row) => ({ ...row, scope: "user" as const }))
+    : [];
+  return recallFromMemoryItems([...project, ...user], { ...options, scope });
+}
+
 export function deleteAgentMemory(
   db: InstanceType<typeof Database>,
   userId: string,

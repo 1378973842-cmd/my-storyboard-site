@@ -13,7 +13,13 @@ import type { CanvasNodeLike } from '../core/declaredNodes.js';
 import { IMMUTABLE_NODE_MEDIA_FIELDS, UPDATE_PARAM_KEYS, type AgentPlaybook } from '../tools/skillRegistry.js';
 import type { LiveToolCall, LiveToolOutcome } from './liveReactEngine.js';
 import { executeInspectionTool, validateSaveAssetNode } from './mediaInspector.js';
-import { upsertAgentMemory, deleteAgentMemory } from './agentMemoryStore.js';
+import {
+  upsertAgentMemory,
+  deleteAgentMemory,
+  recallAgentMemory,
+  recallFromMemoryItems,
+  type AgentMemoryRecallScope,
+} from './agentMemoryStore.js';
 import { listAgentJobs } from './agentJobStore.js';
 import { writeConversationStageData } from './conversationStore.js';
 import {
@@ -291,6 +297,29 @@ async function rememberProjectFactHandler(ctx: LiveToolContext, args: Record<str
     })
     : null;
   return { content: JSON.stringify({ ok: Boolean(saved), action, scope, kind: String(args.kind || ''), key: String(args.key || ''), value: String(args.value || '') }) };
+}
+
+async function recallMemoryHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const query = typeof args.query === 'string' ? args.query.trim() : '';
+  const scope: AgentMemoryRecallScope = args.scope === 'project' || args.scope === 'user' ? args.scope : 'all';
+  const limit = args.limit !== undefined && Number.isFinite(Number(args.limit)) ? Number(args.limit) : undefined;
+  const items = ctx.db
+    ? recallAgentMemory(ctx.db, ctx.userId, ctx.canvasId, { query, scope, limit })
+    : recallFromMemoryItems(ctx.memoryItems || [], { query, scope, limit });
+  return {
+    content: JSON.stringify({
+      ok: true,
+      count: items.length,
+      items: items.map((item) => ({
+        scope: item.scope || 'project',
+        kind: item.kind,
+        key: item.key,
+        value: item.value,
+        updatedAt: item.updated_at || 0,
+      })),
+      note: '仅作补充线索；如与画布现状或共享工作区文档冲突，以画布和文档为准。',
+    }),
+  };
 }
 
 async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
@@ -725,6 +754,7 @@ export const LIVE_INLINE_TOOL_HANDLERS: Record<string, Handler> = {
   start_production_task: { run: startProductionTaskHandler },
   set_next_action: { run: setNextActionHandler },
   remember_project_fact: { run: rememberProjectFactHandler },
+  recall_memory: { run: recallMemoryHandler },
   write_task_artifact: { run: writeTaskArtifactHandler },
   complete_task_step: { run: completeTaskStepHandler },
   confirm_character_anchor: { run: confirmCharacterAnchorHandler },
@@ -746,7 +776,6 @@ export const LIVE_INSPECTION_TOOL_NAMES = new Set([
   'view_video',
   'frame_grid',
   'search_canvas_nodes',
-  'recall_memory',
   'get_node_details',
 ]);
 

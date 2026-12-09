@@ -4665,7 +4665,7 @@ export function AgentFloatingPanel({
                     <button type="button" className={skillTab === 'mine' ? 'is-active' : ''} onClick={() => setSkillTab('mine')}>我的</button>
                   </div>
                   {[
-                    ...agentPlaybooks.map((item) => ({ id: item.id, name: item.title, desc: item.when })),
+                    ...agentPlaybooks.filter((item) => !item.hiddenInPicker).map((item) => ({ id: item.id, name: item.title, desc: item.when })),
                     ...canvasSkillRegistry.map((item) => ({ id: item.id, name: item.name, desc: item.description })),
                   ]
                     .filter((item, index, items) => items.findIndex((other) => other.id === item.id) === index)

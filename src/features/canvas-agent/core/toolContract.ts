@@ -67,6 +67,14 @@ const CORE_CONTRACTS: ToolContract[] = [
     resultStatus: 'stored',
   },
   {
+    name: 'recall_memory',
+    scope: 'meta',
+    mutatesCanvas: false,
+    requiresApproval: false,
+    idempotent: true,
+    resultStatus: 'read',
+  },
+  {
     name: 'confirm_character_anchor',
     scope: 'meta',
     mutatesCanvas: false,

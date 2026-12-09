@@ -4,7 +4,7 @@
 
 ## 核心定位
 
-这是所有制作 skill 共用的轻量编排层，不绑定某一条 skill，也不负责具体模型、镜头词汇与打斗技法。进入视频制作后先读本入口，再按当前阶段读取对应子规范。
+这是所有制作 skill 共用的轻量编排层，不绑定某一条 skill，也不负责具体模型、镜头词汇与垂类题材技法。进入视频制作后先读本入口，再按当前阶段读取对应子规范。
 
 - 使用已加载的 skill 时，必须逐项核对它的全部步骤和要求，明确每项为：执行、暂不执行、不适用、受阻。任何步骤不得未经检查直接跳过。
 - skill 定义的产物，落入本编排的四个账本文件（draft.md / index.md / anchors.md / storyboard.md），不另立文件，中间产物一个不少。skill 自带的清单、表格、编号体系，映射到这四个文件里已有的字段；映射不了的，落 index.md 并注明为什么映射不了。
@@ -30,7 +30,7 @@ When you create image, video or generator nodes, propose running them in the sam
 |---|---|---|
 | 定稿 / 规划 / 入口 | `production-draft.md` | 对白保真、draft/index 落盘、规划核对、下一步循环 |
 | 锚点 / 制作前置 | `production-anchors.md` | 锚点生成纪律、动作前置条件、执行纪律、工具调用 |
-| 分镜 / 批次 / 交付 | `production-storyboard.md` | 三级入口、分镜摘要、批次对账、打斗提示词、尾帧接力、审核降级 |
+| 分镜 / 批次 / 交付 | `production-storyboard.md` | 三级入口、分镜摘要、批次对账、视频提示词结构、尾帧接力、审核降级 |
 | 审核 / 状态 / 导演回复 | `production-audit.md` | 中途反悔、真值边界、外部素材、记忆、状态纪律 XV、导演级回复 |
 | 分镜格式 | `production-storyboard-spec.md` | 分镜结构、字段、时长与切分边界 |
 

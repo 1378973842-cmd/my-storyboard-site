@@ -324,6 +324,24 @@ export const coreCanvasTools: AIToolDefinition[] = [
   {
     type: 'function',
     function: {
+      name: 'recall_memory',
+      description:
+        'On-demand read-only lookup for cross-session project facts and cross-canvas user preferences. '
+        + 'Truth hierarchy: live canvas state, shared workspace documents (draft/anchors/storyboard), and the current task ledger ALWAYS take precedence over memory. '
+        + 'Check canvas/documents first and call recall_memory only when historical preferences or prior project conventions are actually needed.',
+      parameters: objectSchema(
+        {
+          query: { type: 'string', description: 'Optional keyword query (Chinese or English). Omit to fetch most recent entries in scope.' },
+          scope: { type: 'string', enum: ['all', 'project', 'user'], description: 'Default "all" (current canvas project memory first, plus global user preferences).' },
+          limit: { type: 'number', description: 'Optional max results (default 10, max 30).' },
+        },
+        [],
+      ),
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'confirm_character_anchor',
       description:
         'Mark a confirmed character anchor before storyboarding. '
@@ -498,7 +516,7 @@ export const allCanvasAITools: AIToolDefinition[] = [
 
 /** 后续技能从这里登记。空着表示还没接入，不要在别处再造一套 Skill 加载器。 */
 export type AgentKnowledgeFile = { path: string; when: string; needsRead: boolean; use: string };
-export type AgentPlaybook = { id: string; title: string; when: string; path: string; videoShape?: 'single' | 'multi'; knowledgePath?: string; knowledgeFiles?: AgentKnowledgeFile[] };
+export type AgentPlaybook = { id: string; title: string; when: string; path: string; videoShape?: 'single' | 'multi'; hiddenInPicker?: boolean; knowledgePath?: string; knowledgeFiles?: AgentKnowledgeFile[] };
 
 export const agentPlaybooks: AgentPlaybook[] = [
   {
@@ -553,13 +571,13 @@ export const agentPlaybooks: AgentPlaybook[] = [
     when: '需要多次生成并保持一致、或用户明确要求制作流程/锚点/分镜资产时，按需加载',
     path: 'prompts/production-orchestration.md',
     videoShape: 'multi',
+    hiddenInPicker: true,
     knowledgeFiles: [
       { path: 'prompts/production-storyboard-spec.md', when: '本轮写分镜/规划核对', needsRead: false, use: 'storyboard' },
       { path: 'prompts/production-draft.md', when: '定稿、规划、入口与下一步', needsRead: true, use: 'draft' },
       { path: 'prompts/production-anchors.md', when: '锚点生成、制作前置与执行纪律', needsRead: true, use: 'anchors' },
       { path: 'prompts/production-storyboard.md', when: '分镜、批次、尾帧与审核', needsRead: true, use: 'storyboard' },
       { path: 'prompts/production-audit.md', when: '中途反悔、状态纪律与导演回复', needsRead: true, use: 'audit' },
-      { path: 'prompts/playbook_combat_fx.storyboard-spec.md', when: '打斗类分镜或视频提示词', needsRead: true, use: 'storyboard' },
     ],
   },
   {
@@ -588,3 +606,13 @@ export const agentPlaybooks: AgentPlaybook[] = [
     ],
   },
 ];
+
+export function isProductionPlaybook(playbookId: string | null | undefined): boolean {
+  const id = String(playbookId || '').trim();
+  if (!id) return false;
+  return Boolean(agentPlaybooks.find((item) => item.id === id)?.videoShape);
+}
+
+export function isCombatPlaybookId(playbookId: string | null | undefined): boolean {
+  return String(playbookId || '').trim() === 'canvas-combat-fx';
+}

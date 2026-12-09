@@ -471,7 +471,7 @@ export function CoverHomeWorkspace() {
                 className="cover-home-agent-menu cover-home-agent-menu-skills"
               >
                 <div className="cover-home-agent-menu-head">选择技能</div>
-                {agentPlaybooks.map((item) => (
+                {agentPlaybooks.filter((item) => !item.hiddenInPicker).map((item) => (
                   <button
                     key={item.id}
                     type="button"

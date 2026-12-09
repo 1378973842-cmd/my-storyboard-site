@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
 import { skillAssistant } from '../core/skillAssistant.js';
-import { rankAgentMemories } from './agentMemoryStore.js';
+import { recallFromMemoryItems } from './agentMemoryStore.js';
 import { runFfmpegTask } from './mediaTaskQueue.js';
 import type { AIToolDefinition } from '../types.js';
 
@@ -46,15 +46,23 @@ export function reconcileRealCanvasAnchors(
   _effectedNodes: unknown,
   currentFacts: Record<string, unknown>,
   _runStates: Record<string, unknown>,
+  options?: { includeOpponent?: boolean },
 ) {
+  const includeOpponent = options?.includeOpponent !== false;
   const patch: Record<string, unknown> = {};
   const anchorIds: string[] = [];
   const usedIds = new Set<string>();
-  const roles = [
-    ['character_anchor', /主角|韩立|角色|hero|protagonist/i],
-    ['opponent_anchor', /对手|反派|骨魔|老祖|魔尊|邪修|boss|opp/i],
-    ['scene_anchor', /场景|空镜|空境|背景|遗迹|废墟|神殿|环境|scene/i],
-  ] as const;
+  const roles = includeOpponent
+    ? [
+      ['character_anchor', /主角|韩立|角色|hero|protagonist/i],
+      ['opponent_anchor', /对手|反派|骨魔|老祖|魔尊|邪修|boss|opp/i],
+      ['scene_anchor', /场景|空镜|空境|背景|遗迹|废墟|神殿|环境|scene/i],
+    ] as const
+    : [
+      ['character_anchor', /主角|韩立|角色|hero|protagonist/i],
+      ['scene_anchor', /场景|空镜|空境|背景|遗迹|废墟|神殿|环境|scene/i],
+    ] as const;
+  const targetCount = roles.length;
   const existing = new Set(canvasNodes.map((n) => String(n.id || '')));
   const isAnchorNode = (n: NodeLike) => ['generator', 'image'].includes(String(n.type || n.nodeType || ''));
   let changed = false;
@@ -79,7 +87,7 @@ export function reconcileRealCanvasAnchors(
       anchorIds.push(oldId);
     }
   }
-  if (anchorIds.length < 3) {
+  if (anchorIds.length < targetCount) {
     const generators = canvasNodes.filter((n) => isAnchorNode(n) && !usedIds.has(String(n.id || '')));
     const generated = generators.filter((n) => (
       n.runStatus === 'done'
@@ -87,7 +95,7 @@ export function reconcileRealCanvasAnchors(
       || (Array.isArray(n.history) && n.history.length > 0)
       || (Array.isArray(n.generatedOutputs) && n.generatedOutputs.length > 0)
     ));
-    const recent = (generated.length >= 3 ? generated : generators).slice(-3).reverse();
+    const recent = (generated.length >= targetCount ? generated : generators).slice(-targetCount).reverse();
     const emptyRoles = roles.filter(([key]) => !patch[key]);
     for (const [key] of emptyRoles) {
       const node = recent.find((item) => !usedIds.has(String(item.id || '')));
@@ -652,18 +660,17 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
       },
     },
   },
-  {
-    type: 'function',
-    function: {
-      name: 'recall_memory',
-      description: '按 query 检索项目跨轮记忆事实与已确认参数。',
-      parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
-    },
-  },
 ];
 
-export function formatAnchorLedgerMarkdown(facts: Record<string, unknown>, canvasNodes: Array<Record<string, unknown>>): string {
-  const roles = [['主角', 'character_anchor'], ['对手', 'opponent_anchor'], ['场景', 'scene_anchor']] as const;
+export function formatAnchorLedgerMarkdown(
+  facts: Record<string, unknown>,
+  canvasNodes: Array<Record<string, unknown>>,
+  options?: { includeOpponent?: boolean },
+): string {
+  const includeOpponent = options?.includeOpponent !== false;
+  const roles = includeOpponent
+    ? [['主角', 'character_anchor'], ['对手', 'opponent_anchor'], ['场景', 'scene_anchor']] as const
+    : [['角色', 'character_anchor'], ['场景', 'scene_anchor']] as const;
   const lines = ['# 锚点集账本', ''];
   for (const [label, key] of roles) {
     const id = String(facts[key] || '').replace(/^(?:three-view|reference):/, '');
@@ -859,7 +866,25 @@ export async function executeInspectionTool(
     return JSON.stringify({ results });
   }
   if (call.function.name === 'recall_memory') {
-    return JSON.stringify({ memories: rankAgentMemories(memoryItems, String(args.query || ''), 12) });
+    const scope = args.scope === 'project' || args.scope === 'user' ? args.scope : 'all';
+    const limit = args.limit !== undefined && Number.isFinite(Number(args.limit)) ? Number(args.limit) : undefined;
+    const items = recallFromMemoryItems(memoryItems, {
+      query: typeof args.query === 'string' ? args.query.trim() : '',
+      scope,
+      limit,
+    });
+    return JSON.stringify({
+      ok: true,
+      count: items.length,
+      items: items.map((item) => ({
+        scope: item.scope || 'project',
+        kind: item.kind,
+        key: item.key,
+        value: item.value,
+        updatedAt: item.updated_at || 0,
+      })),
+      note: '仅作补充线索；如与画布现状或共享工作区文档冲突，以画布和文档为准。',
+    });
   }
   if (call.function.name === 'get_node_details') {
     const offsetRequested = args.offset !== undefined;
