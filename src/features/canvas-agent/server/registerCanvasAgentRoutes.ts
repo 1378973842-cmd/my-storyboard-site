@@ -10,6 +10,7 @@ import { specForStage } from './specs/index.js';
 import { compositeVideos, extractVideoFrame, postProductionTools } from '../../../services/ffmpegMediaTools.js';
 import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
 import { extractTextLlmMessageContent, isAnthropicTextModel } from '../../../services/canvasTextLlmBridge.js';
+import { canvasEventBus } from '../../../services/canvasEventBus.js';
 
 import { agentPlaybooks, allCanvasAITools, IMMUTABLE_NODE_MEDIA_FIELDS } from '../tools/skillRegistry.js';
 import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
@@ -263,6 +264,25 @@ export function registerCanvasAgentRoutes(
     res.on('close', stopHeartbeat);
     res.on('finish', stopHeartbeat);
 
+    const activityCanvasId = String(conversation?.canvas_id || body.canvasId || '').trim();
+    const activityConversationId = String(conversation?.id || '').trim();
+    let activityRunning = false;
+    const emitAgentActivity = (status: 'running' | 'idle', summary?: string, activeNodeIds?: string[]) => {
+      if (!activityCanvasId || !activityConversationId) return;
+      if (status === 'idle' && !activityRunning) return;
+      activityRunning = status === 'running';
+      canvasEventBus.publishActivity({
+        canvasId: activityCanvasId,
+        conversationId: activityConversationId,
+        status,
+        ...(summary ? { summary } : {}),
+        ...(activeNodeIds?.length ? { activeNodeIds } : {}),
+      });
+    };
+    emitAgentActivity('running', message ? message.slice(0, 60) : '正在执行操作');
+    res.on('close', () => emitAgentActivity('idle'));
+    res.on('finish', () => emitAgentActivity('idle'));
+
     const model = String(body.model || process.env.TEXT_MODEL || 'gemini-3.5-flash').trim();
     const turnId = db && conversation
       ? startAgentTurn(db, {
@@ -380,7 +400,7 @@ export function registerCanvasAgentRoutes(
         const observedDoc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
         const observedNodes = Array.isArray(observedDoc.nodes) ? observedDoc.nodes as Array<Record<string, unknown>> : [];
         const observedConnections = Array.isArray(observedDoc.connections) ? observedDoc.connections as Array<Record<string, unknown>> : [];
-        const previousDigest = readDigest(process.cwd(), conversation.id);
+        const previousDigest = readDigest(process.cwd(), conversation.id, conversation.canvas_id);
         const currentDigest = buildDigest(observedNodes, observedConnections);
         const changes = diffDigest(previousDigest, currentDigest);
         if (changes.length) {
@@ -409,7 +429,7 @@ export function registerCanvasAgentRoutes(
           }
           canvasObservationChangesJson = JSON.stringify(changes);
         }
-        writeDigest(process.cwd(), conversation.id, currentDigest);
+        writeDigest(process.cwd(), conversation.id, currentDigest, conversation.canvas_id);
       } catch (error) {
         console.warn('[canvas-agent] canvas observation skipped:', error instanceof Error ? error.message : String(error));
       }
@@ -462,6 +482,7 @@ export function registerCanvasAgentRoutes(
             title: turnMessage.replace(/^\[\[自动\]\]\s*/, '').slice(0, 40) || '制作任务',
             goal: turnMessage.slice(0, 2000),
             skill: activeSkill,
+            canvasId: conversation.canvas_id,
           });
         }
         updateTaskFacts(conversation.id, patch);
@@ -635,8 +656,8 @@ export function registerCanvasAgentRoutes(
       ...history.filter((h) => h.role === 'user').map((h) => h.content),
       askAnswer ? [...(askAnswer.selected || []), askAnswer.input || ''].filter(Boolean).join(' ') : '',
       ...askBatch.map((item) => [...(item.selected || []), item.input || ''].filter(Boolean).join(' ')),
-      conversation && taskBefore ? readTaskArtifact(conversation.id, 'draft') : '',
-      conversation && taskBefore ? readTaskArtifact(conversation.id, 'index') : '',
+      conversation && taskBefore ? readTaskArtifact(conversation.id, 'draft', conversation.canvas_id) : '',
+      conversation && taskBefore ? readTaskArtifact(conversation.id, 'index', conversation.canvas_id) : '',
     ].join('\n');
     const hasDetailedBrief = Boolean(
       /\d+\s*(?:秒|s\b)/i.test(combinedBrief)
@@ -666,6 +687,7 @@ export function registerCanvasAgentRoutes(
         title: turnMessage.replace(/^\[\[自动\]\]\s*/, '').slice(0, 40) || '制作任务',
         goal: turnMessage.slice(0, 2000),
         skill: effectivePlaybookId,
+        canvasId: conversation.canvas_id,
         // 已经 @ 了角色参考图，角色参考这步不再是未知；直接进入定稿。
         preparing: !hasAnchor && !hasDetailedBrief,
       })
@@ -2036,6 +2058,7 @@ export function registerCanvasAgentRoutes(
               (Array.isArray(result.canvas.nodes) ? result.canvas.nodes : []) as Array<Record<string, unknown>>,
               (Array.isArray(result.canvas.connections) ? result.canvas.connections : []) as Array<Record<string, unknown>>,
             ),
+            conversation.canvas_id,
           );
           return {
             updated_at: result.updated_at,
@@ -3795,6 +3818,7 @@ export function registerCanvasAgentRoutes(
               (Array.isArray(patched.canvas.nodes) ? patched.canvas.nodes : []) as Array<Record<string, unknown>>,
               (Array.isArray(patched.canvas.connections) ? patched.canvas.connections : []) as Array<Record<string, unknown>>,
             ),
+            conversation.canvas_id,
           );
           sendEvent(res, {
             type: 'canvas_mutated',
@@ -4554,6 +4578,8 @@ export function registerCanvasAgentRoutes(
         });
         res.end();
       }
+    } finally {
+      emitAgentActivity('idle');
     }
   });
 }

@@ -142,20 +142,31 @@ export function affectedDownstream(
   });
 }
 
-export function digestPath(root: string, conversationId: string): string {
+function safeDigestCanvasId(canvasId: unknown): string {
+  const id = String(canvasId || '').trim();
+  return /^[a-zA-Z0-9_-]{3,120}$/.test(id) ? id : '';
+}
+
+export function digestPath(root: string, conversationId: string, canvasId?: string): string {
+  const safeCid = safeDigestCanvasId(canvasId);
+  if (safeCid) {
+    return path.join(root, 'data', 'agent-workspace', safeCid, 'canvas-digest.json');
+  }
   return path.join(root, 'data', 'agent-tasks', conversationId, 'canvas-digest.json');
 }
-export function readDigest(root: string, conversationId: string): CanvasDigest | null {
-  const file = digestPath(root, conversationId);
-  if (!existsSync(file)) return null;
+export function readDigest(root: string, conversationId: string, canvasId?: string): CanvasDigest | null {
+  const primary = digestPath(root, conversationId, canvasId);
+  const fallback = digestPath(root, conversationId);
+  const file = existsSync(primary) ? primary : existsSync(fallback) ? fallback : '';
+  if (!file) return null;
   try {
     return JSON.parse(readFileSync(file, 'utf8')) as CanvasDigest;
   } catch {
     return null;
   }
 }
-export function writeDigest(root: string, conversationId: string, digest: CanvasDigest): void {
-  const file = digestPath(root, conversationId);
+export function writeDigest(root: string, conversationId: string, digest: CanvasDigest, canvasId?: string): void {
+  const file = digestPath(root, conversationId, canvasId);
   mkdirSync(path.dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify(digest), 'utf8');
 }

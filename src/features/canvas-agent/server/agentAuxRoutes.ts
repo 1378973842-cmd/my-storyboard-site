@@ -323,7 +323,7 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
         const conversation = getOwnedCanvasAgentConversation(db, req.authUser?.id || '', conversationId);
         if (!conversation) return res.status(404).json({ ok: false, error: 'Agent 会话不存在' });
         try {
-          return res.json({ ok: true, files: listTaskArtifacts(conversation.id) });
+          return res.json({ ok: true, files: listTaskArtifacts(conversation.id, conversation.canvas_id) });
         } catch (error) {
           return res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
@@ -410,6 +410,10 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           ).get(req.authUser?.id || '', proposalId) as { conversation_id?: string; metadata_json?: string } | undefined;
           const cid = String(row?.conversation_id || '');
           const landedTask = cid ? (() => { try { return readTaskState(cid); } catch { return null; } })() : null;
+          const landedConversation = cid
+            ? getOwnedCanvasAgentConversation(db, req.authUser?.id || '', cid)
+            : null;
+          const landedCanvasId = landedTask?.canvasId || landedConversation?.canvas_id || '';
           if (cid && Boolean(landedTask?.skill)) {
             const anchorFactPatch: Record<string, unknown> = {};
             const anchorLines: string[] = [];
@@ -438,7 +442,13 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
               updateTaskFacts(cid, anchorFactPatch);
               writeConversationStageData(db, req.authUser?.id || '', cid, { facts: anchorFactPatch });
               if (anchorLines.length >= 3) {
-                writeTaskArtifact(cid, 'anchors', ['# 锚点登记（画布已落板）', ...anchorLines].join('\n'), false);
+                writeTaskArtifact(
+                  cid,
+                  'anchors',
+                  ['# 锚点登记（画布已落板）', ...anchorLines].join('\n'),
+                  false,
+                  landedCanvasId ? { canvasId: landedCanvasId } : undefined,
+                );
               }
             }
             const landedIdMap = (req.body?.idMap && typeof req.body.idMap === 'object' && !Array.isArray(req.body.idMap))
@@ -467,7 +477,13 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
                   const anchorIds = [merged.character_anchor, merged.opponent_anchor, merged.scene_anchor]
                     .map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
                   if (anchorIds.length) {
-                    writeTaskArtifact(cid, 'anchors', ['# 锚点登记（真实节点映射）', ...anchorIds.map((id, i) => `- ${['主角锚点', '对手锚点', '场景锚点'][i] || '锚点'} 节点：${id}`)].join('\n'), false);
+                    writeTaskArtifact(
+                      cid,
+                      'anchors',
+                      ['# 锚点登记（真实节点映射）', ...anchorIds.map((id, i) => `- ${['主角锚点', '对手锚点', '场景锚点'][i] || '锚点'} 节点：${id}`)].join('\n'),
+                      false,
+                      landedCanvasId ? { canvasId: landedCanvasId } : undefined,
+                    );
                   }
                 }
               }
@@ -851,14 +867,32 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
       });
       // 项目记忆：跨会话的角色/风格/偏好。先存最近的事实，不做语义检索。
       app.get('/api/canvas-agent/memory', ...protectedRoute, (req, res) => {
-        const canvasId = String(req.query.canvas_id || '').trim().slice(0, 120);
-        if (!canvasId) return res.status(400).json({ error: '缺少 canvas_id' });
+        const userId = req.authUser?.id || '';
+        const scope = String(req.query.scope || '').trim();
+        const canvasId = String(req.query.canvas_id || req.query.canvasId || '').trim().slice(0, 120);
+        const includeGlobal = req.query.include_global === '1'
+          || req.query.include_global === 'true'
+          || req.query.includeGlobal === '1'
+          || req.query.includeGlobal === 'true';
         const limit = Number(req.query.limit) || 20;
-        return res.json({ facts: listAgentMemory(db, req.authUser?.id || '', canvasId, limit) });
+        if (scope === 'user') {
+          const userFacts = listAgentMemory(db, userId, '', limit).map((row) => ({ ...row, scope: 'user' as const }));
+          return res.json({ facts: userFacts, projectFacts: [], userFacts });
+        }
+        if (!canvasId) return res.status(400).json({ error: '缺少 canvas_id' });
+        const projectFacts = listAgentMemory(db, userId, canvasId, limit).map((row) => ({ ...row, scope: 'project' as const }));
+        if (includeGlobal) {
+          const userFacts = listAgentMemory(db, userId, '', limit).map((row) => ({ ...row, scope: 'user' as const }));
+          return res.json({ facts: projectFacts, projectFacts, userFacts });
+        }
+        return res.json({ facts: projectFacts });
       });
       app.post('/api/canvas-agent/memory', ...protectedRoute, (req, res) => {
-        const canvasId = String(req.body?.canvas_id || '').trim().slice(0, 120);
-        if (!canvasId) return res.status(400).json({ error: '缺少 canvas_id' });
+        const scope = req.body?.scope === 'user' ? 'user' : 'project';
+        const canvasId = scope === 'user'
+          ? ''
+          : String(req.body?.canvas_id || req.body?.canvasId || '').trim().slice(0, 120);
+        if (scope !== 'user' && !canvasId) return res.status(400).json({ error: '缺少 canvas_id' });
         const saved = upsertAgentMemory(db, req.authUser?.id || '', canvasId, {
           kind: req.body?.kind,
           key: req.body?.key,
@@ -866,11 +900,14 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           source: String(req.body?.source || 'user'),
         });
         if (!saved) return res.status(400).json({ error: 'kind / key / value 不合法' });
-        return res.json({ fact: saved });
+        return res.json({ fact: { ...saved, scope } });
       });
       app.delete('/api/canvas-agent/memory/:kind/:key', ...protectedRoute, (req, res) => {
-        const canvasId = String(req.query.canvas_id || '').trim().slice(0, 120);
-        if (!canvasId) return res.status(400).json({ error: '缺少 canvas_id' });
+        const scope = req.query.scope === 'user' ? 'user' : 'project';
+        const canvasId = scope === 'user'
+          ? ''
+          : String(req.query.canvas_id || req.query.canvasId || '').trim().slice(0, 120);
+        if (scope !== 'user' && !canvasId) return res.status(400).json({ error: '缺少 canvas_id' });
         const removed = deleteAgentMemory(
           db,
           req.authUser?.id || '',

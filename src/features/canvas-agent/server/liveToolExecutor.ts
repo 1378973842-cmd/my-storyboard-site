@@ -223,7 +223,7 @@ async function readTaskArtifactHandler(ctx: LiveToolContext, args: Record<string
   return {
     content: JSON.stringify({
       status: 'ok',
-      ...readTaskArtifactSlice(ctx.conversationId, String(args.kind || ''), args.offset, args.limit ?? args.length),
+      ...readTaskArtifactSlice(ctx.conversationId, String(args.kind || ''), args.offset, args.limit ?? args.length, ctx.canvasId),
     }),
   };
 }
@@ -235,6 +235,7 @@ async function startProductionTaskHandler(ctx: LiveToolContext, args: Record<str
     goal: String(args.goal || ''),
     skill: resolvedSkill,
     preparing: false,
+    canvasId: ctx.canvasId,
   });
   setTaskPreparing(ctx.conversationId, false);
   const persistedSkill = String(state.skill || resolvedSkill).trim();
@@ -295,15 +296,50 @@ async function rememberProjectFactHandler(ctx: LiveToolContext, args: Record<str
 async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const kind = ctx.normalizeArtifactKind(args.kind) as TaskArtifactKind;
   if (!['draft', 'index', 'anchors', 'storyboard'].includes(kind)) throw new Error('未知的产物类型');
-  const written = writeTaskArtifact(ctx.conversationId, kind, String(args.content || ''), args.mode === 'append' || Boolean(args.append));
+  const expectedVersion = args.expectedVersion !== undefined && args.expectedVersion !== null && args.expectedVersion !== ''
+    ? Number(args.expectedVersion)
+    : undefined;
+  const written = writeTaskArtifact(
+    ctx.conversationId,
+    kind,
+    String(args.content || ''),
+    args.mode === 'append' || Boolean(args.append),
+    {
+      canvasId: ctx.canvasId,
+      ...(expectedVersion !== undefined && Number.isFinite(expectedVersion) ? { expectedVersion } : {}),
+    },
+  );
+  if (written.conflict) {
+    return {
+      content: JSON.stringify({
+        ok: false,
+        status: 'conflict',
+        conflict: true,
+        kind,
+        path: `${kind}.md`,
+        currentVersion: written.currentVersion,
+        expectedVersion: written.expectedVersion,
+        error: written.error,
+      }),
+    };
+  }
   ctx.notifyArtifactsUpdated();
-  return { content: JSON.stringify({ ok: true, kind, path: `${kind}.md`, chars: written.chars }) };
+  return {
+    content: JSON.stringify({
+      ok: true,
+      kind,
+      path: `${kind}.md`,
+      chars: written.chars,
+      version: written.version,
+      shared: written.shared,
+    }),
+  };
 }
 
 async function completeTaskStepHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const step = ctx.normalizeTaskStep(args.step) as TaskStep;
   const warning = step === 'anchors' ? ctx.assertAnchorNodesOnCanvas() : '';
-  const state = completeTaskStep(ctx.conversationId, step);
+  const state = completeTaskStep(ctx.conversationId, step, ctx.canvasId);
   return { content: JSON.stringify({ ok: true, step, current: state.current, ...(warning ? { warning } : {}) }) };
 }
 

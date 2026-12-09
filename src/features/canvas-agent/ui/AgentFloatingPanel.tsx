@@ -28,6 +28,7 @@ import {
   Image as ImageIcon,
   ImagePlus,
   LayoutGrid,
+  Loader2,
   Maximize2,
   Mic,
   Minimize2,
@@ -747,12 +748,24 @@ export function AgentFloatingPanel({
   const [conversations, setConversations] = useState<AgentConversation[]>([]);
   const activeCanvasId = useCanvasBridgeStore((s) => s.canvasId);
   const canvasMutationRevision = useCanvasBridgeStore((s) => s.mutationRevision);
+  const agentActivity = useCanvasBridgeStore((s) => s.agentActivity);
+  const [activityExpired, setActivityExpired] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [input, setInput] = useState('');
   const [playbookId, setPlaybookId] = useState('');
   playbookIdRef.current = playbookId;
   const [messages, setMessages] = useState<ChatTurn[]>([]);
-  const [artifactFiles, setArtifactFiles] = useState<Array<{ path: string; name: string; label: string; updatedAt: number; size: number; content: string }>>([]);
+  const [artifactFiles, setArtifactFiles] = useState<Array<{
+    path: string;
+    name: string;
+    label: string;
+    updatedAt: number;
+    size: number;
+    content: string;
+    version?: number;
+    shared?: boolean;
+    updatedByConversationId?: string;
+  }>>([]);
   const [artifactsOpen, setArtifactsOpen] = useState(false);
   const [artifactPath, setArtifactPath] = useState('');
   const [hideDeprecated, setHideDeprecated] = useState(false);
@@ -1774,6 +1787,15 @@ export function AgentFloatingPanel({
   useEffect(() => {
     if (artifactsOpen) void refreshArtifacts();
   }, [artifactsOpen, conversationId, refreshArtifacts]);
+
+  useEffect(() => {
+    setActivityExpired(false);
+    if (!agentActivity || agentActivity.status !== 'running') return undefined;
+    const elapsed = Date.now() - Number(agentActivity.updatedAt || Date.now());
+    const remain = Math.max(0, 90_000 - elapsed);
+    const timer = window.setTimeout(() => setActivityExpired(true), remain);
+    return () => window.clearTimeout(timer);
+  }, [agentActivity]);
 
   const finishTurn = useCallback((assistantId: string) => {
     const elapsedMs = Math.max(0, Date.now() - startedAt.current);
@@ -3596,13 +3618,15 @@ export function AgentFloatingPanel({
                   type="button"
                   className={`canvas-agent-artifacts-icon${artifactsOpen ? ' is-active' : ''}`}
                   data-agent-menu-trigger="artifacts"
-                  aria-label={`任务产物${artifactFiles.length ? ` (${artifactFiles.length})` : ''}`}
-                  title={`任务产物${artifactFiles.length ? ` (${artifactFiles.length})` : ''}`}
+                  aria-label={`工作区文档${artifactFiles.length ? ` (${artifactFiles.length})` : ''}`}
+                  title={`工作区文档${artifactFiles.length ? ` (${artifactFiles.length})` : ''}`}
                   onClick={() => {
                     setMenu('');
                     setArtifactsOpen((openState) => {
                       const next = !openState;
-                      if (next) setArtifactPath((current) => current || artifactFiles[0]?.path || '');
+                      if (next) {
+                        setArtifactPath((current) => current || artifactFiles[0]?.path || '');
+                      }
                       return next;
                     });
                   }}
@@ -3697,6 +3721,20 @@ export function AgentFloatingPanel({
                 setShowScrollDown(false);
               }
             }}>
+              {agentActivity?.status === 'running'
+                && !activityExpired
+                && activeCanvasId
+                && agentActivity.canvasId === activeCanvasId
+                && agentActivity.conversationId
+                && agentActivity.conversationId !== conversationId ? (
+                  <div className="canvas-agent-collab-banner" role="status" aria-live="polite">
+                    <Loader2 className="canvas-agent-collab-spinner" aria-hidden="true" />
+                    <span>
+                      另一会话正在当前画布执行操作
+                      {agentActivity.summary ? `：${agentActivity.summary}` : '…'}
+                    </span>
+                  </div>
+                ) : null}
               {!messages.length ? (
                 <motion.div
                   className="canvas-agent-empty"
@@ -4676,11 +4714,11 @@ export function AgentFloatingPanel({
             {artifactsOpen ? (() => {
               const selected = artifactFiles.find((file) => file.path === artifactPath) || artifactFiles[0];
               return (
-                <div className="canvas-agent-artifacts-drawer" role="dialog" aria-label="创作文本">
+                <div className="canvas-agent-artifacts-drawer" role="dialog" aria-label="工作区文档">
                   <div className="canvas-agent-artifacts-head">
                     <div>
-                      <strong>创作文本</strong>
-                      <small>只读账本 · 如需修改内容，请直接在对话中告知 Agent</small>
+                      <strong>工作区文档</strong>
+                      <small>只读文档 · 项目文档同画布跨会话共享（含版本锁），任务总览按当前会话隔离</small>
                     </div>
                     <div className="canvas-agent-artifacts-actions">
                       <button
@@ -4691,7 +4729,7 @@ export function AgentFloatingPanel({
                         <Copy aria-hidden="true" />
                         复制全文
                       </button>
-                      <button type="button" aria-label="关闭创作文本" onClick={() => setArtifactsOpen(false)}>
+                      <button type="button" aria-label="关闭工作区文档" onClick={() => setArtifactsOpen(false)}>
                         <X aria-hidden="true" />
                       </button>
                     </div>
@@ -4707,17 +4745,30 @@ export function AgentFloatingPanel({
                             onClick={() => setArtifactPath(file.path)}
                           >
                             <span>{file.label}</span>
+                            <div className="canvas-agent-artifact-badges">
+                              {file.version ? <em className="canvas-agent-artifact-badge">v{file.version}</em> : null}
+                              <em className="canvas-agent-artifact-badge">{file.shared ? '画布共享' : '当前会话'}</em>
+                            </div>
                             <small>{new Date(file.updatedAt).toLocaleString('zh-CN')}</small>
                           </button>
                         ))}
                       </nav>
                       <article className="canvas-agent-artifacts-content">
+                        {selected ? (
+                          <div className="canvas-agent-artifact-meta-bar">
+                            <span>{selected.path}</span>
+                            <div className="canvas-agent-artifact-badges">
+                              {selected.version ? <em className="canvas-agent-artifact-badge">v{selected.version}</em> : null}
+                              <em className="canvas-agent-artifact-badge">{selected.shared ? '同画布共享文档' : '会话私有账本'}</em>
+                            </div>
+                          </div>
+                        ) : null}
                         <AssistantMarkdown text={selected?.content || ''} />
                       </article>
                     </div>
                   ) : (
                     <div className="canvas-agent-artifacts-empty">
-                      当前会话尚未生成创作账本，进入制作流程后将自动记录。
+                      当前画布与会话尚未生成工作区文档，进入制作流程后将自动记录。
                     </div>
                   )}
                 </div>

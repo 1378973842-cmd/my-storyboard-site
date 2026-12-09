@@ -298,6 +298,11 @@ export function registerInfiniteCanvasRoutes(
       sentMaxSeq = event.seq;
       writeEvent(event);
     });
+    const unsubscribeActivity = canvasEventBus.subscribeActivity(meta.id, (activity) => {
+      if (closed || res.writableEnded) return;
+      res.write(`event: ${activity.type}\ndata: ${JSON.stringify(activity)}\n\n`);
+      flush();
+    });
 
     const heartbeat = setInterval(() => {
       if (closed || res.writableEnded) return;
@@ -310,6 +315,7 @@ export function registerInfiniteCanvasRoutes(
       closed = true;
       clearInterval(heartbeat);
       unsubscribe();
+      unsubscribeActivity();
     };
 
     req.on("close", cleanup);

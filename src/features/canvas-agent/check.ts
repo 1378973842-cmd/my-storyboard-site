@@ -9,7 +9,7 @@ import Database from 'better-sqlite3';
 import express from 'express';
 import sharp from 'sharp';
 import { createCanvas, getCanvas, initInfiniteCanvasStore, listCanvases, listDeletedCanvases, patchCanvas, purgeCanvas, restoreCanvas, saveCanvas, softDeleteCanvas } from '../../services/infiniteCanvasStore';
-import { canvasEventBus, createInMemoryCanvasEventBus, type CanvasRealtimeEvent } from '../../services/canvasEventBus';
+import { canvasEventBus, createInMemoryCanvasEventBus, type CanvasAgentActivityEvent, type CanvasRealtimeEvent } from '../../services/canvasEventBus';
 import { bumpCanvasMutation, resetCanvasBridge, syncCanvasBridge, useCanvasBridgeStore } from '../../stores/useCanvasBridgeStore';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -34,7 +34,7 @@ import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettl
 import { turnStatePrefix } from './core/turnState';
 import { checkStoryboardAgainstDraft } from './core/planCheck';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from './core/knowledgeContext';
-import { completeTaskStep, ensureTask, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
+import { completeTaskStep, ensureTask, listTaskArtifacts, readTaskArtifact, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
 import { validateLibraryAssetId, validateLibraryAssetSource } from './core/assetImport';
 import { buildAutoWakeSuffix, evaluateAutoWake } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
@@ -8312,6 +8312,123 @@ try {
   assert.equal(subsetNodes[0].y, 60, '未指定节点 keep-1 的 y 必须保持不变');
   assert.equal(subsetNodes[1].prompt, 'prompt A', '整理工具不得修改节点 prompt');
   assert.equal(subsetNodes[2].runStatus, 'idle', '整理工具不得修改节点 runStatus');
+}
+
+{
+  // 批次 C：同画布多会话共享工作区文档 + 乐观锁 + canvasEventBus 活动广播回归测试
+  const collabTempRoot = mkdtempSync(path.join(tmpdir(), 'agent-collab-'));
+  const prevTaskDir = process.env.CANVAS_AGENT_TASK_DIR;
+  process.env.CANVAS_AGENT_TASK_DIR = collabTempRoot;
+  try {
+  const sharedCanvasId = `canvas_shared_${Date.now().toString(36)}`;
+  const convA = `conv_collab_a_${Date.now().toString(36)}`;
+  const convB = `conv_collab_b_${Date.now().toString(36)}`;
+
+  ensureTask(convA, { title: '会话A任务', goal: '生成锚点', skill: 'basic-video-production', canvasId: sharedCanvasId });
+  ensureTask(convB, { title: '会话B任务', goal: '查看分镜', skill: 'basic-video-production', canvasId: sharedCanvasId });
+
+  const firstWrite = writeTaskArtifact(convA, 'anchors', '# 锚点\n- 主角：韩立 v1', false, { canvasId: sharedCanvasId });
+  assert.equal(firstWrite.ok, true);
+  assert.equal(firstWrite.shared, true);
+  assert.equal(firstWrite.version, 1);
+
+  assert.equal(
+    readTaskArtifact(convB, 'anchors', sharedCanvasId),
+    '# 锚点\n- 主角：韩立 v1',
+    '同一画布下会话B应立即读到会话A写入的共享 anchors.md',
+  );
+  const convBSlice = readTaskArtifactSlice(convB, 'anchors', 0, 100, sharedCanvasId);
+  assert.equal(convBSlice.version, 1);
+  assert.equal(convBSlice.shared, true);
+  const convBFiles = listTaskArtifacts(convB, sharedCanvasId);
+  const sharedAnchorsMeta = convBFiles.find((f) => f.path === 'anchors.md');
+  assert.ok(sharedAnchorsMeta, 'listTaskArtifacts 应包含共享 anchors.md');
+  assert.equal(sharedAnchorsMeta?.shared, true);
+  assert.equal(sharedAnchorsMeta?.version, 1);
+
+  // task-state.json（任务进度）保持会话隔离
+  writeTaskArtifact(convA, 'draft', '定稿正文', false, { canvasId: sharedCanvasId });
+  const completedA = completeTaskStep(convA, 'draft', sharedCanvasId);
+  const stateB = readTaskState(convB);
+  assert.equal(completedA.todos.find((t) => t.step === 'draft')?.done, true);
+  assert.equal(stateB?.todos.find((t) => t.step === 'draft')?.done, false, '会话A推进 todo 不得污染会话B的 task-state.json');
+
+  // 2) 乐观锁冲突检测：过期 expectedVersion 不覆盖磁盘，正确 expectedVersion 递增 version
+  const conflictWrite = writeTaskArtifact(convB, 'anchors', '# 锚点\n- 覆盖失败内容', false, {
+    canvasId: sharedCanvasId,
+    expectedVersion: 0,
+  });
+  assert.equal(conflictWrite.ok, false);
+  assert.equal(conflictWrite.conflict, true);
+  if (conflictWrite.conflict) {
+    assert.equal(conflictWrite.currentVersion, 1);
+    assert.match(conflictWrite.error, /冲突/);
+  }
+  assert.equal(
+    readTaskArtifact(convB, 'anchors', sharedCanvasId),
+    '# 锚点\n- 主角：韩立 v1',
+    '版本冲突时不得覆盖磁盘已有内容',
+  );
+
+  const okUpdate = writeTaskArtifact(convB, 'anchors', '# 锚点\n- 主角：韩立 v2', false, {
+    canvasId: sharedCanvasId,
+    expectedVersion: 1,
+  });
+  assert.equal(okUpdate.ok, true);
+  assert.equal(okUpdate.version, 2);
+  assert.equal(readTaskArtifact(convA, 'anchors', sharedCanvasId), '# 锚点\n- 主角：韩立 v2');
+
+  // 3) canvasEventBus 广播 canvas.agent_activity 不干扰 canvas.ops 序列号与重放
+  const collabBus = createInMemoryCanvasEventBus({ maxBufferPerCanvas: 50, maxCachedCanvases: 10 });
+  const receivedOps: CanvasRealtimeEvent[] = [];
+  const receivedActivities: CanvasAgentActivityEvent[] = [];
+  const unsubOps = collabBus.subscribe('canvas-collab-1', (ev) => receivedOps.push(ev));
+  const unsubActivity = collabBus.subscribeActivity('canvas-collab-1', (ev) => receivedActivities.push(ev));
+
+  const op1 = collabBus.publish({
+    canvasId: 'canvas-collab-1',
+    type: 'canvas.ops',
+    updatedAt: 1001,
+    nodes: [{ id: 'n1' }],
+    connections: [],
+    actor: { kind: 'agent', id: 'conv-1' },
+  });
+  assert.equal(op1.seq, 1);
+
+  collabBus.publishActivity({
+    canvasId: 'canvas-collab-1',
+    conversationId: 'conv-2',
+    status: 'running',
+    summary: '正在生成分镜',
+    activeNodeIds: ['n1'],
+  });
+  collabBus.publishActivity({
+    canvasId: 'canvas-collab-1',
+    conversationId: 'conv-2',
+    status: 'idle',
+  });
+
+  const op2 = collabBus.publish({
+    canvasId: 'canvas-collab-1',
+    type: 'canvas.ops',
+    updatedAt: 1002,
+    nodes: [{ id: 'n2' }],
+    connections: [],
+    actor: { kind: 'agent', id: 'conv-1' },
+  });
+  assert.equal(op2.seq, 2, 'canvas.agent_activity 不得推进或打乱 canvas.ops 的 seq 连续性');
+  assert.equal(receivedActivities.length, 2);
+  assert.equal(receivedActivities[0].status, 'running');
+  assert.equal(receivedActivities[1].status, 'idle');
+  assert.equal(receivedOps.length, 2);
+  assert.deepEqual(collabBus.replaySince('canvas-collab-1', 0).map((e) => e.seq), [1, 2]);
+  unsubOps();
+  unsubActivity();
+  } finally {
+    if (prevTaskDir === undefined) delete process.env.CANVAS_AGENT_TASK_DIR;
+    else process.env.CANVAS_AGENT_TASK_DIR = prevTaskDir;
+    rmSync(collabTempRoot, { recursive: true, force: true });
+  }
 }
 
 console.log('canvas-agent self-check: ok');

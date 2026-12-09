@@ -32,7 +32,7 @@ import {
     refreshCanvasAgentAssets,
 } from '../../features/canvas-agent/core/assetLibraryCache.ts';
 import { coerceReferenceImageModel, referenceCapsuleLabel, referenceConnectionOrder } from '../../features/canvas-agent/core/referencePrompt.ts';
-import { bumpCanvasMutation, resetCanvasBridge, syncCanvasBridge } from '../../stores/useCanvasBridgeStore.ts';
+import { bumpCanvasMutation, resetCanvasBridge, setCanvasAgentActivity, syncCanvasBridge } from '../../stores/useCanvasBridgeStore.ts';
 import {
     enrichLiveNodesFromRemote,
     mergeCanvasConnectionLists,
@@ -8176,6 +8176,7 @@ function closeCanvasEventSource(){
         canvasEventSource = null;
     }
     canvasEventSourceCanvasId = '';
+    setCanvasAgentActivity(null);
 }
 function openCanvasEventSource(canvasId){
     const targetId = String(canvasId || '').trim();
@@ -8207,6 +8208,24 @@ function openCanvasEventSource(canvasId){
             connections: Array.isArray(payload.connections) ? payload.connections : [],
             removedNodeIds: Array.isArray(payload.removedNodeIds) ? payload.removedNodeIds : [],
             updatedAt: remoteUpdatedAt,
+        });
+    });
+    es.addEventListener('canvas.agent_activity', (ev) => {
+        if(!canvas || String(canvas.id) !== targetId) return;
+        let payload = null;
+        try {
+            payload = JSON.parse(String(ev.data || '{}'));
+        } catch(_) {
+            return;
+        }
+        if(!payload || String(payload.canvasId || '') !== targetId) return;
+        setCanvasAgentActivity({
+            canvasId: targetId,
+            conversationId: String(payload.conversationId || ''),
+            status: payload.status === 'idle' ? 'idle' : 'running',
+            ...(payload.summary ? { summary: String(payload.summary) } : {}),
+            ...(Array.isArray(payload.activeNodeIds) ? { activeNodeIds: payload.activeNodeIds.map(String) } : {}),
+            updatedAt: Number(payload.updatedAt) || Date.now(),
         });
     });
 }

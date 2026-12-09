@@ -6,13 +6,24 @@ export type CanvasBridgePatch = {
   selectedNodeIds?: readonly string[];
 };
 
+export type CanvasAgentActivityState = {
+  canvasId: string;
+  conversationId: string;
+  status: 'running' | 'idle';
+  summary?: string;
+  activeNodeIds?: string[];
+  updatedAt: number;
+};
+
 export type CanvasBridgeState = {
   canvasId: string;
   editorVisible: boolean;
   selectedNodeIds: string[];
   mutationRevision: number;
+  agentActivity: CanvasAgentActivityState | null;
   syncCanvasBridge: (patch: CanvasBridgePatch) => void;
   bumpCanvasMutation: () => void;
+  setAgentActivity: (activity: CanvasAgentActivityState | null) => void;
   resetCanvasBridge: () => void;
 };
 
@@ -43,6 +54,7 @@ export const useCanvasBridgeStore = create<CanvasBridgeState>((set) => ({
   editorVisible: false,
   selectedNodeIds: [],
   mutationRevision: 0,
+  agentActivity: null,
   syncCanvasBridge: (patch) => {
     set((state) => {
       const nextCanvasId =
@@ -53,6 +65,9 @@ export const useCanvasBridgeStore = create<CanvasBridgeState>((set) => ({
         patch.selectedNodeIds !== undefined
           ? normalizeSelectedIds(patch.selectedNodeIds)
           : state.selectedNodeIds;
+      const clearStaleActivity = Boolean(
+        state.agentActivity && nextCanvasId && state.agentActivity.canvasId !== nextCanvasId,
+      );
 
       const selectedUnchanged =
         patch.selectedNodeIds === undefined || sameStringArray(state.selectedNodeIds, nextSelectedNodeIds);
@@ -60,6 +75,7 @@ export const useCanvasBridgeStore = create<CanvasBridgeState>((set) => ({
         nextCanvasId === state.canvasId
         && nextEditorVisible === state.editorVisible
         && selectedUnchanged
+        && !clearStaleActivity
       ) {
         return state;
       }
@@ -68,11 +84,15 @@ export const useCanvasBridgeStore = create<CanvasBridgeState>((set) => ({
         canvasId: nextCanvasId,
         editorVisible: nextEditorVisible,
         selectedNodeIds: selectedUnchanged ? state.selectedNodeIds : nextSelectedNodeIds,
+        ...(clearStaleActivity ? { agentActivity: null } : {}),
       };
     });
   },
   bumpCanvasMutation: () => {
     set((state) => ({ mutationRevision: state.mutationRevision + 1 }));
+  },
+  setAgentActivity: (activity) => {
+    set({ agentActivity: activity });
   },
   resetCanvasBridge: () => {
     set((state) => {
@@ -81,6 +101,7 @@ export const useCanvasBridgeStore = create<CanvasBridgeState>((set) => ({
         && state.editorVisible === false
         && state.selectedNodeIds.length === 0
         && state.mutationRevision === 0
+        && state.agentActivity === null
       ) {
         return state;
       }
@@ -89,6 +110,7 @@ export const useCanvasBridgeStore = create<CanvasBridgeState>((set) => ({
         editorVisible: false,
         selectedNodeIds: [],
         mutationRevision: 0,
+        agentActivity: null,
       };
     });
   },
@@ -100,6 +122,10 @@ export function syncCanvasBridge(patch: CanvasBridgePatch): void {
 
 export function bumpCanvasMutation(): void {
   useCanvasBridgeStore.getState().bumpCanvasMutation();
+}
+
+export function setCanvasAgentActivity(activity: CanvasAgentActivityState | null): void {
+  useCanvasBridgeStore.getState().setAgentActivity(activity);
 }
 
 export function resetCanvasBridge(): void {

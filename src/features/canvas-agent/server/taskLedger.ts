@@ -28,6 +28,7 @@ export type TaskTodo = {
 export type TaskState = {
   id: string;
   conversationId: string;
+  canvasId?: string;
   title: string;
   goal: string;
   skill: string;
@@ -48,7 +49,7 @@ export type TaskState = {
   };
   current: TaskStep;
   facts: Record<string, unknown>;
-  artifacts: Partial<Record<TaskArtifactKind, { path: string; chars: number; updatedAt: number }>>;
+  artifacts: Partial<Record<TaskArtifactKind, { path: string; chars: number; updatedAt: number; version?: number; shared?: boolean }>>;
   cursor?: {
     lastLine: string;
     registered: number;
@@ -56,6 +57,40 @@ export type TaskState = {
     at: number;
   };
 };
+
+export type WorkspaceFileVersionEntry = {
+  version: number;
+  updatedAt: number;
+  updatedByConversationId?: string;
+};
+
+export type WriteArtifactOptions = {
+  canvasId?: string;
+  expectedVersion?: number;
+};
+
+export type WriteArtifactResult =
+  | {
+      ok: true;
+      conflict?: false;
+      state: TaskState;
+      chars: number;
+      version: number;
+      shared: boolean;
+    }
+  | {
+      ok: false;
+      conflict: true;
+      state: TaskState;
+      chars: number;
+      version: number;
+      currentVersion: number;
+      expectedVersion: number;
+      updatedAt: number;
+      updatedByConversationId?: string;
+      shared: boolean;
+      error: string;
+    };
 
 export const TASK_STEPS: Array<{ step: TaskStep; label: string }> = [
   { step: 'draft', label: '定稿' },
@@ -81,18 +116,104 @@ function tasksRoot(): string {
   return configured || path.join(process.cwd(), 'data', 'agent-tasks');
 }
 
+function workspaceRoot(): string {
+  const configuredWorkspace = String(process.env.CANVAS_AGENT_WORKSPACE_DIR || '').trim();
+  if (configuredWorkspace) return configuredWorkspace;
+  const configuredTaskDir = String(process.env.CANVAS_AGENT_TASK_DIR || '').trim();
+  if (configuredTaskDir) return path.join(configuredTaskDir, '_workspaces');
+  return path.join(process.cwd(), 'data', 'agent-workspace');
+}
+
 function safeConversationId(value: string): string {
   const id = String(value || '').trim();
   if (!/^[a-zA-Z0-9_-]{6,80}$/.test(id)) throw new Error('会话 id 不合法');
   return id;
 }
 
+function safeCanvasId(value: unknown): string {
+  const id = String(value || '').trim();
+  return /^[a-zA-Z0-9_-]{3,120}$/.test(id) ? id : '';
+}
+
 function taskDir(conversationId: string): string {
   return path.join(tasksRoot(), safeConversationId(conversationId));
 }
 
+function workspaceDir(canvasId: string): string {
+  const safeCid = safeCanvasId(canvasId);
+  if (!safeCid) throw new Error('画布 id 不合法');
+  return path.join(workspaceRoot(), safeCid);
+}
+
 function statePath(conversationId: string): string {
   return path.join(taskDir(conversationId), 'task-state.json');
+}
+
+const VERSIONS_FILENAME = '.versions.json';
+
+function readVersionsMap(dir: string): Record<string, WorkspaceFileVersionEntry> {
+  const file = path.join(dir, VERSIONS_FILENAME);
+  if (!existsSync(file)) return {};
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, Partial<WorkspaceFileVersionEntry>>;
+    if (!raw || typeof raw !== 'object') return {};
+    const out: Record<string, WorkspaceFileVersionEntry> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (!v || typeof v !== 'object') continue;
+      out[k] = {
+        version: Math.max(0, Math.floor(Number(v.version) || 0)),
+        updatedAt: Number(v.updatedAt) || 0,
+        ...(v.updatedByConversationId ? { updatedByConversationId: String(v.updatedByConversationId) } : {}),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function getFileVersionEntry(dir: string, relName: string): WorkspaceFileVersionEntry {
+  const versions = readVersionsMap(dir);
+  const existing = versions[relName];
+  if (existing && existing.version > 0) return existing;
+  const abs = path.join(dir, relName);
+  if (existsSync(abs)) {
+    try {
+      return { version: 1, updatedAt: statSync(abs).mtimeMs };
+    } catch {
+      return { version: 1, updatedAt: Date.now() };
+    }
+  }
+  return { version: 0, updatedAt: 0 };
+}
+
+function writeFileVersionEntry(dir: string, relName: string, entry: WorkspaceFileVersionEntry): void {
+  const versions = readVersionsMap(dir);
+  versions[relName] = entry;
+  atomicWrite(path.join(dir, VERSIONS_FILENAME), JSON.stringify(versions, null, 2));
+}
+
+function resolveArtifactLocation(
+  conversationId: string,
+  relName: string,
+  canvasIdInput?: string,
+): { dir: string; file: string; shared: boolean; canvasId: string } {
+  const cid = safeCanvasId(canvasIdInput || readTaskState(conversationId)?.canvasId || '');
+  if (cid) {
+    const sharedDir = workspaceDir(cid);
+    const sharedFile = path.join(sharedDir, relName);
+    if (existsSync(sharedFile)) {
+      return { dir: sharedDir, file: sharedFile, shared: true, canvasId: cid };
+    }
+    const legacyDir = taskDir(conversationId);
+    const legacyFile = path.join(legacyDir, relName);
+    if (existsSync(legacyFile)) {
+      return { dir: legacyDir, file: legacyFile, shared: false, canvasId: cid };
+    }
+    return { dir: sharedDir, file: sharedFile, shared: true, canvasId: cid };
+  }
+  const legacyDir = taskDir(conversationId);
+  return { dir: legacyDir, file: path.join(legacyDir, relName), shared: false, canvasId: '' };
 }
 
 function atomicWrite(filePath: string, content: string): void {
@@ -193,15 +314,24 @@ export function restoreTaskStateFromBackup(conversationId: string): TaskState {
 
 export function ensureTask(
   conversationId: string,
-  input: { title?: string; goal?: string; skill?: string; preparing?: boolean },
+  input: { title?: string; goal?: string; skill?: string; preparing?: boolean; canvasId?: string },
 ): TaskState {
   const existing = readTaskState(conversationId);
-  if (existing) return existing;
+  const safeCid = safeCanvasId(input.canvasId);
+  if (existing) {
+    if (safeCid && !existing.canvasId) {
+      existing.canvasId = safeCid;
+      existing.updatedAt = Date.now();
+      atomicWrite(statePath(conversationId), JSON.stringify(existing, null, 2));
+    }
+    return existing;
+  }
   const id = `task-${Date.now().toString(36)}`;
   const now = Date.now();
   const state: TaskState = {
     id,
     conversationId: safeConversationId(conversationId),
+    ...(safeCid ? { canvasId: safeCid } : {}),
     title: String(input.title || '制作任务').trim().slice(0, 80) || '制作任务',
     goal: String(input.goal || '').trim().slice(0, 2000),
     skill: String(input.skill || '').trim().slice(0, 80),
@@ -237,45 +367,98 @@ export function writeTaskArtifact(
   conversationId: string,
   kind: TaskArtifactKind,
   content: string,
-  append = false,
-): { state: TaskState; chars: number } {
+  appendOrOptions: boolean | WriteArtifactOptions = false,
+  maybeOptions?: WriteArtifactOptions,
+): WriteArtifactResult {
   if (!ARTIFACT_FILES[kind]) throw new Error('未知的产物类型');
-  const state = ensureTask(conversationId, {});
-  const file = path.join(taskDir(conversationId), ARTIFACT_FILES[kind]);
-  const nextText = append && existsSync(file)
-    ? `${readFileSync(file, 'utf8')}\n${String(content || '')}`
+  const append = typeof appendOrOptions === 'boolean' ? appendOrOptions : false;
+  const options = typeof appendOrOptions === 'object' && appendOrOptions !== null
+    ? appendOrOptions
+    : maybeOptions;
+  const resolvedCid = safeCanvasId(options?.canvasId);
+  const state = ensureTask(conversationId, resolvedCid ? { canvasId: resolvedCid } : {});
+  const targetCid = safeCanvasId(resolvedCid || state.canvasId || '');
+  const shared = Boolean(targetCid);
+  const relName = ARTIFACT_FILES[kind];
+  const targetDir = shared ? workspaceDir(targetCid) : taskDir(conversationId);
+  const targetFile = path.join(targetDir, relName);
+  const legacyFile = path.join(taskDir(conversationId), relName);
+
+  const currentEntry = getFileVersionEntry(targetDir, relName);
+  const hasExpectedVersion = options?.expectedVersion !== undefined
+    && options?.expectedVersion !== null
+    && Number.isFinite(Number(options.expectedVersion));
+  const expectedVersion = hasExpectedVersion ? Number(options!.expectedVersion) : undefined;
+  if (expectedVersion !== undefined && expectedVersion !== currentEntry.version) {
+    return {
+      ok: false,
+      conflict: true,
+      state,
+      chars: 0,
+      version: currentEntry.version,
+      currentVersion: currentEntry.version,
+      expectedVersion,
+      updatedAt: currentEntry.updatedAt,
+      ...(currentEntry.updatedByConversationId
+        ? { updatedByConversationId: currentEntry.updatedByConversationId }
+        : {}),
+      shared,
+      error: `写入 ${relName} 冲突：期望版本 v${expectedVersion}，当前版本为 v${currentEntry.version}。文件已被另一会话更新，请先重读后再写入。`,
+    };
+  }
+
+  let existingContent = '';
+  if (append) {
+    if (existsSync(targetFile)) {
+      existingContent = readFileSync(targetFile, 'utf8');
+    } else if (shared && existsSync(legacyFile)) {
+      existingContent = readFileSync(legacyFile, 'utf8');
+    }
+  }
+  const nextText = append && existingContent
+    ? `${existingContent}\n${String(content || '')}`
     : String(content || '');
   if (nextText.length > ARTIFACT_MAX_CHARS) {
     throw new Error(
-      `写入 ${ARTIFACT_FILES[kind]} 失败：当前 ${nextText.length} 字，超过 ${ARTIFACT_MAX_CHARS} 字上限。请分段写，不要静默截断。`,
+      `写入 ${relName} 失败：当前 ${nextText.length} 字，超过 ${ARTIFACT_MAX_CHARS} 字上限。请分段写，不要静默截断。`,
     );
   }
   const clipped = nextText;
-  atomicWrite(file, clipped);
+  const now = Date.now();
+  const nextVersion = currentEntry.version + 1;
+  atomicWrite(targetFile, clipped);
+  writeFileVersionEntry(targetDir, relName, {
+    version: nextVersion,
+    updatedAt: now,
+    updatedByConversationId: safeConversationId(conversationId),
+  });
   state.artifacts[kind] = {
-    path: ARTIFACT_FILES[kind],
+    path: relName,
     chars: clipped.length,
-    updatedAt: Date.now(),
+    updatedAt: now,
+    version: nextVersion,
+    shared,
   };
   applyNextActionForCurrent(state);
-  state.updatedAt = Date.now();
+  state.updatedAt = now;
   atomicWrite(statePath(conversationId), JSON.stringify(state, null, 2));
   atomicWrite(path.join(taskDir(conversationId), 'task.md'), renderTaskMarkdown(state));
-  return { state, chars: clipped.length };
+  return { ok: true, state, chars: clipped.length, version: nextVersion, shared };
 }
 
 export function readTaskArtifact(
   conversationId: string,
   kind: TaskArtifactKind,
+  canvasId?: string,
 ): string {
-  const state = readTaskState(conversationId);
-  if (!state) return '';
-  const file = path.join(taskDir(conversationId), ARTIFACT_FILES[kind]);
-  if (!existsSync(file)) return '';
+  const relName = ARTIFACT_FILES[kind];
+  if (!relName) return '';
+  const loc = resolveArtifactLocation(conversationId, relName, canvasId);
+  if (!existsSync(loc.file)) return '';
   try {
-    return readFileSync(file, 'utf8');
+    return readFileSync(loc.file, 'utf8');
   } catch (error) {
-    throw new Error(`读取 ${ARTIFACT_FILES[kind]} 失败：${file} 无法读取（${error instanceof Error ? error.message : String(error)}）。`);
+    throw new Error(`读取 ${relName} 失败：${loc.file} 无法读取（${error instanceof Error ? error.message : String(error)}）。`);
   }
 }
 
@@ -286,11 +469,12 @@ export type TaskArtifactFile = {
   updatedAt: number;
   size: number;
   content: string;
+  version: number;
+  shared: boolean;
+  updatedByConversationId?: string;
 };
 
-export function listTaskArtifacts(conversationId: string): TaskArtifactFile[] {
-  const dir = taskDir(conversationId);
-  if (!existsSync(dir)) return [];
+export function listTaskArtifacts(conversationId: string, canvasId?: string): TaskArtifactFile[] {
   const labels: Record<string, string> = {
     'draft.md': '创作稿',
     'anchors.md': '锚点集',
@@ -299,27 +483,48 @@ export function listTaskArtifacts(conversationId: string): TaskArtifactFile[] {
     'task.md': '任务总览',
   };
   const files: TaskArtifactFile[] = [];
-  const walk = (current: string, relative: string) => {
-    for (const entry of readdirSync(current, { withFileTypes: true })) {
-      const rel = relative ? `${relative}/${entry.name}` : entry.name;
-      const abs = path.join(current, entry.name);
-      if (entry.isDirectory()) {
-        walk(abs, rel);
-        continue;
+  const seenPaths = new Set<string>();
+  const resolvedCid = safeCanvasId(canvasId || readTaskState(conversationId)?.canvasId || '');
+
+  const collectFromDir = (dir: string, shared: boolean, onlyTaskMd = false) => {
+    if (!existsSync(dir)) return;
+    const versions = readVersionsMap(dir);
+    const walk = (current: string, relative: string) => {
+      for (const entry of readdirSync(current, { withFileTypes: true })) {
+        const rel = relative ? `${relative}/${entry.name}` : entry.name;
+        const abs = path.join(current, entry.name);
+        if (entry.isDirectory()) {
+          walk(abs, rel);
+          continue;
+        }
+        if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue;
+        if (onlyTaskMd && rel !== 'task.md') continue;
+        if (!onlyTaskMd && seenPaths.has(rel)) continue;
+        seenPaths.add(rel);
+        const stat = statSync(abs);
+        const verInfo = versions[rel];
+        files.push({
+          path: rel,
+          name: entry.name,
+          label: labels[rel] || rel,
+          updatedAt: verInfo?.updatedAt || stat.mtimeMs,
+          size: stat.size,
+          content: readFileSync(abs, 'utf8'),
+          version: verInfo?.version && verInfo.version > 0 ? verInfo.version : 1,
+          shared: rel === 'task.md' ? false : shared,
+          ...(verInfo?.updatedByConversationId
+            ? { updatedByConversationId: verInfo.updatedByConversationId }
+            : {}),
+        });
       }
-      if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue;
-      const stat = statSync(abs);
-      files.push({
-        path: rel,
-        name: entry.name,
-        label: labels[rel] || rel,
-        updatedAt: stat.mtimeMs,
-        size: stat.size,
-        content: readFileSync(abs, 'utf8'),
-      });
-    }
+    };
+    walk(dir, '');
   };
-  walk(dir, '');
+
+  if (resolvedCid) {
+    collectFromDir(workspaceDir(resolvedCid), true, false);
+  }
+  collectFromDir(taskDir(conversationId), false, false);
   return files.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
@@ -334,6 +539,8 @@ export type TaskArtifactSlice = {
   truncated: boolean;
   hasMore: boolean;
   nextOffset: number;
+  version: number;
+  shared: boolean;
 };
 
 /** 通用读回：模型主动读账本产物，支持偏移+长度分段。失败时报字段、合法值、怎么改。 */
@@ -342,22 +549,25 @@ export function readTaskArtifactSlice(
   kindInput: string,
   offsetInput: unknown = 0,
   limitInput: unknown = 6000,
+  canvasId?: string,
 ): TaskArtifactSlice {
   const kind = String(kindInput || '').trim() as TaskArtifactKind;
-  if (!ARTIFACT_FILES[kind]) {
+  const relName = ARTIFACT_FILES[kind];
+  if (!relName) {
     throw new Error(
       `read_task_artifact 的 kind 不合法：${kind || '（空）'}。合法值：draft、index、anchors、storyboard。请改成其中之一。`,
     );
   }
   const state = readTaskState(conversationId);
-  if (!state) {
+  const loc = resolveArtifactLocation(conversationId, relName, canvasId || state?.canvasId);
+  if (!state && !existsSync(loc.file)) {
     throw new Error('当前会话还没有账本。先调用 start_production_task 建账本，再读产物。');
   }
-  const file = path.join(taskDir(conversationId), ARTIFACT_FILES[kind]);
-  if (!existsSync(file)) {
-    throw new Error(`还没有 ${ARTIFACT_FILES[kind]}。先用 write_task_artifact 写 ${kind}，再读。`);
+  if (!existsSync(loc.file)) {
+    throw new Error(`还没有 ${relName}。先用 write_task_artifact 写 ${kind}，再读。`);
   }
-  const raw = readFileSync(file, 'utf8');
+  const verEntry = getFileVersionEntry(loc.dir, relName);
+  const raw = readFileSync(loc.file, 'utf8');
   const offset = Number(offsetInput ?? 0);
   if (!Number.isInteger(offset) || offset < 0) {
     throw new Error(`read_task_artifact 的 offset 必须是 >=0 的整数（收到 ${String(offsetInput)}）。从 0 开始按字符计。`);
@@ -379,6 +589,8 @@ export function readTaskArtifactSlice(
     truncated: nextOffset < raw.length,
     hasMore: nextOffset < raw.length,
     nextOffset,
+    version: verEntry.version > 0 ? verEntry.version : 1,
+    shared: loc.shared,
   };
 }
 
@@ -428,8 +640,10 @@ export function setTaskNextAction(
 export function completeTaskStep(
   conversationId: string,
   step: TaskStep,
+  canvasId?: string,
 ): TaskState {
-  const state = ensureTask(conversationId, {});
+  const resolvedCid = safeCanvasId(canvasId);
+  const state = ensureTask(conversationId, resolvedCid ? { canvasId: resolvedCid } : {});
   const target = state.todos.find((item) => item.step === step);
   if (!target) throw new Error('未知的步骤');
   // 推进的前置条件是「该步的产物文件已写入」。
@@ -445,7 +659,7 @@ export function completeTaskStep(
   };
   const artifactKind = required[step];
   if (artifactKind) {
-    const text = readTaskArtifact(conversationId, artifactKind);
+    const text = readTaskArtifact(conversationId, artifactKind, resolvedCid || state.canvasId);
     if (!text.trim()) {
       const file = ARTIFACT_FILES[artifactKind];
       throw new Error(`不能完成「${target.label}」：${file} 还没写入或为空。先 write_task_artifact 写 ${artifactKind}，再 complete_task_step('${step}')。`);
@@ -520,9 +734,9 @@ export function taskStatePrompt(state: TaskState | null): string {
   // 规划核对必须回读文件：把创作稿与分镜表原文附在提示里，不能凭记忆核对。
   const reviewCheck = state.current === 'review'
     ? checkStoryboardAgainstDraft(
-      readTaskArtifact(state.conversationId, 'draft'),
-      readTaskArtifact(state.conversationId, 'storyboard'),
-      readTaskArtifact(state.conversationId, 'index'),
+      readTaskArtifact(state.conversationId, 'draft', state.canvasId),
+      readTaskArtifact(state.conversationId, 'storyboard', state.canvasId),
+      readTaskArtifact(state.conversationId, 'index', state.canvasId),
       '',
       { requireCapacity: false },
     )
@@ -531,7 +745,7 @@ export function taskStatePrompt(state: TaskState | null): string {
     ? `\n- 核对器：${reviewCheck.ok ? '通过' : '未通过'}（${reviewCheck.reason}；${reviewCheck.detail}）`
     : '';
   const reviewFiles = state.current === 'review'
-    ? `\n\n[review_files]\n<draft>\n${readTaskArtifact(state.conversationId, 'draft').slice(0, 20_000)}\n</draft>\n<storyboard>\n${readTaskArtifact(state.conversationId, 'storyboard').slice(0, 20_000)}\n</storyboard>\n逐字核对：分镜的原文片段拼起来是否等于创作稿全文；再核对总时长与反碎化。结论写进 index.md 的「规划核对」分节，再 complete_task_step('review')。`
+    ? `\n\n[review_files]\n<draft>\n${readTaskArtifact(state.conversationId, 'draft', state.canvasId).slice(0, 20_000)}\n</draft>\n<storyboard>\n${readTaskArtifact(state.conversationId, 'storyboard', state.canvasId).slice(0, 20_000)}\n</storyboard>\n逐字核对：分镜的原文片段拼起来是否等于创作稿全文；再核对总时长与反碎化。结论写进 index.md 的「规划核对」分节，再 complete_task_step('review')。`
     : '';
   const position = state.preparing
     ? '准备阶段（尚未进入定稿；先确认参数，不要预设下一步）'
