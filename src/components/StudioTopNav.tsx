@@ -1,10 +1,13 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
   ArrowLeft,
   Check,
   ChevronDown,
+  ChevronRight,
+  Folder,
+  FolderOpen,
   Home,
   Image as ImageIcon,
   Images,
@@ -59,8 +62,22 @@ type CanvasListItem = {
   title: string;
   kind?: string;
   preview_url?: string;
+  collection_id?: string;
   created_at?: number;
   updated_at?: number;
+};
+
+type CanvasCollectionItem = {
+  id: string;
+  name: string;
+  canvas_ids: string[];
+  created_at?: number;
+  updated_at?: number;
+};
+
+type CanvasSwitcherData = {
+  canvases: CanvasListItem[];
+  collections: CanvasCollectionItem[];
 };
 
 function formatCanvasParenDate(value?: number) {
@@ -74,9 +91,9 @@ function formatCanvasParenDate(value?: number) {
 }
 
 /** 顶栏切换列表缓存：打开时先出缓存，后台静默刷新 */
-let canvasSwitcherCache: CanvasListItem[] = [];
+let canvasSwitcherCache: CanvasSwitcherData = { canvases: [], collections: [] };
 let canvasSwitcherCacheAt = 0;
-let canvasSwitcherInflight: Promise<CanvasListItem[]> | null = null;
+let canvasSwitcherInflight: Promise<CanvasSwitcherData> | null = null;
 const CANVAS_SWITCHER_TTL_MS = 20_000;
 
 function normalizeCanvasList(rows: unknown[]): CanvasListItem[] {
@@ -90,27 +107,71 @@ function normalizeCanvasList(rows: unknown[]): CanvasListItem[] {
       title: String(item.title || 'Untitled'),
       kind: item.kind,
       preview_url: item.preview_url ? String(item.preview_url) : undefined,
+      collection_id: item.collection_id ? String(item.collection_id).trim() || undefined : undefined,
       created_at: Number(item.created_at || 0) || undefined,
       updated_at: Number(item.updated_at || 0) || undefined,
     }));
 }
 
-async function fetchCanvasSwitcherList(force = false): Promise<CanvasListItem[]> {
+function normalizeCollectionList(rows: unknown[]): CanvasCollectionItem[] {
+  const out: CanvasCollectionItem[] = [];
+  const seenColIds = new Set<string>();
+  for (const raw of rows) {
+    const item = raw as Partial<CanvasCollectionItem> | null;
+    const id = String(item?.id || '').trim();
+    if (!id || seenColIds.has(id)) continue;
+    seenColIds.add(id);
+    const canvasIds: string[] = [];
+    const seenCanvasIds = new Set<string>();
+    if (Array.isArray(item?.canvas_ids)) {
+      for (const cidRaw of item.canvas_ids) {
+        const cid = String(cidRaw || '').trim();
+        if (cid && !seenCanvasIds.has(cid)) {
+          seenCanvasIds.add(cid);
+          canvasIds.push(cid);
+        }
+      }
+    }
+    out.push({
+      id,
+      name: String(item?.name || '').trim() || '未命名合集',
+      canvas_ids: canvasIds,
+      created_at: Number(item?.created_at || 0) || undefined,
+      updated_at: Number(item?.updated_at || 0) || undefined,
+    });
+  }
+  return out;
+}
+
+async function fetchCanvasSwitcherList(force = false): Promise<CanvasSwitcherData> {
   const now = Date.now();
   if (
     !force
-    && canvasSwitcherCache.length
+    && canvasSwitcherCache.canvases.length > 0
     && now - canvasSwitcherCacheAt < CANVAS_SWITCHER_TTL_MS
   ) {
     return canvasSwitcherCache;
   }
   if (canvasSwitcherInflight) return canvasSwitcherInflight;
   canvasSwitcherInflight = (async () => {
-    const res = await fetch('/api/canvases', { credentials: 'same-origin' });
-    if (!res.ok) throw new Error('load failed');
-    const data = await res.json();
-    const rows = Array.isArray(data?.canvases) ? data.canvases : [];
-    canvasSwitcherCache = normalizeCanvasList(rows);
+    const [canvasesData, collectionsData] = await Promise.all([
+      fetch('/api/canvases', { credentials: 'same-origin' }).then(async res => {
+        if (!res.ok) throw new Error('load failed');
+        const data = await res.json();
+        return Array.isArray(data?.canvases) ? data.canvases : [];
+      }),
+      fetch('/api/canvas-collections', { credentials: 'same-origin' })
+        .then(async res => {
+          if (!res.ok) return [];
+          const data = await res.json();
+          return Array.isArray(data?.collections) ? data.collections : [];
+        })
+        .catch(() => []),
+    ]);
+    canvasSwitcherCache = {
+      canvases: normalizeCanvasList(canvasesData),
+      collections: normalizeCollectionList(collectionsData),
+    };
     canvasSwitcherCacheAt = Date.now();
     return canvasSwitcherCache;
   })().finally(() => {
@@ -216,7 +277,9 @@ function CanvasHeaderCluster({
   } | null>(null);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
-  const [canvasList, setCanvasList] = useState<CanvasListItem[]>(() => canvasSwitcherCache);
+  const [canvasList, setCanvasList] = useState<CanvasListItem[]>(() => canvasSwitcherCache.canvases);
+  const [collectionList, setCollectionList] = useState<CanvasCollectionItem[]>(() => canvasSwitcherCache.collections);
+  const [expandedCollections, setExpandedCollections] = useState<Record<string, boolean>>({});
   const [listLoading, setListLoading] = useState(false);
   const [listQuery, setListQuery] = useState('');
   const [switchBusy, setSwitchBusy] = useState(false);
@@ -229,6 +292,7 @@ function CanvasHeaderCluster({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const renameBusyRef = useRef(false);
+  const autoExpandedKeyRef = useRef('');
 
   const syncMeta = useCallback(() => {
     const editorOpenNow = readCanvasEditorOpen();
@@ -313,15 +377,22 @@ function CanvasHeaderCluster({
 
   const loadCanvasList = useCallback(async (opts?: { force?: boolean; silent?: boolean }) => {
     const force = Boolean(opts?.force);
-    const hasCache = canvasSwitcherCache.length > 0;
-    if (hasCache) setCanvasList(canvasSwitcherCache);
+    const hasCache = canvasSwitcherCache.canvases.length > 0;
+    if (hasCache) {
+      setCanvasList(canvasSwitcherCache.canvases);
+      setCollectionList(canvasSwitcherCache.collections);
+    }
     // 有缓存时不闪「加载中」，后台刷新即可
     if (!opts?.silent && !hasCache) setListLoading(true);
     try {
-      const rows = await fetchCanvasSwitcherList(force);
-      setCanvasList(rows);
+      const data = await fetchCanvasSwitcherList(force);
+      setCanvasList(data.canvases);
+      setCollectionList(data.collections);
     } catch {
-      if (!hasCache) setCanvasList([]);
+      if (!hasCache) {
+        setCanvasList([]);
+        setCollectionList([]);
+      }
     } finally {
       setListLoading(false);
     }
@@ -330,13 +401,18 @@ function CanvasHeaderCluster({
   useEffect(() => {
     if (!switcherOpen) return;
     // 有模块缓存则静默刷新，避免「加载中」闪一下
-    void loadCanvasList({ silent: canvasSwitcherCache.length > 0 });
+    void loadCanvasList({ silent: canvasSwitcherCache.canvases.length > 0 });
   }, [switcherOpen, loadCanvasList]);
 
   const prefetchCanvasList = useCallback(() => {
     if (canvasSwitcherInflight) return;
-    if (canvasSwitcherCache.length && Date.now() - canvasSwitcherCacheAt < CANVAS_SWITCHER_TTL_MS) return;
-    void fetchCanvasSwitcherList(false).then(rows => setCanvasList(rows)).catch(() => {});
+    if (canvasSwitcherCache.canvases.length && Date.now() - canvasSwitcherCacheAt < CANVAS_SWITCHER_TTL_MS) return;
+    void fetchCanvasSwitcherList(false)
+      .then(data => {
+        setCanvasList(data.canvases);
+        setCollectionList(data.collections);
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -463,13 +539,129 @@ function CanvasHeaderCluster({
     startRename();
   }, [startRename]);
 
+  const { groupedCollections, ungroupedCanvases } = useMemo(() => {
+    const canvasById = new Map(canvasList.map(c => [c.id, c]));
+    const assignedIds = new Set<string>();
+    const groupMap = new Map<string, { collection: CanvasCollectionItem; items: CanvasListItem[] }>();
+    const groups: Array<{ collection: CanvasCollectionItem; items: CanvasListItem[] }> = [];
+
+    for (const col of collectionList) {
+      const items: CanvasListItem[] = [];
+      for (const cid of col.canvas_ids) {
+        if (assignedIds.has(cid)) continue;
+        const matched = canvasById.get(cid);
+        if (matched) {
+          assignedIds.add(cid);
+          items.push(matched);
+        }
+      }
+      const entry = { collection: col, items };
+      groupMap.set(col.id, entry);
+      groups.push(entry);
+    }
+
+    // 兜底：若画布记录本身携带 collection_id 但尚未出现在合集的 canvas_ids 中
+    for (const item of canvasList) {
+      if (assignedIds.has(item.id) || !item.collection_id) continue;
+      const targetGroup = groupMap.get(item.collection_id);
+      if (targetGroup) {
+        assignedIds.add(item.id);
+        targetGroup.items.push(item);
+      }
+    }
+
+    const ungrouped = canvasList.filter(item => !assignedIds.has(item.id));
+    return { groupedCollections: groups, ungroupedCanvases: ungrouped };
+  }, [canvasList, collectionList]);
+
+  useEffect(() => {
+    if (!switcherOpen) {
+      autoExpandedKeyRef.current = '';
+      return;
+    }
+    const currentId = meta?.canvasId;
+    if (!currentId) return;
+    const activeGroup = groupedCollections.find(group =>
+      group.items.some(item => item.id === currentId),
+    );
+    if (!activeGroup) return;
+    const key = `${currentId}:${activeGroup.collection.id}`;
+    if (autoExpandedKeyRef.current === key) return;
+    autoExpandedKeyRef.current = key;
+    setExpandedCollections(prev => (
+      prev[activeGroup.collection.id]
+        ? prev
+        : { ...prev, [activeGroup.collection.id]: true }
+    ));
+  }, [switcherOpen, meta?.canvasId, groupedCollections]);
+
+  const toggleCollection = useCallback((id: string) => {
+    setExpandedCollections(prev => ({ ...prev, [id]: !prev[id] }));
+  }, []);
+
   const items = CANVAS_BRAND_MENU.filter(item => item.id === 'home' || editorOpen);
   const q = listQuery.trim().toLowerCase();
-  const filteredList = q
-    ? canvasList.filter(item => item.title.toLowerCase().includes(q))
-    : canvasList;
+  const visibleGroups = useMemo(() => {
+    if (!q) return groupedCollections;
+    return groupedCollections
+      .map(group => {
+        if (group.collection.name.toLowerCase().includes(q)) {
+          return group;
+        }
+        const matchedItems = group.items.filter(item => item.title.toLowerCase().includes(q));
+        if (matchedItems.length === 0) return null;
+        return { collection: group.collection, items: matchedItems };
+      })
+      .filter((g): g is { collection: CanvasCollectionItem; items: CanvasListItem[] } => Boolean(g));
+  }, [groupedCollections, q]);
+  const visibleUngrouped = useMemo(
+    () => (q ? ungroupedCanvases.filter(item => item.title.toLowerCase().includes(q)) : ungroupedCanvases),
+    [ungroupedCanvases, q],
+  );
+  const hasAnyVisible = visibleGroups.length > 0 || visibleUngrouped.length > 0;
   const statusKind = meta?.statusKind || '';
   const statusTitle = meta?.status || '';
+
+  const renderCanvasOption = (item: CanvasListItem, nested = false) => {
+    const active = item.id === meta?.canvasId;
+    const paren = formatCanvasParenDate(item.created_at || item.updated_at);
+    const preview = String(item.preview_url || '').trim();
+    return (
+      <button
+        key={item.id}
+        type="button"
+        role="option"
+        aria-selected={active}
+        className={cn(
+          'studio-canvas-switcher-item',
+          nested && 'is-nested',
+          active && 'is-active',
+        )}
+        disabled={switchBusy}
+        onClick={e => {
+          e.stopPropagation();
+          void openCanvasById(item.id);
+        }}
+      >
+        <span className={cn('studio-canvas-switcher-thumb', !preview && 'is-icon')}>
+          {preview ? (
+            <img src={preview} alt="" loading="lazy" decoding="async" draggable={false} />
+          ) : (
+            <ImageIcon strokeWidth={1.6} aria-hidden />
+          )}
+        </span>
+        <span className="studio-canvas-switcher-name">
+          <span className="studio-canvas-switcher-title">{item.title}</span>
+          {paren ? <span className="studio-canvas-switcher-date">{paren}</span> : null}
+        </span>
+        {active ? (
+          <Check className="studio-canvas-switcher-check" strokeWidth={2.5} aria-hidden />
+        ) : (
+          <span className="studio-canvas-switcher-check-spacer" aria-hidden />
+        )}
+      </button>
+    );
+  };
 
   return (
     <div
@@ -621,47 +813,61 @@ function CanvasHeaderCluster({
               />
             </div>
             <div className="studio-canvas-switcher-list">
-              {listLoading && filteredList.length === 0 ? (
+              {listLoading && !hasAnyVisible ? (
                 <div className="studio-canvas-switcher-empty">加载中…</div>
-              ) : filteredList.length === 0 ? (
+              ) : !hasAnyVisible ? (
                 <div className="studio-canvas-switcher-empty">没有匹配的画布</div>
               ) : (
-                filteredList.map(item => {
-                  const active = item.id === meta.canvasId;
-                  const paren = formatCanvasParenDate(item.created_at || item.updated_at);
-                  const preview = String(item.preview_url || '').trim();
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="option"
-                      aria-selected={active}
-                      className={cn('studio-canvas-switcher-item', active && 'is-active')}
-                      disabled={switchBusy}
-                      onClick={e => {
-                        e.stopPropagation();
-                        void openCanvasById(item.id);
-                      }}
-                    >
-                      <span className={cn('studio-canvas-switcher-thumb', !preview && 'is-icon')}>
-                        {preview ? (
-                          <img src={preview} alt="" loading="lazy" decoding="async" draggable={false} />
-                        ) : (
-                          <ImageIcon strokeWidth={1.6} aria-hidden />
-                        )}
-                      </span>
-                      <span className="studio-canvas-switcher-name">
-                        <span className="studio-canvas-switcher-title">{item.title}</span>
-                        {paren ? <span className="studio-canvas-switcher-date">{paren}</span> : null}
-                      </span>
-                      {active ? (
-                        <Check className="studio-canvas-switcher-check" strokeWidth={2.5} aria-hidden />
-                      ) : (
-                        <span className="studio-canvas-switcher-check-spacer" aria-hidden />
-                      )}
-                    </button>
-                  );
-                })
+                <>
+                  {visibleGroups.map(group => {
+                    const colId = group.collection.id;
+                    const isExpanded = Boolean(q) || Boolean(expandedCollections[colId]);
+                    const isEmpty = group.items.length === 0;
+                    const hasActive = group.items.some(item => item.id === meta.canvasId);
+                    return (
+                      <div key={colId} className="studio-canvas-switcher-group" role="group" aria-label={group.collection.name}>
+                        <button
+                          type="button"
+                          className={cn(
+                            'studio-canvas-switcher-folder',
+                            isExpanded && 'is-expanded',
+                            isEmpty && 'is-empty',
+                            hasActive && 'has-active',
+                          )}
+                          aria-expanded={isExpanded}
+                          onClick={e => {
+                            e.stopPropagation();
+                            toggleCollection(colId);
+                          }}
+                        >
+                          <ChevronRight
+                            className={cn('studio-canvas-switcher-folder-chevron', isExpanded && 'is-open')}
+                            strokeWidth={2}
+                            aria-hidden
+                          />
+                          <span className="studio-canvas-switcher-folder-icon" aria-hidden>
+                            {isExpanded ? <FolderOpen strokeWidth={1.75} /> : <Folder strokeWidth={1.75} />}
+                          </span>
+                          <span className="studio-canvas-switcher-folder-name">{group.collection.name}</span>
+                          <span className="studio-canvas-switcher-folder-count">{group.items.length}</span>
+                        </button>
+                        {isExpanded ? (
+                          <div className="studio-canvas-switcher-children">
+                            {isEmpty ? (
+                              <div className="studio-canvas-switcher-folder-empty">暂无画布</div>
+                            ) : (
+                              group.items.map(item => renderCanvasOption(item, true))
+                            )}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                  {visibleGroups.length > 0 && visibleUngrouped.length > 0 ? (
+                    <div className="studio-canvas-switcher-divider" aria-hidden />
+                  ) : null}
+                  {visibleUngrouped.map(item => renderCanvasOption(item, false))}
+                </>
               )}
             </div>
             <div className="studio-canvas-switcher-foot">
