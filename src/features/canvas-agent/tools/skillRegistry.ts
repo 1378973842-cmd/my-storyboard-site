@@ -473,6 +473,21 @@ export const coreCanvasTools: AIToolDefinition[] = [
       ),
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'arrange_canvas_layout',
+      description:
+        'Automatically tidy and arrange canvas node positions (x/y only) without altering node contents, edges, or run status. Executes immediately without approval.',
+      parameters: objectSchema(
+        {
+          mode: { type: 'string', enum: ['auto', 'flow', 'grid'] },
+          nodeIds: { type: 'array', items: nodeRef },
+        },
+        [],
+      ),
+    },
+  },
 ];
 
 export const allCanvasAITools: AIToolDefinition[] = [

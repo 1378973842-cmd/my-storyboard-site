@@ -138,6 +138,14 @@ const CORE_CONTRACTS: ToolContract[] = [
     idempotent: false,
     resultStatus: 'direct_write_scheduled',
   },
+  {
+    name: 'arrange_canvas_layout',
+    scope: 'canvas',
+    mutatesCanvas: true,
+    requiresApproval: false,
+    idempotent: true,
+    resultStatus: 'direct_write_scheduled',
+  },
 ];
 
 const BY_NAME = new Map(CORE_CONTRACTS.map((item) => [item.name, item]));

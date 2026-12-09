@@ -3,6 +3,7 @@ export const REACT_BREAK_TOOL_NAMES = [
   'create_canvas_nodes',
   'connect_workflow_edges',
   'update_node_config',
+  'arrange_canvas_layout',
   'trigger_skill_execution',
   'ask_user',
   'extract_video_frames',

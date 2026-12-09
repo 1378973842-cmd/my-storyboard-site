@@ -42,7 +42,7 @@ import { toAnthropicRequest } from '../../services/anthropicMessagesAdapter';
 import { calculateMediaCost } from './core/mediaPricing';
 import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES } from './core/reactLoopTools';
 import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup } from './core/turnToolHistory';
-import { markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
+import { computeCanvasAutoLayout, estimateNodeSize, markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
 import { loadCustomAgentPlaybooks, safeSkillSlug, skillAssistant } from './core/skillAssistant';
 import { allCanvasAITools } from './tools/skillRegistry';
 import { runtimeInspectionTools, executeInspectionTool, extractNodeImageUrl, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
@@ -376,14 +376,14 @@ assert.equal(planList.ok, true);
 const tool = convertSkillToAITool(canvasSkillRegistry[0]);
 assert.equal(tool.type, 'function');
 assert.match(tool.function.name, /^run_/);
-assert.equal(coreCanvasTools.length, 13);
+assert.equal(coreCanvasTools.length, 14);
 const allRegisteredTools = [...new Set([
   ...allCanvasAITools.map((tool) => tool.function.name),
   ...runtimeInspectionTools.map((tool) => tool.function.name),
   ...postProductionTools.map((tool) => tool.function.name),
 ])];
-assert.equal(allRegisteredTools.length, 36);
-assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 36);
+assert.equal(allRegisteredTools.length, 37);
+assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
 assert.deepEqual(allRegisteredTools.filter((name) => !LIVE_DISPATCH_TOOL_NAMES.has(name)), []);
 assert.deepEqual(allRegisteredTools.filter((name) => classifyReactTool(name) === 'unclassified'), []);
 assert.equal(
@@ -391,7 +391,7 @@ assert.equal(
   0,
 );
 for (const name of [
-  'create_canvas_nodes', 'connect_workflow_edges', 'update_node_config',
+  'create_canvas_nodes', 'connect_workflow_edges', 'update_node_config', 'arrange_canvas_layout',
   'trigger_skill_execution', 'ask_user', 'extract_video_frames', 'composite_video',
   'run_mx_shell_prompt', 'run_story_animation',
 ]) {
@@ -3041,6 +3041,8 @@ assert.equal(memoryPromptPrefix([{ kind: 'fact', key: '', value: 'x' }]), '');
 
 assert.equal(toolContract('trigger_skill_execution')?.requiresApproval, true);
 assert.equal(toolContract('create_canvas_nodes')?.requiresApproval, false);
+assert.equal(toolContract('arrange_canvas_layout')?.mutatesCanvas, true);
+assert.equal(toolContract('arrange_canvas_layout')?.requiresApproval, false);
 assert.equal(toolContract('nope'), null);
 assert.equal(toolContract('run_foo', ['run_foo'])?.requiresApproval, true);
 assert.equal(toolResultContent('remember_project_fact').status, 'stored');
@@ -7494,6 +7496,7 @@ try {
     'connect_workflow_edges',
     'update_node_config',
     'update_node_params',
+    'arrange_canvas_layout',
     'import_library_asset_node',
     'save_asset',
     'remember_project_fact',
@@ -8162,6 +8165,153 @@ try {
   });
   assert.equal(pureChatExtraCalls, 0, '正常纯建议不得触发纠偏重试');
   assert.equal(pureChatRes.stopReason, 'none');
+}
+
+{
+  // computeCanvasAutoLayout 回归测试
+  const assertNoAabbOverlap = (
+    items: Array<Record<string, unknown>>,
+    updates: Array<{ id: string; x: number; y: number }>,
+    msg: string,
+  ) => {
+    const posMap = new Map(updates.map((u) => [u.id, u]));
+    const rects = items.map((n) => {
+      const id = String(n.id || '');
+      const u = posMap.get(id);
+      const sz = estimateNodeSize(n);
+      const w = Number(n.w) > 0 ? Math.max(Number(n.w), sz.w) : sz.w;
+      const h = Number(n.h) > 0 ? Math.max(Number(n.h), sz.h) : sz.h;
+      return { id, x: u ? u.x : Number(n.x || 0), y: u ? u.y : Number(n.y || 0), w, h };
+    });
+    for (let i = 0; i < rects.length; i += 1) {
+      for (let j = i + 1; j < rects.length; j += 1) {
+        const a = rects[i];
+        const b = rects[j];
+        const hit = a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+        assert.equal(hit, false, `${msg}: ${a.id} 与 ${b.id} 发生重叠`);
+      }
+    }
+    return posMap;
+  };
+
+  // 1) 有连线 DAG 分层且无 AABB 重叠（多分支汇合）
+  const dagNodes = [
+    { id: 'n-img', type: 'image', ratio: '16:9', x: 500, y: 400 },
+    { id: 'n-txt', type: 'prompt', ratio: '16:9', x: 900, y: 300 },
+    { id: 'n-gen', type: 'generator', ratio: '16:9', x: 100, y: 200 },
+    { id: 'n-vid', type: 'video', ratio: '16:9', x: 120, y: 220 },
+  ];
+  const dagEdges = [
+    { from: 'n-img', to: 'n-gen' },
+    { from: 'n-txt', to: 'n-gen' },
+    { from: 'n-gen', to: 'n-vid' },
+  ];
+  const dagRes = computeCanvasAutoLayout(dagNodes, dagEdges, { mode: 'auto' });
+  assert.equal(dagRes.arrangedCount, 4);
+  assert.equal(dagRes.componentsCount, 1);
+  const dagPos = assertNoAabbOverlap(dagNodes, dagRes.updates, 'DAG 布局');
+  assert.ok((dagPos.get('n-img')!.x) < (dagPos.get('n-gen')!.x), '上游图片应在生成器左侧');
+  assert.ok((dagPos.get('n-txt')!.x) < (dagPos.get('n-gen')!.x), '上游文本应在生成器左侧');
+  assert.ok((dagPos.get('n-gen')!.x) < (dagPos.get('n-vid')!.x), '生成器应在视频节点左侧');
+
+  // 2) 纯孤立节点（6 个）4 列网格排布且无 AABB 重叠
+  const gridNodes = Array.from({ length: 6 }, (_, i) => ({
+    id: `iso-${i}`,
+    type: 'image',
+    ratio: '16:9',
+    x: 200 + i * 10,
+    y: 200,
+  }));
+  const gridRes = computeCanvasAutoLayout(gridNodes, [], { mode: 'auto' });
+  assert.equal(gridRes.arrangedCount, 6);
+  const gridPos = assertNoAabbOverlap(gridNodes, gridRes.updates, '纯孤立 4 列网格');
+  const uniqueRows = new Set(gridRes.updates.map((u) => u.y));
+  const uniqueCols = new Set(gridRes.updates.map((u) => u.x));
+  assert.equal(uniqueRows.size, 2, '6 个节点 3 列网格应分 2 行');
+  assert.ok(uniqueCols.size <= 4, '网格列数不得超过 4 列');
+  assert.equal(gridPos.get('iso-0')!.x < gridPos.get('iso-1')!.x, true);
+
+  // 3) 混合画布（连线分量 + 孤立节点 + 废弃节点）零重叠且上下层次正确
+  const mixedNodes = [
+    { id: 'm-a', type: 'image', ratio: '16:9', x: 120, y: 120 },
+    { id: 'm-b', type: 'generator', ratio: '16:9', x: 140, y: 130 },
+    { id: 'm-iso1', type: 'image', ratio: '1:1', x: 160, y: 150 },
+    { id: 'm-iso2', type: 'image', ratio: '9:16', x: 180, y: 160 },
+    { id: 'm-old', type: 'generator', ratio: '16:9', deprecated: true, x: 120, y: 120 },
+  ];
+  const mixedRes = computeCanvasAutoLayout(mixedNodes, [{ from: 'm-a', to: 'm-b' }]);
+  assert.equal(mixedRes.arrangedCount, 5);
+  const mixedPos = assertNoAabbOverlap(mixedNodes, mixedRes.updates, '混合画布布局');
+  assert.ok(mixedPos.get('m-b')!.x > mixedPos.get('m-a')!.x, '连线分量应从左到右排列');
+  assert.ok(mixedPos.get('m-iso1')!.y > mixedPos.get('m-a')!.y + 496, '孤立网格应位于连线分量下方');
+  assert.ok(mixedPos.get('m-old')!.y > mixedPos.get('m-iso2')!.y, '废弃节点应位于最底部');
+
+  // 4) 指定 nodeIds 仅重排目标子集并保留其原左上角锚点，其余节点坐标不变；且 arrange_canvas_layout 工具只发 patch_node(x, y)
+  const subsetNodes: Array<Record<string, unknown>> = [
+    { id: 'keep-1', type: 'image', ratio: '16:9', title: '保留不动', prompt: 'keep prompt', runStatus: 'done', x: 50, y: 60 },
+    { id: 'sub-a', type: 'image', ratio: '16:9', title: '子集A', prompt: 'prompt A', runStatus: 'done', x: 1200, y: 800 },
+    { id: 'sub-b', type: 'generator', ratio: '16:9', title: '子集B', prompt: 'prompt B', runStatus: 'idle', x: 1210, y: 810 },
+  ];
+  const subsetEdges = [{ from: 'sub-a', to: 'sub-b' }];
+  const subRes = computeCanvasAutoLayout(subsetNodes, subsetEdges, { mode: 'flow', nodeIds: ['sub-a', 'sub-b'] });
+  assert.equal(subRes.arrangedCount, 2);
+  assert.equal(subRes.updates.some((u) => u.id === 'keep-1'), false, '未选中节点不得出现在 updates 中');
+  const subA = subRes.updates.find((u) => u.id === 'sub-a')!;
+  const subB = subRes.updates.find((u) => u.id === 'sub-b')!;
+  assert.equal(subA.x, 1200, '子集锚点应保持原最小 x');
+  assert.equal(subA.y, 800, '子集锚点应保持原最小 y');
+  assert.ok(subB.x > subA.x, '子集内部连线应从左到右展开');
+
+  const recordedOps: Array<Record<string, unknown>> = [];
+  const toolOutcome = await executeLiveTool(
+    {
+      id: 'call-arrange-1',
+      type: 'function',
+      function: {
+        name: 'arrange_canvas_layout',
+        arguments: JSON.stringify({ mode: 'flow', nodeIds: ['sub-a', 'sub-b'] }),
+      },
+    },
+    {
+      userId: 'u-check',
+      canvasId: 'c-check',
+      conversationId: 'conv-check',
+      requestedPlaybookId: '',
+      effectivePlaybookId: '',
+      runtimePlaybooks: [],
+      turnIdMap: {},
+      visionInputs: [],
+      liveCreatedNodeIds: [],
+      visionRoot: process.cwd(),
+      taskSummary: '',
+      memoryItems: [],
+      gateFacts: {},
+      readCanvasNodes: () => subsetNodes as never,
+      readCanvasDoc: () => ({ nodes: subsetNodes, connections: subsetEdges }),
+      patchCanvas: (ops) => {
+        for (const op of ops) recordedOps.push(op as unknown as Record<string, unknown>);
+        return { updated_at: 123456, nodes: subsetNodes, connections: subsetEdges };
+      },
+      notifyCanvasMutation: () => {},
+      notifyArtifactsUpdated: () => {},
+      notifyAnchorsHistory: () => {},
+      appendEffectedNodes: () => {},
+      resolveCleanNodePosition: () => ({ x: 0, y: 0 }),
+      assertAnchorNodesOnCanvas: () => '',
+      persistFacts: () => {},
+      normalizeArtifactKind: (v) => String(v || ''),
+      normalizeTaskStep: (v) => String(v || ''),
+    },
+  );
+  const parsedOutcome = JSON.parse(toolOutcome.content) as { ok?: boolean; movedCount?: number; arrangedCount?: number };
+  assert.equal(parsedOutcome.ok, true);
+  assert.equal(parsedOutcome.arrangedCount, 2);
+  assert.ok((parsedOutcome.movedCount || 0) >= 1);
+  assert.ok(recordedOps.length >= 1 && recordedOps.every((op) => op.op === 'patch_node'));
+  assert.equal(subsetNodes[0].x, 50, '未指定节点 keep-1 的 x 必须保持不变');
+  assert.equal(subsetNodes[0].y, 60, '未指定节点 keep-1 的 y 必须保持不变');
+  assert.equal(subsetNodes[1].prompt, 'prompt A', '整理工具不得修改节点 prompt');
+  assert.equal(subsetNodes[2].runStatus, 'idle', '整理工具不得修改节点 runStatus');
 }
 
 console.log('canvas-agent self-check: ok');

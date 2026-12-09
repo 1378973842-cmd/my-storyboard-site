@@ -7,7 +7,7 @@ import { extractVideoFrame, compositeVideos } from '../../../services/ffmpegMedi
 import { isHailuoH3Model } from '../../../services/runningHubHailuoVideo.js';
 import { isSparkVideo20Model } from '../../../services/runningHubSparkVideo.js';
 import { groundedSearch } from '../core/groundedSearch.js';
-import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
+import { computeCanvasAutoLayout, markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/assetImport.js';
 import type { CanvasNodeLike } from '../core/declaredNodes.js';
 import { IMMUTABLE_NODE_MEDIA_FIELDS, UPDATE_PARAM_KEYS, type AgentPlaybook } from '../tools/skillRegistry.js';
@@ -537,6 +537,52 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
   return { content: JSON.stringify({ ok: true, idMap: {}, createdNodes: [], updatedNodeIds: planned.map((item) => item.targetId) }) };
 }
 
+async function arrangeCanvasLayoutHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const { nodes, connections } = readCanvasDoc(ctx);
+  const rawMode = String(args.mode || 'auto');
+  const mode = rawMode === 'flow' || rawMode === 'grid' ? rawMode : 'auto';
+  const rawNodeIds = Array.isArray(args.nodeIds)
+    ? args.nodeIds.map((raw) => {
+        const key = String(raw || '').trim();
+        return ctx.turnIdMap[key] || key;
+      }).filter(Boolean)
+    : undefined;
+  const layout = computeCanvasAutoLayout(nodes, connections, {
+    mode,
+    ...(rawNodeIds?.length ? { nodeIds: rawNodeIds } : {}),
+  });
+  const nodeById = new Map(nodes.map((node) => [String(node.id || ''), node]));
+  const ops: CanvasPatchOp[] = [];
+  const updatedNodes: Array<Record<string, unknown>> = [];
+  for (const u of layout.updates) {
+    const target = nodeById.get(u.id);
+    if (!target) continue;
+    if (Number(target.x) === u.x && Number(target.y) === u.y) continue;
+    ops.push({
+      op: 'patch_node',
+      nodeId: u.id,
+      patch: { x: u.x, y: u.y },
+    });
+    target.x = u.x;
+    target.y = u.y;
+    updatedNodes.push(target);
+  }
+  if (ops.length > 0) {
+    const patched = ctx.patchCanvas(ops);
+    ctx.notifyCanvasMutation(updatedNodes, patched.connections, patched.updated_at);
+  }
+  return {
+    content: JSON.stringify({
+      ok: true,
+      mode: layout.mode,
+      arrangedCount: layout.arrangedCount,
+      movedCount: ops.length,
+      componentsCount: layout.componentsCount,
+      bounds: layout.bounds,
+    }),
+  };
+}
+
 async function extractVideoFramesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const { nodes, connections } = readCanvasDoc(ctx);
   const frame = await extractVideoFrame({
@@ -651,6 +697,7 @@ export const LIVE_INLINE_TOOL_HANDLERS: Record<string, Handler> = {
   connect_workflow_edges: { run: connectWorkflowEdgesHandler },
   update_node_config: { run: updateNodeParamsHandler },
   update_node_params: { run: updateNodeParamsHandler },
+  arrange_canvas_layout: { run: arrangeCanvasLayoutHandler },
   extract_video_frames: { run: extractVideoFramesHandler },
   composite_video: { run: compositeVideoHandler },
 };

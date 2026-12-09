@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Check, LayoutTemplate, MapPinned, Maximize2, X } from 'lucide-react';
+import { Check, LayoutGrid, LayoutTemplate, MapPinned, Maximize2, X } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import {
   fitCanvasViewportAll,
@@ -8,6 +8,7 @@ import {
   getCanvasThemeMode,
   isCanvasMinimapVisible,
   isInfiniteCanvasEditorOpen,
+  organizeAllCanvasNodes,
   resetCanvasViewportZoom,
   setCanvasGridStyle,
   setCanvasThemeMode,
@@ -288,6 +289,10 @@ export const CanvasLeftDock = memo(function CanvasLeftDock({
         >
           {zoomPct}%
         </button>
+
+        <DockIconButton label="一键整理画布" onClick={() => organizeAllCanvasNodes()}>
+          <LayoutGrid className={DOCK_ICON} strokeWidth={1.25} />
+        </DockIconButton>
 
         <DockIconButton label="适配全部节点" onClick={() => fitCanvasViewportAll()}>
           <Maximize2 className={DOCK_ICON} strokeWidth={1.25} />

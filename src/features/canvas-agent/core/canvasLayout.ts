@@ -145,3 +145,465 @@ export function markReplacedNodeDeprecated(
   oldNode.y = position.y;
   return oldNode;
 }
+
+export type AutoLayoutMode = 'auto' | 'flow' | 'grid';
+
+export type AutoLayoutOptions = {
+  mode?: AutoLayoutMode | string;
+  nodeIds?: readonly string[];
+};
+
+export type AutoLayoutUpdate = {
+  id: string;
+  x: number;
+  y: number;
+};
+
+export type AutoLayoutResult = {
+  mode: AutoLayoutMode;
+  arrangedCount: number;
+  componentsCount: number;
+  updates: AutoLayoutUpdate[];
+  bounds: { minX: number; minY: number; maxX: number; maxY: number };
+};
+
+const AUTO_FLOW_GAP_X = 72;
+const AUTO_FLOW_GAP_Y = 40;
+const AUTO_GRID_GAP_X = 32;
+const AUTO_GRID_GAP_Y = 32;
+const AUTO_COMPONENT_GAP_Y = 96;
+const AUTO_DEP_TOP_EXTRA = 24;
+const AUTO_DEP_GAP_X = 48;
+
+const AUTO_FLOW_NODE_ORDER: Record<string, number> = {
+  image: 0,
+  prompt: 1,
+  group: 2,
+  promptGroup: 2,
+  loop: 3,
+  llm: 4,
+  generator: 5,
+  replicaAgent: 5,
+  imageRepairAgent: 5,
+  videoReverse: 5,
+  slotsLoopVideoAgent: 5,
+  mxShellPromptAgent: 5,
+  mxShellPolishAgent: 5,
+  deepWhiteShotAgent: 5,
+  screenwritingAgent: 5,
+  viewpointAgent: 5,
+  pixarAdScriptAgent: 5,
+  msgen: 5,
+  video: 5,
+  rh: 5,
+  textOutput: 6,
+  mxShellPromptView: 6,
+  deepWhiteShotView: 6,
+  output: 6,
+  frameStack: 6,
+  imageBatch: 6,
+};
+
+function autoNodeType(node: LayoutNode): string {
+  return String(node.type || node.nodeType || 'image');
+}
+
+function autoNodeSize(node: LayoutNode): { w: number; h: number } {
+  const est = estimateNodeSize(node);
+  const w = Number(node.w);
+  const h = Number(node.h);
+  return {
+    w: Number.isFinite(w) && w > 0 ? Math.max(w, est.w) : est.w,
+    h: Number.isFinite(h) && h > 0 ? Math.max(h, est.h) : est.h,
+  };
+}
+
+function normalizeAutoLayoutMode(raw: unknown): AutoLayoutMode {
+  if (raw === 'flow' || raw === 'grid') return raw;
+  return 'auto';
+}
+
+function assignAutoFlowLayers(
+  nodeIds: readonly string[],
+  edges: ReadonlyArray<{ from: string; to: string }>,
+): Map<string, number> {
+  const layer = new Map<string, number>(nodeIds.map((id) => [id, 0]));
+  let changed = true;
+  for (let guard = 0; changed && guard < nodeIds.length * 4; guard += 1) {
+    changed = false;
+    for (const edge of edges) {
+      const fromLayer = layer.get(edge.from);
+      const toLayer = layer.get(edge.to);
+      if (fromLayer === undefined || toLayer === undefined) continue;
+      const next = fromLayer + 1;
+      if (next > toLayer) {
+        layer.set(edge.to, next);
+        changed = true;
+      }
+    }
+  }
+  return layer;
+}
+
+function findAutoConnectedComponents(
+  nodeIds: readonly string[],
+  edges: ReadonlyArray<{ from: string; to: string }>,
+  nodeById: ReadonlyMap<string, LayoutNode>,
+): string[][] {
+  const idSet = new Set(nodeIds);
+  const adj = new Map<string, Set<string>>(nodeIds.map((id) => [id, new Set<string>()]));
+  for (const edge of edges) {
+    if (!idSet.has(edge.from) || !idSet.has(edge.to)) continue;
+    adj.get(edge.from)?.add(edge.to);
+    adj.get(edge.to)?.add(edge.from);
+  }
+  const visited = new Set<string>();
+  const components: string[][] = [];
+  for (const id of nodeIds) {
+    if (visited.has(id)) continue;
+    const comp: string[] = [];
+    const stack = [id];
+    while (stack.length) {
+      const cur = stack.pop()!;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      comp.push(cur);
+      for (const nb of adj.get(cur) || []) {
+        if (!visited.has(nb)) stack.push(nb);
+      }
+    }
+    components.push(comp);
+  }
+  const minCoord = (comp: string[], key: 'x' | 'y') =>
+    Math.min(...comp.map((id) => {
+      const v = Number(nodeById.get(id)?.[key]);
+      return Number.isFinite(v) ? v : 0;
+    }));
+  components.sort((a, b) => {
+    const dy = minCoord(a, 'y') - minCoord(b, 'y');
+    if (Math.abs(dy) > 48) return dy;
+    return minCoord(a, 'x') - minCoord(b, 'x');
+  });
+  return components;
+}
+
+/**
+ * 纯函数全画布/子集自动排版：
+ * - `'auto'`：连线连通分量拓扑从左到右分层 + 孤立节点 4 列网格 + 分量垂直堆叠 + AABB 防重叠 + 废弃沉底；
+ * - `'grid'`：全部活跃节点按最多 4 列网格；
+ * - `'flow'`：全部连通分量拓扑分层，其余孤立节点网格收尾。
+ */
+export function computeCanvasAutoLayout(
+  nodes: readonly LayoutNode[],
+  connections: readonly LayoutNode[] = [],
+  options: AutoLayoutOptions = {},
+): AutoLayoutResult {
+  const mode = normalizeAutoLayoutMode(options.mode);
+  const allNodes = nodes.filter((n) => Boolean(String(n?.id || '').trim()));
+  const nodeById = new Map<string, LayoutNode>();
+  for (const node of allNodes) {
+    nodeById.set(String(node.id), node);
+  }
+
+  const subsetIdsRaw = Array.isArray(options.nodeIds)
+    ? options.nodeIds.map((id) => String(id || '').trim()).filter(Boolean)
+    : [];
+  const hasSubset = subsetIdsRaw.length > 0;
+  const subsetSet = new Set(subsetIdsRaw);
+
+  const childIds = new Set<string>();
+  const containerChildren = new Map<string, string[]>();
+  for (const node of allNodes) {
+    const type = autoNodeType(node);
+    if ((type === 'group' || type === 'promptGroup' || type === 'imageBatch') && Array.isArray(node.items)) {
+      const items = (node.items as unknown[]).map((id) => String(id || '').trim()).filter(Boolean);
+      containerChildren.set(String(node.id), items);
+      if (!hasSubset) {
+        for (const cid of items) childIds.add(cid);
+      }
+    }
+  }
+
+  const targetNodes = hasSubset
+    ? allNodes.filter((n) => subsetSet.has(String(n.id)))
+    : allNodes.filter((n) => !childIds.has(String(n.id)));
+
+  if (targetNodes.length < 2) {
+    let minX = 0;
+    let minY = 0;
+    let maxX = 0;
+    let maxY = 0;
+    if (targetNodes.length === 1) {
+      const only = targetNodes[0];
+      const x = Number(only.x);
+      const y = Number(only.y);
+      const sz = autoNodeSize(only);
+      minX = Number.isFinite(x) ? x : 0;
+      minY = Number.isFinite(y) ? y : 0;
+      maxX = minX + sz.w;
+      maxY = minY + sz.h;
+    }
+    return {
+      mode,
+      arrangedCount: 0,
+      componentsCount: 0,
+      updates: [],
+      bounds: { minX, minY, maxX, maxY },
+    };
+  }
+
+  const deprecatedNodes = targetNodes.filter(isDeprecated);
+  const activeNodes = targetNodes.filter((n) => !isDeprecated(n));
+  const anchorPool = activeNodes.length ? activeNodes : targetNodes;
+  const anchorXs = anchorPool.map((n) => Number(n.x)).filter(Number.isFinite);
+  const anchorYs = anchorPool.map((n) => Number(n.y)).filter(Number.isFinite);
+  const startX = anchorXs.length ? Math.round(Math.min(...anchorXs)) : 120;
+  const startY = anchorYs.length ? Math.round(Math.min(...anchorYs)) : (hasSubset ? 120 : LAYOUT_TOP);
+
+  const activeIdSet = new Set(activeNodes.map((n) => String(n.id)));
+  const internalEdges: Array<{ from: string; to: string }> = [];
+  const edgeSeen = new Set<string>();
+  for (const rawEdge of connections) {
+    const from = String(rawEdge.from || rawEdge.sourceNodeId || '').trim();
+    const to = String(rawEdge.to || rawEdge.targetNodeId || '').trim();
+    if (!from || !to || from === to) continue;
+    if (!activeIdSet.has(from) || !activeIdSet.has(to)) continue;
+    const key = `${from}->${to}`;
+    if (edgeSeen.has(key)) continue;
+    edgeSeen.add(key);
+    internalEdges.push({ from, to });
+  }
+
+  const connectedIdSet = new Set<string>();
+  for (const edge of internalEdges) {
+    connectedIdSet.add(edge.from);
+    connectedIdSet.add(edge.to);
+  }
+
+  const positions = new Map<string, { x: number; y: number; w: number; h: number }>();
+  const placeNode = (id: string, x: number, y: number) => {
+    const node = nodeById.get(id);
+    if (!node) return { w: 0, h: 0 };
+    const size = autoNodeSize(node);
+    positions.set(id, { x: Math.round(x), y: Math.round(y), w: size.w, h: size.h });
+    return size;
+  };
+
+  const placeGridBlock = (gridNodes: LayoutNode[], originX: number, originY: number): number => {
+    if (!gridNodes.length) return originY;
+    const sorted = [...gridNodes].sort((a, b) => {
+      const ay = Number(a.y || 0);
+      const by = Number(b.y || 0);
+      if (Math.abs(ay - by) > 48) return ay - by;
+      return Number(a.x || 0) - Number(b.x || 0);
+    });
+    const cols = Math.min(4, Math.ceil(Math.sqrt(sorted.length)));
+    const rows: LayoutNode[][] = [];
+    for (let i = 0; i < sorted.length; i += cols) {
+      rows.push(sorted.slice(i, i + cols));
+    }
+    const colWidths = Array<number>(cols).fill(0);
+    for (const row of rows) {
+      row.forEach((node, colIdx) => {
+        colWidths[colIdx] = Math.max(colWidths[colIdx], autoNodeSize(node).w);
+      });
+    }
+    let curY = originY;
+    for (const row of rows) {
+      let curX = originX;
+      let rowH = 0;
+      row.forEach((node, colIdx) => {
+        const size = placeNode(String(node.id), curX, curY);
+        curX += colWidths[colIdx] + AUTO_GRID_GAP_X;
+        rowH = Math.max(rowH, size.h);
+      });
+      curY += rowH + AUTO_GRID_GAP_Y;
+    }
+    return curY - AUTO_GRID_GAP_Y;
+  };
+
+  const placeFlowComponent = (
+    compIds: string[],
+    originX: number,
+    originY: number,
+    edges: ReadonlyArray<{ from: string; to: string }>,
+  ): number => {
+    const compSet = new Set(compIds);
+    const compEdges = edges.filter((e) => compSet.has(e.from) && compSet.has(e.to));
+    const layerMap = assignAutoFlowLayers(compIds, compEdges);
+    const layers = new Map<number, LayoutNode[]>();
+    for (const id of compIds) {
+      const node = nodeById.get(id);
+      if (!node) continue;
+      const layer = layerMap.get(id) ?? 0;
+      const bucket = layers.get(layer) || [];
+      bucket.push(node);
+      layers.set(layer, bucket);
+    }
+    let curX = originX;
+    let maxBottom = originY;
+    const sortedLayers = [...layers.keys()].sort((a, b) => a - b);
+    for (const layerKey of sortedLayers) {
+      const col = layers.get(layerKey)!;
+      col.sort((a, b) => {
+        const oa = AUTO_FLOW_NODE_ORDER[autoNodeType(a)] ?? 99;
+        const ob = AUTO_FLOW_NODE_ORDER[autoNodeType(b)] ?? 99;
+        if (oa !== ob) return oa - ob;
+        return Number(a.y || 0) - Number(b.y || 0);
+      });
+      let maxW = 0;
+      let colY = originY;
+      for (const node of col) {
+        const size = placeNode(String(node.id), curX, colY);
+        maxW = Math.max(maxW, size.w);
+        maxBottom = Math.max(maxBottom, colY + size.h);
+        colY += size.h + AUTO_FLOW_GAP_Y;
+      }
+      curX += maxW + AUTO_FLOW_GAP_X;
+    }
+    return maxBottom;
+  };
+
+  let curY = startY;
+  let componentsCount = 0;
+
+  if (mode === 'grid') {
+    if (activeNodes.length) {
+      const bottom = placeGridBlock(activeNodes, startX, curY);
+      curY = bottom + AUTO_COMPONENT_GAP_Y;
+      componentsCount = 1;
+    }
+  } else {
+    const flowIds = activeNodes
+      .filter((n) => connectedIdSet.has(String(n.id)))
+      .map((n) => String(n.id));
+    const isolated = activeNodes.filter((n) => !connectedIdSet.has(String(n.id)));
+
+    if (flowIds.length) {
+      const components = findAutoConnectedComponents(flowIds, internalEdges, nodeById);
+      componentsCount += components.length;
+      for (const comp of components) {
+        const compBottom = placeFlowComponent(comp, startX, curY, internalEdges);
+        curY = compBottom + AUTO_COMPONENT_GAP_Y;
+      }
+    }
+
+    if (isolated.length) {
+      if (mode === 'flow' && !flowIds.length) {
+        // 无任何连线但显式请求 flow 时，沿类型阶层从左到右按列排布
+        const layers = new Map<number, LayoutNode[]>();
+        for (const node of isolated) {
+          const rank = AUTO_FLOW_NODE_ORDER[autoNodeType(node)] ?? 99;
+          const bucket = layers.get(rank) || [];
+          bucket.push(node);
+          layers.set(rank, bucket);
+        }
+        let colX = startX;
+        let maxBottom = curY;
+        for (const rank of [...layers.keys()].sort((a, b) => a - b)) {
+          const col = layers.get(rank)!.sort((a, b) => Number(a.y || 0) - Number(b.y || 0));
+          let maxW = 0;
+          let colY = curY;
+          for (const node of col) {
+            const size = placeNode(String(node.id), colX, colY);
+            maxW = Math.max(maxW, size.w);
+            maxBottom = Math.max(maxBottom, colY + size.h);
+            colY += size.h + AUTO_FLOW_GAP_Y;
+          }
+          colX += maxW + AUTO_FLOW_GAP_X;
+        }
+        curY = maxBottom + AUTO_COMPONENT_GAP_Y;
+        componentsCount += layers.size;
+      } else {
+        const gridBottom = placeGridBlock(isolated, startX, curY);
+        curY = gridBottom + AUTO_COMPONENT_GAP_Y;
+        componentsCount += 1;
+      }
+    }
+  }
+
+  if (deprecatedNodes.length) {
+    const depSorted = [...deprecatedNodes].sort((a, b) => Number(a.x || 0) - Number(b.x || 0));
+    const depY = curY + AUTO_DEP_TOP_EXTRA;
+    let depX = startX;
+    for (const node of depSorted) {
+      const size = placeNode(String(node.id), depX, depY);
+      depX += size.w + AUTO_DEP_GAP_X;
+    }
+    componentsCount += 1;
+  }
+
+  // AABB 零重叠兜底：按 (y, x) 顺序校验已放置目标节点，碰撞时顺移 y
+  const placedEntries = [...positions.entries()].sort((a, b) => (a[1].y - b[1].y) || (a[1].x - b[1].x));
+  const settled: Array<{ id: string; x: number; y: number; w: number; h: number }> = [];
+  for (const [id, rect] of placedEntries) {
+    let nextY = rect.y;
+    for (let guard = 0; guard < 200; guard += 1) {
+      const collider = settled.find((other) => (
+        rect.x < other.x + other.w
+        && rect.x + rect.w > other.x
+        && nextY < other.y + other.h
+        && nextY + rect.h > other.y
+      ));
+      if (!collider) break;
+      nextY = collider.y + collider.h + AUTO_FLOW_GAP_Y;
+    }
+    rect.y = Math.round(nextY);
+    settled.push({ id, ...rect });
+  }
+
+  // 若整盘排布移动了容器，同时把容器内子节点按同 delta 写入更新列表
+  if (!hasSubset) {
+    for (const [containerId, children] of containerChildren.entries()) {
+      const containerPos = positions.get(containerId);
+      const containerNode = nodeById.get(containerId);
+      if (!containerPos || !containerNode) continue;
+      const dx = containerPos.x - (Number(containerNode.x) || 0);
+      const dy = containerPos.y - (Number(containerNode.y) || 0);
+      for (const cid of children) {
+        if (positions.has(cid)) continue;
+        const childNode = nodeById.get(cid);
+        if (!childNode) continue;
+        const cSize = autoNodeSize(childNode);
+        positions.set(cid, {
+          x: Math.round((Number(childNode.x) || 0) + dx),
+          y: Math.round((Number(childNode.y) || 0) + dy),
+          w: cSize.w,
+          h: cSize.h,
+        });
+      }
+    }
+  }
+
+  const updates: AutoLayoutUpdate[] = [];
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (const node of allNodes) {
+    const id = String(node.id);
+    const pos = positions.get(id);
+    if (!pos) continue;
+    updates.push({ id, x: pos.x, y: pos.y });
+    minX = Math.min(minX, pos.x);
+    minY = Math.min(minY, pos.y);
+    maxX = Math.max(maxX, pos.x + pos.w);
+    maxY = Math.max(maxY, pos.y + pos.h);
+  }
+
+  if (!updates.length) {
+    minX = 0;
+    minY = 0;
+    maxX = 0;
+    maxY = 0;
+  }
+
+  return {
+    mode,
+    arrangedCount: updates.length,
+    componentsCount,
+    updates,
+    bounds: { minX, minY, maxX, maxY },
+  };
+}

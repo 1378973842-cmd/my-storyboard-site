@@ -21,6 +21,7 @@ export function subscribeCanvasViewportScale(listener: (scale: number) => void):
 export function resetCanvasViewportZoom(): void;
 export function zoomCanvasViewport(factor: number): void;
 export function fitCanvasViewportAll(): void;
+export function organizeAllCanvasNodes(): boolean;
 export function locateCanvasNode(nodeId: string): boolean;
 export function isCanvasMinimapVisible(): boolean;
 export function setCanvasMinimapVisible(visible: boolean): boolean;

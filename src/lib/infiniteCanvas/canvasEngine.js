@@ -43885,6 +43885,128 @@ function organizeSelectedNodes(){
     scheduleSave();
 }
 
+export function organizeAllCanvasNodes(){
+    if(!ensureCanvas()) return false;
+    const allNodes = Array.isArray(nodes) ? nodes : [];
+    const childIds = new Set();
+    allNodes.forEach(n => {
+        if((n?.type === 'group' || n?.type === 'promptGroup' || n?.type === 'imageBatch') && Array.isArray(n.items)){
+            n.items.forEach(id => childIds.add(id));
+        }
+    });
+    const topNodes = allNodes.filter(n => n && !childIds.has(n.id));
+    if(topNodes.length < 2){
+        softAlert(langIsEn() ? 'Need at least 2 nodes to arrange' : '至少需要 2 个节点才能整理');
+        return false;
+    }
+
+    pushUndo();
+
+    const isDiscardedNode = (n) => n?.deprecated === true || n?.agentLifecycle === 'discarded';
+    const deprecatedNodes = topNodes.filter(isDiscardedNode);
+    const activeNodes = topNodes.filter(n => !isDiscardedNode(n));
+    const anchorPool = activeNodes.length ? activeNodes : topNodes;
+    const xs = anchorPool.map(n => Number(n.x)).filter(Number.isFinite);
+    const ys = anchorPool.map(n => Number(n.y)).filter(Number.isFinite);
+    const startX = xs.length ? Math.min(...xs) : 120;
+    const startY = ys.length ? Math.min(...ys) : 120;
+    const COMPONENT_GAP_Y = 96;
+
+    const activeIdSet = new Set(activeNodes.map(n => n.id));
+    const activeEdges = (connections || []).filter(c =>
+        c && activeIdSet.has(c.from) && activeIdSet.has(c.to) && c.from !== c.to
+    );
+    const connectedIdSet = new Set();
+    activeEdges.forEach(c => {
+        connectedIdSet.add(c.from);
+        connectedIdSet.add(c.to);
+    });
+    const flowNodeIds = activeNodes.filter(n => connectedIdSet.has(n.id)).map(n => n.id);
+    const isolatedNodes = activeNodes.filter(n => !connectedIdSet.has(n.id));
+
+    let curY = startY;
+    if(flowNodeIds.length){
+        const components = findConnectedComponents(flowNodeIds, activeEdges);
+        const minMetric = (comp, field) => Math.min(...comp.map(id => {
+            const v = Number(nodes.find(n => n.id === id)?.[field]);
+            return Number.isFinite(v) ? v : 0;
+        }));
+        components.sort((a, b) => {
+            const dy = minMetric(a, 'y') - minMetric(b, 'y');
+            if(Math.abs(dy) > 48) return dy;
+            return minMetric(a, 'x') - minMetric(b, 'x');
+        });
+        components.forEach(component => {
+            layoutFlowComponent(component, startX, curY, activeEdges);
+            let compBottom = curY;
+            component.forEach(id => {
+                const n = nodes.find(item => item.id === id);
+                if(!n) return;
+                const r = nodeRect(n);
+                compBottom = Math.max(compBottom, Number(n.y || 0) + r.h);
+            });
+            curY = compBottom + COMPONENT_GAP_Y;
+        });
+    }
+
+    if(isolatedNodes.length){
+        const sorted = isolatedNodes.slice().sort((a, b) => {
+            const ay = Number(a.y || 0);
+            const by = Number(b.y || 0);
+            if(Math.abs(ay - by) > 48) return ay - by;
+            return Number(a.x || 0) - Number(b.x || 0);
+        });
+        const cols = Math.min(4, Math.ceil(Math.sqrt(sorted.length)));
+        const GAP_X = 32;
+        const GAP_Y = 32;
+        const rows = [];
+        for(let i = 0; i < sorted.length; i += cols){
+            rows.push(sorted.slice(i, i + cols));
+        }
+        const colWidths = Array(cols).fill(0);
+        rows.forEach(row => {
+            row.forEach((n, c) => {
+                colWidths[c] = Math.max(colWidths[c], nodeRect(n).w);
+            });
+        });
+        rows.forEach(row => {
+            let curX = startX;
+            let rowH = 0;
+            row.forEach((n, c) => {
+                const r = nodeRect(n);
+                moveNodeWithChildren(n, curX, curY);
+                curX += colWidths[c] + GAP_X;
+                rowH = Math.max(rowH, r.h);
+            });
+            curY += rowH + GAP_Y;
+        });
+        curY += COMPONENT_GAP_Y - GAP_Y;
+    }
+
+    if(deprecatedNodes.length){
+        const depSorted = deprecatedNodes.slice().sort((a, b) => Number(a.x || 0) - Number(b.x || 0));
+        const depY = curY + 24;
+        let depX = startX;
+        const DEP_GAP_X = 48;
+        depSorted.forEach(n => {
+            const r = nodeRect(n);
+            moveNodeWithChildren(n, depX, depY);
+            depX += r.w + DEP_GAP_X;
+        });
+    }
+
+    updateGroupMembership(topNodes);
+    render();
+    requestAnimationFrame(() => {
+        refreshGeometryAfterLayout();
+        scheduleMinimapRender();
+        fitCanvasViewportAll();
+    });
+    scheduleSave();
+    softAlert(langIsEn() ? `Arranged ${topNodes.length} nodes` : `已整理 ${topNodes.length} 个节点`);
+    return true;
+}
+
 function canvasNodeSearchLabel(node){
     if(!node) return '';
     return `${canvasNodeSearchTitle(node)} ${canvasNodeSearchSub(node)} ${node.type || ''} ${node.id || ''} ${node.name || ''}`;
@@ -48383,7 +48505,7 @@ async function mountInfiniteCanvasEngineInner(root) {
 function exposeCanvasGlobals() {
   const map = {
     addImageNode, addPromptNode, addLoopNode, addLLMNode, addGeneratorNode, addReplicaAgentNode, addImageRepairAgentNode, addBatchPosterAgentNode, addNineGridAgentNode, addSlotsLoopVideoAgentNode, addMxShellPromptAgentNode, addMxShellPolishAgentNode, addMxShellPromptViewNode, addDeepWhiteShotAgentNode, addDeepWhiteShotViewNode, addViewpointAgentNode, addTextOutputNode, addVideoReverseNode, addMsGenNode, addImageBatchNode, runReplicaAgentFromButton, runImageRepairAgentFromButton, runBatchPosterFromButton, runNineGridFromButton, runSlotsLoopVideoFromButton, runMxShellPromptFromButton, runDeepWhiteShotFromButton,
-    addVideoNode, addRhNode, addOutputNode, addPromptGroupNode, groupSelectedImages, createImageBatchFromSelection, createPromptGroupFromSelection, organizeSelectedNodes,
+    addVideoNode, addRhNode, addOutputNode, addPromptGroupNode, groupSelectedImages, createImageBatchFromSelection, createPromptGroupFromSelection, organizeSelectedNodes, organizeAllCanvasNodes,
     openCanvasNodeSearch, performUndo, performRedo,
     openCanvasHistoryHub, openCanvasGenerationBrowser, placeImageUrlOnCanvas, downloadAllCanvasOutputImages,
     exportCanvasWorkflowJson, openCanvasWorkflowImportPicker,
