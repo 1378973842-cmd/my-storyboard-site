@@ -1786,6 +1786,9 @@ export function registerCanvasAgentRoutes(
     const selectedSkillHint = !isSelfCheckRuntime && requestedPlaybookId
       ? `\n\n[user_selected_skill]\n用户本轮显式指定使用技能 \`${requestedPlaybookId}\`。请先调用 load_skill 读取主规范，再按主规范列出的 relative_path 调 read_skill_file 读取当前阶段子规范。`
       : '';
+    const nonProductionSkillHint = !isSelfCheckRuntime && nonProductionSkill && !workflowActiveForPrompt
+      ? `\n\n[active_prompt_skill]\n当前会话已加载提示词类技能 \`${effectivePlaybookId}\`（Direct Do 模式）。除非用户明确要求改做多条视频制片工程或先批量生成新锚点图，否则必须保持在该技能的 Direct Do 路径内：素材齐备后直接在聊天正文输出完整提示词，禁止调用 load_skill('basic-video-production')、start_production_task 或写入 draft/index/anchors/storyboard 账本文件。`
+      : '';
     const liveStageText = isSelfCheckRuntime ? stageText : changelogRuleText;
     const liveStageAnchor = isSelfCheckRuntime ? stageAnchor : '';
     const liveStageRuleForPrompt = isSelfCheckRuntime ? stageRuleForPrompt : '';
@@ -1800,7 +1803,7 @@ export function registerCanvasAgentRoutes(
     const liveStageSpec = isSelfCheckRuntime && specForStage(taskForTurn?.current || '')
       ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}`
       : '';
-    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}\n\n${contextForPrompt}`;
+    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(model);
     const anthropicCacheControl = {
       type: 'ephemeral',

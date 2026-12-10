@@ -2197,8 +2197,8 @@ function applyHailuoVideoDefaults(node){
     node.duration = Number.isFinite(dur) ? Math.max(5, Math.min(15, dur)) : 5;
     const res = String(node.resolution || '').trim().toUpperCase();
     if(res !== '2K' && res !== '768P') node.resolution = '768P';
-    const ratio = String(node.aspectRatio || '').trim();
-    if(!VIDEO_ASPECT_LIST.includes(ratio)) node.aspectRatio = 'adaptive';
+    const ratio = String(node.aspectRatio || node.ratio || '').trim();
+    node.aspectRatio = VIDEO_ASPECT_LIST.includes(ratio) ? ratio : 'adaptive';
 }
 function applySparkVideoDefaults(node){
     if(!node || !isSparkVideo20Model(node.model)) return;
@@ -2210,8 +2210,8 @@ function applySparkVideoDefaults(node){
     else if(res === '2kp' || res === '1440p') node.resolution = '2k';
     else if(allowedRes.has(res)) node.resolution = res;
     else node.resolution = '720p';
-    const ratio = String(node.aspectRatio || '').trim();
-    if(!VIDEO_ASPECT_LIST.includes(ratio)) node.aspectRatio = 'adaptive';
+    const ratio = String(node.aspectRatio || node.ratio || '').trim();
+    node.aspectRatio = VIDEO_ASPECT_LIST.includes(ratio) ? ratio : 'adaptive';
     if(node.realPersonMode == null) node.realPersonMode = true;
 }
 function applyVideoModelDefaults(node){

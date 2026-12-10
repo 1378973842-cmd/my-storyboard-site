@@ -450,6 +450,67 @@ function normalizeCreatedNodeModel(type: string, rawModel: unknown): { model: st
   return { model: requested, warning: '' };
 }
 
+const PROMPT_REF_TOKEN_RE = /\{\{\s*([^{}\s]+)\s*\}\}/g;
+
+function syncVideoRatioFields(target: Record<string, unknown>, incoming?: Record<string, unknown>): void {
+  if (incoming) {
+    const patchRatio = typeof incoming.ratio === 'string' ? incoming.ratio.trim() : '';
+    const patchAspect = typeof incoming.aspectRatio === 'string' ? incoming.aspectRatio.trim() : '';
+    if (patchRatio && !patchAspect) incoming.aspectRatio = patchRatio;
+    else if (patchAspect && !patchRatio) incoming.ratio = patchAspect;
+    return;
+  }
+  const ratio = typeof target.ratio === 'string' ? target.ratio.trim() : '';
+  const aspectRatio = typeof target.aspectRatio === 'string' ? target.aspectRatio.trim() : '';
+  if (ratio && !aspectRatio) target.aspectRatio = ratio;
+  else if (aspectRatio && !ratio) target.ratio = aspectRatio;
+}
+
+function collectReferencedNodeIds(params: Record<string, unknown>, idMap: Record<string, string>): string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  const pushRef = (raw: unknown) => {
+    const key = String(raw || '').trim();
+    if (!key) return;
+    const resolved = idMap[key] || key;
+    if (!resolved || seen.has(resolved)) return;
+    seen.add(resolved);
+    ordered.push(resolved);
+  };
+  const prompt = String(params.prompt || '');
+  for (const match of prompt.matchAll(PROMPT_REF_TOKEN_RE)) {
+    pushRef(match[1]);
+  }
+  for (const field of ['referenceImageNodeIds', 'imageNodeIds'] as const) {
+    const list = params[field];
+    if (!Array.isArray(list)) continue;
+    for (const item of list) pushRef(item);
+  }
+  return ordered;
+}
+
+function appendAutoReferenceEdges(
+  nodes: Array<Record<string, unknown>>,
+  connections: Array<Record<string, unknown>>,
+  targetId: string,
+  params: Record<string, unknown>,
+  idMap: Record<string, string>,
+): Array<Record<string, unknown>> {
+  const nodeIds = new Set(nodes.map((node) => String(node.id || '')));
+  if (!nodeIds.has(targetId)) return [];
+  const newEdges: Array<Record<string, unknown>> = [];
+  for (const sourceId of collectReferencedNodeIds(params, idMap)) {
+    if (!nodeIds.has(sourceId) || sourceId === targetId) continue;
+    if (connections.some((edge) => String(edge.from || '') === sourceId && String(edge.to || '') === targetId)) {
+      continue;
+    }
+    const edge = { id: nextRuntimeId('c'), from: sourceId, to: targetId };
+    connections.push(edge);
+    newEdges.push(edge);
+  }
+  return newEdges;
+}
+
 async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const { nodes, connections } = readCanvasDoc(ctx);
   const idMap: Record<string, string> = {};
@@ -462,6 +523,7 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     const type = String(raw.nodeType || 'image');
     const id = `${type === 'video' ? 'vid' : type === 'generator' ? 'gen' : 'img'}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
     const node: Record<string, unknown> = { ...params, id, type, title: String(params.title || params.name || '生成节点'), w: Number(params.w) || 260 };
+    if (type === 'video') syncVideoRatioFields(node);
     const normalizedModel = normalizeCreatedNodeModel(type, params.model);
     node.model = normalizedModel.model;
     if (normalizedModel.warning) modelWarnings.set(id, normalizedModel.warning);
@@ -481,6 +543,11 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     }
     if (type === 'generator' || type === 'video') ctx.liveCreatedNodeIds.push(id);
   }
+  const resolvedIdMap = { ...ctx.turnIdMap, ...idMap };
+  const autoEdges: Array<Record<string, unknown>> = [];
+  for (const node of created) {
+    autoEdges.push(...appendAutoReferenceEdges(nodes, connections, String(node.id || ''), node, resolvedIdMap));
+  }
   const ops: CanvasPatchOp[] = created.map((node) => ({ op: 'upsert_node', node }));
   for (const node of updated) {
     ops.push({
@@ -494,6 +561,9 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
         y: node.y,
       },
     });
+  }
+  if (autoEdges.length) {
+    ops.push({ op: 'add_edges', edges: autoEdges });
   }
   const patched = ctx.patchCanvas(ops);
   ctx.notifyCanvasMutation([...created, ...updated], patched.connections, patched.updated_at);
@@ -511,6 +581,7 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     model: String(node.model || ''),
     resolution: String(node.resolution || ''),
     ratio: String(node.ratio || ''),
+    aspectRatio: String(node.aspectRatio || ''),
     duration: node.duration ?? null,
     ...(modelWarnings.has(String(node.id || '')) ? { warning: modelWarnings.get(String(node.id || '')) } : {}),
   }));
@@ -540,7 +611,7 @@ async function connectWorkflowEdgesHandler(ctx: LiveToolContext, args: Record<st
 }
 
 async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
-  const { nodes } = readCanvasDoc(ctx);
+  const { nodes, connections } = readCanvasDoc(ctx);
   const executingNodeIds = new Set<string>();
   if (ctx.db) {
     try {
@@ -581,14 +652,24 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
     if (unknownKeys.length) {
       throw new Error(`update_node_config 的 patch 里有未知键：${unknownKeys.join('、')}。参数键直接放顶层，不要包一层。`);
     }
+    if (String(target.type || '') === 'video') {
+      syncVideoRatioFields(target, patch);
+    }
     planned.push({ target, targetId, patch });
   }
   if (planned.length) {
+    const autoEdges: Array<Record<string, unknown>> = [];
+    for (const item of planned) {
+      autoEdges.push(...appendAutoReferenceEdges(nodes, connections, item.targetId, item.patch, ctx.turnIdMap));
+    }
     const ops: CanvasPatchOp[] = planned.map((item) => ({
       op: 'patch_node',
       nodeId: item.targetId,
       patch: item.patch,
     }));
+    if (autoEdges.length) {
+      ops.push({ op: 'add_edges', edges: autoEdges });
+    }
     const patched = ctx.patchCanvas(ops);
     for (const item of planned) {
       Object.assign(item.target, item.patch);

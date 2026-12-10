@@ -8781,7 +8781,114 @@ async function runBatchDRegression(): Promise<void> {
   }
 }
 
+async function runBatchGRegression(): Promise<void> {
+  // 1) turnContextBuilder 确立 Direct Do 优先（含单条视频多切镜），移除旧诱导语，保留 basic-video-production 按需注册
+  const prefix = buildStaticSystemPrefix({
+    isSelfCheckRuntime: false,
+    effectivePlaybookId: '',
+    activePlaybookText: '',
+  });
+  assert.match(prefix, /直接做（第一默认路径）/);
+  assert.match(prefix, /单条视频交付/);
+  assert.doesNotMatch(prefix, /拿不准时：先 load_skill\('basic-video-production'\)/);
+  assert.ok(agentPlaybooks.some((item) => item.id === 'basic-video-production'));
+
+  // 2) create_canvas_nodes 与 update_node_config 自动补齐 {{nodeId}} 连线且双向同步视频节点 ratio / aspectRatio
+  const canvasNodes: Array<Record<string, unknown>> = [
+    { id: 'img_ref_1', type: 'image', title: '场景.png', url: '/uploads/s.png' },
+    { id: 'img_ref_2', type: 'image', title: '角色.png', url: '/uploads/c.png' },
+  ];
+  const canvasConnections: Array<Record<string, unknown>> = [];
+  const toolCtx = {
+    ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+    readCanvasNodes: () => canvasNodes,
+    readCanvasDoc: () => ({ nodes: canvasNodes, connections: canvasConnections }),
+    patchCanvas: (ops: Array<Record<string, unknown>>) => {
+      for (const op of ops) {
+        if (op.op === 'upsert_node' && op.node && typeof op.node === 'object') {
+          const incoming = op.node as Record<string, unknown>;
+          if (!canvasNodes.some((item) => item.id === incoming.id)) {
+            canvasNodes.push(incoming);
+          }
+        } else if (op.op === 'patch_node') {
+          const target = canvasNodes.find((item) => item.id === op.nodeId);
+          if (target && op.patch && typeof op.patch === 'object') {
+            Object.assign(target, op.patch);
+          }
+        } else if (op.op === 'add_edges' && Array.isArray(op.edges)) {
+          for (const edge of op.edges as Array<Record<string, unknown>>) {
+            if (!canvasConnections.some((item) => item.from === edge.from && item.to === edge.to)) {
+              canvasConnections.push({ ...edge });
+            }
+          }
+        }
+      }
+      return { updated_at: Date.now(), nodes: canvasNodes, connections: canvasConnections };
+    },
+  } as never;
+
+  const createdRes = JSON.parse((await executeLiveTool({
+    id: 'batch-g-create-video',
+    type: 'function',
+    function: {
+      name: 'create_canvas_nodes',
+      arguments: JSON.stringify({
+        nodes: [{
+          tempId: 'vid_g_1',
+          nodeType: 'video',
+          initialParams: {
+            title: '测试视频',
+            model: 'seedance-2.0',
+            ratio: '16:9',
+            duration: 8,
+            prompt: '参考场景 {{img_ref_1}} 中的氛围，再次确认 {{img_ref_1}} 不重复连线',
+          },
+        }],
+      }),
+    },
+  }, toolCtx)).content);
+  assert.equal(createdRes.ok, true);
+  assert.equal(createdRes.createdNodes[0].ratio, '16:9');
+  assert.equal(createdRes.createdNodes[0].aspectRatio, '16:9');
+  const videoId = String(createdRes.createdNodes[0].id);
+  const createdVideo = canvasNodes.find((item) => item.id === videoId);
+  assert.equal(createdVideo?.aspectRatio, '16:9');
+  assert.equal(createdVideo?.ratio, '16:9');
+  assert.equal(
+    canvasConnections.filter((edge) => edge.from === 'img_ref_1' && edge.to === videoId).length,
+    1,
+    'create_canvas_nodes 应为 prompt 引用的 img_ref_1 自动补齐 1 条不重复连线',
+  );
+
+  const updatedRes = JSON.parse((await executeLiveTool({
+    id: 'batch-g-update-video',
+    type: 'function',
+    function: {
+      name: 'update_node_config',
+      arguments: JSON.stringify({
+        updates: [{
+          nodeId: videoId,
+          patch: {
+            ratio: '9:16',
+            prompt: '场景 {{img_ref_1}} 与主角 {{img_ref_2}} 并肩登场',
+          },
+        }],
+      }),
+    },
+  }, toolCtx)).content);
+  assert.equal(updatedRes.ok, true);
+  assert.equal(createdVideo?.aspectRatio, '9:16');
+  assert.equal(createdVideo?.ratio, '9:16');
+  assert.equal(canvasConnections.filter((edge) => edge.to === videoId).length, 2);
+  assert.equal(canvasConnections.filter((edge) => edge.from === 'img_ref_2' && edge.to === videoId).length, 1);
+
+  // 3) 前端视频默认比例兜底优先读取 node.aspectRatio || node.ratio
+  const batchGEngineSrc = readFileSync(new URL('../../lib/infiniteCanvas/canvasEngine.js', import.meta.url), 'utf8');
+  assert.match(batchGEngineSrc, /String\(node\.aspectRatio \|\| node\.ratio \|\| ''\)\.trim\(\)/);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
+await runBatchGRegression();
 
 console.log('canvas-agent self-check: ok');
