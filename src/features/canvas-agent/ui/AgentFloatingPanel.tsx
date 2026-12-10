@@ -751,49 +751,51 @@ function UserMessageBody({
     mentionModelCandidates(snap.availableModels).map((item) => [item.id, item.label]),
   );
   const pieces = historyPieces(content);
-  const nodePieces = pieces.filter((piece) => piece.type === 'node');
-  if (!nodePieces.length) {
-    return (
-      <span className="canvas-agent-user-body">
-        {skillLabel ? (
-          <span className="canvas-agent-user-skill-chip">
-            <Sparkles aria-hidden="true" />
-            {skillLabel}
-          </span>
-        ) : null}
-        <span className="canvas-agent-user-text">{content}</span>
-      </span>
-    );
-  }
-  const inlinePieces = pieces.filter((piece) => piece.type !== 'node');
-  const refLabel = (piece: { id: string }, index: number) => {
-    const node = nodes.get(piece.id);
-    if (!node) return piece.id;
+  let nodeOrder = 0;
+  const refLabel = (node: ReturnType<typeof getCanvasSnapshot>['nodes'][number] | undefined, id: string, index: number) => {
+    if (!node) return id;
     const attr = node as unknown as { title?: unknown; name?: unknown };
     const named = String(attr.title || attr.name || '').trim();
-    if (named) return named.slice(0, 32);
+    if (named) return named;
     if (node.type === 'image') return `参考图 ${index + 1}`;
     if (node.type === 'video') return `视频 ${index + 1}`;
     return `节点 ${index + 1}`;
   };
   return (
     <span className="canvas-agent-user-body">
-      {skillLabel ? (
-        <span className="canvas-agent-user-skill-chip">
-          <Sparkles aria-hidden="true" />
-          {skillLabel}
-        </span>
-      ) : null}
-      <span className="canvas-agent-user-refs">
-        {nodePieces.map((piece, index) => {
+      <span className="canvas-agent-user-text">
+        {skillLabel ? (
+          <span className="canvas-agent-user-skill-chip">
+            <Sparkles aria-hidden="true" />
+            {skillLabel}
+          </span>
+        ) : null}
+        {pieces.map((piece, index) => {
+          if (piece.type === 'text') {
+            return <span key={index}>{piece.text}</span>;
+          }
+          if (piece.type === 'model') {
+            return (
+              <span key={index} className="canvas-agent-skill-chip canvas-agent-mention-pill">
+                <span className="canvas-agent-mention-pill-label">
+                  {models.get(piece.id) || piece.id}
+                </span>
+              </span>
+            );
+          }
+          const currentOrder = nodeOrder;
+          nodeOrder += 1;
           const node = nodes.get(piece.id);
           const named = node ? mentionLook(node) : null;
+          const label = refLabel(node, piece.id, currentOrder);
           const src = named?.media === 'image' ? (named.thumb || named.preview || '') : '';
+          const previewUrl = named?.preview || src;
           return (
             <button
               type="button"
-              className="canvas-agent-user-ref"
+              className="canvas-agent-user-inline-pill"
               key={`${piece.id}-${index}`}
+              title={label}
               onClick={(event) => {
                 event.stopPropagation();
                 onLocateNode?.(piece.id);
@@ -801,30 +803,23 @@ function UserMessageBody({
             >
               {src ? (
                 <img
-                  className="canvas-agent-user-ref-thumb"
+                  className="canvas-agent-user-inline-pill-thumb"
                   src={src}
                   alt=""
                   draggable
-                  onDragStart={(event) => beginAgentImageDrag(event, src, refLabel(piece, index))}
+                  onError={(event) => {
+                    const img = event.currentTarget;
+                    if (img.dataset.fallback || !previewUrl || previewUrl === src) return;
+                    img.dataset.fallback = '1';
+                    img.src = previewUrl;
+                  }}
+                  onDragStart={(event) => beginAgentImageDrag(event, previewUrl, label)}
                 />
               ) : null}
-              <span className="canvas-agent-user-ref-label">{refLabel(piece, index)}</span>
+              <span className="canvas-agent-user-inline-pill-label">{label}</span>
             </button>
           );
         })}
-      </span>
-      <span className="canvas-agent-user-text">
-        {inlinePieces.map((piece, index) => (
-          piece.type === 'text' ? (
-            <span key={index}>{piece.text}</span>
-          ) : (
-            <span key={index} className="canvas-agent-skill-chip canvas-agent-mention-pill">
-              <span className="canvas-agent-mention-pill-label">
-                {models.get(piece.id) || piece.id}
-              </span>
-            </span>
-          )
-        ))}
       </span>
     </span>
   );
