@@ -1301,6 +1301,18 @@ export function AgentFloatingPanel({
     setMessages(
       data.messages.flatMap((message) => {
         if (message.role === 'user' && !message.content.trim()) return [];
+        const storedPlaybookId = typeof message.metadata?.playbookId === 'string'
+          ? message.metadata.playbookId.trim()
+          : '';
+        const storedSkillLabel = typeof message.metadata?.skillLabel === 'string' && message.metadata.skillLabel.trim()
+          ? message.metadata.skillLabel.trim()
+          : storedPlaybookId
+            ? (
+              agentPlaybooks.find((item) => item.id === storedPlaybookId)?.title
+              || canvasSkillRegistry.find((item) => item.id === storedPlaybookId)?.name
+              || storedPlaybookId
+            )
+            : undefined;
         return [{
           id: message.id,
           role: message.role,
@@ -1310,6 +1322,7 @@ export function AgentFloatingPanel({
           thinking: typeof message.metadata?.thinking === 'string' ? message.metadata.thinking : undefined,
           toolLogs: Array.isArray(message.metadata?.toolLogs) ? message.metadata.toolLogs : undefined,
           asks: Array.isArray(message.metadata?.asks) ? message.metadata.asks : undefined,
+          ...(storedSkillLabel ? { skillLabel: storedSkillLabel } : {}),
         }];
       }),
     );
@@ -1972,7 +1985,9 @@ export function AgentFloatingPanel({
         createdAt: Date.now(),
         contextRatio,
         ...(sentPlaybookId ? {
-          skillLabel: agentPlaybooks.find((item) => item.id === sentPlaybookId)?.title || sentPlaybookId,
+          skillLabel: agentPlaybooks.find((item) => item.id === sentPlaybookId)?.title
+            || canvasSkillRegistry.find((item) => item.id === sentPlaybookId)?.name
+            || sentPlaybookId,
         } : {}),
       };
       const assistantMessage: ChatTurn = {

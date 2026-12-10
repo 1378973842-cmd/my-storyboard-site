@@ -194,13 +194,24 @@ export function registerCanvasAgentRoutes(
         );
         // 重试只重新生成，不再写一条重复的用户消息。
         if (!regenerate) {
+          const userMeta: Record<string, unknown> = askBatch.length
+            ? { askAnswers: askBatch }
+            : askAnswer
+              ? { askAnswer }
+              : {};
+          if (requestedPlaybookId) {
+            const matchedPlaybook = agentPlaybooks.find((item) => item.id === requestedPlaybookId)
+              || loadCustomAgentPlaybooks(process.cwd()).find((item) => item.id === requestedPlaybookId);
+            userMeta.playbookId = requestedPlaybookId;
+            userMeta.skillLabel = matchedPlaybook?.title || requestedPlaybookId;
+          }
           appendCanvasAgentMessage(
             db,
             req.authUser?.id || '',
             conversation.id,
             'user',
             message || (continueJobId ? '（继续）' : ''),
-            askBatch.length ? { askAnswers: askBatch } : askAnswer ? { askAnswer } : {},
+            userMeta,
           );
         }
         citedNodes = recordConversationCitations(

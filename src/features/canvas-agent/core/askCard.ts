@@ -38,7 +38,7 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-const OPTION_LABEL_MAX_CHARS = 60;
+const OPTION_LABEL_MAX_CHARS = 180;
 
 function clampOptionLabel(label: string): string {
   const chars = [...label];

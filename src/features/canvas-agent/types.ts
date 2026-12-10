@@ -217,6 +217,8 @@ export type AgentStoredMessage = {
     asks?: AskCard[];
     askAnswer?: AskAnswer;
     askAnswers?: AskAnswer[];
+    playbookId?: string;
+    skillLabel?: string;
   };
   created_at: number;
 };

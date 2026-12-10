@@ -85,6 +85,7 @@ import {
   discardPendingRunProposals,
   hasPendingRunApproval,
   initCanvasAgentConversationSchema,
+  listCanvasAgentMessages,
   pendingAskQuestions,
   readConversationCitedNodes,
   readConversationEffected,
@@ -1602,11 +1603,11 @@ assert.equal(cardGate, '');
 assert.equal(stripCreatesOnShortYes(shortYesCreate, cardGate).some((action) => action.type === 'create_node'), true);
 const asked = normalizeAskCards({ mode: 'single', question: '多少秒？', options: [{ type: 'text', label: '6' }] });
 assert.equal(asked[0]?.options.some((item) => item.type === 'input'), true);
-const sixtyCharOption = '长'.repeat(60);
-const sixtyCharCard = normalizeAskCards({ mode: 'single', question: '选项长度', options: [{ type: 'text', label: sixtyCharOption }] });
-assert.equal(sixtyCharCard[0]?.options[0]?.type === 'text' ? sixtyCharCard[0].options[0].label : '', sixtyCharOption);
-const sixtyOneCharCard = normalizeAskCards({ mode: 'single', question: '选项长度', options: [{ type: 'text', label: `${sixtyCharOption}长` }] });
-assert.match(sixtyOneCharCard[0]?.options[0]?.type === 'text' ? sixtyOneCharCard[0].options[0].label : '', /…$/);
+const longOption180 = '长'.repeat(180);
+const longOption180Card = normalizeAskCards({ mode: 'single', question: '选项长度', options: [{ type: 'text', label: longOption180 }] });
+assert.equal(longOption180Card[0]?.options[0]?.type === 'text' ? longOption180Card[0].options[0].label : '', longOption180);
+const longOption181Card = normalizeAskCards({ mode: 'single', question: '选项长度', options: [{ type: 'text', label: `${longOption180}长` }] });
+assert.match(longOption181Card[0]?.options[0]?.type === 'text' ? longOption181Card[0].options[0].label : '', /…$/);
 const runCard = withRunApproval([{ ...asked[0], id: 'q' }], ['vid_a', 'vid_b']);
 assert.equal(runCard.at(-1)?.mode, 'approve_run_node');
 assert.deepEqual(runCard.at(-1)?.options, [
@@ -8741,6 +8742,25 @@ async function runBatchDRegression(): Promise<void> {
     assert.equal(storyStage.facts.opponent_anchor, undefined, '非打斗生产技能不得推断或写入 opponent_anchor');
     const storyAnchorsArtifact = readTaskArtifact(storyConv.id, 'anchors', board.id);
     assert.doesNotMatch(storyAnchorsArtifact, /对手锚点/);
+
+    // 场景 C：选中非生产技能 sd25-pe-shot-director 发送消息时，用户消息应落库 playbookId 与 skillLabel
+    const skillPillConv = createCanvasAgentConversation(decoupleDb, 'user-decouple-1', board.id, 'Skill胶囊回归');
+    const skillPillRes = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        canvasId: board.id,
+        conversationId: skillPillConv.id,
+        playbookId: 'sd25-pe-shot-director',
+        message: '帮我写一条 8 秒动画提示词',
+      }),
+    });
+    assert.equal(skillPillRes.status, 200);
+    await skillPillRes.text();
+    const persistedSkillMsgs = listCanvasAgentMessages(decoupleDb, 'user-decouple-1', skillPillConv.id);
+    const persistedUserMsg = persistedSkillMsgs.find((item) => item.role === 'user');
+    assert.equal(persistedUserMsg?.metadata.playbookId, 'sd25-pe-shot-director');
+    assert.equal(persistedUserMsg?.metadata.skillLabel, 'Seedance 2.5 提示词导演');
   } finally {
     await new Promise<void>((resolve) => decoupleServer.close(() => resolve()));
     decoupleDb.close();
