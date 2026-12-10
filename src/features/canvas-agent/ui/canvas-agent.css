@@ -1,7 +1,7 @@
 .canvas-agent-layer {
   position: absolute;
   inset: 0;
-  z-index: 48;
+  z-index: 98;
   pointer-events: none;
   font-family:var(--font-sans);
   color: #e5e2e1;
@@ -1290,7 +1290,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
 
 .canvas-agent-mention-preview {
   position: fixed;
-  z-index: 80;
+  z-index: 160;
   display: none;
   width: 168px;
   padding: 6px;
