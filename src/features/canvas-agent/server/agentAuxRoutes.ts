@@ -175,7 +175,7 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           const doc = getCanvas(canvasId, true, { userId: req.authUser?.id || '' });
           const nodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
           const connections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
-          const title = originalName.replace(/\.[^.]+$/, '').trim().slice(0, 80) || '脚本文档';
+          const title = originalName.trim().slice(0, 80) || '脚本文档';
           const node: Record<string, unknown> = {
             id: `prompt_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`,
             type: 'prompt',
@@ -202,6 +202,7 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           return res.json({
             nodeId: node.id,
             title,
+            fileName: originalName,
             chars: text.length,
             lineCount: text.split(/\r?\n/).length,
             ...(pages ? { pages } : {}),

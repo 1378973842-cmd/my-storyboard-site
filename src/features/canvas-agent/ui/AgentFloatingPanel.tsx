@@ -48,10 +48,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { isInfiniteCanvasEditorOpen, flushCanvasAgentSave, withCanvasAgentNode, applyServerCanvasMutation, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
+import { isInfiniteCanvasEditorOpen, applyServerCanvasMutation, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
 import { CANVAS_GENERATOR_TYPES, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
-import { referenceClampLabels, mentionTitleToStore, referenceCapsuleLabel } from '../core/referencePrompt';
+import { referenceClampLabels } from '../core/referencePrompt';
 import { approveRunCard, parseAskAnswer, parseAskAnswers } from '../core/askCard';
 import { pendingExecutionFeedback, proposalWaitsForClick } from '../core/proposal';
 import {
@@ -311,10 +311,11 @@ function composerPlainText(root: HTMLElement): string {
     const kind = node.dataset.mentionKind;
     const id = node.dataset.mentionId;
     if ((kind === 'node' || kind === 'model') && id) {
+      if (out.endsWith('}}')) out += ' ';
       out += mentionChipToken({ kind, id });
       return;
     }
-    if (node.dataset.skillChip) return;
+    if (node.dataset.skillChip || node.dataset.dropAnchor) return;
     if (node.tagName === 'BR') {
       out += '\n';
       return;
@@ -390,18 +391,6 @@ function placeCaretAfter(node: Node) {
   sel.addRange(range);
 }
 
-function commitMentionTitle(id: string, input: HTMLInputElement) {
-  if (input.dataset.saved) return;
-  const stored = mentionTitleToStore(input.value);
-  if (!stored) return;
-  input.dataset.saved = '1';
-  withCanvasAgentNode(id, (node) => {
-    node.title = stored;
-  });
-  flushCanvasAgentSave();
-  input.replaceWith(document.createTextNode(stored));
-}
-
 function mentionPill(item: MentionInsert): HTMLSpanElement {
   const pill = document.createElement('span');
   pill.className = 'canvas-agent-skill-chip canvas-agent-mention-pill';
@@ -427,25 +416,14 @@ function mentionPill(item: MentionInsert): HTMLSpanElement {
   const source = item.kind === 'node'
     ? getCanvasSnapshot().nodes.find((node) => node.id === item.id)
     : undefined;
-  const semantic = source ? referenceCapsuleLabel(source, 0) : '';
-  const shown = semantic && semantic !== '参考图' ? semantic : item.label;
-  if (item.kind === 'node' && item.media === 'image' && semantic === '参考图') {
-    const nameInput = document.createElement('input');
-    nameInput.className = 'canvas-agent-mention-name';
-    nameInput.placeholder = '起名';
-    nameInput.setAttribute('aria-label', '参考图名字');
-    nameInput.addEventListener('mousedown', (event) => event.stopPropagation());
-    nameInput.addEventListener('keydown', (event) => {
-      event.stopPropagation();
-      if (event.key !== 'Enter') return;
-      event.preventDefault();
-      commitMentionTitle(item.id, nameInput);
-    });
-    nameInput.addEventListener('blur', () => commitMentionTitle(item.id, nameInput));
-    label.append(nameInput);
-  } else {
-    label.textContent = shown;
-  }
+  const sourceRecord = source as { title?: unknown; name?: unknown } | undefined;
+  const shown = String(
+    item.label
+    || sourceRecord?.title
+    || sourceRecord?.name
+    || item.id,
+  ).trim();
+  label.textContent = shown;
   pill.append(label);
   const preview = document.createElement('span');
   preview.className = 'canvas-agent-mention-preview';
@@ -493,6 +471,193 @@ function mentionPill(item: MentionInsert): HTMLSpanElement {
   return pill;
 }
 
+function sanitizeRangeInComposer(root: HTMLElement, range: Range, clientX?: number): Range {
+  const safe = document.createRange();
+  if (!root.contains(range.startContainer)) {
+    safe.selectNodeContents(root);
+    safe.collapse(false);
+    return safe;
+  }
+  const startEl = range.startContainer instanceof HTMLElement
+    ? range.startContainer
+    : range.startContainer.parentElement;
+  const locked = startEl?.closest('.canvas-agent-mention-pill, [data-skill-chip], [data-drop-anchor]');
+  if (locked && root.contains(locked)) {
+    if (locked.hasAttribute('data-skill-chip')) {
+      safe.setStartAfter(locked);
+    } else if (typeof clientX === 'number') {
+      const rect = locked.getBoundingClientRect();
+      if (clientX < rect.left + rect.width / 2) safe.setStartBefore(locked);
+      else safe.setStartAfter(locked);
+    } else {
+      safe.setStartAfter(locked);
+    }
+  } else {
+    safe.setStart(range.startContainer, range.startOffset);
+  }
+  const skillChip = root.querySelector(':scope > [data-skill-chip]');
+  if (skillChip && safe.startContainer === root && safe.startOffset === 0) {
+    safe.setStartAfter(skillChip);
+  }
+  safe.collapse(true);
+  return safe;
+}
+
+function resolveDropRangeInComposer(root: HTMLElement, clientX: number, clientY: number): Range | null {
+  const box = root.getBoundingClientRect();
+  if (clientX < box.left || clientX > box.right || clientY < box.top || clientY > box.bottom) {
+    return null;
+  }
+  const hitEl = document.elementFromPoint(clientX, clientY);
+  const locked = hitEl instanceof HTMLElement
+    ? hitEl.closest('.canvas-agent-mention-pill, [data-skill-chip], [data-drop-anchor]')
+    : null;
+  if (locked && root.contains(locked)) {
+    const range = document.createRange();
+    if (locked.hasAttribute('data-skill-chip')) {
+      range.setStartAfter(locked);
+    } else {
+      const rect = locked.getBoundingClientRect();
+      if (clientX < rect.left + rect.width / 2) range.setStartBefore(locked);
+      else range.setStartAfter(locked);
+    }
+    return sanitizeRangeInComposer(root, range, clientX);
+  }
+  let rawRange: Range | null = null;
+  const docAny = document as Document & {
+    caretRangeFromPoint?: (x: number, y: number) => Range | null;
+    caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+  };
+  if (typeof docAny.caretRangeFromPoint === 'function') {
+    rawRange = docAny.caretRangeFromPoint(clientX, clientY);
+  } else if (typeof docAny.caretPositionFromPoint === 'function') {
+    const pos = docAny.caretPositionFromPoint(clientX, clientY);
+    if (pos?.offsetNode) {
+      rawRange = document.createRange();
+      rawRange.setStart(pos.offsetNode, pos.offset);
+      rawRange.collapse(true);
+    }
+  }
+  if (rawRange && root.contains(rawRange.startContainer)) {
+    return sanitizeRangeInComposer(root, rawRange, clientX);
+  }
+  const fallback = document.createRange();
+  fallback.selectNodeContents(root);
+  fallback.collapse(false);
+  return sanitizeRangeInComposer(root, fallback, clientX);
+}
+
+function measureDropCaret(
+  root: HTMLElement,
+  fieldEl: HTMLElement,
+  range: Range,
+): { x: number; y: number; height: number } | null {
+  const fieldRect = fieldEl.getBoundingClientRect();
+  const rootRect = root.getBoundingClientRect();
+  const clampResult = (left: number, top: number, rawHeight: number) => ({
+    x: Math.max(0, Math.min(Math.max(0, fieldRect.width - 2), left - fieldRect.left)),
+    y: Math.max(0, top - fieldRect.top),
+    height: Math.max(16, Math.min(24, rawHeight || 20)),
+  });
+  const rects = [...range.getClientRects()].filter((r) => r.height > 0);
+  if (rects.length) {
+    const first = rects[0];
+    return clampResult(first.left, first.top, first.height);
+  }
+  const { startContainer, startOffset } = range;
+  if (startContainer.nodeType === Node.TEXT_NODE) {
+    const textNode = startContainer as Text;
+    const len = textNode.length;
+    if (len > 0) {
+      const probe = document.createRange();
+      if (startOffset > 0) {
+        probe.setStart(textNode, startOffset - 1);
+        probe.setEnd(textNode, startOffset);
+        const r = probe.getBoundingClientRect();
+        if (r.height > 0) return clampResult(r.right, r.top, r.height);
+      }
+      if (startOffset < len) {
+        probe.setStart(textNode, startOffset);
+        probe.setEnd(textNode, startOffset + 1);
+        const r = probe.getBoundingClientRect();
+        if (r.height > 0) return clampResult(r.left, r.top, r.height);
+      }
+    }
+  } else if (startContainer === root) {
+    const children = [...root.childNodes];
+    const prevEl = children.slice(0, startOffset).reverse().find((n): n is HTMLElement => n instanceof HTMLElement);
+    if (prevEl) {
+      const r = prevEl.getBoundingClientRect();
+      if (r.height > 0) return clampResult(r.right + 1, r.top, r.height);
+    }
+    const nextEl = children.slice(startOffset).find((n): n is HTMLElement => n instanceof HTMLElement);
+    if (nextEl) {
+      const r = nextEl.getBoundingClientRect();
+      if (r.height > 0) return clampResult(r.left - 1, r.top, r.height);
+    }
+  }
+  return clampResult(rootRect.left + 1, rootRect.top + 3, 20);
+}
+
+function insertDropAnchor(root: HTMLElement, preferredRange?: Range | null): HTMLSpanElement {
+  const anchor = document.createElement('span');
+  anchor.className = 'canvas-agent-drop-anchor';
+  anchor.contentEditable = 'false';
+  anchor.dataset.dropAnchor = '1';
+  anchor.textContent = '上传中…';
+  let targetRange: Range | null = null;
+  if (preferredRange && root.contains(preferredRange.startContainer)) {
+    targetRange = sanitizeRangeInComposer(root, preferredRange);
+  } else {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount && root.contains(sel.anchorNode)) {
+      targetRange = sanitizeRangeInComposer(root, sel.getRangeAt(0));
+    }
+  }
+  if (!targetRange) {
+    targetRange = document.createRange();
+    targetRange.selectNodeContents(root);
+    targetRange.collapse(false);
+    targetRange = sanitizeRangeInComposer(root, targetRange);
+  }
+  targetRange.insertNode(anchor);
+  return anchor;
+}
+
+function replaceAnchorWithMentions(
+  root: HTMLElement,
+  anchor: HTMLSpanElement | null,
+  items: MentionInsert[],
+): void {
+  if (!items.length) {
+    if (anchor && anchor.parentNode) anchor.remove();
+    return;
+  }
+  const fragment = document.createDocumentFragment();
+  let insertedAny = false;
+  for (const item of items) {
+    const existing = root.querySelector(
+      `[data-mention-kind="${item.kind}"][data-mention-id="${CSS.escape(item.id)}"]`,
+    );
+    if (existing) continue;
+    fragment.append(mentionPill(item));
+    insertedAny = true;
+  }
+  if (!insertedAny) {
+    if (anchor && anchor.parentNode) anchor.remove();
+    return;
+  }
+  const trailingSpace = document.createTextNode(' ');
+  fragment.append(trailingSpace);
+  if (anchor && anchor.parentNode && root.contains(anchor)) {
+    anchor.replaceWith(fragment);
+  } else {
+    root.append(fragment);
+  }
+  root.focus();
+  placeCaretAfter(trailingSpace);
+}
+
 function insertMentionPill(root: HTMLElement, item: MentionInsert) {
   const sel = window.getSelection();
   let anchor: Text | null = null;
@@ -522,9 +687,7 @@ function insertMentionPill(root: HTMLElement, item: MentionInsert) {
   } else {
     root.append(pill, space);
   }
-  const nameInput = pill.querySelector('input');
-  if (nameInput instanceof HTMLInputElement) nameInput.focus();
-  else placeCaretAfter(space);
+  placeCaretAfter(space);
 }
 
 function useCanvasEditorVisible(active: boolean): boolean {
@@ -880,10 +1043,13 @@ export function AgentFloatingPanel({
   const [scriptUploading, setScriptUploading] = useState(false);
   const [mediaUploading, setMediaUploading] = useState(false);
   const [fileDragOver, setFileDragOver] = useState(false);
+  const [dropCaret, setDropCaret] = useState<{ x: number; y: number; height: number } | null>(null);
   const dragDepthRef = useRef(0);
+  const dropRangeRef = useRef<Range | null>(null);
   const [pendingAttachIds, setPendingAttachIds] = useState<string[]>([]);
   const [pendingGuide, setPendingGuide] = useState<{ skillId: string; prompt: string } | null>(null);
   const [pendingScriptPicker, setPendingScriptPicker] = useState(false);
+  const fieldRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
   const startedAt = useRef(0);
@@ -1443,11 +1609,15 @@ export function AgentFloatingPanel({
     if (!open) {
       dragDepthRef.current = 0;
       setFileDragOver(false);
+      dropRangeRef.current = null;
+      setDropCaret(null);
       return;
     }
     const resetDrag = () => {
       dragDepthRef.current = 0;
       setFileDragOver(false);
+      dropRangeRef.current = null;
+      setDropCaret(null);
     };
     window.addEventListener('dragend', resetDrag);
     window.addEventListener('drop', resetDrag);
@@ -2742,7 +2912,7 @@ export function AgentFloatingPanel({
     return () => window.clearTimeout(timer);
   }, [open, pendingScriptPicker]);
 
-  const importFilesIntoComposer = useCallback(async (rawFiles: FileList | File[]) => {
+  const importFilesIntoComposer = useCallback(async (rawFiles: FileList | File[], preferredRange?: Range | null) => {
     const files = [...(rawFiles || [])].filter(Boolean);
     if (!files.length) return;
     const extOf = (file: File) => (file.name.match(/\.([^.]+)$/)?.[1] || '').toLowerCase();
@@ -2757,24 +2927,36 @@ export function AgentFloatingPanel({
       file.type.startsWith('video/') ||
       ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif', 'svg', 'mp4', 'webm', 'mov', 'm4v', 'avi', 'mkv'].includes(extOf(file))
     );
-    const scriptFiles = files.filter(isScriptFile);
-    const mediaFiles = files.filter((file) => !isScriptFile(file) && isMediaFile(file));
-    const skippedCount = files.length - scriptFiles.length - mediaFiles.length;
-    if (!scriptFiles.length && !mediaFiles.length) {
+    const entries: Array<{ index: number; file: File; kind: 'script' | 'media' }> = [];
+    files.forEach((file, index) => {
+      if (isScriptFile(file)) {
+        entries.push({ index, file, kind: 'script' });
+      } else if (isMediaFile(file)) {
+        entries.push({ index, file, kind: 'media' });
+      }
+    });
+    const skippedCount = files.length - entries.length;
+    if (!entries.length) {
       setError('仅支持拖入或上传图片、视频及 .txt / .md / .docx / .pdf 文档。');
       return;
     }
     setError('');
     setMenu('');
+    const scriptEntries = entries.filter((item) => item.kind === 'script');
+    const mediaEntries = entries.filter((item) => item.kind === 'media');
     const scriptSummaries: Array<{ title: string; chars: number; lineCount: number; pages?: number; longScript: boolean }> = [];
     let importedMediaCount = 0;
+    const root = composerRef.current;
+    const anchor = root ? insertDropAnchor(root, preferredRange) : null;
+    if (root) setInput(composerPlainText(root));
     try {
-      if (scriptFiles.length) {
+      const mentionByIndex = new Map<number, MentionInsert>();
+      if (scriptEntries.length) {
         setScriptUploading(true);
         const canvasId = getCanvasSnapshot().canvasId;
-        for (const file of scriptFiles) {
+        for (const entry of scriptEntries) {
           const form = new FormData();
-          form.append('file', file);
+          form.append('file', entry.file);
           form.append('canvasId', canvasId);
           const response = await fetch('/api/canvas-agent/upload-script', {
             method: 'POST',
@@ -2784,6 +2966,7 @@ export function AgentFloatingPanel({
           const data = await response.json() as {
             nodeId?: string;
             title?: string;
+            fileName?: string;
             chars?: number;
             lineCount?: number;
             pages?: number;
@@ -2795,15 +2978,15 @@ export function AgentFloatingPanel({
             throw new Error(data.error || '脚本文档上传失败。');
           }
           if (data.node) applyServerCanvasMutation({ nodes: [data.node] });
-          addMention({
+          mentionByIndex.set(entry.index, {
             kind: 'node',
             id: data.nodeId,
-            label: data.title,
+            label: data.fileName || data.title || entry.file.name,
             thumb: '',
             preview: '',
           });
           scriptSummaries.push({
-            title: data.title,
+            title: data.fileName || data.title,
             chars: data.chars || 0,
             lineCount: data.lineCount || 0,
             pages: data.pages,
@@ -2811,12 +2994,14 @@ export function AgentFloatingPanel({
           });
         }
       }
-      if (mediaFiles.length) {
+      if (mediaEntries.length) {
         setMediaUploading(true);
         setNotice('正在上传素材并同步到画布…');
-        const created = await importMediaFilesForAgent(mediaFiles);
-        for (const item of created) {
-          addMention({
+        const created = await importMediaFilesForAgent(mediaEntries.map((item) => item.file));
+        created.forEach((item, offset) => {
+          const entry = mediaEntries[offset];
+          if (!entry) return;
+          mentionByIndex.set(entry.index, {
             kind: 'node',
             id: item.id,
             label: item.title,
@@ -2824,8 +3009,16 @@ export function AgentFloatingPanel({
             preview: item.url,
             media: item.media,
           });
-        }
+        });
         importedMediaCount = created.length;
+      }
+      const orderedMentions = entries
+        .map((entry) => mentionByIndex.get(entry.index))
+        .filter((item): item is MentionInsert => Boolean(item));
+      if (root) {
+        replaceAnchorWithMentions(root, anchor, orderedMentions);
+        setInput(composerPlainText(root));
+        setMentionQuery(null);
       }
       const skipText = skippedCount ? `（已跳过 ${skippedCount} 个不支持的文件）` : '';
       if (scriptSummaries.length === 1 && importedMediaCount === 0) {
@@ -2839,12 +3032,20 @@ export function AgentFloatingPanel({
       }
       requestAnimationFrame(() => composerRef.current?.focus());
     } catch (uploadError) {
+      if (anchor && anchor.parentNode) {
+        anchor.remove();
+        syncComposer();
+      }
       setError(uploadError instanceof Error ? uploadError.message : String(uploadError));
     } finally {
+      if (anchor && anchor.parentNode) {
+        anchor.remove();
+        syncComposer();
+      }
       setScriptUploading(false);
       setMediaUploading(false);
     }
-  }, [addMention]);
+  }, [syncComposer]);
 
   const sendMessage = useCallback(() => {
     const text = composerRef.current ? composerPlainText(composerRef.current) : input.trim();
@@ -3426,34 +3627,45 @@ export function AgentFloatingPanel({
               event.stopPropagation();
               event.dataTransfer.dropEffect = 'copy';
               if (!fileDragOver) setFileDragOver(true);
+              const root = composerRef.current;
+              const field = fieldRef.current;
+              if (root && field) {
+                const range = resolveDropRangeInComposer(root, event.clientX, event.clientY);
+                dropRangeRef.current = range ? range.cloneRange() : null;
+                setDropCaret(range ? measureDropCaret(root, field, range) : null);
+              }
             }}
             onDragLeave={(event) => {
               if (!isExternalFileDrag(event.dataTransfer)) return;
               event.preventDefault();
               event.stopPropagation();
               dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-              if (dragDepthRef.current === 0) setFileDragOver(false);
+              if (dragDepthRef.current === 0) {
+                setFileDragOver(false);
+                dropRangeRef.current = null;
+                setDropCaret(null);
+              }
             }}
             onDrop={(event) => {
               if (!isExternalFileDrag(event.dataTransfer)) return;
               event.preventDefault();
               event.stopPropagation();
+              const root = composerRef.current;
+              const finalRange = (root ? resolveDropRangeInComposer(root, event.clientX, event.clientY) : null)
+                || dropRangeRef.current;
               dragDepthRef.current = 0;
               setFileDragOver(false);
+              dropRangeRef.current = null;
+              setDropCaret(null);
               const dropped = event.dataTransfer?.files?.length
                 ? [...event.dataTransfer.files]
                 : [...(event.dataTransfer?.items || [])]
                     .filter((item) => item.kind === 'file')
                     .map((item) => item.getAsFile())
                     .filter((file): file is File => Boolean(file));
-              if (dropped.length) void importFilesIntoComposer(dropped);
+              if (dropped.length) void importFilesIntoComposer(dropped, finalRange);
             }}
           >
-            {fileDragOver ? (
-              <div className="canvas-agent-drop-hint" aria-hidden="true">
-                <span>松手添加图片、视频或文档到画布与对话</span>
-              </div>
-            ) : null}
             {!floating && !expanded ? (
               <div
                 className="canvas-agent-resize is-dock-left"
@@ -4347,7 +4559,14 @@ export function AgentFloatingPanel({
                     ))}
                   </div>
                 ) : null}
-                <div className="canvas-agent-field">
+                <div ref={fieldRef} className="canvas-agent-field">
+                  {dropCaret ? (
+                    <span
+                      className="canvas-agent-drop-caret"
+                      style={{ left: `${dropCaret.x}px`, top: `${dropCaret.y}px`, height: `${dropCaret.height}px` }}
+                      aria-hidden="true"
+                    />
+                  ) : null}
                   <div
                     ref={composerRef}
                     className={`canvas-agent-composer-input${input.trim() ? '' : ' is-empty'}`}
