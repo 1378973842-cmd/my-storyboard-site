@@ -52,6 +52,11 @@ import {
   RUNNINGHUB_NB3_UPSAMPLE_PATH,
 } from '../../services/runningHubStoryboardImage';
 import { guessExtFromMime } from '../../services/canvasGenerations';
+import {
+  buildNb3CutoutPrompt,
+  selectAutoNb3Resolution,
+  validateNb3ToolSubmitPayload,
+} from '../../services/runningHubNb3Tools';
 import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES } from './core/reactLoopTools';
 import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup } from './core/turnToolHistory';
 import { computeCanvasAutoLayout, estimateNodeSize, markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
@@ -9073,11 +9078,57 @@ async function runBatchK1Regression() {
   assert.match(engineSrc, /data-action="download-svg"/);
 }
 
+/** 批次 K2 回归：验证拆图层 NB3 适配、nb3-tool 路由与校验、K1 多图排版/layerGroup 落板及透明棋盘格 */
+function runBatchK2Regression() {
+  // 1) nb3-tool 纯校验与辅助逻辑
+  assert.equal(selectAutoNb3Resolution(800, 1200), '1K');
+  assert.equal(selectAutoNb3Resolution(2048, 1536), '2K');
+  assert.equal(selectAutoNb3Resolution(3000, 1800), '4K');
+  assert.match(buildNb3CutoutPrompt('青花瓷瓶'), /青花瓷瓶/);
+  assert.match(buildNb3CutoutPrompt(''), /去除背景并保留清晰边缘与透明背景/);
+
+  assert.throws(
+    () => validateNb3ToolSubmitPayload({ tool: 'mask_repaint', imageUrl: '/uploads/a.png', prompt: '改衣服' }),
+    /maskUrl/
+  );
+  assert.throws(
+    () => validateNb3ToolSubmitPayload({ tool: 'upscale', imageUrl: '/uploads/a.png', resolution: '1K' }),
+    /2K \/ 4K \/ 8K/
+  );
+  const cutoutValid = validateNb3ToolSubmitPayload({ tool: 'cutout', imageUrl: '/uploads/a.png', prompt: '人物' });
+  assert.equal(cutoutValid.tool, 'cutout');
+  assert.equal(cutoutValid.preserveOriginalSize, true);
+
+  // 2) 后端 layerDecomposeRoutes & server 注册检查
+  const ldSrc = readFileSync(new URL('../../services/layerDecomposeRoutes.ts', import.meta.url), 'utf8');
+  assert.match(ldSrc, /engine === "nano-banana-3"/);
+  assert.match(ldSrc, /preserveOriginalSize/);
+  assert.match(ldSrc, /背景图层/);
+  assert.match(ldSrc, /normalized: \[0, 0, 1000, 1000\]/);
+
+  const serverSrc = readFileSync(new URL('../../../server.ts', import.meta.url), 'utf8');
+  assert.match(serverSrc, /registerRunningHubNb3ToolRoutes/);
+
+  // 3) 前端 4 工具 + 多图排版 + layerGroup + 棋盘格检查
+  const engineSrc = readFileSync(new URL('../../lib/infiniteCanvas/canvasEngine.js', import.meta.url), 'utf8');
+  assert.match(engineSrc, /spawnNb3LayerGroupFromImages/);
+  assert.match(engineSrc, /composeMaskRepaintBinaryMaskPng/);
+  assert.match(engineSrc, /pollNb3ToolTask/);
+  assert.match(engineSrc, /\/api\/runninghub\/v2\/nb3-tool\/submit/);
+  assert.match(engineSrc, /is-transparent-media/);
+  assert.match(engineSrc, /NB3 结果/);
+
+  const icCss = readFileSync(new URL('../../components/InfiniteCanvas/infinite-canvas.css', import.meta.url), 'utf8');
+  assert.match(icCss, /\.node\.is-transparent-media \.image-preview-wrap/);
+  assert.match(icCss, /\.infinite-canvas-root:not\(\.theme-dark\) \.node\.is-transparent-media \.image-preview-wrap/);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
 runBatchIRegression();
 runBatchJRegression();
 await runBatchK1Regression();
+runBatchK2Regression();
 
 console.log('canvas-agent self-check: ok');

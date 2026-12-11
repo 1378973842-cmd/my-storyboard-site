@@ -1021,28 +1021,34 @@ async function uploadMediaBinaryToRunningHub(
   throw new Error(`RunningHub 媒体上传未返回 download_url：${JSON.stringify(raw).slice(0, 400)}`);
 }
 
+/** 读取站内 /uploads、data URL 或 http(s) 图片为 Buffer（用于尺寸检测与 sharp 后处理） */
+export async function readMediaBufferForInput(
+  input: string,
+  projectRoot: string
+): Promise<{ buf: Buffer; mime: string } | null> {
+  const trimmed = String(input || "").trim();
+  if (!trimmed) return null;
+  const local = await readLocalInputBuffer(trimmed, projectRoot);
+  if (local) return { buf: local.buf, mime: local.mime };
+  if (/^https?:\/\//i.test(trimmed)) {
+    const res = await fetch(trimmed);
+    if (!res.ok) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    const mime = (res.headers.get("content-type") || "image/png").split(";")[0].trim() || "image/png";
+    return { buf, mime };
+  }
+  return null;
+}
+
 /**
  * Nano Banana 3 8K 超分前尺寸核验：若任一本地可读参考图最长边 < 1800px，明确报错拦截，避免上游无效扣费。
  */
 export async function assertNb3Upsample8kMinEdge(inputs: string[], projectRoot: string): Promise<void> {
   for (const input of inputs) {
-    const trimmed = String(input || "").trim();
-    if (!trimmed) continue;
-    let buf: Buffer | null = null;
-    const local = await readLocalInputBuffer(trimmed, projectRoot);
-    if (local) {
-      buf = local.buf;
-    } else if (/^https?:\/\//i.test(trimmed)) {
-      try {
-        const res = await fetch(trimmed);
-        if (res.ok) buf = Buffer.from(await res.arrayBuffer());
-      } catch {
-        /* ignore remote probe errors and let upstream decide */
-      }
-    }
-    if (!buf) continue;
+    const got = await readMediaBufferForInput(input, projectRoot).catch(() => null);
+    if (!got?.buf) continue;
     try {
-      const meta = await sharp(buf).metadata();
+      const meta = await sharp(got.buf).metadata();
       const maxEdge = Math.max(Number(meta.width || 0), Number(meta.height || 0));
       if (maxEdge > 0 && maxEdge < 1800) {
         throw new Error("Nano Banana 3 的 8K 超分要求原图已达到 2K 档，请先超分到 2K 后再升 8K");
@@ -1206,6 +1212,7 @@ export async function runStoryboardRunningHubNb3Job(opts: {
   systemPrompt?: string;
   enableWebSearch?: boolean;
   enableImageSearch?: boolean;
+  flattenAlpha?: boolean;
   projectRoot: string;
 }): Promise<RunningHubMultiResult> {
   const env = getStoryboardImageEnv();
@@ -1225,7 +1232,10 @@ export async function runStoryboardRunningHubNb3Job(opts: {
   }
 
   const imageUrls = rawImages.length > 0
-    ? await resolveInputsToRunningHubUrls(rawImages, opts.projectRoot, env, { maxInputs: 14 })
+    ? await resolveInputsToRunningHubUrls(rawImages, opts.projectRoot, env, {
+        maxInputs: 14,
+        ...(opts.flattenAlpha ? { flattenAlpha: true } : {}),
+      })
     : [];
 
   let videoUrl = "";

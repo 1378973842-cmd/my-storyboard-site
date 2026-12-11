@@ -130,12 +130,16 @@ export type LayerGroupNodeLike = {
   [key: string]: unknown;
 };
 
+export type LayerDecomposeEngine = 'seedream' | 'nano-banana-3';
+
 export type LayerDecomposeOptions = {
   prompt?: string;
   maxImages?: number;
-  resolution?: 'auto' | '1K' | '1.5K' | '2K';
+  resolution?: 'auto' | '1K' | '1.5K' | '2K' | '4K';
   textRecognition?: boolean;
   outputFormat?: 'png' | 'jpeg';
+  engine?: LayerDecomposeEngine;
+  preserveOriginalSize?: boolean;
 };
 
 export const LAYER_DECOMPOSE_DEFAULTS: Required<LayerDecomposeOptions> = {
@@ -144,6 +148,8 @@ export const LAYER_DECOMPOSE_DEFAULTS: Required<LayerDecomposeOptions> = {
   resolution: 'auto',
   textRecognition: false,
   outputFormat: 'png',
+  engine: 'seedream',
+  preserveOriginalSize: true,
 };
 
 export type LayerDecomposeResultLayer = {
@@ -1146,6 +1152,7 @@ export type DecomposeInlineMode = "smart" | "box" | "desc";
 
 export type DecomposeInlineState = {
   mode: DecomposeInlineMode;
+  engine: LayerDecomposeEngine;
   textRecognition: boolean;
   resolution: string;
   maxImages: number;
@@ -1155,6 +1162,7 @@ export type DecomposeInlineState = {
 
 export const DECOMPOSE_INLINE_DEFAULTS: DecomposeInlineState = {
   mode: "smart",
+  engine: "seedream",
   textRecognition: false,
   resolution: "auto",
   maxImages: 10,
@@ -1162,9 +1170,13 @@ export const DECOMPOSE_INLINE_DEFAULTS: DecomposeInlineState = {
   crop: { x: 0.2, y: 0.2, w: 0.6, h: 0.6 },
 };
 
-/** 图片节点下方内联拆层胶囊条（3 模式 + 提取文字 + 分辨率/层数 + 确认） */
+/** 图片节点下方内联拆层胶囊条（3 模式 + 引擎切换 + 提取文字 + 分辨率/层数 + 确认） */
 export function imageDecomposeBarHtml(state: DecomposeInlineState, en: boolean): string {
   const mode = state.mode || "smart";
+  const engine: LayerDecomposeEngine = state.engine === "nano-banana-3" ? "nano-banana-3" : "seedream";
+  const isNb3 = engine === "nano-banana-3";
+  const resChoices = isNb3 ? ["2K", "4K"] : ["auto", "1K", "2K"];
+  const activeRes = resChoices.includes(String(state.resolution || "")) ? String(state.resolution) : (isNb3 ? "2K" : "auto");
   const tab = (id: DecomposeInlineMode, zh: string, enLabel: string) =>
     `<button type="button" class="lg-dec-tab${mode === id ? " is-on" : ""}" data-dec-mode="${id}" aria-pressed="${mode === id}">${escapeHtml(text(en, zh, enLabel))}</button>`;
   return `<div class="lg-dec-bar" data-lg-dec-bar>
@@ -1173,10 +1185,14 @@ export function imageDecomposeBarHtml(state: DecomposeInlineState, en: boolean):
             ${tab("box", "框选拆分", "Box")}
             ${tab("desc", "按描述拆分", "Describe")}
         </div>
+        <select class="lg-dec-res lg-dec-engine" data-dec-engine aria-label="engine">
+            <option value="seedream"${!isNb3 ? " selected" : ""}>Seedream 5.5</option>
+            <option value="nano-banana-3"${isNb3 ? " selected" : ""}>Nano Banana 3</option>
+        </select>
         ${mode === "desc" ? `<input class="lg-dec-prompt" data-dec-prompt value="${escapeHtml(state.prompt || "")}" placeholder="${escapeHtml(text(en, "输入想单独拆出的元素，例如：金色立体标题文字", "Describe the element to extract"))}">` : ""}
-        <label class="lg-dec-toggle"><input type="checkbox" data-dec-text${state.textRecognition ? " checked" : ""}><span>${escapeHtml(text(en, "提取文字", "Text"))}</span></label>
-        <select class="lg-dec-res" data-dec-res aria-label="resolution">${["auto", "1K", "2K"].map((value) => `<option value="${value}"${state.resolution === value ? " selected" : ""}>${value === "auto" ? escapeHtml(text(en, "自动", "Auto")) : value}</option>`).join("")}</select>
-        <select class="lg-dec-count" data-dec-count aria-label="max layers">${[4, 6, 10].map((value) => `<option value="${value}"${state.maxImages === value ? " selected" : ""}>${value}${escapeHtml(text(en, " 层", " layers"))}</option>`).join("")}</select>
+        ${isNb3 ? "" : `<label class="lg-dec-toggle"><input type="checkbox" data-dec-text${state.textRecognition ? " checked" : ""}><span>${escapeHtml(text(en, "提取文字", "Text"))}</span></label>`}
+        <select class="lg-dec-res" data-dec-res aria-label="resolution">${resChoices.map((value) => `<option value="${value}"${activeRes === value ? " selected" : ""}>${value === "auto" ? escapeHtml(text(en, "自动", "Auto")) : value}</option>`).join("")}</select>
+        ${isNb3 ? "" : `<select class="lg-dec-count" data-dec-count aria-label="max layers">${[4, 6, 10].map((value) => `<option value="${value}"${state.maxImages === value ? " selected" : ""}>${value}${escapeHtml(text(en, " 层", " layers"))}</option>`).join("")}</select>`}
         <button type="button" class="lg-dec-confirm" data-dec-confirm>${escapeHtml(text(en, "确认拆分", "Split"))}</button>
     </div>`;
 }
@@ -3408,19 +3424,28 @@ export function normalizeDecomposeOptions(
 ): Required<LayerDecomposeOptions> {
   const raw = options || {};
   const maxImages = Math.round(Number(raw.maxImages));
-  const resolution = String(raw.resolution || LAYER_DECOMPOSE_DEFAULTS.resolution) as
+  const engine: LayerDecomposeEngine =
+    String(raw.engine || LAYER_DECOMPOSE_DEFAULTS.engine).trim().toLowerCase() === 'nano-banana-3'
+      ? 'nano-banana-3'
+      : 'seedream';
+  const resolution = String(raw.resolution || (engine === 'nano-banana-3' ? '2K' : LAYER_DECOMPOSE_DEFAULTS.resolution)) as
     | 'auto'
     | '1K'
     | '1.5K'
-    | '2K';
+    | '2K'
+    | '4K';
+  const allowedRes = engine === 'nano-banana-3' ? ['2K', '4K'] : ['auto', '1K', '1.5K', '2K'];
+  const fallbackRes = engine === 'nano-banana-3' ? '2K' : 'auto';
   return {
     prompt: String(raw.prompt || '').slice(0, 2000),
     maxImages: Number.isFinite(maxImages)
       ? Math.max(2, Math.min(100, maxImages))
       : LAYER_DECOMPOSE_DEFAULTS.maxImages,
-    resolution: ['auto', '1K', '1.5K', '2K'].includes(resolution) ? resolution : 'auto',
+    resolution: (allowedRes.includes(resolution) ? resolution : fallbackRes) as Required<LayerDecomposeOptions>['resolution'],
     textRecognition: Boolean(raw.textRecognition),
     outputFormat: 'png',
+    engine,
+    preserveOriginalSize: raw.preserveOriginalSize !== false,
   };
 }
 
@@ -3460,6 +3485,8 @@ export async function submitLayerDecompose(
     maxImages: opts.maxImages,
     textRecognition: opts.textRecognition,
     outputFormat: opts.outputFormat,
+    engine: opts.engine,
+    preserveOriginalSize: opts.preserveOriginalSize,
   };
   const res = await fetch('/api/ai/layer-decompose', {
     method: 'POST',

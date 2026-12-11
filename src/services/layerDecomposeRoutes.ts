@@ -28,7 +28,12 @@ import {
 } from "./runningHubLayerDecompose.js";
 import { isOssEnabled, mapUploadsPathToKey, uploadBufferToOss } from "./ossStore.js";
 import { recordFileOwnership } from "./canvasGenerations.js";
-import { isPublicRunningHubImageUrl } from "./runningHubStoryboardImage.js";
+import {
+  getStoryboardImageEnv,
+  isPublicRunningHubImageUrl,
+  readMediaBufferForInput,
+  runStoryboardRunningHubNb3Job,
+} from "./runningHubStoryboardImage.js";
 
 export type LayerDecomposeRouteDeps = {
   projectRoot: string;
@@ -77,6 +82,8 @@ type LayerTask = {
   options: Record<string, unknown>;
   lastStatus: string;
   rawLogged: boolean;
+  engine?: "seedream" | "nano-banana-3";
+  nb3Error?: string;
   final?: LayerDecomposeFinal;
   inflight?: Promise<LayerDecomposeFinal>;
 };
@@ -161,16 +168,16 @@ async function downloadLayerImage(url: string): Promise<{ buffer: Buffer; mime: 
   }
 }
 
-/** 24h → 永久：写 OSS（启用时）+ 本地兜底，返回站内同源路径 */
-async function persistLayerImage(
+/** 写入单张图层 PNG Buffer 至本地/OSS 并测出真实像素宽高 */
+async function persistLayerBuffer(
   projectRoot: string,
   taskId: string,
   index: number,
-  sourceUrl: string,
+  buffer: Buffer,
+  mime: string,
   db: InstanceType<typeof Database> | undefined,
   userId: string
 ): Promise<{ url: string; width: number; height: number }> {
-  const { buffer, mime } = await downloadLayerImage(sourceUrl);
   const filename = layerFileName(taskId, index);
   const webPath = `/uploads/${LAYER_UPLOAD_SUBDIR}/${filename}`;
   const abs = path.join(projectRoot, "public", "uploads", LAYER_UPLOAD_SUBDIR, filename);
@@ -206,6 +213,19 @@ async function persistLayerImage(
     }
   }
   return { url: webPath, width, height };
+}
+
+/** 24h → 永久：写 OSS（启用时）+ 本地兜底，返回站内同源路径 */
+async function persistLayerImage(
+  projectRoot: string,
+  taskId: string,
+  index: number,
+  sourceUrl: string,
+  db: InstanceType<typeof Database> | undefined,
+  userId: string
+): Promise<{ url: string; width: number; height: number }> {
+  const { buffer, mime } = await downloadLayerImage(sourceUrl);
+  return persistLayerBuffer(projectRoot, taskId, index, buffer, mime, db, userId);
 }
 
 /** 并发转存所有图层（失败重试一次，仍失败则保留上游临时链接） */
@@ -326,6 +346,97 @@ function ensureFinal(
   });
 }
 
+/** 后台执行 Nano Banana 3 图层拆分并写入任务终态 */
+async function runNb3LayerDecomposeJob(
+  task: LayerTask,
+  imageUrl: string,
+  origW: number,
+  origH: number,
+  nb3Resolution: "2K" | "4K",
+  prompt: string,
+  preserveOriginalSize: boolean,
+  deps: LayerDecomposeRouteDeps
+): Promise<void> {
+  try {
+    const result = await runStoryboardRunningHubNb3Job({
+      prompt,
+      image_inputs: [imageUrl],
+      nb3Mode: "layer_decompose",
+      image_size: nb3Resolution,
+      thinkingLevel: "high",
+      projectRoot: deps.projectRoot,
+    });
+    const urls = (result.imageUrls || []).filter(Boolean);
+    if (!urls.length) {
+      throw new Error("Nano Banana 3 拆层任务未返回任何图片");
+    }
+    const persisted: PersistedLayer[] = [];
+    for (let index = 0; index < urls.length; index += 1) {
+      const { buffer, mime } = await downloadLayerImage(urls[index]);
+      let finalBuffer = buffer;
+      let finalMime = mime;
+      if (preserveOriginalSize && origW > 0 && origH > 0) {
+        finalBuffer = await sharp(buffer)
+          .resize(origW, origH, { fit: "fill", kernel: "lanczos3" })
+          .png()
+          .toBuffer();
+        finalMime = "image/png";
+      }
+      const saved = await persistLayerBuffer(
+        deps.projectRoot,
+        task.taskId,
+        index,
+        finalBuffer,
+        finalMime,
+        deps.db,
+        task.userId
+      );
+      const isBase = index === 0;
+      persisted.push({
+        id: isBase ? "layer_0" : `layer_${index}`,
+        zIndex: isBase ? 0 : index,
+        name: isBase ? "背景图层" : `图层 ${index}`,
+        description: "",
+        recognizedText: "",
+        imageUrl: saved.url,
+        boundingBox: { normalized: [0, 0, 1000, 1000] },
+        isBase,
+        background: isBase ? "opaque" : "transparent",
+        width: saved.width || origW || 0,
+        height: saved.height || origH || 0,
+      });
+    }
+    const base = persisted[0];
+    const baseWidth = origW || Number(base?.width || 0);
+    const baseHeight = origH || Number(base?.height || 0);
+    task.final = {
+      taskId: task.taskId,
+      status: "SUCCESS",
+      layers: persisted,
+      baseWidth,
+      baseHeight,
+      usage: null,
+      temporaryCount: 0,
+      inputUploaded: false,
+    };
+    task.lastStatus = "SUCCESS";
+    task.updatedAt = Date.now();
+    console.log("[ai/layer-decompose:nb3] done", {
+      taskId: task.taskId,
+      layers: persisted.length,
+      base: `${baseWidth}x${baseHeight}`,
+    });
+  } catch (err) {
+    task.lastStatus = "FAILED";
+    task.nb3Error = errorText(err) || "Nano Banana 3 图层拆分失败";
+    task.updatedAt = Date.now();
+    console.warn("[ai/layer-decompose:nb3] failed", {
+      taskId: task.taskId,
+      error: task.nb3Error,
+    });
+  }
+}
+
 /** 提交：立即返回 taskId，后端不再阻塞轮询 */
 async function handleSubmit(
   req: Request,
@@ -338,6 +449,75 @@ async function handleSubmit(
     res.status(400).json({ error: "缺少 imageUrl（待拆分的图片）" });
     return;
   }
+  const engine =
+    String(payload.engine || "seedream").trim().toLowerCase() === "nano-banana-3"
+      ? "nano-banana-3"
+      : "seedream";
+  const preserveOriginalSize = payload.preserveOriginalSize !== false;
+
+  if (engine === "nano-banana-3") {
+    const sbEnv = getStoryboardImageEnv();
+    if (!sbEnv.apiKey) {
+      res.status(500).json({ error: "未配置 STORYBOARD_IMAGE_API_KEY / RUNNINGHUB_API_KEY" });
+      return;
+    }
+    pruneTasks();
+    let origW = 0;
+    let origH = 0;
+    try {
+      const src = await readMediaBufferForInput(imageUrl, deps.projectRoot);
+      if (src?.buf) {
+        const meta = await sharp(src.buf).metadata();
+        origW = Number(meta.width || 0);
+        origH = Number(meta.height || 0);
+      }
+    } catch {
+      /* ignore size probe failures */
+    }
+    const rawRes = String(payload.resolution ?? "").trim().toUpperCase();
+    const nb3Resolution: "2K" | "4K" = rawRes === "4K" ? "4K" : "2K";
+    const prompt = String(payload.prompt ?? "").trim();
+    const taskId = `nb3_ld_${uuidv4().replace(/-/g, "")}`;
+    const now = Date.now();
+    const task: LayerTask = {
+      taskId,
+      userId: req.authUser?.id || "",
+      createdAt: now,
+      updatedAt: now,
+      upstreamImageUrl: imageUrl,
+      inputUploaded: false,
+      options: { ...payload, engine: "nano-banana-3", preserveOriginalSize },
+      lastStatus: "RUNNING",
+      rawLogged: false,
+      engine: "nano-banana-3",
+    };
+    tasks.set(taskId, task);
+    console.log("[ai/layer-decompose:nb3] submit", {
+      taskId,
+      resolution: nb3Resolution,
+      origSize: `${origW}x${origH}`,
+      preserveOriginalSize,
+      promptChars: prompt.length,
+    });
+    void runNb3LayerDecomposeJob(
+      task,
+      imageUrl,
+      origW,
+      origH,
+      nb3Resolution,
+      prompt,
+      preserveOriginalSize,
+      deps
+    );
+    res.json({
+      taskId,
+      status: "RUNNING",
+      inputUploaded: false,
+      pollAfterMs: 2500,
+    });
+    return;
+  }
+
   const env = getLayerDecomposeEnv();
   if (!env) {
     res.status(500).json({ error: "未配置 RUNNINGHUB_API_KEY（企业级共享 Key）" });
@@ -399,6 +579,29 @@ async function handleStatus(
     res.status(404).json({
       error: "任务不存在或已过期（服务可能已重启），请重新拆分",
       expired: true,
+    });
+    return;
+  }
+  if (task.engine === "nano-banana-3") {
+    if (task.final) {
+      res.json({ ...task.final, upstreamStatus: "SUCCESS", cached: true });
+      return;
+    }
+    if (task.lastStatus === "FAILED") {
+      tasks.delete(taskId);
+      res.json({
+        taskId,
+        status: "FAILED",
+        error: task.nb3Error || "Nano Banana 3 图层拆分失败",
+        errorMessage: task.nb3Error || "Nano Banana 3 图层拆分失败",
+      });
+      return;
+    }
+    res.json({
+      taskId,
+      status: "RUNNING",
+      pollAfterMs: 2500,
+      elapsedMs: Date.now() - task.createdAt,
     });
     return;
   }

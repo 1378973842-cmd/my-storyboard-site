@@ -81,6 +81,7 @@ import {
 } from "./src/services/protectedUploads.js";
 import { registerLayerDecomposeRoutes } from "./src/services/layerDecomposeRoutes.js";
 import { registerLayerEditRoutes } from "./src/services/layerEditRoutes.js";
+import { registerRunningHubNb3ToolRoutes } from "./src/services/runningHubNb3Tools.js";
 
 /** 从当前脚本所在目录向上查找 .env（不依赖 process.cwd，避免从别的目录启动时读不到配置） */
 function loadEnvFromProject(): void {
@@ -842,6 +843,12 @@ async function startServer() {
   });
   // 单层 AI 改图（Seedream 5.5 image-to-image）：提交/查询分离，避免长轮询被网关掐断
   registerLayerEditRoutes(app, { projectRoot, db, requireGate: requireAuth });
+  // 单图工具栏 Nano Banana 3（蒙版重绘 / 高清超分 / 一键抠图）异步路由
+  registerRunningHubNb3ToolRoutes(app, {
+    projectRoot,
+    requireGate: requireAuth,
+    persistImage: (input, userId) => persistAiImageToLocalStorage(input, projectRoot, db, userId),
+  });
   registerPlatformErrorsRoutes(app, db);
   registerGalleryWorksRoutes(app, db, projectRoot);
 

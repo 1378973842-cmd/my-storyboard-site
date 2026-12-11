@@ -17860,7 +17860,8 @@ function renderNode(node){
     const hasFixedSize = Boolean(node.h || size.h);
     const inGroup = nodes.some(g => (g.type === 'group' || g.type === 'promptGroup' || g.type === 'imageBatch') && (g.items || []).includes(node.id));
     // 视频反推挂 rh-node：复用 RH sized/scroll 壳，避免底栏被井区 min-height 裁掉
-    el.className = `node ${node.type}-node ${node.type === 'videoReverse' ? 'rh-node ' : ''}${node.type === 'frameStack' ? 'output-node ' : ''}${node.type === 'textOutput' && node.kind === 'mxShell' ? 'is-mxShell ' : ''}${node.type === 'textOutput' && node.kind === 'deepWhite' ? 'is-deepWhite ' : ''}${inGroup ? 'group-member ' : ''}${node.url ? 'has-image' : ''} ${hasFixedSize ? 'sized' : ''} ${selected.has(node.id) ? 'selected' : ''} ${isNodeDisabled(node) ? 'is-disabled' : ''}${node.deprecated ? ' is-deprecated' : ''}`;
+    const isTransparentMedia = Boolean(node.transparentBg || node.editOrigin === 'cutout');
+    el.className = `node ${node.type}-node ${node.type === 'videoReverse' ? 'rh-node ' : ''}${node.type === 'frameStack' ? 'output-node ' : ''}${node.type === 'textOutput' && node.kind === 'mxShell' ? 'is-mxShell ' : ''}${node.type === 'textOutput' && node.kind === 'deepWhite' ? 'is-deepWhite ' : ''}${inGroup ? 'group-member ' : ''}${node.url ? 'has-image' : ''} ${hasFixedSize ? 'sized' : ''} ${selected.has(node.id) ? 'selected' : ''} ${isNodeDisabled(node) ? 'is-disabled' : ''}${node.deprecated ? ' is-deprecated' : ''}${isTransparentMedia ? ' is-transparent-media' : ''}`;
     el.style.left = `${node.x}px`;
     el.style.top = `${node.y}px`;
     el.style.width = `${node.w || size.w}px`;
@@ -26945,6 +26946,7 @@ function refreshGenStage(root, node, opts={}){
     const host = root?.querySelector?.('.gen-stage-slot') || (root?.classList?.contains('gen-stage-slot') ? root : null);
     if(!host || !node) return;
     host.innerHTML = renderGenStageHtml(node);
+    root?.closest?.('.node')?.classList?.toggle('is-transparent-media', Boolean(node.transparentBg));
     bindCanvasDisplayImages(host);
     // 动画前先藏真图与按钮，避免中间闪一帧最终态
     if(opts.deferFollowUpFit){
@@ -28986,7 +28988,10 @@ function syncMaskRepaintToolUi(host = imageMaskRepaintEl){
 }
 function buildImageMaskRepaintHtml(st){
     const en = langIsEn();
-    const model = String(st.model || models.gpt || 'gpt-image-2');
+    const isNb3 = st.engine === 'nano-banana-3';
+    const engineLabel = isNb3
+        ? 'Nano Banana 3'
+        : (en ? 'Qwen Repaint' : 'Qwen 局部重绘');
     return `
         <div class="image-repaint-top-dock" role="toolbar" aria-label="${escapeAttr(en ? 'Mask tools' : '蒙版工具')}">
             <button type="button" class="image-expand-icon" data-repaint-act="close" title="${escapeAttr(en ? 'Close' : '关闭')}" aria-label="close"><i data-lucide="x"></i></button>
@@ -29009,7 +29014,7 @@ function buildImageMaskRepaintHtml(st){
         <div class="image-expand-dock" role="toolbar">
             <span class="image-expand-hint">${escapeHtml(en ? 'Paint mask to repaint' : '绘制蒙版以重绘')}</span>
             <input class="image-expand-prompt" type="text" maxlength="800" placeholder="${escapeAttr(en ? 'Describe what to change…' : '描述你想改变什么...')}" value="${escapeAttr(st.prompt || '')}" />
-            <button type="button" class="image-expand-chip" data-repaint-chip="model" title="${escapeAttr(en ? 'Model' : '模型')}">${escapeHtml(model)}</button>
+            <button type="button" class="image-expand-chip${isNb3 ? ' is-nb3' : ''}" data-repaint-chip="model" title="${escapeAttr(en ? 'Switch engine (Qwen / Nano Banana 3)' : '点击切换重绘引擎（Qwen / Nano Banana 3）')}">${escapeHtml(engineLabel)}</button>
             <button type="button" class="gen-btn gen-dock-send" data-repaint-act="run" title="${escapeAttr(en ? 'Generate' : '开始重绘')}" aria-label="run">
                 <i data-lucide="arrow-up" class="w-4 h-4"></i>
             </button>
@@ -29050,6 +29055,18 @@ function bindImageMaskRepaintChrome(host){
     host.querySelector('[data-repaint-act="run"]')?.addEventListener('click', e => {
         e.stopPropagation();
         void runImageMaskRepaintFromPanel();
+    });
+    const engineChip = host.querySelector('[data-repaint-chip="model"]');
+    engineChip?.addEventListener('click', e => {
+        e.stopPropagation();
+        if(!imageMaskRepaintState || imageMaskRepaintState.running) return;
+        const nextEngine = imageMaskRepaintState.engine === 'nano-banana-3' ? 'qwen' : 'nano-banana-3';
+        imageMaskRepaintState.engine = nextEngine;
+        const isNb3 = nextEngine === 'nano-banana-3';
+        engineChip.classList.toggle('is-nb3', isNb3);
+        engineChip.textContent = isNb3
+            ? 'Nano Banana 3'
+            : (langIsEn() ? 'Qwen Repaint' : 'Qwen 局部重绘');
     });
     const canvasEl = host.querySelector('.image-repaint-mask-canvas');
     canvasEl?.addEventListener('pointerdown', e => {
@@ -29208,6 +29225,7 @@ async function openImageMaskRepaint(target){
         srcH: 0,
         prompt: '',
         model: models.gpt || 'gpt-image-2',
+        engine: 'qwen',
         brushSize: 48,
         tool: 'free',
         undoStack: [],
@@ -29320,6 +29338,130 @@ async function composeMaskRepaintTransparentPng(sourceUrl, drawCanvas){
     ctx.putImageData(imgData, 0, 0);
     return out;
 }
+/** 导出 NB3 蒙版重绘专用无损二值黑白 PNG（涂抹区纯白 #FFFFFF，未涂抹纯黑 #000000，alpha=255） */
+async function composeMaskRepaintBinaryMaskPng(sourceUrl, drawCanvas, srcW = 0, srcH = 0){
+    let w = Math.max(0, Number(srcW) || 0);
+    let h = Math.max(0, Number(srcH) || 0);
+    if(!w || !h){
+        const orig = await loadImageBitmapForExport(sourceUrl);
+        w = Math.max(1, orig.naturalWidth || orig.width || drawCanvas?.width || 1);
+        h = Math.max(1, orig.naturalHeight || orig.height || drawCanvas?.height || 1);
+    }
+    const out = document.createElement('canvas');
+    out.width = w;
+    out.height = h;
+    const ctx = out.getContext('2d', { willReadFrequently: true });
+    const imgData = ctx.createImageData(w, h);
+    const maskCtx = drawCanvas.getContext('2d', { willReadFrequently: true });
+    const mw = drawCanvas.width;
+    const mh = drawCanvas.height;
+    const maskData = maskCtx.getImageData(0, 0, mw, mh).data;
+    const scaleX = mw / w;
+    const scaleY = mh / h;
+    for(let y = 0; y < h; y++){
+        for(let x = 0; x < w; x++){
+            const mx = Math.min(mw - 1, Math.max(0, Math.floor(x * scaleX)));
+            const my = Math.min(mh - 1, Math.max(0, Math.floor(y * scaleY)));
+            const ma = maskData[(my * mw + mx) * 4 + 3];
+            const val = ma > 0 ? 255 : 0;
+            const idx = (y * w + x) * 4;
+            imgData.data[idx] = val;
+            imgData.data[idx + 1] = val;
+            imgData.data[idx + 2] = val;
+            imgData.data[idx + 3] = 255;
+        }
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return out;
+}
+async function pollNb3ToolTask(taskId, targetNode, source, pendingId, opts={}){
+    if(!taskId) return;
+    const node = () => nodes.find(n => n.id === targetNode?.id);
+    try {
+        for(let i = 0; i < 360; i++){
+            await sleep(2000);
+            const cur = node();
+            if(!cur) return;
+            const res = await apiFetch(`/api/runninghub/v2/nb3-tool/status?taskId=${encodeURIComponent(taskId)}`);
+            const data = await res.json().catch(() => ({}));
+            if(!res.ok || data.success === false){
+                throw new Error(data.error || tr('canvas.rhFailed'));
+            }
+            const status = String(data.status || '').toUpperCase();
+            if(status === 'SUCCESS'){
+                const url = String(data.url || '').trim();
+                if(!url) throw new Error(langIsEn() ? 'No output image returned' : '接口未返回生成图片');
+                const live = node();
+                if(!live) return;
+                live._pending = (live._pending || []).filter(p => p.id !== pendingId);
+                live.url = url;
+                if(opts.transparentBg) live.transparentBg = true;
+                bindImageEditCompareSource(live, url);
+                if(live.editOrigin === 'repaint' && live._editSourceUrl){
+                    void ensureMaskRepaintCompareBaseline(live);
+                }
+                addGenerationLog({
+                    run: {
+                        node: { id: source?.id || live.id },
+                        prompt: opts.prompt || live.name || 'Nano Banana 3',
+                        taskLabel: opts.taskLabel || 'Nano Banana 3',
+                    },
+                    outputs: [url],
+                    runMs: Number(opts.startedAt ? (nowMs() - opts.startedAt) : 0),
+                });
+                refreshNodes([live.id, source?.id].filter(Boolean));
+                scheduleSaveNow();
+                setStatus(opts.doneStatus || (langIsEn() ? 'Completed' : '已完成'));
+                return;
+            }
+            if(status === 'FAILED'){
+                throw new Error(data.error || (langIsEn() ? 'Generation failed' : '生成失败'));
+            }
+        }
+        throw new Error(tr('canvas.rhTimeout'));
+    } catch(err){
+        const cur = node();
+        const msg = err instanceof Error ? err.message : String(err);
+        if(cur) markExpandPendingFailed(cur, pendingId, msg);
+        softAlert(msg);
+        setStatus('');
+        scheduleSaveNow();
+    }
+}
+async function runImageMaskRepaintNb3Job(job, targetNode, source, pendingId){
+    const node = () => nodes.find(n => n.id === targetNode?.id);
+    try {
+        if(!node()) throw new Error(langIsEn() ? 'Repaint node missing' : '重绘节点已丢失');
+        const res = await apiFetch('/api/runninghub/v2/nb3-tool/submit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                tool: 'mask_repaint',
+                imageUrl: job.url,
+                maskUrl: job.maskUrl,
+                prompt: job.prompt,
+                preserveOriginalSize: true,
+            }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if(!res.ok || data.success === false || !data.taskId){
+            throw new Error(data.error || tr('canvas.rhFailed'));
+        }
+        await pollNb3ToolTask(data.taskId, targetNode, source, pendingId, {
+            prompt: job.prompt,
+            taskLabel: langIsEn() ? 'Mask repaint (NB3)' : '蒙版重绘 (NB3)',
+            startedAt: nowMs(),
+            doneStatus: langIsEn() ? 'Mask repaint done' : '蒙版重绘已完成',
+        });
+    } catch(err){
+        const cur = node();
+        const msg = err instanceof Error ? err.message : String(err);
+        if(cur) markExpandPendingFailed(cur, pendingId, msg);
+        softAlert(msg || (langIsEn() ? 'Mask repaint failed' : '蒙版重绘失败'));
+        setStatus('');
+        scheduleSaveNow();
+    }
+}
 async function runImageMaskRepaintFromPanel(){
     const st = imageMaskRepaintState;
     if(!st || st.running) return;
@@ -29338,16 +29480,27 @@ async function runImageMaskRepaintFromPanel(){
     if(!canvasEl) return;
     st.running = true;
     setStatus(langIsEn() ? 'Preparing repaint input…' : '正在准备重绘输入…');
+    const useNb3 = st.engine === 'nano-banana-3';
     let compositeUrl = '';
+    let binaryMaskUrl = '';
     try {
-        // Qwen Edit LoadImage：涂抹区 alpha=0 → MASK 输出，工作流按遮罩改图
-        const composed = await composeMaskRepaintTransparentPng(st.url, canvasEl);
-        const blob = await canvasToPngBlob(composed);
-        if(!blob) throw new Error(langIsEn() ? 'Could not export composite' : '无法导出重绘输入');
         const base = String(st.name || 'image').replace(/\.[^.]+$/, '');
-        const file = await uploadCroppedBlob(blob, `${base}_repaint.png`);
-        compositeUrl = String(file?.url || '').trim();
-        if(!compositeUrl) throw new Error(langIsEn() ? 'Upload failed' : '上传失败');
+        if(useNb3){
+            const maskCanvas = await composeMaskRepaintBinaryMaskPng(st.url, canvasEl, st.srcW, st.srcH);
+            const maskBlob = await canvasToPngBlob(maskCanvas);
+            if(!maskBlob) throw new Error(langIsEn() ? 'Could not export binary mask' : '无法导出黑白蒙版');
+            const maskFile = await uploadCroppedBlob(maskBlob, `${base}_nb3_mask.png`);
+            binaryMaskUrl = String(maskFile?.url || '').trim();
+            if(!binaryMaskUrl) throw new Error(langIsEn() ? 'Mask upload failed' : '蒙版上传失败');
+        } else {
+            // Qwen Edit LoadImage：涂抹区 alpha=0 → MASK 输出，工作流按遮罩改图
+            const composed = await composeMaskRepaintTransparentPng(st.url, canvasEl);
+            const blob = await canvasToPngBlob(composed);
+            if(!blob) throw new Error(langIsEn() ? 'Could not export composite' : '无法导出重绘输入');
+            const file = await uploadCroppedBlob(blob, `${base}_repaint.png`);
+            compositeUrl = String(file?.url || '').trim();
+            if(!compositeUrl) throw new Error(langIsEn() ? 'Upload failed' : '上传失败');
+        }
     } catch(err){
         st.running = false;
         softAlert(err?.message || (langIsEn() ? 'Mask prepare failed' : '蒙版准备失败'));
@@ -29361,6 +29514,8 @@ async function runImageMaskRepaintFromPanel(){
         srcW: st.srcW,
         srcH: st.srcH,
         compositeUrl,
+        maskUrl: binaryMaskUrl,
+        engine: useNb3 ? 'nano-banana-3' : 'qwen',
     };
     closeImageMaskRepaint({ restoreViewport: false });
     clearImageEditViewportSession();
@@ -29385,7 +29540,11 @@ async function runImageMaskRepaintFromPanel(){
     void focusExpandResultNode(spawned.id);
     scheduleSaveNow();
     setStatus(langIsEn() ? 'Mask repaint queued on new node' : '蒙版重绘已开始，新节点生成中');
-    void runImageMaskRepaintJob(job, spawned, node, pendingId);
+    if(useNb3){
+        void runImageMaskRepaintNb3Job(job, spawned, node, pendingId);
+    } else {
+        void runImageMaskRepaintJob(job, spawned, node, pendingId);
+    }
 }
 async function runImageMaskRepaintJob(job, targetNode, source, pendingId){
     const node = () => nodes.find(n => n.id === targetNode?.id);
@@ -30259,6 +30418,8 @@ function layerDecomposeOptionsOf(node){
         resolution: raw.resolution || LAYER_DECOMPOSE_DEFAULTS.resolution,
         textRecognition: Boolean(raw.textRecognition),
         outputFormat: 'png',
+        engine: String(raw.engine || 'seedream').toLowerCase() === 'nano-banana-3' ? 'nano-banana-3' : 'seedream',
+        preserveOriginalSize: raw.preserveOriginalSize !== false,
     };
 }
 
@@ -30353,6 +30514,17 @@ function bindImageDecomposeHost(host, node, state){
             refreshImageDecomposeBar();
         });
     });
+    const engineSel = host.querySelector('[data-dec-engine]');
+    if(engineSel) engineSel.addEventListener('change', () => {
+        const nextEngine = engineSel.value === 'nano-banana-3' ? 'nano-banana-3' : 'seedream';
+        state.engine = nextEngine;
+        if(nextEngine === 'nano-banana-3'){
+            if(!['2K', '4K'].includes(String(state.resolution || ''))) state.resolution = '2K';
+        } else if(!['auto', '1K', '2K'].includes(String(state.resolution || ''))){
+            state.resolution = 'auto';
+        }
+        refreshImageDecomposeBar();
+    });
     const textBox = host.querySelector('[data-dec-text]');
     if(textBox) textBox.addEventListener('change', () => { state.textRecognition = Boolean(textBox.checked); });
     const resSel = host.querySelector('[data-dec-res]');
@@ -30442,6 +30614,8 @@ async function runCroppedDecompose(node, state){
         resolution: state.resolution,
         maxImages: state.maxImages,
         textRecognition: state.textRecognition,
+        engine: state.engine,
+        preserveOriginalSize: true,
     });
     const data = await waitForLayerDecompose(submitted.taskId, {});
     const tmp = {id:'tmp', type:LAYER_GROUP_TYPE, layers:[]};
@@ -30511,6 +30685,8 @@ async function confirmImageDecompose(node, state){
                 resolution: state.resolution,
                 maxImages: state.maxImages,
                 textRecognition: state.textRecognition,
+                engine: state.engine,
+                preserveOriginalSize: true,
                 ...(state.mode === 'desc' ? { prompt: String(state.prompt).trim() } : {}),
             });
         }
@@ -30703,6 +30879,7 @@ function extractLayerImageNode(groupNodeId, layerId){
         url,
         name: title,
         floatTitle: title,
+        ...(layer.isBase ? {} : { transparentBg: true }),
     };
     // 拆出的单层继续带着它在 PS 母画布里的精确位置
     if(inheritedAnchor) next.psAnchor = inheritedAnchor;
@@ -31955,6 +32132,7 @@ function spawnCutoutPendingImageNode(sourceNode, job){
     const baseName = String(job.name || 'image').replace(/\.[^.]+$/, '');
     const next = addGeneratedImageNode({ url: '', name: `${baseName}_cutout` }, sourceNode, '_cutout', offsetX);
     next.editOrigin = 'cutout';
+    next.transparentBg = true;
     next._cutoutSourceUrl = String(job.url || '').trim();
     next._editSourceUrl = String(job.url || '').trim();
     const src = nodeEditSpawnLayoutSize(sourceNode);
@@ -31976,6 +32154,8 @@ function isImageCutoutOpen(){
 }
 function buildImageCutoutHtml(st){
     const en = langIsEn();
+    const isNb3 = st.engine === 'nano-banana-3';
+    const engineLabel = isNb3 ? 'Nano Banana 3' : (en ? 'Fast Cutout' : '快速抠图');
     return `
         <div class="image-expand-stage">
             <img class="image-expand-keep" alt="" draggable="false" />
@@ -31984,6 +32164,7 @@ function buildImageCutoutHtml(st){
             <button type="button" class="image-expand-icon" data-cutout-act="close" title="${escapeAttr(en ? 'Close' : '关闭')}" aria-label="close"><i data-lucide="x"></i></button>
             <span class="image-expand-hint">${escapeHtml(en ? 'Cut out' : '抠出')}</span>
             <input class="image-expand-prompt" type="text" maxlength="120" placeholder="${escapeAttr(en ? 'e.g. subject, person, cat (optional)' : '如：物体、人物、猫（可留空）')}" value="${escapeAttr(st.text || '')}" />
+            <button type="button" class="image-expand-chip${isNb3 ? ' is-nb3' : ''}" data-cutout-chip="engine" title="${escapeAttr(en ? 'Switch engine (Fast Cutout / Nano Banana 3)' : '点击切换抠图引擎（快速抠图 / Nano Banana 3）')}">${escapeHtml(engineLabel)}</button>
             <button type="button" class="gen-btn gen-dock-send" data-cutout-act="run" title="${escapeAttr(en ? 'Cut out' : '开始抠图')}" aria-label="run">
                 <i data-lucide="arrow-up" class="w-4 h-4"></i>
             </button>
@@ -32000,6 +32181,16 @@ function bindImageCutoutChrome(host){
     const prompt = host.querySelector('.image-expand-prompt');
     prompt?.addEventListener('input', () => {
         if(imageCutoutState) imageCutoutState.text = String(prompt.value || '');
+    });
+    const engineChip = host.querySelector('[data-cutout-chip="engine"]');
+    engineChip?.addEventListener('click', e => {
+        e.stopPropagation();
+        if(!imageCutoutState || imageCutoutState.running) return;
+        const nextEngine = imageCutoutState.engine === 'nano-banana-3' ? 'webapp' : 'nano-banana-3';
+        imageCutoutState.engine = nextEngine;
+        const isNb3 = nextEngine === 'nano-banana-3';
+        engineChip.classList.toggle('is-nb3', isNb3);
+        engineChip.textContent = isNb3 ? 'Nano Banana 3' : (langIsEn() ? 'Fast Cutout' : '快速抠图');
     });
     host.querySelector('[data-cutout-act="run"]')?.addEventListener('click', e => {
         e.stopPropagation();
@@ -32089,6 +32280,7 @@ async function openImageCutout(target){
         name: target.histItem?.name || node.name || outputImageName(target.url),
         srcW, srcH,
         text: RUNNINGHUB_CUTOUT_TEXT_FIELD.fieldValue,
+        engine: 'webapp',
         running: false,
     };
     const host = document.createElement('div');
@@ -32125,8 +32317,11 @@ function runImageCutoutFromPanel(){
     if(!st || st.running) return;
     const node = nodes.find(n => n.id === st.nodeId);
     if(!node || !st.url || isMissingAssetUrl(st.url)) return;
-    const text = String(st.text || '').trim() || RUNNINGHUB_CUTOUT_TEXT_FIELD.fieldValue;
-    const job = { url: st.url, name: st.name, text };
+    const useNb3 = st.engine === 'nano-banana-3';
+    const text = useNb3
+        ? String(st.text || '').trim()
+        : (String(st.text || '').trim() || RUNNINGHUB_CUTOUT_TEXT_FIELD.fieldValue);
+    const job = { url: st.url, name: st.name, text, engine: useNb3 ? 'nano-banana-3' : 'webapp' };
     closeImageCutout({ restoreViewport: false });
     clearImageEditViewportSession();
     pushUndo();
@@ -32150,7 +32345,45 @@ function runImageCutoutFromPanel(){
     void focusExpandResultNode(spawned.id);
     scheduleSaveNow();
     setStatus(langIsEn() ? 'Cutout queued on new node' : '抠图已开始，新节点生成中');
-    void runImageCutoutJob(job, spawned, node, pendingId);
+    if(useNb3){
+        void runImageCutoutNb3Job(job, spawned, node, pendingId);
+    } else {
+        void runImageCutoutJob(job, spawned, node, pendingId);
+    }
+}
+async function runImageCutoutNb3Job(job, targetNode, source, pendingId){
+    const node = () => nodes.find(n => n.id === targetNode?.id);
+    try {
+        if(!node()) throw new Error(langIsEn() ? 'Cutout node missing' : '抠图节点已丢失');
+        const res = await apiFetch('/api/runninghub/v2/nb3-tool/submit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                tool: 'cutout',
+                imageUrl: job.url,
+                prompt: job.text || '',
+                preserveOriginalSize: true,
+            }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if(!res.ok || data.success === false || !data.taskId){
+            throw new Error(data.error || tr('canvas.rhFailed'));
+        }
+        await pollNb3ToolTask(data.taskId, targetNode, source, pendingId, {
+            transparentBg: true,
+            prompt: job.text || (langIsEn() ? 'Cut out subject' : '智能抠图'),
+            taskLabel: langIsEn() ? 'Cutout (NB3)' : '抠图 (NB3)',
+            startedAt: nowMs(),
+            doneStatus: langIsEn() ? 'Cutout done' : '抠图已完成',
+        });
+    } catch(err){
+        const cur = node();
+        const msg = err instanceof Error ? err.message : String(err);
+        if(cur) markExpandPendingFailed(cur, pendingId, msg);
+        softAlert(msg || (langIsEn() ? 'Cutout failed' : '抠图失败'));
+        setStatus('');
+        scheduleSaveNow();
+    }
 }
 async function runImageCutoutJob(job, targetNode, source, pendingId){
     const node = () => nodes.find(n => n.id === targetNode?.id);
@@ -32236,8 +32469,11 @@ function upscaleMenuItems(st, options, dataKey){
         return `<button type="button" class="image-expand-menu-item${active}" data-upscale-${dataKey}="${escapeAttr(opt)}">${escapeHtml(opt)}</button>`;
     }).join('');
 }
+const RUNNINGHUB_UPSCALE_NB3_RESOLUTIONS = ['2K', '4K', '8K'];
 function buildImageUpscaleHtml(st){
     const en = langIsEn();
+    const isNb3 = st.engine === 'nano-banana-3';
+    const engineLabel = isNb3 ? 'Nano Banana 3' : 'Topaz';
     return `
         <div class="image-expand-stage">
             <img class="image-expand-keep" alt="" draggable="false" />
@@ -32246,6 +32482,17 @@ function buildImageUpscaleHtml(st){
             <button type="button" class="image-expand-icon" data-upscale-act="close" title="${escapeAttr(en ? 'Close' : '关闭')}" aria-label="close"><i data-lucide="x"></i></button>
             <span class="image-expand-hint">${escapeHtml(en ? 'Upscale' : '高清放大')}</span>
             <div class="image-expand-drop">
+                <button type="button" class="image-expand-drop-btn${isNb3 ? ' is-nb3' : ''}" data-upscale-menu="engine" aria-expanded="false">
+                    <span>${escapeHtml(en ? 'Engine' : '引擎')}</span>
+                    <span data-upscale-engine-label>${escapeHtml(engineLabel)}</span>
+                    <i data-lucide="chevron-down" class="image-expand-drop-chevron"></i>
+                </button>
+                <div class="image-expand-menu" data-upscale-panel="engine" hidden>
+                    <button type="button" class="image-expand-menu-item${!isNb3 ? ' is-active' : ''}" data-upscale-engine="topaz">Topaz</button>
+                    <button type="button" class="image-expand-menu-item${isNb3 ? ' is-active' : ''}" data-upscale-engine="nano-banana-3">Nano Banana 3</button>
+                </div>
+            </div>
+            <div class="image-expand-drop" data-upscale-topaz-only${isNb3 ? ' hidden' : ''}>
                 <button type="button" class="image-expand-drop-btn" data-upscale-menu="scale" aria-expanded="false">
                     <span>${escapeHtml(en ? 'Scale' : '倍数')}</span>
                     <span data-upscale-scale-label>${escapeHtml(st.scale || RUNNINGHUB_UPSCALE_SCALE_OPTIONS[1])}</span>
@@ -32253,7 +32500,7 @@ function buildImageUpscaleHtml(st){
                 </button>
                 <div class="image-expand-menu" data-upscale-panel="scale" hidden>${upscaleMenuItems(st, RUNNINGHUB_UPSCALE_SCALE_OPTIONS, 'scale')}</div>
             </div>
-            <div class="image-expand-drop">
+            <div class="image-expand-drop" data-upscale-topaz-only${isNb3 ? ' hidden' : ''}>
                 <button type="button" class="image-expand-drop-btn" data-upscale-menu="format" aria-expanded="false">
                     <span>${escapeHtml(en ? 'Format' : '格式')}</span>
                     <span data-upscale-format-label>${escapeHtml(st.format || RUNNINGHUB_UPSCALE_FORMAT_OPTIONS[0])}</span>
@@ -32261,13 +32508,21 @@ function buildImageUpscaleHtml(st){
                 </button>
                 <div class="image-expand-menu" data-upscale-panel="format" hidden>${upscaleMenuItems(st, RUNNINGHUB_UPSCALE_FORMAT_OPTIONS, 'format')}</div>
             </div>
-            <div class="image-expand-drop">
+            <div class="image-expand-drop" data-upscale-topaz-only${isNb3 ? ' hidden' : ''}>
                 <button type="button" class="image-expand-drop-btn" data-upscale-menu="subject" aria-expanded="false">
                     <span>${escapeHtml(en ? 'Subject' : '主体')}</span>
                     <span data-upscale-subject-label>${escapeHtml(st.subject || RUNNINGHUB_UPSCALE_SUBJECT_OPTIONS[0])}</span>
                     <i data-lucide="chevron-down" class="image-expand-drop-chevron"></i>
                 </button>
                 <div class="image-expand-menu" data-upscale-panel="subject" hidden>${upscaleMenuItems(st, RUNNINGHUB_UPSCALE_SUBJECT_OPTIONS, 'subject')}</div>
+            </div>
+            <div class="image-expand-drop" data-upscale-nb3-only${isNb3 ? '' : ' hidden'}>
+                <button type="button" class="image-expand-drop-btn" data-upscale-menu="nb3res" aria-expanded="false">
+                    <span>${escapeHtml(en ? 'Resolution' : '分辨率')}</span>
+                    <span data-upscale-nb3res-label>${escapeHtml(st.nb3Resolution || '2K')}</span>
+                    <i data-lucide="chevron-down" class="image-expand-drop-chevron"></i>
+                </button>
+                <div class="image-expand-menu" data-upscale-panel="nb3res" hidden>${upscaleMenuItems(st, RUNNINGHUB_UPSCALE_NB3_RESOLUTIONS, 'nb3Resolution')}</div>
             </div>
             <button type="button" class="gen-btn gen-dock-send" data-upscale-act="run" title="${escapeAttr(en ? 'Upscale' : '开始放大')}" aria-label="run">
                 <i data-lucide="arrow-up" class="w-4 h-4"></i>
@@ -32322,6 +32577,24 @@ function bindImageUpscaleChrome(host){
     bindSelect('scale', '[data-upscale-scale-label]');
     bindSelect('format', '[data-upscale-format-label]');
     bindSelect('subject', '[data-upscale-subject-label]');
+    bindSelect('nb3Resolution', '[data-upscale-nb3res-label]');
+    host.querySelectorAll('[data-upscale-engine]').forEach(btn => {
+        btn.addEventListener('click', e => {
+            e.stopPropagation();
+            if(!imageUpscaleState) return;
+            const nextEngine = btn.getAttribute('data-upscale-engine') === 'nano-banana-3' ? 'nano-banana-3' : 'topaz';
+            imageUpscaleState.engine = nextEngine;
+            const isNb3 = nextEngine === 'nano-banana-3';
+            host.querySelectorAll('[data-upscale-engine]').forEach(b => b.classList.toggle('is-active', b === btn));
+            const label = host.querySelector('[data-upscale-engine-label]');
+            if(label) label.textContent = isNb3 ? 'Nano Banana 3' : 'Topaz';
+            host.querySelector('[data-upscale-menu="engine"]')?.classList.toggle('is-nb3', isNb3);
+            host.querySelectorAll('[data-upscale-topaz-only]').forEach(el => { el.hidden = isNb3; });
+            host.querySelectorAll('[data-upscale-nb3-only]').forEach(el => { el.hidden = !isNb3; });
+            closeImageUpscaleMenus();
+            positionImageUpscaleOverlay();
+        });
+    });
     host.querySelector('[data-upscale-act="run"]')?.addEventListener('click', e => {
         e.stopPropagation();
         void runImageUpscaleFromPanel();
@@ -32413,6 +32686,8 @@ async function openImageUpscale(target){
         url: target.url,
         name: target.histItem?.name || node.name || outputImageName(target.url),
         srcW, srcH,
+        engine: 'topaz',
+        nb3Resolution: '2K',
         scale: RUNNINGHUB_UPSCALE_SCALE_OPTIONS[1],
         format: RUNNINGHUB_UPSCALE_FORMAT_OPTIONS[0],
         subject: RUNNINGHUB_UPSCALE_SUBJECT_OPTIONS[0],
@@ -32474,7 +32749,28 @@ function runImageUpscaleFromPanel(){
     if(!st || st.running) return;
     const node = nodes.find(n => n.id === st.nodeId);
     if(!node || !st.url || isMissingAssetUrl(st.url)) return;
-    const job = { url: st.url, name: st.name, srcW: st.srcW, srcH: st.srcH, scale: st.scale, format: st.format, subject: st.subject };
+    const useNb3 = st.engine === 'nano-banana-3';
+    const nb3Resolution = ['2K', '4K', '8K'].includes(String(st.nb3Resolution || '2K').toUpperCase())
+        ? String(st.nb3Resolution || '2K').toUpperCase()
+        : '2K';
+    if(useNb3 && nb3Resolution === '8K'){
+        const maxEdge = Math.max(Number(st.srcW || 0), Number(st.srcH || 0));
+        if(maxEdge > 0 && maxEdge < 1800){
+            softAlert('Nano Banana 3 的 8K 超分要求原图达到 2K 档，请先升到 2K 再升 8K');
+            return;
+        }
+    }
+    const job = {
+        url: st.url,
+        name: st.name,
+        srcW: st.srcW,
+        srcH: st.srcH,
+        scale: st.scale,
+        format: st.format,
+        subject: st.subject,
+        engine: useNb3 ? 'nano-banana-3' : 'topaz',
+        nb3Resolution,
+    };
     closeImageUpscale({ restoreViewport: false });
     clearImageEditViewportSession();
     pushUndo();
@@ -32498,7 +32794,43 @@ function runImageUpscaleFromPanel(){
     void focusExpandResultNode(spawned.id);
     scheduleSaveNow();
     setStatus(langIsEn() ? 'Upscale queued on new node' : '高清放大已开始，新节点生成中');
-    void runImageUpscaleJob(job, spawned, node, pendingId);
+    if(useNb3){
+        void runImageUpscaleNb3Job(job, spawned, node, pendingId);
+    } else {
+        void runImageUpscaleJob(job, spawned, node, pendingId);
+    }
+}
+async function runImageUpscaleNb3Job(job, targetNode, source, pendingId){
+    const node = () => nodes.find(n => n.id === targetNode?.id);
+    try {
+        if(!node()) throw new Error(langIsEn() ? 'Upscale node missing' : '高清放大节点已丢失');
+        const res = await apiFetch('/api/runninghub/v2/nb3-tool/submit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                tool: 'upscale',
+                imageUrl: job.url,
+                resolution: job.nb3Resolution || '2K',
+            }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if(!res.ok || data.success === false || !data.taskId){
+            throw new Error(data.error || tr('canvas.rhFailed'));
+        }
+        await pollNb3ToolTask(data.taskId, targetNode, source, pendingId, {
+            prompt: `NB3 Upscale (${job.nb3Resolution || '2K'})`,
+            taskLabel: langIsEn() ? 'Upscale (NB3)' : '高清放大 (NB3)',
+            startedAt: nowMs(),
+            doneStatus: langIsEn() ? 'Upscale done' : '高清放大已完成',
+        });
+    } catch(err){
+        const cur = node();
+        const msg = err instanceof Error ? err.message : String(err);
+        if(cur) markExpandPendingFailed(cur, pendingId, msg);
+        softAlert(msg || (langIsEn() ? 'Upscale failed' : '高清放大失败'));
+        setStatus('');
+        scheduleSaveNow();
+    }
 }
 async function runImageUpscaleJob(job, targetNode, source, pendingId){
     const node = () => nodes.find(n => n.id === targetNode?.id);
@@ -41702,27 +42034,112 @@ async function pollRunningHubTask(taskId){
         activeCanvasTaskPolls.delete(taskId);
     }
 }
+function spawnNb3LayerGroupFromImages(gen, images){
+    if(!gen || !Array.isArray(images) || !images.length) return null;
+    const point = imageEditorOutputPoint(gen, 0);
+    const size = layerGroupNodeSize(1024, 1024);
+    const rawTitle = String(gen.floatTitle || gen.name || '').trim();
+    const layers = images.map((imgUrl, idx) => {
+        const url = outputUrlValue(imgUrl);
+        const isBase = idx === 0;
+        return {
+            id: isBase ? 'layer_0' : `layer_${idx}`,
+            zIndex: isBase ? 0 : idx,
+            name: isBase ? (langIsEn() ? 'Background' : '背景图层') : (langIsEn() ? `Layer ${idx}` : `图层 ${idx}`),
+            description: '',
+            recognizedText: '',
+            imageUrl: url,
+            isBase,
+            background: isBase ? 'opaque' : 'transparent',
+            boundingBox: { normalized: [0, 0, 1000, 1000] },
+        };
+    }).filter(item => item.imageUrl);
+    if(!layers.length) return null;
+    const group = {
+        id: uid('layer'),
+        type: LAYER_GROUP_TYPE,
+        x: Math.round(point.x),
+        y: Math.round(point.y),
+        w: size.w,
+        h: size.h,
+        name: '',
+        floatTitle: rawTitle ? `${rawTitle}_${langIsEn() ? 'layers' : '图层'}` : (langIsEn() ? 'NB3 Layers' : 'NB3 拆分图层'),
+        sourceNodeId: gen.id,
+        sourceUrl: layers[0].imageUrl,
+        sourceName: rawTitle || 'NB3',
+        sourceWidth: 0,
+        sourceHeight: 0,
+        exportSizeMode: 'model',
+        runStatus: 'done',
+        layersDrawerOpen: false,
+        error: '',
+        layers: [],
+        baseWidth: 1024,
+        baseHeight: 1024,
+        selectedLayerId: '',
+        decomposeOptions: { engine: 'nano-banana-3', resolution: '2K', preserveOriginalSize: true },
+    };
+    applyDecomposeResult(group, { layers, baseWidth: 1024, baseHeight: 1024 }, langIsEn());
+    nodes.push(group);
+    if(canConnect(gen.id, group.id) && !connections.some(c => c.from === gen.id && c.to === group.id)){
+        connections.push({ id: uid('c'), from: gen.id, to: group.id });
+    }
+    commitStructureDomPatch({ addedIds: [group.id], refreshIds: [gen.id] });
+    void getImageDimensions(layers[0].imageUrl).then(dims => {
+        const live = nodes.find(n => n.id === group.id);
+        if(!live || !dims?.width || !dims?.height) return;
+        live.baseWidth = dims.width;
+        live.baseHeight = dims.height;
+        live.sourceWidth = dims.width;
+        live.sourceHeight = dims.height;
+        (live.layers || []).forEach(l => {
+            if(!l.imgW || !l.imgH){
+                l.imgW = dims.width;
+                l.imgH = dims.height;
+            }
+        });
+        const nextSize = layerGroupNodeSize(dims.width, dims.height);
+        live.w = nextSize.w;
+        live.h = nextSize.h;
+        refreshNodes([live.id]);
+        scheduleSave();
+    }).catch(() => {});
+    return group;
+}
 /** 在「当前即归属画布」上把完成图写入宿主；调用前须已通过画布隔离检查 */
 function spawnNb3MultiResultNodes(gen, images, svgUrl=''){
     if(!gen || !Array.isArray(images) || images.length <= 1) return [];
-    const baseW = Number(gen._displayW || gen.w || 260);
-    const startX = Number(gen.x || 0) + baseW + 64;
-    const startY = Number(gen.y || 0);
-    const colW = 248;
-    const rowH = 268;
+    const layoutSize = nodeEditSpawnLayoutSize(gen);
+    const fallbackSize = canvasFitByMinEdge(1, 1, CANVAS_MEDIA_MIN_EDGE);
+    const cardW = Math.max(200, Math.round(Number(layoutSize?.w || fallbackSize?.w || 260)));
+    const cardH = Math.max(200, Math.round(Number(layoutSize?.h || fallbackSize?.h || 260)));
+    const startX = Math.round(Number(gen.x || 0) + cardW + IMAGE_DERIVED_NODE_GAP_X);
+    const startY = Math.round(Number(gen.y || 0));
+    const colW = cardW + 36;
+    const rowH = cardH + 36;
+    const isTrans = normalizeNb3Mode(gen.nb3Mode) === 'transparent';
     const addedIds = [];
     images.forEach((imgUrl, i) => {
         const url = outputUrlValue(imgUrl);
         if(!url) return;
         const col = i % 4;
         const row = Math.floor(i / 4);
+        const label = (svgUrl && i === 0)
+            ? (langIsEn() ? 'NB3 SVG Preview' : 'NB3 SVG 预览')
+            : (langIsEn() ? `NB3 Result ${i + 1}` : `NB3 结果 ${i + 1}`);
         const next = {
             id: uid('img'),
             type: 'image',
             x: startX + col * colW,
             y: startY + row * rowH,
+            w: cardW,
+            h: cardH,
+            _displayW: cardW,
+            _displayH: cardH,
             url,
-            name: outputImageName(url) || `layer_${i + 1}.png`,
+            name: label,
+            floatTitle: label,
+            ...(isTrans ? { transparentBg: true } : {}),
             ...(svgUrl && i === 0 ? { svgUrl } : {}),
         };
         nodes.push(next);
@@ -41786,12 +42203,23 @@ function applyCompletedCanvasImages(ctx, images, meta, taskId){
             if(gridUrl) gen.gridUrl = gridUrl;
         }
         if(resultSvgUrl) gen.svgUrl = resultSvgUrl;
-        appendGeneratorPreviewRound(gen, images, meta);
         const isNb3Gen = typeof isNanoBanana3Model === 'function'
             ? isNanoBanana3Model(gen.model)
             : /^nano-banana-3(?:$|-)/i.test(String(gen.model || '').trim());
-        if(isNb3Gen && images.length > 1 && typeof spawnNb3MultiResultNodes === 'function'){
-            spawnNb3MultiResultNodes(gen, images, resultSvgUrl);
+        const nb3Mode = typeof normalizeNb3Mode === 'function'
+            ? normalizeNb3Mode(gen.nb3Mode)
+            : String(gen.nb3Mode || 'generate');
+        if(isNb3Gen && nb3Mode === 'transparent'){
+            gen.transparentBg = true;
+            if(out.type === 'image') out.transparentBg = true;
+        }
+        appendGeneratorPreviewRound(gen, images, meta);
+        if(isNb3Gen && images.length > 1){
+            if(nb3Mode === 'layer_decompose' && typeof spawnNb3LayerGroupFromImages === 'function'){
+                spawnNb3LayerGroupFromImages(gen, images);
+            } else if(typeof spawnNb3MultiResultNodes === 'function'){
+                spawnNb3MultiResultNodes(gen, images, resultSvgUrl);
+            }
         }
         const stillPending = agentPendingCount(gen.id);
         gen.running = stillPending > 0;
