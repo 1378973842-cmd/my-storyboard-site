@@ -746,6 +746,29 @@ export function normalizeNb3AspectRatio(raw?: string): string {
   return (RUNNINGHUB_NB3_RATIOS as readonly string[]).includes(s) ? s : "";
 }
 
+/** 按原图宽高比从 Nano Banana 3 支持的 14 档比例中匹配最接近且相对误差 ≤ 8% 的一档 */
+export function matchClosestNb3AspectRatio(width: number, height: number): string | undefined {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return undefined;
+  }
+  const actual = width / height;
+  let bestRatio: string | undefined;
+  let bestRelErr = Infinity;
+  for (const ratio of RUNNINGHUB_NB3_RATIOS) {
+    const [rwStr, rhStr] = ratio.split(":");
+    const rw = Number(rwStr);
+    const rh = Number(rhStr);
+    if (!rw || !rh) continue;
+    const target = rw / rh;
+    const relErr = Math.abs(actual - target) / target;
+    if (relErr < bestRelErr) {
+      bestRelErr = relErr;
+      bestRatio = ratio;
+    }
+  }
+  return bestRatio && bestRelErr <= 0.08 ? bestRatio : undefined;
+}
+
 function normalizeNb3ThinkingLevel(raw?: string, fallback: Nb3ThinkingLevel = "medium"): Nb3ThinkingLevel {
   const s = String(raw || "").trim().toLowerCase();
   if (s === "minimal" || s === "medium" || s === "high") return s;
@@ -832,28 +855,51 @@ export async function submitAndPollRunningHubMulti(
     imageUrlCount: Array.isArray(body.imageUrls) ? body.imageUrls.length : 0,
   });
 
-  const submitRes = await fetch(rhUrl(env, submitPath), {
-    method: "POST",
-    headers: rhHeaders(env),
-    body: JSON.stringify(body),
-  });
-  const submitRaw = await submitRes.json().catch(() => ({}));
-  if (!submitRes.ok) {
-    const msg =
-      typeof (submitRaw as Record<string, unknown>)?.message === "string"
-        ? String((submitRaw as Record<string, unknown>).message)
-        : JSON.stringify(submitRaw).slice(0, 800);
-    throw new Error(`RunningHub 提交失败 (${submitRes.status})：${msg}`);
+  let taskId = "";
+  const maxSubmitAttempts = 2;
+  for (let attempt = 1; attempt <= maxSubmitAttempts; attempt += 1) {
+    const submitRes = await fetch(rhUrl(env, submitPath), {
+      method: "POST",
+      headers: rhHeaders(env),
+      body: JSON.stringify(body),
+    });
+    const submitRaw = await submitRes.json().catch(() => ({}));
+    if (!submitRes.ok) {
+      const msg =
+        typeof (submitRaw as Record<string, unknown>)?.message === "string"
+          ? String((submitRaw as Record<string, unknown>).message)
+          : JSON.stringify(submitRaw).slice(0, 800);
+      throw new Error(`RunningHub 提交失败 (${submitRes.status})：${msg}`);
+    }
+
+    const immediate = extractAllResultAssets(submitRaw);
+    if (immediate.imageUrls.length > 0 || immediate.svgUrl) {
+      hooks?.onSuccessPayload?.(submitRaw);
+      return immediate;
+    }
+
+    taskId = extractTaskId(submitRaw);
+    if (taskId) break;
+
+    const sObj = (submitRaw && typeof submitRaw === "object" ? submitRaw : {}) as Record<string, unknown>;
+    const errorCode = String(sObj.errorCode ?? sObj.error_code ?? sObj.code ?? "").trim();
+    const errorMessage = String(sObj.errorMessage ?? sObj.error_message ?? sObj.message ?? "").trim();
+    if (errorCode === "1000" && attempt < maxSubmitAttempts) {
+      console.warn(`[${logTag}] transient submit errorCode=1000, retrying once (attempt ${attempt}/${maxSubmitAttempts})…`);
+      await sleep(1500);
+      continue;
+    }
+    if (errorMessage || errorCode) {
+      throw new Error(
+        errorCode
+          ? `RunningHub 提交失败 [${errorCode}]：${errorMessage || "上游未知错误，请稍后重试"}`
+          : `RunningHub 提交失败：${errorMessage}`
+      );
+    }
+    throw new Error("RunningHub 未返回 taskId（请稍后重试）");
   }
 
-  const immediate = extractAllResultAssets(submitRaw);
-  if (immediate.imageUrls.length > 0 || immediate.svgUrl) {
-    hooks?.onSuccessPayload?.(submitRaw);
-    return immediate;
-  }
-
-  const taskId = extractTaskId(submitRaw);
-  if (!taskId) throw new Error(`RunningHub 未返回 taskId：${JSON.stringify(submitRaw).slice(0, 500)}`);
+  if (!taskId) throw new Error("RunningHub 未返回 taskId（请稍后重试）");
 
   hooks?.onUpstreamTaskId?.(taskId);
   console.log(`[${logTag}] taskId=${taskId}, polling…`);

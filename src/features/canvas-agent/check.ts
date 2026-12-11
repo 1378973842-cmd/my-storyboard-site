@@ -45,6 +45,7 @@ import {
   assertNb3Upsample8kMinEdge,
   buildNanoBanana3Request,
   extractAllResultAssets,
+  matchClosestNb3AspectRatio,
   RUNNINGHUB_NB3_EDIT_PATH,
   RUNNINGHUB_NB3_LAYER_DECOMPOSE_DEFAULT_PROMPT,
   RUNNINGHUB_NB3_SVG_PATH,
@@ -9100,11 +9101,17 @@ function runBatchK2Regression() {
   assert.equal(cutoutValid.preserveOriginalSize, true);
 
   // 2) 后端 layerDecomposeRoutes & server 注册检查
+  assert.equal(matchClosestNb3AspectRatio(1536, 2752), '9:16');
+  assert.equal(matchClosestNb3AspectRatio(1920, 1080), '16:9');
+  assert.equal(matchClosestNb3AspectRatio(0, 1080), undefined);
+
   const ldSrc = readFileSync(new URL('../../services/layerDecomposeRoutes.ts', import.meta.url), 'utf8');
   assert.match(ldSrc, /engine === "nano-banana-3"/);
   assert.match(ldSrc, /preserveOriginalSize/);
   assert.match(ldSrc, /背景图层/);
   assert.match(ldSrc, /normalized: \[0, 0, 1000, 1000\]/);
+  assert.match(ldSrc, /matchClosestNb3AspectRatio\(origW, origH\)/);
+  assert.match(ldSrc, /重点按以下要求拆分/);
 
   const serverSrc = readFileSync(new URL('../../../server.ts', import.meta.url), 'utf8');
   assert.match(serverSrc, /registerRunningHubNb3ToolRoutes/);

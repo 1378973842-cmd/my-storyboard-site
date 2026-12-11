@@ -31,6 +31,7 @@ import { recordFileOwnership } from "./canvasGenerations.js";
 import {
   getStoryboardImageEnv,
   isPublicRunningHubImageUrl,
+  matchClosestNb3AspectRatio,
   readMediaBufferForInput,
   runStoryboardRunningHubNb3Job,
 } from "./runningHubStoryboardImage.js";
@@ -358,9 +359,15 @@ async function runNb3LayerDecomposeJob(
   deps: LayerDecomposeRouteDeps
 ): Promise<void> {
   try {
+    const matchedAspectRatio = matchClosestNb3AspectRatio(origW, origH);
+    const trimmedPrompt = String(prompt || "").trim();
+    const effectivePrompt = trimmedPrompt
+      ? `请将这张图片拆分为独立的透明背景前景物体图层和完整背景图层（3-6层），重点按以下要求拆分：${trimmedPrompt}`
+      : "";
     const result = await runStoryboardRunningHubNb3Job({
-      prompt,
+      prompt: effectivePrompt,
       image_inputs: [imageUrl],
+      ...(matchedAspectRatio ? { aspect_ratio: matchedAspectRatio } : {}),
       nb3Mode: "layer_decompose",
       image_size: nb3Resolution,
       thinkingLevel: "high",
