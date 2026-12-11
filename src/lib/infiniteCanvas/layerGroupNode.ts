@@ -140,6 +140,8 @@ export type LayerDecomposeOptions = {
   outputFormat?: 'png' | 'jpeg';
   engine?: LayerDecomposeEngine;
   preserveOriginalSize?: boolean;
+  /** NB3 思考档位（仅 nano-banana-3 生效，默认 medium） */
+  thinkingLevel?: 'medium' | 'high';
 };
 
 export const LAYER_DECOMPOSE_DEFAULTS: Required<LayerDecomposeOptions> = {
@@ -150,6 +152,7 @@ export const LAYER_DECOMPOSE_DEFAULTS: Required<LayerDecomposeOptions> = {
   outputFormat: 'png',
   engine: 'seedream',
   preserveOriginalSize: true,
+  thinkingLevel: 'medium',
 };
 
 export type LayerDecomposeResultLayer = {
@@ -1157,6 +1160,8 @@ export type DecomposeInlineState = {
   resolution: string;
   maxImages: number;
   prompt: string;
+  /** NB3 思考档位（仅 nano-banana-3 生效，默认 medium） */
+  thinkingLevel?: 'medium' | 'high';
   crop: LayerRect;
 };
 
@@ -1167,6 +1172,7 @@ export const DECOMPOSE_INLINE_DEFAULTS: DecomposeInlineState = {
   resolution: "auto",
   maxImages: 10,
   prompt: "",
+  thinkingLevel: "medium",
   crop: { x: 0.2, y: 0.2, w: 0.6, h: 0.6 },
 };
 
@@ -1177,6 +1183,7 @@ export function imageDecomposeBarHtml(state: DecomposeInlineState, en: boolean):
   const isNb3 = engine === "nano-banana-3";
   const resChoices = isNb3 ? ["2K", "4K"] : ["auto", "1K", "2K"];
   const activeRes = resChoices.includes(String(state.resolution || "")) ? String(state.resolution) : (isNb3 ? "2K" : "auto");
+  const activeThink = state.thinkingLevel === "high" ? "high" : "medium";
   const tab = (id: DecomposeInlineMode, zh: string, enLabel: string) =>
     `<button type="button" class="lg-dec-tab${mode === id ? " is-on" : ""}" data-dec-mode="${id}" aria-pressed="${mode === id}">${escapeHtml(text(en, zh, enLabel))}</button>`;
   return `<div class="lg-dec-bar" data-lg-dec-bar>
@@ -1192,6 +1199,7 @@ export function imageDecomposeBarHtml(state: DecomposeInlineState, en: boolean):
         ${mode === "desc" ? `<input class="lg-dec-prompt" data-dec-prompt value="${escapeHtml(state.prompt || "")}" placeholder="${escapeHtml(text(en, "输入想单独拆出的元素，例如：金色立体标题文字", "Describe the element to extract"))}">` : ""}
         ${isNb3 ? "" : `<label class="lg-dec-toggle"><input type="checkbox" data-dec-text${state.textRecognition ? " checked" : ""}><span>${escapeHtml(text(en, "提取文字", "Text"))}</span></label>`}
         <select class="lg-dec-res" data-dec-res aria-label="resolution">${resChoices.map((value) => `<option value="${value}"${activeRes === value ? " selected" : ""}>${value === "auto" ? escapeHtml(text(en, "自动", "Auto")) : value}</option>`).join("")}</select>
+        ${isNb3 ? `<select class="lg-dec-res" data-dec-thinking aria-label="thinking level">${(["medium", "high"] as const).map((value) => `<option value="${value}"${activeThink === value ? " selected" : ""}>${escapeHtml(value === "medium" ? text(en, "思考:中", "Think:Med") : text(en, "思考:高", "Think:High"))}</option>`).join("")}</select>` : ""}
         ${isNb3 ? "" : `<select class="lg-dec-count" data-dec-count aria-label="max layers">${[4, 6, 10].map((value) => `<option value="${value}"${state.maxImages === value ? " selected" : ""}>${value}${escapeHtml(text(en, " 层", " layers"))}</option>`).join("")}</select>`}
         <button type="button" class="lg-dec-confirm" data-dec-confirm>${escapeHtml(text(en, "确认拆分", "Split"))}</button>
     </div>`;
@@ -3446,6 +3454,7 @@ export function normalizeDecomposeOptions(
     outputFormat: 'png',
     engine,
     preserveOriginalSize: raw.preserveOriginalSize !== false,
+    thinkingLevel: String(raw.thinkingLevel || 'medium').trim().toLowerCase() === 'high' ? 'high' : 'medium',
   };
 }
 
@@ -3487,6 +3496,7 @@ export async function submitLayerDecompose(
     outputFormat: opts.outputFormat,
     engine: opts.engine,
     preserveOriginalSize: opts.preserveOriginalSize,
+    thinkingLevel: opts.thinkingLevel,
   };
   const res = await fetch('/api/ai/layer-decompose', {
     method: 'POST',

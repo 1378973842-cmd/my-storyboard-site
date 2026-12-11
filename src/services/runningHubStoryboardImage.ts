@@ -1181,7 +1181,7 @@ export function buildNanoBanana3Request(
     const prompt = String(input.prompt || "").trim() || RUNNINGHUB_NB3_LAYER_DECOMPOSE_DEFAULT_PROMPT;
     let resolution = normalizeNb3Resolution(input.resolution, "2K");
     if (resolution === "1K") resolution = "2K";
-    const thinkingLevel = normalizeNb3ThinkingLevel(input.thinkingLevel, "high");
+    const thinkingLevel = normalizeNb3ThinkingLevel(input.thinkingLevel, "medium");
     const background = normalizeNb3Background(input.background, "auto");
     const outputFormat = background === "transparent"
       ? "png"

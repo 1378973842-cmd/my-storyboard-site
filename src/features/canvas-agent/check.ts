@@ -8995,7 +8995,7 @@ async function runBatchK1Regression() {
   assert.equal(transReq.body.background, 'transparent');
   assert.equal(transReq.body.outputFormat, 'png');
 
-  // 4) layer_decompose 空 prompt 自动填充、thinkingLevel=high、1K 升 2K
+  // 4) layer_decompose 空 prompt 自动填充、thinkingLevel 默认 medium（显式 high 保留）、1K 升 2K
   const layerReq = buildNanoBanana3Request({
     prompt: '',
     nb3Mode: 'layer_decompose',
@@ -9005,7 +9005,16 @@ async function runBatchK1Regression() {
   assert.equal(layerReq.endpoint, RUNNINGHUB_NB3_EDIT_PATH);
   assert.equal(layerReq.body.prompt, RUNNINGHUB_NB3_LAYER_DECOMPOSE_DEFAULT_PROMPT);
   assert.equal(layerReq.body.resolution, '2K');
-  assert.equal(layerReq.body.thinkingLevel, 'high');
+  assert.equal(layerReq.body.thinkingLevel, 'medium');
+
+  const layerHighReq = buildNanoBanana3Request({
+    prompt: '',
+    nb3Mode: 'layer_decompose',
+    resolution: '2k',
+    thinkingLevel: 'high',
+    imageUrls: ['https://example.com/poster.png'],
+  });
+  assert.equal(layerHighReq.body.thinkingLevel, 'high');
 
   // 5) svg_layering 严格剔除 background / outputFormat / enableWebSearch / enableImageSearch
   const svgReq = buildNanoBanana3Request({
@@ -9111,7 +9120,9 @@ function runBatchK2Regression() {
   assert.match(ldSrc, /背景图层/);
   assert.match(ldSrc, /normalized: \[0, 0, 1000, 1000\]/);
   assert.match(ldSrc, /matchClosestNb3AspectRatio\(origW, origH\)/);
-  assert.match(ldSrc, /重点按以下要求拆分/);
+  assert.match(ldSrc, /拆分对象：/);
+  assert.match(ldSrc, /直接输出各图层图片，不要返回文字说明/);
+  assert.match(ldSrc, /payload\.thinkingLevel/);
 
   const serverSrc = readFileSync(new URL('../../../server.ts', import.meta.url), 'utf8');
   assert.match(serverSrc, /registerRunningHubNb3ToolRoutes/);
@@ -9124,6 +9135,12 @@ function runBatchK2Regression() {
   assert.match(engineSrc, /\/api\/runninghub\/v2\/nb3-tool\/submit/);
   assert.match(engineSrc, /is-transparent-media/);
   assert.match(engineSrc, /NB3 结果/);
+  assert.match(engineSrc, /data-dec-thinking/);
+  assert.match(engineSrc, /thinkingLevel: state\.thinkingLevel/);
+
+  const lgSrc = readFileSync(new URL('../../lib/infiniteCanvas/layerGroupNode.ts', import.meta.url), 'utf8');
+  assert.match(lgSrc, /data-dec-thinking/);
+  assert.match(lgSrc, /思考:中/);
 
   const icCss = readFileSync(new URL('../../components/InfiniteCanvas/infinite-canvas.css', import.meta.url), 'utf8');
   assert.match(icCss, /\.node\.is-transparent-media \.image-preview-wrap/);

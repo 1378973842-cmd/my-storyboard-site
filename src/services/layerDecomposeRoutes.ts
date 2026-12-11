@@ -356,13 +356,14 @@ async function runNb3LayerDecomposeJob(
   nb3Resolution: "2K" | "4K",
   prompt: string,
   preserveOriginalSize: boolean,
+  nb3ThinkingLevel: "medium" | "high",
   deps: LayerDecomposeRouteDeps
 ): Promise<void> {
   try {
     const matchedAspectRatio = matchClosestNb3AspectRatio(origW, origH);
     const trimmedPrompt = String(prompt || "").trim();
     const effectivePrompt = trimmedPrompt
-      ? `请将这张图片拆分为独立的透明背景前景物体图层和完整背景图层（3-6层），重点按以下要求拆分：${trimmedPrompt}`
+      ? `请将这张图片拆分为独立的透明背景前景物体图层和完整背景图层（3-6层），拆分对象：${trimmedPrompt}。直接输出各图层图片，不要返回文字说明。`
       : "";
     const result = await runStoryboardRunningHubNb3Job({
       prompt: effectivePrompt,
@@ -370,7 +371,7 @@ async function runNb3LayerDecomposeJob(
       ...(matchedAspectRatio ? { aspect_ratio: matchedAspectRatio } : {}),
       nb3Mode: "layer_decompose",
       image_size: nb3Resolution,
-      thinkingLevel: "high",
+      thinkingLevel: nb3ThinkingLevel,
       projectRoot: deps.projectRoot,
     });
     const urls = (result.imageUrls || []).filter(Boolean);
@@ -483,6 +484,8 @@ async function handleSubmit(
     }
     const rawRes = String(payload.resolution ?? "").trim().toUpperCase();
     const nb3Resolution: "2K" | "4K" = rawRes === "4K" ? "4K" : "2K";
+    const nb3ThinkingLevel: "medium" | "high" =
+      String(payload.thinkingLevel ?? "").trim().toLowerCase() === "high" ? "high" : "medium";
     const prompt = String(payload.prompt ?? "").trim();
     const taskId = `nb3_ld_${uuidv4().replace(/-/g, "")}`;
     const now = Date.now();
@@ -514,6 +517,7 @@ async function handleSubmit(
       nb3Resolution,
       prompt,
       preserveOriginalSize,
+      nb3ThinkingLevel,
       deps
     );
     res.json({

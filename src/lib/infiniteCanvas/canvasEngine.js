@@ -30421,6 +30421,7 @@ function layerDecomposeOptionsOf(node){
         outputFormat: 'png',
         engine: String(raw.engine || 'seedream').toLowerCase() === 'nano-banana-3' ? 'nano-banana-3' : 'seedream',
         preserveOriginalSize: raw.preserveOriginalSize !== false,
+        thinkingLevel: String(raw.thinkingLevel || '').toLowerCase() === 'high' ? 'high' : 'medium',
     };
 }
 
@@ -30560,6 +30561,8 @@ function bindImageDecomposeHost(host, node, state){
     if(textBox) textBox.addEventListener('change', () => { state.textRecognition = Boolean(textBox.checked); });
     const resSel = host.querySelector('[data-dec-res]');
     if(resSel) resSel.addEventListener('change', () => { state.resolution = resSel.value; });
+    const thinkSel = host.querySelector('[data-dec-thinking]');
+    if(thinkSel) thinkSel.addEventListener('change', () => { state.thinkingLevel = thinkSel.value === 'high' ? 'high' : 'medium'; });
     const countSel = host.querySelector('[data-dec-count]');
     if(countSel) countSel.addEventListener('change', () => { state.maxImages = Number(countSel.value) || 10; });
     const promptEl = host.querySelector('[data-dec-prompt]');
@@ -30647,6 +30650,7 @@ async function runCroppedDecompose(node, state){
         textRecognition: state.textRecognition,
         engine: state.engine,
         preserveOriginalSize: true,
+        thinkingLevel: state.thinkingLevel,
     });
     const data = await waitForLayerDecompose(submitted.taskId, {});
     const tmp = {id:'tmp', type:LAYER_GROUP_TYPE, layers:[]};
@@ -30718,6 +30722,7 @@ async function confirmImageDecompose(node, state){
                 textRecognition: state.textRecognition,
                 engine: state.engine,
                 preserveOriginalSize: true,
+                thinkingLevel: state.thinkingLevel,
                 ...(state.mode === 'desc' ? { prompt: String(state.prompt).trim() } : {}),
             });
         }
