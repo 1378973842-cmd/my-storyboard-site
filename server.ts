@@ -65,6 +65,7 @@ import {
   backfillLegacyGeneratedImageOwnership,
   recordFileOwnership,
   ensureGalleryThumbnail,
+  guessExtFromMime,
 } from "./src/services/canvasGenerations.js";
 import {
   initGalleryWorksSchema,
@@ -389,10 +390,20 @@ async function persistAiImageToLocalStorage(
   let mime = "image/png";
 
   if (input.startsWith("data:")) {
-    const m = /^data:(image\/[^;]+);base64,(.+)$/is.exec(input);
-    if (!m) throw new Error("无法解析 data URL 图片");
-    mime = m[1];
-    buffer = Buffer.from(m[2].replace(/\s/g, ""), "base64");
+    const b64Match = /^data:(image\/[^;,]+)(?:;[^,]*)?;base64,(.+)$/is.exec(input);
+    if (b64Match) {
+      mime = b64Match[1];
+      buffer = Buffer.from(b64Match[2].replace(/\s/g, ""), "base64");
+    } else {
+      const svgTextMatch = /^data:(image\/svg\+xml)(?:;[^,]*)?,(.*)$/is.exec(input);
+      if (!svgTextMatch) throw new Error("无法解析 data URL 图片");
+      mime = svgTextMatch[1];
+      const rawBody = svgTextMatch[2];
+      buffer = Buffer.from(
+        /%[0-9a-f]{2}/i.test(rawBody) ? decodeURIComponent(rawBody) : rawBody,
+        "utf8"
+      );
+    }
   } else if (/^https?:\/\//i.test(input)) {
     const maxBytes = Number(process.env.UPSTREAM_IMAGE_PROXY_MAX_BYTES || 50 * 1024 * 1024);
     const timeoutMs = Number(process.env.UPSTREAM_IMAGE_PROXY_TIMEOUT_MS || 30000);
@@ -407,7 +418,11 @@ async function persistAiImageToLocalStorage(
         const r = await fetch(input, { signal: ctrl.signal });
         if (!r.ok) throw new Error(`下载图片失败 (${r.status})`);
         const ct = (r.headers.get("content-type") || "").toLowerCase();
-        if (ct.includes("image/")) mime = ct.split(";")[0].trim() || mime;
+        if (ct.includes("image/")) {
+          mime = ct.split(";")[0].trim() || mime;
+        } else if (ct.includes("svg") || /\.svg(?:[?#].*)?$/i.test(input)) {
+          mime = "image/svg+xml";
+        }
         const arr = await r.arrayBuffer();
         const byteLength = arr.byteLength;
         if (byteLength <= 0) {
@@ -418,7 +433,7 @@ async function persistAiImageToLocalStorage(
           const maxMb = (maxBytes / (1024 * 1024)).toFixed(0);
           throw new Error(`图片过大（${mb} MB，上限 ${maxMb} MB）`);
         }
-        if (ct && !ct.includes("image/") && !ct.includes("octet-stream")) {
+        if (ct && !ct.includes("image/") && !ct.includes("octet-stream") && !ct.includes("svg") && !ct.includes("xml")) {
           console.warn("[persist-image] unexpected content-type", {
             contentType: ct,
             bytes: byteLength,
@@ -426,6 +441,14 @@ async function persistAiImageToLocalStorage(
           });
         }
         downloaded = Buffer.from(arr);
+        if (mime === "image/png" && /\.svg(?:[?#].*)?$/i.test(input)) {
+          mime = "image/svg+xml";
+        } else if (mime === "image/png") {
+          const head = downloaded.subarray(0, 256).toString("utf8").trimStart();
+          if (/^(?:<\?xml[\s\S]*?)?<svg\b/i.test(head)) {
+            mime = "image/svg+xml";
+          }
+        }
         lastErr = null;
         break;
       } catch (e) {
@@ -482,8 +505,10 @@ async function persistAiImageToLocalStorage(
   }
   await writeFile(absPath, buffer);
 
-  // 落盘后同步生成画布渲染用的 WebP 缩略图；失败静默回退原图
-  await ensureGalleryThumbnail(projectRoot, relativeWebPath);
+  // 落盘后同步生成画布渲染用的 WebP 缩略图；SVG 原生矢量跳过转码
+  if (ext !== "svg") {
+    await ensureGalleryThumbnail(projectRoot, relativeWebPath);
+  }
 
   try {
     db.prepare(
@@ -496,14 +521,6 @@ async function persistAiImageToLocalStorage(
   if (ownerUserId) recordFileOwnership(db, relativeWebPath, ownerUserId);
 
   return relativeWebPath;
-}
-
-function guessExtFromMime(mime: string): string {
-  const m = (mime || "").toLowerCase();
-  if (m.includes("png")) return "png";
-  if (m.includes("webp")) return "webp";
-  if (m.includes("jpeg") || m.includes("jpg")) return "jpg";
-  return "png";
 }
 
 async function imageInputToBlob(

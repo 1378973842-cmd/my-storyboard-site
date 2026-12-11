@@ -6767,6 +6767,67 @@ html.canvas-text-expand-open { overflow:hidden; }
   grid-template-columns:repeat(3, minmax(88px, 1fr));
 }
 .gen-dock .gen-mj-panel .is-hidden { display:none !important; }
+.gen-dock .gen-nb3-modes {
+  display:flex;
+  flex-wrap:wrap;
+  gap:6px;
+  margin-bottom:8px;
+}
+.gen-dock .gen-nb3-modes[hidden] { display:none !important; }
+.gen-dock .gen-nb3-mode-btn {
+  border:none;
+  border-radius:999px;
+  padding:4px 10px;
+  font-size:11px;
+  font-weight:700;
+  line-height:1.25;
+  color:rgba(229,226,225,.66);
+  background:rgba(255,255,255,.05);
+  outline:0.5px solid rgba(229,226,225,.12);
+  cursor:pointer;
+  transition:background .15s ease, color .15s ease, outline-color .15s ease;
+}
+.gen-dock .gen-nb3-mode-btn:hover {
+  color:#f5f5f4;
+  background:rgba(255,255,255,.09);
+}
+.gen-dock .gen-nb3-mode-btn.is-active {
+  color:#1c1917;
+  background:linear-gradient(135deg, #facc15, #f59e0b);
+  outline-color:rgba(250,204,21,.6);
+}
+.gen-dock .gen-nb3-panel {
+  display:none;
+  flex-direction:column;
+  gap:10px;
+  width:100%;
+}
+.gen-dock .gen-nb3-panel:not([hidden]) { display:flex; }
+.gen-dock .gen-nb3-panel .is-hidden { display:none !important; }
+.gen-dock .gen-nb3-grid {
+  display:grid;
+  grid-template-columns:repeat(3, minmax(84px, 1fr));
+  gap:8px;
+}
+.gen-dock .gen-nb3-toggle-row {
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  align-items:center;
+}
+.gen-dock .nb3-system-prompt-input {
+  height:auto !important;
+  min-height:48px;
+  padding:7px 10px !important;
+  resize:vertical;
+  line-height:1.4;
+}
+.gen-dock .gen-nb3-hint {
+  color:rgba(229,226,225,.52);
+  font-size:11px;
+  font-weight:600;
+  line-height:1.45;
+}
 .gen-dock .gen-mj-toggle-row {
   display:flex; flex-wrap:wrap; gap:8px; align-items:center;
 }
@@ -15123,6 +15184,33 @@ html[data-theme="light"] .agent-advanced-fold-body { border-top-color:rgba(15,23
 .infinite-canvas-root:not(.theme-dark) .gen-dock-refs-label { color:rgba(100,116,139,.66); }
 .infinite-canvas-root:not(.theme-dark) .gen-dock-refs-hint { color:rgba(100,116,139,.78); }
 .infinite-canvas-root:not(.theme-dark) .gen-dock-ref-unlink { color:#111827; background:rgba(255,255,255,.9); outline-color:rgba(15,23,42,.14); }
+.infinite-canvas-root:not(.theme-dark) .gen-dock-advanced {
+  background:rgba(15,23,42,.03) !important;
+  outline:0.5px solid rgba(15,23,42,.08) !important;
+}
+.infinite-canvas-root:not(.theme-dark) .gen-dock-advanced-title { color:rgba(17,24,39,.72); }
+.infinite-canvas-root:not(.theme-dark) .gen-dock-advanced-subtitle { color:#b77100; }
+.infinite-canvas-root:not(.theme-dark) .gen-dock .setting-input {
+  background:rgba(255,255,255,.92);
+  color:#111827;
+  outline-color:rgba(15,23,42,.12);
+}
+.infinite-canvas-root:not(.theme-dark) .gen-dock .setting-title { color:rgba(71,85,105,.82); }
+.infinite-canvas-root:not(.theme-dark) .gen-dock .gen-nb3-mode-btn {
+  color:rgba(17,24,39,.68);
+  background:rgba(15,23,42,.05);
+  outline-color:rgba(15,23,42,.12);
+}
+.infinite-canvas-root:not(.theme-dark) .gen-dock .gen-nb3-mode-btn:hover {
+  color:#111827;
+  background:rgba(15,23,42,.09);
+}
+.infinite-canvas-root:not(.theme-dark) .gen-dock .gen-nb3-mode-btn.is-active {
+  color:#111827;
+  background:linear-gradient(135deg, #fde047, #f59e0b);
+  outline-color:rgba(217,119,6,.45);
+}
+.infinite-canvas-root:not(.theme-dark) .gen-dock .gen-nb3-hint { color:rgba(71,85,105,.78); }
 
 /* 小地图：深色 radar → 浅色 */
 .infinite-canvas-root:not(.theme-dark) .minimap {

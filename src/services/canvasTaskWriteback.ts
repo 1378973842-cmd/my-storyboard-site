@@ -6,6 +6,7 @@ export type CanvasTaskWritebackInput = {
   userId: string;
   kind: 'image' | 'video' | 'failure';
   urls?: string[];
+  svgUrl?: string;
   prompt?: string;
   model?: string;
   error?: string;
@@ -145,10 +146,12 @@ export function writeCanvasTaskResult(input: CanvasTaskWritebackInput): CanvasTa
         : Date.now(),
     );
     const taskId = String(input.taskId || '').trim();
+    const svgUrl = String(input.svgUrl || '').trim();
     patch = {
       url: firstUrl,
       mediaUrl: firstUrl,
       ...(input.kind === 'image' ? { imageUrl: firstUrl } : { videoUrl: firstUrl }),
+      ...(svgUrl ? { svgUrl } : {}),
       generatedOutputs: generated,
       history,
       previewRoundUrls: previewUrls,

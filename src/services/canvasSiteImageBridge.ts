@@ -14,7 +14,10 @@ import {
   isMidjourneyV81Model,
   isNanoBanana2Model,
   isNanoBanana21Model,
+  isNanoBanana3Model,
   isNiji7Model,
+  normalizeNb3Mode,
+  normalizeNb3Resolution,
   RUNNINGHUB_G2_OFFICIAL_I2I_PATH,
   RUNNINGHUB_G2_RATIOS,
   runStoryboardRunningHubG25Job,
@@ -23,6 +26,7 @@ import {
   runStoryboardRunningHubGenerateJob,
   runStoryboardRunningHubJob,
   runStoryboardRunningHubMjV81Job,
+  runStoryboardRunningHubNb3Job,
   runStoryboardRunningHubNiji7Job,
 } from "./runningHubStoryboardImage.js";
 import {
@@ -78,6 +82,16 @@ export type CanvasOnlineImagePayload = {
   expand_outpaint?: boolean;
   /** Seedream 5.5 背景：auto / transparent / opaque */
   canvas_background?: string;
+  /** Nano Banana 3 专属控制字段 */
+  nb3_mode?: string;
+  nb3_thinking_level?: string;
+  nb3_background?: string;
+  nb3_output_format?: string;
+  nb3_system_prompt?: string;
+  nb3_web_search?: boolean;
+  nb3_image_search?: boolean;
+  video_url?: string;
+  pdf_url?: string;
   /** 写入成片库 / 归属用 */
   canvas_id?: string;
   node_id?: string;
@@ -92,7 +106,7 @@ type CanvasImageTask = {
   status: "queued" | "running" | "succeeded" | "failed";
   created_at: number;
   updated_at: number;
-  result: { images: string[]; url?: string; model?: string } | null;
+  result: { images: string[]; url?: string; svgUrl?: string; model?: string } | null;
   error: string;
   canvasUpdatedAt?: number;
 };
@@ -421,16 +435,19 @@ async function executeCanvasGeneration(
   req: Request,
   payload: CanvasOnlineImagePayload,
   deps: CanvasImageBridgeDeps
-): Promise<{ images: string[]; url: string }> {
+): Promise<{ images: string[]; url: string; svgUrl?: string }> {
   const rawPrompt = String(payload.prompt || "").trim();
-  if (!rawPrompt) {
+  const model = String(payload.model || "").trim();
+  const nb3Mode = normalizeNb3Mode(payload.nb3_mode);
+  const allowEmptyPrompt =
+    isNanoBanana3Model(model) && (nb3Mode === "upsample" || nb3Mode === "layer_decompose");
+  if (!rawPrompt && !allowEmptyPrompt) {
     throw Object.assign(new Error("节点提示词为空，已拦截提交避免无效扣费"), { status: 400 });
   }
   if (rawPrompt.includes("__FROM_VIDEO_PROMPT_TAG__")) {
     throw Object.assign(new Error("节点提示词包含未解析占位符，已拦截提交避免无效扣费"), { status: 400 });
   }
   const prompt = rawPrompt;
-  const model = String(payload.model || "").trim();
   const persistMeta = persistMetaFromPayload(req, payload);
   const rawRefs = payload.reference_images || [];
   const refItems = rawRefs
@@ -438,6 +455,7 @@ async function executeCanvasGeneration(
       url: String(r?.url || "").trim(),
       name: String(r?.name || "").trim(),
       role: String(r?.role || "").trim(),
+      kind: String(r?.kind || "").trim(),
     }))
     .filter((r) => r.url);
   const imageUrls = refItems.map((r) => absoluteUrl(req, r.url)).filter(Boolean);
@@ -559,6 +577,85 @@ async function executeCanvasGeneration(
     });
     const localUrl = await deps.persistImage(upstreamUrl, persistMeta);
     return { images: [localUrl], url: localUrl };
+  }
+
+  if (isNanoBanana3Model(model)) {
+    if (!rhEnv) throw new Error("未配置 STORYBOARD_IMAGE_API_KEY，无法使用 nano-banana-3");
+    const maskItem = refItems.find((r) => r.role === "mask" || /mask/i.test(r.name));
+    const videoRef = refItems.find(
+      (r) => r.kind === "video" || /\.(mp4|mov|webm|mkv)(?:[?#].*)?$/i.test(r.url)
+    );
+    const pdfRef = refItems.find(
+      (r) => r.kind === "pdf" || /\.pdf(?:[?#].*)?$/i.test(r.url)
+    );
+    const nb3Images = refItems
+      .filter((r) => r !== maskItem && r !== videoRef && r !== pdfRef)
+      .map((r) => absoluteUrl(req, r.url))
+      .filter(Boolean);
+    const videoInput = String(
+      payload.video_url || (videoRef ? absoluteUrl(req, videoRef.url) : "")
+    ).trim();
+    const pdfInput = String(
+      payload.pdf_url || (pdfRef ? absoluteUrl(req, pdfRef.url) : "")
+    ).trim();
+    const maskInput = maskItem ? absoluteUrl(req, maskItem.url) : "";
+    const ratioRaw = String(payload.canvas_ratio || "").trim();
+    const nb3AspectRatio = !ratioRaw || ratioRaw.toLowerCase() === "auto" || ratioRaw === "智能比例"
+      ? ""
+      : canvasRatioToAspectRatio(payload);
+    const nb3Resolution = normalizeNb3Resolution(
+      payload.canvas_resolution,
+      nb3Mode === "layer_decompose" || nb3Mode === "upsample" ? "2K" : "1K"
+    );
+
+    console.log("[canvas-image/runninghub-nb3]", {
+      mode: nb3Mode,
+      resolution: nb3Resolution,
+      aspect_ratio: nb3AspectRatio || "auto",
+      images: nb3Images.length,
+      hasVideo: Boolean(videoInput),
+      hasPdf: Boolean(pdfInput),
+      hasMask: Boolean(maskInput),
+    });
+
+    const nb3Result = await runStoryboardRunningHubNb3Job({
+      prompt,
+      image_inputs: nb3Images,
+      video_input: videoInput || undefined,
+      pdf_input: pdfInput || undefined,
+      mask_input: maskInput || undefined,
+      aspect_ratio: nb3AspectRatio,
+      image_size: nb3Resolution,
+      nb3Mode,
+      thinkingLevel: payload.nb3_thinking_level,
+      background: payload.nb3_background || payload.canvas_background,
+      outputFormat: payload.nb3_output_format,
+      systemPrompt: payload.nb3_system_prompt,
+      enableWebSearch: payload.nb3_web_search,
+      enableImageSearch: payload.nb3_image_search,
+      projectRoot: deps.projectRoot,
+    });
+
+    const persistedImages: string[] = [];
+    for (const upstreamImageUrl of nb3Result.imageUrls) {
+      const localUrl = await deps.persistImage(upstreamImageUrl, persistMeta);
+      if (localUrl) persistedImages.push(localUrl);
+    }
+    let persistedSvgUrl = "";
+    if (nb3Result.svgUrl) {
+      persistedSvgUrl = await deps.persistImage(nb3Result.svgUrl, persistMeta);
+    }
+    if (persistedImages.length === 0 && persistedSvgUrl) {
+      persistedImages.push(persistedSvgUrl);
+    }
+    if (persistedImages.length === 0) {
+      throw new Error("Nano Banana 3 未返回可保存的结果文件");
+    }
+    return {
+      images: persistedImages,
+      url: persistedImages[0],
+      ...(persistedSvgUrl ? { svgUrl: persistedSvgUrl } : {}),
+    };
   }
 
   if (imageUrls.length > 0) {
@@ -729,6 +826,7 @@ async function runCanvasImageTask(
       userId: task.userId,
       kind: "image",
       urls: result.images,
+      svgUrl: result.svgUrl,
       prompt: String(payload.prompt || ""),
       model: String(payload.model || ""),
       taskId: task.id,
@@ -804,7 +902,12 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
     try {
       const payload = (req.body || {}) as CanvasOnlineImagePayload;
       const result = await executeCanvasGeneration(req, payload, deps);
-      return res.json({ images: result.images, url: result.url, model: payload.model });
+      return res.json({
+        images: result.images,
+        url: result.url,
+        ...(result.svgUrl ? { svgUrl: result.svgUrl } : {}),
+        model: payload.model,
+      });
     } catch (e) {
       const status = Number((e as { status?: unknown }).status) || 500;
       return res.status(status).json({ error: e instanceof Error ? e.message : "生图失败" });

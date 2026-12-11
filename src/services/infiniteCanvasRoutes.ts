@@ -680,6 +680,7 @@ export function registerInfiniteCanvasRoutes(
         "nano-banana-pro-稳定",
         "nano-banana-2",
         "nano-banana-2.1",
+        "nano-banana-3",
         "midjourneyV8.1",
         "niji7",
       ].filter(Boolean))

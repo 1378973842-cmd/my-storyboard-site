@@ -1521,7 +1521,7 @@ function syncCanvasTaskUpdatedAt(value, taskCanvasId=''){
     if(canvas) canvas.updated_at = updatedAt;
 }
 let models = {gpt:'gpt-image-2', nano:'nano-banana-pro'};
-let imageModels = ['gpt-image-2', 'gpt-image-2-稳定', 'gpt-image-2.5', 'nano-banana-pro', 'nano-banana-2', 'nano-banana-2.1', 'seedream-5.5'];
+let imageModels = ['gpt-image-2', 'gpt-image-2-稳定', 'gpt-image-2.5', 'nano-banana-pro', 'nano-banana-2', 'nano-banana-2.1', 'nano-banana-3', 'seedream-5.5'];
 const BATCH_POSTER_BASE_PROMPT = '【标题文字规则 — 结构锁定 / 视觉随主题 / 分层配色】必须完全保留参考海报上所有标题的字面文案（逐字一致，不得增删改字、不得翻译、不得改大小写或标点）；必须完全保留标题在画面中的位置、行数、对齐方式与排版层级（不得移动、合并或拆分标题区域）；必须重新设计标题的字体风格与配色，使其与下方场景主题的世界观和主色系统一；同一海报内主标题、促销高亮词/数字（FREE/TRILLION/BONUS/JACKPOT/%/纯数字）、副文案（如 up to）、CTA 按钮文字须使用不同配色层级，至少 3 种可区分的填充/发光色，禁止所有标题区块同一渐变色；含数字或 FREE 类促销词须用最高对比度高亮色；禁止照搬参考图标题的字体外观与颜色；参考图仅用于标题文案与排版参考，不复制参考图的背景、角色或整体配色。\n\n博弈游戏美术风格，老虎机手游广告，2D美式卡通风格，粗黑的闭合轮廓线，矢量插画，平涂赛璐璐风格，高饱和度，鲜艳的色彩，高对比度。\n\n场景：{theme_prompt}\n\n{title_style}';
 const BATCH_POSTER_PLAN_B_SCENE_BASE = '博弈游戏美术风格，老虎机手游广告，2D美式卡通风格，粗黑的闭合轮廓线，矢量插画，平涂赛璐璐风格，高饱和度，鲜艳的色彩，高对比度。';
 const BATCH_POSTER_DEFAULT_TITLE_STYLE_LAYERS = {
@@ -2999,6 +2999,8 @@ const GENERATOR_ALL_RATIO_KEYS = ['square','portrait','landscape','portrait43','
 const GENERATOR_ALL_RESOLUTION_KEYS = ['1k','2k','4k','custom'];
 /** 图1：nano-banana-pro / nano-banana-2 / 稳定版 aspectRatio 枚举 */
 const GENERATOR_NANO_RATIO_KEYS = ['1:1','16:9','9:16','4:3','3:4','3:2','2:3','5:4','4:5','21:9'];
+/** Nano Banana 3：智能比例 + 全部 14 档精确比例 */
+const GENERATOR_NB3_RATIO_KEYS = ['auto','1:1','1:4','4:1','1:8','8:1','2:3','3:2','3:4','4:3','4:5','5:4','9:16','16:9','21:9'];
 /** 图2：gpt-image-2 aspectRatio 枚举 */
 const GENERATOR_G2_RATIO_KEYS = ['1:1','2:3','3:2','4:5','5:4','4:3','3:4','16:9','9:16','21:9','9:21','2:1','1:2','3:1','1:3'];
 const GENERATOR_MJ_V81_RATIO_KEYS = ['square','landscape43','landscape','wide','portrait43','portrait','story'];
@@ -3046,10 +3048,19 @@ function isGptImage25Model(model){
     const m = String(resolveImageModel(model) || '').trim().toLowerCase().replace(/_/g, '-');
     return m === 'gpt-image-2.5' || m === 'gpt-image-2-5';
 }
+function isNanoBanana3Model(model){
+    const m = String(normalizeLegacyImageModelId(resolveImageModel(model) || '')).trim();
+    return /^nano-banana-3(?:$|-)/i.test(m);
+}
+function normalizeNb3Mode(raw){
+    const s = String(raw || '').trim().toLowerCase().replace(/-/g, '_');
+    if(['transparent','layer_decompose','svg_layering','upsample'].includes(s)) return s;
+    return 'generate';
+}
 function isNanoBananaModel(model){
     const m = String(normalizeLegacyImageModelId(resolveImageModel(model) || '')).trim();
-    // nano-banana-pro / nano-banana-pro-稳定 / nano-banana-2 / nano-banana-2.1
-    return /^nano-banana-(pro|2)/i.test(m);
+    // nano-banana-pro / nano-banana-pro-稳定 / nano-banana-2 / nano-banana-2.1 / nano-banana-3
+    return /^nano-banana-(pro|2|3)/i.test(m);
 }
 function normalizeLegacyImageModelId(value){
     const v = String(value || '').trim();
@@ -3144,6 +3155,19 @@ function generatorModelCaps(model){
             defaultQuality: 'medium',
         };
     }
+    if(isNanoBanana3Model(model)){
+        return {
+            profile: 'nano-banana-3',
+            ratioKeys: GENERATOR_NB3_RATIO_KEYS,
+            resolutionKeys: ['1k','2k','4k','8k'],
+            showQuality: false,
+            showYouchuanPanel: false,
+            showNb3Panel: true,
+            showMjQuality: false,
+            qualityValues: null,
+            defaultQuality: '',
+        };
+    }
     if(isNanoBananaModel(model)){
         return {
             profile: 'nano-banana',
@@ -3171,6 +3195,24 @@ function normalizeApiNodeSizeChoice(node){
     if(!node || node.type !== 'generator') return;
     const caps = generatorModelCaps(node.model);
     ensureYouchuanNodeDefaults(node);
+    if(caps.showNb3Panel){
+        node.nb3Mode = normalizeNb3Mode(node.nb3Mode);
+        const mode = node.nb3Mode;
+        if((mode === 'upsample' || mode === 'layer_decompose') && (!node.resolution || node.resolution === '1k' || node.resolution === 'custom')){
+            node.resolution = '2k';
+        }
+        if(mode === 'transparent'){
+            node.nb3Background = 'transparent';
+            node.nb3OutputFormat = 'png';
+        } else {
+            const bg = String(node.nb3Background || 'auto').trim().toLowerCase();
+            node.nb3Background = ['auto','transparent','opaque'].includes(bg) ? bg : 'auto';
+            const fmt = String(node.nb3OutputFormat || 'png').trim().toLowerCase();
+            node.nb3OutputFormat = node.nb3Background === 'transparent' ? 'png' : (fmt === 'jpeg' || fmt === 'jpg' ? 'jpeg' : 'png');
+        }
+        const th = String(node.nb3ThinkingLevel || (mode === 'layer_decompose' ? 'high' : 'medium')).trim().toLowerCase();
+        node.nb3ThinkingLevel = ['minimal','medium','high'].includes(th) ? th : 'medium';
+    }
     const resolution = String(node.resolution || '1k').trim().toLowerCase();
     if(caps.resolutionKeys.length && !caps.resolutionKeys.includes(resolution)){
         node.resolution = caps.resolutionKeys.includes('2k') ? '2k' : (caps.resolutionKeys[0] || '1k');
@@ -11707,12 +11749,16 @@ function isAudioUrl(url){
 function isTextUrl(url){
     return /\.(txt|json|csv|srt|vtt|md)(\?|$)/i.test(String(url || ''));
 }
+function isPdfUrl(url){
+    return /\.pdf(\?|$)/i.test(String(url || ''));
+}
 function mediaKindForRef(ref){
     const kind = String(ref?.kind || ref?.mediaKind || '').toLowerCase();
-    if(['video','audio','image','text','file'].includes(kind)) return kind;
+    if(['video','audio','image','text','file','pdf'].includes(kind)) return kind;
     const url = String(ref?.url || ref || '');
     if(isVideoUrl(url)) return 'video';
     if(isAudioUrl(url)) return 'audio';
+    if(isPdfUrl(url)) return 'pdf';
     if(isTextUrl(url)) return 'text';
     return 'image';
 }
@@ -19928,8 +19974,14 @@ function renderSlotsLoopVideoAgentBody(node){
         void runSlotsLoopVideoAgent(node.id);
     };
     const sources = orderedSources(node, generatorSources(node));
+    const allowMultimodalNb3 = isNanoBanana3Model(node.model);
     const imageInputs = sources
-        .map(src => ({...src, refs:imageRefsOnly(src.refs || [])}))
+        .map(src => ({
+            ...src,
+            refs: allowMultimodalNb3
+                ? (src.refs || []).filter(r => r?.url && ['image','video','pdf'].includes(mediaKindForRef(r)))
+                : imageRefsOnly(src.refs || [])
+        }))
         .filter(src => src.refs?.length);
     renderImageInputList(wrap.querySelector('.slots-loop-input-list'), node, imageInputs, langIsEn() ? 'Connect Slots static image' : '请连接 Slots 静态图');
     bindAgentAdvancedFold(wrap, node);
@@ -23495,8 +23547,14 @@ function renderNineGridAgentBody(node){
     `;
     bindNineGridAgentControls(wrap, node);
     const sources = orderedSources(node, generatorSources(node));
+    const allowMultimodalNb3 = isNanoBanana3Model(node.model);
     const imageInputs = sources
-        .map(src => ({...src, refs:imageRefsOnly(src.refs || [])}))
+        .map(src => ({
+            ...src,
+            refs: allowMultimodalNb3
+                ? (src.refs || []).filter(r => r?.url && ['image','video','pdf'].includes(mediaKindForRef(r)))
+                : imageRefsOnly(src.refs || [])
+        }))
         .filter(src => src.refs?.length);
     renderNineGridRefList(wrap.querySelector('.nine-grid-input-list'), node, langIsEn() ? 'Connect reference images' : '请连接参考图');
     bindAgentAdvancedFold(wrap, node);
@@ -24024,8 +24082,14 @@ function renderBatchPosterAgentBody(node){
     bindBatchPosterAgentControls(wrap, node);
     bindCascadeButtons(wrap, node.id);
     const sources = orderedSources(node, generatorSources(node));
+    const allowMultimodalNb3 = isNanoBanana3Model(node.model);
     const imageInputs = sources
-        .map(src => ({...src, refs:imageRefsOnly(src.refs || [])}))
+        .map(src => ({
+            ...src,
+            refs: allowMultimodalNb3
+                ? (src.refs || []).filter(r => r?.url && ['image','video','pdf'].includes(mediaKindForRef(r)))
+                : imageRefsOnly(src.refs || [])
+        }))
         .filter(src => src.refs?.length);
     renderImageInputList(wrap.querySelector('.batch-poster-input-list'), node, imageInputs, langIsEn() ? 'Connect a reference poster image' : '请连接参考海报图');
     void prefetchBatchPosterTitleCopyForNode(node);
@@ -27269,6 +27333,7 @@ function genRatioShortLabel(ratio){
     const r = String(ratio || '').trim();
     if(/^\d+:\d+$/.test(r)) return r;
     const map = {
+        auto: langIsEn() ? 'Auto' : '智能比例',
         source: langIsEn() ? 'Auto' : '自适应',
         square: '1:1',
         story: '9:16',
@@ -27305,6 +27370,7 @@ function genDockSizePanelHtml(node){
                     <option value="1k">1K</option>
                     <option value="2k">2K</option>
                     <option value="4k">4K</option>
+                    <option value="8k">8K</option>
                     <option value="custom">${tr('canvas.custom')}</option>
                 </select>
             </label>
@@ -27370,6 +27436,49 @@ function genDockAdvancedHtml(node){
                 </div>
                 <div class="gen-mj-hint">${tr('canvas.mjRefHint')}</div>
             </div>
+            <div class="gen-nb3-panel" hidden>
+                <div class="gen-dock-advanced-subtitle">${langIsEn() ? 'Nano Banana 3 Parameters' : 'Nano Banana 3 高级参数'}</div>
+                <div class="gen-settings-row gen-nb3-grid">
+                    <label class="field nb3-thinking-field">
+                        <div class="setting-title">${langIsEn() ? 'Thinking' : '思考深度'}</div>
+                        <select class="select-lite nb3-thinking-select compact-select">
+                            <option value="minimal">${langIsEn() ? 'Minimal' : '极速 (minimal)'}</option>
+                            <option value="medium">${langIsEn() ? 'Medium' : '均衡 (medium)'}</option>
+                            <option value="high">${langIsEn() ? 'High' : '深度 (high)'}</option>
+                        </select>
+                    </label>
+                    <label class="field nb3-background-field">
+                        <div class="setting-title">${langIsEn() ? 'Background' : '背景透明'}</div>
+                        <select class="select-lite nb3-background-select compact-select">
+                            <option value="auto">${langIsEn() ? 'Auto' : '自动 (auto)'}</option>
+                            <option value="transparent">${langIsEn() ? 'Transparent' : '透明 (transparent)'}</option>
+                            <option value="opaque">${langIsEn() ? 'Opaque' : '不透明 (opaque)'}</option>
+                        </select>
+                    </label>
+                    <label class="field nb3-format-field">
+                        <div class="setting-title">${langIsEn() ? 'Format' : '输出格式'}</div>
+                        <select class="select-lite nb3-format-select compact-select">
+                            <option value="png">PNG</option>
+                            <option value="jpeg">JPEG</option>
+                        </select>
+                    </label>
+                </div>
+                <div class="gen-settings-row gen-nb3-toggle-row">
+                    <label class="setting-check nb3-web-search-check ${node.nb3WebSearch ? 'active' : ''}">
+                        <input type="checkbox" class="nb3-web-search-input" ${node.nb3WebSearch ? 'checked' : ''}>
+                        <span class="check-dot"></span><span>${langIsEn() ? 'Web Search' : '网页检索'}</span>
+                    </label>
+                    <label class="setting-check nb3-image-search-check ${node.nb3ImageSearch ? 'active' : ''}">
+                        <input type="checkbox" class="nb3-image-search-input" ${node.nb3ImageSearch ? 'checked' : ''}>
+                        <span class="check-dot"></span><span>${langIsEn() ? 'Image Search' : '图片检索'}</span>
+                    </label>
+                </div>
+                <label class="field nb3-system-prompt-field">
+                    <div class="setting-title">System Prompt</div>
+                    <textarea class="setting-input nb3-system-prompt-input" rows="2" placeholder="${escapeAttr(langIsEn() ? 'Optional system style / rule instruction…' : '可选：系统级风格或输出约束提示词…')}">${escapeHtml(node.nb3SystemPrompt || '')}</textarea>
+                </label>
+                <div class="gen-nb3-hint"></div>
+            </div>
             <div class="gen-settings-row custom-ratio-row" style="display:none">
                 <label class="field">
                     <div class="setting-title">${tr('canvas.ratioWidth')}</div>
@@ -27409,9 +27518,18 @@ function genDockShellHtml(node, opts={}){
     const refs = opts.showRefs
         ? `<div class="gen-dock-refs"></div>`
         : '';
+    const nb3Modes = `
+        <div class="gen-nb3-modes" hidden>
+            <button type="button" class="gen-nb3-mode-btn" data-nb3-mode="generate">${langIsEn() ? 'Generate / Edit' : '生图/编辑'}</button>
+            <button type="button" class="gen-nb3-mode-btn" data-nb3-mode="transparent">${langIsEn() ? 'Transparent' : '透明抠图'}</button>
+            <button type="button" class="gen-nb3-mode-btn" data-nb3-mode="layer_decompose">${langIsEn() ? 'Layer Split' : '图层拆分'}</button>
+            <button type="button" class="gen-nb3-mode-btn" data-nb3-mode="svg_layering">${langIsEn() ? 'SVG Layers' : 'SVG分层'}</button>
+            <button type="button" class="gen-nb3-mode-btn" data-nb3-mode="upsample">${langIsEn() ? 'Upsample' : '高清超分'}</button>
+        </div>`;
     return `
         <div class="gen-dock ${opts.floating ? 'is-floating' : 'is-embedded'}">
             ${refs}
+            ${nb3Modes}
             <div class="gen-dock-prompt" contenteditable="true" role="textbox" data-prompt-capsules="1" data-placeholder="${escapeAttr(langIsEn() ? 'Describe anything you want to generate…' : '描述任何你想要生成的内容')}"></div>
             ${upstream}
             <div class="gen-dock-bar">
@@ -27621,9 +27739,16 @@ function bindImageGenDockControls(wrap, node){
     const syncSizeControlsLite = () => {
         normalizeApiNodeSizeChoice(node);
         const caps = generatorModelCaps(node.model);
+        const isNb3 = Boolean(caps.showNb3Panel);
+        const nb3Mode = isNb3 ? normalizeNb3Mode(node.nb3Mode) : 'generate';
+        const effectiveResKeys = isNb3 && (nb3Mode === 'upsample' || nb3Mode === 'layer_decompose')
+            ? ['2k','4k','8k']
+            : (caps.resolutionKeys || []);
         const qualitySelect = wrap.querySelector('.quality-select');
         const mjQualitySelect = wrap.querySelector('.mj-quality-select');
         const genMjPanel = wrap.querySelector('.gen-mj-panel');
+        const nb3ModesEl = wrap.querySelector('.gen-nb3-modes');
+        const genNb3Panel = wrap.querySelector('.gen-nb3-panel');
         const ratioChip = wrap.querySelector('.gen-dock-chip-ratio');
         const resolutionChip = wrap.querySelector('.gen-dock-chip-resolution');
         if(ratioSelect){
@@ -27640,25 +27765,105 @@ function bindImageGenDockControls(wrap, node){
             refreshSizeSelectUi(ratioSelect);
         }
         if(resolutionSelect){
-            const showResolution = caps.resolutionKeys.length > 0;
+            const showResolution = effectiveResKeys.length > 0;
             // 整颗分辨率 chip 隐藏；select 本身保持可挂 custom-select，勿反复 toggle hidden 属性
             if(resolutionChip) resolutionChip.hidden = !showResolution;
             resolutionSelect.classList.toggle('is-hidden', !showResolution);
             if(showResolution){
                 [...resolutionSelect.options].forEach(opt => {
-                    const allowed = caps.resolutionKeys.includes(opt.value);
+                    const allowed = effectiveResKeys.includes(opt.value);
                     opt.disabled = !allowed;
                     opt.hidden = !allowed;
                 });
-                const resolutionValue = node.resolution && caps.resolutionKeys.includes(node.resolution)
+                const resolutionValue = node.resolution && effectiveResKeys.includes(node.resolution)
                     ? node.resolution
-                    : (caps.resolutionKeys[0] || '1k');
+                    : (effectiveResKeys[0] || '1k');
                 resolutionSelect.value = resolutionValue;
                 node.resolution = resolutionValue;
                 refreshSizeSelectUi(resolutionSelect);
             }
         }
-        if(ratioChip) ratioChip.hidden = !(caps.ratioKeys.length > 0);
+        if(ratioChip) ratioChip.hidden = !(caps.ratioKeys.length > 0) || (isNb3 && nb3Mode === 'upsample');
+        if(nb3ModesEl){
+            nb3ModesEl.hidden = !isNb3;
+            if(isNb3){
+                nb3ModesEl.querySelectorAll('.gen-nb3-mode-btn').forEach(btn => {
+                    const active = btn.getAttribute('data-nb3-mode') === nb3Mode;
+                    btn.classList.toggle('is-active', active);
+                    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+                });
+            }
+        }
+        if(genNb3Panel){
+            genNb3Panel.hidden = !isNb3;
+            if(isNb3){
+                const isUpsample = nb3Mode === 'upsample';
+                const isSvg = nb3Mode === 'svg_layering';
+                const isTrans = nb3Mode === 'transparent';
+                const thinkingEl = genNb3Panel.querySelector('.nb3-thinking-select');
+                const bgEl = genNb3Panel.querySelector('.nb3-background-select');
+                const fmtEl = genNb3Panel.querySelector('.nb3-format-select');
+                const webCheckEl = genNb3Panel.querySelector('.nb3-web-search-input');
+                const imgCheckEl = genNb3Panel.querySelector('.nb3-image-search-input');
+                const sysPromptEl = genNb3Panel.querySelector('.nb3-system-prompt-input');
+                const thinkingField = genNb3Panel.querySelector('.nb3-thinking-field');
+                const bgField = genNb3Panel.querySelector('.nb3-background-field');
+                const fmtField = genNb3Panel.querySelector('.nb3-format-field');
+                const toggleRow = genNb3Panel.querySelector('.gen-nb3-toggle-row');
+                const sysField = genNb3Panel.querySelector('.nb3-system-prompt-field');
+                const hintEl = genNb3Panel.querySelector('.gen-nb3-hint');
+
+                if(thinkingField) thinkingField.classList.toggle('is-hidden', isUpsample);
+                if(bgField) bgField.classList.toggle('is-hidden', isUpsample || isSvg);
+                if(fmtField) fmtField.classList.toggle('is-hidden', isUpsample || isSvg);
+                if(toggleRow) toggleRow.classList.toggle('is-hidden', isUpsample || isSvg);
+                if(sysField) sysField.classList.toggle('is-hidden', isUpsample);
+
+                if(thinkingEl) thinkingEl.value = String(node.nb3ThinkingLevel || (nb3Mode === 'layer_decompose' ? 'high' : 'medium'));
+                if(bgEl){
+                    bgEl.value = isTrans ? 'transparent' : String(node.nb3Background || 'auto');
+                    bgEl.disabled = isTrans;
+                }
+                if(fmtEl){
+                    const lockPng = isTrans || node.nb3Background === 'transparent';
+                    fmtEl.value = lockPng ? 'png' : String(node.nb3OutputFormat || 'png');
+                    fmtEl.disabled = lockPng;
+                }
+                if(webCheckEl){
+                    webCheckEl.checked = Boolean(node.nb3WebSearch);
+                    webCheckEl.closest('.setting-check')?.classList.toggle('active', webCheckEl.checked);
+                }
+                if(imgCheckEl){
+                    imgCheckEl.checked = Boolean(node.nb3ImageSearch);
+                    imgCheckEl.closest('.setting-check')?.classList.toggle('active', imgCheckEl.checked);
+                }
+                if(sysPromptEl && document.activeElement !== sysPromptEl){
+                    sysPromptEl.value = String(node.nb3SystemPrompt || '');
+                }
+                if(hintEl){
+                    const en = langIsEn();
+                    if(isUpsample) hintEl.textContent = en ? 'Upsample only uses refs + 2K/4K/8K resolution. 8K requires >=2K source.' : '高清超分仅传参考图与分辨率（2K/4K/8K）；升 8K 要求原图已达 2K 档。';
+                    else if(isSvg) hintEl.textContent = en ? 'SVG Layering returns vector .svg (auto-omits background/format/search params).' : 'SVG 分层将返回可编辑矢量 .svg 文件（支持下载，无参考图也可直接文生）。';
+                    else if(nb3Mode === 'layer_decompose') hintEl.textContent = en ? 'Splits image into 3–6 transparent foreground/background layers (PNG, min 2K).' : '图层拆分默认输出多张透明分层 PNG（2K 起，自动平铺到画布）。';
+                    else if(isTrans) hintEl.textContent = en ? 'Transparent mode locks transparent background + PNG output.' : '透明抠图模式已锁定透明背景与 PNG 无损输出。';
+                    else hintEl.textContent = en ? 'Supports up to 14 images + optional video/PDF ref; Auto ratio follows ref.' : '支持最多 14 张图及视频/PDF 参考；智能比例将自动跟随参考图。';
+                }
+            }
+            if(promptEl){
+                const en = langIsEn();
+                if(nb3Mode === 'upsample'){
+                    promptEl.dataset.placeholder = en ? 'Upsample mode needs no prompt (refs + resolution only)' : '超分模式无需填写提示词（仅传参考图与分辨率）';
+                } else if(nb3Mode === 'layer_decompose'){
+                    promptEl.dataset.placeholder = en ? 'Optional: describe layers to split (leave empty for auto 3–6 layers)' : '可选：描述要拆分的图层（留空将自动拆分为 3-6 层透明图）';
+                } else if(nb3Mode === 'svg_layering'){
+                    promptEl.dataset.placeholder = en ? 'Describe vector illustration / poster / editable SVG layout…' : '描述需要生成可编辑 SVG 矢量的画面内容与排版层级…';
+                } else {
+                    promptEl.dataset.placeholder = en ? 'Describe anything you want to generate…' : '描述任何你想要生成的内容';
+                }
+            }
+        } else if(promptEl){
+            promptEl.dataset.placeholder = langIsEn() ? 'Describe anything you want to generate…' : '描述任何你想要生成的内容';
+        }
         if(advancedEl) advancedEl.dataset.modelProfile = caps.profile || 'standard';
         const qualityRow = wrap.querySelector('.gen-dock-quality-row');
         if(qualitySelect){
@@ -27808,6 +28013,67 @@ function bindImageGenDockControls(wrap, node){
     };
     bindMjCheck('.mj-hd-input', 'mjHd');
     bindMjCheck('.mj-raw-input', 'mjRaw');
+    wrap.querySelectorAll('.gen-nb3-mode-btn').forEach(btn => {
+        btn.onmousedown = e => e.stopPropagation();
+        btn.onclick = e => {
+            e.stopPropagation();
+            const nextMode = normalizeNb3Mode(btn.getAttribute('data-nb3-mode'));
+            if(node.nb3Mode === nextMode) return;
+            node.nb3Mode = nextMode;
+            if(nextMode === 'layer_decompose' && !node.nb3ThinkingLevel) node.nb3ThinkingLevel = 'high';
+            if(nextMode === 'transparent'){
+                node.nb3Background = 'transparent';
+                node.nb3OutputFormat = 'png';
+            }
+            syncSizeControlsLite();
+            scheduleSave();
+            if(imageGenDockNodeId === node.id) positionImageGenDock(node);
+        };
+    });
+    const nb3ThinkingSelect = wrap.querySelector('.nb3-thinking-select');
+    if(nb3ThinkingSelect){
+        nb3ThinkingSelect.onmousedown = e => e.stopPropagation();
+        nb3ThinkingSelect.onclick = e => e.stopPropagation();
+        nb3ThinkingSelect.onchange = e => {
+            e.stopPropagation();
+            node.nb3ThinkingLevel = e.target.value || 'medium';
+            scheduleSave();
+        };
+    }
+    const nb3BgSelect = wrap.querySelector('.nb3-background-select');
+    if(nb3BgSelect){
+        nb3BgSelect.onmousedown = e => e.stopPropagation();
+        nb3BgSelect.onclick = e => e.stopPropagation();
+        nb3BgSelect.onchange = e => {
+            e.stopPropagation();
+            node.nb3Background = e.target.value || 'auto';
+            if(node.nb3Background === 'transparent') node.nb3OutputFormat = 'png';
+            syncSizeControlsLite();
+            scheduleSave();
+        };
+    }
+    const nb3FmtSelect = wrap.querySelector('.nb3-format-select');
+    if(nb3FmtSelect){
+        nb3FmtSelect.onmousedown = e => e.stopPropagation();
+        nb3FmtSelect.onclick = e => e.stopPropagation();
+        nb3FmtSelect.onchange = e => {
+            e.stopPropagation();
+            node.nb3OutputFormat = e.target.value === 'jpeg' ? 'jpeg' : 'png';
+            scheduleSave();
+        };
+    }
+    bindMjCheck('.nb3-web-search-input', 'nb3WebSearch');
+    bindMjCheck('.nb3-image-search-input', 'nb3ImageSearch');
+    const nb3SysPromptEl = wrap.querySelector('.nb3-system-prompt-input');
+    if(nb3SysPromptEl){
+        nb3SysPromptEl.onmousedown = e => e.stopPropagation();
+        nb3SysPromptEl.onclick = e => e.stopPropagation();
+        nb3SysPromptEl.oninput = e => {
+            e.stopPropagation();
+            node.nb3SystemPrompt = e.target.value;
+            scheduleSave();
+        };
+    }
     const countInput = wrap.querySelector('.gen-dock-count-input');
     const applyCount = (raw) => {
         const next = Math.max(1, Math.min(8, Math.round(Number(raw) || 1)));
@@ -27852,8 +28118,14 @@ function bindImageGenDockControls(wrap, node){
     syncSizeControlsLite();
     if(syncConnectedImageBatchMembership(node)) scheduleSave();
     const sources = orderedSources(node, generatorSources(node));
+    const allowMultimodalNb3 = isNanoBanana3Model(node.model);
     const imageInputs = sources
-        .map(src => ({...src, refs:imageRefsOnly(src.refs || [])}))
+        .map(src => ({
+            ...src,
+            refs: allowMultimodalNb3
+                ? (src.refs || []).filter(r => r?.url && ['image','video','pdf'].includes(mediaKindForRef(r)))
+                : imageRefsOnly(src.refs || [])
+        }))
         .filter(src => src.refs?.length);
     const promptInputs = sources.filter(src => src.prompt && !src.refs?.length);
     // 上游文本进 + 条芯片；旧 prompt-list 若仍存在则清空
@@ -28520,6 +28792,12 @@ function bindImageActionBar(host, target){
     host.querySelector('[data-action="download"]')?.addEventListener('click', e => {
         e.stopPropagation();
         downloadUrl(url, outputDownloadName(url)).catch(err => softAlert(err.message || tr('canvas.outputDownloadEmpty')));
+    });
+    host.querySelector('[data-action="download-svg"]')?.addEventListener('click', e => {
+        e.stopPropagation();
+        const svgTarget = String(node?.svgUrl || (/\.svg(?:[?#]|$)/i.test(String(url || '')) ? url : '')).trim();
+        if(!svgTarget) return;
+        downloadUrl(svgTarget, 'layering.svg').catch(err => softAlert(err.message || tr('canvas.outputDownloadEmpty')));
     });
     host.querySelector('[data-action="enlarge"]')?.addEventListener('click', e => {
         e.stopPropagation();
@@ -30749,6 +31027,7 @@ function imageActionBarHtmlForTarget(target){
             ${pinBtn}
             <button type="button" class="image-action-bar-btn" data-action="save-library" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}" aria-label="save-library"><i data-lucide="folder-plus"></i></button>
             <button type="button" class="image-action-bar-btn" data-action="download" title="${escapeAttr(en ? 'Download' : '下载')}" aria-label="download"><i data-lucide="download"></i></button>
+            ${(target?.node?.svgUrl || /\.svg(?:[?#]|$)/i.test(String(target?.url || ''))) ? `<button type="button" class="image-action-bar-btn is-labeled" data-action="download-svg" title="${escapeAttr(en ? 'Download SVG' : '下载 SVG')}"><span>SVG</span></button>` : ''}
             <button type="button" class="image-action-bar-btn" data-action="enlarge" title="${escapeAttr(en ? 'Enlarge' : '放大查看')}" aria-label="enlarge"><i data-lucide="maximize-2"></i></button>
             <button type="button" class="image-action-bar-btn is-labeled is-agent" data-action="send-agent" title="${escapeAttr(en ? 'Send to Agent' : '发给 Agent')}"><i data-lucide="sparkles"></i><span>${escapeHtml(en ? 'Send to Agent' : '发给 Agent')}</span></button>
         </div>`;
@@ -30807,6 +31086,7 @@ function imageActionBarHtmlForTarget(target){
             ${pinBtn}
             <button type="button" class="image-action-bar-btn" data-action="save-library" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}" aria-label="save-library"><i data-lucide="folder-plus"></i></button>
             <button type="button" class="image-action-bar-btn" data-action="download" title="${escapeAttr(en ? 'Download' : '下载')}" aria-label="download"><i data-lucide="download"></i></button>
+            ${(target?.node?.svgUrl || /\.svg(?:[?#]|$)/i.test(String(target?.url || ''))) ? `<button type="button" class="image-action-bar-btn is-labeled" data-action="download-svg" title="${escapeAttr(en ? 'Download SVG' : '下载 SVG')}"><span>SVG</span></button>` : ''}
             <button type="button" class="image-action-bar-btn" data-action="enlarge" title="${escapeAttr(en ? 'Enlarge' : '放大查看')}" aria-label="enlarge"><i data-lucide="maximize-2"></i></button>
             <button type="button" class="image-action-bar-btn is-labeled is-agent" data-action="send-agent" title="${escapeAttr(en ? 'Send to Agent' : '发给 Agent')}"><i data-lucide="sparkles"></i><span>${escapeHtml(en ? 'Send to Agent' : '发给 Agent')}</span></button>
         </div>`;
@@ -38113,6 +38393,23 @@ async function buildGeneratorTaskPayload(gen, prompt, refs){
             sv: gen.mjSv,
         };
     }
+    if(isNanoBanana3Model(gen.model)){
+        const nb3Mode = normalizeNb3Mode(gen.nb3Mode);
+        payload.nb3_mode = nb3Mode;
+        payload.nb3_thinking_level = gen.nb3ThinkingLevel || (nb3Mode === 'layer_decompose' ? 'high' : 'medium');
+        payload.nb3_background = nb3Mode === 'transparent' ? 'transparent' : (gen.nb3Background || 'auto');
+        payload.nb3_output_format = payload.nb3_background === 'transparent' ? 'png' : (gen.nb3OutputFormat || 'png');
+        if(String(gen.nb3SystemPrompt || '').trim()) payload.nb3_system_prompt = String(gen.nb3SystemPrompt).trim();
+        if(gen.nb3WebSearch) payload.nb3_web_search = true;
+        if(gen.nb3ImageSearch) payload.nb3_image_search = true;
+        const vidRef = (refs || []).find(r => mediaKindForRef(r) === 'video');
+        const pdfRef = (refs || []).find(r => mediaKindForRef(r) === 'pdf');
+        if(vidRef?.url) payload.video_url = vidRef.url;
+        if(pdfRef?.url) payload.pdf_url = pdfRef.url;
+        if(nb3Mode === 'upsample' || nb3Mode === 'layer_decompose'){
+            payload.prompt = String(gen.prompt || prompt || '').trim();
+        }
+    }
     return payload;
 }
 async function runGeneratorSingle(gen, prompt, refs, opts={}){
@@ -38121,7 +38418,9 @@ async function runGeneratorSingle(gen, prompt, refs, opts={}){
     resetGeneratorPreviewRound(gen);
     // 一次多张：点生成即展开网格看进度/结果
     if(count > 1) gen.historyOpen = true;
-    const run = runSnapshot(gen, prompt || 'Edit the reference images.', refs);
+    const isNb3OptionalPrompt = isNanoBanana3Model(gen.model) && ['upsample','layer_decompose'].includes(normalizeNb3Mode(gen.nb3Mode));
+    const effectivePrompt = isNb3OptionalPrompt ? String(prompt || '').trim() : (prompt || 'Edit the reference images.');
+    const run = runSnapshot(gen, effectivePrompt || (isNb3OptionalPrompt ? normalizeNb3Mode(gen.nb3Mode) : 'Edit the reference images.'), refs);
     const batchStartedAt = nowMs();
     // 多张必须 append：否则第二张完成时 mergeGeneratedOutputs 会盖掉第一张
     const appendGenerated = count > 1 || Boolean(opts.appendGenerated);
@@ -38139,7 +38438,7 @@ async function runGeneratorSingle(gen, prompt, refs, opts={}){
     revealGeneratorResultsWhileRunning(gen);
     let taskInfos;
     try {
-        const payload = await buildGeneratorTaskPayload(gen, prompt || 'Edit the reference images.', refs);
+        const payload = await buildGeneratorTaskPayload(gen, effectivePrompt, refs);
         taskInfos = await Promise.all(Array.from({length:count}, () => createCanvasImageTask(payload)));
     } catch(err) {
         dropUnboundGenPending(gen, pendingIds);
@@ -38281,8 +38580,13 @@ async function runGenerator(genId, opts={}){
     }
     const sources = orderedSources(gen, generatorSources(gen, loopCtx));
     const prompt = composeGeneratorPrompt(gen, sources);
-    const refs = imageRefsOnly(sources.flatMap(s => s.refs || []));
-    if(!prompt && !refs.length){
+    const isNb3 = isNanoBanana3Model(gen.model);
+    const nb3Mode = isNb3 ? normalizeNb3Mode(gen.nb3Mode) : 'generate';
+    const refs = isNb3
+        ? sources.flatMap(s => s.refs || []).filter(r => r?.url && ['image','video','pdf'].includes(mediaKindForRef(r)))
+        : imageRefsOnly(sources.flatMap(s => s.refs || []));
+    const promptOptional = isNb3 && (nb3Mode === 'upsample' || nb3Mode === 'layer_decompose');
+    if(!prompt && !refs.length && !promptOptional){
         const message = tr('canvas.needPromptOrImage');
         rejectCanvasAgentPrecondition(gen, message, opts);
         return;
@@ -38334,7 +38638,8 @@ async function runGenerator(genId, opts={}){
     }
     let out = outputForNode(gen, 460);
     try {
-        await runGeneratorSingle(gen, prompt || 'Edit the reference images.', refs, {
+        const singlePrompt = promptOptional ? prompt : (prompt || 'Edit the reference images.');
+        await runGeneratorSingle(gen, singlePrompt, refs, {
             appendGenerated:Boolean(opts.cascade),
             cascade:Boolean(opts.cascade)
         });
@@ -39753,7 +40058,7 @@ function canvasThumbUrl(url){
     if(!url) return url;
     const clean = String(url).split('?')[0];
     if(!clean.startsWith('/uploads/')) return url;
-    if(isVideoUrl(clean) || isAudioUrl(clean)) return url;
+    if(isVideoUrl(clean) || isAudioUrl(clean) || /\.svg$/i.test(clean)) return url;
     if(clean.startsWith('/uploads/avatars/') || clean.startsWith('/uploads/covers/') || clean.startsWith('/uploads/voice/') || clean.startsWith('/uploads/gallery/')) return url;
     if(!/\.[a-z0-9]+$/i.test(clean)) return url;
     const name = clean.replace(/^\/uploads\//, '').replace(/\.[a-z0-9]+$/i, '').split('/').pop();
@@ -39931,6 +40236,7 @@ function requestMetaFromResult(result={}){
         prompt_id: result.prompt_id || '',
         workflow_json: result.workflow_json || '',
         seed: result.seed || '',
+        svgUrl: result.svgUrl || '',
     };
 }
 function runPlatformLabel(run){
@@ -41397,12 +41703,46 @@ async function pollRunningHubTask(taskId){
     }
 }
 /** 在「当前即归属画布」上把完成图写入宿主；调用前须已通过画布隔离检查 */
+function spawnNb3MultiResultNodes(gen, images, svgUrl=''){
+    if(!gen || !Array.isArray(images) || images.length <= 1) return [];
+    const baseW = Number(gen._displayW || gen.w || 260);
+    const startX = Number(gen.x || 0) + baseW + 64;
+    const startY = Number(gen.y || 0);
+    const colW = 248;
+    const rowH = 268;
+    const addedIds = [];
+    images.forEach((imgUrl, i) => {
+        const url = outputUrlValue(imgUrl);
+        if(!url) return;
+        const col = i % 4;
+        const row = Math.floor(i / 4);
+        const next = {
+            id: uid('img'),
+            type: 'image',
+            x: startX + col * colW,
+            y: startY + row * rowH,
+            url,
+            name: outputImageName(url) || `layer_${i + 1}.png`,
+            ...(svgUrl && i === 0 ? { svgUrl } : {}),
+        };
+        nodes.push(next);
+        addedIds.push(next.id);
+        if(canConnect(gen.id, next.id) && !connections.some(c => c.from === gen.id && c.to === next.id)){
+            connections.push({id: uid('c'), from: gen.id, to: next.id});
+        }
+    });
+    if(addedIds.length){
+        commitStructureDomPatch({ addedIds, refreshIds: [gen.id] });
+    }
+    return addedIds;
+}
 function applyCompletedCanvasImages(ctx, images, meta, taskId){
     const {out, pending, recovered} = ctx;
     if(recovered) console.warn('[canvas] recovered image task without pending', taskId, out?.id);
     if(!pending._recovered){
         out._pending = (out._pending || []).filter(p => p.id !== pending.id);
     }
+    const resultSvgUrl = String(meta?.svgUrl || meta?.run?.request?.svgUrl || '').trim();
     if(out.type === 'image'){
         const url = outputUrlValue(images[0]);
         if(url){
@@ -41413,6 +41753,7 @@ function applyCompletedCanvasImages(ctx, images, meta, taskId){
                 return;
             }
             out.url = url;
+            if(resultSvgUrl) out.svgUrl = resultSvgUrl;
             if(!nodeFloatTitleCustom(out)){
                 out.name = outputImageName(url) || String(out.name || 'expand').replace(/_expand$/, '') || 'expand';
             }
@@ -41444,7 +41785,14 @@ function applyCompletedCanvasImages(ctx, images, meta, taskId){
             const gridUrl = outputUrlValue(images[0]);
             if(gridUrl) gen.gridUrl = gridUrl;
         }
+        if(resultSvgUrl) gen.svgUrl = resultSvgUrl;
         appendGeneratorPreviewRound(gen, images, meta);
+        const isNb3Gen = typeof isNanoBanana3Model === 'function'
+            ? isNanoBanana3Model(gen.model)
+            : /^nano-banana-3(?:$|-)/i.test(String(gen.model || '').trim());
+        if(isNb3Gen && images.length > 1 && typeof spawnNb3MultiResultNodes === 'function'){
+            spawnNb3MultiResultNodes(gen, images, resultSvgUrl);
+        }
         const stillPending = agentPendingCount(gen.id);
         gen.running = stillPending > 0;
         if(stillPending > 0) gen.runStatus = 'running';
@@ -41500,6 +41848,7 @@ function completeCanvasImageTask(taskId, result){
         startedAt: Number(pending.startedAt || nowMs()),
         slotIndex: Number(pending.slotIndex),
         aspect: pending.aspect || raw?.aspect || '',
+        svgUrl: String(result?.svgUrl || '').trim(),
     };
     meta.run.request = requestMetaFromResult(result);
     applyCompletedCanvasImages(ctx, images, meta, taskId);

@@ -124,6 +124,7 @@ const LISTED_PARAM_KEYS = [
   'prompt', 'text', 'story',
   'apiProvider', 'model', 'ratio', 'resolution', 'customRatio', 'customSize', 'quality', 'count',
   'mjChaos', 'mjQuality', 'mjStylize', 'mjRaw', 'mjHd', 'mjIw', 'mjSw', 'mjSv', 'mjWeird',
+  'nb3Mode', 'nb3ThinkingLevel', 'nb3Background', 'nb3OutputFormat', 'nb3SystemPrompt', 'nb3WebSearch', 'nb3ImageSearch',
   'duration', 'aspectRatio', 'enhancePrompt', 'enableUpsample', 'watermark', 'cameraFixed',
   'generateAudio', 'realPersonMode', 'useFrameRoles', 'fidelity',
   'llmProvider', 'systemPrompt', 'chatInput',

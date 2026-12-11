@@ -168,6 +168,15 @@ export function backfillLegacyGeneratedImageOwnership(
   return count;
 }
 
+export function guessExtFromMime(mime: string): string {
+  const m = (mime || "").toLowerCase();
+  if (m.includes("svg")) return "svg";
+  if (m.includes("png")) return "png";
+  if (m.includes("webp")) return "webp";
+  if (m.includes("jpeg") || m.includes("jpg")) return "jpg";
+  return "png";
+}
+
 export function normalizeUploadPath(raw: string): string {
   const text = String(raw || "").trim().replace(/\\/g, "/");
   if (!text.startsWith("/uploads/")) return "";
@@ -202,6 +211,7 @@ export async function ensureGalleryThumbnail(
 ): Promise<string> {
   const normalized = normalizeUploadPath(sourcePath);
   if (!normalized) return sourcePath;
+  if (/\.svg$/i.test(normalized)) return normalized;
   const abs = path.join(projectRoot, "public", normalized.replace(/^\/uploads\//, "uploads/"));
   const base = path.basename(abs, path.extname(abs));
   const thumbRel = `/uploads/gallery/${base}_thumb.webp`;

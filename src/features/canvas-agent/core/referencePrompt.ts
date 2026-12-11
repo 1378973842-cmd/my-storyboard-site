@@ -239,6 +239,7 @@ const REFERENCE_CAPABLE_IMAGE_MODELS = [
   'nano-banana-pro-稳定',
   'nano-banana-2',
   'nano-banana-2.1',
+  'nano-banana-3',
   'niji7',
 ];
 

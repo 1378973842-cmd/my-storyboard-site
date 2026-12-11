@@ -39,7 +39,19 @@ import { validateLibraryAssetId, validateLibraryAssetSource } from './core/asset
 import { buildAutoWakeSuffix, evaluateAutoWake } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
 import { toAnthropicRequest } from '../../services/anthropicMessagesAdapter';
-import { calculateMediaCost } from './core/mediaPricing';
+import { calculateMediaCost, isIntegratedMediaModel } from './core/mediaPricing';
+import { coerceReferenceImageModel } from './core/referencePrompt';
+import {
+  assertNb3Upsample8kMinEdge,
+  buildNanoBanana3Request,
+  extractAllResultAssets,
+  RUNNINGHUB_NB3_EDIT_PATH,
+  RUNNINGHUB_NB3_LAYER_DECOMPOSE_DEFAULT_PROMPT,
+  RUNNINGHUB_NB3_SVG_PATH,
+  RUNNINGHUB_NB3_T2I_PATH,
+  RUNNINGHUB_NB3_UPSAMPLE_PATH,
+} from '../../services/runningHubStoryboardImage';
+import { guessExtFromMime } from '../../services/canvasGenerations';
 import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES } from './core/reactLoopTools';
 import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup } from './core/turnToolHistory';
 import { computeCanvasAutoLayout, estimateNodeSize, markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
@@ -8935,10 +8947,137 @@ function runBatchJRegression() {
   }
 }
 
+/** 批次 K1 回归：验证 RunningHub Nano Banana 3 四端点路由、严格字段裁剪、8K 前检、多图/SVG 提取与前后端注册 */
+async function runBatchK1Regression() {
+  // 1) Agent 白名单与计价
+  assert.equal(coerceReferenceImageModel('nano-banana-3', true), 'nano-banana-3');
+  assert.equal(isIntegratedMediaModel('nano-banana-3', 'image'), true);
+  assert.equal(calculateMediaCost({ kind: 'image', model: 'nano-banana-3', resolution: '8k', count: 1 })?.costUsd, 0.14);
+
+  // 2) generate（文生图 & 编辑）
+  const t2iReq = buildNanoBanana3Request({
+    prompt: '赛博朋克霓虹雨夜',
+    nb3Mode: 'generate',
+    resolution: '2k',
+    aspectRatio: '16:9',
+  });
+  assert.equal(t2iReq.endpoint, RUNNINGHUB_NB3_T2I_PATH);
+  assert.equal(t2iReq.body.resolution, '2K');
+  assert.equal(t2iReq.body.aspectRatio, '16:9');
+  assert.equal(t2iReq.body.imageUrls, undefined);
+
+  const editAutoReq = buildNanoBanana3Request({
+    prompt: '把天空换成极光',
+    nb3Mode: 'generate',
+    resolution: '4k',
+    aspectRatio: 'auto',
+    imageUrls: ['https://example.com/a.png'],
+  });
+  assert.equal(editAutoReq.endpoint, RUNNINGHUB_NB3_EDIT_PATH);
+  assert.equal(editAutoReq.body.resolution, '4K');
+  assert.equal('aspectRatio' in editAutoReq.body, false);
+
+  // 3) transparent 强制透明背景与 PNG 输出
+  const transReq = buildNanoBanana3Request({
+    prompt: '去掉背景只留主体',
+    nb3Mode: 'transparent',
+    background: 'opaque',
+    outputFormat: 'jpeg',
+    imageUrls: ['https://example.com/char.png'],
+  });
+  assert.equal(transReq.endpoint, RUNNINGHUB_NB3_EDIT_PATH);
+  assert.equal(transReq.body.background, 'transparent');
+  assert.equal(transReq.body.outputFormat, 'png');
+
+  // 4) layer_decompose 空 prompt 自动填充、thinkingLevel=high、1K 升 2K
+  const layerReq = buildNanoBanana3Request({
+    prompt: '',
+    nb3Mode: 'layer_decompose',
+    resolution: '1k',
+    imageUrls: ['https://example.com/poster.png'],
+  });
+  assert.equal(layerReq.endpoint, RUNNINGHUB_NB3_EDIT_PATH);
+  assert.equal(layerReq.body.prompt, RUNNINGHUB_NB3_LAYER_DECOMPOSE_DEFAULT_PROMPT);
+  assert.equal(layerReq.body.resolution, '2K');
+  assert.equal(layerReq.body.thinkingLevel, 'high');
+
+  // 5) svg_layering 严格剔除 background / outputFormat / enableWebSearch / enableImageSearch
+  const svgReq = buildNanoBanana3Request({
+    prompt: '科技感活动主视觉海报，分层文字与徽章',
+    nb3Mode: 'svg_layering',
+    resolution: '2k',
+    aspectRatio: '3:4',
+    background: 'transparent',
+    outputFormat: 'png',
+    enableWebSearch: true,
+    enableImageSearch: true,
+    thinkingLevel: 'high',
+    systemPrompt: '保持矢量结构清晰',
+  });
+  assert.equal(svgReq.endpoint, RUNNINGHUB_NB3_SVG_PATH);
+  assert.equal('background' in svgReq.body, false);
+  assert.equal('outputFormat' in svgReq.body, false);
+  assert.equal('enableWebSearch' in svgReq.body, false);
+  assert.equal('enableImageSearch' in svgReq.body, false);
+  assert.equal(svgReq.body.systemPrompt, '保持矢量结构清晰');
+
+  // 6) upsample 严格仅保留 imageUrls + resolution
+  const upReq = buildNanoBanana3Request({
+    prompt: '忽略我',
+    nb3Mode: 'upsample',
+    resolution: '4k',
+    aspectRatio: '16:9',
+    background: 'transparent',
+    outputFormat: 'png',
+    thinkingLevel: 'high',
+    systemPrompt: 'should-be-omitted',
+    enableWebSearch: true,
+    imageUrls: ['https://example.com/2k.png'],
+  });
+  assert.equal(upReq.endpoint, RUNNINGHUB_NB3_UPSAMPLE_PATH);
+  assert.deepEqual(Object.keys(upReq.body).sort(), ['imageUrls', 'resolution']);
+  assert.equal(upReq.body.resolution, '4K');
+
+  // 7) extractAllResultAssets 分离多图 PNG 与 .svg 矢量地址
+  const multi = extractAllResultAssets({
+    results: [
+      { url: 'https://cdn.example.com/layer1.png', outputType: 'png' },
+      { url: 'https://cdn.example.com/layer2.png', outputType: 'png' },
+      { url: 'https://cdn.example.com/layers.svg', outputType: 'svg' },
+    ],
+  });
+  assert.deepEqual(multi.imageUrls, ['https://cdn.example.com/layer1.png', 'https://cdn.example.com/layer2.png']);
+  assert.equal(multi.svgUrl, 'https://cdn.example.com/layers.svg');
+
+  // 8) 8K 超分前尺寸校验（<1800px 拦截，>=1800px 放行）
+  const smallPng = await sharp({
+    create: { width: 512, height: 512, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 1 } },
+  }).png().toBuffer();
+  const largePng = await sharp({
+    create: { width: 2048, height: 1024, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 1 } },
+  }).png().toBuffer();
+
+  await assert.rejects(
+    () => assertNb3Upsample8kMinEdge([`data:image/png;base64,${smallPng.toString('base64')}`], process.cwd()),
+    /Nano Banana 3 的 8K 超分要求原图已达到 2K 档，请先超分到 2K 后再升 8K/
+  );
+  await assertNb3Upsample8kMinEdge([`data:image/png;base64,${largePng.toString('base64')}`], process.cwd());
+
+  // 9) SVG MIME 扩展名与 /api/config、canvasEngine 注册核对
+  assert.equal(guessExtFromMime('image/svg+xml'), 'svg');
+  const routesSrc = readFileSync(new URL('../../services/infiniteCanvasRoutes.ts', import.meta.url), 'utf8');
+  assert.match(routesSrc, /"nano-banana-3"/);
+  const engineSrc = readFileSync(new URL('../../lib/infiniteCanvas/canvasEngine.js', import.meta.url), 'utf8');
+  assert.match(engineSrc, /'nano-banana-3'/);
+  assert.match(engineSrc, /gen-nb3-modes/);
+  assert.match(engineSrc, /data-action="download-svg"/);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
 runBatchIRegression();
 runBatchJRegression();
+await runBatchK1Regression();
 
 console.log('canvas-agent self-check: ok');

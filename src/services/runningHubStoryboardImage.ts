@@ -1,3 +1,4 @@
+import path from "path";
 import sharp from "sharp";
 import { readUploadsBytes } from "./ossStore.js";
 
@@ -435,10 +436,13 @@ export async function resolveInputsToRunningHubUrls(
   inputs: string[],
   projectRoot: string,
   env: StoryboardImageEnv,
-  opts?: RunningHubUploadOpts
+  opts?: RunningHubUploadOpts & { maxInputs?: number }
 ): Promise<string[]> {
+  const maxInputs = Number.isFinite(Number(opts?.maxInputs)) && Number(opts?.maxInputs) > 0
+    ? Math.floor(Number(opts?.maxInputs))
+    : 10;
   const out: string[] = [];
-  for (const input of inputs.slice(0, 10)) {
+  for (const input of inputs.slice(0, maxInputs)) {
     if (!input?.trim()) continue;
     out.push(await uploadBinaryToRunningHub(env, input.trim(), projectRoot, opts));
   }
@@ -687,6 +691,578 @@ export async function runStoryboardRunningHubGenerateJob(opts: {
   const body = { prompt: opts.prompt.trim(), resolution, aspectRatio };
   const path = (opts.pathOverride?.trim() || env.t2iPath).trim() || env.t2iPath;
   return submitAndPollRunningHub(env, path, body, "generate-image/runninghub-t2i");
+}
+
+export type Nb3Mode = "generate" | "transparent" | "layer_decompose" | "svg_layering" | "upsample";
+export type Nb3Resolution = "1K" | "2K" | "4K" | "8K";
+export type Nb3ThinkingLevel = "minimal" | "medium" | "high";
+export type Nb3Background = "auto" | "transparent" | "opaque";
+export type Nb3OutputFormat = "png" | "jpeg";
+
+export const RUNNINGHUB_NB3_T2I_PATH = "/openapi/v2/google/nano-banana-3/text-to-image";
+export const RUNNINGHUB_NB3_EDIT_PATH = "/openapi/v2/google/nano-banana-3/edit";
+export const RUNNINGHUB_NB3_SVG_PATH = "/openapi/v2/google/nano-banana-3/svg-layering";
+export const RUNNINGHUB_NB3_UPSAMPLE_PATH = "/openapi/v2/google/nano-banana-3/upsample";
+
+export const RUNNINGHUB_NB3_RATIOS = [
+  "1:1", "1:4", "4:1", "1:8", "8:1",
+  "2:3", "3:2", "3:4", "4:3", "4:5", "5:4",
+  "9:16", "16:9", "21:9",
+] as const;
+export const RUNNINGHUB_NB3_RESOLUTIONS = ["1K", "2K", "4K", "8K"] as const;
+export const RUNNINGHUB_NB3_THINKING_LEVELS = ["minimal", "medium", "high"] as const;
+export const RUNNINGHUB_NB3_LAYER_DECOMPOSE_DEFAULT_PROMPT =
+  "请将这张图片拆分为独立的透明背景前景物体图层和完整背景图层（3-6层）。";
+
+export type RunningHubMultiResult = {
+  imageUrls: string[];
+  svgUrl?: string;
+};
+
+export function isNanoBanana3Model(model?: string): boolean {
+  return /^nano-banana-3(?:$|-)/i.test(String(model || "").trim());
+}
+
+export function normalizeNb3Mode(raw?: string): Nb3Mode {
+  const s = String(raw || "").trim().toLowerCase().replace(/-/g, "_");
+  if (s === "transparent") return "transparent";
+  if (s === "layer_decompose") return "layer_decompose";
+  if (s === "svg_layering") return "svg_layering";
+  if (s === "upsample") return "upsample";
+  return "generate";
+}
+
+export function normalizeNb3Resolution(raw?: string, fallback: Nb3Resolution = "1K"): Nb3Resolution {
+  const up = String(raw || "").trim().toUpperCase();
+  if (up === "1K" || up === "2K" || up === "4K" || up === "8K") return up;
+  return fallback;
+}
+
+export function normalizeNb3AspectRatio(raw?: string): string {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const lower = s.toLowerCase();
+  if (lower === "auto" || lower === "adapt" || s === "智能比例" || s === "自适应") return "";
+  return (RUNNINGHUB_NB3_RATIOS as readonly string[]).includes(s) ? s : "";
+}
+
+function normalizeNb3ThinkingLevel(raw?: string, fallback: Nb3ThinkingLevel = "medium"): Nb3ThinkingLevel {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "minimal" || s === "medium" || s === "high") return s;
+  return fallback;
+}
+
+function normalizeNb3Background(raw?: string, fallback: Nb3Background = "auto"): Nb3Background {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "auto" || s === "transparent" || s === "opaque") return s;
+  return fallback;
+}
+
+function normalizeNb3OutputFormat(raw?: string, fallback: Nb3OutputFormat = "png"): Nb3OutputFormat {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "jpeg" || s === "jpg") return "jpeg";
+  if (s === "png") return "png";
+  return fallback;
+}
+
+/** 从 RunningHub 响应提取全部输出资源（支持多图 results[] 与 .svg 矢量文件） */
+export function extractAllResultAssets(raw: unknown): RunningHubMultiResult {
+  const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const data = (obj.data && typeof obj.data === "object" ? obj.data : {}) as Record<string, unknown>;
+  const lists: unknown[][] = [];
+  if (Array.isArray(obj.results)) lists.push(obj.results);
+  if (Array.isArray(data.results)) lists.push(data.results);
+  if (Array.isArray(data.outputs)) lists.push(data.outputs);
+  if (Array.isArray(obj.outputs)) lists.push(obj.outputs);
+
+  const imageUrls: string[] = [];
+  const seenImages = new Set<string>();
+  let svgUrl = "";
+
+  const pushAsset = (urlRaw: unknown, hintRaw?: unknown) => {
+    const url = typeof urlRaw === "string" ? urlRaw.trim() : "";
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    const hint = String(hintRaw || "").toLowerCase();
+    const isSvg = hint.includes("svg") || /\.svg(?:[?#].*)?$/i.test(url);
+    if (isSvg) {
+      if (!svgUrl) svgUrl = url;
+      return;
+    }
+    if (!seenImages.has(url)) {
+      seenImages.add(url);
+      imageUrls.push(url);
+    }
+  };
+
+  for (const list of lists) {
+    for (const entry of list) {
+      if (typeof entry === "string") {
+        pushAsset(entry);
+        continue;
+      }
+      if (!entry || typeof entry !== "object") continue;
+      const row = entry as Record<string, unknown>;
+      const url = row.url ?? row.imageUrl ?? row.image_url ?? row.outputUrl ?? row.downloadUrl ?? row.download_url;
+      const hint = row.outputType ?? row.type ?? row.format ?? row.mime ?? row.mimeType ?? row.ext;
+      pushAsset(url, hint);
+    }
+  }
+
+  const single = extractResultUrl(raw);
+  if (single) pushAsset(single);
+
+  return svgUrl ? { imageUrls, svgUrl } : { imageUrls };
+}
+
+export async function submitAndPollRunningHubMulti(
+  env: StoryboardImageEnv,
+  submitPath: string,
+  body: Record<string, unknown>,
+  logTag: string,
+  hooks?: { onUpstreamTaskId?: (taskId: string) => void; onSuccessPayload?: (payload: unknown) => void }
+): Promise<RunningHubMultiResult> {
+  const pollMs = Number(process.env.STORYBOARD_IMAGE_POLL_MS || 2000);
+  const timeoutMs = Math.max(Number(process.env.STORYBOARD_IMAGE_TIMEOUT_MS || 1800000), 360000);
+  const deadline = Date.now() + timeoutMs;
+
+  console.log(`[${logTag}] submit`, {
+    path: submitPath,
+    resolution: body.resolution,
+    aspectRatio: body.aspectRatio,
+    imageUrlCount: Array.isArray(body.imageUrls) ? body.imageUrls.length : 0,
+  });
+
+  const submitRes = await fetch(rhUrl(env, submitPath), {
+    method: "POST",
+    headers: rhHeaders(env),
+    body: JSON.stringify(body),
+  });
+  const submitRaw = await submitRes.json().catch(() => ({}));
+  if (!submitRes.ok) {
+    const msg =
+      typeof (submitRaw as Record<string, unknown>)?.message === "string"
+        ? String((submitRaw as Record<string, unknown>).message)
+        : JSON.stringify(submitRaw).slice(0, 800);
+    throw new Error(`RunningHub 提交失败 (${submitRes.status})：${msg}`);
+  }
+
+  const immediate = extractAllResultAssets(submitRaw);
+  if (immediate.imageUrls.length > 0 || immediate.svgUrl) {
+    hooks?.onSuccessPayload?.(submitRaw);
+    return immediate;
+  }
+
+  const taskId = extractTaskId(submitRaw);
+  if (!taskId) throw new Error(`RunningHub 未返回 taskId：${JSON.stringify(submitRaw).slice(0, 500)}`);
+
+  hooks?.onUpstreamTaskId?.(taskId);
+  console.log(`[${logTag}] taskId=${taskId}, polling…`);
+
+  let lastPayload: unknown = null;
+  let lastStatus = "";
+  while (Date.now() < deadline) {
+    await sleep(pollMs);
+    const qRes = await fetch(rhUrl(env, env.queryPath), {
+      method: "POST",
+      headers: rhHeaders(env),
+      body: JSON.stringify({ taskId }),
+    });
+    const qRaw = await qRes.json().catch(() => ({}));
+    lastPayload = qRaw;
+    if (!qRes.ok) {
+      const msg =
+        typeof (qRaw as Record<string, unknown>)?.message === "string"
+          ? String((qRaw as Record<string, unknown>).message)
+          : JSON.stringify(qRaw).slice(0, 500);
+      throw new Error(`RunningHub 查询失败 (${qRes.status})：${msg}`);
+    }
+    const status = queryStatus(qRaw);
+    if (status && status !== lastStatus) {
+      lastStatus = status;
+      console.log(`[${logTag}] taskId=${taskId} status=${status}`);
+    }
+    if (isTerminalSuccess(status)) {
+      const assets = extractAllResultAssets(qRaw);
+      if (assets.imageUrls.length === 0 && !assets.svgUrl) {
+        throw new Error(`RunningHub 任务成功但未解析到输出资源：${JSON.stringify(qRaw).slice(0, 500)}`);
+      }
+      hooks?.onSuccessPayload?.(qRaw);
+      console.log(`[${logTag}] taskId=${taskId} success`, {
+        imageCount: assets.imageUrls.length,
+        hasSvg: Boolean(assets.svgUrl),
+      });
+      return assets;
+    }
+    if (isTerminalFailed(status)) {
+      const qObj = (qRaw && typeof qRaw === "object" ? qRaw : {}) as Record<string, unknown>;
+      const msg = String(qObj.errorMessage || qObj.error_message || qObj.message || "").trim();
+      const code = String(qObj.errorCode || qObj.error_code || qObj.code || "").trim();
+      if (msg) throw new Error(code ? `RunningHub 任务失败 [${code}]：${msg}` : `RunningHub 任务失败：${msg}`);
+      const r = typeof qObj.failedReason === "string" ? qObj.failedReason : JSON.stringify(qObj.failedReason || qRaw);
+      throw new Error(`RunningHub 任务失败：${r.slice(0, 500)}`);
+    }
+  }
+  throw new Error(`RunningHub 任务超时（taskId=${taskId}）：${JSON.stringify(lastPayload).slice(0, 400)}`);
+}
+
+async function readLocalInputBuffer(
+  input: string,
+  projectRoot: string
+): Promise<{ buf: Buffer; mime: string; filename: string } | null> {
+  const trimmed = String(input || "").trim();
+  if (!trimmed) return null;
+
+  const dataMatch = /^data:([^;,]+);base64,(.+)$/is.exec(trimmed);
+  if (dataMatch) {
+    const mime = dataMatch[1].toLowerCase();
+    const ext = mime.includes("pdf")
+      ? "pdf"
+      : mime.includes("mp4")
+        ? "mp4"
+        : mime.includes("webm")
+          ? "webm"
+          : mime.includes("webp")
+            ? "webp"
+            : mime.includes("jpeg") || mime.includes("jpg")
+              ? "jpg"
+              : "png";
+    return {
+      buf: Buffer.from(dataMatch[2].replace(/\s/g, ""), "base64"),
+      mime,
+      filename: `upload.${ext}`,
+    };
+  }
+
+  let relUploads = "";
+  if (trimmed.startsWith("/uploads/")) {
+    relUploads = trimmed.split("?")[0];
+  } else if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      if (u.pathname.startsWith("/uploads/")) {
+        relUploads = decodeURIComponent(u.pathname);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  if (relUploads) {
+    const localFile = await readUploadsBytes(projectRoot, relUploads);
+    if (localFile) {
+      return {
+        buf: localFile.buffer,
+        mime: localFile.mime,
+        filename: path.basename(relUploads) || "upload.bin",
+      };
+    }
+  }
+  return null;
+}
+
+async function uploadMediaBinaryToRunningHub(
+  env: StoryboardImageEnv,
+  input: string,
+  projectRoot: string,
+  fallbackFilename: string,
+  fallbackMime: string
+): Promise<string> {
+  const trimmed = String(input || "").trim();
+  if (!trimmed) return "";
+
+  const local = await readLocalInputBuffer(trimmed, projectRoot);
+  let buf: Buffer;
+  let mime = fallbackMime;
+  let filename = fallbackFilename;
+
+  if (local) {
+    buf = local.buf;
+    mime = local.mime || fallbackMime;
+    filename = local.filename || fallbackFilename;
+  } else if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      if (!/^(localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(u.hostname)) {
+        return trimmed;
+      }
+    } catch {
+      return trimmed;
+    }
+    const r = await fetch(trimmed);
+    if (!r.ok) throw new Error(`拉取参考媒体失败 (${r.status})`);
+    buf = Buffer.from(await r.arrayBuffer());
+    const ct = r.headers.get("content-type")?.split(";")[0]?.trim();
+    if (ct) mime = ct;
+  } else {
+    throw new Error(`不支持的媒体输入格式：${trimmed.slice(0, 80)}`);
+  }
+
+  const form = new FormData();
+  form.append("file", new Blob([buf], { type: mime }), filename);
+  const res = await fetch(rhUrl(env, env.uploadPath), {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.apiKey}` },
+    body: form,
+  });
+  const raw = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(`RunningHub 媒体上传失败 (${res.status})：${JSON.stringify(raw).slice(0, 500)}`);
+  }
+  const list = Array.isArray((raw as Record<string, unknown>)?.results)
+    ? ((raw as Record<string, unknown>).results as unknown[])
+    : (raw as Record<string, unknown>)?.data && typeof (raw as Record<string, unknown>).data === "object"
+      ? [(raw as Record<string, unknown>).data]
+      : [raw];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as Record<string, unknown>;
+    const u = row.download_url ?? row.downloadUrl ?? row.url;
+    if (typeof u === "string" && u.startsWith("http")) return u;
+  }
+  throw new Error(`RunningHub 媒体上传未返回 download_url：${JSON.stringify(raw).slice(0, 400)}`);
+}
+
+/**
+ * Nano Banana 3 8K 超分前尺寸核验：若任一本地可读参考图最长边 < 1800px，明确报错拦截，避免上游无效扣费。
+ */
+export async function assertNb3Upsample8kMinEdge(inputs: string[], projectRoot: string): Promise<void> {
+  for (const input of inputs) {
+    const trimmed = String(input || "").trim();
+    if (!trimmed) continue;
+    let buf: Buffer | null = null;
+    const local = await readLocalInputBuffer(trimmed, projectRoot);
+    if (local) {
+      buf = local.buf;
+    } else if (/^https?:\/\//i.test(trimmed)) {
+      try {
+        const res = await fetch(trimmed);
+        if (res.ok) buf = Buffer.from(await res.arrayBuffer());
+      } catch {
+        /* ignore remote probe errors and let upstream decide */
+      }
+    }
+    if (!buf) continue;
+    try {
+      const meta = await sharp(buf).metadata();
+      const maxEdge = Math.max(Number(meta.width || 0), Number(meta.height || 0));
+      if (maxEdge > 0 && maxEdge < 1800) {
+        throw new Error("Nano Banana 3 的 8K 超分要求原图已达到 2K 档，请先超分到 2K 后再升 8K");
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes("8K 超分要求原图已达到 2K 档")) {
+        throw err;
+      }
+    }
+  }
+}
+
+export type BuildNanoBanana3RequestInput = {
+  prompt?: string;
+  nb3Mode?: string;
+  resolution?: string;
+  aspectRatio?: string;
+  imageUrls?: string[];
+  videoUrl?: string;
+  pdfUrl?: string;
+  maskUrl?: string;
+  background?: string;
+  outputFormat?: string;
+  thinkingLevel?: string;
+  systemPrompt?: string;
+  enableWebSearch?: boolean;
+  enableImageSearch?: boolean;
+};
+
+/** 构造 Nano Banana 3 请求端点与严格过滤后的 JSON 参数体 */
+export function buildNanoBanana3Request(
+  input: BuildNanoBanana3RequestInput
+): { endpoint: string; body: Record<string, unknown>; mode: Nb3Mode } {
+  const mode = normalizeNb3Mode(input.nb3Mode);
+  const imageUrls = (input.imageUrls || []).map((u) => String(u || "").trim()).filter(Boolean).slice(0, 14);
+  const videoUrl = String(input.videoUrl || "").trim();
+  const pdfUrl = String(input.pdfUrl || "").trim();
+  const maskUrl = String(input.maskUrl || "").trim();
+  const aspectRatio = normalizeNb3AspectRatio(input.aspectRatio);
+  const systemPrompt = String(input.systemPrompt || "").trim();
+
+  if (mode === "upsample") {
+    if (imageUrls.length === 0) {
+      throw new Error("Nano Banana 3 高清超分（upsample）至少需要 1 张参考图");
+    }
+    let resolution = normalizeNb3Resolution(input.resolution, "2K");
+    if (resolution === "1K") resolution = "2K";
+    return {
+      mode,
+      endpoint: RUNNINGHUB_NB3_UPSAMPLE_PATH,
+      body: {
+        imageUrls,
+        resolution,
+      },
+    };
+  }
+
+  if (mode === "svg_layering") {
+    const prompt = String(input.prompt || "").trim();
+    if (!prompt) {
+      throw new Error("Nano Banana 3 SVG 分层模式必须填写提示词");
+    }
+    const resolution = normalizeNb3Resolution(input.resolution, "1K");
+    const thinkingLevel = normalizeNb3ThinkingLevel(input.thinkingLevel, "medium");
+    const body: Record<string, unknown> = {
+      prompt,
+      resolution,
+      thinkingLevel,
+    };
+    if (imageUrls.length > 0) body.imageUrls = imageUrls;
+    if (aspectRatio) body.aspectRatio = aspectRatio;
+    if (systemPrompt) body.systemPrompt = systemPrompt;
+    return {
+      mode,
+      endpoint: RUNNINGHUB_NB3_SVG_PATH,
+      body,
+    };
+  }
+
+  if (mode === "layer_decompose") {
+    if (imageUrls.length === 0) {
+      throw new Error("Nano Banana 3 图层拆分（layer_decompose）至少需要 1 张参考图");
+    }
+    const prompt = String(input.prompt || "").trim() || RUNNINGHUB_NB3_LAYER_DECOMPOSE_DEFAULT_PROMPT;
+    let resolution = normalizeNb3Resolution(input.resolution, "2K");
+    if (resolution === "1K") resolution = "2K";
+    const thinkingLevel = normalizeNb3ThinkingLevel(input.thinkingLevel, "high");
+    const background = normalizeNb3Background(input.background, "auto");
+    const outputFormat = background === "transparent"
+      ? "png"
+      : normalizeNb3OutputFormat(input.outputFormat, "png");
+    const body: Record<string, unknown> = {
+      prompt,
+      imageUrls,
+      resolution,
+      background,
+      outputFormat,
+      thinkingLevel,
+    };
+    if (aspectRatio) body.aspectRatio = aspectRatio;
+    if (systemPrompt) body.systemPrompt = systemPrompt;
+    if (maskUrl) body.maskUrl = maskUrl;
+    return {
+      mode,
+      endpoint: RUNNINGHUB_NB3_EDIT_PATH,
+      body,
+    };
+  }
+
+  const prompt = String(input.prompt || "").trim();
+  if (!prompt) {
+    throw new Error("Nano Banana 3 生图提示词不能为空");
+  }
+  const hasMediaInput = imageUrls.length > 0 || Boolean(videoUrl || pdfUrl || maskUrl);
+  const resolution = normalizeNb3Resolution(input.resolution, "1K");
+  const background = mode === "transparent"
+    ? "transparent"
+    : normalizeNb3Background(input.background, "auto");
+  const outputFormat = background === "transparent"
+    ? "png"
+    : normalizeNb3OutputFormat(input.outputFormat, "png");
+  const thinkingLevel = normalizeNb3ThinkingLevel(input.thinkingLevel, "medium");
+
+  const body: Record<string, unknown> = {
+    prompt,
+    resolution,
+    background,
+    outputFormat,
+    thinkingLevel,
+  };
+  if (aspectRatio) body.aspectRatio = aspectRatio;
+  if (systemPrompt) body.systemPrompt = systemPrompt;
+  if (input.enableWebSearch === true) body.enableWebSearch = true;
+  if (input.enableImageSearch === true) body.enableImageSearch = true;
+  if (hasMediaInput) {
+    if (imageUrls.length > 0) body.imageUrls = imageUrls;
+    if (videoUrl) body.videoUrl = videoUrl;
+    if (pdfUrl) body.pdfUrl = pdfUrl;
+    if (maskUrl) body.maskUrl = maskUrl;
+  }
+
+  return {
+    mode,
+    endpoint: hasMediaInput ? RUNNINGHUB_NB3_EDIT_PATH : RUNNINGHUB_NB3_T2I_PATH,
+    body,
+  };
+}
+
+export async function runStoryboardRunningHubNb3Job(opts: {
+  prompt?: string;
+  image_inputs?: string[];
+  video_input?: string;
+  pdf_input?: string;
+  mask_input?: string;
+  aspect_ratio?: string;
+  image_size?: string;
+  nb3Mode?: string;
+  thinkingLevel?: string;
+  background?: string;
+  outputFormat?: string;
+  systemPrompt?: string;
+  enableWebSearch?: boolean;
+  enableImageSearch?: boolean;
+  projectRoot: string;
+}): Promise<RunningHubMultiResult> {
+  const env = getStoryboardImageEnv();
+  if (!env.apiKey) {
+    throw new Error("未配置 RunningHub API Key（STORYBOARD_IMAGE_API_KEY / RUNNINGHUB_API_KEY）");
+  }
+
+  const mode = normalizeNb3Mode(opts.nb3Mode);
+  const resolution = normalizeNb3Resolution(
+    opts.image_size,
+    mode === "layer_decompose" || mode === "upsample" ? "2K" : "1K"
+  );
+  const rawImages = (opts.image_inputs || []).map((u) => String(u || "").trim()).filter(Boolean).slice(0, 14);
+
+  if (mode === "upsample" && resolution === "8K") {
+    await assertNb3Upsample8kMinEdge(rawImages, opts.projectRoot);
+  }
+
+  const imageUrls = rawImages.length > 0
+    ? await resolveInputsToRunningHubUrls(rawImages, opts.projectRoot, env, { maxInputs: 14 })
+    : [];
+
+  let videoUrl = "";
+  let pdfUrl = "";
+  let maskUrl = "";
+  if (mode === "generate" || mode === "transparent") {
+    if (opts.video_input?.trim()) {
+      videoUrl = await uploadMediaBinaryToRunningHub(env, opts.video_input, opts.projectRoot, "reference.mp4", "video/mp4");
+    }
+    if (opts.pdf_input?.trim()) {
+      pdfUrl = await uploadMediaBinaryToRunningHub(env, opts.pdf_input, opts.projectRoot, "reference.pdf", "application/pdf");
+    }
+    if (opts.mask_input?.trim()) {
+      maskUrl = await uploadMediaBinaryToRunningHub(env, opts.mask_input, opts.projectRoot, "mask.png", "image/png");
+    }
+  } else if (mode === "layer_decompose" && opts.mask_input?.trim()) {
+    maskUrl = await uploadMediaBinaryToRunningHub(env, opts.mask_input, opts.projectRoot, "mask.png", "image/png");
+  }
+
+  const { endpoint, body } = buildNanoBanana3Request({
+    prompt: opts.prompt,
+    nb3Mode: mode,
+    resolution,
+    aspectRatio: opts.aspect_ratio,
+    imageUrls,
+    videoUrl,
+    pdfUrl,
+    maskUrl,
+    background: opts.background,
+    outputFormat: opts.outputFormat,
+    thinkingLevel: opts.thinkingLevel,
+    systemPrompt: opts.systemPrompt,
+    enableWebSearch: opts.enableWebSearch,
+    enableImageSearch: opts.enableImageSearch,
+  });
+
+  return submitAndPollRunningHubMulti(env, endpoint, body, `generate-image/runninghub-nb3:${mode}`);
 }
 
 export const RUNNINGHUB_YOUCHUAN_RATIOS = ["1:1", "4:3", "3:2", "16:9", "3:4", "2:3", "9:16"] as const;

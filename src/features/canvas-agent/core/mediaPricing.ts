@@ -16,6 +16,7 @@ const IMAGE_DEFAULTS: Record<string, MediaPrice> = {
   },
   'nano-banana-2': { image: { '1k': 0.027, '2k': 0.027, '4k': 0.027 } },
   'nano-banana-2.1': { image: { '1k': 0.03, '2k': 0.03, '4k': 0.03 } },
+  'nano-banana-3': { image: { '1k': 0.04, '2k': 0.06, '4k': 0.09, '8k': 0.14 } },
   'seedream-5.5': {
     image: { '1k': 0.06, '1.5k': 0.06, '720p': 0.06, '1080p': 0.08, '2k': 0.12, '4k': 0.24 },
   },
@@ -37,6 +38,7 @@ const VIDEO_DEFAULTS: Record<string, MediaPrice> = {
 
 function normalizedResolution(resolution?: string): string {
   const text = String(resolution || '').trim().toLowerCase();
+  if (text === '8kp' || text === '4320p') return '8k';
   if (text === '4kp' || text === '2160p' || text === 'native4k') return '4k';
   if (text === '2kp' || text === '1440p') return '2k';
   if (text === '768p' || text === '768') return '768p';
