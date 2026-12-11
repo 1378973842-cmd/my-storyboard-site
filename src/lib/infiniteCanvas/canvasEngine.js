@@ -4846,6 +4846,7 @@ function applyViewport(){
     if(imageBoxRepaintState) positionImageBoxRepaintOverlay();
     if(imageNovelViewState) positionImageNovelViewOverlay();
     if(imageNovelOrbitState) positionImageNovelOrbitOverlay();
+    if(imageDecomposeState) positionImageDecomposeBar();
     if(videoTrimState?.nodeId) positionVideoTrimDock();
     if(genBatchPick?.nodeId){
         const pickNode = nodes.find(n => n.id === genBatchPick.nodeId);
@@ -30478,15 +30479,40 @@ function ensureLayerDecomposeOutsideDismiss(){
 
 /* ---------------- 图片节点：内联拆分胶囊栏（纯内存视图态） ---------------- */
 let imageDecomposeState = null;
+let imageDecomposeHostEl = null;
 function imageDecomposeEl(nodeId){
     return nodesEl?.querySelector(`.node[data-id="${CSS.escape(nodeId)}"]`) || null;
 }
+function positionImageDecomposeBar(){
+    const state = imageDecomposeState;
+    const host = imageDecomposeHostEl;
+    if(!state || !host || !board) return;
+    const nodeEl = imageDecomposeEl(state.nodeId);
+    if(!nodeEl){
+        closeImageDecompose();
+        return;
+    }
+    if(host.parentElement !== board) board.appendChild(host);
+    const nodeRect = nodeEl.getBoundingClientRect();
+    const boardRect = board.getBoundingClientRect();
+    host.style.position = 'absolute';
+    host.style.left = `${nodeRect.left - boardRect.left + nodeRect.width / 2}px`;
+    host.style.top = `${nodeRect.bottom - boardRect.top + 12}px`;
+    host.style.bottom = 'auto';
+    host.style.transform = 'translateX(-50%)';
+    host.style.transformOrigin = 'top center';
+    host.style.width = 'max-content';
+    host.style.zIndex = '84';
+    host.style.pointerEvents = 'auto';
+}
 function closeImageDecompose(){
     imageDecomposeState = null;
+    imageDecomposeHostEl = null;
     document.querySelectorAll('.lg-dec-host, .lg-dec-crop').forEach(el => el.remove());
 }
 function refreshImageDecomposeBar(){
     document.querySelectorAll('.lg-dec-host, .lg-dec-crop').forEach(el => el.remove());
+    imageDecomposeHostEl = null;
     const state = imageDecomposeState;
     if(!state) return;
     const nodeEl = imageDecomposeEl(state.nodeId);
@@ -30496,10 +30522,15 @@ function refreshImageDecomposeBar(){
     host.className = 'lg-dec-host';
     host.setAttribute('data-lg-dec-for', node.id);
     host.innerHTML = imageDecomposeBarHtml(state, langIsEn());
-    nodeEl.appendChild(host);
+    (board || nodeEl).appendChild(host);
+    imageDecomposeHostEl = host;
     bindImageDecomposeHost(host, node, state);
     if(state.mode === 'box') mountImageCropBox(nodeEl, node, state);
     refreshIcons(host);
+    if(board){
+        positionImageDecomposeBar();
+        requestAnimationFrame(() => positionImageDecomposeBar());
+    }
 }
 function bindImageDecomposeHost(host, node, state){
     for(const type of ['pointerdown','mousedown','click','input']){
@@ -42209,11 +42240,21 @@ function applyCompletedCanvasImages(ctx, images, meta, taskId){
         const nb3Mode = typeof normalizeNb3Mode === 'function'
             ? normalizeNb3Mode(gen.nb3Mode)
             : String(gen.nb3Mode || 'generate');
-        if(isNb3Gen && nb3Mode === 'transparent'){
+        if(isNb3Gen && (nb3Mode === 'transparent' || nb3Mode === 'layer_decompose')){
             gen.transparentBg = true;
             if(out.type === 'image') out.transparentBg = true;
         }
         appendGeneratorPreviewRound(gen, images, meta);
+        if(isNb3Gen && nb3Mode === 'layer_decompose' && images.length > 0){
+            const baseImgUrl = typeof outputUrlValue === 'function' ? outputUrlValue(images[0]) : String(images[0] || '');
+            if(baseImgUrl){
+                gen.primaryUrl = baseImgUrl;
+                gen.primaryPinned = true;
+                const roundUrls = Array.isArray(gen.previewRoundUrls) ? gen.previewRoundUrls : [];
+                const hit = roundUrls.indexOf(baseImgUrl);
+                gen.previewIndex = hit >= 0 ? hit : 0;
+            }
+        }
         if(isNb3Gen && images.length > 1){
             if(nb3Mode === 'layer_decompose' && typeof spawnNb3LayerGroupFromImages === 'function'){
                 spawnNb3LayerGroupFromImages(gen, images);
@@ -46323,6 +46364,7 @@ function applyNodeDragFrame(e){
     if(imageCutoutState && movingIds.has(imageCutoutState.nodeId)) positionImageCutoutOverlay();
     if(imageUpscaleState && movingIds.has(imageUpscaleState.nodeId)) positionImageUpscaleOverlay();
     if(imageCustomViewpointState && movingIds.has(imageCustomViewpointState.nodeId)) positionImageCustomViewpointOverlay();
+    if(imageDecomposeState && movingIds.has(imageDecomposeState.nodeId)) positionImageDecomposeBar();
     if(textFormatBarNodeId && movingIds.has(textFormatBarNodeId) && textFormatBarEl){
         const tBar = nodes.find(n => n.id === textFormatBarNodeId);
         if(tBar) positionTextFormatBar(tBar);

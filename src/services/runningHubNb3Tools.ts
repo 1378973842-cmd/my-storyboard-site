@@ -167,6 +167,7 @@ async function runNb3ToolAsync(
         mask_input: input.maskUrl,
         prompt: input.prompt,
         image_size: effectiveResolution,
+        thinkingLevel: "high",
         flattenAlpha: true,
         projectRoot: deps.projectRoot,
       });
