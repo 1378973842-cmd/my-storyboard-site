@@ -8887,8 +8887,29 @@ async function runBatchGRegression(): Promise<void> {
   assert.match(batchGEngineSrc, /String\(node\.aspectRatio \|\| node\.ratio \|\| ''\)\.trim\(\)/);
 }
 
+/** 批次 I 回归：验证非打斗场景 editFirst 去硬编码、llmClient 降级去污染与提问卡固定底栏样式 */
+function runBatchIRegression() {
+  const routesSrc = readFileSync(new URL('./server/registerCanvasAgentRoutes.ts', import.meta.url), 'utf8');
+  assert.match(routesSrc, /const combatEditFirst = editFirst && isCombatPlaybook\(\);/);
+  assert.match(routesSrc, /if \(combatEditFirst\) \{[\s\S]*question: '想先改哪一层？'/);
+  assert.match(routesSrc, /if \(!lead && combatEditFirst\) \{[\s\S]*当前提示词四层结构索引/);
+  assert.match(routesSrc, /\(editFirst && !combatEditFirst\) \? safeFirstText : ''/);
+  assert.match(routesSrc, /const buildNeutralEditFirstFallback = \(\): string =>/);
+
+  const llmSrc = readFileSync(new URL('./server/llmClient.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(llmSrc, /锚点像素级核验结论/);
+  assert.doesNotMatch(llmSrc, /800-1200 字四层视频提示词/);
+
+  const cssSrc = readFileSync(new URL('./ui/canvas-agent.css', import.meta.url), 'utf8');
+  assert.match(cssSrc, /\.canvas-agent-ask-dock\s*\{[\s\S]*overflow:\s*hidden;/);
+  assert.match(cssSrc, /\.canvas-agent-ask-dock \.canvas-agent-ask-options\s*\{[\s\S]*overflow-y:\s*auto;/);
+  assert.match(cssSrc, /\.canvas-agent-ask-dock \.canvas-agent-ask-nav\s*\{[\s\S]*flex:\s*none;/);
+  assert.doesNotMatch(cssSrc, /overflow-x:\s*auto/);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
+runBatchIRegression();
 
 console.log('canvas-agent self-check: ok');

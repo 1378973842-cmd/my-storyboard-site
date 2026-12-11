@@ -2895,8 +2895,8 @@ details.canvas-agent-turn-label[open] > summary::after {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 45vh;
-  overflow-y: auto;
+  max-height: min(56vh, 460px);
+  overflow: hidden;
   padding: 10px;
   background: #1b1a1a;
   border-radius: 18px;
@@ -2904,6 +2904,7 @@ details.canvas-agent-turn-label[open] > summary::after {
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.24);
 }
 .canvas-agent-ask-dock-head {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2912,11 +2913,41 @@ details.canvas-agent-turn-label[open] > summary::after {
 }
 .canvas-agent-ask-dock-head small { color: #8f8a86; font-size: 10px; }
 .canvas-agent-ask-dock .canvas-agent-ask {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
   margin: 0;
   padding: 0;
   background: transparent;
   box-shadow: none;
   outline: 0;
+}
+.canvas-agent-ask-dock .canvas-agent-ask + .canvas-agent-ask {
+  padding-top: 8px;
+  border-top: 0.5px solid rgba(229, 226, 225, 0.1);
+}
+.canvas-agent-ask-dock .canvas-agent-ask-head,
+.canvas-agent-ask-dock .canvas-agent-ask > h4,
+.canvas-agent-ask-dock .canvas-agent-ask-context,
+.canvas-agent-ask-dock .canvas-agent-ask-nodes,
+.canvas-agent-ask-dock .canvas-agent-ask-state,
+.canvas-agent-ask-dock .canvas-agent-ask-write {
+  flex: none;
+}
+.canvas-agent-ask-dock .canvas-agent-ask-options {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+  scrollbar-width: thin;
+}
+.canvas-agent-ask-dock .canvas-agent-ask-nav {
+  flex: none;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 0.5px solid rgba(229, 226, 225, 0.1);
 }
 .canvas-agent-ask-summary {
   margin-top: 6px;
@@ -3449,6 +3480,10 @@ details.canvas-agent-turn-label[open] > summary::after {
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-dock .canvas-agent-ask {
   background: transparent;
   outline: 0;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-dock .canvas-agent-ask + .canvas-agent-ask,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-dock .canvas-agent-ask-nav {
+  border-top-color: rgba(28, 25, 23, 0.1);
 }
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-ask h4,
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-ask-list button,

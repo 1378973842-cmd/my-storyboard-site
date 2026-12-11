@@ -4195,9 +4195,10 @@ export function registerCanvasAgentRoutes(
           ],
         }];
       }
-      // 用户选了「先改提示词」：不运行，给一张可直接勾选的改法菜单。
+      // 用户选了「先改提示词」：不运行；仅打斗技能保留四层改法菜单兜底，非打斗场景交由模型正文回复。
       const editFirst = askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '先改提示词';
-      if (editFirst) {
+      const combatEditFirst = editFirst && isCombatPlaybook();
+      if (combatEditFirst) {
         asks = [{
           id: `edit-menu-${Date.now()}`,
           mode: 'multiple',
@@ -4214,6 +4215,13 @@ export function registerCanvasAgentRoutes(
           ],
         }];
       }
+      const buildNeutralEditFirstFallback = (): string => {
+        const editTarget = [...effectedNodes].reverse().find((n) => n.nodeType === 'video')
+          || [...effectedNodes].reverse().find((n) => n.nodeType === 'generator');
+        const targetLabel = String(editTarget?.label || editTarget?.id || '').trim();
+        const nodeLabel = targetLabel ? `节点「${targetLabel}」` : '节点';
+        return `好，先不运行。${nodeLabel}已保留在画布上，你可以直接在画布编辑器里改提示词，或者告诉我具体想调整哪一处（比如画面内容、镜头节奏、构图或画风），我直接在这个节点上帮你改好。`;
+      };
       const publishAsks = () => {
         if (!asks.length) return;
         persistedAsks = asks;
@@ -4526,9 +4534,9 @@ export function registerCanvasAgentRoutes(
       } else if (asks.length) {
         // 卡片轮的兜底正文：不再二次请求「完整的个性化方案 / 用中文写 80-120 字」补写，
         // 也不再输出「方案正文我还没给全」卡死提示；直接沿用模型正文或中文引导。
-        let lead = askOnly && !inlineAsks.length ? safeFirstText : '';
+        let lead = (askOnly && !inlineAsks.length) || (editFirst && !combatEditFirst) ? safeFirstText : '';
         if (lead.trim().startsWith('{')) lead = '';
-        if (!lead && editFirst) {
+        if (!lead && combatEditFirst) {
           const editTarget = [...effectedNodes].reverse().find((n) => n.nodeType === 'video')
             || [...effectedNodes].reverse().find((n) => n.nodeType === 'generator');
           const targetId = String(editTarget?.id || '当前生成节点');
@@ -4556,6 +4564,9 @@ export function registerCanvasAgentRoutes(
             '',
             `你说要改哪里，我直接改在同一个节点上（\`${targetId}\`），改完再请你授权生成。`,
           ].join('\n');
+        }
+        if (!lead && editFirst && !combatEditFirst) {
+          lead = buildNeutralEditFirstFallback();
         }
         if (!lead) {
           const askContext = asks.map((card) => String(card.context || '').trim()).find(Boolean) || '';
@@ -4596,7 +4607,7 @@ export function registerCanvasAgentRoutes(
           .slice(-3)
           .join('；');
         persistedText = safeFirstText || budgetClosingText || directWriteSummary || executedSummary
-          || '我暂时没有生成可执行的画布建议，请换一种方式描述目标。';
+          || (editFirst && !combatEditFirst ? buildNeutralEditFirstFallback() : '我暂时没有生成可执行的画布建议，请换一种方式描述目标。');
         if (!calls.length) streamText(res, persistedText);
       }
       // 准备阶段的服务端兜底：模型只建任务、没发 ask_user 时，必须补一张卡。

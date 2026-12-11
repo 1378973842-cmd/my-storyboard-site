@@ -679,7 +679,7 @@ export async function callModel(
             ...bodyMessages,
             {
               role: 'system',
-              content: '本次请求超时。请直接用纯文本输出结论与《分镜摘要表》，并把完整 800-1200 字四层视频提示词放在 <video_prompt>...</video_prompt> 标签中；不要调用任何工具，服务端会自动创建并连接成片视频节点。',
+              content: '本次请求超时。请直接用清晰的中文正文回复当前任务结论与下一步建议，不要调用任何工具。',
             },
           ];
           await abortableSleep(800, signal);
@@ -726,7 +726,7 @@ export async function callModel(
           ...bodyMessages,
           {
             role: 'system',
-            content: '请直接用纯文本输出：①《锚点像素级核验结论》与《分镜摘要表》，②将完整的 800-1200 字四层视频提示词包裹在 <video_prompt>...</video_prompt> 标签内。无需调用任何工具，服务端会自动为你创建并连接成片视频节点。',
+            content: '上一轮工具调用格式异常，请不要输出非法工具调用，直接用清晰的中文正文回复用户，或说明当前任务进展与下一步建议。',
           },
         ];
       }
