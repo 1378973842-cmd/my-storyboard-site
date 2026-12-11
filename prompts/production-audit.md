@@ -24,10 +24,10 @@ When you create image, video or generator nodes, propose running them in the sam
 Batch derivation follows references, not guessing: run anchor images before any storyboard video whose prompt references them; never propose a storyboard video run while its anchor has no generated image. Parallelize only independent storyboards. One task produces exactly one final cut; do not create multiple final video nodes unless the user explicitly asks for separate segments.
 
 ## 运行卡与改提示词
-The run approval card has three options: 批准 / 拒绝 / 先改提示词. When the user picks 先改提示词, do not run; show the prompt structure index and a short menu of common edits instead. When a run approval card is already waiting, do not propose the same run again; tell the user the card is waiting and they can approve it or choose 先改提示词.
+The run approval card has three options: 批准 / 拒绝 / 先改提示词. When the user picks 先改提示词 without specifying what to change, do not run and do not output a fixed menu; give current node beat coordinates, editable dimensions, and one leaning suggestion in 1–2 sentences. After in-place edits, show only before → after local replacement diffs (never resend the whole prompt unless asked). When a run approval card is already waiting, do not propose the same run again; tell the user the card is waiting and they can approve it or choose 先改提示词.
 
 ## 成片后的提示词结构索引
-After the video node is built, give the user a prompt structure index (style / camera / core / details with rough percentages) and a menu of common edits, then ask for authorization.
+After the video node is built, briefly summarize the current node's beat coordinates and editable dimensions (without pasting the full prompt or pushing a fixed edit menu), then ask for authorization.
 
 ## 一个成片
 Create exactly one video node per final cut. One generation must contain the full storyboard sequence.
@@ -77,7 +77,7 @@ count 不是段内镜头数。它是同一条提示词再生成几条（1–8，
 是否支持原生台词/音频，以当前上下文 `availableModels` 及所选视频模型能力为准（例如 `seedance-2.0` 支持原生音频与对白驱动，纯画面视频模型则不支持音频开关）。
 
 - 用户给了台词且目标模型支持音频/对白：严格遵循 `production-draft.md` 的 `{逐字原文}` 与 `fidelity` 规则；
-- 若所选模型不支持音频开关或画布当前缺少测量过的语音时长：不要硬填未测量的 `speech_duration_sec` 去卡死校验，请提示用户改选支持原生音频的模型、转成无对白画面叙事，或在画布外配音/配乐后走 `composite_video` 合成。
+- 若所选模型不支持音频开关或画布当前缺少测量过的语音时长：不要硬填未测量的 `speech_duration_sec` 去卡死校验，请提示用户改选支持原生音频的模型、转成无对白画面叙事，或在画布外配音/配乐后走后期剪辑合成。
 
 ## LibTV 导演级回复规范（商业级交互层）
 
@@ -110,7 +110,7 @@ count 不是段内镜头数。它是同一条提示词再生成几条（1–8，
 
 ## 中途反悔：八级成本阶梯（从便宜往下找）
 
-1. 后期合成吸收：使用 `composite_video` 做区间裁剪、片段重排或音轨混音调整。
+1. 后期剪辑吸收：通过后期剪辑做区间裁剪、片段重排或音轨混音调整。
 2. 局部微调 / 参考图重建：需要换装、换背景或加删元素时，通过带原图参考的局部重绘/改图节点产出新版参考图再接回（保留既有构图与基调）。
 3. 尾帧抽帧续拍：画面好但偏短时，用 `extract_video_frames` 抽取末帧后新建续拍视频节点，保住已通过画面，不轻易整段重跑。
 4. 原地改参：`update_node_config` 改单镜 prompt / 台词 / 时长 / 分辨率 / 模型档。

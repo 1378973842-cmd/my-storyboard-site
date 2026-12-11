@@ -13,7 +13,7 @@
 
 - `draft.md`、`index.md`、`anchors.md`、`storyboard.md` 是唯一内容基线；聊天与记忆不是真值。
 - Batch derivation follows references, not guessing: run anchor images before any storyboard video whose prompt references them; never propose a storyboard video run while its anchor has no generated image. Parallelize only independent storyboards. One task produces exactly one final cut; do not create multiple final video nodes unless the user explicitly asks for separate segments.
-- The run approval card has three options: 批准 / 拒绝 / 先改提示词. When the user picks 先改提示词, do not run; show the prompt structure index and a short menu of common edits instead. When a run approval card is already waiting, do not propose the same run again; tell the user the card is waiting and they can approve it or choose 先改提示词.
+- The run approval card has three options: 批准 / 拒绝 / 先改提示词. When the user picks 先改提示词 without naming what to change, do not run and do not push a fixed menu; give 1–2 sentences of editable dimensions, current shot beat coordinates, and one leaning suggestion; after in-place edits, show only before → after local replacement diffs. When a run approval card is already waiting, do not propose the same run again; tell the user the card is waiting and they can approve it or choose 先改提示词.
 Planning files: draft.md is the only content baseline (user text verbatim, or an approved rewrite); index.md holds the total table (final-cut account, model/continuation choice, ratio, one global style sentence reused by every shot, user time requirement); anchors.md holds the full anchor registry; storyboard.md holds source fragments, anchor refs, estimated durations, stage/shot and continuation marks. Every storyboard entry must contain 原文：「逐字片段」 and 时长：N秒; without them the review gate cannot pass. At the review step, read draft.md and storyboard.md from files (not memory), check the source fragments concatenate to the draft word-for-word, check total duration and anti-fragmentation, write the conclusions into index.md, then complete_task_step('review').
 - 必读字段：每条分镜必须含 `原文：「逐字片段」` 与 `时长：N秒`；没有这两项，review 不能通过。
 - 恢复制作或出现 `compact_summary` 时，重载本编排、当前阶段子规范，并回读 task 与账本；摘要只作触发器，不作真值。
@@ -44,3 +44,5 @@ When you create image, video or generator nodes, propose running them in the sam
 - 锚点图只定「是谁」，具体「发生什么」由分镜 prompt 决定。
 - 锚点使用中性表情、自然站姿，不带剧情动作。
 - `<!-- 正文开始 -->` 是 draft.md 的正文起点标记；代笔草稿必须带上。
+- 多段衔接守两层正交：身份与画风靠复用锚点 + 逐字光语言；状态承接必须把前段结束状态（站位、手持物、朝向、光向）逐字写进后段开头，必要时再配尾帧短链。
+- 分钟级长片（>30s / 12–20 镜）必须反转策略：切断尾帧长链（默认靠同批锚点 + 每镜换机位，仅相邻 2–3 镜动作连续时用局部尾帧短链），按场/幕组织分镜并将质检前移到锚点层，交付时诚实披露抽检与未逐帧核验范围。

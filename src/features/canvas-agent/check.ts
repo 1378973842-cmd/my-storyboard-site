@@ -8907,9 +8907,38 @@ function runBatchIRegression() {
   assert.doesNotMatch(cssSrc, /overflow-x:\s*auto/);
 }
 
+/** 批次 J 回归：验证 LibTV 手册 XXIII & XXIV 核心规范及私有工具名防泄露 */
+function runBatchJRegression() {
+  const turnCtxSrc = readFileSync(new URL('./server/turnContextBuilder.ts', import.meta.url), 'utf8');
+  assert.match(turnCtxSrc, /原句 → 新句/);
+  assert.match(turnCtxSrc, /不重发整篇提示词/);
+  assert.match(turnCtxSrc, /免费改参与付费运行授权/);
+  assert.match(turnCtxSrc, /分句说清/);
+  assert.match(turnCtxSrc, /可改维度 \+ 当前节点的节拍坐标 \+ 一句倾向建议/);
+  assert.match(turnCtxSrc, /补充·超时长拆段/);
+  assert.match(turnCtxSrc, /先拍板段数/);
+
+  const specDoc = readFileSync(new URL('../../../prompts/production-storyboard-spec.md', import.meta.url), 'utf8');
+  const orchDoc = readFileSync(new URL('../../../prompts/production-orchestration.md', import.meta.url), 'utf8');
+  const auditDoc = readFileSync(new URL('../../../prompts/production-audit.md', import.meta.url), 'utf8');
+
+  for (const doc of [specDoc, orchDoc]) {
+    assert.match(doc, /结束状态[\s\S]*逐字写进/);
+    assert.match(doc, /切断尾帧长链/);
+  }
+  assert.doesNotMatch(auditDoc, /short menu of common edits/);
+  assert.match(auditDoc, /before → after/);
+
+  const disallowedPrivateTools = /\b(?:edit_video_v4|composite_video|create_final_video_node|director_stage)\b/;
+  for (const text of [turnCtxSrc, specDoc, orchDoc, auditDoc]) {
+    assert.doesNotMatch(text, disallowedPrivateTools);
+  }
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
 runBatchIRegression();
+runBatchJRegression();
 
 console.log('canvas-agent self-check: ok');
