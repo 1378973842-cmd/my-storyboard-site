@@ -103,6 +103,7 @@ import {
     submitLayerDecompose,
     waitForLayerDecompose,
 } from './layerGroupNode.ts';
+import { openSvgTextEditorModal } from './svgTextEditor.ts';
 let canvasRoot = null;
 function apiFetch(url, options = {}) {
     return fetch(url, { credentials: 'same-origin', ...options });
@@ -28802,6 +28803,37 @@ function bindImageActionBar(host, target){
         if(!svgTarget) return;
         downloadUrl(svgTarget, 'layering.svg').catch(err => softAlert(err.message || tr('canvas.outputDownloadEmpty')));
     });
+    host.querySelector('[data-action="edit-svg-text"]')?.addEventListener('click', e => {
+        e.stopPropagation();
+        const svgTarget = String(node?.svgUrl || (/\.svg(?:[?#]|$)/i.test(String(url || '')) ? url : '')).trim();
+        if(!svgTarget) return;
+        const en = langIsEn();
+        void openSvgTextEditorModal({
+            svgUrl: svgTarget,
+            title: histItem?.name || node.name || outputImageName(url),
+            lang: en ? 'en' : 'zh',
+            mountTarget: canvasRoot,
+            uploadFiles: uploadFilesToCanvas,
+            onNotify: msg => softAlert(msg),
+            onSaveToCanvas: async res => {
+                const next = spawnEditedImageNodeFromSource(
+                    { url: res.pngUrl, name: res.name || 'svg-edited.png', kind: 'image' },
+                    node,
+                    { sourceUrl: url },
+                );
+                if(next){
+                    next.svgUrl = res.svgUrl;
+                    if(node?.transparentBg){
+                        next.transparentBg = true;
+                        const nextEl = nodesEl?.querySelector(`.node[data-id="${CSS.escape(next.id)}"]`);
+                        nextEl?.classList.add('is-transparent-media');
+                    }
+                    scheduleSaveNow();
+                    softAlert(en ? 'Saved edited SVG to canvas' : '已将编辑后的 SVG 节点保存到画布');
+                }
+            },
+        });
+    });
     host.querySelector('[data-action="enlarge"]')?.addEventListener('click', e => {
         e.stopPropagation();
         if(kind === 'image') openImageNodeLightbox(node);
@@ -31240,7 +31272,7 @@ function imageActionBarHtmlForTarget(target){
             ${pinBtn}
             <button type="button" class="image-action-bar-btn" data-action="save-library" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}" aria-label="save-library"><i data-lucide="folder-plus"></i></button>
             <button type="button" class="image-action-bar-btn" data-action="download" title="${escapeAttr(en ? 'Download' : '下载')}" aria-label="download"><i data-lucide="download"></i></button>
-            ${(target?.node?.svgUrl || /\.svg(?:[?#]|$)/i.test(String(target?.url || ''))) ? `<button type="button" class="image-action-bar-btn is-labeled" data-action="download-svg" title="${escapeAttr(en ? 'Download SVG' : '下载 SVG')}"><span>SVG</span></button>` : ''}
+            ${(target?.node?.svgUrl || /\.svg(?:[?#]|$)/i.test(String(target?.url || ''))) ? `<button type="button" class="image-action-bar-btn is-labeled" data-action="download-svg" title="${escapeAttr(en ? 'Download SVG' : '下载 SVG')}"><span>SVG</span></button><button type="button" class="image-action-bar-btn is-labeled" data-action="edit-svg-text" title="${escapeAttr(en ? 'Edit SVG text' : '编辑 SVG 文字')}"><span>${en ? 'Edit SVG' : '编辑文字'}</span></button>` : ''}
             <button type="button" class="image-action-bar-btn" data-action="enlarge" title="${escapeAttr(en ? 'Enlarge' : '放大查看')}" aria-label="enlarge"><i data-lucide="maximize-2"></i></button>
             <button type="button" class="image-action-bar-btn is-labeled is-agent" data-action="send-agent" title="${escapeAttr(en ? 'Send to Agent' : '发给 Agent')}"><i data-lucide="sparkles"></i><span>${escapeHtml(en ? 'Send to Agent' : '发给 Agent')}</span></button>
         </div>`;
@@ -31299,7 +31331,7 @@ function imageActionBarHtmlForTarget(target){
             ${pinBtn}
             <button type="button" class="image-action-bar-btn" data-action="save-library" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}" aria-label="save-library"><i data-lucide="folder-plus"></i></button>
             <button type="button" class="image-action-bar-btn" data-action="download" title="${escapeAttr(en ? 'Download' : '下载')}" aria-label="download"><i data-lucide="download"></i></button>
-            ${(target?.node?.svgUrl || /\.svg(?:[?#]|$)/i.test(String(target?.url || ''))) ? `<button type="button" class="image-action-bar-btn is-labeled" data-action="download-svg" title="${escapeAttr(en ? 'Download SVG' : '下载 SVG')}"><span>SVG</span></button>` : ''}
+            ${(target?.node?.svgUrl || /\.svg(?:[?#]|$)/i.test(String(target?.url || ''))) ? `<button type="button" class="image-action-bar-btn is-labeled" data-action="download-svg" title="${escapeAttr(en ? 'Download SVG' : '下载 SVG')}"><span>SVG</span></button><button type="button" class="image-action-bar-btn is-labeled" data-action="edit-svg-text" title="${escapeAttr(en ? 'Edit SVG text' : '编辑 SVG 文字')}"><span>${en ? 'Edit SVG' : '编辑文字'}</span></button>` : ''}
             <button type="button" class="image-action-bar-btn" data-action="enlarge" title="${escapeAttr(en ? 'Enlarge' : '放大查看')}" aria-label="enlarge"><i data-lucide="maximize-2"></i></button>
             <button type="button" class="image-action-bar-btn is-labeled is-agent" data-action="send-agent" title="${escapeAttr(en ? 'Send to Agent' : '发给 Agent')}"><i data-lucide="sparkles"></i><span>${escapeHtml(en ? 'Send to Agent' : '发给 Agent')}</span></button>
         </div>`;

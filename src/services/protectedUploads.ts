@@ -55,7 +55,10 @@ function canvasUploadKind(mimeRaw: string, name: string): { kind: string; ext: s
   if (mime.startsWith("audio/") || [".mp3", ".wav", ".m4a", ".aac", ".ogg"].includes(ext)) {
     return { kind: "audio", ext: ext || ".mp3" };
   }
-  if (!ext || ![".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext)) ext = ".png";
+  if (mime.includes("svg") || ext === ".svg") {
+    return { kind: "image", ext: ".svg" };
+  }
+  if (!ext || ![".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"].includes(ext)) ext = ".png";
   return { kind: "image", ext };
 }
 

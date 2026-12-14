@@ -58,6 +58,7 @@ import {
   selectAutoNb3Resolution,
   validateNb3ToolSubmitPayload,
 } from '../../services/runningHubNb3Tools';
+import { sanitizeSvgMarkup } from '../../lib/infiniteCanvas/svgTextEditor';
 import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES } from './core/reactLoopTools';
 import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup } from './core/turnToolHistory';
 import { computeCanvasAutoLayout, estimateNodeSize, markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
@@ -9147,6 +9148,51 @@ function runBatchK2Regression() {
   assert.match(icCss, /\.infinite-canvas-root:not\(\.theme-dark\) \.node\.is-transparent-media \.image-preview-wrap/);
 }
 
+/** 批次 K3 回归：验证后端 .svg 上传白名单、SVG 安全清洗以及工具栏活文字编辑入口 */
+function runBatchK3Regression() {
+  const puSrc = readFileSync(new URL('../../services/protectedUploads.ts', import.meta.url), 'utf8');
+  assert.match(puSrc, /"\.svg"/);
+  assert.match(puSrc, /mime\.includes\("svg"\)/);
+
+  const icRoutesSrc = readFileSync(new URL('../../services/infiniteCanvasRoutes.ts', import.meta.url), 'utf8');
+  assert.match(icRoutesSrc, /"\.svg"/);
+  assert.match(icRoutesSrc, /mime\.includes\("svg"\)/);
+
+  const dirtySvg = [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 400" onload="alert(1)">',
+    '  <defs>',
+    '    <linearGradient id="gold"><stop offset="0%" stop-color="#ffd700"/></linearGradient>',
+    '    <filter id="glow"><feGaussianBlur stdDeviation="2"/></filter>',
+    '  </defs>',
+    '  <script>alert("xss")</script>',
+    '  <script src="/evil.js" />',
+    '  <image href="data:image/png;base64,AAA" width="600" height="400"/>',
+    '  <text x="20" y="60" fill="url(#gold)" filter="url(#glow)" onclick="evil()">MEDUSA</text>',
+    '  <text x="20" y="120"><tspan onclick="hack()">VAULT</tspan></text>',
+    '  <text><textPath href="#curve" onmouseover="x()">ARC</textPath></text>',
+    '</svg>',
+  ].join('\n');
+  const cleanSvg = sanitizeSvgMarkup(dirtySvg);
+  assert.doesNotMatch(cleanSvg, /<script/i);
+  assert.doesNotMatch(cleanSvg, /\son(?:load|click|mouseover)\s*=/i);
+  assert.match(cleanSvg, /<defs>/);
+  assert.match(cleanSvg, /<linearGradient id="gold">/);
+  assert.match(cleanSvg, /<filter id="glow">/);
+  assert.match(cleanSvg, /<image href="data:image\/png;base64,AAA"/);
+  assert.match(cleanSvg, /fill="url\(#gold\)"/);
+  assert.match(cleanSvg, /<text[^>]*>MEDUSA<\/text>/);
+  assert.match(cleanSvg, /<tspan[^>]*>VAULT<\/tspan>/);
+  assert.match(cleanSvg, /<textPath[^>]*>ARC<\/textPath>/);
+
+  const engineSrc = readFileSync(new URL('../../lib/infiniteCanvas/canvasEngine.js', import.meta.url), 'utf8');
+  assert.match(engineSrc, /data-action="edit-svg-text"/);
+  assert.match(engineSrc, /openSvgTextEditorModal/);
+
+  const icCss = readFileSync(new URL('../../components/InfiniteCanvas/infinite-canvas.css', import.meta.url), 'utf8');
+  assert.match(icCss, /\.svg-editor-backdrop/);
+  assert.match(icCss, /\.svg-editor-stage/);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -9154,5 +9200,6 @@ runBatchIRegression();
 runBatchJRegression();
 await runBatchK1Regression();
 runBatchK2Regression();
+runBatchK3Regression();
 
 console.log('canvas-agent self-check: ok');

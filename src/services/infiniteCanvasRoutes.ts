@@ -759,8 +759,10 @@ export function registerInfiniteCanvasRoutes(
       } else if (mime.startsWith("audio/") || [".mp3", ".wav", ".m4a", ".aac", ".ogg"].includes(ext)) {
         kind = "audio";
         if (!ext) ext = ".mp3";
+      } else if (mime.includes("svg") || ext === ".svg") {
+        ext = ".svg";
       } else {
-        if (!ext || ![".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext)) ext = ".png";
+        if (!ext || ![".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"].includes(ext)) ext = ".png";
       }
       const filename = `canvas_${uuidv4().replace(/-/g, "").slice(0, 12)}${ext}`;
       const url = `/uploads/canvas/${filename}`;
