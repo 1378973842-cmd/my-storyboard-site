@@ -9191,6 +9191,14 @@ function runBatchK3Regression() {
   const icCss = readFileSync(new URL('../../components/InfiniteCanvas/infinite-canvas.css', import.meta.url), 'utf8');
   assert.match(icCss, /\.svg-editor-backdrop/);
   assert.match(icCss, /\.svg-editor-stage/);
+  assert.match(icCss, /\.svg-editor-gizmo/);
+
+  const svgEditorSrc = readFileSync(new URL('../../lib/infiniteCanvas/svgTextEditor.ts', import.meta.url), 'utf8');
+  assert.match(svgEditorSrc, /svg-editor-gizmo/);
+  assert.match(svgEditorSrc, /sessionEmbeddedFonts/);
+  assert.match(svgEditorSrc, /data-svg-act="redo"/);
+  assert.match(svgEditorSrc, /data-act="add-text"/);
+  assert.match(svgEditorSrc, /textAnchor/);
 }
 
 await runBatchC2Regression();

@@ -18260,18 +18260,83 @@ html[data-theme="light"] .infinite-canvas-root .gate-trash-badge {
   box-shadow:0 12px 40px rgba(0,0,0,.45);
   border-radius:6px;
 }
+.svg-editor-canvas-wrap {
+  position:relative;
+  display:inline-block;
+  flex-shrink:0;
+  line-height:0;
+}
+.svg-editor-gizmo {
+  position:absolute;
+  pointer-events:none;
+  z-index:4;
+}
+.svg-editor-gizmo[hidden] {
+  display:none;
+}
+.svg-editor-gizmo-box {
+  position:absolute;
+  inset:0;
+  border:1.5px solid #fb923c;
+  border-radius:4px;
+  background:rgba(251,146,60,.04);
+  box-shadow:0 0 0 1px rgba(17,24,39,.45);
+  cursor:move;
+  pointer-events:auto;
+  touch-action:none;
+}
+.svg-editor-gizmo-handle {
+  position:absolute;
+  width:10px;
+  height:10px;
+  border-radius:3px;
+  background:#ffffff;
+  border:1.5px solid #f97316;
+  box-shadow:0 1px 4px rgba(0,0,0,.45);
+  pointer-events:auto;
+  touch-action:none;
+}
+.svg-editor-gizmo-handle.is-nw { left:-5px; top:-5px; cursor:nwse-resize; }
+.svg-editor-gizmo-handle.is-ne { right:-5px; top:-5px; cursor:nesw-resize; }
+.svg-editor-gizmo-handle.is-sw { left:-5px; bottom:-5px; cursor:nesw-resize; }
+.svg-editor-gizmo-handle.is-se { right:-5px; bottom:-5px; cursor:nwse-resize; }
+.svg-editor-gizmo-rot-stem {
+  position:absolute;
+  left:50%;
+  top:-18px;
+  width:1.5px;
+  height:18px;
+  transform:translateX(-50%);
+  background:#fb923c;
+  pointer-events:none;
+}
+.svg-editor-gizmo-rotate {
+  position:absolute;
+  left:50%;
+  top:-28px;
+  width:12px;
+  height:12px;
+  padding:0;
+  transform:translateX(-50%);
+  border-radius:999px;
+  background:#fb923c;
+  border:2px solid #ffffff;
+  box-shadow:0 2px 6px rgba(0,0,0,.45);
+  cursor:grab;
+  pointer-events:auto;
+  touch-action:none;
+}
+.svg-editor-gizmo-rotate:active {
+  cursor:grabbing;
+  transform:translateX(-50%) scale(1.12);
+}
 .svg-editor-stage svg [data-svg-editor-idx] {
   cursor:pointer;
   transition:opacity .12s ease;
 }
 .svg-editor-stage svg [data-svg-editor-idx]:hover {
-  outline:1px dashed rgba(251,146,60,.85);
+  outline:1px dashed rgba(251,146,60,.75);
   outline-offset:3px;
-}
-.svg-editor-stage svg [data-svg-editor-selected="1"],
-.svg-editor-stage svg .is-svg-editor-selected {
-  outline:2px solid #fb923c;
-  outline-offset:4px;
 }
 .svg-editor-loading,
 .svg-editor-error {
@@ -18296,9 +18361,16 @@ html[data-theme="light"] .infinite-canvas-root .gate-trash-badge {
   display:flex;
   align-items:center;
   justify-content:space-between;
+  gap:8px;
   font-size:12px;
   font-weight:700;
   color:rgba(244,244,245,.72);
+}
+.svg-editor-section-actions {
+  display:flex;
+  align-items:center;
+  gap:6px;
+  flex-shrink:0;
 }
 .svg-editor-count {
   padding:2px 8px;
@@ -18311,31 +18383,77 @@ html[data-theme="light"] .infinite-canvas-root .gate-trash-badge {
   display:flex;
   flex-direction:column;
   gap:6px;
-  max-height:170px;
+  max-height:176px;
   overflow-y:auto;
   padding-right:2px;
 }
-.svg-editor-item {
+.svg-editor-item-row {
   display:flex;
   align-items:center;
-  gap:8px;
+  gap:6px;
   width:100%;
-  padding:7px 10px;
+  padding:5px 8px;
   border-radius:10px;
   border:0.5px solid rgba(255,255,255,.08);
   background:rgba(255,255,255,.04);
   color:rgba(244,244,245,.9);
+  box-sizing:border-box;
+}
+.svg-editor-item-row:hover {
+  background:rgba(255,255,255,.08);
+}
+.svg-editor-item-row.is-active {
+  background:rgba(251,146,60,.16);
+  border-color:rgba(251,146,60,.5);
+}
+.svg-editor-item-row.is-hidden .svg-editor-item-main {
+  opacity:.48;
+}
+.svg-editor-item-main {
+  flex:1;
+  min-width:0;
+  display:flex;
+  align-items:center;
+  gap:8px;
+  padding:2px 0;
+  border:none;
+  background:transparent;
+  color:inherit;
   font:inherit;
   font-size:12px;
   text-align:left;
   cursor:pointer;
 }
-.svg-editor-item:hover {
-  background:rgba(255,255,255,.09);
+.svg-editor-item-actions {
+  display:flex;
+  align-items:center;
+  gap:2px;
+  flex-shrink:0;
 }
-.svg-editor-item.is-active {
-  background:rgba(251,146,60,.16);
-  border-color:rgba(251,146,60,.5);
+.svg-editor-item-act {
+  width:24px;
+  height:24px;
+  padding:0;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  border-radius:7px;
+  border:none;
+  background:transparent;
+  color:rgba(244,244,245,.62);
+  cursor:pointer;
+  transition:background .14s ease, color .14s ease;
+}
+.svg-editor-item-act:hover {
+  background:rgba(255,255,255,.12);
+  color:#ffffff;
+}
+.svg-editor-item-act.is-off {
+  color:#fbbf24;
+}
+.svg-editor-item-act.is-danger:hover {
+  background:rgba(239,68,68,.18);
+  color:#fca5a5;
 }
 .svg-editor-item-num {
   width:20px;
@@ -18429,6 +18547,45 @@ html[data-theme="light"] .infinite-canvas-root .gate-trash-badge {
   display:grid;
   grid-template-columns:repeat(3, minmax(0, 1fr));
   gap:8px;
+}
+.svg-editor-seg-group {
+  display:grid;
+  grid-template-columns:repeat(3, minmax(0, 1fr));
+  gap:3px;
+  padding:3px;
+  border-radius:10px;
+  border:0.5px solid rgba(255,255,255,.14);
+  background:rgba(20,20,24,.72);
+}
+.svg-editor-seg-btn {
+  padding:5px 0;
+  border:none;
+  border-radius:7px;
+  background:transparent;
+  color:rgba(244,244,245,.72);
+  font:inherit;
+  font-size:12px;
+  font-weight:600;
+  cursor:pointer;
+}
+.svg-editor-seg-btn:hover {
+  background:rgba(255,255,255,.08);
+  color:#ffffff;
+}
+.svg-editor-seg-btn.is-active {
+  background:rgba(251,146,60,.24);
+  color:#fed7aa;
+}
+.svg-editor-range-val {
+  font-size:11.5px;
+  font-weight:600;
+  color:rgba(244,244,245,.78);
+  font-variant-numeric:tabular-nums;
+}
+.svg-editor-range {
+  width:100%;
+  accent-color:#fb923c;
+  cursor:pointer;
 }
 .svg-editor-mini-btn,
 .svg-editor-link-btn {
@@ -18594,16 +18751,66 @@ html[data-theme="light"] .infinite-canvas-root .svg-editor-zoom-btn.is-active {
   border-color:rgba(249,115,22,.45);
   color:#c2410c;
 }
-.infinite-canvas-root:not(.theme-dark) .svg-editor-item,
-html[data-theme="light"] .infinite-canvas-root .svg-editor-item {
+.infinite-canvas-root:not(.theme-dark) .svg-editor-item-row,
+html[data-theme="light"] .infinite-canvas-root .svg-editor-item-row {
   background:rgba(15,23,42,.03);
   border-color:rgba(15,23,42,.09);
   color:#0f172a;
 }
-.infinite-canvas-root:not(.theme-dark) .svg-editor-item.is-active,
-html[data-theme="light"] .infinite-canvas-root .svg-editor-item.is-active {
+.infinite-canvas-root:not(.theme-dark) .svg-editor-item-row:hover,
+html[data-theme="light"] .infinite-canvas-root .svg-editor-item-row:hover {
+  background:rgba(15,23,42,.06);
+}
+.infinite-canvas-root:not(.theme-dark) .svg-editor-item-row.is-active,
+html[data-theme="light"] .infinite-canvas-root .svg-editor-item-row.is-active {
   background:rgba(249,115,22,.12);
   border-color:rgba(249,115,22,.45);
+}
+.infinite-canvas-root:not(.theme-dark) .svg-editor-item-act,
+html[data-theme="light"] .infinite-canvas-root .svg-editor-item-act {
+  color:#64748b;
+}
+.infinite-canvas-root:not(.theme-dark) .svg-editor-item-act:hover,
+html[data-theme="light"] .infinite-canvas-root .svg-editor-item-act:hover {
+  background:rgba(15,23,42,.08);
+  color:#0f172a;
+}
+.infinite-canvas-root:not(.theme-dark) .svg-editor-item-act.is-off,
+html[data-theme="light"] .infinite-canvas-root .svg-editor-item-act.is-off {
+  color:#d97706;
+}
+.infinite-canvas-root:not(.theme-dark) .svg-editor-item-act.is-danger:hover,
+html[data-theme="light"] .infinite-canvas-root .svg-editor-item-act.is-danger:hover {
+  background:rgba(239,68,68,.12);
+  color:#dc2626;
+}
+.infinite-canvas-root:not(.theme-dark) .svg-editor-seg-group,
+html[data-theme="light"] .infinite-canvas-root .svg-editor-seg-group {
+  background:#ffffff;
+  border-color:rgba(15,23,42,.14);
+}
+.infinite-canvas-root:not(.theme-dark) .svg-editor-seg-btn,
+html[data-theme="light"] .infinite-canvas-root .svg-editor-seg-btn {
+  color:#475569;
+}
+.infinite-canvas-root:not(.theme-dark) .svg-editor-seg-btn:hover,
+html[data-theme="light"] .infinite-canvas-root .svg-editor-seg-btn:hover {
+  background:rgba(15,23,42,.06);
+  color:#0f172a;
+}
+.infinite-canvas-root:not(.theme-dark) .svg-editor-seg-btn.is-active,
+html[data-theme="light"] .infinite-canvas-root .svg-editor-seg-btn.is-active {
+  background:rgba(249,115,22,.14);
+  color:#c2410c;
+}
+.infinite-canvas-root:not(.theme-dark) .svg-editor-range-val,
+html[data-theme="light"] .infinite-canvas-root .svg-editor-range-val {
+  color:#334155;
+}
+.infinite-canvas-root:not(.theme-dark) .svg-editor-gizmo-box,
+html[data-theme="light"] .infinite-canvas-root .svg-editor-gizmo-box {
+  border-color:#ea580c;
+  box-shadow:0 0 0 1px rgba(255,255,255,.75);
 }
 .infinite-canvas-root:not(.theme-dark) .svg-editor-item-num,
 html[data-theme="light"] .infinite-canvas-root .svg-editor-item-num,
