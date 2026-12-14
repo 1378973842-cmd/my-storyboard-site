@@ -1,13 +1,16 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlertCircle,
   CheckCircle2,
   Eye,
   EyeOff,
+  FileArchive,
   Folder,
   Grid,
   LayoutGrid,
   Layers,
+  Loader2,
   Lock,
   LockOpen,
   Monitor,
@@ -22,6 +25,14 @@ import {
 } from '../constants/slotsSpecs';
 import { SlotsAssetInspector } from '../components/slots/SlotsAssetInspector';
 import { SlotsStageCanvas } from '../components/slots/SlotsStageCanvas';
+import { exportSlotsPsd, exportSlotsZip } from '../lib/slots/exportSlotsAssets';
+import {
+  composeSlotsGeneratePayload,
+  generateSlotsWithNb3,
+  runSlotsNb3PostTool,
+  type SlotsNb3Resolution,
+  type SlotsNb3ThinkingLevel,
+} from '../lib/slots/slotsNb3Client';
 import { isSupportedSlotsImageFile, uploadSlotsImage } from '../lib/slots/uploadSlotsImage';
 import { resolveSlotsAssetImage, useSlotsStore } from '../store/useSlotsStore';
 import { cn } from '../lib/utils';
@@ -90,11 +101,17 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
   const setShowLayoutGuides = useSlotsStore((s) => s.setShowLayoutGuides);
   const selectAsset = useSlotsStore((s) => s.selectAsset);
   const updateAssetImage = useSlotsStore((s) => s.updateAssetImage);
+  const upsertAssetVariant = useSlotsStore((s) => s.upsertAssetVariant);
   const setAssetReferenceImage = useSlotsStore((s) => s.setAssetReferenceImage);
+  const setAssetStatus = useSlotsStore((s) => s.setAssetStatus);
   const toggleAssetVisible = useSlotsStore((s) => s.toggleAssetVisible);
   const resetWorkspace = useSlotsStore((s) => s.resetWorkspace);
 
   const [uploadingTarget, setUploadingTarget] = useState<'asset' | 'style' | 'ref' | null>(null);
+  const [nb3Resolution, setNb3Resolution] = useState<SlotsNb3Resolution>('2K');
+  const [nb3ThinkingLevel, setNb3ThinkingLevel] = useState<SlotsNb3ThinkingLevel>('medium');
+  const [exportingKind, setExportingKind] = useState<'psd' | 'zip' | null>(null);
+  const abortMapRef = useRef<Record<string, AbortController>>({});
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number>(0);
 
@@ -106,7 +123,10 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
     }
   }, []);
 
-  useEffect(() => () => window.clearTimeout(toastTimerRef.current), []);
+  useEffect(() => () => {
+    window.clearTimeout(toastTimerRef.current);
+    Object.values(abortMapRef.current).forEach((ctrl) => ctrl.abort());
+  }, []);
 
   const groupedAssets = useMemo(() => {
     const map = new Map<SlotsAssetCategory, typeof assets>();
@@ -128,6 +148,253 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
   const selectedAsset = useMemo(
     () => assets.find((a) => a.id === selectedAssetId) || assets[0] || null,
     [assets, selectedAssetId],
+  );
+
+  const baseBgAsset = useMemo(
+    () => assets.find((a) => a.id === 'bg_base') || null,
+    [assets],
+  );
+  const baseBgHasImage = Boolean(baseBgAsset && resolveSlotsAssetImage(baseBgAsset));
+
+  const runNb3JobForTarget = useCallback(
+    async (opts: {
+      asset: typeof assets[number];
+      variantId: string | null;
+      prompt: string;
+      imageInputs: string[];
+      actionLabel: string;
+    }) => {
+      const { asset, variantId, prompt, imageInputs, actionLabel } = opts;
+      abortMapRef.current[asset.id]?.abort();
+      const ctrl = new AbortController();
+      abortMapRef.current[asset.id] = ctrl;
+
+      setAssetStatus(asset.id, 'generating');
+      notify(`正在${actionLabel}「${asset.name}」…`, 'info');
+      try {
+        const res = await generateSlotsWithNb3(
+          {
+            prompt,
+            imageInputs,
+            aspectRatio: asset.aspectRatio,
+            resolution: nb3Resolution,
+            transparent: Boolean(asset.transparentBackground),
+            thinkingLevel: nb3ThinkingLevel,
+          },
+          { signal: ctrl.signal },
+        );
+        updateAssetImage(asset.id, res.url, { variantId });
+        setAssetStatus(asset.id, 'idle');
+        notify(`「${asset.name}」${actionLabel}完成`, 'success');
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') {
+          setAssetStatus(asset.id, 'idle');
+          notify(`已取消「${asset.name}」生成`, 'info');
+        } else {
+          const msg = err instanceof Error ? err.message : `${actionLabel}失败`;
+          setAssetStatus(asset.id, 'error', msg);
+          notify(msg, 'error');
+        }
+      } finally {
+        if (abortMapRef.current[asset.id] === ctrl) {
+          delete abortMapRef.current[asset.id];
+        }
+      }
+    },
+    [nb3Resolution, nb3ThinkingLevel, setAssetStatus, updateAssetImage, notify],
+  );
+
+  const handleGenerateSelected = useCallback(() => {
+    if (!selectedAsset) return;
+    const variant =
+      selectedAsset.variants.length > 0
+        ? selectedAsset.variants.find(
+            (v) => v.id === (selectedVariantId || selectedAsset.variants[0]?.id),
+          ) || selectedAsset.variants[0]
+        : null;
+    const payload = composeSlotsGeneratePayload({
+      asset: selectedAsset,
+      variant,
+      styleAnchorUrl,
+      styleAnchorLocked,
+    });
+    void runNb3JobForTarget({
+      asset: selectedAsset,
+      variantId: variant ? variant.id : null,
+      prompt: payload.prompt,
+      imageInputs: payload.imageInputs,
+      actionLabel: 'NB3 生成',
+    });
+  }, [selectedAsset, selectedVariantId, styleAnchorUrl, styleAnchorLocked, runNb3JobForTarget]);
+
+  const handleCancelSelected = useCallback(() => {
+    if (!selectedAsset) return;
+    abortMapRef.current[selectedAsset.id]?.abort();
+  }, [selectedAsset]);
+
+  const handleDeriveGold = useCallback(() => {
+    if (!selectedAsset || selectedAsset.category !== 'symbol') return;
+    const mainImg = selectedAsset.variants[0]?.imageUrl || selectedAsset.imageUrl;
+    if (!mainImg) {
+      notify('请先生成或上传标准态主符号，再派生金卡变体', 'error');
+      return;
+    }
+    if (selectedAsset.variants.length === 0) {
+      upsertAssetVariant(selectedAsset.id, {
+        id: 'default',
+        label: '标准态',
+        imageUrl: mainImg,
+        prompt: selectedAsset.prompt,
+      });
+    }
+    let goldVariant = selectedAsset.variants.find((v) => v.id === 'gold');
+    if (!goldVariant) {
+      goldVariant = {
+        id: 'gold',
+        label: '_gold 黄金进化态',
+        prompt: `在「${selectedAsset.name}」原造型基础上全面镀金进化（Gold Variant），通体流金浮雕与耀金高光边缘，保持原轮廓与主体五官造型一致，纯透明背景。`,
+      };
+      upsertAssetVariant(selectedAsset.id, goldVariant);
+    }
+    selectAsset(selectedAsset.id, 'gold');
+    const payload = composeSlotsGeneratePayload({
+      asset: selectedAsset,
+      variant: goldVariant,
+      styleAnchorUrl,
+      styleAnchorLocked,
+      extraReferenceUrl: mainImg,
+    });
+    void runNb3JobForTarget({
+      asset: selectedAsset,
+      variantId: 'gold',
+      prompt: payload.prompt,
+      imageInputs: payload.imageInputs,
+      actionLabel: '派生 _gold 金卡',
+    });
+  }, [
+    selectedAsset,
+    styleAnchorUrl,
+    styleAnchorLocked,
+    upsertAssetVariant,
+    selectAsset,
+    runNb3JobForTarget,
+    notify,
+  ]);
+
+  const handleConvertFsMood = useCallback(() => {
+    if (!selectedAsset) return;
+    const baseImg = baseBgAsset ? resolveSlotsAssetImage(baseBgAsset) : '';
+    const currentVariant =
+      selectedAsset.variants.length > 0
+        ? selectedAsset.variants.find(
+            (v) => v.id === (selectedVariantId || selectedAsset.variants[0]?.id),
+          ) || selectedAsset.variants[0]
+        : null;
+    const curImg =
+      (currentVariant?.imageUrl ||
+        (currentVariant?.id === selectedAsset.variants[0]?.id ? selectedAsset.imageUrl : '') ||
+        selectedAsset.imageUrl ||
+        '');
+    const refUrl = selectedAsset.id === 'bg_fs' ? baseImg || curImg : curImg || baseImg;
+    if (!refUrl) {
+      notify('缺少基础参考图，请先上传或生成 Base 主背景 / 当前图片', 'error');
+      return;
+    }
+    const payload = composeSlotsGeneratePayload({
+      asset: selectedAsset,
+      variant: currentVariant,
+      styleAnchorUrl,
+      styleAnchorLocked,
+      extraReferenceUrl: refUrl,
+      extraInstruction:
+        '转为 Free Spin 狂暴高潮氛围：保持原有空间构图与地形地标不变，将色调切换为炽热熔金/极光深紫高对比狂欢氛围，增强能量粒子与戏剧化高潮灯光。',
+    });
+    void runNb3JobForTarget({
+      asset: selectedAsset,
+      variantId: currentVariant ? currentVariant.id : null,
+      prompt: payload.prompt,
+      imageInputs: payload.imageInputs,
+      actionLabel: '转换 FS 狂暴氛围',
+    });
+  }, [
+    selectedAsset,
+    selectedVariantId,
+    baseBgAsset,
+    styleAnchorUrl,
+    styleAnchorLocked,
+    runNb3JobForTarget,
+    notify,
+  ]);
+
+  const handlePostTool = useCallback(
+    async (tool: 'cutout' | 'upscale') => {
+      if (!selectedAsset) return;
+      const variant =
+        selectedAsset.variants.length > 0
+          ? selectedAsset.variants.find(
+              (v) => v.id === (selectedVariantId || selectedAsset.variants[0]?.id),
+            ) || selectedAsset.variants[0]
+          : null;
+      const targetImg = variant
+        ? variant.imageUrl ||
+          (variant.id === selectedAsset.variants[0]?.id ? selectedAsset.imageUrl : undefined)
+        : resolveSlotsAssetImage(selectedAsset, null);
+      if (!targetImg) {
+        notify('当前槽位还没有可处理的图片', 'error');
+        return;
+      }
+
+      abortMapRef.current[selectedAsset.id]?.abort();
+      const ctrl = new AbortController();
+      abortMapRef.current[selectedAsset.id] = ctrl;
+      const actionLabel = tool === 'cutout' ? '一键去底抠图' : '2K 超分精修';
+      setAssetStatus(selectedAsset.id, 'generating');
+      notify(`正在对「${selectedAsset.name}」执行${actionLabel}…`, 'info');
+      try {
+        const res = await runSlotsNb3PostTool(tool, targetImg, '2K', { signal: ctrl.signal });
+        updateAssetImage(selectedAsset.id, res.url, {
+          variantId: variant ? variant.id : null,
+        });
+        setAssetStatus(selectedAsset.id, 'idle');
+        notify(`「${selectedAsset.name}」${actionLabel}完成`, 'success');
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') {
+          setAssetStatus(selectedAsset.id, 'idle');
+          notify(`已取消${actionLabel}`, 'info');
+        } else {
+          const msg = err instanceof Error ? err.message : `${actionLabel}失败`;
+          setAssetStatus(selectedAsset.id, 'error', msg);
+          notify(msg, 'error');
+        }
+      } finally {
+        if (abortMapRef.current[selectedAsset.id] === ctrl) {
+          delete abortMapRef.current[selectedAsset.id];
+        }
+      }
+    },
+    [selectedAsset, selectedVariantId, setAssetStatus, updateAssetImage, notify],
+  );
+
+  const handleExport = useCallback(
+    async (kind: 'psd' | 'zip') => {
+      if (exportingKind) return;
+      setExportingKind(kind);
+      notify(kind === 'psd' ? '正在合成 1960×1200 分层 PSD…' : '正在打包切片 ZIP 素材包…', 'info');
+      try {
+        if (kind === 'psd') {
+          const res = await exportSlotsPsd(projectTitle, assets);
+          notify(`已导出 ${res.fileName}（${res.folderCount} 组 / ${res.layerCount} 图层）`, 'success');
+        } else {
+          const res = await exportSlotsZip(projectTitle, assets);
+          notify(`已导出 ${res.fileName}（共 ${res.fileCount} 张素材 + manifest）`, 'success');
+        }
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '导出失败', 'error');
+      } finally {
+        setExportingKind(null);
+      }
+    },
+    [exportingKind, projectTitle, assets, notify],
   );
 
   const handleUploadAssetImage = useCallback(
@@ -383,6 +650,36 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
 
           <button
             type="button"
+            disabled={exportingKind !== null}
+            onClick={() => void handleExport('psd')}
+            className="inline-flex items-center gap-1 rounded-lg bg-[var(--color-primary)] px-2.5 py-1 text-[11px] font-semibold text-[var(--color-on-primary-fixed)] transition-opacity hover:opacity-95 disabled:opacity-55"
+            title="导出 1960×1200 标准商业分层 PSD"
+          >
+            {exportingKind === 'psd' ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <Layers className="h-3 w-3" />
+            )}
+            导出 PSD
+          </button>
+
+          <button
+            type="button"
+            disabled={exportingKind !== null}
+            onClick={() => void handleExport('zip')}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-on-surface)] transition-colors hover:border-[var(--color-primary)] disabled:opacity-55"
+            title="导出全量切图 ZIP 与 manifest"
+          >
+            {exportingKind === 'zip' ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <FileArchive className="h-3 w-3" />
+            )}
+            导出 ZIP
+          </button>
+
+          <button
+            type="button"
             onClick={resetWorkspace}
             className="inline-flex items-center gap-1 rounded-lg border border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)] px-2 py-1 text-[11px] text-[var(--color-on-surface)]/70 hover:bg-[var(--color-surface-container-high)] hover:text-[var(--color-on-surface)]"
             title="重置工程默认清单"
@@ -473,7 +770,11 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
                         </button>
 
                         <div className="flex shrink-0 items-center gap-1">
-                          {item.approved ? (
+                          {item.status === 'generating' ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--color-primary)]" />
+                          ) : item.status === 'error' ? (
+                            <AlertCircle className="h-3.5 w-3.5 text-red-400" />
+                          ) : item.approved ? (
                             <CheckCircle2 className="h-3.5 w-3.5 text-[var(--color-primary)]" />
                           ) : null}
                           <button
@@ -513,6 +814,17 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
           onUploadStyleAnchor={handleUploadStyleAnchor}
           onUploadReferenceImage={handleUploadReferenceImage}
           uploadingTarget={uploadingTarget}
+          resolution={nb3Resolution}
+          onChangeResolution={setNb3Resolution}
+          thinkingLevel={nb3ThinkingLevel}
+          onChangeThinkingLevel={setNb3ThinkingLevel}
+          onGenerate={handleGenerateSelected}
+          onCancelGenerate={handleCancelSelected}
+          onDeriveGold={handleDeriveGold}
+          onConvertFsMood={handleConvertFsMood}
+          onCutout={() => void handlePostTool('cutout')}
+          onUpscale={() => void handlePostTool('upscale')}
+          baseBgHasImage={baseBgHasImage}
         />
       </div>
     </div>

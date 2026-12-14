@@ -1,19 +1,29 @@
 import React, { memo, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
+  AlertCircle,
   Anchor,
   CheckCircle2,
+  Coins,
   Eye,
   EyeOff,
+  Flame,
   History,
   ImagePlus,
   Loader2,
   Lock,
   LockOpen,
+  Scissors,
   Sparkles,
   Trash2,
   Upload,
+  Wand2,
+  X,
 } from 'lucide-react';
+import type {
+  SlotsNb3Resolution,
+  SlotsNb3ThinkingLevel,
+} from '../../lib/slots/slotsNb3Client';
 import {
   SLOTS_NB3_ASPECT_RATIOS,
   isSupportedSlotsImageFile,
@@ -33,11 +43,33 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
   onUploadStyleAnchor,
   onUploadReferenceImage,
   uploadingTarget,
+  resolution,
+  onChangeResolution,
+  thinkingLevel,
+  onChangeThinkingLevel,
+  onGenerate,
+  onCancelGenerate,
+  onDeriveGold,
+  onConvertFsMood,
+  onCutout,
+  onUpscale,
+  baseBgHasImage,
 }: {
   onUploadAssetImage: (file: File) => void | Promise<void>;
   onUploadStyleAnchor: (file: File) => void | Promise<void>;
   onUploadReferenceImage: (file: File) => void | Promise<void>;
   uploadingTarget: 'asset' | 'style' | 'ref' | null;
+  resolution: SlotsNb3Resolution;
+  onChangeResolution: (res: SlotsNb3Resolution) => void;
+  thinkingLevel: SlotsNb3ThinkingLevel;
+  onChangeThinkingLevel: (level: SlotsNb3ThinkingLevel) => void;
+  onGenerate: () => void;
+  onCancelGenerate: () => void;
+  onDeriveGold: () => void;
+  onConvertFsMood: () => void;
+  onCutout: () => void;
+  onUpscale: () => void;
+  baseBgHasImage: boolean;
 }) {
   const styleAnchorUrl = useSlotsStore((s) => s.styleAnchorUrl);
   const styleAnchorLocked = useSlotsStore((s) => s.styleAnchorLocked);
@@ -84,6 +116,20 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
     }
     return resolveSlotsAssetImage(selectedAsset, null);
   }, [selectedAsset, activeVariant]);
+
+  const isGenerating = selectedAsset?.status === 'generating';
+  const hasMainSymbolImage = Boolean(
+    selectedAsset && (selectedAsset.variants[0]?.imageUrl || selectedAsset.imageUrl),
+  );
+  const canDeriveGold = Boolean(
+    selectedAsset?.category === 'symbol' && hasMainSymbolImage && !isGenerating,
+  );
+  const canConvertFsMood = Boolean(
+    selectedAsset &&
+      !isGenerating &&
+      ((selectedAsset.id === 'bg_fs' && baseBgHasImage) || Boolean(activeImageUrl)),
+  );
+  const canPostProcess = Boolean(activeImageUrl && !isGenerating);
 
   const handleZoneDrop = (
     zone: 'style' | 'asset' | 'ref',
@@ -532,14 +578,20 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
               </div>
             </div>
 
-            {/* 6. 提示词与 NB3 生成入口占位 */}
-            <div className="space-y-2">
-              <label
-                htmlFor="slots-inspector-prompt"
-                className="block text-[11px] font-semibold text-[var(--color-on-surface)]/75"
-              >
-                {activeVariant ? `提示词 · ${activeVariant.label}` : '生成提示词'}
-              </label>
+            {/* 6. NB3 生图参数、主生成与高频快捷派生区 */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <label
+                  htmlFor="slots-inspector-prompt"
+                  className="block text-[11px] font-semibold text-[var(--color-on-surface)]/75"
+                >
+                  {activeVariant ? `提示词 · ${activeVariant.label}` : '生成提示词'}
+                </label>
+                <span className="text-[10px] text-[var(--color-on-surface)]/50">
+                  Nano Banana 3
+                </span>
+              </div>
+
               <textarea
                 id="slots-inspector-prompt"
                 rows={4}
@@ -553,15 +605,127 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
                 }
                 className="w-full resize-y rounded-xl border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] p-2.5 text-xs leading-relaxed text-[var(--color-on-surface)] outline-none focus:border-[var(--color-primary)]"
               />
-              <button
-                type="button"
-                disabled
-                title="等待 Batch S3 接入 /api/slots/generate"
-                className="flex w-full cursor-not-allowed items-center justify-center gap-1.5 rounded-xl border border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-high)]/60 px-3 py-2 text-xs font-medium text-[var(--color-on-surface)]/55"
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                等待 Batch S3 接入 NB3 生成
-              </button>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-[10px] text-[var(--color-on-surface)]/60">
+                    输出分辨率
+                  </label>
+                  <select
+                    value={resolution}
+                    disabled={isGenerating}
+                    onChange={(e) => onChangeResolution(e.target.value as SlotsNb3Resolution)}
+                    className="w-full rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2 py-1 text-xs outline-none focus:border-[var(--color-primary)] disabled:opacity-50"
+                  >
+                    <option value="1K">1K（快速预览）</option>
+                    <option value="2K">2K（商用标准）</option>
+                    <option value="4K">4K（超清母版）</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] text-[var(--color-on-surface)]/60">
+                    思考深度
+                  </label>
+                  <select
+                    value={thinkingLevel}
+                    disabled={isGenerating}
+                    onChange={(e) => onChangeThinkingLevel(e.target.value as SlotsNb3ThinkingLevel)}
+                    className="w-full rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2 py-1 text-xs outline-none focus:border-[var(--color-primary)] disabled:opacity-50"
+                  >
+                    <option value="minimal">极速（minimal）</option>
+                    <option value="medium">均衡（medium）</option>
+                    <option value="high">高精细（high）</option>
+                  </select>
+                </div>
+              </div>
+
+              {selectedAsset.status === 'error' && selectedAsset.error ? (
+                <div className="flex items-start gap-1.5 rounded-xl border border-red-500/40 bg-red-500/10 px-2.5 py-2 text-[11px] text-red-400">
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span className="break-words">{selectedAsset.error}</span>
+                </div>
+              ) : null}
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isGenerating}
+                  onClick={onGenerate}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--color-primary)] px-3 py-2 text-xs font-semibold text-[var(--color-on-primary-fixed)] transition-opacity hover:opacity-95 disabled:cursor-wait disabled:opacity-75"
+                >
+                  {isGenerating ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      NB3 正在生成 / 处理中…
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3.5 w-3.5" />
+                      NB3 生成当前槽位
+                    </>
+                  )}
+                </button>
+                {isGenerating ? (
+                  <button
+                    type="button"
+                    onClick={onCancelGenerate}
+                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2.5 py-2 text-xs font-medium text-[var(--color-on-surface)]/80 hover:border-red-400/60 hover:text-red-400"
+                    title="取消当前生成"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    取消
+                  </button>
+                ) : null}
+              </div>
+
+              {/* Slots 高频快捷指令芯片 */}
+              <div className="space-y-1.5 pt-1">
+                <div className="text-[10px] font-semibold text-[var(--color-on-surface)]/60">
+                  Slots 高频快捷派生与后处理
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!canDeriveGold}
+                    onClick={onDeriveGold}
+                    title={canDeriveGold ? '基于主图派生 _gold 金卡变体' : '需先选中含主图的棋盘符号'}
+                    className="inline-flex items-center justify-center gap-1 rounded-xl border border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-lowest)] px-2 py-1.5 text-[11px] font-medium text-[var(--color-on-surface)]/85 transition-colors hover:border-[var(--color-tertiary)] hover:text-[var(--color-tertiary)] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Coins className="h-3 w-3" />
+                    派生 _gold 金卡
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canConvertFsMood}
+                    onClick={onConvertFsMood}
+                    title={canConvertFsMood ? '转为 Free Spin 狂暴/高潮氛围' : '需有底图或 Base 主背景图'}
+                    className="inline-flex items-center justify-center gap-1 rounded-xl border border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-lowest)] px-2 py-1.5 text-[11px] font-medium text-[var(--color-on-surface)]/85 transition-colors hover:border-[var(--color-primary)] hover:text-[var(--color-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Flame className="h-3 w-3" />
+                    转 FS 狂暴氛围
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canPostProcess}
+                    onClick={onCutout}
+                    title={canPostProcess ? '调用 NB3 一键精确去除背景' : '当前槽位暂无图片'}
+                    className="inline-flex items-center justify-center gap-1 rounded-xl border border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-lowest)] px-2 py-1.5 text-[11px] font-medium text-[var(--color-on-surface)]/85 transition-colors hover:border-[var(--color-secondary)] hover:text-[var(--color-secondary)] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Scissors className="h-3 w-3" />
+                    一键去底抠图
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canPostProcess}
+                    onClick={onUpscale}
+                    title={canPostProcess ? '调用 NB3 2K 高清超分精修' : '当前槽位暂无图片'}
+                    className="inline-flex items-center justify-center gap-1 rounded-xl border border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-lowest)] px-2 py-1.5 text-[11px] font-medium text-[var(--color-on-surface)]/85 transition-colors hover:border-[var(--color-primary)] hover:text-[var(--color-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Wand2 className="h-3 w-3" />
+                    2K 超分精修
+                  </button>
+                </div>
+              </div>
             </div>
 
             {/* 7. 历史版本回溯条 */}
