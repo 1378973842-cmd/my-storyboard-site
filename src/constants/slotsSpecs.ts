@@ -16,6 +16,25 @@ export const SLOTS_CANVAS_SPEC = {
   cell: { width: 173, height: 157 },
 } as const;
 
+export const SLOTS_DEFAULT_HUD_PATHS = {
+  topBarUrl: '/slots-hud/top-bar.png',
+  bottomBarUrl: '/slots-hud/bottom-bar.png',
+} as const;
+
+export const SLOTS_IPHONE_CROP_BANDS = {
+  top: { x: 0, y: 0, width: 1960, height: 149 },
+  bottom: { x: 0, y: 1050, width: 1960, height: 150 },
+} as const;
+
+export const SLOTS_CATEGORY_BASE_ZINDEX: Record<SlotsAssetCategory, number> = {
+  bg: 100,
+  frame: 200,
+  header: 300,
+  side_widget: 400,
+  symbol: 500,
+  popup_wheel: 600,
+};
+
 export const SLOTS_VIEW_MODE_LABELS: Record<SlotsViewMode, string> = {
   base: 'Base 主游戏',
   free_spin: 'Free Spin',
@@ -120,9 +139,29 @@ function makeCellBounds(col: number, row: number, label: string): SlotsRect {
   };
 }
 
-/** 创建 6 大分类标准 Slots 机台资产清单（NB3 14 档比例严格对齐） */
+/** 根据所选转轮布局预设自动推算第 index 个 1×1 符号的标准坐标与宽高 */
+export function computeSymbolGridBounds(preset: SlotsLayoutPreset, index: number): SlotsRect {
+  const reelRect =
+    preset === 'wheel_standard'
+      ? SLOTS_LAYOUT_GUIDES.center_5x3[0]
+      : SLOTS_LAYOUT_GUIDES[preset]?.[0] || SLOTS_LAYOUT_GUIDES.left_5x3_with_side[0];
+  const cols = 5;
+  const rows = preset === 'fs_6x5_expanded' ? 6 : 3;
+  const safeIdx = Math.max(0, Math.floor(index));
+  const col = safeIdx % cols;
+  const row = Math.floor(safeIdx / cols) % rows;
+  const cellW = reelRect.width / cols;
+  const cellH = reelRect.height / rows;
+  const width = Math.max(48, Math.round(cellW * 0.92));
+  const height = Math.max(48, Math.round(cellH * 0.85));
+  const x = Math.round(reelRect.x + col * cellW + (cellW - width) / 2);
+  const y = Math.round(reelRect.y + row * cellH + (cellH - height) / 2);
+  return { x, y, width, height };
+}
+
+/** 创建 6 大分类标准 Slots 机台资产清单（NB3 14 档比例严格对齐，含递增 zIndex） */
 export function createDefaultSlotsAssets(): SlotsAssetNode[] {
-  return [
+  const raw: Array<Omit<SlotsAssetNode, 'zIndex'>> = [
     // 1. 背景
     {
       id: 'bg_base',
@@ -490,4 +529,14 @@ export function createDefaultSlotsAssets(): SlotsAssetNode[] {
       status: 'idle',
     },
   ];
+
+  const counters: Record<SlotsAssetCategory, number> = { ...SLOTS_CATEGORY_BASE_ZINDEX };
+  return raw.map((item) => {
+    const zIndex = counters[item.category];
+    counters[item.category] = zIndex + 1;
+    return {
+      ...item,
+      zIndex,
+    };
+  });
 }

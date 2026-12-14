@@ -170,16 +170,20 @@ export async function runSlotsNb3PostTool(
 }
 
 /**
- * 智能组装 NB3 生成入参：
- * 1) 开启画风锁且存在 styleAnchorUrl → 置于参考图首位 + 注入统一画风约束；
+ * 智能组装 NB3 生成入参（双轨画风锚点版）：
+ * 1) 按资产分类自动择优选择画风锚点：
+ *    - bg / popup_wheel 优先注入「场景氛围锚点」（强调退后空气感、不抢前景转轮），未设时回退图标锚点；
+ *    - symbol / frame / header / side_widget 优先注入「图标/UI 笔触锚点」（强调高饱和、强剪影、清晰材质分层），未设时回退场景锚点；
  * 2) 节点存在 referenceImageUrl → 附带构图/线框参考图 + 对齐构图提示；
  * 3) 选中非首变体且节点主图/首变体有图 → 附带原造型参考图锁定本体辨识度。
  */
 export function composeSlotsGeneratePayload(input: {
   asset: SlotsAssetNode;
   variant?: SlotsAssetVariant | null;
-  styleAnchorUrl?: string;
-  styleAnchorLocked?: boolean;
+  sceneStyleAnchorUrl?: string;
+  sceneStyleAnchorLocked?: boolean;
+  iconStyleAnchorUrl?: string;
+  iconStyleAnchorLocked?: boolean;
   extraReferenceUrl?: string;
   promptOverride?: string;
   extraInstruction?: string;
@@ -187,8 +191,10 @@ export function composeSlotsGeneratePayload(input: {
   const {
     asset,
     variant,
-    styleAnchorUrl = '',
-    styleAnchorLocked = false,
+    sceneStyleAnchorUrl = '',
+    sceneStyleAnchorLocked = false,
+    iconStyleAnchorUrl = '',
+    iconStyleAnchorLocked = false,
     extraReferenceUrl = '',
     promptOverride,
     extraInstruction,
@@ -207,13 +213,34 @@ export function composeSlotsGeneratePayload(input: {
   if (basePrompt) parts.push(basePrompt);
   if (extraInstruction?.trim()) parts.push(extraInstruction.trim());
 
-  const cleanAnchor = String(styleAnchorUrl || '').trim();
-  const useStyleAnchor = Boolean(styleAnchorLocked && cleanAnchor);
-  if (useStyleAnchor) {
-    pushRef(cleanAnchor);
-    parts.push(
-      `严格对齐参考图（全局画风锚点）的商业 Slots 美术风格、厚涂材质笔触、光影质感与色彩体系。`,
-    );
+  const cleanSceneAnchor = sceneStyleAnchorLocked ? String(sceneStyleAnchorUrl || '').trim() : '';
+  const cleanIconAnchor = iconStyleAnchorLocked ? String(iconStyleAnchorUrl || '').trim() : '';
+  const isSceneTrack = asset.category === 'bg' || asset.category === 'popup_wheel';
+
+  if (isSceneTrack) {
+    if (cleanSceneAnchor) {
+      pushRef(cleanSceneAnchor);
+      parts.push(
+        '严格对齐参考图（场景氛围锚点）的商业 Slots 世界观、色调情绪与光影透视；中景保持适度退后与空气感层次，留足清晰视觉落脚点且不与前景转轮框抢夺注意力。',
+      );
+    } else if (cleanIconAnchor) {
+      pushRef(cleanIconAnchor);
+      parts.push(
+        '参考所附美术风格锚点的色彩体系与光影基调营造统一场景氛围，保持中景克制退后，突出商业 Slots 空间层次感。',
+      );
+    }
+  } else {
+    if (cleanIconAnchor) {
+      pushRef(cleanIconAnchor);
+      parts.push(
+        '严格对齐参考图（图标/UI 笔触锚点）的商业 Slots 厚涂笔触、金属/宝石材质分层、高饱和色彩体系与强外轮廓剪影，确保在 173×157 小格实机下辨识度拉满。',
+      );
+    } else if (cleanSceneAnchor) {
+      pushRef(cleanSceneAnchor);
+      parts.push(
+        '严格对齐参考图（场景画风锚点）的美术风格与配色体系，同时强化主体高饱和质感、强剪影轮廓与清晰材质分层，便于直接叠加于转轮之上。',
+      );
+    }
   }
 
   const cleanRef = String(asset.referenceImageUrl || '').trim();

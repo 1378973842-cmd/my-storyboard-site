@@ -45,6 +45,24 @@ export type SlotsAssetHistoryItem = {
 
 export type SlotsAssetStatus = 'idle' | 'generating' | 'error';
 
+export type SlotsGuideLine = {
+  id: string;
+  axis: 'x' | 'y';
+  pos: number;
+};
+
+export type SlotsHudAssets = {
+  topBarUrl: string;
+  bottomBarUrl: string;
+  showRealHud: boolean;
+  hudOpacity: number;
+};
+
+export type SlotsExportOptions = {
+  includeBgBleed: boolean;
+  includeHudGroups: boolean;
+};
+
 export type SlotsAssetNode = {
   id: string;
   category: SlotsAssetCategory;
@@ -63,4 +81,6 @@ export type SlotsAssetNode = {
   approved: boolean;
   status: SlotsAssetStatus;
   error?: string;
+  zIndex: number;
+  isCustom?: boolean;
 };

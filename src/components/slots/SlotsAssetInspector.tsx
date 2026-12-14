@@ -1,10 +1,13 @@
-import React, { memo, useMemo, useRef, useState } from 'react';
+import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   AlertCircle,
   Anchor,
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   Coins,
+  Copy,
   Eye,
   EyeOff,
   Flame,
@@ -38,9 +41,150 @@ const CHECKERBOARD_STYLE: React.CSSProperties = {
   backgroundPosition: '0 0, 8px 8px',
 };
 
+type AnchorSlotCardProps = {
+  title: string;
+  subtitle: string;
+  imageUrl: string;
+  locked: boolean;
+  uploading: boolean;
+  dragActive: boolean;
+  onDragEnterZone: () => void;
+  onDragLeaveZone: () => void;
+  onDropFile: (file: File) => void | Promise<void>;
+  onUploadFile: (file: File) => void | Promise<void>;
+  onToggleLock: () => void;
+  onClear: () => void;
+};
+
+const AnchorSlotCard = memo(function AnchorSlotCard({
+  title,
+  subtitle,
+  imageUrl,
+  locked,
+  uploading,
+  dragActive,
+  onDragEnterZone,
+  onDragLeaveZone,
+  onDropFile,
+  onUploadFile,
+  onToggleLock,
+  onClear,
+}: AnchorSlotCardProps) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  return (
+    <div
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+          onDragEnterZone();
+        }
+      }}
+      onDragLeave={onDragLeaveZone}
+      onDrop={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onDragLeaveZone();
+        const file = Array.from(e.dataTransfer?.files || []).find((f) =>
+          isSupportedSlotsImageFile(f),
+        );
+        if (file) void onDropFile(file);
+      }}
+      className={cn(
+        'rounded-xl border p-2.5 transition-colors',
+        dragActive
+          ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/10'
+          : 'border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)]',
+      )}
+    >
+      <div className="mb-1.5 flex items-center justify-between gap-1">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1 text-[11px] font-semibold text-[var(--color-on-surface)]/85">
+            <Anchor className="h-3 w-3 shrink-0 text-[var(--color-tertiary)]" />
+            <span className="truncate">{title}</span>
+          </div>
+          <div className="truncate text-[9px] text-[var(--color-on-surface)]/50">{subtitle}</div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={onToggleLock}
+            className={cn(
+              'inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors',
+              locked
+                ? 'bg-[var(--color-tertiary)]/18 text-[var(--color-tertiary)]'
+                : 'bg-[var(--color-surface-container-high)] text-[var(--color-on-surface)]/60',
+            )}
+          >
+            {locked ? <Lock className="h-2.5 w-2.5" /> : <LockOpen className="h-2.5 w-2.5" />}
+            {locked ? '锁定' : '未锁'}
+          </button>
+          {imageUrl ? (
+            <button
+              type="button"
+              onClick={onClear}
+              className="rounded p-1 text-[var(--color-on-surface)]/50 hover:bg-red-500/15 hover:text-red-400"
+              title="清除锚点"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      <input
+        ref={inputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void onUploadFile(f);
+          e.target.value = '';
+        }}
+      />
+
+      {imageUrl ? (
+        <div className="flex items-center gap-2">
+          <div
+            style={CHECKERBOARD_STYLE}
+            className="h-10 w-12 shrink-0 overflow-hidden rounded-lg border border-[var(--color-outline-variant)]/40"
+          >
+            <img src={imageUrl} alt={title} className="h-full w-full object-cover" />
+          </div>
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => inputRef.current?.click()}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-low)] px-2 py-1 text-[10px] font-medium hover:border-[var(--color-primary)]"
+          >
+            {uploading ? <Loader2 className="h-3 w-3 animate-spin" /> : <Upload className="h-3 w-3" />}
+            替换
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          disabled={uploading}
+          onClick={() => inputRef.current?.click()}
+          className="flex w-full items-center justify-center gap-1 rounded-lg border border-dashed border-[var(--color-outline-variant)]/55 py-1.5 text-[10px] text-[var(--color-on-surface)]/60 hover:border-[var(--color-primary)] hover:text-[var(--color-on-surface)]"
+        >
+          {uploading ? (
+            <Loader2 className="h-3 w-3 animate-spin text-[var(--color-primary)]" />
+          ) : (
+            <ImagePlus className="h-3 w-3" />
+          )}
+          上传 / 拖入锚点图
+        </button>
+      )}
+    </div>
+  );
+});
+
 export const SlotsAssetInspector = memo(function SlotsAssetInspector({
   onUploadAssetImage,
-  onUploadStyleAnchor,
+  onUploadSceneAnchor,
+  onUploadIconAnchor,
   onUploadReferenceImage,
   uploadingTarget,
   resolution,
@@ -56,9 +200,10 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
   baseBgHasImage,
 }: {
   onUploadAssetImage: (file: File) => void | Promise<void>;
-  onUploadStyleAnchor: (file: File) => void | Promise<void>;
+  onUploadSceneAnchor: (file: File) => void | Promise<void>;
+  onUploadIconAnchor: (file: File) => void | Promise<void>;
   onUploadReferenceImage: (file: File) => void | Promise<void>;
-  uploadingTarget: 'asset' | 'style' | 'ref' | null;
+  uploadingTarget: 'asset' | 'scene_style' | 'icon_style' | 'ref' | null;
   resolution: SlotsNb3Resolution;
   onChangeResolution: (res: SlotsNb3Resolution) => void;
   thinkingLevel: SlotsNb3ThinkingLevel;
@@ -71,14 +216,18 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
   onUpscale: () => void;
   baseBgHasImage: boolean;
 }) {
-  const styleAnchorUrl = useSlotsStore((s) => s.styleAnchorUrl);
-  const styleAnchorLocked = useSlotsStore((s) => s.styleAnchorLocked);
+  const sceneStyleAnchorUrl = useSlotsStore((s) => s.sceneStyleAnchorUrl);
+  const sceneStyleAnchorLocked = useSlotsStore((s) => s.sceneStyleAnchorLocked);
+  const iconStyleAnchorUrl = useSlotsStore((s) => s.iconStyleAnchorUrl);
+  const iconStyleAnchorLocked = useSlotsStore((s) => s.iconStyleAnchorLocked);
   const assets = useSlotsStore((s) => s.assets);
   const selectedAssetId = useSlotsStore((s) => s.selectedAssetId);
   const selectedVariantId = useSlotsStore((s) => s.selectedVariantId);
 
-  const setStyleAnchor = useSlotsStore((s) => s.setStyleAnchor);
-  const toggleStyleAnchorLock = useSlotsStore((s) => s.toggleStyleAnchorLock);
+  const setSceneStyleAnchor = useSlotsStore((s) => s.setSceneStyleAnchor);
+  const toggleSceneStyleAnchorLock = useSlotsStore((s) => s.toggleSceneStyleAnchorLock);
+  const setIconStyleAnchor = useSlotsStore((s) => s.setIconStyleAnchor);
+  const toggleIconStyleAnchorLock = useSlotsStore((s) => s.toggleIconStyleAnchorLock);
   const selectAsset = useSlotsStore((s) => s.selectAsset);
   const toggleAssetVisible = useSlotsStore((s) => s.toggleAssetVisible);
   const toggleAssetApproved = useSlotsStore((s) => s.toggleAssetApproved);
@@ -89,17 +238,27 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
   const setAssetReferenceImage = useSlotsStore((s) => s.setAssetReferenceImage);
   const clearAssetImage = useSlotsStore((s) => s.clearAssetImage);
   const restoreHistoryItem = useSlotsStore((s) => s.restoreHistoryItem);
+  const renameAsset = useSlotsStore((s) => s.renameAsset);
+  const moveAssetOrder = useSlotsStore((s) => s.moveAssetOrder);
+  const duplicateAsset = useSlotsStore((s) => s.duplicateAsset);
+  const deleteAsset = useSlotsStore((s) => s.deleteAsset);
 
   const assetInputRef = useRef<HTMLInputElement | null>(null);
-  const styleInputRef = useRef<HTMLInputElement | null>(null);
   const refInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [dragZone, setDragZone] = useState<'style' | 'asset' | 'ref' | null>(null);
+  const [dragZone, setDragZone] = useState<
+    'scene_style' | 'icon_style' | 'asset' | 'ref' | null
+  >(null);
+  const [nameDraft, setNameDraft] = useState('');
 
   const selectedAsset = useMemo(
     () => assets.find((a) => a.id === selectedAssetId) || assets[0] || null,
     [assets, selectedAssetId],
   );
+
+  useEffect(() => {
+    setNameDraft(selectedAsset?.name || '');
+  }, [selectedAsset?.id, selectedAsset?.name]);
 
   const activeVariant = useMemo(() => {
     if (!selectedAsset || !selectedAsset.variants.length) return null;
@@ -111,13 +270,15 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
     if (!selectedAsset) return undefined;
     if (activeVariant) {
       if (activeVariant.imageUrl) return activeVariant.imageUrl;
-      // 仅第一变体回退到 asset.imageUrl，避免其他未生成变体误用第一变体图
       return activeVariant.id === selectedAsset.variants[0]?.id ? selectedAsset.imageUrl : undefined;
     }
     return resolveSlotsAssetImage(selectedAsset, null);
   }, [selectedAsset, activeVariant]);
 
   const isGenerating = selectedAsset?.status === 'generating';
+  const isSceneCategory = Boolean(
+    selectedAsset && (selectedAsset.category === 'bg' || selectedAsset.category === 'popup_wheel'),
+  );
   const hasMainSymbolImage = Boolean(
     selectedAsset && (selectedAsset.variants[0]?.imageUrl || selectedAsset.imageUrl),
   );
@@ -131,8 +292,20 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
   );
   const canPostProcess = Boolean(activeImageUrl && !isGenerating);
 
+  const commitRename = () => {
+    if (!selectedAsset) return;
+    const trimmed = nameDraft.trim();
+    if (!trimmed) {
+      setNameDraft(selectedAsset.name);
+      return;
+    }
+    if (trimmed !== selectedAsset.name) {
+      renameAsset(selectedAsset.id, trimmed);
+    }
+  };
+
   const handleZoneDrop = (
-    zone: 'style' | 'asset' | 'ref',
+    zone: 'asset' | 'ref',
     e: React.DragEvent,
     handler: (file: File) => void | Promise<void>,
   ) => {
@@ -144,7 +317,7 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
   };
 
   return (
-    <aside className="flex w-[328px] shrink-0 flex-col border-l border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-low)]">
+    <aside className="flex w-[336px] shrink-0 flex-col border-l border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-low)]">
       <div className="flex items-center justify-between border-b border-[var(--color-outline-variant)]/30 px-4 py-2.5">
         <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--color-on-surface)]">
           <Sparkles className="h-3.5 w-3.5 text-[var(--color-primary)]" />
@@ -158,105 +331,37 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
       </div>
 
       <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
-        {/* 1. 全局画风锚点卡 */}
-        <section
-          onDragOver={(e) => {
-            if (e.dataTransfer?.types?.includes('Files')) {
-              e.preventDefault();
-              setDragZone('style');
-            }
-          }}
-          onDragLeave={() => setDragZone(null)}
-          onDrop={(e) => handleZoneDrop('style', e, onUploadStyleAnchor)}
-          className={cn(
-            'rounded-2xl border p-3 transition-colors',
-            dragZone === 'style'
-              ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/10'
-              : 'border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)]',
-          )}
-        >
-          <div className="mb-2 flex items-center justify-between">
-            <span className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--color-on-surface)]/85">
-              <Anchor className="h-3.5 w-3.5 text-[var(--color-tertiary)]" />
-              全局画风锚点
-            </span>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={toggleStyleAnchorLock}
-                className={cn(
-                  'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors',
-                  styleAnchorLocked
-                    ? 'bg-[var(--color-tertiary)]/18 text-[var(--color-tertiary)]'
-                    : 'bg-[var(--color-surface-container-high)] text-[var(--color-on-surface)]/60',
-                )}
-              >
-                {styleAnchorLocked ? <Lock className="h-2.5 w-2.5" /> : <LockOpen className="h-2.5 w-2.5" />}
-                {styleAnchorLocked ? '已锁定' : '未锁定'}
-              </button>
-              {styleAnchorUrl ? (
-                <button
-                  type="button"
-                  onClick={() => setStyleAnchor('')}
-                  className="rounded p-1 text-[var(--color-on-surface)]/50 hover:bg-red-500/15 hover:text-red-400"
-                  title="清除画风锚点"
-                >
-                  <Trash2 className="h-3 w-3" />
-                </button>
-              ) : null}
-            </div>
-          </div>
-
-          <input
-            ref={styleInputRef}
-            type="file"
-            accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) void onUploadStyleAnchor(f);
-              e.target.value = '';
-            }}
+        {/* 1. 双轨画风锚点卡 */}
+        <section className="space-y-2">
+          <AnchorSlotCard
+            title="场景氛围锚点"
+            subtitle="作用于 背景 / 转盘弹窗（中景空气感）"
+            imageUrl={sceneStyleAnchorUrl}
+            locked={sceneStyleAnchorLocked}
+            uploading={uploadingTarget === 'scene_style'}
+            dragActive={dragZone === 'scene_style'}
+            onDragEnterZone={() => setDragZone('scene_style')}
+            onDragLeaveZone={() => setDragZone(null)}
+            onDropFile={onUploadSceneAnchor}
+            onUploadFile={onUploadSceneAnchor}
+            onToggleLock={toggleSceneStyleAnchorLock}
+            onClear={() => setSceneStyleAnchor('')}
           />
 
-          {styleAnchorUrl ? (
-            <div className="flex items-center gap-2.5">
-              <div
-                style={CHECKERBOARD_STYLE}
-                className="h-12 w-16 shrink-0 overflow-hidden rounded-lg border border-[var(--color-outline-variant)]/40"
-              >
-                <img src={styleAnchorUrl} alt="Style Anchor" className="h-full w-full object-cover" />
-              </div>
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="truncate text-[10px] text-[var(--color-on-surface)]/65">
-                  全套符号/背景自动对齐此主视觉
-                </div>
-                <button
-                  type="button"
-                  disabled={uploadingTarget === 'style'}
-                  onClick={() => styleInputRef.current?.click()}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-low)] px-2 py-1 text-[10px] font-medium hover:border-[var(--color-primary)]"
-                >
-                  {uploadingTarget === 'style' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Upload className="h-3 w-3" />}
-                  替换锚点图
-                </button>
-              </div>
-            </div>
-          ) : (
-            <button
-              type="button"
-              disabled={uploadingTarget === 'style'}
-              onClick={() => styleInputRef.current?.click()}
-              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--color-outline-variant)]/60 py-2.5 text-[11px] text-[var(--color-on-surface)]/65 hover:border-[var(--color-primary)] hover:text-[var(--color-on-surface)]"
-            >
-              {uploadingTarget === 'style' ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--color-primary)]" />
-              ) : (
-                <ImagePlus className="h-3.5 w-3.5" />
-              )}
-              点击或拖入定调主图（Base 主背景 / 主角图）
-            </button>
-          )}
+          <AnchorSlotCard
+            title="图标 / UI 笔触锚点"
+            subtitle="作用于 符号 / 转轮框 / 顶冠 / 挂件"
+            imageUrl={iconStyleAnchorUrl}
+            locked={iconStyleAnchorLocked}
+            uploading={uploadingTarget === 'icon_style'}
+            dragActive={dragZone === 'icon_style'}
+            onDragEnterZone={() => setDragZone('icon_style')}
+            onDragLeaveZone={() => setDragZone(null)}
+            onDropFile={onUploadIconAnchor}
+            onUploadFile={onUploadIconAnchor}
+            onToggleLock={toggleIconStyleAnchorLock}
+            onClear={() => setIconStyleAnchor('')}
+          />
         </section>
 
         {selectedAsset ? (
@@ -266,43 +371,105 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
             animate={{ opacity: 1, y: 0 }}
             className="space-y-4"
           >
-            {/* 标题与快捷状态 */}
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <div className="truncate text-sm font-semibold text-[var(--color-on-surface)]">
-                  {selectedAsset.name}
+            {/* 标题编辑、图层叠序与复制/删除 */}
+            <div className="space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <input
+                    type="text"
+                    aria-label="当前槽位名称"
+                    value={nameDraft}
+                    onChange={(e) => setNameDraft(e.target.value)}
+                    onBlur={commitRename}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      } else if (e.key === 'Escape') {
+                        setNameDraft(selectedAsset.name);
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    className="w-full rounded-lg border border-transparent bg-transparent px-1 py-0.5 text-sm font-semibold text-[var(--color-on-surface)] outline-none hover:border-[var(--color-outline-variant)]/45 focus:border-[var(--color-primary)] focus:bg-[var(--color-surface-container-lowest)]"
+                  />
+                  <div className="mt-0.5 flex items-center gap-1.5 px-1 text-[10px] text-[var(--color-on-surface)]/55">
+                    <span className="truncate">{selectedAsset.id}</span>
+                    <span>·</span>
+                    <span>{selectedAsset.aspectRatio}</span>
+                    <span>·</span>
+                    <span className="font-mono text-[var(--color-primary)]">
+                      Z:{selectedAsset.zIndex}
+                    </span>
+                  </div>
                 </div>
-                <div className="mt-0.5 text-[11px] text-[var(--color-on-surface)]/60">
-                  {selectedAsset.id} · {selectedAsset.aspectRatio}
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => toggleAssetVisible(selectedAsset.id)}
+                    className={cn(
+                      'rounded-lg border p-1.5 transition-colors',
+                      selectedAsset.visible
+                        ? 'border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]'
+                        : 'border-[var(--color-outline-variant)]/30 bg-[var(--color-surface-container-high)] text-[var(--color-on-surface)]/45',
+                    )}
+                    title={selectedAsset.visible ? '舞台中已显示' : '舞台中已隐藏'}
+                  >
+                    {selectedAsset.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => toggleAssetApproved(selectedAsset.id)}
+                    className={cn(
+                      'inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors',
+                      selectedAsset.approved
+                        ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/15 text-[var(--color-primary)]'
+                        : 'border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]/75',
+                    )}
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    {selectedAsset.approved ? '已通过' : '审核'}
+                  </button>
                 </div>
               </div>
-              <div className="flex shrink-0 items-center gap-1">
+
+              {/* 图层顺序 + 复制 + 删除自定义槽位 */}
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => toggleAssetVisible(selectedAsset.id)}
-                  className={cn(
-                    'rounded-lg border p-1.5 transition-colors',
-                    selectedAsset.visible
-                      ? 'border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]'
-                      : 'border-[var(--color-outline-variant)]/30 bg-[var(--color-surface-container-high)] text-[var(--color-on-surface)]/45',
-                  )}
-                  title={selectedAsset.visible ? '舞台中已显示' : '舞台中已隐藏'}
+                  onClick={() => moveAssetOrder(selectedAsset.id, 'up')}
+                  className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-lowest)] px-2 py-1 text-[10px] font-medium text-[var(--color-on-surface)]/80 hover:border-[var(--color-primary)]"
+                  title="在当前视图图层叠序中上移一层"
                 >
-                  {selectedAsset.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                  <ArrowUp className="h-3 w-3" />
+                  上移一层
                 </button>
                 <button
                   type="button"
-                  onClick={() => toggleAssetApproved(selectedAsset.id)}
-                  className={cn(
-                    'inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors',
-                    selectedAsset.approved
-                      ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/15 text-[var(--color-primary)]'
-                      : 'border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]/75',
-                  )}
+                  onClick={() => moveAssetOrder(selectedAsset.id, 'down')}
+                  className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-lowest)] px-2 py-1 text-[10px] font-medium text-[var(--color-on-surface)]/80 hover:border-[var(--color-primary)]"
+                  title="在当前视图图层叠序中下移一层"
                 >
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  {selectedAsset.approved ? '已通过' : '审核'}
+                  <ArrowDown className="h-3 w-3" />
+                  下移一层
                 </button>
+                <button
+                  type="button"
+                  onClick={() => duplicateAsset(selectedAsset.id)}
+                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-lowest)] px-2 py-1 text-[10px] font-medium text-[var(--color-on-surface)]/80 hover:border-[var(--color-primary)]"
+                  title="复制当前槽位为新自定义节点"
+                >
+                  <Copy className="h-3 w-3" />
+                  复制
+                </button>
+                {selectedAsset.isCustom ? (
+                  <button
+                    type="button"
+                    onClick={() => deleteAsset(selectedAsset.id)}
+                    className="inline-flex items-center justify-center rounded-lg border border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-lowest)] px-2 py-1 text-[10px] font-medium text-red-400 hover:border-red-400/60 hover:bg-red-500/10"
+                    title="删除此自定义槽位"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                ) : null}
               </div>
             </div>
 
@@ -379,11 +546,18 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
                 <button
                   type="button"
                   disabled={!activeImageUrl}
-                  onClick={() => activeImageUrl && setStyleAnchor(activeImageUrl)}
-                  className="inline-flex items-center justify-center gap-1 rounded-xl border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2 py-1.5 text-[11px] font-medium hover:border-[var(--color-tertiary)] disabled:opacity-40"
+                  onClick={() => {
+                    if (!activeImageUrl) return;
+                    if (isSceneCategory) {
+                      setSceneStyleAnchor(activeImageUrl);
+                    } else {
+                      setIconStyleAnchor(activeImageUrl);
+                    }
+                  }}
+                  className="inline-flex items-center justify-center gap-1 rounded-xl border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2 py-1.5 text-[10px] font-medium hover:border-[var(--color-tertiary)] disabled:opacity-40"
                 >
-                  <Anchor className="h-3 w-3" />
-                  设为锚点
+                  <Anchor className="h-3 w-3 shrink-0" />
+                  {isSceneCategory ? '设为场景锚点' : '设为图标锚点'}
                 </button>
                 <button
                   type="button"

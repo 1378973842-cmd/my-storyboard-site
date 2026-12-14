@@ -1,5 +1,9 @@
 import type { Layer } from 'ag-psd';
-import { SLOTS_CANVAS_SPEC } from '../../constants/slotsSpecs';
+import {
+  SLOTS_CANVAS_SPEC,
+  SLOTS_DEFAULT_HUD_PATHS,
+  SLOTS_HUD_MASKS,
+} from '../../constants/slotsSpecs';
 import type { SlotsAssetNode } from '../../types/slots';
 
 const STANDARD_PSD_FOLDER_ORDER = [
@@ -63,7 +67,7 @@ function renderAssetToImageData(
   img: HTMLImageElement,
   targetW: number,
   targetH: number,
-  mode: 'cover' | 'contain',
+  mode: 'cover' | 'contain' | 'fill',
 ): ImageData {
   const w = Math.max(1, Math.round(targetW));
   const h = Math.max(1, Math.round(targetH));
@@ -77,6 +81,11 @@ function renderAssetToImageData(
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
+  if (mode === 'fill') {
+    ctx.drawImage(img, 0, 0, w, h);
+    return ctx.getImageData(0, 0, w, h);
+  }
+
   const nw = Math.max(1, img.naturalWidth || img.width || w);
   const nh = Math.max(1, img.naturalHeight || img.height || h);
   const scale = mode === 'cover' ? Math.max(w / nw, h / nh) : Math.min(w / nw, h / nh);
@@ -86,6 +95,20 @@ function renderAssetToImageData(
   const dy = (h - dh) / 2;
   ctx.drawImage(img, dx, dy, dw, dh);
   return ctx.getImageData(0, 0, w, h);
+}
+
+async function tryLoadOptionalImage(url?: string): Promise<HTMLImageElement | null> {
+  const clean = String(url || '').trim();
+  if (!clean) return null;
+  try {
+    const res = await fetch(clean, { credentials: 'same-origin' });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    if (!blob.size || !blob.type.startsWith('image/')) return null;
+    return await loadImageFromBlob(blob);
+  } catch {
+    return null;
+  }
 }
 
 type ExportLayerEntry = {
@@ -150,20 +173,33 @@ function guessExt(blob: Blob, url: string): string {
   return match ? match[1].toLowerCase() : 'png';
 }
 
+export type ExportSlotsPsdOptions = {
+  includeBgBleed?: boolean;
+  includeHudGroups?: boolean;
+  hudTopUrl?: string;
+  hudBottomUrl?: string;
+};
+
 /**
  * 浏览器端导出 1960×1200 标准商业分层 PSD：
- * - 按 ['背景', '普通转', 'fs_面板', 'icon', '转盘', '各类弹窗'] 从底到顶建组
- * - 严格按 targetBounds 绘制像素尺寸与整数 left / top 坐标
+ * - 同一文件夹内严格按 asset.zIndex 从底到顶排序
+ * - 支持背景出血区（2300×1360，left: -170, top: -80）
+ * - 支持自动附带 ipad（显式可见）与 iphone（默认隐藏）真实 UI 参考组
  * - 严格使用 ag-psd 的 writePsd（严禁 writePsdBuffer）
  */
 export async function exportSlotsPsd(
   projectTitle: string,
   assets: SlotsAssetNode[],
+  options?: ExportSlotsPsdOptions,
 ): Promise<{ fileName: string; layerCount: number; folderCount: number }> {
-  const entries = collectExportEntries(assets);
+  const sortedAssets = [...assets].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
+  const entries = collectExportEntries(sortedAssets);
   if (entries.length === 0) {
     throw new Error('当前工作区还没有任何已生成或已上传的图片，无法导出 PSD');
   }
+
+  const includeBgBleed = Boolean(options?.includeBgBleed);
+  const includeHudGroups = Boolean(options?.includeHudGroups);
 
   const folderBuckets = new Map<string, Layer[]>();
   for (const name of STANDARD_PSD_FOLDER_ORDER) {
@@ -174,8 +210,17 @@ export async function exportSlotsPsd(
     const { asset } = entry;
     const blob = await fetchImageBlob(entry.imageUrl);
     const img = await loadImageFromBlob(blob);
-    const targetW = Math.max(1, Math.round(asset.targetBounds.width));
-    const targetH = Math.max(1, Math.round(asset.targetBounds.height));
+
+    const isBleedBg = includeBgBleed && asset.category === 'bg';
+    const targetW = isBleedBg
+      ? SLOTS_CANVAS_SPEC.bleed.width
+      : Math.max(1, Math.round(asset.targetBounds.width));
+    const targetH = isBleedBg
+      ? SLOTS_CANVAS_SPEC.bleed.height
+      : Math.max(1, Math.round(asset.targetBounds.height));
+    const layerLeft = isBleedBg ? -170 : Math.round(asset.targetBounds.x);
+    const layerTop = isBleedBg ? -80 : Math.round(asset.targetBounds.y);
+
     const imageData = renderAssetToImageData(
       img,
       targetW,
@@ -185,8 +230,8 @@ export async function exportSlotsPsd(
 
     const layer: Layer = {
       name: entry.name.slice(0, 120),
-      left: Math.round(asset.targetBounds.x),
-      top: Math.round(asset.targetBounds.y),
+      left: layerLeft,
+      top: layerTop,
       hidden: entry.hidden,
       imageData: {
         width: imageData.width,
@@ -212,6 +257,70 @@ export async function exportSlotsPsd(
     });
   }
 
+  let extraHudLayerCount = 0;
+  if (includeHudGroups) {
+    const [topImg, bottomImg] = await Promise.all([
+      tryLoadOptionalImage(options?.hudTopUrl || SLOTS_DEFAULT_HUD_PATHS.topBarUrl),
+      tryLoadOptionalImage(options?.hudBottomUrl || SLOTS_DEFAULT_HUD_PATHS.bottomBarUrl),
+    ]);
+
+    if (topImg || bottomImg) {
+      const makeHudLayer = (
+        name: string,
+        img: HTMLImageElement,
+        rect: { x: number; y: number; width: number; height: number },
+        hidden: boolean,
+      ): Layer => {
+        const imageData = renderAssetToImageData(img, rect.width, rect.height, 'fill');
+        return {
+          name,
+          left: Math.round(rect.x),
+          top: Math.round(rect.y),
+          hidden,
+          imageData: {
+            width: imageData.width,
+            height: imageData.height,
+            data: imageData.data,
+          },
+        };
+      };
+
+      const ipadChildren: Layer[] = [];
+      if (bottomImg) {
+        ipadChildren.push(makeHudLayer('下', bottomImg, SLOTS_HUD_MASKS.ipad.bottom, false));
+      }
+      if (topImg) {
+        ipadChildren.push(makeHudLayer('上', topImg, SLOTS_HUD_MASKS.ipad.top, false));
+      }
+      if (ipadChildren.length > 0) {
+        folderLayers.push({
+          name: 'ipad',
+          opened: false,
+          hidden: false,
+          children: ipadChildren,
+        });
+        extraHudLayerCount += ipadChildren.length;
+      }
+
+      const iphoneChildren: Layer[] = [];
+      if (bottomImg) {
+        iphoneChildren.push(makeHudLayer('下', bottomImg, SLOTS_HUD_MASKS.iphone.bottom, true));
+      }
+      if (topImg) {
+        iphoneChildren.push(makeHudLayer('上', topImg, SLOTS_HUD_MASKS.iphone.top, true));
+      }
+      if (iphoneChildren.length > 0) {
+        folderLayers.push({
+          name: 'iphone',
+          opened: false,
+          hidden: true,
+          children: iphoneChildren,
+        });
+        extraHudLayerCount += iphoneChildren.length;
+      }
+    }
+  }
+
   const { writePsd } = await import('ag-psd');
   const arrayBuffer = writePsd({
     width: SLOTS_CANVAS_SPEC.width,
@@ -224,7 +333,7 @@ export async function exportSlotsPsd(
 
   return {
     fileName,
-    layerCount: entries.length,
+    layerCount: entries.length + extraHudLayerCount,
     folderCount: folderLayers.length,
   };
 }

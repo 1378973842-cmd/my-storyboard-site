@@ -3,6 +3,9 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
+  Contrast,
+  Download,
   Eye,
   EyeOff,
   FileArchive,
@@ -11,11 +14,12 @@ import {
   LayoutGrid,
   Layers,
   Loader2,
-  Lock,
-  LockOpen,
   Monitor,
+  MonitorSmartphone,
+  Plus,
   RotateCcw,
   ShieldAlert,
+  Upload,
 } from 'lucide-react';
 import {
   SLOTS_ASSET_CATEGORIES,
@@ -24,6 +28,7 @@ import {
   SLOTS_VIEW_MODE_LABELS,
 } from '../constants/slotsSpecs';
 import { SlotsAssetInspector } from '../components/slots/SlotsAssetInspector';
+import { SlotsHudConfigModal } from '../components/slots/SlotsHudConfigModal';
 import { SlotsStageCanvas } from '../components/slots/SlotsStageCanvas';
 import { exportSlotsPsd, exportSlotsZip } from '../lib/slots/exportSlotsAssets';
 import {
@@ -38,6 +43,7 @@ import { resolveSlotsAssetImage, useSlotsStore } from '../store/useSlotsStore';
 import { cn } from '../lib/utils';
 import type {
   SlotsAssetCategory,
+  SlotsExportOptions,
   SlotsHudMaskKind,
   SlotsLayoutPreset,
   SlotsViewMode,
@@ -80,38 +86,67 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
   shellActive: boolean;
 }) {
   const projectTitle = useSlotsStore((s) => s.projectTitle);
-  const styleAnchorUrl = useSlotsStore((s) => s.styleAnchorUrl);
-  const styleAnchorLocked = useSlotsStore((s) => s.styleAnchorLocked);
+  const sceneStyleAnchorUrl = useSlotsStore((s) => s.sceneStyleAnchorUrl);
+  const sceneStyleAnchorLocked = useSlotsStore((s) => s.sceneStyleAnchorLocked);
+  const iconStyleAnchorUrl = useSlotsStore((s) => s.iconStyleAnchorUrl);
+  const iconStyleAnchorLocked = useSlotsStore((s) => s.iconStyleAnchorLocked);
+  const hudAssets = useSlotsStore((s) => s.hudAssets);
   const viewMode = useSlotsStore((s) => s.viewMode);
   const stageDisplayMode = useSlotsStore((s) => s.stageDisplayMode);
   const layoutPreset = useSlotsStore((s) => s.layoutPreset);
   const activeHudMasks = useSlotsStore((s) => s.activeHudMasks);
   const showLayoutGuides = useSlotsStore((s) => s.showLayoutGuides);
+  const grayscaleCheck = useSlotsStore((s) => s.grayscaleCheck);
   const assets = useSlotsStore((s) => s.assets);
   const selectedAssetId = useSlotsStore((s) => s.selectedAssetId);
   const selectedVariantId = useSlotsStore((s) => s.selectedVariantId);
 
   const setProjectMeta = useSlotsStore((s) => s.setProjectMeta);
-  const setStyleAnchor = useSlotsStore((s) => s.setStyleAnchor);
-  const toggleStyleAnchorLock = useSlotsStore((s) => s.toggleStyleAnchorLock);
+  const setSceneStyleAnchor = useSlotsStore((s) => s.setSceneStyleAnchor);
+  const setIconStyleAnchor = useSlotsStore((s) => s.setIconStyleAnchor);
   const setViewMode = useSlotsStore((s) => s.setViewMode);
   const setStageDisplayMode = useSlotsStore((s) => s.setStageDisplayMode);
   const setLayoutPreset = useSlotsStore((s) => s.setLayoutPreset);
   const toggleHudMask = useSlotsStore((s) => s.toggleHudMask);
   const setShowLayoutGuides = useSlotsStore((s) => s.setShowLayoutGuides);
+  const toggleGrayscaleCheck = useSlotsStore((s) => s.toggleGrayscaleCheck);
   const selectAsset = useSlotsStore((s) => s.selectAsset);
   const updateAssetImage = useSlotsStore((s) => s.updateAssetImage);
   const upsertAssetVariant = useSlotsStore((s) => s.upsertAssetVariant);
   const setAssetReferenceImage = useSlotsStore((s) => s.setAssetReferenceImage);
   const setAssetStatus = useSlotsStore((s) => s.setAssetStatus);
   const toggleAssetVisible = useSlotsStore((s) => s.toggleAssetVisible);
+  const addCustomAsset = useSlotsStore((s) => s.addCustomAsset);
+  const reflowSymbolsToLayout = useSlotsStore((s) => s.reflowSymbolsToLayout);
+  const exportProjectJson = useSlotsStore((s) => s.exportProjectJson);
+  const importProjectJson = useSlotsStore((s) => s.importProjectJson);
   const resetWorkspace = useSlotsStore((s) => s.resetWorkspace);
 
-  const [uploadingTarget, setUploadingTarget] = useState<'asset' | 'style' | 'ref' | null>(null);
+  const [uploadingTarget, setUploadingTarget] = useState<
+    'asset' | 'scene_style' | 'icon_style' | 'ref' | null
+  >(null);
   const [nb3Resolution, setNb3Resolution] = useState<SlotsNb3Resolution>('2K');
   const [nb3ThinkingLevel, setNb3ThinkingLevel] = useState<SlotsNb3ThinkingLevel>('medium');
   const [exportingKind, setExportingKind] = useState<'psd' | 'zip' | null>(null);
+  const [exportOptions, setExportOptions] = useState<SlotsExportOptions>({
+    includeBgBleed: true,
+    includeHudGroups: true,
+  });
+  const [psdMenuOpen, setPsdMenuOpen] = useState(false);
+  const [backupMenuOpen, setBackupMenuOpen] = useState(false);
+  const [hudModalOpen, setHudModalOpen] = useState(false);
+
+  const [addFormOpen, setAddFormOpen] = useState(false);
+  const [newSlotName, setNewSlotName] = useState('');
+  const [newSlotCategory, setNewSlotCategory] = useState<SlotsAssetCategory>('symbol');
+  const [newSlotFolder, setNewSlotFolder] = useState('icon');
+  const [newSlotViewModes, setNewSlotViewModes] = useState<SlotsViewMode[]>(['base', 'free_spin']);
+
   const abortMapRef = useRef<Record<string, AbortController>>({});
+  const jsonInputRef = useRef<HTMLInputElement | null>(null);
+  const psdMenuRef = useRef<HTMLDivElement | null>(null);
+  const backupMenuRef = useRef<HTMLDivElement | null>(null);
+
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number>(0);
 
@@ -128,6 +163,21 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
     Object.values(abortMapRef.current).forEach((ctrl) => ctrl.abort());
   }, []);
 
+  useEffect(() => {
+    if (!psdMenuOpen && !backupMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (psdMenuOpen && psdMenuRef.current && !psdMenuRef.current.contains(target)) {
+        setPsdMenuOpen(false);
+      }
+      if (backupMenuOpen && backupMenuRef.current && !backupMenuRef.current.contains(target)) {
+        setBackupMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [psdMenuOpen, backupMenuOpen]);
+
   const groupedAssets = useMemo(() => {
     const map = new Map<SlotsAssetCategory, typeof assets>();
     for (const cat of SLOTS_ASSET_CATEGORIES) map.set(cat.id, []);
@@ -136,7 +186,7 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
     }
     return SLOTS_ASSET_CATEGORIES.map((cat) => ({
       ...cat,
-      items: map.get(cat.id) || [],
+      items: (map.get(cat.id) || []).sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0)),
     }));
   }, [assets]);
 
@@ -215,8 +265,10 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
     const payload = composeSlotsGeneratePayload({
       asset: selectedAsset,
       variant,
-      styleAnchorUrl,
-      styleAnchorLocked,
+      sceneStyleAnchorUrl,
+      sceneStyleAnchorLocked,
+      iconStyleAnchorUrl,
+      iconStyleAnchorLocked,
     });
     void runNb3JobForTarget({
       asset: selectedAsset,
@@ -225,7 +277,15 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
       imageInputs: payload.imageInputs,
       actionLabel: 'NB3 生成',
     });
-  }, [selectedAsset, selectedVariantId, styleAnchorUrl, styleAnchorLocked, runNb3JobForTarget]);
+  }, [
+    selectedAsset,
+    selectedVariantId,
+    sceneStyleAnchorUrl,
+    sceneStyleAnchorLocked,
+    iconStyleAnchorUrl,
+    iconStyleAnchorLocked,
+    runNb3JobForTarget,
+  ]);
 
   const handleCancelSelected = useCallback(() => {
     if (!selectedAsset) return;
@@ -260,8 +320,10 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
     const payload = composeSlotsGeneratePayload({
       asset: selectedAsset,
       variant: goldVariant,
-      styleAnchorUrl,
-      styleAnchorLocked,
+      sceneStyleAnchorUrl,
+      sceneStyleAnchorLocked,
+      iconStyleAnchorUrl,
+      iconStyleAnchorLocked,
       extraReferenceUrl: mainImg,
     });
     void runNb3JobForTarget({
@@ -273,8 +335,10 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
     });
   }, [
     selectedAsset,
-    styleAnchorUrl,
-    styleAnchorLocked,
+    sceneStyleAnchorUrl,
+    sceneStyleAnchorLocked,
+    iconStyleAnchorUrl,
+    iconStyleAnchorLocked,
     upsertAssetVariant,
     selectAsset,
     runNb3JobForTarget,
@@ -291,10 +355,10 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
           ) || selectedAsset.variants[0]
         : null;
     const curImg =
-      (currentVariant?.imageUrl ||
-        (currentVariant?.id === selectedAsset.variants[0]?.id ? selectedAsset.imageUrl : '') ||
-        selectedAsset.imageUrl ||
-        '');
+      currentVariant?.imageUrl ||
+      (currentVariant?.id === selectedAsset.variants[0]?.id ? selectedAsset.imageUrl : '') ||
+      selectedAsset.imageUrl ||
+      '';
     const refUrl = selectedAsset.id === 'bg_fs' ? baseImg || curImg : curImg || baseImg;
     if (!refUrl) {
       notify('缺少基础参考图，请先上传或生成 Base 主背景 / 当前图片', 'error');
@@ -303,8 +367,10 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
     const payload = composeSlotsGeneratePayload({
       asset: selectedAsset,
       variant: currentVariant,
-      styleAnchorUrl,
-      styleAnchorLocked,
+      sceneStyleAnchorUrl,
+      sceneStyleAnchorLocked,
+      iconStyleAnchorUrl,
+      iconStyleAnchorLocked,
       extraReferenceUrl: refUrl,
       extraInstruction:
         '转为 Free Spin 狂暴高潮氛围：保持原有空间构图与地形地标不变，将色调切换为炽热熔金/极光深紫高对比狂欢氛围，增强能量粒子与戏剧化高潮灯光。',
@@ -320,8 +386,10 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
     selectedAsset,
     selectedVariantId,
     baseBgAsset,
-    styleAnchorUrl,
-    styleAnchorLocked,
+    sceneStyleAnchorUrl,
+    sceneStyleAnchorLocked,
+    iconStyleAnchorUrl,
+    iconStyleAnchorLocked,
     runNb3JobForTarget,
     notify,
   ]);
@@ -379,10 +447,16 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
     async (kind: 'psd' | 'zip') => {
       if (exportingKind) return;
       setExportingKind(kind);
+      setPsdMenuOpen(false);
       notify(kind === 'psd' ? '正在合成 1960×1200 分层 PSD…' : '正在打包切片 ZIP 素材包…', 'info');
       try {
         if (kind === 'psd') {
-          const res = await exportSlotsPsd(projectTitle, assets);
+          const res = await exportSlotsPsd(projectTitle, assets, {
+            includeBgBleed: exportOptions.includeBgBleed,
+            includeHudGroups: exportOptions.includeHudGroups,
+            hudTopUrl: hudAssets.topBarUrl,
+            hudBottomUrl: hudAssets.bottomBarUrl,
+          });
           notify(`已导出 ${res.fileName}（${res.folderCount} 组 / ${res.layerCount} 图层）`, 'success');
         } else {
           const res = await exportSlotsZip(projectTitle, assets);
@@ -394,7 +468,47 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
         setExportingKind(null);
       }
     },
-    [exportingKind, projectTitle, assets, notify],
+    [exportingKind, projectTitle, assets, exportOptions, hudAssets, notify],
+  );
+
+  const handleExportJsonBackup = useCallback(() => {
+    setBackupMenuOpen(false);
+    try {
+      const jsonText = exportProjectJson();
+      const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const safeTitle = (projectTitle || 'slots_project')
+        .trim()
+        .replace(/[\\/:*?"<>|]+/g, '_')
+        .replace(/\s+/g, '_');
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${safeTitle || 'slots_project'}_backup.json`;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      window.setTimeout(() => {
+        a.remove();
+        URL.revokeObjectURL(url);
+      }, 1000);
+      notify('已导出工程 JSON 备份文件', 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '导出工程备份失败', 'error');
+    }
+  }, [exportProjectJson, projectTitle, notify]);
+
+  const handleImportJsonFile = useCallback(
+    async (file: File) => {
+      setBackupMenuOpen(false);
+      try {
+        const text = await file.text();
+        importProjectJson(text);
+        notify(`已恢复工程「${file.name}」`, 'success');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '导入工程备份失败', 'error');
+      }
+    },
+    [importProjectJson, notify],
   );
 
   const handleUploadAssetImage = useCallback(
@@ -418,21 +532,38 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
     [assets, selectedAssetId, selectedVariantId, updateAssetImage, notify],
   );
 
-  const handleUploadStyleAnchor = useCallback(
+  const handleUploadSceneAnchor = useCallback(
     async (file: File) => {
-      setUploadingTarget('style');
-      notify('正在上传全局画风锚点图…', 'info');
+      setUploadingTarget('scene_style');
+      notify('正在上传场景氛围锚点图…', 'info');
       try {
         const res = await uploadSlotsImage(file);
-        setStyleAnchor(res.url);
-        notify('已设置全局画风锚点', 'success');
+        setSceneStyleAnchor(res.url);
+        notify('已设置场景氛围锚点', 'success');
       } catch (err) {
-        notify(err instanceof Error ? err.message : '画风锚点上传失败', 'error');
+        notify(err instanceof Error ? err.message : '场景锚点上传失败', 'error');
       } finally {
         setUploadingTarget(null);
       }
     },
-    [setStyleAnchor, notify],
+    [setSceneStyleAnchor, notify],
+  );
+
+  const handleUploadIconAnchor = useCallback(
+    async (file: File) => {
+      setUploadingTarget('icon_style');
+      notify('正在上传图标/UI 笔触锚点图…', 'info');
+      try {
+        const res = await uploadSlotsImage(file);
+        setIconStyleAnchor(res.url);
+        notify('已设置图标/UI 笔触锚点', 'success');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '图标锚点上传失败', 'error');
+      } finally {
+        setUploadingTarget(null);
+      }
+    },
+    [setIconStyleAnchor, notify],
   );
 
   const handleUploadReferenceImage = useCallback(
@@ -454,7 +585,25 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
     [assets, selectedAssetId, setAssetReferenceImage, notify],
   );
 
-  // 页面级 Ctrl+V 粘贴上传（焦点不在输入框/文本域时生效）
+  const handleCreateCustomSlot = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = newSlotName.trim();
+    if (!cleanName) {
+      notify('请输入自定义槽位名称', 'error');
+      return;
+    }
+    addCustomAsset({
+      name: cleanName,
+      category: newSlotCategory,
+      psdFolder: newSlotFolder.trim() || '普通转',
+      viewModes: newSlotViewModes.length > 0 ? newSlotViewModes : [viewMode],
+    });
+    setNewSlotName('');
+    setAddFormOpen(false);
+    notify(`已新增自定义槽位「${cleanName}」`, 'success');
+  };
+
+  // 页面级 Ctrl+V 粘贴上传
   useEffect(() => {
     if (!shellActive) return;
     const onPaste = (e: ClipboardEvent) => {
@@ -489,7 +638,7 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -8 }}
             className={cn(
-              'pointer-events-none fixed right-6 top-20 z-[95] rounded-xl border px-3.5 py-2 text-xs font-medium shadow-lg backdrop-blur-md',
+              'pointer-events-none fixed right-6 top-20 z-[130] rounded-xl border px-3.5 py-2 text-xs font-medium shadow-lg backdrop-blur-md',
               toast.level === 'error'
                 ? 'border-red-500/50 bg-red-950/90 text-red-100'
                 : toast.level === 'success'
@@ -502,10 +651,17 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
         ) : null}
       </AnimatePresence>
 
+      {/* 平台 UI 贴图配置弹窗 */}
+      <SlotsHudConfigModal
+        open={hudModalOpen}
+        onClose={() => setHudModalOpen(false)}
+        onNotify={notify}
+      />
+
       {/* 顶部模式与安全区工具条 */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-low)] px-4 py-2 md:px-5">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-low)] px-4 py-2 md:px-5">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <span className="inline-flex items-center rounded-md bg-[var(--color-primary)]/15 px-2 py-0.5 text-[11px] font-semibold text-[var(--color-primary)]">
               Slots 1960×1200
             </span>
@@ -514,11 +670,10 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
               aria-label="Slots 工程名称"
               value={projectTitle}
               onChange={(e) => setProjectMeta({ projectTitle: e.target.value })}
-              className="w-44 rounded-lg border border-transparent bg-transparent px-1.5 py-0.5 text-sm font-semibold tracking-tight text-[var(--color-on-surface)] outline-none hover:border-[var(--color-outline-variant)]/40 focus:border-[var(--color-primary)] focus:bg-[var(--color-surface-container-lowest)]"
+              className="w-40 rounded-lg border border-transparent bg-transparent px-1.5 py-0.5 text-sm font-semibold tracking-tight text-[var(--color-on-surface)] outline-none hover:border-[var(--color-outline-variant)]/40 focus:border-[var(--color-primary)] focus:bg-[var(--color-surface-container-lowest)]"
             />
           </div>
 
-          {/* 机台视口 vs 5×3 符号对照 分段器 */}
           <div
             className="flex items-center gap-0.5 rounded-xl border border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)] p-0.5"
             role="group"
@@ -570,7 +725,7 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
                     if (stageDisplayMode !== 'board') setStageDisplayMode('board');
                   }}
                   className={cn(
-                    'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+                    'rounded-lg px-2 py-1 text-xs font-medium transition-colors',
                     active
                       ? 'bg-[var(--color-primary)] text-[var(--color-on-primary-fixed)]'
                       : 'text-[var(--color-on-surface)]/70 hover:bg-[var(--color-surface-container-high)] hover:text-[var(--color-on-surface)]',
@@ -586,7 +741,7 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
             aria-label="布局预设"
             value={layoutPreset}
             onChange={(e) => setLayoutPreset(e.target.value as SlotsLayoutPreset)}
-            className="rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2.5 py-1 text-xs text-[var(--color-on-surface)] outline-none focus:border-[var(--color-primary)]"
+            className="rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2 py-1 text-xs text-[var(--color-on-surface)] outline-none focus:border-[var(--color-primary)]"
           >
             {LAYOUT_PRESETS.map((preset) => (
               <option key={preset} value={preset}>
@@ -633,35 +788,97 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
             辅助线
           </button>
 
+          {/* 黑白明度检查 */}
           <button
             type="button"
-            onClick={toggleStyleAnchorLock}
+            aria-pressed={grayscaleCheck}
+            onClick={toggleGrayscaleCheck}
             className={cn(
               'inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors',
-              styleAnchorLocked
+              grayscaleCheck
+                ? 'border-white/50 bg-zinc-700 text-white'
+                : 'border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]/70 hover:text-[var(--color-on-surface)]',
+            )}
+            title="一键切换舞台黑白明度检查，对比主次层级与背景退让关系"
+          >
+            <Contrast className="h-3 w-3" />
+            黑白检查
+          </button>
+
+          {/* 平台 UI 配置弹窗按钮 */}
+          <button
+            type="button"
+            onClick={() => setHudModalOpen(true)}
+            className={cn(
+              'inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors',
+              hudAssets.showRealHud
                 ? 'border-[var(--color-tertiary)]/50 bg-[var(--color-tertiary)]/12 text-[var(--color-tertiary)]'
                 : 'border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]/70',
             )}
-            title={styleAnchorUrl ? `已绑定画风锚点: ${styleAnchorUrl}` : '全局画风锁定开关'}
+            title="配置真实 iPad / iPhone 上下平台 UI 贴图"
           >
-            {styleAnchorLocked ? <Lock className="h-3 w-3" /> : <LockOpen className="h-3 w-3" />}
-            画风锁
+            <MonitorSmartphone className="h-3 w-3" />
+            平台 UI ({hudAssets.showRealHud ? '真实UI' : '斜线框'})
           </button>
 
-          <button
-            type="button"
-            disabled={exportingKind !== null}
-            onClick={() => void handleExport('psd')}
-            className="inline-flex items-center gap-1 rounded-lg bg-[var(--color-primary)] px-2.5 py-1 text-[11px] font-semibold text-[var(--color-on-primary-fixed)] transition-opacity hover:opacity-95 disabled:opacity-55"
-            title="导出 1960×1200 标准商业分层 PSD"
-          >
-            {exportingKind === 'psd' ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <Layers className="h-3 w-3" />
-            )}
-            导出 PSD
-          </button>
+          {/* 导出 PSD（带下拉参数选项） */}
+          <div ref={psdMenuRef} className="relative flex items-center">
+            <button
+              type="button"
+              disabled={exportingKind !== null}
+              onClick={() => void handleExport('psd')}
+              className="inline-flex items-center gap-1 rounded-l-lg bg-[var(--color-primary)] px-2.5 py-1 text-[11px] font-semibold text-[var(--color-on-primary-fixed)] transition-opacity hover:opacity-95 disabled:opacity-55"
+              title="导出标准商业分层 PSD"
+            >
+              {exportingKind === 'psd' ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Layers className="h-3 w-3" />
+              )}
+              导出 PSD
+            </button>
+            <button
+              type="button"
+              aria-label="PSD 导出选项"
+              onClick={() => setPsdMenuOpen((v) => !v)}
+              className="inline-flex items-center rounded-r-lg border-l border-black/20 bg-[var(--color-primary)] px-1.5 py-1 text-[var(--color-on-primary-fixed)] hover:opacity-95"
+            >
+              <ChevronDown className="h-3.5 w-3.5" />
+            </button>
+
+            {psdMenuOpen ? (
+              <div className="absolute right-0 top-full z-[110] mt-1.5 w-60 rounded-xl border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-low)] p-2.5 text-xs shadow-xl">
+                <div className="mb-2 text-[11px] font-semibold text-[var(--color-on-surface)]/80">
+                  商业 PSD 导出设置
+                </div>
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-[var(--color-surface-container-high)]/60">
+                  <span>背景出血 2300×1360</span>
+                  <input
+                    type="checkbox"
+                    checked={exportOptions.includeBgBleed}
+                    onChange={(e) =>
+                      setExportOptions((prev) => ({ ...prev, includeBgBleed: e.target.checked }))
+                    }
+                    className="accent-[var(--color-primary)]"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-[var(--color-surface-container-high)]/60">
+                  <span>附带 ipad / iphone UI 组</span>
+                  <input
+                    type="checkbox"
+                    checked={exportOptions.includeHudGroups}
+                    onChange={(e) =>
+                      setExportOptions((prev) => ({
+                        ...prev,
+                        includeHudGroups: e.target.checked,
+                      }))
+                    }
+                    className="accent-[var(--color-primary)]"
+                  />
+                </label>
+              </div>
+            ) : null}
+          </div>
 
           <button
             type="button"
@@ -678,9 +895,58 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
             导出 ZIP
           </button>
 
+          {/* 工程 JSON 备份导出/导入 */}
+          <div ref={backupMenuRef} className="relative">
+            <input
+              ref={jsonInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleImportJsonFile(f);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => setBackupMenuOpen((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2 py-1 text-[11px] font-medium text-[var(--color-on-surface)]/85 hover:border-[var(--color-primary)]"
+              title="保存工程快照 JSON 或从本地 JSON 恢复"
+            >
+              <Download className="h-3 w-3" />
+              工程备份
+              <ChevronDown className="h-3 w-3 opacity-70" />
+            </button>
+
+            {backupMenuOpen ? (
+              <div className="absolute right-0 top-full z-[110] mt-1.5 w-44 rounded-xl border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-low)] p-1.5 text-xs shadow-xl">
+                <button
+                  type="button"
+                  onClick={handleExportJsonBackup}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--color-surface-container-high)]"
+                >
+                  <Download className="h-3.5 w-3.5 text-[var(--color-primary)]" />
+                  导出 JSON 工程
+                </button>
+                <button
+                  type="button"
+                  onClick={() => jsonInputRef.current?.click()}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--color-surface-container-high)]"
+                >
+                  <Upload className="h-3.5 w-3.5 text-[var(--color-secondary)]" />
+                  导入 JSON 恢复
+                </button>
+              </div>
+            ) : null}
+          </div>
+
           <button
             type="button"
-            onClick={resetWorkspace}
+            onClick={() => {
+              resetWorkspace();
+              notify('已重置为默认 Slots 机台清单', 'info');
+            }}
             className="inline-flex items-center gap-1 rounded-lg border border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)] px-2 py-1 text-[11px] text-[var(--color-on-surface)]/70 hover:bg-[var(--color-surface-container-high)] hover:text-[var(--color-on-surface)]"
             title="重置工程默认清单"
           >
@@ -693,7 +959,7 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
       {/* 三栏主工作区 */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* 左栏：6 大类资产清单树 */}
-        <aside className="flex w-[280px] shrink-0 flex-col border-r border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-low)]">
+        <aside className="flex w-[286px] shrink-0 flex-col border-r border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-low)]">
           <div className="flex items-center justify-between border-b border-[var(--color-outline-variant)]/30 px-3.5 py-2.5">
             <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--color-on-surface)]">
               <Layers className="h-3.5 w-3.5 text-[var(--color-primary)]" />
@@ -703,6 +969,118 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
               {filledCount} / {assets.length} 已填充
             </span>
           </div>
+
+          {/* 快捷新增槽位与按转轮重排符号 */}
+          <div className="flex items-center gap-1.5 border-b border-[var(--color-outline-variant)]/25 px-3 py-2">
+            <button
+              type="button"
+              onClick={() => setAddFormOpen((v) => !v)}
+              className={cn(
+                'inline-flex flex-1 items-center justify-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors',
+                addFormOpen
+                  ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/15 text-[var(--color-primary)]'
+                  : 'border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]/85 hover:border-[var(--color-primary)]',
+              )}
+            >
+              <Plus className="h-3 w-3" />
+              新增槽位
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                reflowSymbolsToLayout();
+                notify(`已按「${SLOTS_LAYOUT_PRESET_LABELS[layoutPreset]}」重排 1×1 符号位置`, 'success');
+              }}
+              className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-lowest)] px-2 py-1 text-[11px] font-medium text-[var(--color-on-surface)]/85 hover:border-[var(--color-secondary)]"
+              title="按当前所选转轮布局自动排列所有 1×1 符号坐标"
+            >
+              <LayoutGrid className="h-3 w-3" />
+              按转轮重排符号
+            </button>
+          </div>
+
+          {/* 行内新增自定义槽位表单 */}
+          {addFormOpen ? (
+            <form
+              onSubmit={handleCreateCustomSlot}
+              className="space-y-2 border-b border-[var(--color-outline-variant)]/35 bg-[var(--color-surface-container-lowest)] p-3 text-xs"
+            >
+              <input
+                type="text"
+                placeholder="输入新槽位名称（如：收集宝箱 / Wild 2）"
+                value={newSlotName}
+                onChange={(e) => setNewSlotName(e.target.value)}
+                className="w-full rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-low)] px-2.5 py-1 text-xs outline-none focus:border-[var(--color-primary)]"
+              />
+              <div className="grid grid-cols-2 gap-1.5">
+                <select
+                  value={newSlotCategory}
+                  onChange={(e) => {
+                    const cat = e.target.value as SlotsAssetCategory;
+                    setNewSlotCategory(cat);
+                    const hint =
+                      SLOTS_ASSET_CATEGORIES.find((c) => c.id === cat)?.psdFolderHint.split('/')[0].trim() ||
+                      '普通转';
+                    setNewSlotFolder(hint);
+                  }}
+                  className="rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-low)] px-2 py-1 text-[11px] outline-none"
+                >
+                  {SLOTS_ASSET_CATEGORIES.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  placeholder="PSD 文件夹"
+                  value={newSlotFolder}
+                  onChange={(e) => setNewSlotFolder(e.target.value)}
+                  className="rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-low)] px-2 py-1 text-[11px] outline-none"
+                />
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {VIEW_MODES.map((vm) => {
+                  const checked = newSlotViewModes.includes(vm);
+                  return (
+                    <label
+                      key={vm}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded border border-[var(--color-outline-variant)]/40 px-1.5 py-0.5 text-[10px]"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) =>
+                          setNewSlotViewModes((prev) =>
+                            e.target.checked
+                              ? [...prev, vm]
+                              : prev.filter((item) => item !== vm),
+                          )
+                        }
+                        className="accent-[var(--color-primary)]"
+                      />
+                      {SLOTS_VIEW_MODE_LABELS[vm]}
+                    </label>
+                  );
+                })}
+              </div>
+              <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setAddFormOpen(false)}
+                  className="rounded-lg px-2 py-1 text-[11px] text-[var(--color-on-surface)]/70 hover:bg-[var(--color-surface-container-high)]"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-lg bg-[var(--color-primary)] px-2.5 py-1 text-[11px] font-semibold text-[var(--color-on-primary-fixed)]"
+                >
+                  创建槽位
+                </button>
+              </div>
+            </form>
+          ) : null}
 
           <div className="flex-1 space-y-4 overflow-y-auto px-2.5 py-3">
             {groupedAssets.map((group) => (
@@ -754,7 +1132,14 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
                           </div>
 
                           <div className="min-w-0 flex-1">
-                            <div className="truncate text-xs font-medium">{item.name}</div>
+                            <div className="flex items-center gap-1">
+                              <span className="truncate text-xs font-medium">{item.name}</span>
+                              {item.isCustom ? (
+                                <span className="shrink-0 rounded bg-[var(--color-secondary)]/18 px-1 py-0.2 text-[9px] text-[var(--color-secondary)]">
+                                  自定义
+                                </span>
+                              ) : null}
+                            </div>
                             <div className="mt-0.5 flex items-center gap-1 text-[10px] text-[var(--color-on-surface)]/55">
                               <span>{item.aspectRatio}</span>
                               <span>·</span>
@@ -811,7 +1196,8 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
         {/* 右栏：精修控制台 */}
         <SlotsAssetInspector
           onUploadAssetImage={handleUploadAssetImage}
-          onUploadStyleAnchor={handleUploadStyleAnchor}
+          onUploadSceneAnchor={handleUploadSceneAnchor}
+          onUploadIconAnchor={handleUploadIconAnchor}
           onUploadReferenceImage={handleUploadReferenceImage}
           uploadingTarget={uploadingTarget}
           resolution={nb3Resolution}
