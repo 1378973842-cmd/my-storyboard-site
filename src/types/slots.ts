@@ -1,5 +1,7 @@
 export type SlotsViewMode = 'base' | 'free_spin' | 'wheel' | 'popup';
 
+export type SlotsStageDisplayMode = 'board' | 'symbol_matrix';
+
 export type SlotsLayoutPreset =
   | 'left_5x3_with_side'
   | 'center_5x3'
@@ -53,6 +55,7 @@ export type SlotsAssetNode = {
   aspectRatio: string;
   transparentBackground?: boolean;
   imageUrl?: string;
+  referenceImageUrl?: string;
   prompt?: string;
   variants: SlotsAssetVariant[];
   history: SlotsAssetHistoryItem[];

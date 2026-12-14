@@ -1,28 +1,29 @@
-import React, { memo, useMemo } from 'react';
-import { motion } from 'motion/react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   CheckCircle2,
   Eye,
   EyeOff,
   Folder,
   Grid,
+  LayoutGrid,
   Layers,
   Lock,
   LockOpen,
+  Monitor,
   RotateCcw,
   ShieldAlert,
-  Sparkles,
 } from 'lucide-react';
 import {
   SLOTS_ASSET_CATEGORIES,
-  SLOTS_CANVAS_SPEC,
-  SLOTS_HUD_MASKS,
   SLOTS_HUD_MASK_LABELS,
-  SLOTS_LAYOUT_GUIDES,
   SLOTS_LAYOUT_PRESET_LABELS,
   SLOTS_VIEW_MODE_LABELS,
 } from '../constants/slotsSpecs';
-import { useSlotsStore } from '../store/useSlotsStore';
+import { SlotsAssetInspector } from '../components/slots/SlotsAssetInspector';
+import { SlotsStageCanvas } from '../components/slots/SlotsStageCanvas';
+import { isSupportedSlotsImageFile, uploadSlotsImage } from '../lib/slots/uploadSlotsImage';
+import { resolveSlotsAssetImage, useSlotsStore } from '../store/useSlotsStore';
 import { cn } from '../lib/utils';
 import type {
   SlotsAssetCategory,
@@ -41,7 +42,26 @@ const LAYOUT_PRESETS: SlotsLayoutPreset[] = [
 ];
 const HUD_MASK_KINDS: SlotsHudMaskKind[] = ['ipad', 'iphone', 'activity_icons', 'popup_safe'];
 
-const spring = { type: 'spring' as const, stiffness: 320, damping: 32 };
+const MINI_CHECKER_STYLE: React.CSSProperties = {
+  backgroundImage:
+    'linear-gradient(45deg, var(--color-surface-container-high) 25%, transparent 25%, transparent 75%, var(--color-surface-container-high) 75%), linear-gradient(45deg, var(--color-surface-container-high) 25%, transparent 25%, transparent 75%, var(--color-surface-container-high) 75%)',
+  backgroundSize: '10px 10px',
+  backgroundPosition: '0 0, 5px 5px',
+};
+
+type ToastState = {
+  id: number;
+  level: 'info' | 'success' | 'error';
+  text: string;
+};
+
+function isInputLikeElement(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
+  return Boolean(el.isContentEditable);
+}
 
 export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
   shellActive,
@@ -52,6 +72,7 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
   const styleAnchorUrl = useSlotsStore((s) => s.styleAnchorUrl);
   const styleAnchorLocked = useSlotsStore((s) => s.styleAnchorLocked);
   const viewMode = useSlotsStore((s) => s.viewMode);
+  const stageDisplayMode = useSlotsStore((s) => s.stageDisplayMode);
   const layoutPreset = useSlotsStore((s) => s.layoutPreset);
   const activeHudMasks = useSlotsStore((s) => s.activeHudMasks);
   const showLayoutGuides = useSlotsStore((s) => s.showLayoutGuides);
@@ -59,16 +80,33 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
   const selectedAssetId = useSlotsStore((s) => s.selectedAssetId);
   const selectedVariantId = useSlotsStore((s) => s.selectedVariantId);
 
+  const setProjectMeta = useSlotsStore((s) => s.setProjectMeta);
+  const setStyleAnchor = useSlotsStore((s) => s.setStyleAnchor);
+  const toggleStyleAnchorLock = useSlotsStore((s) => s.toggleStyleAnchorLock);
   const setViewMode = useSlotsStore((s) => s.setViewMode);
+  const setStageDisplayMode = useSlotsStore((s) => s.setStageDisplayMode);
   const setLayoutPreset = useSlotsStore((s) => s.setLayoutPreset);
   const toggleHudMask = useSlotsStore((s) => s.toggleHudMask);
   const setShowLayoutGuides = useSlotsStore((s) => s.setShowLayoutGuides);
   const selectAsset = useSlotsStore((s) => s.selectAsset);
+  const updateAssetImage = useSlotsStore((s) => s.updateAssetImage);
+  const setAssetReferenceImage = useSlotsStore((s) => s.setAssetReferenceImage);
   const toggleAssetVisible = useSlotsStore((s) => s.toggleAssetVisible);
-  const toggleAssetApproved = useSlotsStore((s) => s.toggleAssetApproved);
-  const updateAssetPrompt = useSlotsStore((s) => s.updateAssetPrompt);
-  const toggleStyleAnchorLock = useSlotsStore((s) => s.toggleStyleAnchorLock);
   const resetWorkspace = useSlotsStore((s) => s.resetWorkspace);
+
+  const [uploadingTarget, setUploadingTarget] = useState<'asset' | 'style' | 'ref' | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const toastTimerRef = useRef<number>(0);
+
+  const notify = useCallback((text: string, level: ToastState['level'] = 'info') => {
+    window.clearTimeout(toastTimerRef.current);
+    setToast({ id: Date.now(), text, level });
+    if (level !== 'info') {
+      toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+    }
+  }, []);
+
+  useEffect(() => () => window.clearTimeout(toastTimerRef.current), []);
 
   const groupedAssets = useMemo(() => {
     const map = new Map<SlotsAssetCategory, typeof assets>();
@@ -82,48 +120,173 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
     }));
   }, [assets]);
 
+  const filledCount = useMemo(
+    () => assets.filter((item) => Boolean(resolveSlotsAssetImage(item))).length,
+    [assets],
+  );
+
   const selectedAsset = useMemo(
     () => assets.find((a) => a.id === selectedAssetId) || assets[0] || null,
     [assets, selectedAssetId],
   );
 
-  const activeVariant = useMemo(() => {
-    if (!selectedAsset || !selectedVariantId) return null;
-    return selectedAsset.variants.find((v) => v.id === selectedVariantId) || null;
-  }, [selectedAsset, selectedVariantId]);
+  const handleUploadAssetImage = useCallback(
+    async (file: File) => {
+      const target = assets.find((a) => a.id === selectedAssetId) || assets[0];
+      if (!target) return;
+      const targetVariantId =
+        target.variants.length > 0 ? selectedVariantId || target.variants[0]?.id || null : null;
+      setUploadingTarget('asset');
+      notify(`正在上传「${target.name}」图片…`, 'info');
+      try {
+        const res = await uploadSlotsImage(file);
+        updateAssetImage(target.id, res.url, { variantId: targetVariantId });
+        notify(`已更新「${target.name}」`, 'success');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '图片上传失败', 'error');
+      } finally {
+        setUploadingTarget(null);
+      }
+    },
+    [assets, selectedAssetId, selectedVariantId, updateAssetImage, notify],
+  );
 
-  const activeGuideRects = SLOTS_LAYOUT_GUIDES[layoutPreset] || [];
+  const handleUploadStyleAnchor = useCallback(
+    async (file: File) => {
+      setUploadingTarget('style');
+      notify('正在上传全局画风锚点图…', 'info');
+      try {
+        const res = await uploadSlotsImage(file);
+        setStyleAnchor(res.url);
+        notify('已设置全局画风锚点', 'success');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '画风锚点上传失败', 'error');
+      } finally {
+        setUploadingTarget(null);
+      }
+    },
+    [setStyleAnchor, notify],
+  );
 
-  const boundsPercentStyle = useMemo(() => {
-    if (!selectedAsset) return null;
-    const { x, y, width, height } = selectedAsset.targetBounds;
-    return {
-      left: `${((x / SLOTS_CANVAS_SPEC.width) * 100).toFixed(2)}%`,
-      top: `${((y / SLOTS_CANVAS_SPEC.height) * 100).toFixed(2)}%`,
-      width: `${((width / SLOTS_CANVAS_SPEC.width) * 100).toFixed(2)}%`,
-      height: `${((height / SLOTS_CANVAS_SPEC.height) * 100).toFixed(2)}%`,
+  const handleUploadReferenceImage = useCallback(
+    async (file: File) => {
+      const target = assets.find((a) => a.id === selectedAssetId) || assets[0];
+      if (!target) return;
+      setUploadingTarget('ref');
+      notify(`正在上传「${target.name}」构图参考图…`, 'info');
+      try {
+        const res = await uploadSlotsImage(file);
+        setAssetReferenceImage(target.id, res.url);
+        notify('构图参考图已更新', 'success');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '参考图上传失败', 'error');
+      } finally {
+        setUploadingTarget(null);
+      }
+    },
+    [assets, selectedAssetId, setAssetReferenceImage, notify],
+  );
+
+  // 页面级 Ctrl+V 粘贴上传（焦点不在输入框/文本域时生效）
+  useEffect(() => {
+    if (!shellActive) return;
+    const onPaste = (e: ClipboardEvent) => {
+      if (isInputLikeElement(e.target) || isInputLikeElement(document.activeElement)) return;
+      const items = Array.from(e.clipboardData?.items || []);
+      const imgItem = items.find((item) => item.kind === 'file' && item.type.startsWith('image/'));
+      const rawFile = imgItem?.getAsFile();
+      if (!rawFile) return;
+      const ext = (rawFile.type.split('/')[1] || 'png').replace('jpeg', 'jpg').replace('+xml', '');
+      const namedFile = rawFile.name
+        ? rawFile
+        : new File([rawFile], `clipboard-${Date.now()}.${ext}`, { type: rawFile.type || 'image/png' });
+      if (!isSupportedSlotsImageFile(namedFile)) return;
+      e.preventDefault();
+      void handleUploadAssetImage(namedFile);
     };
-  }, [selectedAsset]);
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [shellActive, handleUploadAssetImage]);
 
   return (
     <div
       aria-hidden={!shellActive}
-      className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[var(--color-surface)] text-[var(--color-on-surface)] pt-16 md:pt-[4.25rem]"
+      className="relative flex h-[100dvh] w-full flex-col overflow-hidden bg-[var(--color-surface)] text-[var(--color-on-surface)] pt-16 md:pt-[4.25rem]"
     >
+      {/* 右上角轻量状态 Toast */}
+      <AnimatePresence>
+        {toast ? (
+          <motion.div
+            key={toast.id}
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
+            className={cn(
+              'pointer-events-none fixed right-6 top-20 z-[95] rounded-xl border px-3.5 py-2 text-xs font-medium shadow-lg backdrop-blur-md',
+              toast.level === 'error'
+                ? 'border-red-500/50 bg-red-950/90 text-red-100'
+                : toast.level === 'success'
+                  ? 'border-[var(--color-primary)]/50 bg-[var(--color-surface-container-high)]/95 text-[var(--color-primary)]'
+                  : 'border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-high)]/95 text-[var(--color-on-surface)]',
+            )}
+          >
+            {toast.text}
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+
       {/* 顶部模式与安全区工具条 */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-low)] px-4 py-2.5 md:px-6">
-        <div className="flex flex-wrap items-center gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-low)] px-4 py-2 md:px-5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <div className="flex items-center gap-2">
             <span className="inline-flex items-center rounded-md bg-[var(--color-primary)]/15 px-2 py-0.5 text-[11px] font-semibold text-[var(--color-primary)]">
               Slots 1960×1200
             </span>
-            <h1 className="text-sm font-semibold tracking-tight text-[var(--color-on-surface)]">
-              {projectTitle}
-            </h1>
+            <input
+              type="text"
+              aria-label="Slots 工程名称"
+              value={projectTitle}
+              onChange={(e) => setProjectMeta({ projectTitle: e.target.value })}
+              className="w-44 rounded-lg border border-transparent bg-transparent px-1.5 py-0.5 text-sm font-semibold tracking-tight text-[var(--color-on-surface)] outline-none hover:border-[var(--color-outline-variant)]/40 focus:border-[var(--color-primary)] focus:bg-[var(--color-surface-container-lowest)]"
+            />
+          </div>
+
+          {/* 机台视口 vs 5×3 符号对照 分段器 */}
+          <div
+            className="flex items-center gap-0.5 rounded-xl border border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)] p-0.5"
+            role="group"
+            aria-label="舞台显示模式"
+          >
+            <button
+              type="button"
+              onClick={() => setStageDisplayMode('board')}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors',
+                stageDisplayMode === 'board'
+                  ? 'bg-[var(--color-surface-container-high)] text-[var(--color-primary)]'
+                  : 'text-[var(--color-on-surface)]/65 hover:text-[var(--color-on-surface)]',
+              )}
+            >
+              <Monitor className="h-3 w-3" />
+              机台视口
+            </button>
+            <button
+              type="button"
+              onClick={() => setStageDisplayMode('symbol_matrix')}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors',
+                stageDisplayMode === 'symbol_matrix'
+                  ? 'bg-[var(--color-surface-container-high)] text-[var(--color-primary)]'
+                  : 'text-[var(--color-on-surface)]/65 hover:text-[var(--color-on-surface)]',
+              )}
+            >
+              <LayoutGrid className="h-3 w-3" />
+              5×3 符号对照
+            </button>
           </div>
 
           <div
-            className="flex items-center gap-1 rounded-xl border border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)] p-1"
+            className="flex items-center gap-1 rounded-xl border border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)] p-0.5"
             role="tablist"
             aria-label="Slots 视图模式"
           >
@@ -135,7 +298,10 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
                   type="button"
                   role="tab"
                   aria-selected={active}
-                  onClick={() => setViewMode(mode)}
+                  onClick={() => {
+                    setViewMode(mode);
+                    if (stageDisplayMode !== 'board') setStageDisplayMode('board');
+                  }}
                   className={cn(
                     'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
                     active
@@ -153,7 +319,7 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
             aria-label="布局预设"
             value={layoutPreset}
             onChange={(e) => setLayoutPreset(e.target.value as SlotsLayoutPreset)}
-            className="rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2.5 py-1.5 text-xs text-[var(--color-on-surface)] outline-none focus:border-[var(--color-primary)]"
+            className="rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2.5 py-1 text-xs text-[var(--color-on-surface)] outline-none focus:border-[var(--color-primary)]"
           >
             {LAYOUT_PRESETS.map((preset) => (
               <option key={preset} value={preset}>
@@ -230,14 +396,14 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
       {/* 三栏主工作区 */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* 左栏：6 大类资产清单树 */}
-        <aside className="flex w-[272px] shrink-0 flex-col border-r border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-low)]">
+        <aside className="flex w-[280px] shrink-0 flex-col border-r border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-low)]">
           <div className="flex items-center justify-between border-b border-[var(--color-outline-variant)]/30 px-3.5 py-2.5">
             <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--color-on-surface)]">
               <Layers className="h-3.5 w-3.5 text-[var(--color-primary)]" />
               机台资产清单
             </span>
-            <span className="rounded-full bg-[var(--color-surface-container-high)] px-2 py-0.5 text-[10px] font-medium text-[var(--color-on-surface)]/75">
-              {assets.length} 项
+            <span className="rounded-full bg-[var(--color-surface-container-high)] px-2 py-0.5 text-[10px] font-medium text-[var(--color-on-surface)]/80">
+              {filledCount} / {assets.length} 已填充
             </span>
           </div>
 
@@ -256,43 +422,77 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
                   {group.items.map((item) => {
                     const isSelected = selectedAsset?.id === item.id;
                     const inCurrentView = item.viewModes.includes(viewMode);
+                    const thumbUrl = resolveSlotsAssetImage(
+                      item,
+                      isSelected ? selectedVariantId : undefined,
+                    );
+
                     return (
-                      <button
+                      <div
                         key={item.id}
-                        type="button"
-                        onClick={() => selectAsset(item.id, item.variants[0]?.id ?? null)}
                         className={cn(
-                          'flex w-full items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left transition-all',
+                          'flex w-full items-center gap-2 rounded-xl border px-2 py-1.5 transition-all',
                           isSelected
                             ? 'border-[var(--color-primary)]/65 bg-[var(--color-primary)]/12 text-[var(--color-on-surface)]'
                             : 'border-transparent bg-[var(--color-surface-container-lowest)]/60 text-[var(--color-on-surface)]/85 hover:border-[var(--color-outline-variant)]/40 hover:bg-[var(--color-surface-container-high)]/60',
                           !inCurrentView && 'opacity-55',
                         )}
                       >
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-xs font-medium">{item.name}</div>
-                          <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-[var(--color-on-surface)]/55">
-                            <span>{item.aspectRatio}</span>
-                            <span>·</span>
-                            <span>{item.psdFolder}</span>
-                            {item.variants.length > 0 ? (
-                              <>
-                                <span>·</span>
-                                <span>{item.variants.length} 变体</span>
-                              </>
+                        <button
+                          type="button"
+                          onClick={() => selectAsset(item.id)}
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                        >
+                          <div
+                            style={MINI_CHECKER_STYLE}
+                            className="h-8 w-8 shrink-0 overflow-hidden rounded-lg border border-[var(--color-outline-variant)]/40"
+                          >
+                            {thumbUrl ? (
+                              <img
+                                src={thumbUrl}
+                                alt={item.name}
+                                className="h-full w-full object-contain"
+                              />
                             ) : null}
                           </div>
-                        </div>
+
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-xs font-medium">{item.name}</div>
+                            <div className="mt-0.5 flex items-center gap-1 text-[10px] text-[var(--color-on-surface)]/55">
+                              <span>{item.aspectRatio}</span>
+                              <span>·</span>
+                              <span>{item.psdFolder}</span>
+                              {item.variants.length > 0 ? (
+                                <>
+                                  <span>·</span>
+                                  <span>{item.variants.length} 变体</span>
+                                </>
+                              ) : null}
+                            </div>
+                          </div>
+                        </button>
 
                         <div className="flex shrink-0 items-center gap-1">
                           {item.approved ? (
                             <CheckCircle2 className="h-3.5 w-3.5 text-[var(--color-primary)]" />
                           ) : null}
-                          {!item.visible ? (
-                            <EyeOff className="h-3.5 w-3.5 text-[var(--color-on-surface)]/45" />
-                          ) : null}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleAssetVisible(item.id);
+                            }}
+                            className="rounded-md p-1 text-[var(--color-on-surface)]/55 hover:bg-[var(--color-surface-container-high)] hover:text-[var(--color-on-surface)]"
+                            title={item.visible ? '点击隐藏该图层' : '点击显示该图层'}
+                          >
+                            {item.visible ? (
+                              <Eye className="h-3.5 w-3.5" />
+                            ) : (
+                              <EyeOff className="h-3.5 w-3.5 opacity-60" />
+                            )}
+                          </button>
                         </div>
-                      </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -301,287 +501,19 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
           </div>
         </aside>
 
-        {/* 中栏：1960×1200 等比舞台占位框 */}
-        <main className="flex min-w-0 flex-1 flex-col items-center justify-center overflow-auto bg-[var(--color-surface)] p-4 md:p-6">
-          <motion.div
-            key={`${viewMode}-${layoutPreset}`}
-            initial={{ opacity: 0.85, scale: 0.99 }}
-            animate={{ opacity: 1, scale: 1 }}
-            transition={spring}
-            className="relative aspect-[1960/1200] w-full max-w-[1060px] overflow-hidden rounded-2xl border border-[var(--color-outline-variant)]/60 bg-[var(--color-surface-container-lowest)] shadow-xl"
-          >
-            {/* 舞台基础网格底纹 */}
-            <div
-              className="pointer-events-none absolute inset-0 opacity-20"
-              style={{
-                backgroundImage:
-                  'radial-gradient(var(--color-outline-variant) 1px, transparent 1px)',
-                backgroundSize: '20px 20px',
-              }}
-            />
+        {/* 中栏：1960×1200 高精舞台 / 5×3 符号实机对照 */}
+        <SlotsStageCanvas
+          onUploadFile={handleUploadAssetImage}
+          uploading={uploadingTarget === 'asset'}
+        />
 
-            {/* 激活的布局预设边界占位 */}
-            {showLayoutGuides
-              ? activeGuideRects.map((rect, idx) => (
-                  <div
-                    key={`${layoutPreset}-${idx}`}
-                    style={{
-                      left: `${((rect.x / SLOTS_CANVAS_SPEC.width) * 100).toFixed(2)}%`,
-                      top: `${((rect.y / SLOTS_CANVAS_SPEC.height) * 100).toFixed(2)}%`,
-                      width: `${((rect.width / SLOTS_CANVAS_SPEC.width) * 100).toFixed(2)}%`,
-                      height: `${((rect.height / SLOTS_CANVAS_SPEC.height) * 100).toFixed(2)}%`,
-                    }}
-                    className="pointer-events-none absolute rounded-md border border-dashed border-[var(--color-secondary)]/55 bg-[var(--color-secondary)]/5"
-                  >
-                    <span className="inline-block rounded-br bg-[var(--color-surface-container-high)]/90 px-1.5 py-0.5 text-[10px] font-medium text-[var(--color-secondary)]">
-                      {rect.label}
-                    </span>
-                  </div>
-                ))
-              : null}
-
-            {/* HUD 安全区简要占位预览 */}
-            {activeHudMasks.includes('ipad') ? (
-              <>
-                <div
-                  style={{
-                    height: `${((SLOTS_HUD_MASKS.ipad.top.height / SLOTS_CANVAS_SPEC.height) * 100).toFixed(2)}%`,
-                  }}
-                  className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-center border-b border-[var(--color-primary)]/40 bg-[var(--color-primary)]/10 text-[10px] font-medium text-[var(--color-primary)]"
-                >
-                  {SLOTS_HUD_MASKS.ipad.top.label}
-                </div>
-                <div
-                  style={{
-                    height: `${((SLOTS_HUD_MASKS.ipad.bottom.height / SLOTS_CANVAS_SPEC.height) * 100).toFixed(2)}%`,
-                  }}
-                  className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-center border-t border-[var(--color-primary)]/40 bg-[var(--color-primary)]/10 text-[10px] font-medium text-[var(--color-primary)]"
-                >
-                  {SLOTS_HUD_MASKS.ipad.bottom.label}
-                </div>
-              </>
-            ) : null}
-
-            {activeHudMasks.includes('iphone') ? (
-              <>
-                <div
-                  style={{
-                    top: `${((SLOTS_HUD_MASKS.iphone.top.y / SLOTS_CANVAS_SPEC.height) * 100).toFixed(2)}%`,
-                    height: `${((SLOTS_HUD_MASKS.iphone.top.height / SLOTS_CANVAS_SPEC.height) * 100).toFixed(2)}%`,
-                  }}
-                  className="pointer-events-none absolute inset-x-0 flex items-center justify-center border-y border-amber-500/45 bg-amber-500/10 text-[10px] font-medium text-amber-500"
-                >
-                  {SLOTS_HUD_MASKS.iphone.top.label}
-                </div>
-                <div
-                  style={{
-                    top: `${((SLOTS_HUD_MASKS.iphone.bottom.y / SLOTS_CANVAS_SPEC.height) * 100).toFixed(2)}%`,
-                    height: `${((SLOTS_HUD_MASKS.iphone.bottom.height / SLOTS_CANVAS_SPEC.height) * 100).toFixed(2)}%`,
-                  }}
-                  className="pointer-events-none absolute inset-x-0 flex items-center justify-center border-y border-amber-500/45 bg-amber-500/10 text-[10px] font-medium text-amber-500"
-                >
-                  {SLOTS_HUD_MASKS.iphone.bottom.label}
-                </div>
-              </>
-            ) : null}
-
-            {activeHudMasks.includes('activity_icons') ? (
-              <>
-                {[SLOTS_HUD_MASKS.activity_icons.left, SLOTS_HUD_MASKS.activity_icons.right].map(
-                  (area, idx) => (
-                    <div
-                      key={`act-${idx}`}
-                      style={{
-                        left: `${((area.x / SLOTS_CANVAS_SPEC.width) * 100).toFixed(2)}%`,
-                        top: `${((area.y / SLOTS_CANVAS_SPEC.height) * 100).toFixed(2)}%`,
-                        width: `${((area.width / SLOTS_CANVAS_SPEC.width) * 100).toFixed(2)}%`,
-                        height: `${((area.height / SLOTS_CANVAS_SPEC.height) * 100).toFixed(2)}%`,
-                      }}
-                      className="pointer-events-none absolute flex items-center justify-center rounded border border-dashed border-[var(--color-tertiary)]/55 bg-[var(--color-tertiary)]/10 px-1 text-center text-[10px] text-[var(--color-tertiary)]"
-                    >
-                      {area.label}
-                    </div>
-                  ),
-                )}
-              </>
-            ) : null}
-
-            {activeHudMasks.includes('popup_safe') ? (
-              <div
-                style={{
-                  left: `${((SLOTS_HUD_MASKS.popup_safe.outer.x / SLOTS_CANVAS_SPEC.width) * 100).toFixed(2)}%`,
-                  top: `${((SLOTS_HUD_MASKS.popup_safe.outer.y / SLOTS_CANVAS_SPEC.height) * 100).toFixed(2)}%`,
-                  width: `${((SLOTS_HUD_MASKS.popup_safe.outer.width / SLOTS_CANVAS_SPEC.width) * 100).toFixed(2)}%`,
-                  height: `${((SLOTS_HUD_MASKS.popup_safe.outer.height / SLOTS_CANVAS_SPEC.height) * 100).toFixed(2)}%`,
-                }}
-                className="pointer-events-none absolute rounded-lg border border-[var(--color-primary)]/45 bg-[var(--color-primary)]/5"
-              >
-                <span className="inline-block rounded-br bg-[var(--color-surface-container-high)]/90 px-1.5 py-0.5 text-[10px] text-[var(--color-primary)]">
-                  {SLOTS_HUD_MASKS.popup_safe.outer.label}
-                </span>
-              </div>
-            ) : null}
-
-            {/* 当前选中资产目标坐标框高亮 */}
-            {selectedAsset && boundsPercentStyle ? (
-              <div
-                style={boundsPercentStyle}
-                className="pointer-events-none absolute rounded-md border-2 border-[var(--color-primary)] bg-[var(--color-primary)]/12"
-              >
-                <span className="inline-flex items-center gap-1 rounded-br bg-[var(--color-primary)] px-2 py-0.5 text-[10px] font-semibold text-[var(--color-on-primary-fixed)]">
-                  {selectedAsset.name}
-                  <span className="opacity-75">
-                    ({selectedAsset.targetBounds.width}×{selectedAsset.targetBounds.height})
-                  </span>
-                </span>
-              </div>
-            ) : null}
-
-            <div className="pointer-events-none absolute bottom-3 right-3 rounded-lg border border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-high)]/85 px-2.5 py-1 text-[11px] text-[var(--color-on-surface)]/80 backdrop-blur">
-              {SLOTS_VIEW_MODE_LABELS[viewMode]} · {SLOTS_LAYOUT_PRESET_LABELS[layoutPreset]} ·{' '}
-              {SLOTS_CANVAS_SPEC.width}×{SLOTS_CANVAS_SPEC.height}
-            </div>
-          </motion.div>
-        </main>
-
-        {/* 右栏：当前选中节点详情卡 */}
-        <aside className="flex w-[308px] shrink-0 flex-col border-l border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-low)]">
-          <div className="flex items-center justify-between border-b border-[var(--color-outline-variant)]/30 px-4 py-2.5">
-            <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--color-on-surface)]">
-              <Sparkles className="h-3.5 w-3.5 text-[var(--color-primary)]" />
-              节点属性与提示词
-            </span>
-          </div>
-
-          {selectedAsset ? (
-            <div className="flex-1 space-y-4 overflow-y-auto p-4">
-              <div>
-                <div className="text-sm font-semibold text-[var(--color-on-surface)]">
-                  {selectedAsset.name}
-                </div>
-                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--color-on-surface)]/65">
-                  <span className="rounded bg-[var(--color-surface-container-high)] px-1.5 py-0.5">
-                    PSD: {selectedAsset.psdFolder}
-                  </span>
-                  <span className="rounded bg-[var(--color-surface-container-high)] px-1.5 py-0.5">
-                    比例: {selectedAsset.aspectRatio}
-                  </span>
-                  {selectedAsset.transparentBackground ? (
-                    <span className="rounded bg-[var(--color-primary)]/15 px-1.5 py-0.5 text-[var(--color-primary)]">
-                      透明底
-                    </span>
-                  ) : null}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 rounded-xl border border-[var(--color-outline-variant)]/35 bg-[var(--color-surface-container-lowest)] p-2.5 text-[11px]">
-                <div>
-                  <div className="text-[var(--color-on-surface)]/55">坐标 (X, Y)</div>
-                  <div className="mt-0.5 font-mono font-medium">
-                    {selectedAsset.targetBounds.x}, {selectedAsset.targetBounds.y}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[var(--color-on-surface)]/55">目标尺寸 (W×H)</div>
-                  <div className="mt-0.5 font-mono font-medium">
-                    {selectedAsset.targetBounds.width} × {selectedAsset.targetBounds.height}
-                  </div>
-                </div>
-              </div>
-
-              {selectedAsset.variants.length > 0 ? (
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-semibold text-[var(--color-on-surface)]/70">
-                    状态变体 ({selectedAsset.variants.length})
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {selectedAsset.variants.map((variant) => {
-                      const active = (selectedVariantId || selectedAsset.variants[0]?.id) === variant.id;
-                      return (
-                        <button
-                          key={variant.id}
-                          type="button"
-                          onClick={() => selectAsset(selectedAsset.id, variant.id)}
-                          className={cn(
-                            'rounded-lg border px-2 py-1 text-[11px] transition-colors',
-                            active
-                              ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/15 font-medium text-[var(--color-primary)]'
-                              : 'border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]/75 hover:text-[var(--color-on-surface)]',
-                          )}
-                        >
-                          {variant.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : null}
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => toggleAssetVisible(selectedAsset.id)}
-                  className={cn(
-                    'flex flex-1 items-center justify-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors',
-                    selectedAsset.visible
-                      ? 'border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]'
-                      : 'border-[var(--color-outline-variant)]/30 bg-[var(--color-surface-container-high)]/50 text-[var(--color-on-surface)]/55',
-                  )}
-                >
-                  {selectedAsset.visible ? (
-                    <>
-                      <Eye className="h-3.5 w-3.5" /> 已显示
-                    </>
-                  ) : (
-                    <>
-                      <EyeOff className="h-3.5 w-3.5" /> 已隐藏
-                    </>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => toggleAssetApproved(selectedAsset.id)}
-                  className={cn(
-                    'flex flex-1 items-center justify-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors',
-                    selectedAsset.approved
-                      ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/15 text-[var(--color-primary)]'
-                      : 'border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]/80',
-                  )}
-                >
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  {selectedAsset.approved ? '已通过' : '待审核'}
-                </button>
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="slots-asset-prompt"
-                  className="block text-[11px] font-semibold text-[var(--color-on-surface)]/70"
-                >
-                  {activeVariant ? `变体提示词 · ${activeVariant.label}` : '默认生成提示词'}
-                </label>
-                <textarea
-                  id="slots-asset-prompt"
-                  rows={5}
-                  value={activeVariant?.prompt ?? selectedAsset.prompt ?? ''}
-                  onChange={(e) =>
-                    updateAssetPrompt(
-                      selectedAsset.id,
-                      e.target.value,
-                      activeVariant ? activeVariant.id : null,
-                    )
-                  }
-                  className="w-full resize-y rounded-xl border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] p-2.5 text-xs leading-relaxed text-[var(--color-on-surface)] outline-none focus:border-[var(--color-primary)]"
-                />
-              </div>
-            </div>
-          ) : (
-            <div className="p-4 text-xs text-[var(--color-on-surface)]/60">
-              请在左侧选择一个资产节点
-            </div>
-          )}
-        </aside>
+        {/* 右栏：精修控制台 */}
+        <SlotsAssetInspector
+          onUploadAssetImage={handleUploadAssetImage}
+          onUploadStyleAnchor={handleUploadStyleAnchor}
+          onUploadReferenceImage={handleUploadReferenceImage}
+          uploadingTarget={uploadingTarget}
+        />
       </div>
     </div>
   );

@@ -1,0 +1,612 @@
+import React, { memo, useMemo, useRef, useState } from 'react';
+import { motion } from 'motion/react';
+import {
+  Anchor,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  History,
+  ImagePlus,
+  Loader2,
+  Lock,
+  LockOpen,
+  Sparkles,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import {
+  SLOTS_NB3_ASPECT_RATIOS,
+  isSupportedSlotsImageFile,
+} from '../../lib/slots/uploadSlotsImage';
+import { resolveSlotsAssetImage, useSlotsStore } from '../../store/useSlotsStore';
+import { cn } from '../../lib/utils';
+
+const CHECKERBOARD_STYLE: React.CSSProperties = {
+  backgroundImage:
+    'linear-gradient(45deg, var(--color-surface-container-high) 25%, transparent 25%, transparent 75%, var(--color-surface-container-high) 75%), linear-gradient(45deg, var(--color-surface-container-high) 25%, transparent 25%, transparent 75%, var(--color-surface-container-high) 75%)',
+  backgroundSize: '16px 16px',
+  backgroundPosition: '0 0, 8px 8px',
+};
+
+export const SlotsAssetInspector = memo(function SlotsAssetInspector({
+  onUploadAssetImage,
+  onUploadStyleAnchor,
+  onUploadReferenceImage,
+  uploadingTarget,
+}: {
+  onUploadAssetImage: (file: File) => void | Promise<void>;
+  onUploadStyleAnchor: (file: File) => void | Promise<void>;
+  onUploadReferenceImage: (file: File) => void | Promise<void>;
+  uploadingTarget: 'asset' | 'style' | 'ref' | null;
+}) {
+  const styleAnchorUrl = useSlotsStore((s) => s.styleAnchorUrl);
+  const styleAnchorLocked = useSlotsStore((s) => s.styleAnchorLocked);
+  const assets = useSlotsStore((s) => s.assets);
+  const selectedAssetId = useSlotsStore((s) => s.selectedAssetId);
+  const selectedVariantId = useSlotsStore((s) => s.selectedVariantId);
+
+  const setStyleAnchor = useSlotsStore((s) => s.setStyleAnchor);
+  const toggleStyleAnchorLock = useSlotsStore((s) => s.toggleStyleAnchorLock);
+  const selectAsset = useSlotsStore((s) => s.selectAsset);
+  const toggleAssetVisible = useSlotsStore((s) => s.toggleAssetVisible);
+  const toggleAssetApproved = useSlotsStore((s) => s.toggleAssetApproved);
+  const updateAssetPrompt = useSlotsStore((s) => s.updateAssetPrompt);
+  const setAssetAspectRatio = useSlotsStore((s) => s.setAssetAspectRatio);
+  const setAssetTransparent = useSlotsStore((s) => s.setAssetTransparent);
+  const setAssetBounds = useSlotsStore((s) => s.setAssetBounds);
+  const setAssetReferenceImage = useSlotsStore((s) => s.setAssetReferenceImage);
+  const clearAssetImage = useSlotsStore((s) => s.clearAssetImage);
+  const restoreHistoryItem = useSlotsStore((s) => s.restoreHistoryItem);
+
+  const assetInputRef = useRef<HTMLInputElement | null>(null);
+  const styleInputRef = useRef<HTMLInputElement | null>(null);
+  const refInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [dragZone, setDragZone] = useState<'style' | 'asset' | 'ref' | null>(null);
+
+  const selectedAsset = useMemo(
+    () => assets.find((a) => a.id === selectedAssetId) || assets[0] || null,
+    [assets, selectedAssetId],
+  );
+
+  const activeVariant = useMemo(() => {
+    if (!selectedAsset || !selectedAsset.variants.length) return null;
+    const vid = selectedVariantId || selectedAsset.variants[0]?.id;
+    return selectedAsset.variants.find((v) => v.id === vid) || selectedAsset.variants[0] || null;
+  }, [selectedAsset, selectedVariantId]);
+
+  const activeImageUrl = useMemo(() => {
+    if (!selectedAsset) return undefined;
+    if (activeVariant) {
+      if (activeVariant.imageUrl) return activeVariant.imageUrl;
+      // 仅第一变体回退到 asset.imageUrl，避免其他未生成变体误用第一变体图
+      return activeVariant.id === selectedAsset.variants[0]?.id ? selectedAsset.imageUrl : undefined;
+    }
+    return resolveSlotsAssetImage(selectedAsset, null);
+  }, [selectedAsset, activeVariant]);
+
+  const handleZoneDrop = (
+    zone: 'style' | 'asset' | 'ref',
+    e: React.DragEvent,
+    handler: (file: File) => void | Promise<void>,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragZone(null);
+    const file = Array.from(e.dataTransfer?.files || []).find((f) => isSupportedSlotsImageFile(f));
+    if (file) void handler(file);
+  };
+
+  return (
+    <aside className="flex w-[328px] shrink-0 flex-col border-l border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-low)]">
+      <div className="flex items-center justify-between border-b border-[var(--color-outline-variant)]/30 px-4 py-2.5">
+        <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--color-on-surface)]">
+          <Sparkles className="h-3.5 w-3.5 text-[var(--color-primary)]" />
+          节点精修控制台
+        </span>
+        {selectedAsset ? (
+          <span className="rounded bg-[var(--color-surface-container-high)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--color-on-surface)]/75">
+            PSD: {selectedAsset.psdFolder}
+          </span>
+        ) : null}
+      </div>
+
+      <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
+        {/* 1. 全局画风锚点卡 */}
+        <section
+          onDragOver={(e) => {
+            if (e.dataTransfer?.types?.includes('Files')) {
+              e.preventDefault();
+              setDragZone('style');
+            }
+          }}
+          onDragLeave={() => setDragZone(null)}
+          onDrop={(e) => handleZoneDrop('style', e, onUploadStyleAnchor)}
+          className={cn(
+            'rounded-2xl border p-3 transition-colors',
+            dragZone === 'style'
+              ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/10'
+              : 'border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)]',
+          )}
+        >
+          <div className="mb-2 flex items-center justify-between">
+            <span className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--color-on-surface)]/85">
+              <Anchor className="h-3.5 w-3.5 text-[var(--color-tertiary)]" />
+              全局画风锚点
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={toggleStyleAnchorLock}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors',
+                  styleAnchorLocked
+                    ? 'bg-[var(--color-tertiary)]/18 text-[var(--color-tertiary)]'
+                    : 'bg-[var(--color-surface-container-high)] text-[var(--color-on-surface)]/60',
+                )}
+              >
+                {styleAnchorLocked ? <Lock className="h-2.5 w-2.5" /> : <LockOpen className="h-2.5 w-2.5" />}
+                {styleAnchorLocked ? '已锁定' : '未锁定'}
+              </button>
+              {styleAnchorUrl ? (
+                <button
+                  type="button"
+                  onClick={() => setStyleAnchor('')}
+                  className="rounded p-1 text-[var(--color-on-surface)]/50 hover:bg-red-500/15 hover:text-red-400"
+                  title="清除画风锚点"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          <input
+            ref={styleInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void onUploadStyleAnchor(f);
+              e.target.value = '';
+            }}
+          />
+
+          {styleAnchorUrl ? (
+            <div className="flex items-center gap-2.5">
+              <div
+                style={CHECKERBOARD_STYLE}
+                className="h-12 w-16 shrink-0 overflow-hidden rounded-lg border border-[var(--color-outline-variant)]/40"
+              >
+                <img src={styleAnchorUrl} alt="Style Anchor" className="h-full w-full object-cover" />
+              </div>
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="truncate text-[10px] text-[var(--color-on-surface)]/65">
+                  全套符号/背景自动对齐此主视觉
+                </div>
+                <button
+                  type="button"
+                  disabled={uploadingTarget === 'style'}
+                  onClick={() => styleInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-low)] px-2 py-1 text-[10px] font-medium hover:border-[var(--color-primary)]"
+                >
+                  {uploadingTarget === 'style' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Upload className="h-3 w-3" />}
+                  替换锚点图
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={uploadingTarget === 'style'}
+              onClick={() => styleInputRef.current?.click()}
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--color-outline-variant)]/60 py-2.5 text-[11px] text-[var(--color-on-surface)]/65 hover:border-[var(--color-primary)] hover:text-[var(--color-on-surface)]"
+            >
+              {uploadingTarget === 'style' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--color-primary)]" />
+              ) : (
+                <ImagePlus className="h-3.5 w-3.5" />
+              )}
+              点击或拖入定调主图（Base 主背景 / 主角图）
+            </button>
+          )}
+        </section>
+
+        {selectedAsset ? (
+          <motion.div
+            key={selectedAsset.id}
+            initial={{ opacity: 0.75, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            className="space-y-4"
+          >
+            {/* 标题与快捷状态 */}
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="truncate text-sm font-semibold text-[var(--color-on-surface)]">
+                  {selectedAsset.name}
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--color-on-surface)]/60">
+                  {selectedAsset.id} · {selectedAsset.aspectRatio}
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => toggleAssetVisible(selectedAsset.id)}
+                  className={cn(
+                    'rounded-lg border p-1.5 transition-colors',
+                    selectedAsset.visible
+                      ? 'border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]'
+                      : 'border-[var(--color-outline-variant)]/30 bg-[var(--color-surface-container-high)] text-[var(--color-on-surface)]/45',
+                  )}
+                  title={selectedAsset.visible ? '舞台中已显示' : '舞台中已隐藏'}
+                >
+                  {selectedAsset.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => toggleAssetApproved(selectedAsset.id)}
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors',
+                    selectedAsset.approved
+                      ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/15 text-[var(--color-primary)]'
+                      : 'border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]/75',
+                  )}
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  {selectedAsset.approved ? '已通过' : '审核'}
+                </button>
+              </div>
+            </div>
+
+            {/* 2. 当前资产/变体大图预览区 */}
+            <div
+              onDragOver={(e) => {
+                if (e.dataTransfer?.types?.includes('Files')) {
+                  e.preventDefault();
+                  setDragZone('asset');
+                }
+              }}
+              onDragLeave={() => setDragZone(null)}
+              onDrop={(e) => handleZoneDrop('asset', e, onUploadAssetImage)}
+              className="space-y-2"
+            >
+              <input
+                ref={assetInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void onUploadAssetImage(f);
+                  e.target.value = '';
+                }}
+              />
+
+              <div
+                style={CHECKERBOARD_STYLE}
+                onClick={() => {
+                  if (!activeImageUrl && uploadingTarget !== 'asset') {
+                    assetInputRef.current?.click();
+                  }
+                }}
+                className={cn(
+                  'relative flex h-40 w-full items-center justify-center overflow-hidden rounded-2xl border transition-all',
+                  !activeImageUrl && 'cursor-pointer',
+                  dragZone === 'asset'
+                    ? 'border-2 border-dashed border-[var(--color-primary)] ring-2 ring-[var(--color-primary)]/25'
+                    : 'border-[var(--color-outline-variant)]/45',
+                )}
+              >
+                {uploadingTarget === 'asset' ? (
+                  <div className="flex flex-col items-center gap-1.5 text-xs text-[var(--color-on-surface)]/80">
+                    <Loader2 className="h-6 w-6 animate-spin text-[var(--color-primary)]" />
+                    <span>正在上传…</span>
+                  </div>
+                ) : activeImageUrl ? (
+                  <img
+                    src={activeImageUrl}
+                    alt={selectedAsset.name}
+                    className="h-full w-full object-contain p-1.5"
+                  />
+                ) : (
+                  <div className="flex flex-col items-center gap-1.5 px-4 text-center text-[var(--color-on-surface)]/55">
+                    <ImagePlus className="h-6 w-6" />
+                    <span className="text-[11px] font-medium">
+                      点击上传、拖拽图片，或按 Ctrl+V 直接贴图
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  disabled={uploadingTarget === 'asset'}
+                  onClick={() => assetInputRef.current?.click()}
+                  className="inline-flex items-center justify-center gap-1 rounded-xl border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2 py-1.5 text-[11px] font-medium hover:border-[var(--color-primary)]"
+                >
+                  <Upload className="h-3 w-3" />
+                  {activeImageUrl ? '替换图片' : '上传图片'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!activeImageUrl}
+                  onClick={() => activeImageUrl && setStyleAnchor(activeImageUrl)}
+                  className="inline-flex items-center justify-center gap-1 rounded-xl border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2 py-1.5 text-[11px] font-medium hover:border-[var(--color-tertiary)] disabled:opacity-40"
+                >
+                  <Anchor className="h-3 w-3" />
+                  设为锚点
+                </button>
+                <button
+                  type="button"
+                  disabled={!activeImageUrl}
+                  onClick={() =>
+                    clearAssetImage(selectedAsset.id, activeVariant ? activeVariant.id : null)
+                  }
+                  className="inline-flex items-center justify-center gap-1 rounded-xl border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2 py-1.5 text-[11px] font-medium hover:border-red-400/60 hover:text-red-400 disabled:opacity-40"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  清空
+                </button>
+              </div>
+            </div>
+
+            {/* 3. 状态变体切换胶囊 */}
+            {selectedAsset.variants.length > 0 ? (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-[var(--color-on-surface)]/70">
+                  状态变体 ({selectedAsset.variants.length})
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {selectedAsset.variants.map((variant, idx) => {
+                    const isAct = activeVariant?.id === variant.id;
+                    const hasImg = Boolean(
+                      variant.imageUrl || (idx === 0 && selectedAsset.imageUrl),
+                    );
+                    return (
+                      <button
+                        key={variant.id}
+                        type="button"
+                        onClick={() => selectAsset(selectedAsset.id, variant.id)}
+                        className={cn(
+                          'inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition-colors',
+                          isAct
+                            ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/15 font-medium text-[var(--color-primary)]'
+                            : 'border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]/75 hover:text-[var(--color-on-surface)]',
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            'h-1.5 w-1.5 rounded-full',
+                            hasImg ? 'bg-emerald-400' : 'bg-[var(--color-outline)]/50',
+                          )}
+                        />
+                        {variant.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {/* 4. 构图 / 线框参考图槽 */}
+            <div
+              onDragOver={(e) => {
+                if (e.dataTransfer?.types?.includes('Files')) {
+                  e.preventDefault();
+                  setDragZone('ref');
+                }
+              }}
+              onDragLeave={() => setDragZone(null)}
+              onDrop={(e) => handleZoneDrop('ref', e, onUploadReferenceImage)}
+              className={cn(
+                'rounded-xl border p-2.5 transition-colors',
+                dragZone === 'ref'
+                  ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/10'
+                  : 'border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)]',
+              )}
+            >
+              <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-[var(--color-on-surface)]/75">
+                  局部构图 / 线框参考图
+                </span>
+                {selectedAsset.referenceImageUrl ? (
+                  <button
+                    type="button"
+                    onClick={() => setAssetReferenceImage(selectedAsset.id, '')}
+                    className="text-[10px] text-red-400 hover:underline"
+                  >
+                    移除
+                  </button>
+                ) : null}
+              </div>
+
+              <input
+                ref={refInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void onUploadReferenceImage(f);
+                  e.target.value = '';
+                }}
+              />
+
+              {selectedAsset.referenceImageUrl ? (
+                <div className="flex items-center gap-2">
+                  <img
+                    src={selectedAsset.referenceImageUrl}
+                    alt="Reference"
+                    className="h-10 w-10 rounded-lg border border-[var(--color-outline-variant)]/40 object-cover"
+                  />
+                  <button
+                    type="button"
+                    disabled={uploadingTarget === 'ref'}
+                    onClick={() => refInputRef.current?.click()}
+                    className="rounded-lg border border-[var(--color-outline-variant)]/50 px-2 py-1 text-[10px] font-medium hover:border-[var(--color-primary)]"
+                  >
+                    替换参考图
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={uploadingTarget === 'ref'}
+                  onClick={() => refInputRef.current?.click()}
+                  className="flex w-full items-center justify-center gap-1 rounded-lg border border-dashed border-[var(--color-outline-variant)]/50 py-1.5 text-[10px] text-[var(--color-on-surface)]/60 hover:border-[var(--color-primary)] hover:text-[var(--color-on-surface)]"
+                >
+                  {uploadingTarget === 'ref' ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Upload className="h-3 w-3" />
+                  )}
+                  上传草图 / 占位线框供图生图对齐
+                </button>
+              )}
+            </div>
+
+            {/* 5. 参数微调区：比例 / 透明底 / 像素坐标 */}
+            <div className="space-y-2 rounded-xl border border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)] p-3">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-[10px] text-[var(--color-on-surface)]/60">
+                    NB3 画幅比例
+                  </label>
+                  <select
+                    value={selectedAsset.aspectRatio}
+                    onChange={(e) => setAssetAspectRatio(selectedAsset.id, e.target.value)}
+                    className="w-full rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-low)] px-2 py-1 text-xs outline-none focus:border-[var(--color-primary)]"
+                  >
+                    {SLOTS_NB3_ASPECT_RATIOS.map((ratio) => (
+                      <option key={ratio} value={ratio}>
+                        {ratio}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] text-[var(--color-on-surface)]/60">
+                    背景通道
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAssetTransparent(selectedAsset.id, !selectedAsset.transparentBackground)
+                    }
+                    className={cn(
+                      'w-full rounded-lg border px-2 py-1 text-xs font-medium transition-colors',
+                      selectedAsset.transparentBackground
+                        ? 'border-[var(--color-primary)]/60 bg-[var(--color-primary)]/15 text-[var(--color-primary)]'
+                        : 'border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-low)] text-[var(--color-on-surface)]/75',
+                    )}
+                  >
+                    {selectedAsset.transparentBackground ? '透明背景 (PNG)' : '实底不透明'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-4 gap-1.5 pt-1">
+                {(['x', 'y', 'width', 'height'] as const).map((field) => {
+                  const labels = { x: 'X', y: 'Y', width: '宽 W', height: '高 H' };
+                  return (
+                    <div key={field}>
+                      <label className="mb-0.5 block text-[10px] text-[var(--color-on-surface)]/55">
+                        {labels[field]}
+                      </label>
+                      <input
+                        type="number"
+                        value={selectedAsset.targetBounds[field]}
+                        onChange={(e) =>
+                          setAssetBounds(selectedAsset.id, {
+                            [field]: Number(e.target.value) || 0,
+                          })
+                        }
+                        className="w-full rounded-md border border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-low)] px-1.5 py-1 font-mono text-[11px] outline-none focus:border-[var(--color-primary)]"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 6. 提示词与 NB3 生成入口占位 */}
+            <div className="space-y-2">
+              <label
+                htmlFor="slots-inspector-prompt"
+                className="block text-[11px] font-semibold text-[var(--color-on-surface)]/75"
+              >
+                {activeVariant ? `提示词 · ${activeVariant.label}` : '生成提示词'}
+              </label>
+              <textarea
+                id="slots-inspector-prompt"
+                rows={4}
+                value={activeVariant?.prompt ?? selectedAsset.prompt ?? ''}
+                onChange={(e) =>
+                  updateAssetPrompt(
+                    selectedAsset.id,
+                    e.target.value,
+                    activeVariant ? activeVariant.id : null,
+                  )
+                }
+                className="w-full resize-y rounded-xl border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] p-2.5 text-xs leading-relaxed text-[var(--color-on-surface)] outline-none focus:border-[var(--color-primary)]"
+              />
+              <button
+                type="button"
+                disabled
+                title="等待 Batch S3 接入 /api/slots/generate"
+                className="flex w-full cursor-not-allowed items-center justify-center gap-1.5 rounded-xl border border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-high)]/60 px-3 py-2 text-xs font-medium text-[var(--color-on-surface)]/55"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                等待 Batch S3 接入 NB3 生成
+              </button>
+            </div>
+
+            {/* 7. 历史版本回溯条 */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--color-on-surface)]/75">
+                <span className="flex items-center gap-1">
+                  <History className="h-3.5 w-3.5" />
+                  历史版本 ({selectedAsset.history.length})
+                </span>
+                <span className="text-[10px] font-normal text-[var(--color-on-surface)]/50">
+                  点击恢复
+                </span>
+              </div>
+              {selectedAsset.history.length > 0 ? (
+                <div className="flex gap-2 overflow-x-auto pb-1">
+                  {selectedAsset.history.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => restoreHistoryItem(selectedAsset.id, item.id)}
+                      style={CHECKERBOARD_STYLE}
+                      className="group relative h-14 w-14 shrink-0 overflow-hidden rounded-lg border border-[var(--color-outline-variant)]/50 hover:border-[var(--color-primary)]"
+                      title={`恢复于 ${new Date(item.createdAt).toLocaleTimeString()}`}
+                    >
+                      <img
+                        src={item.imageUrl}
+                        alt="History"
+                        className="h-full w-full object-contain"
+                      />
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-dashed border-[var(--color-outline-variant)]/40 py-2.5 text-center text-[10px] text-[var(--color-on-surface)]/45">
+                  暂无历史记录（上传或生成后自动保存）
+                </div>
+              )}
+            </div>
+          </motion.div>
+        ) : (
+          <div className="p-4 text-xs text-[var(--color-on-surface)]/60">
+            请在左侧选择一个资产节点
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+});
