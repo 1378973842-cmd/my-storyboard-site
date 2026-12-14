@@ -16,6 +16,8 @@ export function resolveStudioNavActive(screen: ShellScreen): StudioNavId {
       return 'director';
     case 'infinite-canvas':
       return 'canvas';
+    case 'slots':
+      return 'slots';
     default:
       return 'cover';
   }

@@ -51,6 +51,9 @@ const DirectorWorkbenchPage = lazy(() =>
 const InfiniteCanvasPage = lazy(() =>
   import('./pages/InfiniteCanvasPage').then((m) => ({ default: m.InfiniteCanvasPage })),
 );
+const SlotsWorkspacePage = lazy(() =>
+  import('./pages/SlotsWorkspacePage').then((m) => ({ default: m.SlotsWorkspacePage })),
+);
 const MyFavoritesPage = lazy(() =>
   import('./pages/MyFavoritesPage').then((m) => ({ default: m.MyFavoritesPage })),
 );
@@ -315,6 +318,7 @@ export default function App() {
     nineGridKeepAlive,
     directorWorkbenchKeepAlive,
     infiniteCanvasKeepAlive,
+    slotsKeepAlive,
     openCover,
     openStudio,
     openImageEditor: openImageEditorScreen,
@@ -328,6 +332,7 @@ export default function App() {
   const showNineGridPage = screen === 'nine-grid';
   const showDirectorWorkbenchPage = screen === 'director';
   const showInfiniteCanvasPage = screen === 'infinite-canvas';
+  const showSlotsPage = screen === 'slots';
   const showMainStudio = screen === 'studio';
   const showMyFavoritesPage = screen === 'my-favorites';
   const showPersonalPage = screen === 'personal';
@@ -341,6 +346,7 @@ export default function App() {
   const showFourTabNav =
     showCoverPage ||
     showInfiniteCanvasPage ||
+    showSlotsPage ||
     showPersonalPage ||
     showGalleryPage;
   const subPage = showMyFavoritesPage
@@ -784,6 +790,14 @@ export default function App() {
               shellActive={showInfiniteCanvasPage && !showCoverPage}
               onBack={openCover}
             />
+          </Suspense>
+        </StudioHeroShell>
+      )}
+
+      {(slotsKeepAlive || showSlotsPage) && (
+        <StudioHeroShell active={showSlotsPage && !showCoverPage}>
+          <Suspense fallback={<RoutePageFallback />}>
+            <SlotsWorkspacePage shellActive={showSlotsPage && !showCoverPage} />
           </Suspense>
         </StudioHeroShell>
       )}

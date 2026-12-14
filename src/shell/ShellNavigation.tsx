@@ -17,6 +17,7 @@ export type ShellScreen =
   | 'nine-grid'
   | 'director'
   | 'infinite-canvas'
+  | 'slots'
   | 'my-favorites'
   | 'personal'
   | 'gallery'
@@ -58,6 +59,7 @@ type Snap = {
   nineGridKeepAlive: boolean;
   directorWorkbenchKeepAlive: boolean;
   infiniteCanvasKeepAlive: boolean;
+  slotsKeepAlive: boolean;
 };
 
 const VALID_SCREENS = new Set<ShellScreen>([
@@ -67,6 +69,7 @@ const VALID_SCREENS = new Set<ShellScreen>([
   'nine-grid',
   'director',
   'infinite-canvas',
+  'slots',
   'my-favorites',
   'personal',
   'gallery',
@@ -80,8 +83,19 @@ const VALID_SCREENS = new Set<ShellScreen>([
 function readSnap(): Snap | null {
   try {
     const raw = sessionStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    const data = JSON.parse(raw) as Partial<Snap>;
+    const data = raw ? (JSON.parse(raw) as Partial<Snap>) : null;
+    if (typeof window !== 'undefined' && window.location.pathname === '/slots') {
+      return {
+        screen: 'slots',
+        studioKeepAlive: Boolean(data?.studioKeepAlive),
+        imageEditorKeepAlive: Boolean(data?.imageEditorKeepAlive),
+        nineGridKeepAlive: Boolean(data?.nineGridKeepAlive),
+        directorWorkbenchKeepAlive: Boolean(data?.directorWorkbenchKeepAlive),
+        infiniteCanvasKeepAlive: Boolean(data?.infiniteCanvasKeepAlive),
+        slotsKeepAlive: true,
+      };
+    }
+    if (!data) return null;
     const screen = data.screen;
     if (screen && VALID_SCREENS.has(screen)) {
       return {
@@ -91,6 +105,7 @@ function readSnap(): Snap | null {
         nineGridKeepAlive: Boolean(data.nineGridKeepAlive),
         directorWorkbenchKeepAlive: Boolean(data.directorWorkbenchKeepAlive),
         infiniteCanvasKeepAlive: Boolean(data.infiniteCanvasKeepAlive) || screen === 'infinite-canvas',
+        slotsKeepAlive: Boolean(data.slotsKeepAlive) || screen === 'slots',
       };
     }
   } catch {
@@ -114,6 +129,7 @@ type ShellNavigationValue = {
   nineGridKeepAlive: boolean;
   directorWorkbenchKeepAlive: boolean;
   infiniteCanvasKeepAlive: boolean;
+  slotsKeepAlive: boolean;
   openCover: () => void;
   openStudio: () => void;
   openImageEditor: () => void;
@@ -129,6 +145,7 @@ type ShellNavigationValue = {
   openInfiniteCanvas: () => void;
   /** 工作空间：打开选择画布闸门（不自动恢复上次画布） */
   openCanvasWorkspace: () => void;
+  openSlots: () => void;
   openMyFavorites: () => void;
   openPersonal: () => void;
   openGallery: () => void;
@@ -164,6 +181,9 @@ export function ShellNavigationProvider({ children }: { children: React.ReactNod
   const [infiniteCanvasKeepAlive, setInfiniteCanvasKeepAlive] = useState(
     () => initial?.infiniteCanvasKeepAlive ?? initial?.screen === 'infinite-canvas',
   );
+  const [slotsKeepAlive, setSlotsKeepAlive] = useState(
+    () => initial?.slotsKeepAlive ?? initial?.screen === 'slots',
+  );
 
   useEffect(() => {
     writeSnap({
@@ -173,6 +193,7 @@ export function ShellNavigationProvider({ children }: { children: React.ReactNod
       nineGridKeepAlive,
       directorWorkbenchKeepAlive,
       infiniteCanvasKeepAlive: infiniteCanvasKeepAlive || screen === 'infinite-canvas',
+      slotsKeepAlive: slotsKeepAlive || screen === 'slots',
     });
   }, [
     screen,
@@ -181,7 +202,21 @@ export function ShellNavigationProvider({ children }: { children: React.ReactNod
     nineGridKeepAlive,
     directorWorkbenchKeepAlive,
     infiniteCanvasKeepAlive,
+    slotsKeepAlive,
   ]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      if (screen === 'slots' && window.location.pathname !== '/slots') {
+        window.history.replaceState(null, '', '/slots');
+      } else if (screen !== 'slots' && window.location.pathname === '/slots') {
+        window.history.replaceState(null, '', '/');
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [screen]);
 
   const openSubPage = useCallback((target: SubScreen) => {
     setScreen((prev) => {
@@ -229,6 +264,10 @@ export function ShellNavigationProvider({ children }: { children: React.ReactNod
     setInfiniteCanvasKeepAlive(true);
     setScreen('infinite-canvas');
   }, []);
+  const openSlots = useCallback(() => {
+    setSlotsKeepAlive(true);
+    setScreen('slots');
+  }, []);
   const openCanvasWorkspace = useCallback(() => {
     setInfiniteCanvasKeepAlive(true);
     setScreen('infinite-canvas');
@@ -271,6 +310,7 @@ export function ShellNavigationProvider({ children }: { children: React.ReactNod
       nineGridKeepAlive,
       directorWorkbenchKeepAlive,
       infiniteCanvasKeepAlive,
+      slotsKeepAlive,
       openCover,
       openStudio,
       openImageEditor,
@@ -279,6 +319,7 @@ export function ShellNavigationProvider({ children }: { children: React.ReactNod
       openDirectorWithStoryboardShot,
       openInfiniteCanvas,
       openCanvasWorkspace,
+      openSlots,
       openMyFavorites,
       openPersonal,
       openGallery,
@@ -297,6 +338,7 @@ export function ShellNavigationProvider({ children }: { children: React.ReactNod
       nineGridKeepAlive,
       directorWorkbenchKeepAlive,
       infiniteCanvasKeepAlive,
+      slotsKeepAlive,
       openCover,
       openStudio,
       openImageEditor,
@@ -305,6 +347,7 @@ export function ShellNavigationProvider({ children }: { children: React.ReactNod
       openDirectorWithStoryboardShot,
       openInfiniteCanvas,
       openCanvasWorkspace,
+      openSlots,
       openMyFavorites,
       openPersonal,
       openGallery,

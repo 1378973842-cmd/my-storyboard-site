@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Dices,
   Folder,
   FolderOpen,
   Home,
@@ -197,7 +198,7 @@ const COVER_HOME_BRAND_CLASS =
 const COVER_HOME_NAV_CLASS =
   'pointer-events-none !absolute inset-x-0 top-0 z-[2] flex items-center justify-between px-3 pt-3 md:px-5 md:pt-3.5';
 
-export type StudioNavId = 'cover' | 'storyboard' | 'canvas' | 'grid' | 'editor' | 'director';
+export type StudioNavId = 'cover' | 'storyboard' | 'canvas' | 'grid' | 'editor' | 'director' | 'slots';
 
 type NavItem = {
   id: Exclude<StudioNavId, 'cover'>;
@@ -246,7 +247,7 @@ const SUB_PAGE_TITLES: Record<NonNullable<StudioTopNavProps['subPage']>, string>
   'admin-platform-errors': '报错日志',
 };
 
-type CoverCenterNavId = 'home' | 'workspace' | 'personal' | 'gallery';
+type CoverCenterNavId = 'home' | 'workspace' | 'slots' | 'personal' | 'gallery';
 
 type CoverCenterNavItem = {
   id: CoverCenterNavId;
@@ -992,6 +993,7 @@ export const StudioTopNav: React.FC<StudioTopNavProps> = ({
     openCover,
     openInfiniteCanvas,
     openCanvasWorkspace,
+    openSlots,
     openPersonal,
     openGallery,
     openAdminUsers,
@@ -1028,6 +1030,7 @@ export const StudioTopNav: React.FC<StudioTopNavProps> = ({
     (screen === 'cover' ||
       screen === 'personal' ||
       screen === 'gallery' ||
+      screen === 'slots' ||
       screen === 'infinite-canvas') &&
     !(screen === 'infinite-canvas' && canvasBoardOpen);
   const isCoverHomeNav = isOverlayNav && isFourTabShell && !subPage && !hideFeatureNav;
@@ -1070,6 +1073,13 @@ export const StudioTopNav: React.FC<StudioTopNavProps> = ({
       icon: Layers2,
       onClick: openCanvasWorkspace,
       active: screen === 'infinite-canvas',
+    },
+    {
+      id: 'slots',
+      label: 'Slots 工作区',
+      icon: Dices,
+      onClick: openSlots,
+      active: screen === 'slots',
     },
     {
       id: 'personal',
