@@ -71,7 +71,8 @@ import { groundedSearch } from './core/groundedSearch';
 import { buildCompositeFilterGraph, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
 import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, executeLiveTool, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
-import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
+import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
+import { decodeUploadWebPath, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
 import {
   CHANNEL_RULES,
@@ -166,6 +167,7 @@ import {
   listScopedAgentMemory,
   rankAgentMemories,
   recallAgentMemory,
+  recallFromMemoryItems,
   upsertAgentMemory,
 } from './server/agentMemoryStore';
 import {
@@ -10075,6 +10077,200 @@ function runBatchM52Regression(): void {
   assert.match(panelSrc, /setAttachments\(remainingAttachments\)[\s\S]*await sendText\(/);
 }
 
+/** 批次 M5.4 回归：验证中文上传解码、导入节点 name/mediaKind、update_node_config 改名同步、跨画布记忆召回与网络日志兜底 */
+async function runBatchM54Regression(): Promise<void> {
+  // 1) protectedUploads 中文路径 URL 解码与路径穿越/异常编码防御
+  assert.equal(
+    decodeUploadWebPath('/uploads/asset-library/u1/lib_1_%E6%9E%97%E5%B0%8F%E9%9B%A8.jpg'),
+    '/uploads/asset-library/u1/lib_1_林小雨.jpg',
+  );
+  assert.equal(decodeUploadWebPath('/uploads/%E0%A4%A.jpg'), '/uploads/%E0%A4%A.jpg');
+  const tmpUploadRoot = mkdtempSync(path.join(tmpdir(), 'agent-m54-upload-'));
+  try {
+    const assetDir = path.join(tmpUploadRoot, 'public', 'uploads', 'asset-library', 'u1');
+    mkdirSync(assetDir, { recursive: true });
+    const chineseFile = path.join(assetDir, 'lib_1_林小雨.jpg');
+    writeFileSync(chineseFile, Buffer.from('fake-lin-xiaoyu-jpg'));
+    const resolved = uploadsAbsPath(tmpUploadRoot, '/uploads/asset-library/u1/lib_1_%E6%9E%97%E5%B0%8F%E9%9B%A8.jpg');
+    assert.equal(resolved, path.resolve(chineseFile));
+    assert.equal(uploadsAbsPath(tmpUploadRoot, '/uploads/%2e%2e/projects.db'), null);
+    assert.equal(uploadsAbsPath(tmpUploadRoot, '/uploads/asset-library/..%2f..%2fsecret.txt'), null);
+  } finally {
+    rmSync(tmpUploadRoot, { recursive: true, force: true });
+  }
+
+  // 2) import_library_asset_node 补齐 name & mediaKind，update_node_config 改 title 时联动更新占位/文件名类 name
+  const m54AssetRoot = mkdtempSync(path.join(tmpdir(), 'agent-m54-asset-'));
+  try {
+    mkdirSync(path.join(m54AssetRoot, 'public', 'uploads', 'canvas'), { recursive: true });
+    writeFileSync(path.join(m54AssetRoot, 'public', 'uploads', 'canvas', 'lin.jpg'), Buffer.from('fake-lin-jpg'));
+    initAssetLibraryStore(m54AssetRoot);
+    const canvasNodes: Array<Record<string, unknown>> = [
+      {
+        id: 'img_existing_raw',
+        type: 'image',
+        title: '',
+        name: 'canvas-output-123.jpg',
+        url: '/uploads/canvas/lin.jpg',
+        mediaKind: 'image',
+      },
+      {
+        id: 'img_existing_custom',
+        type: 'image',
+        title: '自定义标题',
+        name: '已锁定的浮层名称',
+        url: '/uploads/canvas/lin.jpg',
+        mediaKind: 'image',
+      },
+    ];
+    const recordedPatches: Array<Record<string, unknown>> = [];
+    const assetCtx = {
+      userId: 'm54_user_1',
+      canvasId: 'm54_canvas_1',
+      conversationId: 'm54_conv_1',
+      requestedPlaybookId: '',
+      effectivePlaybookId: '',
+      runtimePlaybooks: [],
+      turnIdMap: {},
+      visionInputs: [],
+      liveCreatedNodeIds: [],
+      visionRoot: m54AssetRoot,
+      taskSummary: '',
+      memoryItems: [],
+      gateFacts: {},
+      readCanvasNodes: () => canvasNodes,
+      readCanvasDoc: () => ({ nodes: canvasNodes, connections: [] }),
+      patchCanvas: (ops: Array<{ op: string; node?: Record<string, unknown>; nodeId?: string; patch?: Record<string, unknown> }>) => {
+        for (const op of ops) {
+          if (op.op === 'upsert_node' && op.node) {
+            canvasNodes.push(op.node);
+          } else if (op.op === 'patch_node' && op.patch) {
+            recordedPatches.push({ nodeId: op.nodeId, ...op.patch });
+          }
+        }
+        return { updated_at: Date.now(), nodes: canvasNodes, connections: [] };
+      },
+      notifyCanvasMutation: () => {},
+      notifyArtifactsUpdated: () => {},
+      notifyAnchorsHistory: () => {},
+      appendEffectedNodes: () => {},
+      resolveCleanNodePosition: () => ({ x: 100, y: 200 }),
+      assertAnchorNodesOnCanvas: () => '',
+      persistFacts: () => {},
+      normalizeArtifactKind: (v: unknown) => String(v || ''),
+      normalizeTaskStep: (v: unknown) => String(v || ''),
+    } as never;
+
+    const saveRes = JSON.parse((await executeLiveTool({
+      id: 'm54-save',
+      type: 'function',
+      function: { name: 'save_asset', arguments: JSON.stringify({ nodeId: 'img_existing_raw', name: '林小雨', assetType: 'character' }) },
+    }, assetCtx)).content);
+    assert.equal(saveRes.ok, true);
+
+    const importRes = JSON.parse((await executeLiveTool({
+      id: 'm54-import',
+      type: 'function',
+      function: { name: 'import_library_asset_node', arguments: JSON.stringify({ assetId: saveRes.assetId, title: '林小雨' }) },
+    }, assetCtx)).content);
+    assert.equal(importRes.ok, true);
+    const importedNode = canvasNodes.find((n) => n.id === importRes.nodeId);
+    assert.ok(importedNode);
+    assert.equal(importedNode.title, '林小雨');
+    assert.equal(importedNode.name, '林小雨');
+    assert.equal(importedNode.mediaKind, 'image');
+
+    const renameRes = JSON.parse((await executeLiveTool({
+      id: 'm54-rename',
+      type: 'function',
+      function: {
+        name: 'update_node_config',
+        arguments: JSON.stringify({
+          updates: [
+            { nodeId: 'img_existing_raw', patch: { title: '女主·初版三视图' } },
+            { nodeId: 'img_existing_custom', patch: { title: '新自定义标题' } },
+          ],
+        }),
+      },
+    }, assetCtx)).content);
+    assert.equal(renameRes.ok, true);
+    const rawPatch = recordedPatches.find((p) => p.nodeId === 'img_existing_raw');
+    assert.equal(rawPatch?.title, '女主·初版三视图');
+    assert.equal(rawPatch?.name, '女主·初版三视图');
+    const customPatch = recordedPatches.find((p) => p.nodeId === 'img_existing_custom');
+    assert.equal(customPatch?.title, '新自定义标题');
+    assert.equal(customPatch?.name, undefined, '已有独立可读 name 的节点改 title 时不得误覆盖 name');
+  } finally {
+    initAssetLibraryStore(process.cwd());
+    rmSync(m54AssetRoot, { recursive: true, force: true });
+  }
+
+  // 3) agentMemoryStore 中英文语义别名与 scope='user' 0 命中兜底
+  const m54MemDb = new Database(':memory:');
+  try {
+    initCanvasAgentMemorySchema(m54MemDb);
+    upsertAgentMemory(m54MemDb, 'u-m54', '', {
+      kind: 'preference',
+      key: '全局硬雷区-塑料网红脸与过曝紫光',
+      value: '用户明确要求以后绝对不要塑料网红脸和过曝紫色光',
+      source: 'agent',
+    });
+    upsertAgentMemory(m54MemDb, 'u-m54', 'canvas-a', {
+      kind: 'fact',
+      key: '旧画布设定',
+      value: '不应串入画布 B',
+      source: 'agent',
+    });
+
+    const hits = recallAgentMemory(m54MemDb, 'u-m54', 'canvas-b', {
+      query: '忌口 否决 风格 偏好',
+      scope: 'all',
+      limit: 20,
+    });
+    assert.ok(hits.some((item) => item.key === '全局硬雷区-塑料网红脸与过曝紫光'), '别名匹配应稳定命中全局硬雷区');
+
+    const unrelatedFallback = recallAgentMemory(m54MemDb, 'u-m54', 'canvas-b', {
+      query: '火星飞船发射场',
+      scope: 'all',
+      limit: 10,
+    });
+    assert.ok(unrelatedFallback.some((item) => item.scope === 'user' && item.key === '全局硬雷区-塑料网红脸与过曝紫光'), '0 命中时应兜底附带全局记忆');
+
+    const projectOnlyZero = recallAgentMemory(m54MemDb, 'u-m54', 'canvas-b', {
+      query: '火星飞船发射场',
+      scope: 'project',
+      limit: 10,
+    });
+    assert.equal(projectOnlyZero.length, 0, 'scope=project 查询不得混入 user 全局记忆');
+
+    const capSix = recallFromMemoryItems(
+      Array.from({ length: 7 }, (_, i) => ({
+        kind: 'preference',
+        key: `全局规则_${i}`,
+        value: '水墨画风材质要求',
+        scope: 'user' as const,
+        updated_at: 100 + i,
+      })),
+      { query: '火星飞船发射场', scope: 'user', limit: 10 },
+    );
+    assert.equal(capSix.length, 5, '0 命中兜底全局记忆最多返回 5 条');
+  } finally {
+    m54MemDb.close();
+  }
+
+  // 4) llmClient 网络错误日志与 fallbackModel 切换 + 工具数不变量
+  const errMeta = extractFetchErrorMeta({ message: 'fetch failed', cause: { code: 'ECONNRESET', errno: -4077, message: 'read ECONNRESET' } });
+  assert.equal(errMeta.causeCode, 'ECONNRESET');
+  assert.equal(errMeta.causeErrno, '-4077');
+  assert.match(formatFetchErrorDetail({ message: 'fetch failed', cause: { code: 'ECONNRESET', message: 'read ECONNRESET' } }), /ECONNRESET/);
+  const llmSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/llmClient.ts'), 'utf8');
+  assert.match(llmSrc, /\[canvas-agent\] llm network error/);
+  assert.match(llmSrc, /causeErrno/);
+  assert.match(llmSrc, /failover !== 'none'/);
+  assert.equal(allCanvasAITools.length + runtimeInspectionTools.length + postProductionTools.length, 38);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -10090,5 +10286,6 @@ runBatchM3Regression();
 runBatchM4Regression();
 await runBatchM5Regression();
 runBatchM52Regression();
+await runBatchM54Regression();
 
 console.log('canvas-agent self-check: ok');

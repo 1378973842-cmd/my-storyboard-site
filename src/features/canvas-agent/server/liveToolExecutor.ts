@@ -474,10 +474,13 @@ async function importLibraryAssetNodeHandler(ctx: LiveToolContext, args: Record<
   if (!asset) throw new Error(`素材库不存在 assetId：${assetId}。`);
   const assetUrl = validateLibraryAssetSource(assetId, asset.url).url;
   const { nodes, connections } = readCanvasDoc(ctx);
+  const displayTitle = String(args.title || asset.name || '素材库参考图').trim() || '素材库参考图';
   const node: Record<string, unknown> = {
     id: nextRuntimeId('img'),
     type: 'image',
-    title: String(args.title || asset.name || '素材库参考图'),
+    title: displayTitle,
+    name: displayTitle,
+    mediaKind: 'image',
     url: assetUrl,
     imageUrl: assetUrl,
     mediaUrl: assetUrl,
@@ -679,6 +682,26 @@ async function connectWorkflowEdgesHandler(ctx: LiveToolContext, args: Record<st
   return { content: JSON.stringify({ ok: true, idMap: {}, createdNodes: [], updatedNodeIds: [] }) };
 }
 
+/** 判断图片节点的 name 是否仍为缺失/文件名/占位或与旧 title 绑定，改 title 时应同步更新浮层显示的 name。 */
+function shouldSyncImageNodeName(existingName: unknown, existingTitle?: unknown, existingUrl?: unknown): boolean {
+  const raw = String(existingName || '').trim();
+  if (!raw) return true;
+  if (/^(?:空白图片|image|blank|output image|untitled|未命名)$/i.test(raw)) return true;
+  if (/\.(?:png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(raw)) return true;
+  if (/^(?:img|lib|canvas|upload|frame|screenshot|dsc|pxl|mmexport|wx_camera)[_-]?[a-z0-9_-]{4,}$/i.test(raw)) return true;
+  const urlBase = String(existingUrl || '').split('?')[0].split('/').pop() || '';
+  let decodedBase = urlBase;
+  try {
+    decodedBase = decodeURIComponent(urlBase);
+  } catch {
+    decodedBase = urlBase;
+  }
+  if ((urlBase && raw === urlBase) || (decodedBase && raw === decodedBase)) return true;
+  const prevTitle = String(existingTitle || '').trim();
+  if (prevTitle && raw === prevTitle) return true;
+  return false;
+}
+
 async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const { nodes, connections } = readCanvasDoc(ctx);
   const executingNodeIds = new Set<string>();
@@ -723,6 +746,15 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
     }
     if (String(target.type || '') === 'video') {
       syncVideoRatioFields(target, patch);
+    }
+    if (
+      String(target.type || '') === 'image'
+      && typeof patch.title === 'string'
+      && patch.title.trim()
+      && patch.name === undefined
+      && shouldSyncImageNodeName(target.name, target.title, target.url)
+    ) {
+      patch.name = patch.title.trim();
     }
     planned.push({ target, targetId, patch });
   }

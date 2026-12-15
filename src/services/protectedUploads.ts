@@ -14,14 +14,26 @@ import {
 } from "./ossStore.js";
 import { randomUUID } from "crypto";
 
-function uploadsAbsPath(projectRoot: string, webPath: string): string | null {
-  const rel = String(webPath || "")
+export function decodeUploadWebPath(rawPath: string): string {
+  const input = String(rawPath || "");
+  let decoded = input;
+  try {
+    decoded = decodeURIComponent(input);
+  } catch {
+    decoded = input;
+  }
+  const normalized = decoded.replace(/\\/g, "/");
+  return normalized.startsWith("/uploads/") ? normalized : `/uploads${normalized}`;
+}
+
+export function uploadsAbsPath(projectRoot: string, webPath: string): string | null {
+  const rel = decodeUploadWebPath(webPath)
     .replace(/^\/uploads\//, "")
     .replace(/\\/g, "/");
   if (!rel || rel.includes("..")) return null;
-  const abs = path.join(projectRoot, "public", "uploads", rel);
-  const root = path.join(projectRoot, "public", "uploads");
-  if (!abs.startsWith(root)) return null;
+  const root = path.resolve(projectRoot, "public", "uploads");
+  const abs = path.resolve(root, rel);
+  if (abs !== root && !abs.startsWith(root + path.sep)) return null;
   return abs;
 }
 
@@ -68,7 +80,7 @@ function serveProtectedUpload(
   req: Request,
   res: Response
 ): void {
-  const webPath = req.path.startsWith("/uploads/") ? req.path : `/uploads${req.path}`;
+  const webPath = decodeUploadWebPath(req.path);
   const userId = req.authUser?.id ?? null;
   if (!canAccessUploadPath(db, webPath, userId)) {
     res.status(403).json({ error: "无权访问该文件" });
@@ -186,8 +198,14 @@ export function registerProtectedUploadRoutes(
 
   /** 灯箱/预览用：签名直链让浏览器打阿里云，避免 2G ECS 转发整图。画笔/裁剪仍走同源 /uploads。 */
   app.get("/api/uploads/signed", requireAuth, (req, res) => {
-    const raw = String(req.query.path || req.query.url || "").trim();
-    const webPath = raw.split("?")[0];
+    const raw = String(req.query.path || req.query.url || "").trim().split("?")[0];
+    let webPath = raw;
+    try {
+      webPath = decodeURIComponent(raw);
+    } catch {
+      webPath = raw;
+    }
+    webPath = webPath.replace(/\\/g, "/");
     if (!webPath.startsWith("/uploads/") || webPath.includes("..")) {
       res.status(400).json({ error: "bad path" });
       return;
@@ -209,7 +227,14 @@ export function registerProtectedUploadRoutes(
     let exp = Date.now() + 8 * 1000;
     let via: "oss" | "local" = "local";
     for (const raw of rawPaths.slice(0, 80)) {
-      const webPath = String(raw || "").trim().split("?")[0];
+      const stripped = String(raw || "").trim().split("?")[0];
+      let webPath = stripped;
+      try {
+        webPath = decodeURIComponent(stripped);
+      } catch {
+        webPath = stripped;
+      }
+      webPath = webPath.replace(/\\/g, "/");
       if (!webPath.startsWith("/uploads/") || webPath.includes("..")) continue;
       if (!canAccessUploadPath(db, webPath, userId)) continue;
       const signed = signedReadForPath(webPath);

@@ -185,10 +185,20 @@ export type AgentMemoryRecallOptions = {
 
 export type RecalledAgentMemory = AgentMemoryRow & { scope: AgentMemoryScope };
 
+const PREFERENCE_QUERY_ALIASES = [
+  '偏好', '风格', '忌口', '雷区', '否决', '禁止', '禁忌', '画风', '调性', '口味', '审美', '不要',
+  'preference', 'veto', 'style', 'ban', 'avoid',
+] as const;
+
+const FACT_QUERY_ALIASES = [
+  '设定', '事实', '角色', '锚点', '背景', '世界观', '人物', '场景',
+  'fact', 'character', 'anchor', 'setting',
+] as const;
+
 /**
  * 纯函数记忆按需检索引擎：
  * - 无 query 时返回作用域内最近更新的 limit 条（all 作用域下项目记忆优先）；
- * - 有 query 时按空白/标点分词做大小写不敏感匹配，命中 key 权重高于 value/kind。
+ * - 有 query 时按空白/标点分词做大小写不敏感匹配，并结合 kind 中英文语义别名与 user 全局兜底。
  */
 export function recallFromMemoryItems(
   items: ReadonlyArray<{
@@ -240,7 +250,11 @@ export function recallFromMemoryItems(
     tokens = fallback.length ? [...new Set(fallback)] : [query.toLowerCase()];
   }
 
-  return candidates
+  const queryLower = query.toLowerCase();
+  const wantsPreference = PREFERENCE_QUERY_ALIASES.some((alias) => queryLower.includes(alias) || tokens.includes(alias));
+  const wantsFact = FACT_QUERY_ALIASES.some((alias) => queryLower.includes(alias) || tokens.includes(alias));
+
+  const matchedItems = candidates
     .map((item) => {
       const key = item.key.toLowerCase();
       const value = item.value.toLowerCase();
@@ -251,6 +265,8 @@ export function recallFromMemoryItems(
         if (value.includes(token)) base += 2;
         if (kind.includes(token)) base += 1;
       }
+      if (item.kind === "preference" && wantsPreference) base += 1.5;
+      if (item.kind === "fact" && wantsFact) base += 1.5;
       if (!base) return null;
       const scopeWeight = item.scope === "project" ? 1.15 : 1;
       const score = Math.round(base * scopeWeight * 1000) / 1000;
@@ -262,8 +278,34 @@ export function recallFromMemoryItems(
       || (a.item.scope === b.item.scope ? 0 : a.item.scope === "project" ? -1 : 1)
       || b.item.updated_at - a.item.updated_at
     ))
-    .slice(0, limit)
     .map((entry) => entry.item);
+
+  // 若用户在 user 全局作用域有长期记录，但本次 query 因用词差异未命中任何 scope='user' 条目，
+  // 兜底附带最近最多 5 条全局记忆，避免跨画布开局漏掉硬雷区或长期偏好。
+  if (scope !== "project" && !matchedItems.some((item) => item.scope === "user")) {
+    const fallbackUserItems = candidates
+      .filter((item) => item.scope === "user")
+      .sort((a, b) => b.updated_at - a.updated_at)
+      .slice(0, 5);
+    if (fallbackUserItems.length > 0) {
+      const deduped: RecalledAgentMemory[] = [];
+      const seen = new Set<string>();
+      const pushUnique = (item: RecalledAgentMemory) => {
+        const sig = `${item.scope}:${item.kind}:${item.key}`;
+        if (seen.has(sig)) return;
+        seen.add(sig);
+        deduped.push(item);
+      };
+      const headBudget = matchedItems.length + fallbackUserItems.length <= limit
+        ? matchedItems.length
+        : Math.max(0, limit - fallbackUserItems.length);
+      for (const item of matchedItems.slice(0, headBudget)) pushUnique(item);
+      for (const item of fallbackUserItems) pushUnique(item);
+      return deduped.slice(0, limit);
+    }
+  }
+
+  return matchedItems.slice(0, limit);
 }
 
 /**

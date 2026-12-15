@@ -362,11 +362,31 @@ export function normalizeResponsesToolResponse(data: Record<string, unknown>): R
   };
 }
 
+export function extractFetchErrorMeta(error: unknown): {
+  name: string;
+  message: string;
+  causeCode: string;
+  causeErrno: string;
+  causeMessage: string;
+} {
+  const row = (error || {}) as {
+    name?: unknown;
+    message?: unknown;
+    cause?: { code?: unknown; errno?: unknown; message?: unknown };
+  };
+  const name = typeof row.name === 'string' && row.name ? row.name : (error instanceof Error ? error.name : 'Error');
+  const message = typeof row.message === 'string' && row.message ? row.message : String(error || 'fetch failed');
+  const causeCode = String(row.cause?.code || '').trim();
+  const causeErrno = row.cause?.errno !== undefined && row.cause?.errno !== null ? String(row.cause.errno).trim() : '';
+  const causeMessage = String(row.cause?.message || '').trim();
+  return { name, message, causeCode, causeErrno, causeMessage };
+}
+
 export function formatFetchErrorDetail(error: unknown): string {
-  const row = (error || {}) as { message?: unknown; cause?: { code?: unknown; message?: unknown } };
-  const base = typeof row.message === 'string' && row.message ? row.message : String(error || 'fetch failed');
-  const cause = String(row.cause?.code || row.cause?.message || '').trim();
-  return cause && !base.includes(cause) ? `${base}（cause: ${cause}）` : base;
+  const { message, causeCode, causeMessage } = extractFetchErrorMeta(error);
+  const parts = [causeCode, causeMessage].filter((part, index, list) => Boolean(part) && list.indexOf(part) === index);
+  const cause = parts.join(': ');
+  return cause && !message.includes(cause) ? `${message}（cause: ${cause}）` : message;
 }
 
 function isRetryableResponsesError(error: unknown): boolean {
@@ -503,14 +523,31 @@ async function callModelViaResponses(
         }
         throw new Error('GPT-6.1 responses 请求超时（120s 无数据 / 240s 总时长）。');
       }
+      const errMeta = extractFetchErrorMeta(error);
+      const retryable = isRetryableResponsesError(error);
+      const willRetry = !emittedText && attempt < 2 && retryable;
+      const failover = !emittedText && !willRetry && hasFallback && retryable ? fallbackModel : 'none';
+      console.warn('[canvas-agent] responses llm network error', {
+        model,
+        attempt: attempt + 1,
+        maxAttempts: 3,
+        emittedText,
+        name: errMeta.name,
+        message: errMeta.message,
+        causeCode: errMeta.causeCode,
+        causeErrno: errMeta.causeErrno,
+        causeMessage: errMeta.causeMessage,
+        willRetry,
+        failover,
+      });
       if (emittedText) {
         throw new Error(`GPT-6.1 responses 流式中断（已接收部分输出，已停止重试以避免正文重复）：${formatFetchErrorDetail(error)}`);
       }
-      if (attempt < 2 && isRetryableResponsesError(error)) {
+      if (willRetry) {
         await abortableSleep(attempt === 0 ? 800 : 1800, signal);
         continue;
       }
-      if (hasFallback && isRetryableResponsesError(error)) {
+      if (failover !== 'none') {
         return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta);
       }
       throw new Error(`GPT-6.1 responses 请求失败：${formatFetchErrorDetail(error)}`);
@@ -654,8 +691,11 @@ export async function callModel(
       raw = parsedResponse.raw;
       data = parsedResponse.data;
     } catch (error) {
+      if (signal.aborted || (error instanceof Error && error.message === '请求已中止')) {
+        throw new Error('请求已中止');
+      }
+      const hasFallback = Boolean(fallbackModel && model !== fallbackModel);
       if (timedOut) {
-        const hasFallback = Boolean(fallbackModel && model !== fallbackModel);
         console.warn('[canvas-agent] llm timeout', {
           model,
           timeoutKind,
@@ -687,10 +727,34 @@ export async function callModel(
         }
         throw new Error('模型请求超时（120s 无数据 / 240s 总时长）。');
       }
-      if (emittedText || attempt === 2) throw error;
-      if (signal.aborted) throw new Error('请求已中止');
-      await abortableSleep(attempt === 0 ? 800 : 1800, signal);
-      continue;
+      const errMeta = extractFetchErrorMeta(error);
+      const willRetry = !emittedText && attempt < 2;
+      const failover = !emittedText && attempt === 2 && hasFallback ? fallbackModel : 'none';
+      console.warn('[canvas-agent] llm network error', {
+        model,
+        attempt: attempt + 1,
+        maxAttempts: 3,
+        waitedSec: Math.round((Date.now() - attemptStartedAt) / 1000),
+        emittedText,
+        name: errMeta.name,
+        message: errMeta.message,
+        causeCode: errMeta.causeCode,
+        causeErrno: errMeta.causeErrno,
+        causeMessage: errMeta.causeMessage,
+        willRetry,
+        failover,
+      });
+      if (emittedText) {
+        throw new Error(`模型流式中断（已接收部分输出，已停止重试以避免正文重复）：${formatFetchErrorDetail(error)}`);
+      }
+      if (willRetry) {
+        await abortableSleep(attempt === 0 ? 800 : 1800, signal);
+        continue;
+      }
+      if (failover !== 'none') {
+        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta);
+      }
+      throw new Error(formatFetchErrorDetail(error));
     } finally {
       if (idleTimer) clearTimeout(idleTimer);
       clearTimeout(totalTimer);
