@@ -324,7 +324,7 @@ async function recallMemoryHandler(ctx: LiveToolContext, args: Record<string, un
 
 async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const kind = ctx.normalizeArtifactKind(args.kind) as TaskArtifactKind;
-  if (!['draft', 'index', 'anchors', 'storyboard'].includes(kind)) throw new Error('未知的产物类型');
+  if (!['draft', 'index', 'anchors', 'storyboard', 'refs'].includes(kind)) throw new Error('未知的产物类型');
   const expectedVersion = args.expectedVersion !== undefined && args.expectedVersion !== null && args.expectedVersion !== ''
     ? Number(args.expectedVersion)
     : undefined;

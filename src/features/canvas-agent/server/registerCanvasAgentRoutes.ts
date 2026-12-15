@@ -2681,7 +2681,7 @@ export function registerCanvasAgentRoutes(
               }
             } else if (call.function.name === 'write_task_artifact') {
               const kind = normalizeArtifactKind(args.kind) as TaskArtifactKind;
-              if (!['draft', 'index', 'anchors', 'storyboard'].includes(kind)) throw new Error('未知的产物类型');
+              if (!['draft', 'index', 'anchors', 'storyboard', 'refs'].includes(kind)) throw new Error('未知的产物类型');
               if (kind === 'anchors' && !declaredNodeIds(String(args.content || '')).length) {
                 throw new Error('anchors.md 没有真实节点 id：先 create_canvas_nodes 建锚点节点，再把真实 id 写进 anchors.md。');
               }

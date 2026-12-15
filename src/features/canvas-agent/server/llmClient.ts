@@ -148,9 +148,9 @@ export const TOOL_ARG_SHAPES: Record<string, string> = {
   update_node_config: '{"updates":[{"nodeId":"...","patch":{...}}]}',
   ask_user: '{"cards":[{"mode":"single|multiple","question":"...","options":[...]}]}',
   confirm_character_anchor: '{"kind":"reference|three-view","nodeId":"...","role":"protagonist|opponent|scene"}',
-  write_task_artifact: '{"kind":"draft|index|anchors|storyboard","content":"..."}',
+  write_task_artifact: '{"kind":"draft|index|anchors|storyboard|refs","content":"..."}',
   complete_task_step: '{"step":"draft|anchors|storyboard|review|anchor_runs|storyboard_runs|compose"}',
-  read_task_artifact: '{"kind":"draft|index|anchors|storyboard","offset":0,"length":8000}',
+  read_task_artifact: '{"kind":"draft|index|anchors|storyboard|refs","offset":0,"length":8000}',
   read_skill_file: '{"file":"knowledge.md"}',
   start_production_task: '{"title":"...","goal":"..."}',
 };
@@ -191,7 +191,7 @@ export function toolEnumsIssue(call: ToolCall): string {
       || allow('review', args.review, ['ok', 'rework']);
   }
   if (call.function.name === 'write_task_artifact' || call.function.name === 'read_task_artifact') {
-    return allow('kind', args.kind, ['draft', 'index', 'anchors', 'storyboard']);
+    return allow('kind', args.kind, ['draft', 'index', 'anchors', 'storyboard', 'refs']);
   }
   if (call.function.name === 'complete_task_step') {
     return allow('step', args.step, ['draft', 'anchors', 'storyboard', 'review', 'anchor_runs', 'storyboard_runs', 'compose']);

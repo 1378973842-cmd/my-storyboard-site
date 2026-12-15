@@ -503,11 +503,15 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'get_node_details',
-      description: '读取画布节点实时参数（模型、时长、比例、prompt、运行状态、错误、产物地址）；长文本支持 offset/limit 分页。',
+      description: '读取画布节点实时参数（模型、时长、比例、prompt、运行状态、错误、产物地址）；对图片节点或已有静态图产出的节点默认附带图像像素供直接观察（最多 6 张），仅查纯文本状态时可设 includeImages=false；长文本支持 offset/limit 分页。',
       parameters: {
         type: 'object',
         properties: {
           nodeIds: { type: 'array', items: { type: 'string' } },
+          includeImages: {
+            type: 'boolean',
+            description: '对图片节点或已有静态图产出的节点默认附带图像像素供直接观察，最多 6 张；仅查纯文本状态时可设为 false（默认 true）。',
+          },
           offset: { type: 'number' },
           limit: { type: 'number' },
         },
@@ -845,23 +849,27 @@ export async function executeInspectionTool(
     const nodeType = String(args.nodeType || '');
     const lifecycle = String(args.lifecycle || '');
     const includeDeprecated = args.includeDeprecated === true || lifecycle === 'discarded';
-    const results = canvasNodes.filter((n) => {
+    const results = canvasNodes.map((n) => {
       const deprecated = n.deprecated === true || n.agentLifecycle === 'discarded';
+      const mediaUrl = String(n.type || '') === 'video'
+        ? videoNodeUrl(n)
+        : (extractNodeImageUrl(n) || String(n.url || '').trim());
+      const state = deprecated || n.agentLastError || n.runStatus === 'failed'
+        ? 'discarded' : mediaUrl && !n.agentStale ? 'effective' : 'created';
+      return { n, deprecated, mediaUrl, state };
+    }).filter(({ n, deprecated, state }) => {
       if (deprecated && !includeDeprecated) return false;
       const blob = `${String(n.id || '')} ${String(n.title || '')} ${String(n.prompt || '')}`.toLowerCase();
-      const url = String(n.url || n.videoUrl || (Array.isArray(n.generatedOutputs) ? n.generatedOutputs[0] : '') || '');
-      const state = deprecated || n.agentLastError || n.runStatus === 'failed'
-        ? 'discarded' : url && !n.agentStale ? 'effective' : 'created';
       return (!query || blob.includes(query)) && (!nodeType || String(n.type || '') === nodeType) && (!lifecycle || state === lifecycle);
-    }).sort((a, b) => Number(Boolean(a.deprecated)) - Number(Boolean(b.deprecated)))
-      .map((n) => ({
+    }).sort((a, b) => Number(a.deprecated) - Number(b.deprecated))
+      .map(({ n, deprecated, mediaUrl, state }) => ({
         id: n.id,
         type: n.type,
         title: n.title,
-        lifecycle: n.deprecated ? 'discarded' : n.agentLastError || n.runStatus === 'failed' ? 'discarded' : 'created',
-        deprecated: n.deprecated === true,
+        lifecycle: state,
+        deprecated,
         supersededBy: String(n.supersededBy || ''),
-        url: sanitizeToolUrl(n.type === 'video' ? videoNodeUrl(n) : n.url),
+        url: sanitizeToolUrl(mediaUrl),
       }));
     return JSON.stringify({ results });
   }
@@ -887,6 +895,26 @@ export async function executeInspectionTool(
     });
   }
   if (call.function.name === 'get_node_details') {
+    const includeImages = args.includeImages !== false;
+    let visionImagesAttached = 0;
+    if (includeImages) {
+      const seenNodeIds = new Set<string>();
+      const seenImageUrls = new Set<string>();
+      for (const n of selected) {
+        if (visionImagesAttached >= 6) break;
+        const nodeType = String(n.type || '').toLowerCase();
+        if (nodeType === 'video' || nodeType === 'audio') continue;
+        const nodeKey = String(n.id || '').trim();
+        if (nodeKey && seenNodeIds.has(nodeKey)) continue;
+        const candidateUrl = extractNodeImageUrl(n);
+        if (!candidateUrl || /^data:/i.test(candidateUrl) || isVideoLikeUrl(candidateUrl) || candidateUrl.startsWith('blob:')) continue;
+        if (seenImageUrls.has(candidateUrl)) continue;
+        if (nodeKey) seenNodeIds.add(nodeKey);
+        seenImageUrls.add(candidateUrl);
+        if (!visionInputs.includes(candidateUrl)) visionInputs.push(candidateUrl);
+        visionImagesAttached += 1;
+      }
+    }
     const offsetRequested = args.offset !== undefined;
     const limitRequested = args.limit !== undefined;
     const requestedOffset = Math.max(0, Math.floor(Number(args.offset) || 0));
@@ -911,8 +939,10 @@ export async function executeInspectionTool(
         limit: requestedLimit,
         hasMore: nextOffset < totalChars,
         nextOffset,
+        visionImagesAttached,
       });
     }
+    return JSON.stringify({ nodes: summary, visionImagesAttached });
   }
   return JSON.stringify({ nodes: summary });
 }

@@ -734,6 +734,49 @@ function revokeAttachmentUrls(items: ReadonlyArray<{ url: string }>): void {
   }
 }
 
+async function homeAttachmentToFile(att: ComposerAttachment): Promise<File | null> {
+  const url = String(att.url || '').trim();
+  if (!url) return null;
+  const mimeExt = (mime: string) => {
+    const sub = (mime.split('/')[1] || 'png').split('+')[0].toLowerCase();
+    return sub === 'jpeg' ? 'jpg' : sub || 'png';
+  };
+  const filenameWithExt = (rawName: string, mime: string) => {
+    const base = String(rawName || '').trim() || `reference-${Date.now()}`;
+    return /\.[a-z0-9]{2,5}$/i.test(base) ? base : `${base}.${mimeExt(mime)}`;
+  };
+  try {
+    if (/^data:/i.test(url)) {
+      const matched = /^data:([^;,]+)?(?:;(base64))?,(.*)$/i.exec(url);
+      if (!matched) return null;
+      const mime = (matched[1] || 'image/png').trim();
+      const isBase64 = Boolean(matched[2]);
+      const payload = matched[3] || '';
+      let buffer: ArrayBuffer;
+      if (isBase64) {
+        const binary = atob(payload);
+        buffer = new ArrayBuffer(binary.length);
+        const bytes = new Uint8Array(buffer);
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      } else {
+        const encoded = new TextEncoder().encode(decodeURIComponent(payload));
+        buffer = encoded.slice().buffer;
+      }
+      return new File([buffer], filenameWithExt(att.name, mime), { type: mime });
+    }
+    if (/^blob:/i.test(url)) {
+      const response = await fetch(url);
+      if (!response.ok) return null;
+      const blob = await response.blob();
+      const mime = blob.type || 'image/png';
+      return new File([blob], filenameWithExt(att.name, mime), { type: mime });
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function UserMessageBody({
   content,
   skillLabel,
@@ -2816,10 +2859,58 @@ export function AgentFloatingPanel({
       return;
     }
     homeLaunchRef.current = null;
-    void sendText(payload.prompt || '', messages, undefined, false).finally(() => {
-      setAttachments([]);
-      setHomeScriptMention(null);
-    });
+    void (async () => {
+      const allAttachments: ComposerAttachment[] = (payload.attachments || []).map((file) => ({
+        id: file.id,
+        name: file.name,
+        url: file.url,
+        media: file.media,
+      }));
+      const imageAttachments = allAttachments.filter((file) => file.media === 'image');
+      const nonImageAttachments = allAttachments.filter((file) => file.media !== 'image');
+      const nodeTokens: string[] = [];
+      const fallbackAttachments: ComposerAttachment[] = [];
+      const nodeizedAttachments: ComposerAttachment[] = [];
+      if (imageAttachments.length) {
+        setMediaUploading(true);
+        try {
+          for (const att of imageAttachments) {
+            try {
+              const file = await homeAttachmentToFile(att);
+              if (!file) {
+                fallbackAttachments.push(att);
+                continue;
+              }
+              const created = await importMediaFilesForAgent([file]);
+              const nodeId = String(created[0]?.id || '').trim();
+              if (!nodeId) {
+                fallbackAttachments.push(att);
+                continue;
+              }
+              nodeTokens.push(`{{${nodeId}}}`);
+              nodeizedAttachments.push(att);
+            } catch {
+              fallbackAttachments.push(att);
+            }
+          }
+        } finally {
+          setMediaUploading(false);
+        }
+      }
+      const basePrompt = String(payload.prompt || '').trim();
+      const missingTokens = nodeTokens.filter((token) => !basePrompt.includes(token));
+      const finalPrompt = [missingTokens.join(' '), basePrompt].filter(Boolean).join(' ').trim();
+      try {
+        await sendText(finalPrompt, messages, undefined, false, {
+          attachments: [...fallbackAttachments, ...nonImageAttachments],
+          ...(payload.skillId ? { playbookId: payload.skillId } : {}),
+        });
+      } finally {
+        if (nodeizedAttachments.length) revokeAttachmentUrls(nodeizedAttachments);
+        setAttachments([]);
+        setHomeScriptMention(null);
+      }
+    })();
   }, [activeCanvasId, homeLaunchNonce, messages, open, playbookId, sendText, streaming, visible]);
 
   useEffect(() => {

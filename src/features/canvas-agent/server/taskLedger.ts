@@ -16,7 +16,7 @@ export type TaskStep =
   | 'storyboard_runs'
   | 'compose';
 
-export type TaskArtifactKind = 'draft' | 'index' | 'anchors' | 'storyboard';
+export type TaskArtifactKind = 'draft' | 'index' | 'anchors' | 'storyboard' | 'refs';
 
 export type TaskTodo = {
   step: TaskStep;
@@ -73,7 +73,7 @@ export type WriteArtifactResult =
   | {
       ok: true;
       conflict?: false;
-      state: TaskState;
+      state: TaskState | null;
       chars: number;
       version: number;
       shared: boolean;
@@ -81,7 +81,7 @@ export type WriteArtifactResult =
   | {
       ok: false;
       conflict: true;
-      state: TaskState;
+      state: TaskState | null;
       chars: number;
       version: number;
       currentVersion: number;
@@ -107,6 +107,7 @@ const ARTIFACT_FILES: Record<TaskArtifactKind, string> = {
   index: 'index.md',
   anchors: 'anchors.md',
   storyboard: 'storyboard.md',
+  refs: 'refs.md',
 };
 
 const ARTIFACT_MAX_CHARS = 200_000;
@@ -376,8 +377,11 @@ export function writeTaskArtifact(
     ? appendOrOptions
     : maybeOptions;
   const resolvedCid = safeCanvasId(options?.canvasId);
-  const state = ensureTask(conversationId, resolvedCid ? { canvasId: resolvedCid } : {});
-  const targetCid = safeCanvasId(resolvedCid || state.canvasId || '');
+  const isRefs = kind === 'refs';
+  const state = isRefs
+    ? readTaskState(conversationId)
+    : ensureTask(conversationId, resolvedCid ? { canvasId: resolvedCid } : {});
+  const targetCid = safeCanvasId(resolvedCid || state?.canvasId || '');
   const shared = Boolean(targetCid);
   const relName = ARTIFACT_FILES[kind];
   const targetDir = shared ? workspaceDir(targetCid) : taskDir(conversationId);
@@ -432,17 +436,19 @@ export function writeTaskArtifact(
     updatedAt: now,
     updatedByConversationId: safeConversationId(conversationId),
   });
-  state.artifacts[kind] = {
-    path: relName,
-    chars: clipped.length,
-    updatedAt: now,
-    version: nextVersion,
-    shared,
-  };
-  applyNextActionForCurrent(state);
-  state.updatedAt = now;
-  atomicWrite(statePath(conversationId), JSON.stringify(state, null, 2));
-  atomicWrite(path.join(taskDir(conversationId), 'task.md'), renderTaskMarkdown(state));
+  if (state) {
+    state.artifacts[kind] = {
+      path: relName,
+      chars: clipped.length,
+      updatedAt: now,
+      version: nextVersion,
+      shared,
+    };
+    if (!isRefs) applyNextActionForCurrent(state);
+    state.updatedAt = now;
+    atomicWrite(statePath(conversationId), JSON.stringify(state, null, 2));
+    atomicWrite(path.join(taskDir(conversationId), 'task.md'), renderTaskMarkdown(state));
+  }
   return { ok: true, state, chars: clipped.length, version: nextVersion, shared };
 }
 
@@ -480,6 +486,7 @@ export function listTaskArtifacts(conversationId: string, canvasId?: string): Ta
     'anchors.md': '锚点集',
     'storyboard.md': '分镜表',
     'index.md': '分镜索引',
+    'refs.md': '参考图索引',
     'task.md': '任务总览',
   };
   const files: TaskArtifactFile[] = [];
@@ -555,12 +562,12 @@ export function readTaskArtifactSlice(
   const relName = ARTIFACT_FILES[kind];
   if (!relName) {
     throw new Error(
-      `read_task_artifact 的 kind 不合法：${kind || '（空）'}。合法值：draft、index、anchors、storyboard。请改成其中之一。`,
+      `read_task_artifact 的 kind 不合法：${kind || '（空）'}。合法值：draft、index、anchors、storyboard、refs。请改成其中之一。`,
     );
   }
   const state = readTaskState(conversationId);
   const loc = resolveArtifactLocation(conversationId, relName, canvasId || state?.canvasId);
-  if (!state && !existsSync(loc.file)) {
+  if (kind !== 'refs' && !state && !existsSync(loc.file)) {
     throw new Error('当前会话还没有账本。先调用 start_production_task 建账本，再读产物。');
   }
   if (!existsSync(loc.file)) {

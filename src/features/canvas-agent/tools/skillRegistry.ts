@@ -174,7 +174,7 @@ export function describeCreateCanvasNodes(keys: readonly string[]): string {
 }
 
 export function describeUpdateNodeConfig(keys: readonly string[]): string {
-  return `Propose safe configuration changes such as prompts, models, ratios or camera movement. Write updated prompt/text/story in the user's conversation language (or script language) — use vivid cinematic/photographic Chinese for Chinese chats rather than translating to English unless requested or for literal English on-screen text/logos, while preserving {原文} dialogue and {{node_key}} tokens. Accepted patch keys: ${keys.join(', ')}.`;
+  return `Propose safe configuration changes such as prompts, models, ratios, camera movement, or readable title/name for unnamed uploaded reference image nodes (e.g. IMG_0431). Write updated prompt/text/story in the user's conversation language (or script language) — use vivid cinematic/photographic Chinese for Chinese chats rather than translating to English unless requested or for literal English on-screen text/logos, while preserving {原文} dialogue and {{node_key}} tokens. Accepted patch keys: ${keys.join(', ')}.`;
 }
 
 export function rejectUnknownCanvasParamKeys(actions: CanvasAction[]): void {
@@ -386,10 +386,10 @@ export const coreCanvasTools: AIToolDefinition[] = [
     function: {
       name: 'write_task_artifact',
       description:
-        'Write a production artifact to the task ledger file (draft/index/anchors/storyboard). This is the authoritative source, not chat. Use append to stay within the 8192-token output budget; the 200,000-character file cap is unrelated. Optionally advance the storyboard cursor with the last 12 characters already registered.',
+        'Write a workspace/production artifact file (draft/index/anchors/storyboard/refs). This is the authoritative source, not chat. Use append to stay within the 8192-token output budget; the 200,000-character file cap is unrelated. "refs" (refs.md) is a lightweight canvas-shared reference image index table (3 columns: 可读别名 | {{nodeId}} | 可核对视觉特征) and is allowed even in non-Production / Direct Do mode without starting a production task; draft/index/anchors/storyboard remain Production-only. Optionally advance the storyboard cursor with the last 12 characters already registered.',
       parameters: objectSchema(
         {
-          kind: { type: 'string', enum: ['draft', 'index', 'anchors', 'storyboard'] },
+          kind: { type: 'string', enum: ['draft', 'index', 'anchors', 'storyboard', 'refs'] },
           content: { type: 'string' },
           append: { type: 'boolean' },
           mode: { type: 'string', enum: ['overwrite', 'append'] },
@@ -451,10 +451,10 @@ export const coreCanvasTools: AIToolDefinition[] = [
     function: {
       name: 'read_task_artifact',
       description:
-        'Read a production artifact from the task ledger file (draft/index/anchors/storyboard). Supports offset+limit for long files (limit default 6000, max 20000); returns totalChars/offset/limit/hasMore/nextOffset. Call this alone (not together with write/complete). Read the file instead of relying on memory.',
+        'Read a workspace/production artifact file (draft/index/anchors/storyboard/refs). "refs" (refs.md reference image index table) is readable in both Direct Do and Production modes. Supports offset+limit for long files (limit default 6000, max 20000); returns totalChars/offset/limit/hasMore/nextOffset. Call this alone (not together with write/complete). Read the file instead of relying on memory.',
       parameters: objectSchema(
         {
-          kind: { type: 'string', enum: ['draft', 'index', 'anchors', 'storyboard'] },
+          kind: { type: 'string', enum: ['draft', 'index', 'anchors', 'storyboard', 'refs'] },
           offset: { type: 'number' },
           limit: { type: 'number' },
           length: { type: 'number' },

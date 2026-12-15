@@ -70,7 +70,7 @@ import { groundedSearch } from './core/groundedSearch';
 import { postProductionTools } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
 import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, executeLiveTool, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
-import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, shouldStreamResponsesApi, shouldUseResponsesApiForTools } from './server/llmClient';
+import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
 import {
   buildCanvasChangelogPrompt,
@@ -9201,6 +9201,180 @@ function runBatchK3Regression() {
   assert.match(svgEditorSrc, /textAnchor/);
 }
 
+/** 批次 M1 回归：验证首页带图启动节点化、get_node_details 默认返图、search_canvas_nodes effective 修复、refs.md 闭环与提示词纪律 */
+async function runBatchM1Regression(): Promise<void> {
+  // 1) 工具 Schema 与工具数量不变量
+  assert.equal(coreCanvasTools.length, 15);
+  const allRegTools = [...new Set([
+    ...allCanvasAITools.map((t) => t.function.name),
+    ...runtimeInspectionTools.map((t) => t.function.name),
+    ...postProductionTools.map((t) => t.function.name),
+  ])];
+  assert.equal(allRegTools.length, 37);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
+  const writeArtifactTool = coreCanvasTools.find((t) => t.function.name === 'write_task_artifact');
+  const readArtifactTool = coreCanvasTools.find((t) => t.function.name === 'read_task_artifact');
+  assert.ok(writeArtifactTool?.function.parameters.properties?.kind?.enum?.includes('refs'));
+  assert.ok(readArtifactTool?.function.parameters.properties?.kind?.enum?.includes('refs'));
+  const updateConfigTool = coreCanvasTools.find((t) => t.function.name === 'update_node_config');
+  assert.match(updateConfigTool?.function.description || '', /title\/name/i);
+  const getNodeDetailsTool = runtimeInspectionTools.find((t) => t.function.name === 'get_node_details');
+  assert.equal(getNodeDetailsTool?.function.parameters.properties?.includeImages?.type, 'boolean');
+
+  // 2) taskLedger + liveToolExecutor + llmClient 的 refs 闭环（Direct Do 不创建 task-state.json）
+  const prevTaskDir = process.env.CANVAS_AGENT_TASK_DIR;
+  const prevWorkspaceDir = process.env.CANVAS_AGENT_WORKSPACE_DIR;
+  const m1TempDir = mkdtempSync(path.join(tmpdir(), 'canvas-agent-m1-'));
+  process.env.CANVAS_AGENT_TASK_DIR = path.join(m1TempDir, 'tasks');
+  process.env.CANVAS_AGENT_WORKSPACE_DIR = path.join(m1TempDir, 'workspaces');
+  try {
+    const directConv = 'm1-direct-conv-1';
+    const sharedCanvas = 'm1-shared-canvas-1';
+    const refsContent = '| 可读别名 | 节点ID | 可核对视觉特征 |\n|---|---|---|\n| 机甲主角 | {{img_1}} | 银白重甲、蓝光面罩、无字、角色正面 |';
+    const writtenDirect = writeTaskArtifact(directConv, 'refs', refsContent, false, { canvasId: sharedCanvas });
+    assert.equal(writtenDirect.ok, true);
+    assert.equal(writtenDirect.shared, true);
+    assert.equal(writtenDirect.version, 1);
+    assert.equal(writtenDirect.state, null);
+    assert.equal(readTaskState(directConv), null, 'Direct Do 写入 refs.md 严禁创建 task-state.json');
+
+    const sliced = readTaskArtifactSlice(directConv, 'refs', 0, 1000, sharedCanvas);
+    assert.equal(sliced.kind, 'refs');
+    assert.equal(sliced.shared, true);
+    assert.equal(sliced.version, 1);
+    assert.match(sliced.content, /机甲主角/);
+
+    const listed = listTaskArtifacts(directConv, sharedCanvas);
+    const refsEntry = listed.find((item) => item.path === 'refs.md');
+    assert.ok(refsEntry);
+    assert.equal(refsEntry.label, '参考图索引');
+    assert.equal(refsEntry.shared, true);
+
+    assert.equal(
+      toolEnumsIssue({ id: 'enum-w-refs', type: 'function', function: { name: 'write_task_artifact', arguments: '{"kind":"refs","content":"x"}' } }),
+      '',
+    );
+    assert.equal(
+      toolEnumsIssue({ id: 'enum-r-refs', type: 'function', function: { name: 'read_task_artifact', arguments: '{"kind":"refs"}' } }),
+      '',
+    );
+
+    const liveCtx = {
+      ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+      canvasId: 'm1-live-canvas',
+      conversationId: 'm1-live-conv',
+      normalizeArtifactKind: (raw: unknown) => String(raw || '').trim().replace(/\.md$/i, ''),
+    } as never;
+    const liveWrite = JSON.parse((await executeLiveTool({
+      id: 'm1-live-write-refs',
+      type: 'function',
+      function: { name: 'write_task_artifact', arguments: JSON.stringify({ kind: 'refs', content: '| 别名 | {{img_2}} | 特征 |' }) },
+    }, liveCtx)).content);
+    assert.equal(liveWrite.ok, true);
+    assert.equal(liveWrite.path, 'refs.md');
+    assert.equal(readTaskState('m1-live-conv'), null);
+
+    const liveRead = JSON.parse((await executeLiveTool({
+      id: 'm1-live-read-refs',
+      type: 'function',
+      function: { name: 'read_task_artifact', arguments: JSON.stringify({ kind: 'refs' }) },
+    }, liveCtx)).content);
+    assert.equal(liveRead.status, 'ok');
+    assert.equal(liveRead.kind, 'refs');
+    assert.match(liveRead.content, /img_2/);
+  } finally {
+    if (prevTaskDir === undefined) delete process.env.CANVAS_AGENT_TASK_DIR;
+    else process.env.CANVAS_AGENT_TASK_DIR = prevTaskDir;
+    if (prevWorkspaceDir === undefined) delete process.env.CANVAS_AGENT_WORKSPACE_DIR;
+    else process.env.CANVAS_AGENT_WORKSPACE_DIR = prevWorkspaceDir;
+    rmSync(m1TempDir, { recursive: true, force: true });
+  }
+
+  // 3) get_node_details 默认返图（去重、过滤 data: 与视频、最多 6 张，且支持 includeImages=false）
+  const detailNodes: Array<Record<string, unknown>> = [
+    { id: 'm1-vid', type: 'video', title: '视频节点', url: '/uploads/v.mp4' },
+    { id: 'm1-inline', type: 'image', title: '内联图', url: 'data:image/png;base64,AAAA' },
+    ...Array.from({ length: 8 }, (_, idx) => ({
+      id: `m1-img-${idx}`,
+      type: idx % 2 === 0 ? 'image' : 'generator',
+      title: `参考图-${idx}`,
+      url: `/uploads/m1-img-${idx}.png`,
+    })),
+    { id: 'm1-dup-url', type: 'image', title: '重复URL图', url: '/uploads/m1-img-0.png' },
+  ];
+  const defaultVision: string[] = [];
+  const defaultDetail = JSON.parse(await executeInspectionTool(
+    { function: { name: 'get_node_details', arguments: JSON.stringify({}) } },
+    detailNodes,
+    defaultVision,
+    process.cwd(),
+  ));
+  assert.equal(defaultVision.length, 6);
+  assert.equal(defaultDetail.visionImagesAttached, 6);
+  assert.ok(!defaultVision.some((u) => u.endsWith('.mp4') || u.startsWith('data:')));
+  assert.doesNotMatch(JSON.stringify(defaultDetail), /data:image\//);
+
+  const dupVision: string[] = [];
+  const dupDetail = JSON.parse(await executeInspectionTool(
+    { function: { name: 'get_node_details', arguments: JSON.stringify({ nodeIds: ['m1-img-0', 'm1-dup-url'] }) } },
+    detailNodes,
+    dupVision,
+    process.cwd(),
+  ));
+  assert.equal(dupVision.length, 1);
+  assert.equal(dupDetail.visionImagesAttached, 1);
+
+  const noImgVision: string[] = [];
+  const noImgDetail = JSON.parse(await executeInspectionTool(
+    { function: { name: 'get_node_details', arguments: JSON.stringify({ includeImages: false }) } },
+    detailNodes,
+    noImgVision,
+    process.cwd(),
+  ));
+  assert.equal(noImgVision.length, 0);
+  assert.equal(noImgDetail.visionImagesAttached, 0);
+
+  // 4) search_canvas_nodes 修复 lifecycle: 'effective'
+  const searchNodes: Array<Record<string, unknown>> = [
+    { id: 's-eff-img', type: 'image', title: '有效参考图', url: '/uploads/eff.png' },
+    { id: 's-eff-gen', type: 'generator', title: '已生成锚点', previewRoundUrls: ['/uploads/gen.png'] },
+    { id: 's-created', type: 'generator', title: '未运行节点', prompt: '待生成' },
+    { id: 's-discarded', type: 'generator', title: '废弃节点', url: '/uploads/old.png', deprecated: true },
+  ];
+  const searchEff = JSON.parse(await executeInspectionTool(
+    { function: { name: 'search_canvas_nodes', arguments: JSON.stringify({ lifecycle: 'effective' }) } },
+    searchNodes,
+    [],
+    process.cwd(),
+  ));
+  assert.deepEqual(searchEff.results.map((r: { id: string }) => r.id), ['s-eff-img', 's-eff-gen']);
+  assert.equal(searchEff.results[0].lifecycle, 'effective');
+  assert.equal(searchEff.results[1].lifecycle, 'effective');
+
+  const searchAll = JSON.parse(await executeInspectionTool(
+    { function: { name: 'search_canvas_nodes', arguments: JSON.stringify({ includeDeprecated: true }) } },
+    searchNodes,
+    [],
+    process.cwd(),
+  ));
+  assert.equal(searchAll.results.find((r: { id: string }) => r.id === 's-created')?.lifecycle, 'created');
+  assert.equal(searchAll.results.find((r: { id: string }) => r.id === 's-discarded')?.lifecycle, 'discarded');
+
+  // 5) turnContextBuilder 参考图持久记忆与跨压缩找回条款
+  const prefix = buildStaticSystemPrefix({ isSelfCheckRuntime: false, effectivePlaybookId: '', activePlaybookText: '' });
+  assert.match(prefix, /refs\.md/);
+  assert.match(prefix, /可读别名 \| \{\{nodeId\}\} \| 可核对视觉特征/);
+  assert.match(prefix, /read_task_artifact\('refs'\)/);
+  assert.match(buildCompactSummaryReminder('早期摘要', false), /refs\.md/);
+  assert.match(buildCompactSummaryReminder('早期摘要', true), /refs\.md/);
+
+  // 6) AgentFloatingPanel.tsx 首页带图启动自动节点化静态回归
+  const panelSrc = readFileSync(new URL('./ui/AgentFloatingPanel.tsx', import.meta.url), 'utf8');
+  assert.match(panelSrc, /homeAttachmentToFile/);
+  assert.match(panelSrc, /importMediaFilesForAgent\(\[file\]\)/);
+  assert.match(panelSrc, /fallbackAttachments/);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -9209,5 +9383,6 @@ runBatchJRegression();
 await runBatchK1Regression();
 runBatchK2Regression();
 runBatchK3Regression();
+await runBatchM1Regression();
 
 console.log('canvas-agent self-check: ok');
