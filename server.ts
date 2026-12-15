@@ -2375,7 +2375,16 @@ ${pixarInstruction}
       root: projectRoot,
       server: {
         middlewareMode: true,
-        watch: { ignored: ["**/data/**"] },
+        watch: {
+          ignored: [
+            "**/data/**",
+            "**/projects.db*",
+            "**/*.diff",
+            "**/.tmp-dev-*.log",
+            "**/.dev-server.mjs",
+            "**/public/uploads/**",
+          ],
+        },
       },
       appType: "spa",
     });

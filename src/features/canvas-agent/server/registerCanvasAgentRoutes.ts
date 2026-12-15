@@ -2238,10 +2238,15 @@ export function registerCanvasAgentRoutes(
         && !hasDetailedBrief
         && (!taskForTurn || Boolean(taskForTurn.preparing))
         && (gateStage === '' || gateStage === 'direction' || gateStage === 'params');
+      const isAbortedError = (err: unknown): boolean => Boolean(
+        controller.signal.aborted
+        || (err instanceof Error && (err.name === 'AbortError' || err.message === '请求已中止')),
+      );
       try {
         const deferAskForSkillLoad = !isSelfCheckRuntime && (!effectivePlaybookId || Boolean(requestedPlaybookId));
         first = await callTurnModel(model, messages, true, controller.signal, forceAsk && !deferAskForSkillLoad);
       } catch (toolCallError) {
+        if (isAbortedError(toolCallError)) throw toolCallError;
         const cause = (toolCallError as { cause?: { code?: unknown; message?: unknown } } | null)?.cause;
         console.warn(
           '[canvas-agent] forced ask_user unavailable, retrying auto tools:',
@@ -2251,6 +2256,7 @@ export function registerCanvasAgentRoutes(
         try {
           first = await callTurnModel(model, messages, true, controller.signal);
         } catch (fallbackError) {
+          if (isAbortedError(fallbackError)) throw fallbackError;
           const fallbackCause = (fallbackError as { cause?: { code?: unknown; message?: unknown } } | null)?.cause;
           console.warn(
             '[canvas-agent] native tools unavailable, retrying structured fallback:',
