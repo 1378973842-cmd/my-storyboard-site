@@ -157,7 +157,7 @@ import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, sho
 import { declaredNodeIds, missingDeclaredNodes, missingNodeIds } from './core/declaredNodes';
 import { pruneCanvasSnapshots } from '../../services/infiniteCanvasStore';
 import { memoryHitsPrompt, memoryPromptPrefix, searchMemoryHits } from './core/memory';
-import { compactHistory, compactHistoryWithLlm, computeHistoryHash, type CompactCacheEntry } from './core/history';
+import { compactHistory, compactHistoryWithLlm, computeHistoryHash, resolveCompactTimeoutMs, type CompactCacheEntry } from './core/history';
 import { createStreamTextFilter } from './core/streamFilter';
 import { actionRequiresApproval, toolContract, toolResultContent } from './core/toolContract';
 import {
@@ -10395,6 +10395,31 @@ async function runBatchM55Regression(): Promise<void> {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
+/** 批次 M5.6 回归：验证 resolveCompactTimeoutMs 默认 25_000 与 [5_000, 45_000] 上下限夹紧逻辑 */
+function runBatchM56Regression(): void {
+  const prevEnv = process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS;
+  try {
+    delete process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS;
+    assert.equal(resolveCompactTimeoutMs(), 25_000);
+    for (const invalid of ['', 'abc', '0', '-500']) {
+      process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS = invalid;
+      assert.equal(resolveCompactTimeoutMs(), 25_000, `非法环境变量 "${invalid}" 应回落 25_000`);
+    }
+    process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS = '1000';
+    assert.equal(resolveCompactTimeoutMs(), 5_000, '过小环境变量应夹到 5_000');
+    process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS = '120000';
+    assert.equal(resolveCompactTimeoutMs(), 45_000, '过大环境变量应夹到 45_000');
+    process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS = '18000';
+    assert.equal(resolveCompactTimeoutMs(), 18_000, '合法区间内环境变量应原样生效');
+
+    assert.equal(resolveCompactTimeoutMs(1000), 5_000, '显式入参过小应夹到 5_000');
+    assert.equal(resolveCompactTimeoutMs(60_000), 45_000, '显式入参过大应夹到 45_000');
+  } finally {
+    if (prevEnv === undefined) delete process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS;
+    else process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS = prevEnv;
+  }
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -10412,5 +10437,6 @@ await runBatchM5Regression();
 runBatchM52Regression();
 await runBatchM54Regression();
 await runBatchM55Regression();
+runBatchM56Regression();
 
 console.log('canvas-agent self-check: ok');

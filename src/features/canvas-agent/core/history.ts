@@ -145,7 +145,32 @@ export function compactHistory(
 
 const COMPACT_LLM_TRANSCRIPT_MAX = 16_000;
 const COMPACT_LLM_TURN_MAX = 1_200;
-const COMPACT_LLM_DEFAULT_TIMEOUT_MS = 10_000;
+const COMPACT_LLM_DEFAULT_TIMEOUT_MS = 25_000;
+const COMPACT_LLM_MIN_TIMEOUT_MS = 5_000;
+const COMPACT_LLM_MAX_TIMEOUT_MS = 45_000;
+
+/**
+ * 解析长对话 LLM 语义压缩超时时间：
+ * 优先使用显式参数，其次读取 `CANVAS_AGENT_COMPACT_TIMEOUT_MS`，
+ * 合法正数夹在 [5_000, 45_000] ms，缺省或非法值回落 25_000 ms。
+ */
+export function resolveCompactTimeoutMs(overrideMs?: unknown): number {
+  const clamp = (value: number) => Math.max(COMPACT_LLM_MIN_TIMEOUT_MS, Math.min(COMPACT_LLM_MAX_TIMEOUT_MS, Math.floor(value)));
+  if (overrideMs !== undefined && overrideMs !== null && String(overrideMs).trim() !== '') {
+    const parsedOverride = Number(overrideMs);
+    if (Number.isFinite(parsedOverride) && parsedOverride > 0) {
+      return clamp(parsedOverride);
+    }
+  }
+  const rawEnv = typeof process !== 'undefined' ? String(process.env?.CANVAS_AGENT_COMPACT_TIMEOUT_MS || '').trim() : '';
+  if (rawEnv) {
+    const parsedEnv = Number(rawEnv);
+    if (Number.isFinite(parsedEnv) && parsedEnv > 0) {
+      return clamp(parsedEnv);
+    }
+  }
+  return COMPACT_LLM_DEFAULT_TIMEOUT_MS;
+}
 
 export function computeHistoryHash(turns: readonly HistoryTurn[]): string {
   const hash = createHash('sha256');
@@ -331,7 +356,7 @@ export async function compactHistoryWithLlm(
     userPrompt = `请压缩以下早期对话：\n\n${llmInput}`;
   }
 
-  const timeoutMs = Math.max(1000, Math.min(30_000, Number(options.timeoutMs) || COMPACT_LLM_DEFAULT_TIMEOUT_MS));
+  const timeoutMs = resolveCompactTimeoutMs(options.timeoutMs);
   try {
     let rawSummary = '';
     if (options.summarizeWithLlm) {
