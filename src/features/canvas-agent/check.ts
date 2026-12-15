@@ -73,6 +73,8 @@ import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_H
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
 import {
+  CHANNEL_RULES,
+  SYSTEM_PROMPT,
   buildCanvasChangelogPrompt,
   buildCanvasContextTruncatedReminder,
   buildChangelogRuleText,
@@ -80,6 +82,7 @@ import {
   buildCompactSummaryReminder,
   buildStaticSystemPrefix,
 } from './server/turnContextBuilder';
+import { actionsForTool } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, runLiveReactEngine } from './server/liveReactEngine';
 import { prioritizeVisionNodeIds, registerCanvasAgentRoutes } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
@@ -9676,6 +9679,60 @@ async function runBatchM21Regression(): Promise<void> {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
 }
 
+/** 批次 M3 回归：验证常驻前缀受控精简补充、大审批卡 ≤20 上限、4 份制作规范下沉内容与工具数不变量 */
+function runBatchM3Regression(): void {
+  // 1) 常驻前缀：CHANNEL_RULES 新增字符 <= 600 字（基准 4078 -> <= 4678）
+  assert.ok(CHANNEL_RULES.length <= 4678, `CHANNEL_RULES 长度 ${CHANNEL_RULES.length} 不得超过 4678（增量上限 600）`);
+  assert.match(CHANNEL_RULES, /多图防打架/);
+  assert.match(CHANNEL_RULES, /从属排序/);
+  assert.match(CHANNEL_RULES, /模糊需求四档/);
+  assert.match(CHANNEL_RULES, /反问卷/);
+  assert.match(CHANNEL_RULES, /情绪词先看像素/);
+  assert.match(CHANNEL_RULES, /不等于判废授权/);
+  assert.equal(SYSTEM_PROMPT.length, 9066, 'SYSTEM_PROMPT 体量不应无故膨胀');
+
+  // 2) routeHelpers.actionsForTool：trigger_skill_execution 支持 15 个且上限放宽至 20
+  const ids15 = Array.from({ length: 15 }, (_, i) => `shot_${i + 1}`);
+  const actions15 = actionsForTool({
+    id: 'call-m3-15',
+    type: 'function',
+    function: { name: 'trigger_skill_execution', arguments: JSON.stringify({ nodeIds: ids15 }) },
+  });
+  assert.equal(actions15.length, 15, 'trigger_skill_execution 传入 15 个节点不得被旧版 12 上限截断');
+  assert.equal(actions15.every((a) => a.type === 'execute_node_skill'), true);
+
+  const ids25 = Array.from({ length: 25 }, (_, i) => `shot_${i + 1}`);
+  const actions25 = actionsForTool({
+    id: 'call-m3-25',
+    type: 'function',
+    function: { name: 'trigger_skill_execution', arguments: JSON.stringify({ nodeIds: ids25 }) },
+  });
+  assert.equal(actions25.length, 20, 'trigger_skill_execution 单卡上限应为 20');
+
+  // 3) 4 份制作规范下沉关键词校验
+  const anchorsDoc = readFileSync(path.join(process.cwd(), 'prompts/production-anchors.md'), 'utf8');
+  for (const re of [/四图分工防打架/, /三层锚点分离法/, /L1 脸模层/, /L2 无头/, /三人同框五段句式/]) {
+    assert.match(anchorsDoc, re);
+  }
+  const auditDoc = readFileSync(path.join(process.cwd(), 'prompts/production-audit.md'), 'utf8');
+  for (const re of [/六类崩坏/, /失败.*不可能/, /NB3 SVG 活文字编辑器/, /六大情绪词/, /太假了/, /J\/L-cut/, /S1–S7/]) {
+    assert.match(auditDoc, re);
+  }
+  const orchDoc = readFileSync(path.join(process.cwd(), 'prompts/production-orchestration.md'), 'utf8');
+  for (const re of [/大审批卡并发流水线/, /≤20/, /边跑边改/]) {
+    assert.match(orchDoc, re);
+  }
+  const boardDoc = readFileSync(path.join(process.cwd(), 'prompts/production-storyboard.md'), 'utf8');
+  for (const re of [/三态分组汇报/, /已回生效/, /仍在跑/]) {
+    assert.match(boardDoc, re);
+  }
+
+  // 4) 工具数不变量
+  assert.equal(coreCanvasTools.length, 15);
+  assert.equal(allCanvasAITools.length + runtimeInspectionTools.length + postProductionTools.length, 37);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -9687,5 +9744,6 @@ runBatchK3Regression();
 await runBatchM1Regression();
 await runBatchM2Regression();
 await runBatchM21Regression();
+runBatchM3Regression();
 
 console.log('canvas-agent self-check: ok');

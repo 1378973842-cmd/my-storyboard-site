@@ -57,7 +57,7 @@ export function actionsForTool(call: ToolCall): CanvasAction[] {
     })).filter((action) => action.nodeId);
   }
   if (call.function.name === 'trigger_skill_execution') {
-    return listedNodeIds(args).slice(0, 12).map((nodeId) => ({
+    return listedNodeIds(args).slice(0, 20).map((nodeId) => ({
       type: 'execute_node_skill' as const,
       nodeId,
     }));
