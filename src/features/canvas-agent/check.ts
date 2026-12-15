@@ -85,7 +85,7 @@ import {
   buildStaticSystemPrefix,
 } from './server/turnContextBuilder';
 import { actionsForTool } from './server/routeHelpers';
-import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, runLiveReactEngine } from './server/liveReactEngine';
+import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, runLiveReactEngine } from './server/liveReactEngine';
 import { prioritizeVisionNodeIds, registerCanvasAgentRoutes } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -10271,6 +10271,130 @@ async function runBatchM54Regression(): Promise<void> {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
+/** 批次 M5.5 回归：验证动作预告却未发 tool_calls 的单次追推守卫与防误伤/防死循环边界 */
+async function runBatchM55Regression(): Promise<void> {
+  // 1) isUnfulfilledActionNarration 纯函数正例与反例
+  const positiveCases = [
+    '所以我会做两件事：……我先读一下节点上现有的提示词，避免我凭记忆改。',
+    '我这就去修改节点参数。',
+    '我现在去读一下 refs 账本。',
+    '让我先看看参考图的像素。',
+    '先帮你查一下素材库。',
+    '马上更新这个节点的配置。',
+  ];
+  for (const sample of positiveCases) {
+    assert.equal(isUnfulfilledActionNarration(sample), true, `应判定为未履约动作预告：${sample}`);
+  }
+
+  const negativeCases = [
+    '要先改提示词还是直接出图？',
+    '等你确认后我再帮你改节点。',
+    '节点已建好，等你审批。',
+    '如果你觉得需要，我再帮你改提示词。',
+    '需要的话我可以帮你查一下素材库。',
+    '要不要我先查一下记忆？',
+    '是否需要先看下图片？',
+    '',
+  ];
+  for (const sample of negativeCases) {
+    assert.equal(isUnfulfilledActionNarration(sample), false, `不应误判为未履约动作预告：${sample}`);
+  }
+
+  const parseMockCalls = (result: Record<string, unknown>) => {
+    const choices = (result as { choices?: Array<{ message?: { tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }> } }> }).choices;
+    return (choices?.[0]?.message?.tool_calls || []).map((c) => ({
+      id: c.id,
+      type: 'function',
+      function: c.function,
+    }));
+  };
+  const visibleMockText = (result: Record<string, unknown>) => {
+    const choices = (result as { choices?: Array<{ message?: { content?: unknown } }> }).choices;
+    return String(choices?.[0]?.message?.content || '');
+  };
+
+  // 2) Mock runLiveReactEngine 场景 A：第 1 轮返回预告句且 calls=[] → 自动追推第 2 轮执行 get_node_details
+  let stepA = 0;
+  const executedToolsA: string[] = [];
+  const msgsA: Array<Record<string, unknown>> = [{ role: 'user', content: '场景图是不是有点假' }];
+  const resA = await runLiveReactEngine({
+    first: {
+      choices: [{
+        finish_reason: 'stop',
+        message: { role: 'assistant', content: '我先读一下节点上现有的提示词，避免我凭记忆改。' },
+      }],
+    },
+    messages: msgsA,
+    callTurnModel: async () => {
+      stepA += 1;
+      if (stepA === 1) {
+        return {
+          choices: [{
+            finish_reason: 'tool_calls',
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [{ id: 'm55-call-1', type: 'function', function: { name: 'get_node_details', arguments: '{"nodeIds":["gen_1"]}' } }],
+            },
+          }],
+        };
+      }
+      return {
+        choices: [{
+          finish_reason: 'stop',
+          message: { role: 'assistant', content: '已读取现有提示词，建议移除夜村灯笼引用并补充地面篝火光描述。' },
+        }],
+      };
+    },
+    parseToolCalls: parseMockCalls,
+    visibleText: visibleMockText,
+    captureThinking: () => {},
+    executeTool: async (call) => {
+      executedToolsA.push(call.function.name);
+      return { content: JSON.stringify({ status: 'ok', nodeId: 'gen_1', prompt: 'old prompt' }) };
+    },
+    hadToolExecution: () => executedToolsA.length > 0,
+    closingPrompt: '收口',
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(executedToolsA, ['get_node_details']);
+  assert.equal(resA.executedToolThisTurn, true);
+  assert.ok(msgsA.some((m) => m.role === 'user' && String(m.content || '').includes('【系统纠偏】')));
+  assert.match(visibleMockText(resA.first), /已读取现有提示词/);
+
+  // 3) Mock runLiveReactEngine 场景 B（防死循环）：第 1 轮和被追推第 2 轮均返回预告句且无 tool_calls → 最多追推 1 次即退出
+  let modelCallsB = 0;
+  const msgsB: Array<Record<string, unknown>> = [{ role: 'user', content: '改一下' }];
+  const resB = await runLiveReactEngine({
+    first: {
+      choices: [{
+        finish_reason: 'stop',
+        message: { role: 'assistant', content: '我这就去修改节点参数。' },
+      }],
+    },
+    messages: msgsB,
+    callTurnModel: async () => {
+      modelCallsB += 1;
+      return {
+        choices: [{
+          finish_reason: 'stop',
+          message: { role: 'assistant', content: '我这就去修改节点参数。' },
+        }],
+      };
+    },
+    parseToolCalls: parseMockCalls,
+    visibleText: visibleMockText,
+    captureThinking: () => {},
+    executeTool: async () => ({ content: '{}' }),
+    hadToolExecution: () => false,
+    closingPrompt: '收口',
+    signal: new AbortController().signal,
+  });
+  assert.equal(modelCallsB, 1, '动作预告追推每轮最多触发 1 次，绝不死循环');
+  assert.equal(resB.executedToolThisTurn, false);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -10287,5 +10411,6 @@ runBatchM4Regression();
 await runBatchM5Regression();
 runBatchM52Regression();
 await runBatchM54Regression();
+await runBatchM55Regression();
 
 console.log('canvas-agent self-check: ok');

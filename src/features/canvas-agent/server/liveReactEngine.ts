@@ -45,6 +45,7 @@ export type LiveReactDeps = {
   closingPrompt: string | (() => string);
   isProductionWorkflow?: boolean | (() => boolean);
   guardUnexecutedClaims?: boolean;
+  guardUnfulfilledNarration?: boolean;
   signal: AbortSignal;
   onToolLog?: (call: LiveToolCall, outcome: LiveToolOutcome) => void;
   maxToolRounds?: number;
@@ -124,6 +125,31 @@ export function hasUnexecutedCanvasActionClaim(text: string): boolean {
   return UNEXECUTED_ACTION_CLAIM_RE.test(trimmed);
 }
 
+const TRAILING_QUESTION_RE = /[?？]\s*[”"’'）)】\]]*$/;
+const CONDITIONAL_OR_WAIT_RE =
+  /等你|如果你|要是你|若你|确认[^，。；\n]{0,4}后|同意后|批准后|点头后|说完后|提供后|需要的话|如需|要不要|是否|可以吗|行不行|好不好|请先确认|请你确认|你决定|由你/;
+const IMMEDIATE_ACTION_NARRATION_RE =
+  /(?:我(?:先|这就|现在|马上|立刻|直接|去|来|先去|先来|先帮[你您])(?:去|来)?(?:读|看|查看|查|检查|翻|搜|搜索|找|改|修改|更新|写|写入|补|同步|建|创建|连|连接|调|调整|导入|读取)|让我(?:先|来|去)(?:读|看|查看|查|检查|翻|改|修改|更新|写)|先帮[你您](?:读|看|查看|查|检查|翻|搜|改|修改|更新|写|建)|(?:这就|现在就|马上|立刻)(?:去|来)?(?:读|看|查看|查|检查|改|修改|更新|写入|同步|导入))/;
+const ACTION_OBJECT_RE =
+  /提示词|prompt|节点|参数|配置|账本|refs(?:\.md)?|anchors(?:\.md)?|storyboard(?:\.md)?|draft(?:\.md)?|素材库|记忆|偏好|雷区|图片|参考图|画面|像素|视频|分镜|连线/i;
+
+/**
+ * 检测模型回复末尾句是否出现“预告自己马上要调工具，却忘了发 tool_calls”的模式。
+ * 严格排除末尾提问与条件等待确认句，避免误追推正常收口或询问回复。
+ */
+export function isUnfulfilledActionNarration(text: string): boolean {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return false;
+  const paragraphs = trimmed.split(/\r?\n+/).map((line) => line.trim()).filter(Boolean);
+  const lastParagraph = paragraphs[paragraphs.length - 1] || '';
+  if (!lastParagraph) return false;
+  const sentences = lastParagraph.split(/(?<=[。！!？?；;])/).map((s) => s.trim()).filter(Boolean);
+  const lastSentence = sentences[sentences.length - 1] || lastParagraph;
+  if (!lastSentence || TRAILING_QUESTION_RE.test(lastSentence)) return false;
+  if (CONDITIONAL_OR_WAIT_RE.test(lastSentence)) return false;
+  return IMMEDIATE_ACTION_NARRATION_RE.test(lastSentence) && ACTION_OBJECT_RE.test(lastSentence);
+}
+
 type InlineToolSegment = {
   concurrent: boolean;
   calls: LiveToolCall[];
@@ -181,6 +207,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   let stopReason: LiveReactResult['stopReason'] = 'none';
   let truncatedRetried = false;
   let unexecutedClaimRetried = false;
+  let unfulfilledNarrationNudgeCount = 0;
   const maxRounds = Math.max(12, Math.min(20, deps.maxToolRounds ?? 12));
   const readConcurrency = Math.max(1, Math.min(8, Math.floor(deps.maxReadConcurrency ?? DEFAULT_READ_TOOL_CONCURRENCY)));
 
@@ -221,6 +248,30 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
           {
             role: 'user',
             content: '【系统纠偏】你刚才在回复中声称已创建/修改节点或请用户在确认卡里批准，但本轮并未实际调用任何建节点、改节点或提交运行审批工具（画布没有任何变更，也没有发出确认卡）。请立即调用实际工具（如 create_canvas_nodes / connect_workflow_edges / update_node_config / trigger_skill_execution）完成你承诺的操作；如果并不打算改动画布，请如实说明仅提供建议，严禁声称已完成操作或存在确认卡。',
+          },
+        );
+        first = await deps.callTurnModel(deps.messages, true, deps.signal);
+        deps.captureThinking(first);
+        continue;
+      }
+      if (
+        deps.guardUnfulfilledNarration !== false
+        && unfulfilledNarrationNudgeCount < 1
+        && usedActionRounds < 5
+        && round < maxRounds - 1
+        && isUnfulfilledActionNarration(candidateText)
+      ) {
+        unfulfilledNarrationNudgeCount += 1;
+        console.warn('[canvas-agent] react unfulfilled-narration nudge', {
+          round: round + 1,
+          usedActionRounds,
+          tail: candidateText.slice(-80),
+        });
+        deps.messages.push(
+          { role: 'assistant', content: candidateText },
+          {
+            role: 'user',
+            content: '【系统纠偏】你刚才在回复结尾预告了要执行读取、检查或修改动作，但没有发出任何工具调用（tool_calls）。请立刻直接调用对应工具完成该动作后再承接回复，不要重复已说过的内容；如果实际是在等用户确认，请直接给出明确问题或选项。',
           },
         );
         first = await deps.callTurnModel(deps.messages, true, deps.signal);
