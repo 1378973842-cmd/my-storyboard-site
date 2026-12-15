@@ -29,10 +29,20 @@ export type CompactCacheEntry = {
 
 export type CompactHistorySource = 'none' | 'cache' | 'llm' | 'regex';
 
+export type CompactHistoryMode = 'none' | 'cache' | 'llm-full' | 'llm-rolling' | 'regex';
+
 export type CompactHistoryLlmResult = CompactedHistory & {
   source: CompactHistorySource;
+  mode: CompactHistoryMode;
   hash: string;
+  olderCount: number;
+  keptCount: number;
+  digestChars: number;
+  durationMs: number;
+  fallbackReason?: string;
 };
+
+export type CompactResult = CompactHistoryLlmResult;
 
 export type CompactHistoryLlmOptions = {
   model?: string;
@@ -223,19 +233,52 @@ export async function compactHistoryWithLlm(
   keepLast = DEFAULT_KEEP_LAST,
   options: CompactHistoryLlmOptions = {},
 ): Promise<CompactHistoryLlmResult> {
+  const startedAt = Date.now();
+  const elapsed = () => Math.max(0, Date.now() - startedAt);
   const keep = Math.max(1, Math.floor(Number(keepLast) || DEFAULT_KEEP_LAST));
   if (turns.length <= keep) {
-    return { kept: [...turns], digest: '', source: 'none', hash: '' };
+    return {
+      kept: [...turns],
+      digest: '',
+      source: 'none',
+      mode: 'none',
+      hash: '',
+      olderCount: 0,
+      keptCount: turns.length,
+      digestChars: 0,
+      durationMs: elapsed(),
+    };
   }
   const older = turns.slice(0, turns.length - keep);
   const kept = turns.slice(turns.length - keep);
   const hash = computeHistoryHash(older);
   if (options.cached && options.cached.hash === hash && String(options.cached.digest || '').trim()) {
-    return { kept, digest: options.cached.digest, source: 'cache', hash };
+    const cachedDigest = options.cached.digest;
+    return {
+      kept,
+      digest: cachedDigest,
+      source: 'cache',
+      mode: 'cache',
+      hash,
+      olderCount: older.length,
+      keptCount: kept.length,
+      digestChars: cachedDigest.length,
+      durationMs: elapsed(),
+    };
   }
-  const regexFallback = (): CompactHistoryLlmResult => {
+  const regexFallback = (fallbackReason: string): CompactHistoryLlmResult => {
     const res = compactHistory(turns, keep);
-    return { ...res, source: 'regex', hash };
+    return {
+      ...res,
+      source: 'regex',
+      mode: 'regex',
+      hash,
+      olderCount: older.length,
+      keptCount: res.kept.length,
+      digestChars: res.digest.length,
+      durationMs: elapsed(),
+      fallbackReason,
+    };
   };
   const targetModel = String(
     process.env.CANVAS_AGENT_COMPACT_MODEL || options.model || 'gemini-3.5-flash',
@@ -243,9 +286,9 @@ export async function compactHistoryWithLlm(
   const isFake = String(process.env.TEXT_LLM_PROVIDER || '').trim().toLowerCase() === 'fake';
   let env: { apiBase: string; apiKey: string } = { apiBase: '', apiKey: '' };
   if (!options.summarizeWithLlm) {
-    if (isFake) return regexFallback();
+    if (isFake) return regexFallback('fake_provider');
     env = resolveTextLlmEnv(targetModel);
-    if (!env.apiBase || !env.apiKey) return regexFallback();
+    if (!env.apiBase || !env.apiKey) return regexFallback('missing_llm_env');
   }
 
   const prevCount = typeof options.cached?.compactedCount === 'number' && Number.isFinite(options.cached.compactedCount)
@@ -266,14 +309,25 @@ export async function compactHistoryWithLlm(
     const deltaTurns = older.slice(prevCount);
     const deltaTranscript = buildCompactTranscript(deltaTurns, prevCount);
     if (!deltaTranscript.trim()) {
-      return { kept, digest: options.cached!.digest, source: 'cache', hash };
+      const cachedDigest = options.cached!.digest;
+      return {
+        kept,
+        digest: cachedDigest,
+        source: 'cache',
+        mode: 'cache',
+        hash,
+        olderCount: older.length,
+        keptCount: kept.length,
+        digestChars: cachedDigest.length,
+        durationMs: elapsed(),
+      };
     }
     llmInput = `【上一版结构化摘要】\n${options.cached!.digest}\n\n【本次新滑入的 ${deltaTurns.length} 轮对话】\n${deltaTranscript}`;
     systemPrompt = COMPACT_ROLLING_SYSTEM_PROMPT;
     userPrompt = `请将上一版结构化摘要与本次新滑入的对话合并为最新摘要：\n\n${llmInput}`;
   } else {
     llmInput = buildCompactTranscript(older, 0);
-    if (!llmInput.trim()) return regexFallback();
+    if (!llmInput.trim()) return regexFallback('empty_transcript');
     userPrompt = `请压缩以下早期对话：\n\n${llmInput}`;
   }
 
@@ -308,7 +362,7 @@ export async function compactHistoryWithLlm(
       rawSummary = extractTextLlmMessageContent(routedModel, parsed);
     }
     const digest = formatLlmCompactDigest(rawSummary);
-    if (!digest) return regexFallback();
+    if (!digest) return regexFallback('empty_summary');
     try {
       options.onPersistCache?.({
         hash,
@@ -320,9 +374,20 @@ export async function compactHistoryWithLlm(
     } catch {
       /* 缓存写入失败不阻断压缩结果 */
     }
-    return { kept, digest, source: 'llm', hash };
+    return {
+      kept,
+      digest,
+      source: 'llm',
+      mode: canRoll ? 'llm-rolling' : 'llm-full',
+      hash,
+      olderCount: older.length,
+      keptCount: kept.length,
+      digestChars: digest.length,
+      durationMs: elapsed(),
+    };
   } catch (error) {
-    console.warn('[canvas-agent] compactHistoryWithLlm fallback to regex:', error instanceof Error ? error.message : String(error));
-    return regexFallback();
+    const reason = error instanceof Error ? error.message : String(error);
+    console.warn('[canvas-agent] compactHistoryWithLlm fallback to regex:', reason);
+    return regexFallback(reason);
   }
 }

@@ -24,7 +24,7 @@ import { actionReasonText, interpretCanvasProposalText, normalizeCanvasActions, 
 import { assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
-import { completeTaskStep, ensureTask, nextActionForStep, readTaskArtifact, readTaskState, reopenTaskStep, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
+import { completeTaskStep, ensureTask, nextActionForStep, readRefsArtifactStats, readTaskArtifact, readTaskState, reopenTaskStep, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
 import { deriveStoryboardFromDraft } from '../core/storyboardDerive.js';
 
@@ -41,7 +41,7 @@ import { executeLiveTool, type LiveToolContext } from './liveToolExecutor.js';
 import { initCanvasAgentTraceSchema, recordAgentTrace, type AgentTraceInput } from './agentTraceStore.js';
 import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
 import { countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
-import { initCanvasAgentMemorySchema, listScopedAgentMemory, upsertAgentMemory } from './agentMemoryStore.js';
+import { deleteAgentMemory, initCanvasAgentMemorySchema, listScopedAgentMemory, upsertAgentMemory } from './agentMemoryStore.js';
 import { compactHistoryWithLlm } from '../core/history.js';
 import { citationsInUserMessage } from '../core/referencePrompt.js';
 import { COMBAT_ANCHOR_NOTICE, COMBAT_OPPONENT_NOTICE, COMBAT_REVIEW_NOTICE, COMBAT_SCENE_NOTICE, combatStageDecision } from '../core/combatStage.js';
@@ -459,6 +459,35 @@ export function registerCanvasAgentRoutes(
         }
       },
     });
+    if (compacted.olderCount > 0) {
+      console.log('[canvas-agent] compact', {
+        conversationId: conversation?.id || '',
+        mode: compacted.mode,
+        olderCount: compacted.olderCount,
+        keptCount: compacted.keptCount,
+        digestChars: compacted.digestChars,
+        durationMs: compacted.durationMs,
+        ...(compacted.fallbackReason ? { fallbackReason: compacted.fallbackReason } : {}),
+      });
+      appendTrace({
+        round: 0,
+        kind: 'compact',
+        name: compacted.mode,
+        ok: compacted.mode !== 'regex',
+        durationMs: compacted.durationMs,
+        argsJson: {
+          totalMessages: mappedHistory.length,
+          compactKeep,
+          olderCount: compacted.olderCount,
+        },
+        resultSummary: JSON.stringify({
+          mode: compacted.mode,
+          keptCount: compacted.keptCount,
+          digestChars: compacted.digestChars,
+          ...(compacted.fallbackReason ? { fallbackReason: compacted.fallbackReason } : {}),
+        }),
+      });
+    }
     const history = compacted.kept;
     const context = String(body.context || '');
     const playbookText = requestedPlaybookId && readPlaybookText ? readPlaybookText(requestedPlaybookId) : '';
@@ -1440,7 +1469,7 @@ export function registerCanvasAgentRoutes(
     const MAX_TURN_TOOL_CALLS = 5;
     const READ_ONLY_TOOL_NAMES = new Set([
       'read_task_artifact', 'read_skill_file', 'load_skill', 'get_node_details', 'view_image',
-      'view_video', 'frame_grid', 'search_canvas_nodes', 'recall_memory', 'grounded_search',
+      'view_video', 'frame_grid', 'search_canvas_nodes', 'search_asset', 'recall_memory', 'grounded_search',
       'confirm_character_anchor', 'complete_task_step', 'set_next_action', 'start_production_task',
     ]);
     let usedToolCalls = 0;
@@ -1847,9 +1876,24 @@ export function registerCanvasAgentRoutes(
       : history;
     // 最近 3 轮的工具轨迹仅在压缩边界之后回放；旧正文不回放，交回账本重读。
     let historyForReplay: Array<Record<string, unknown>> = historyForPrompt;
+    let lastStoredRemainingPercent: number | null = null;
     if (db && conversation) {
       try {
-        const storedGroups = listCanvasAgentMessages(db, req.authUser?.id || '', conversation.id)
+        const storedMessages = listCanvasAgentMessages(db, req.authUser?.id || '', conversation.id);
+        const lastAssistantUsageMsg = [...storedMessages]
+          .reverse()
+          .find((message) => {
+            if (message.role !== 'assistant') return false;
+            const usage = (message.metadata as { contextUsage?: { remainingPercent?: unknown } } | undefined)?.contextUsage;
+            return usage && typeof usage.remainingPercent === 'number' && Number.isFinite(usage.remainingPercent);
+          });
+        if (lastAssistantUsageMsg) {
+          const pct = Number(
+            (lastAssistantUsageMsg.metadata as { contextUsage?: { remainingPercent?: number } })?.contextUsage?.remainingPercent,
+          );
+          if (Number.isFinite(pct)) lastStoredRemainingPercent = pct;
+        }
+        const storedGroups = storedMessages
           .filter((message) => message.role === 'assistant' && Array.isArray((message.metadata as { turnToolMessages?: unknown }).turnToolMessages))
           .map((message) => storedTurnToolGroup(
             String(message.content || ''),
@@ -1931,7 +1975,19 @@ export function registerCanvasAgentRoutes(
     const liveStageSpec = isSelfCheckRuntime && specForStage(taskForTurn?.current || '')
       ? `\n\n[stage_spec]\n${specForStage(taskForTurn?.current || '')}`
       : '';
-    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}\n\n${contextForPrompt}`;
+    const highWatermarkThreshold = Number(process.env.CANVAS_AGENT_HIGH_WATERMARK_PERCENT || 20);
+    const highWatermarkNotice = lastStoredRemainingPercent !== null
+      && Number.isFinite(highWatermarkThreshold)
+      && lastStoredRemainingPercent <= highWatermarkThreshold
+      ? `\n\n[context_high_watermark] 上下文窗口剩余约 ${lastStoredRemainingPercent}%（≤${highWatermarkThreshold}%）。请优先将现行审美、否决雷区、关键 {{nodeId}} 与当前进度写入 refs.md / 账本文件，并在合适时机提示用户可在同一画布新开会话接力，避免长对话压缩丢失细节。`
+      : '';
+    const refsStats = !isSelfCheckRuntime && !taskForTurn && conversation?.canvas_id
+      ? readRefsArtifactStats(conversation.canvas_id)
+      : null;
+    const refsStatsNotice = refsStats?.exists
+      ? `\n\n[workspace_refs_available] 当前画布已存在共享参考图索引 refs.md（${refsStats.chars} 字符 / ${refsStats.bytes} 字节）。需要核对参考图别名、{{nodeId}}、现行审美或否决雷区时，请先调用 read_task_artifact(kind="refs")。`
+      : '';
+    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(model);
     const anthropicCacheControl = {
       type: 'ephemeral',
@@ -2672,7 +2728,13 @@ export function registerCanvasAgentRoutes(
         .flatMap((call) => {
           if (!db || !conversation) return [];
           const args = safeArgs(call);
-          const saved = upsertAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, {
+          const scope = args.scope === 'user' ? 'user' : 'project';
+          const targetCanvasId = scope === 'user' ? '' : conversation.canvas_id;
+          if (args.action === 'forget') {
+            deleteAgentMemory(db, req.authUser?.id || '', targetCanvasId, args.kind, String(args.key || ''));
+            return [];
+          }
+          const saved = upsertAgentMemory(db, req.authUser?.id || '', targetCanvasId, {
             kind: args.kind,
             key: args.key,
             value: args.value,

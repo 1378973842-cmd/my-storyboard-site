@@ -181,6 +181,24 @@ function readCanvasDoc(ctx: LiveToolContext) {
   return ctx.readCanvasDoc();
 }
 
+const ASSET_TYPE_TO_CATEGORY_ID: Record<string, string> = {
+  character: 'character',
+  scene: 'scene',
+  prop: 'prop',
+  style: 'style',
+  audio: 'sfx',
+  other: 'others',
+};
+
+const CATEGORY_ID_TO_ASSET_TYPE: Record<string, string> = {
+  character: 'character',
+  scene: 'scene',
+  prop: 'prop',
+  style: 'style',
+  sfx: 'audio',
+  others: 'other',
+};
+
 async function saveAssetHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const assetType = String(args.assetType || 'other');
   if (!['character', 'scene', 'prop', 'style', 'audio', 'other'].includes(assetType)) {
@@ -191,7 +209,11 @@ async function saveAssetHandler(ctx: LiveToolContext, args: Record<string, unkno
   const node = ctx.readCanvasNodes().find((item) => String(item.id || '') === nodeId) as Record<string, unknown> | undefined;
   const url = validateSaveAssetNode(node);
   const library = getAssetLibrary({ userId: ctx.userId });
-  const categoryId = String(library.categories[0]?.id || '');
+  const targetCatId = ASSET_TYPE_TO_CATEGORY_ID[assetType] || '';
+  const matchedCat = library.categories.find((cat) => (
+    cat.id === targetCatId || cat.id === assetType
+  ));
+  const categoryId = String(matchedCat?.id || library.categories[0]?.id || '');
   if (!categoryId) throw new Error('素材库还没有可用分类，请先在素材库中新建分类。');
   const name = String(args.name || node?.title || node?.name || '画布素材').trim();
   let item: { id: string; name: string; url: string };
@@ -213,7 +235,50 @@ async function saveAssetHandler(ctx: LiveToolContext, args: Record<string, unkno
       mime: response.headers.get('content-type') || 'image/jpeg',
     }, { userId: ctx.userId })).item;
   }
-  return { content: JSON.stringify({ ok: true, assetId: item.id, name: item.name, assetType, url: item.url }) };
+  return { content: JSON.stringify({ ok: true, assetId: item.id, name: item.name, assetType, categoryId, url: item.url }) };
+}
+
+async function searchAssetHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const assetTypeFilter = String(args.assetType || '').trim();
+  if (assetTypeFilter && !['character', 'scene', 'prop', 'style', 'audio', 'other'].includes(assetTypeFilter)) {
+    throw new Error(`search_asset 的 assetType 不合法：${assetTypeFilter}`);
+  }
+  const query = String(args.query || '').trim().toLowerCase();
+  const tokens = query ? query.split(/[\s,，、]+/).filter(Boolean) : [];
+  const rawLimit = args.limit !== undefined && Number.isFinite(Number(args.limit)) ? Math.floor(Number(args.limit)) : 12;
+  const limit = Math.max(1, Math.min(30, rawLimit || 12));
+  const targetCatId = ASSET_TYPE_TO_CATEGORY_ID[assetTypeFilter] || '';
+  const library = getAssetLibrary({ userId: ctx.userId });
+  const matched: Array<{ assetId: string; name: string; assetType: string; categoryName: string; url: string; createdAt: number }> = [];
+  for (const cat of library.categories) {
+    if (assetTypeFilter && cat.id !== targetCatId && cat.id !== assetTypeFilter) continue;
+    const mappedType = CATEGORY_ID_TO_ASSET_TYPE[cat.id] || 'other';
+    const catLower = String(cat.name || '').toLowerCase();
+    for (const item of cat.items || []) {
+      const name = String(item.name || '');
+      if (tokens.length) {
+        const nameLower = name.toLowerCase();
+        const hit = tokens.every((t) => nameLower.includes(t) || catLower.includes(t));
+        if (!hit) continue;
+      }
+      matched.push({
+        assetId: String(item.id || ''),
+        name,
+        assetType: mappedType,
+        categoryName: String(cat.name || ''),
+        url: String(item.url || ''),
+        createdAt: Number(item.created_at) || 0,
+      });
+    }
+  }
+  matched.sort((a, b) => b.createdAt - a.createdAt);
+  return {
+    content: JSON.stringify({
+      status: 'ok',
+      total: matched.length,
+      items: matched.slice(0, limit),
+    }),
+  };
 }
 
 async function loadSkillHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
@@ -354,12 +419,15 @@ async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<strin
     };
   }
   ctx.notifyArtifactsUpdated();
+  const bloatWarning = 'bloatWarning' in written ? written.bloatWarning : undefined;
   return {
     content: JSON.stringify({
       ok: true,
       kind,
       path: `${kind}.md`,
       chars: written.chars,
+      bytes: written.bytes,
+      ...(bloatWarning ? { bloatWarning } : {}),
       version: written.version,
       shared: written.shared,
     }),
@@ -844,6 +912,7 @@ async function inspectionFallback(ctx: LiveToolContext, args: Record<string, unk
 
 export const LIVE_INLINE_TOOL_HANDLERS: Record<string, Handler> = {
   save_asset: { run: saveAssetHandler },
+  search_asset: { run: searchAssetHandler },
   grounded_search: { run: async (_ctx, args) => ({ content: JSON.stringify(await groundedSearch(args)) }) },
   load_skill: { run: loadSkillHandler },
   read_skill_file: {
@@ -894,6 +963,7 @@ export const LIVE_INSPECTION_TOOL_NAMES = new Set([
  */
 export const CONCURRENCY_SAFE_TOOL_NAMES: ReadonlySet<string> = new Set([
   'search_canvas_nodes',
+  'search_asset',
   'get_node_details',
   'recall_memory',
   'load_skill',

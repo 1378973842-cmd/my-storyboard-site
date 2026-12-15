@@ -664,6 +664,21 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'search_asset',
+      description: '只读检索当前用户的个人跨画布资产库（角色/场景/道具/风格/音效/其他）；查到 assetId 后再用 import_library_asset_node 落成当前画布参考图节点。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '可选关键词（按资产名称或分类模糊匹配）。' },
+          assetType: { type: 'string', enum: ['character', 'scene', 'prop', 'style', 'audio', 'other'], description: '可选资产类别过滤。' },
+          limit: { type: 'number', description: '可选返回条数上限（默认 12，最高 30）。' },
+        },
+      },
+    },
+  },
 ];
 
 export function formatAnchorLedgerMarkdown(

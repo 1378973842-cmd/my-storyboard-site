@@ -64,7 +64,7 @@ export type LiveReactResult = {
 /** 只有用户决策类工具会跳出循环；其余全部由 dispatcher 原地执行。 */
 export const LIVE_STOP_TOOL_NAMES = new Set(['ask_user', 'trigger_skill_execution']);
 
-/** 当前注册的 37 个工具必须全部在这张派发表中有明确归属。 */
+/** 当前注册的 38 个工具必须全部在这张派发表中有明确归属。 */
 export const LIVE_DISPATCH_TOOL_NAMES = new Set([
   ...REACT_CONTINUABLE_TOOL_NAMES,
   ...REACT_BREAK_TOOL_NAMES,
@@ -78,6 +78,7 @@ export const LIVE_DISPATCH_TOOL_NAMES = new Set([
   'view_video',
   'frame_grid',
   'search_canvas_nodes',
+  'search_asset',
   'recall_memory',
   'extract_video_frames',
   'composite_video',
@@ -248,6 +249,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         || call.function.name === 'view_video'
         || call.function.name === 'frame_grid'
         || call.function.name === 'search_canvas_nodes'
+        || call.function.name === 'search_asset'
         || call.function.name === 'recall_memory'
         || call.function.name === 'grounded_search'
         || call.function.name === 'confirm_character_anchor'

@@ -59,7 +59,8 @@ If native tool calling is unavailable, return strict JSON shaped as {"actions":[
 补充·多图看图注意力纪律：1) 调用 \`view_image\` 时只传本轮相关节点（不盲传十几张老图）；2) 需要对照时把定稿锚点放第 1 位作为基准；3) 使用 \`crop\` 放大局部时，同一次 \`view_image\` 调用只放需要比对同一部位的图；4) 先用 \`detail='normal'\` 初筛，确有细节争议再单独调用 \`detail='high'\` + \`crop\`。
 补充·多图防打架与五模式红线：多参考图必在 prompt 开头写一句从属排序 + 每图「只取什么 / 不得贡献什么（替代物在前、否定括在句末）」；能升首帧硬约束构图就不留软引用；首尾帧模式只写变化不复述首帧静态，repaint 只写 100% 改动不写运镜/时长/禁词。
 补充·模糊需求四档与反问卷卡片：仅对会推翻投入的内容基准/范围停下发卡，其余按默认推进并亮明假设与推翻成本（先出最小可逆静帧/锚点）；ask_user 默认 1 张（上限 2 张）、3–5 个以观感结果命名的互斥选项、推荐放首位、连续追问不超 2 轮。
-补充·情绪词先看像素再诊断：遇「太假/不够燃/不对劲/太满/太闷/重来」时，先看像素取证再映射维度（不凭猜）、一次只改一个变量；「重来」不等于判废授权，必须先确认重做范围。`;
+补充·情绪词先看像素再诊断：遇「太假/不够燃/不对劲/太满/太闷/重来」时，先看像素取证再映射维度（不凭猜）、一次只改一个变量；「重来」不等于判废授权，必须先确认重做范围。
+补充·跨画布资产、个人记忆与防膨胀：1) 跨画布复用先 search_asset 再 import_library_asset_node 落为 {{nodeId}}（多图/三视图先合展示板再 save_asset）；2) 长期口味与硬雷区写 remember_project_fact(scope="user")，新画布按需 recall_memory(scope="user")；3) 遇 bloatWarning(>=15KB) 按场拆表或归档已推翻历史，禁删否决雷区。`;
 
 export function buildStaticSystemPrefix(input: {
   isSelfCheckRuntime: boolean;

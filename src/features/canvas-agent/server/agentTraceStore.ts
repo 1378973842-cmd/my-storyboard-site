@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import { v4 as uuidv4 } from 'uuid';
 
-export type AgentTraceKind = 'llm' | 'tool';
+export type AgentTraceKind = 'llm' | 'tool' | 'compact';
 
 export type AgentTraceInput = {
   userId: string;
@@ -123,7 +123,7 @@ export function recordAgentTrace(
       String(input.turnId),
       seq,
       finiteInt(input.round),
-      input.kind === 'llm' ? 'llm' : 'tool',
+      input.kind === 'llm' ? 'llm' : input.kind === 'compact' ? 'compact' : 'tool',
       String(input.name || ''),
       input.ok === false ? 0 : 1,
       finiteInt(input.durationMs),

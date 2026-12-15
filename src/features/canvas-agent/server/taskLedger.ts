@@ -75,6 +75,8 @@ export type WriteArtifactResult =
       conflict?: false;
       state: TaskState | null;
       chars: number;
+      bytes: number;
+      bloatWarning?: string;
       version: number;
       shared: boolean;
     }
@@ -83,6 +85,7 @@ export type WriteArtifactResult =
       conflict: true;
       state: TaskState | null;
       chars: number;
+      bytes: number;
       version: number;
       currentVersion: number;
       expectedVersion: number;
@@ -111,6 +114,13 @@ const ARTIFACT_FILES: Record<TaskArtifactKind, string> = {
 };
 
 const ARTIFACT_MAX_CHARS = 200_000;
+const ARTIFACT_BLOAT_WARNING_BYTES = 15_360;
+
+function artifactBloatWarning(relName: string, bytes: number): string | undefined {
+  if (bytes < ARTIFACT_BLOAT_WARNING_BYTES) return undefined;
+  const kb = (bytes / 1024).toFixed(1);
+  return `${relName} 当前体积 ${kb} KB（已达 15 KB 膨胀预警线）。请按场次/类别拆表，或将不再使用的旧偏好归档至「已推翻历史」，但「否决雷区」严禁删除或归档。`;
+}
 
 function tasksRoot(): string {
   const configured = String(process.env.CANVAS_AGENT_TASK_DIR || '').trim();
@@ -399,6 +409,7 @@ export function writeTaskArtifact(
       conflict: true,
       state,
       chars: 0,
+      bytes: 0,
       version: currentEntry.version,
       currentVersion: currentEntry.version,
       expectedVersion,
@@ -449,7 +460,33 @@ export function writeTaskArtifact(
     atomicWrite(statePath(conversationId), JSON.stringify(state, null, 2));
     atomicWrite(path.join(taskDir(conversationId), 'task.md'), renderTaskMarkdown(state));
   }
-  return { ok: true, state, chars: clipped.length, version: nextVersion, shared };
+  const bytes = Buffer.byteLength(clipped, 'utf8');
+  const bloatWarning = artifactBloatWarning(relName, bytes);
+  return {
+    ok: true,
+    state,
+    chars: clipped.length,
+    bytes,
+    ...(bloatWarning ? { bloatWarning } : {}),
+    version: nextVersion,
+    shared,
+  };
+}
+
+/** 轻量探测画布共享 refs.md 是否存在及其字符/字节数，不返回正文内容。 */
+export function readRefsArtifactStats(
+  canvasId: string,
+): { exists: boolean; chars: number; bytes: number } | null {
+  const safeCid = safeCanvasId(canvasId);
+  if (!safeCid) return null;
+  const file = path.join(workspaceDir(safeCid), ARTIFACT_FILES.refs);
+  if (!existsSync(file)) return { exists: false, chars: 0, bytes: 0 };
+  try {
+    const raw = readFileSync(file, 'utf8');
+    return { exists: true, chars: raw.length, bytes: Buffer.byteLength(raw, 'utf8') };
+  } catch {
+    return { exists: false, chars: 0, bytes: 0 };
+  }
 }
 
 export function readTaskArtifact(
@@ -542,6 +579,8 @@ export type TaskArtifactSlice = {
   limit: number;
   total: number;
   totalChars: number;
+  bytes: number;
+  bloatWarning?: string;
   content: string;
   truncated: boolean;
   hasMore: boolean;
@@ -585,6 +624,8 @@ export function readTaskArtifactSlice(
   }
   const content = raw.slice(offset, offset + length);
   const nextOffset = offset + content.length;
+  const bytes = Buffer.byteLength(raw, 'utf8');
+  const bloatWarning = artifactBloatWarning(relName, bytes);
   return {
     kind,
     offset,
@@ -592,6 +633,8 @@ export function readTaskArtifactSlice(
     limit: length,
     total: raw.length,
     totalChars: raw.length,
+    bytes,
+    ...(bloatWarning ? { bloatWarning } : {}),
     content,
     truncated: nextOffset < raw.length,
     hasMore: nextOffset < raw.length,

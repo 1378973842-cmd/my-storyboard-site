@@ -19,6 +19,7 @@ export const REACT_CONTINUABLE_TOOL_NAMES = [
   'view_video',
   'frame_grid',
   'search_canvas_nodes',
+  'search_asset',
   'recall_memory',
   'write_task_artifact',
   'start_production_task',

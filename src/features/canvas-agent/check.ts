@@ -24,6 +24,7 @@ import {
 import { logoutSession } from '../../lib/authSession';
 import { collectCanvasContext, serializeCanvasContext, visionImageUrlsForTurn } from './core/contextSerializer';
 import { buildNineGridImagePrompt } from '../../lib/nineGrid/nineGridCore.js';
+import { initAssetLibraryStore } from '../../services/assetLibraryStore';
 import { formatNineGridRefLooksForPhaseA } from '../../services/canvasNineGridBridge';
 import { checkCanvasContentFidelity } from '../../services/canvasContentFidelity';
 import { sortBatchExecutions } from './core/executionOrder';
@@ -34,7 +35,7 @@ import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettl
 import { turnStatePrefix } from './core/turnState';
 import { checkStoryboardAgainstDraft } from './core/planCheck';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from './core/knowledgeContext';
-import { completeTaskStep, ensureTask, listTaskArtifacts, readTaskArtifact, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
+import { completeTaskStep, ensureTask, listTaskArtifacts, readRefsArtifactStats, readTaskArtifact, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
 import { validateLibraryAssetId, validateLibraryAssetSource } from './core/assetImport';
 import { buildAutoWakeSuffix, evaluateAutoWake } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
@@ -415,8 +416,8 @@ const allRegisteredTools = [...new Set([
   ...runtimeInspectionTools.map((tool) => tool.function.name),
   ...postProductionTools.map((tool) => tool.function.name),
 ])];
-assert.equal(allRegisteredTools.length, 37);
-assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
+assert.equal(allRegisteredTools.length, 38);
+assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 assert.deepEqual(allRegisteredTools.filter((name) => !LIVE_DISPATCH_TOOL_NAMES.has(name)), []);
 assert.deepEqual(allRegisteredTools.filter((name) => classifyReactTool(name) === 'unclassified'), []);
 assert.equal(
@@ -7514,6 +7515,7 @@ try {
 {
   const expectedSafe = [
     'search_canvas_nodes',
+    'search_asset',
     'get_node_details',
     'recall_memory',
     'load_skill',
@@ -9215,8 +9217,8 @@ async function runBatchM1Regression(): Promise<void> {
     ...runtimeInspectionTools.map((t) => t.function.name),
     ...postProductionTools.map((t) => t.function.name),
   ])];
-  assert.equal(allRegTools.length, 37);
-  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
+  assert.equal(allRegTools.length, 38);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
   const writeArtifactTool = coreCanvasTools.find((t) => t.function.name === 'write_task_artifact');
   const readArtifactTool = coreCanvasTools.find((t) => t.function.name === 'read_task_artifact');
   assert.ok(writeArtifactTool?.function.parameters.properties?.kind?.enum?.includes('refs'));
@@ -9553,7 +9555,7 @@ async function runBatchM2Regression(): Promise<void> {
   assert.match(writeTool?.function.description || '', /现行审美与创作约束/);
   assert.match(writeTool?.function.description || '', /已推翻历史/);
   assert.equal(coreCanvasTools.length, 15);
-  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
 /** 批次 M2.1 回归：验证滚动增量压缩（无 16000 字截断丢失）、尾部优先冷压缩、缓存字段扩展与否决雷区 R1/R2/R3 纪律 */
@@ -9676,7 +9678,7 @@ async function runBatchM21Regression(): Promise<void> {
   assert.match(writeTool?.function.description || '', /否决雷区（只追加不删）/);
   assert.match(readTool?.function.description || '', /否决雷区（只追加不删）/);
   assert.equal(coreCanvasTools.length, 15);
-  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
 /** 批次 M3 回归：验证常驻前缀受控精简补充、大审批卡 ≤20 上限、4 份制作规范下沉内容与工具数不变量 */
@@ -9729,8 +9731,8 @@ function runBatchM3Regression(): void {
 
   // 4) 工具数不变量
   assert.equal(coreCanvasTools.length, 15);
-  assert.equal(allCanvasAITools.length + runtimeInspectionTools.length + postProductionTools.length, 37);
-  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
+  assert.equal(allCanvasAITools.length + runtimeInspectionTools.length + postProductionTools.length, 38);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
 /** 批次 M4 回归：验证 composite_video 5 处 FFmpeg 混音/J-L cut 错位修复与 reuseNodeId 原地更新 */
@@ -9805,8 +9807,238 @@ function runBatchM4Regression(): void {
   assert.match(execSrc, /keepVideoAudio/);
 
   assert.equal(coreCanvasTools.length, 15);
-  assert.equal(allCanvasAITools.length + runtimeInspectionTools.length + postProductionTools.length, 37);
-  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
+  assert.equal(allCanvasAITools.length + runtimeInspectionTools.length + postProductionTools.length, 38);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
+}
+
+/** 批次 M5 回归：验证 search_asset、save_asset 分类匹配、taskLedger 字节/膨胀告警、readRefsArtifactStats、压缩遥测、高水位与 15/38/38 不变量 */
+async function runBatchM5Regression(): Promise<void> {
+  // 1) 工具数与 search_asset 注册/分类/并发安全校验
+  assert.equal(coreCanvasTools.length, 15);
+  const allReg = [...new Set([
+    ...allCanvasAITools.map((t) => t.function.name),
+    ...runtimeInspectionTools.map((t) => t.function.name),
+    ...postProductionTools.map((t) => t.function.name),
+  ])];
+  assert.equal(allReg.length, 38);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
+  const searchAssetSchema = runtimeInspectionTools.find((t) => t.function.name === 'search_asset');
+  assert.ok(searchAssetSchema, 'runtimeInspectionTools 应包含 search_asset');
+  assert.equal(classifyReactTool('search_asset'), 'continue');
+  assert.equal(isConcurrencySafeLiveTool('search_asset'), true);
+  assert.equal(LIVE_INLINE_HANDLER_NAMES.includes('search_asset'), true);
+
+  // 2) save_asset 按 assetType 匹配分类 + search_asset 按 assetType/query 检索
+  const assetRoot = mkdtempSync(path.join(tmpdir(), 'agent-m5-assets-'));
+  try {
+    mkdirSync(path.join(assetRoot, 'public', 'uploads', 'canvas'), { recursive: true });
+    writeFileSync(path.join(assetRoot, 'public', 'uploads', 'canvas', 'sword.png'), Buffer.from('fake-sword-png'));
+    writeFileSync(path.join(assetRoot, 'public', 'uploads', 'canvas', 'bgm.png'), Buffer.from('fake-sfx-png'));
+    writeFileSync(path.join(assetRoot, 'public', 'uploads', 'canvas', 'misc.png'), Buffer.from('fake-misc-png'));
+    initAssetLibraryStore(assetRoot);
+
+    const assetCtx = {
+      userId: 'm5_user_1',
+      canvasId: 'm5_canvas_assets',
+      conversationId: 'm5_conv_assets',
+      requestedPlaybookId: '',
+      effectivePlaybookId: '',
+      runtimePlaybooks: [],
+      turnIdMap: {},
+      visionInputs: [],
+      liveCreatedNodeIds: [],
+      visionRoot: assetRoot,
+      taskSummary: '',
+      memoryItems: [],
+      gateFacts: {},
+      readCanvasNodes: () => [
+        { id: 'img_prop_1', type: 'image', title: '青霜长剑', url: '/uploads/canvas/sword.png', runStatus: 'done' },
+        { id: 'img_audio_1', type: 'image', title: '寒风呼啸音效', url: '/uploads/canvas/bgm.png', runStatus: 'done' },
+        { id: 'img_other_1', type: 'image', title: '分格参考草图', url: '/uploads/canvas/misc.png', runStatus: 'done' },
+      ],
+      readCanvasDoc: () => ({ nodes: [], connections: [] }),
+      patchCanvas: () => ({ updated_at: Date.now(), nodes: [], connections: [] }),
+      notifyCanvasMutation: () => {},
+      notifyArtifactsUpdated: () => {},
+      notifyAnchorsHistory: () => {},
+      appendEffectedNodes: () => {},
+      resolveCleanNodePosition: () => ({ x: 0, y: 0 }),
+      assertAnchorNodesOnCanvas: () => '',
+      persistFacts: () => {},
+      normalizeArtifactKind: (v: unknown) => String(v || ''),
+      normalizeTaskStep: (v: unknown) => String(v || ''),
+    } as never;
+
+    const saveProp = JSON.parse((await executeLiveTool({
+      id: 'm5-save-prop',
+      type: 'function',
+      function: { name: 'save_asset', arguments: JSON.stringify({ nodeId: 'img_prop_1', name: '青霜剑道具', assetType: 'prop' }) },
+    }, assetCtx)).content);
+    assert.equal(saveProp.ok, true);
+    assert.equal(saveProp.categoryId, 'prop');
+
+    const saveAudio = JSON.parse((await executeLiveTool({
+      id: 'm5-save-audio',
+      type: 'function',
+      function: { name: 'save_asset', arguments: JSON.stringify({ nodeId: 'img_audio_1', name: '寒风音效', assetType: 'audio' }) },
+    }, assetCtx)).content);
+    assert.equal(saveAudio.ok, true);
+    assert.equal(saveAudio.categoryId, 'sfx');
+
+    const saveOther = JSON.parse((await executeLiveTool({
+      id: 'm5-save-other',
+      type: 'function',
+      function: { name: 'save_asset', arguments: JSON.stringify({ nodeId: 'img_other_1', name: '草图备选', assetType: 'other' }) },
+    }, assetCtx)).content);
+    assert.equal(saveOther.ok, true);
+    assert.equal(saveOther.categoryId, 'others');
+
+    const searchProp = JSON.parse((await executeLiveTool({
+      id: 'm5-search-prop',
+      type: 'function',
+      function: { name: 'search_asset', arguments: JSON.stringify({ assetType: 'prop', query: '青霜' }) },
+    }, assetCtx)).content);
+    assert.equal(searchProp.status, 'ok');
+    assert.equal(searchProp.total, 1);
+    assert.equal(searchProp.items[0]?.assetId, saveProp.assetId);
+    assert.equal(searchProp.items[0]?.assetType, 'prop');
+
+    const searchAudio = JSON.parse((await executeLiveTool({
+      id: 'm5-search-audio',
+      type: 'function',
+      function: { name: 'search_asset', arguments: JSON.stringify({ assetType: 'audio' }) },
+    }, assetCtx)).content);
+    assert.equal(searchAudio.total, 1);
+    assert.equal(searchAudio.items[0]?.assetId, saveAudio.assetId);
+  } finally {
+    initAssetLibraryStore(process.cwd());
+    rmSync(assetRoot, { recursive: true, force: true });
+  }
+
+  // 3) taskLedger 字节反馈、>=15KB bloatWarning 与 readRefsArtifactStats
+  const m5TaskRoot = mkdtempSync(path.join(tmpdir(), 'agent-m5-ledger-'));
+  const prevDir = process.env.CANVAS_AGENT_TASK_DIR;
+  process.env.CANVAS_AGENT_TASK_DIR = m5TaskRoot;
+  try {
+    const cid = `m5_canvas_${Date.now().toString(36)}`;
+    const convId = `m5_conv_${Date.now().toString(36)}`;
+    assert.equal(readRefsArtifactStats('bad id!'), null);
+    assert.deepEqual(readRefsArtifactStats(cid), { exists: false, chars: 0, bytes: 0 });
+
+    const smallWrite = writeTaskArtifact(convId, 'refs', '小体积测试', false, { canvasId: cid });
+    assert.equal(smallWrite.ok, true);
+    if (smallWrite.ok) {
+      assert.equal(smallWrite.bytes, Buffer.byteLength('小体积测试', 'utf8'));
+      assert.equal(smallWrite.bloatWarning, undefined);
+    }
+    const smallRead = readTaskArtifactSlice(convId, 'refs', 0, 1000, cid);
+    assert.equal(smallRead.bytes, Buffer.byteLength('小体积测试', 'utf8'));
+    assert.equal(smallRead.bloatWarning, undefined);
+    assert.deepEqual(readRefsArtifactStats(cid), {
+      exists: true,
+      chars: '小体积测试'.length,
+      bytes: Buffer.byteLength('小体积测试', 'utf8'),
+    });
+
+    const largeBody = '测'.repeat(5500); // > 16500 bytes (UTF-8 >= 15360)
+    const largeWrite = writeTaskArtifact(convId, 'refs', largeBody, false, { canvasId: cid });
+    assert.equal(largeWrite.ok, true);
+    if (largeWrite.ok) {
+      assert.ok(largeWrite.bytes >= 15360);
+      assert.match(String(largeWrite.bloatWarning || ''), /否决雷区/);
+    }
+    const largeRead = readTaskArtifactSlice(convId, 'refs', 0, 100, cid);
+    assert.ok(largeRead.bytes >= 15360);
+    assert.match(String(largeRead.bloatWarning || ''), /否决雷区/);
+  } finally {
+    if (prevDir === undefined) delete process.env.CANVAS_AGENT_TASK_DIR;
+    else process.env.CANVAS_AGENT_TASK_DIR = prevDir;
+    rmSync(m5TaskRoot, { recursive: true, force: true });
+  }
+
+  // 4) history.ts 压缩遥测 mode 与各分支指标
+  const noneRes = await compactHistoryWithLlm([{ role: 'user', content: 'hi' }], 4);
+  assert.equal(noneRes.mode, 'none');
+  assert.equal(noneRes.olderCount, 0);
+  assert.equal(noneRes.keptCount, 1);
+  assert.equal(noneRes.digestChars, 0);
+  assert.ok(noneRes.durationMs >= 0);
+
+  let m5Cache: CompactCacheEntry | null = null;
+  const turns6 = Array.from({ length: 6 }, (_, i) => ({
+    role: i % 2 === 0 ? ('user' as const) : ('assistant' as const),
+    content: `轮次${i + 1}`,
+  }));
+  const fullRes = await compactHistoryWithLlm(turns6, 2, {
+    cached: m5Cache,
+    onPersistCache: (entry) => { m5Cache = entry; },
+    summarizeWithLlm: async () => '## 现行审美偏好与调性\n- 极简水墨\n## 明确否决雷区\n- 无\n## 已拍板关键决定\n- 确认\n## 涉及节点 ID\n- 无',
+  });
+  assert.equal(fullRes.mode, 'llm-full');
+  assert.equal(fullRes.olderCount, 4);
+  assert.equal(fullRes.keptCount, 2);
+  assert.ok(fullRes.digestChars > 0);
+
+  const cacheHitRes = await compactHistoryWithLlm(turns6, 2, { cached: m5Cache });
+  assert.equal(cacheHitRes.mode, 'cache');
+  assert.equal(cacheHitRes.olderCount, 4);
+
+  const rollingRes = await compactHistoryWithLlm([
+    ...turns6,
+    { role: 'user', content: '新增7' },
+    { role: 'assistant', content: '新增8' },
+  ], 2, {
+    cached: m5Cache,
+    summarizeWithLlm: async () => '## 现行审美偏好与调性\n- 极简水墨\n## 明确否决雷区\n- 无\n## 已拍板关键决定\n- 续压\n## 涉及节点 ID\n- 无',
+  });
+  assert.equal(rollingRes.mode, 'llm-rolling');
+  assert.equal(rollingRes.olderCount, 6);
+
+  const regexRes = await compactHistoryWithLlm(turns6, 2, {
+    summarizeWithLlm: async () => { throw new Error('network boom'); },
+  });
+  assert.equal(regexRes.mode, 'regex');
+  assert.equal(regexRes.fallbackReason, 'network boom');
+
+  // 5) agentTraceStore 支持 kind: 'compact'
+  const m5TraceDb = new Database(':memory:');
+  try {
+    initCanvasAgentTraceSchema(m5TraceDb);
+    recordAgentTrace(m5TraceDb, {
+      userId: 'm5_u',
+      canvasId: 'm5_c',
+      conversationId: 'm5_conv',
+      turnId: 'm5_turn_1',
+      seq: 1,
+      round: 0,
+      kind: 'compact',
+      name: 'llm-rolling',
+      ok: true,
+      durationMs: 120,
+      argsJson: { totalMessages: 20, compactKeep: 16, olderCount: 4 },
+      resultSummary: JSON.stringify({ mode: 'llm-rolling', keptCount: 16, digestChars: 300 }),
+    });
+    const rows = listTurnTraces(m5TraceDb, 'm5_u', 'm5_turn_1');
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].kind, 'compact');
+    assert.equal(rows[0].name, 'llm-rolling');
+  } finally {
+    m5TraceDb.close();
+  }
+
+  // 6) registerCanvasAgentRoutes 与 CHANNEL_RULES 关键词与增量校验
+  const routeSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/registerCanvasAgentRoutes.ts'), 'utf8');
+  assert.match(routeSrc, /\[canvas-agent\] compact/);
+  assert.match(routeSrc, /kind: 'compact'/);
+  assert.match(routeSrc, /CANVAS_AGENT_HIGH_WATERMARK_PERCENT/);
+  assert.match(routeSrc, /readRefsArtifactStats/);
+  assert.match(routeSrc, /deleteAgentMemory\(/);
+  assert.match(routeSrc, /args\.scope === 'user'/);
+
+  assert.ok(CHANNEL_RULES.length - 4428 <= 350, `M5 CHANNEL_RULES 增量 ${CHANNEL_RULES.length - 4428} 不得超过 350`);
+  for (const re of [/search_asset/, /scope="user"/, /bloatWarning/]) {
+    assert.match(CHANNEL_RULES, re);
+  }
 }
 
 await runBatchC2Regression();
@@ -9822,5 +10054,6 @@ await runBatchM2Regression();
 await runBatchM21Regression();
 runBatchM3Regression();
 runBatchM4Regression();
+await runBatchM5Regression();
 
 console.log('canvas-agent self-check: ok');
