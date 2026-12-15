@@ -761,17 +761,27 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
   if (!rawVideos.length) throw new Error('composite_video 需要 videoList');
   const composite = await compositeVideos({
     ['project' + 'Root']: process.cwd(),
+    keepVideoAudio: args.keepVideoAudio === undefined ? true : Boolean(args.keepVideoAudio),
     videoList: rawVideos.map((item) => ({
       sourceVideoPath: String(item.sourceVideoPath || ''),
       startPosition: Number(item.startPosition) || 0,
       endPosition: item.endPosition === undefined ? undefined : Number(item.endPosition),
-      volume: item.volume === undefined ? 1 : Number(item.volume),
+      ...(item.volume === undefined ? {} : { volume: Number(item.volume) }),
+      ...(item.decibel === undefined ? {} : { decibel: Number(item.decibel) }),
+      ...(item.audioOffsetSec === undefined ? {} : { audioOffsetSec: Number(item.audioOffsetSec) }),
+      ...(item.fadeInSec === undefined ? {} : { fadeInSec: Number(item.fadeInSec) }),
+      ...(item.fadeOutSec === undefined ? {} : { fadeOutSec: Number(item.fadeOutSec) }),
     })),
     audioList: objectArgs(args, 'audioList').map((item) => ({
       sourceAudioPath: String(item.sourceAudioPath || ''),
       startTime: Number(item.startTime) || 0,
       endTime: item.endTime === undefined ? undefined : Number(item.endTime),
-      volume: item.volume === undefined ? 1 : Number(item.volume),
+      ...(item.sourceStartSec === undefined ? {} : { sourceStartSec: Number(item.sourceStartSec) }),
+      ...(item.sourceEndSec === undefined ? {} : { sourceEndSec: Number(item.sourceEndSec) }),
+      ...(item.volume === undefined ? {} : { volume: Number(item.volume) }),
+      ...(item.decibel === undefined ? {} : { decibel: Number(item.decibel) }),
+      ...(item.fadeInSec === undefined ? {} : { fadeInSec: Number(item.fadeInSec) }),
+      ...(item.fadeOutSec === undefined ? {} : { fadeOutSec: Number(item.fadeOutSec) }),
     })),
   } as unknown as Parameters<typeof compositeVideos>[0]);
   const media = {
@@ -782,6 +792,22 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
     width: composite.width,
     height: composite.height,
   };
+  const rawReuseId = String(args.reuseNodeId || '').trim();
+  const resolvedReuseId = rawReuseId ? (ctx.turnIdMap[rawReuseId] || rawReuseId) : '';
+  const existingReuseNode = resolvedReuseId
+    ? nodes.find((item) => String(item.id || '') === resolvedReuseId && String(item.type || item.nodeType || '') === 'video')
+    : undefined;
+  if (existingReuseNode) {
+    const patch = {
+      runStatus: 'done',
+      model: 'ffmpeg',
+      ...media,
+    };
+    const updatedNode: Record<string, unknown> = { ...existingReuseNode, ...patch };
+    const patched = ctx.patchCanvas([{ op: 'patch_node', nodeId: resolvedReuseId, patch }]);
+    ctx.notifyCanvasMutation([updatedNode], patched.connections, patched.updated_at);
+    return { content: JSON.stringify({ ok: true, reused: true, nodeId: resolvedReuseId, type: 'video', ...media }) };
+  }
   const node: Record<string, unknown> = {
     id: nextRuntimeId('vid'),
     type: 'video',

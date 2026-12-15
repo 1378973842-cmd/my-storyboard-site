@@ -67,7 +67,7 @@ import { allCanvasAITools } from './tools/skillRegistry';
 import { runtimeInspectionTools, executeInspectionTool, extractNodeImageUrl, formatAnchorLedgerMarkdown, reconcileRealCanvasAnchors, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
 import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
-import { postProductionTools } from '../../services/ffmpegMediaTools';
+import { buildCompositeFilterGraph, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
 import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, executeLiveTool, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
@@ -9733,6 +9733,82 @@ function runBatchM3Regression(): void {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
 }
 
+/** 批次 M4 回归：验证 composite_video 5 处 FFmpeg 混音/J-L cut 错位修复与 reuseNodeId 原地更新 */
+function runBatchM4Regression(): void {
+  // 1) audioList 不传 endTime 时不含任何 [idx:a], 前导逗号语法错误
+  const noEndGraph = buildCompositeFilterGraph({
+    videoList: [{ sourceVideoPath: '/uploads/v1.mp4' }],
+    videoInfos: [{ duration: 8, width: 1280, height: 720, hasAudio: false }],
+    audioList: [{ sourceAudioPath: '/uploads/bgm.mp3', startTime: 2, volume: 0.8 }],
+    width: 1280,
+    height: 720,
+    fps: 30,
+  });
+  assert.doesNotMatch(noEndGraph.filterComplex, /\[\d+:a\],/, '不得出现流标签紧跟前导逗号的 FFmpeg 语法错误');
+  assert.match(noEndGraph.filterComplex, /\[1:a\]volume=0\.8,adelay=2000\|2000\[a1\]/);
+
+  // 2) startTime 与 sourceStartSec/sourceEndSec 解耦 + dB 换算 + adelay 精确错位
+  const decoupledGraph = buildCompositeFilterGraph({
+    videoList: [{ sourceVideoPath: '/uploads/v1.mp4' }],
+    videoInfos: [{ duration: 10, width: 1280, height: 720, hasAudio: false }],
+    audioList: [{
+      sourceAudioPath: '/uploads/sfx.mp3',
+      startTime: 5,
+      sourceStartSec: 0,
+      sourceEndSec: 4,
+      decibel: -12,
+      fadeInSec: 0.5,
+      fadeOutSec: 0.5,
+    }],
+    width: 1280,
+    height: 720,
+    fps: 30,
+  });
+  const expectedDbGain = resolveAudioGain(undefined, -12);
+  assert.ok(Math.abs(expectedDbGain - 0.251189) < 0.0005);
+  assert.match(decoupledGraph.filterComplex, /atrim=start=0:end=4,asetpts=PTS-STARTPTS/);
+  assert.match(decoupledGraph.filterComplex, /afade=t=in:st=0:d=0\.500,afade=t=out:st=3\.500:d=0\.500/);
+  assert.match(decoupledGraph.filterComplex, /volume=0\.251/);
+  assert.match(decoupledGraph.filterComplex, /adelay=5000\|5000/);
+
+  // 3) 第 0 段静音、第 1 段有原声（带 J-cut 提前偏移与淡入淡出）+ 外挂 BGM：不引用 [0:a]，真混音且含 normalize=0
+  const multiMixGraph = buildCompositeFilterGraph({
+    videoList: [
+      { sourceVideoPath: '/uploads/v0.mp4', startPosition: 0, endPosition: 3 },
+      { sourceVideoPath: '/uploads/v1.mp4', startPosition: 0, endPosition: 5, audioOffsetSec: -0.5, fadeInSec: 0.3, fadeOutSec: 0.4 },
+    ],
+    videoInfos: [
+      { duration: 3, width: 1280, height: 720, hasAudio: false },
+      { duration: 5, width: 1280, height: 720, hasAudio: true },
+    ],
+    audioList: [{ sourceAudioPath: '/uploads/bgm.mp3', decibel: -15 }],
+    width: 1280,
+    height: 720,
+    fps: 30,
+    keepVideoAudio: true,
+  });
+  assert.doesNotMatch(multiMixGraph.filterComplex, /\[0:a\]/, '静音第 0 段不得强行映射不存在的 [0:a]');
+  assert.match(multiMixGraph.filterComplex, /\[1:a\]atrim=start=0:end=5\.000,asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0\.300,afade=t=out:st=4\.600:d=0\.400,volume=1,adelay=2500\|2500\[va1\]/);
+  assert.match(multiMixGraph.filterComplex, /\[2:a\]volume=0\.177\d*\[a2\]/);
+  assert.match(multiMixGraph.filterComplex, /\[va1\]\[a2\]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0\[aout\]/);
+
+  // 4) Schema、liveToolExecutor.reuseNodeId 与工具数不变量
+  const compositeSchema = postProductionTools.find((t) => t.function.name === 'composite_video');
+  assert.ok(compositeSchema);
+  assert.ok('keepVideoAudio' in (compositeSchema?.function.parameters.properties || {}));
+  assert.ok('decibel' in ((compositeSchema?.function.parameters.properties as Record<string, any>).audioList.items.properties || {}));
+  assert.ok('sourceStartSec' in ((compositeSchema?.function.parameters.properties as Record<string, any>).audioList.items.properties || {}));
+  assert.ok('audioOffsetSec' in ((compositeSchema?.function.parameters.properties as Record<string, any>).videoList.items.properties || {}));
+  const execSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/liveToolExecutor.ts'), 'utf8');
+  assert.match(execSrc, /args\.reuseNodeId/);
+  assert.match(execSrc, /op: 'patch_node'/);
+  assert.match(execSrc, /keepVideoAudio/);
+
+  assert.equal(coreCanvasTools.length, 15);
+  assert.equal(allCanvasAITools.length + runtimeInspectionTools.length + postProductionTools.length, 37);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -9745,5 +9821,6 @@ await runBatchM1Regression();
 await runBatchM2Regression();
 await runBatchM21Regression();
 runBatchM3Regression();
+runBatchM4Regression();
 
 console.log('canvas-agent self-check: ok');

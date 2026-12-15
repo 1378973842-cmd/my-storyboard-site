@@ -18,13 +18,57 @@ export type VideoSegment = {
   startPosition?: number;
   endPosition?: number;
   volume?: number;
+  decibel?: number;
+  audioOffsetSec?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
 };
 export type AudioSegment = {
   sourceAudioPath: string;
   startTime?: number;
   endTime?: number;
+  sourceStartSec?: number;
+  sourceEndSec?: number;
   volume?: number;
+  decibel?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
 };
+export type ProbedVideoInfo = {
+  duration: number;
+  width: number;
+  height: number;
+  hasAudio: boolean;
+};
+export type CompositeFilterGraphInput = {
+  videoList: VideoSegment[];
+  videoInfos: ProbedVideoInfo[];
+  audioList?: AudioSegment[];
+  width: number;
+  height: number;
+  fps: number;
+  keepVideoAudio?: boolean;
+};
+export type CompositeFilterGraphResult = {
+  filterComplex: string;
+  hasAudio: boolean;
+  audioLabel: string;
+  videoTrimArgs: Array<{ start: number; dur: number }>;
+  totalVideoDurationSec: number;
+};
+
+/** 将 linear volume 或 [-60, 20] dB 换算为线性音频增益倍数。 */
+export function resolveAudioGain(volume?: number, decibel?: number): number {
+  if (volume === 0) return 0;
+  if (decibel !== undefined && Number.isFinite(Number(decibel))) {
+    const clampedDb = Math.max(-60, Math.min(20, Number(decibel)));
+    return Number((10 ** (clampedDb / 20)).toFixed(6));
+  }
+  if (volume !== undefined && Number.isFinite(Number(volume))) {
+    return Math.max(0, Number(volume));
+  }
+  return 1;
+}
 
 function uploadsRoot(projectRoot: string): string {
   return path.join(projectRoot, 'public', 'uploads');
@@ -134,6 +178,132 @@ async function extractVideoFrameUnlocked(params: {
   };
 }
 
+/** 构造视频拼接与多轨音频混音（含 J/L-cut 错位、dB 增益、淡入淡出）的 FFmpeg filter_complex。 */
+export function buildCompositeFilterGraph(input: CompositeFilterGraphInput): CompositeFilterGraphResult {
+  const videos = input.videoList;
+  const { videoInfos, width, height, fps, keepVideoAudio = true } = input;
+  const audios = (input.audioList || []).filter((item) => item?.sourceAudioPath);
+  const filterParts: string[] = [];
+  const concatLabels: string[] = [];
+  const videoTrimArgs: Array<{ start: number; dur: number }> = [];
+  const videoTimeline: Array<{ timelineStart: number; dur: number }> = [];
+  let timelineCursor = 0;
+
+  videos.forEach((item, index) => {
+    const info = videoInfos[index];
+    const start = Number.isFinite(Number(item.startPosition))
+      ? (Number(item.startPosition) < 0 ? Math.max(0, info.duration + Number(item.startPosition)) : Number(item.startPosition))
+      : 0;
+    const end = Number.isFinite(Number(item.endPosition))
+      ? Math.max(start, Number(item.endPosition))
+      : info.duration;
+    const dur = Math.max(0.1, end - start);
+    videoTrimArgs.push({ start, dur });
+    videoTimeline.push({ timelineStart: timelineCursor, dur });
+    timelineCursor += dur;
+    filterParts.push(
+      `[${index}:v]trim=start=0:end=${dur.toFixed(3)},setpts=PTS-STARTPTS,` +
+      `scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
+      `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p[v${index}]`,
+    );
+    concatLabels.push(`[v${index}]`);
+  });
+  filterParts.push(`${concatLabels.join('')}concat=n=${videos.length}:v=1:a=0[vout]`);
+
+  const totalVideoDurationSec = timelineCursor;
+  const audioFilters: string[] = [];
+  const audioMixLabels: string[] = [];
+
+  if (keepVideoAudio !== false) {
+    videos.forEach((item, index) => {
+      const info = videoInfos[index];
+      if (!info?.hasAudio) return;
+      const gain = resolveAudioGain(item.volume, item.decibel);
+      if (gain <= 0) return;
+      const { timelineStart, dur } = videoTimeline[index];
+      const steps: string[] = [`atrim=start=0:end=${dur.toFixed(3)}`, 'asetpts=PTS-STARTPTS'];
+      const fadeInSec = Number(item.fadeInSec);
+      if (Number.isFinite(fadeInSec) && fadeInSec > 0) {
+        steps.push(`afade=t=in:st=0:d=${Math.min(dur, fadeInSec).toFixed(3)}`);
+      }
+      const fadeOutSec = Number(item.fadeOutSec);
+      if (Number.isFinite(fadeOutSec) && fadeOutSec > 0) {
+        const fo = Math.min(dur, fadeOutSec);
+        steps.push(`afade=t=out:st=${Math.max(0, dur - fo).toFixed(3)}:d=${fo.toFixed(3)}`);
+      }
+      steps.push(`volume=${gain}`);
+      const offsetSec = Number.isFinite(Number(item.audioOffsetSec)) ? Number(item.audioOffsetSec) : 0;
+      const delayMs = Math.round(Math.max(0, timelineStart + offsetSec) * 1000);
+      if (delayMs > 0) steps.push(`adelay=${delayMs}|${delayMs}`);
+      audioFilters.push(`[${index}:a]${steps.join(',')}[va${index}]`);
+      audioMixLabels.push(`[va${index}]`);
+    });
+  }
+
+  audios.forEach((audio, j) => {
+    const audioIndex = videos.length + j;
+    const gain = resolveAudioGain(audio.volume, audio.decibel);
+    if (gain <= 0) return;
+    const timelineStart = Math.max(0, Number(audio.startTime) || 0);
+    const hasSourceStart = audio.sourceStartSec !== undefined && Number.isFinite(Number(audio.sourceStartSec));
+    const hasSourceEnd = audio.sourceEndSec !== undefined && Number.isFinite(Number(audio.sourceEndSec));
+    const steps: string[] = [];
+    let clipDur: number | undefined;
+
+    if (hasSourceStart || hasSourceEnd) {
+      const srcStart = hasSourceStart ? Math.max(0, Number(audio.sourceStartSec)) : 0;
+      const srcEnd = hasSourceEnd ? Number(audio.sourceEndSec) : Number.NaN;
+      if (Number.isFinite(srcEnd) && srcEnd > srcStart) {
+        clipDur = srcEnd - srcStart;
+        steps.push(`atrim=start=${srcStart}:end=${srcEnd}`, 'asetpts=PTS-STARTPTS');
+      } else if (srcStart > 0) {
+        steps.push(`atrim=start=${srcStart}`, 'asetpts=PTS-STARTPTS');
+      }
+    } else if (audio.endTime !== undefined && Number.isFinite(Number(audio.endTime)) && Number(audio.endTime) > timelineStart) {
+      clipDur = Number((Number(audio.endTime) - timelineStart).toFixed(3));
+      steps.push(`atrim=start=0:end=${clipDur}`, 'asetpts=PTS-STARTPTS');
+    }
+
+    const fadeInSec = Number(audio.fadeInSec);
+    if (Number.isFinite(fadeInSec) && fadeInSec > 0) {
+      steps.push(`afade=t=in:st=0:d=${fadeInSec.toFixed(3)}`);
+    }
+    const fadeOutSec = Number(audio.fadeOutSec);
+    if (Number.isFinite(fadeOutSec) && fadeOutSec > 0) {
+      const effectiveDur = clipDur ?? Math.max(0, totalVideoDurationSec - timelineStart);
+      if (effectiveDur > 0) {
+        const fo = Math.min(effectiveDur, fadeOutSec);
+        const foStart = Math.max(0, effectiveDur - fo);
+        steps.push(`afade=t=out:st=${foStart.toFixed(3)}:d=${fo.toFixed(3)}`);
+      }
+    }
+
+    steps.push(`volume=${gain}`);
+    const delayMs = Math.round(timelineStart * 1000);
+    if (delayMs > 0) steps.push(`adelay=${delayMs}|${delayMs}`);
+    audioFilters.push(`[${audioIndex}:a]${steps.join(',')}[a${audioIndex}]`);
+    audioMixLabels.push(`[a${audioIndex}]`);
+  });
+
+  let audioLabel = '';
+  if (audioMixLabels.length === 1) {
+    audioFilters.push(`${audioMixLabels[0]}anull[aout]`);
+    audioLabel = '[aout]';
+  } else if (audioMixLabels.length > 1) {
+    audioFilters.push(`${audioMixLabels.join('')}amix=inputs=${audioMixLabels.length}:duration=longest:dropout_transition=0:normalize=0[aout]`);
+    audioLabel = '[aout]';
+  }
+  if (audioFilters.length) filterParts.push(...audioFilters);
+
+  return {
+    filterComplex: filterParts.join(';'),
+    hasAudio: Boolean(audioLabel),
+    audioLabel,
+    videoTrimArgs,
+    totalVideoDurationSec,
+  };
+}
+
 export async function compositeVideos(params: {
   projectRoot: string;
   videoList: VideoSegment[];
@@ -141,6 +311,7 @@ export async function compositeVideos(params: {
   width?: number;
   height?: number;
   fps?: number;
+  keepVideoAudio?: boolean;
 }): Promise<{ videoUrl: string; durationSec: number; width: number; height: number; filePath: string }> {
   return runFfmpegTask(() => compositeVideosUnlocked(params));
 }
@@ -152,80 +323,45 @@ async function compositeVideosUnlocked(params: {
   width?: number;
   height?: number;
   fps?: number;
+  keepVideoAudio?: boolean;
 }): Promise<{ videoUrl: string; durationSec: number; width: number; height: number; filePath: string }> {
   await assertFfmpegAvailable();
   const videos = (params.videoList || []).filter((item) => item?.sourceVideoPath);
   if (!videos.length) throw new Error('videoList 不能为空');
-  const infos = await Promise.all(videos.map((item) => probe(resolveUploadsMediaPath(params.projectRoot, item.sourceVideoPath))));
+  const videoPaths = videos.map((item) => resolveUploadsMediaPath(params.projectRoot, item.sourceVideoPath));
+  const infos = await Promise.all(videoPaths.map((p) => probe(p)));
   const width = Math.max(2, Math.round(Number(params.width) || infos[0].width));
   const height = Math.max(2, Math.round(Number(params.height) || infos[0].height));
   const fps = Math.max(1, Math.round(Number(params.fps) || 30));
 
-  const inputArgs: string[] = [];
-  const filterParts: string[] = [];
-  const concatLabels: string[] = [];
-  const videoDur: number[] = [];
-  videos.forEach((item, index) => {
-    const info = infos[index];
-    const start = Number.isFinite(Number(item.startPosition))
-      ? (Number(item.startPosition) < 0 ? Math.max(0, info.duration + Number(item.startPosition)) : Number(item.startPosition))
-      : 0;
-    const end = Number.isFinite(Number(item.endPosition))
-      ? Math.max(start, Number(item.endPosition))
-      : info.duration;
-    const dur = Math.max(0.1, end - start);
-    videoDur.push(dur);
-    inputArgs.push('-ss', String(start), '-t', String(dur), '-i', resolveUploadsMediaPath(params.projectRoot, item.sourceVideoPath));
-    filterParts.push(
-      `[${index}:v]trim=start=0:end=${dur.toFixed(3)},setpts=PTS-STARTPTS,` +
-      `scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
-      `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p[v${index}]`,
-    );
-    concatLabels.push(`[v${index}]`);
+  const audios = (params.audioList || []).filter((item) => item?.sourceAudioPath);
+  const graph = buildCompositeFilterGraph({
+    videoList: videos,
+    videoInfos: infos,
+    audioList: audios,
+    width,
+    height,
+    fps,
+    keepVideoAudio: params.keepVideoAudio,
   });
-  filterParts.push(`${concatLabels.join('')}concat=n=${videos.length}:v=1:a=0[vout]`);
 
-  let audioLabel = '';
-  const audioInputs: string[] = [];
-  const audioFilters: string[] = [];
-  const audioMixLabels: string[] = [];
-  let audioIndex = videos.length;
-  if (Array.isArray(params.audioList) && params.audioList.length) {
-    for (const audio of params.audioList) {
-      const input = resolveUploadsMediaPath(params.projectRoot, audio.sourceAudioPath);
-      inputArgs.push('-i', input);
-      const start = Math.max(0, Number(audio.startTime) || 0);
-      const end = Number(audio.endTime);
-      const trim = Number.isFinite(end) && end > start ? `,atrim=start=${start}:end=${end}` : '';
-      const delay = start > 0 ? `,adelay=${Math.round(start * 1000)}|${Math.round(start * 1000)}` : '';
-      const volume = Number.isFinite(Number(audio.volume)) ? Number(audio.volume) : 1;
-      audioFilters.push(`[${audioIndex}:a]${trim.replace(/^,/, '')}${delay},volume=${volume}[a${audioIndex}]`);
-      audioMixLabels.push(`[a${audioIndex}]`);
-      audioInputs.push(input);
-      audioIndex += 1;
-    }
+  const inputArgs: string[] = [];
+  videos.forEach((_, index) => {
+    const trim = graph.videoTrimArgs[index];
+    inputArgs.push('-ss', String(trim.start), '-t', String(trim.dur), '-i', videoPaths[index]);
+  });
+  for (const audio of audios) {
+    inputArgs.push('-i', resolveUploadsMediaPath(params.projectRoot, audio.sourceAudioPath));
   }
-  if (!audioMixLabels.length) {
-    // 至少保留视频原声，避免拼出无声成片；用户显式 volume=0 时仍可静音。
-    const firstHasAudio = infos.some((info) => info.hasAudio);
-    if (firstHasAudio) {
-      filterParts.push(`[0:a]volume=${Number.isFinite(Number(videos[0].volume)) ? Number(videos[0].volume) : 1}[aout]`);
-      audioLabel = '[aout]';
-    }
-  } else {
-    audioFilters.push(`${audioMixLabels.join('')}amix=inputs=${audioMixLabels.length}:duration=longest:dropout_transition=0,volume=1[aout]`);
-    audioLabel = '[aout]';
-  }
-  if (audioFilters.length) filterParts.push(...audioFilters);
 
   const filename = outputName('composite', 'mp4');
   const output = path.join(outDir(params.projectRoot), filename);
   const args = [
     '-y',
     ...inputArgs,
-    '-filter_complex', filterParts.join(';'),
+    '-filter_complex', graph.filterComplex,
     '-map', '[vout]',
-    ...(audioLabel ? ['-map', audioLabel, '-c:a', 'aac', '-ar', '48000'] : ['-an']),
+    ...(graph.hasAudio ? ['-map', graph.audioLabel, '-c:a', 'aac', '-ar', '48000'] : ['-an']),
     '-c:v', 'libx264',
     '-pix_fmt', 'yuv420p',
     '-r', String(fps),
@@ -276,21 +412,31 @@ export const postProductionTools = [
                 sourceVideoPath: { type: 'string' },
                 startPosition: { type: 'number' },
                 endPosition: { type: 'number' },
-                volume: { type: 'number' },
+                volume: { type: 'number', description: '线性音量倍数（0 为静音，1 为原声）' },
+                decibel: { type: 'number', description: '音量 dB 增益（范围 -60 到 20，优先于默认 volume）' },
+                audioOffsetSec: { type: 'number', description: '该段原声相对画面时间轴的偏移秒（正延后 / 负提前，用于 J/L-cut）' },
+                fadeInSec: { type: 'number', description: '原声淡入时长（秒）' },
+                fadeOutSec: { type: 'number', description: '原声淡出时长（秒）' },
               },
               required: ['sourceVideoPath'],
             },
           },
           reuseNodeId: { type: 'string', description: 'Existing video node id to update in place instead of creating a new node' },
+          keepVideoAudio: { type: 'boolean', description: '是否保留并混入各段视频原声（默认 true；即使传入 audioList 也会保留视频原声并与外挂音轨混音）' },
           audioList: {
             type: 'array',
             items: {
               type: 'object',
               properties: {
                 sourceAudioPath: { type: 'string' },
-                startTime: { type: 'number' },
-                endTime: { type: 'number' },
-                volume: { type: 'number' },
+                startTime: { type: 'number', description: '成片时间轴入点秒数（用于精确错位与 J/L-cut）' },
+                endTime: { type: 'number', description: '成片时间轴出点秒数（兼容旧参数；未传 sourceStartSec/sourceEndSec 时按 endTime - startTime 裁切）' },
+                sourceStartSec: { type: 'number', description: '源音频内部裁切起点（秒，与 startTime 解耦）' },
+                sourceEndSec: { type: 'number', description: '源音频内部裁切终点（秒，与 startTime 解耦）' },
+                volume: { type: 'number', description: '线性音量倍数（0 为静音，1 为原声）' },
+                decibel: { type: 'number', description: '音量 dB 增益（范围 -60 到 20，例如 BGM -12~-18、SFX -6~-10）' },
+                fadeInSec: { type: 'number', description: '音轨淡入时长（秒）' },
+                fadeOutSec: { type: 'number', description: '音轨淡出时长（秒）' },
               },
               required: ['sourceAudioPath'],
             },
