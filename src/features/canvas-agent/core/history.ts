@@ -23,6 +23,8 @@ export type CompactCacheEntry = {
   hash: string;
   digest: string;
   updatedAt: number;
+  compactedCount?: number;
+  prefixHash?: string;
 };
 
 export type CompactHistorySource = 'none' | 'cache' | 'llm' | 'regex';
@@ -146,23 +148,32 @@ export function computeHistoryHash(turns: readonly HistoryTurn[]): string {
   return hash.digest('hex');
 }
 
-function buildCompactTranscript(turns: readonly HistoryTurn[]): string {
-  const lines: string[] = [];
+const COMPACT_TRANSCRIPT_OMITTED = '…（更早部分已按字符上限省略）';
+
+function buildCompactTranscript(turns: readonly HistoryTurn[], indexOffset = 0): string {
+  const maxBodyBudget = COMPACT_LLM_TRANSCRIPT_MAX - COMPACT_TRANSCRIPT_OMITTED.length - 1;
+  const collected: string[] = [];
   let total = 0;
-  for (let idx = 0; idx < turns.length; idx += 1) {
+  let truncated = false;
+  for (let idx = turns.length - 1; idx >= 0; idx -= 1) {
     const turn = turns[idx];
     const roleLabel = turn.role === 'assistant' ? '助手' : turn.role === 'system' ? '系统' : '用户';
     const body = clip(turn.content, COMPACT_LLM_TURN_MAX);
     if (!body) continue;
-    const line = `[#${idx + 1} ${roleLabel}] ${body}`;
-    if (total + line.length + 1 > COMPACT_LLM_TRANSCRIPT_MAX) {
-      lines.push('…（更早部分已按字符上限省略）');
+    const line = `[#${indexOffset + idx + 1} ${roleLabel}] ${body}`;
+    if (total + line.length + (collected.length ? 1 : 0) > maxBodyBudget) {
+      if (!collected.length) {
+        collected.push(line.slice(0, maxBodyBudget));
+      }
+      if (idx > 0 || total > 0) truncated = true;
       break;
     }
-    lines.push(line);
-    total += line.length + 1;
+    collected.push(line);
+    total += line.length + (collected.length > 1 ? 1 : 0);
   }
-  return lines.join('\n');
+  if (!collected.length) return '';
+  collected.reverse();
+  return truncated ? `${COMPACT_TRANSCRIPT_OMITTED}\n${collected.join('\n')}` : collected.join('\n');
 }
 
 function formatLlmCompactDigest(rawSummary: string): string {
@@ -186,13 +197,26 @@ const COMPACT_SYSTEM_PROMPT = `你是长对话语义压缩器。请把给定的�
 ## 现行审美偏好与调性
 - 只保留最新生效版的用户审美、画风、色调、镜头/节奏偏好；若后期消息推翻或修改了早期偏好，明确剔除旧偏好，只写最新生效版。
 ## 明确否决雷区
-- 列出用户明确拒绝、禁止或要求删除的元素、风格、写法或失败教训。
+- 列出用户明确拒绝、禁止或要求删除的元素、风格、写法或失败教训（注明具体描述、轮次与范围）。
 ## 已拍板关键决定
 - 列出已确认的创作方向、改动取舍与关键参数决定（以较晚轮次覆盖较早轮次）。
 ## 涉及节点 ID
 - 原样保留对话中出现过的真实节点 ID（如 {{nodeId}}、img_*、gen_*、vid_*、prompt_*），不要编造 ID。
 
 要求：不复述冗长客套或过程废话；保持客观精炼。`;
+
+const COMPACT_ROLLING_SYSTEM_PROMPT = `你是长对话滚动增量语义压缩器。请基于【上一版结构化摘要】，合并【本次新滑入的对话】，输出更新后的 4 段结构化中文摘要（总字数严格控制在 1800 字以内）。
+必须严格按以下 4 个小节输出（若某小节无内容写“- 无”）：
+## 现行审美偏好与调性
+- 就地覆盖为最新生效版：若新滑入对话修改或推翻了旧偏好，只保留最新生效版并剔除被推翻的旧偏好。
+## 明确否决雷区
+- **只追加、永不删除原条目**：保留上一版全部否决条目，并把新滑入对话中的否定/禁用项追加到末尾（注明轮次、理由与范围）；仅当新轮次明确解禁某旧条目时，在该原条末尾追加“（已解禁：<原因/轮次>）”注记，不得静默删条。
+## 已拍板关键决定
+- 合并并更新关键决定，以较晚轮次覆盖较早轮次。
+## 涉及节点 ID
+- 合并去重上一版与新轮次中出现过的真实节点 ID（如 {{nodeId}}、img_*、gen_*、vid_*、prompt_*），不要编造 ID。
+
+要求：只输出合并后的最新 4 段摘要，不复述过程废话。`;
 
 export async function compactHistoryWithLlm(
   turns: readonly HistoryTurn[],
@@ -223,13 +247,41 @@ export async function compactHistoryWithLlm(
     env = resolveTextLlmEnv(targetModel);
     if (!env.apiBase || !env.apiKey) return regexFallback();
   }
-  const transcript = buildCompactTranscript(older);
-  if (!transcript.trim()) return regexFallback();
+
+  const prevCount = typeof options.cached?.compactedCount === 'number' && Number.isFinite(options.cached.compactedCount)
+    ? Math.floor(options.cached.compactedCount)
+    : 0;
+  const expectedPrefixHash = String(options.cached?.prefixHash || options.cached?.hash || '').trim();
+  const canRoll = Boolean(
+    options.cached?.digest?.trim()
+    && prevCount > 0
+    && prevCount < older.length
+    && expectedPrefixHash
+    && computeHistoryHash(older.slice(0, prevCount)) === expectedPrefixHash,
+  );
+  let llmInput = '';
+  let systemPrompt = COMPACT_SYSTEM_PROMPT;
+  let userPrompt = '';
+  if (canRoll) {
+    const deltaTurns = older.slice(prevCount);
+    const deltaTranscript = buildCompactTranscript(deltaTurns, prevCount);
+    if (!deltaTranscript.trim()) {
+      return { kept, digest: options.cached!.digest, source: 'cache', hash };
+    }
+    llmInput = `【上一版结构化摘要】\n${options.cached!.digest}\n\n【本次新滑入的 ${deltaTurns.length} 轮对话】\n${deltaTranscript}`;
+    systemPrompt = COMPACT_ROLLING_SYSTEM_PROMPT;
+    userPrompt = `请将上一版结构化摘要与本次新滑入的对话合并为最新摘要：\n\n${llmInput}`;
+  } else {
+    llmInput = buildCompactTranscript(older, 0);
+    if (!llmInput.trim()) return regexFallback();
+    userPrompt = `请压缩以下早期对话：\n\n${llmInput}`;
+  }
+
   const timeoutMs = Math.max(1000, Math.min(30_000, Number(options.timeoutMs) || COMPACT_LLM_DEFAULT_TIMEOUT_MS));
   try {
     let rawSummary = '';
     if (options.summarizeWithLlm) {
-      rawSummary = await options.summarizeWithLlm(transcript, targetModel, timeoutMs);
+      rawSummary = await options.summarizeWithLlm(llmInput, targetModel, timeoutMs);
     } else {
       const routedModel = normalizeTextLlmModel(targetModel);
       const response = await postTextLlm(
@@ -239,8 +291,8 @@ export async function compactHistoryWithLlm(
         {
           model: routedModel,
           messages: [
-            { role: 'system', content: COMPACT_SYSTEM_PROMPT },
-            { role: 'user', content: `请压缩以下早期对话：\n\n${transcript}` },
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
           ],
           stream: false,
           max_tokens: 1200,
@@ -258,7 +310,13 @@ export async function compactHistoryWithLlm(
     const digest = formatLlmCompactDigest(rawSummary);
     if (!digest) return regexFallback();
     try {
-      options.onPersistCache?.({ hash, digest, updatedAt: Date.now() });
+      options.onPersistCache?.({
+        hash,
+        digest,
+        updatedAt: Date.now(),
+        compactedCount: older.length,
+        prefixHash: hash,
+      });
     } catch {
       /* 缓存写入失败不阻断压缩结果 */
     }

@@ -9553,6 +9553,129 @@ async function runBatchM2Regression(): Promise<void> {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
 }
 
+/** 批次 M2.1 回归：验证滚动增量压缩（无 16000 字截断丢失）、尾部优先冷压缩、缓存字段扩展与否决雷区 R1/R2/R3 纪律 */
+async function runBatchM21Regression(): Promise<void> {
+  // 1) conversationStore 兼容旧缓存并读写 compactedCount / prefixHash
+  const db = new Database(':memory:');
+  initCanvasAgentConversationSchema(db);
+  const conv = createCanvasAgentConversation(db, 'm21-user', 'm21-canvas', 'M2.1 滚动测试');
+  db.prepare("UPDATE canvas_agent_conversations SET agent_compact_cache = ? WHERE id = ?")
+    .run(JSON.stringify({ hash: 'legacy-h', digest: 'legacy-digest', updatedAt: 100 }), conv.id);
+  const legacyRead = readConversationCompactCache(db, 'm21-user', conv.id);
+  assert.equal(legacyRead?.hash, 'legacy-h');
+  assert.equal(legacyRead?.compactedCount, undefined);
+  assert.equal(legacyRead?.prefixHash, undefined);
+
+  writeConversationCompactCache(db, 'm21-user', conv.id, {
+    hash: 'h-new',
+    digest: 'digest-new',
+    updatedAt: 200,
+    compactedCount: 6,
+    prefixHash: 'h-new',
+  });
+  const extRead = readConversationCompactCache(db, 'm21-user', conv.id);
+  assert.equal(extRead?.compactedCount, 6);
+  assert.equal(extRead?.prefixHash, 'h-new');
+  db.close();
+
+  // 2) 滚动增量语义压缩：第 1 次压 4 轮 -> 新增 2 轮滑入 older -> 只传上一版摘要 + 新增 2 轮
+  const baseTurns = [
+    { role: 'user' as const, content: 'OLD_UNIQUE_TURN_1：设定暗黑古风' },
+    { role: 'assistant' as const, content: '已记录暗黑古风' },
+    { role: 'user' as const, content: '第2轮：不要出现现代霓虹灯' },
+    { role: 'assistant' as const, content: '已记录否决霓虹灯' },
+    { role: 'user' as const, content: 'DELTA_TURN_5：改为水墨仙侠，也不要赛博字体' },
+    { role: 'assistant' as const, content: '已更新为水墨仙侠' },
+  ];
+  let persisted: CompactCacheEntry | null = null;
+  const r1 = await compactHistoryWithLlm(baseTurns, 2, {
+    cached: persisted,
+    onPersistCache: (entry) => { persisted = entry; },
+    summarizeWithLlm: async () => [
+      '## 现行审美偏好与调性',
+      '- 暗黑古风',
+      '## 明确否决雷区',
+      '- 第2轮：不要出现现代霓虹灯',
+      '## 已拍板关键决定',
+      '- 采用古风基调',
+      '## 涉及节点 ID',
+      '- 无',
+    ].join('\n'),
+  });
+  assert.equal(r1.source, 'llm');
+  assert.equal(persisted?.compactedCount, 4);
+  assert.equal(persisted?.prefixHash, r1.hash);
+
+  const extendedTurns = [
+    ...baseTurns,
+    { role: 'user' as const, content: '最新保持轮1' },
+    { role: 'assistant' as const, content: '最新保持回2' },
+  ];
+  let rollingInput = '';
+  const r2 = await compactHistoryWithLlm(extendedTurns, 2, {
+    cached: persisted,
+    onPersistCache: (entry) => { persisted = entry; },
+    summarizeWithLlm: async (input) => {
+      rollingInput = input;
+      return [
+        '## 现行审美偏好与调性',
+        '- 水墨仙侠',
+        '## 明确否决雷区',
+        '- 第2轮：不要出现现代霓虹灯',
+        '- 第5轮：不要赛博字体',
+        '## 已拍板关键决定',
+        '- 切换为水墨仙侠',
+        '## 涉及节点 ID',
+        '- 无',
+      ].join('\n');
+    },
+  });
+  assert.equal(r2.source, 'llm');
+  assert.match(rollingInput, /【上一版结构化摘要】/);
+  assert.match(rollingInput, /【本次新滑入的 2 轮对话】/);
+  assert.match(rollingInput, /DELTA_TURN_5/);
+  assert.doesNotMatch(rollingInput, /OLD_UNIQUE_TURN_1/);
+  assert.equal(persisted?.compactedCount, 6);
+  assert.equal(persisted?.prefixHash, r2.hash);
+
+  // 3) 超长冷压缩尾部优先截断：优先保留最新末尾 16,000 字
+  const hugeTurns = [
+    { role: 'user' as const, content: `EARLY_DROP_MARKER_001 ${'甲'.repeat(1100)}` },
+    ...Array.from({ length: 24 }, (_, idx) => ({
+      role: idx % 2 === 0 ? ('user' as const) : ('assistant' as const),
+      content: `MIDDLE_TURN_${idx} ${'乙'.repeat(900)}`,
+    })),
+    { role: 'user' as const, content: `LATEST_KEEP_MARKER_999 ${'丙'.repeat(300)}` },
+    { role: 'user' as const, content: 'kept-tail-1' },
+    { role: 'assistant' as const, content: 'kept-tail-2' },
+  ];
+  let coldInput = '';
+  const coldRes = await compactHistoryWithLlm(hugeTurns, 2, {
+    summarizeWithLlm: async (input) => {
+      coldInput = input;
+      return '## 现行审美偏好与调性\n- 保留最新\n## 明确否决雷区\n- 无\n## 已拍板关键决定\n- 保留最新\n## 涉及节点 ID\n- 无';
+    },
+  });
+  assert.equal(coldRes.source, 'llm');
+  assert.match(coldInput, /…（更早部分已按字符上限省略）/);
+  assert.match(coldInput, /LATEST_KEEP_MARKER_999/);
+  assert.doesNotMatch(coldInput, /EARLY_DROP_MARKER_001/);
+
+  // 4) turnContextBuilder & skillRegistry：四段式 refs.md（否决雷区只追加不删 + R1/R2/R3 + 新会话接力）
+  const prefix = buildStaticSystemPrefix({ isSelfCheckRuntime: false, effectivePlaybookId: '', activePlaybookText: '' });
+  assert.match(prefix, /否决雷区（只追加不删）/);
+  assert.match(prefix, /R1/);
+  assert.match(prefix, /R2/);
+  assert.match(prefix, /R3/);
+  assert.match(prefix, /切换同画布新会话接力前/);
+  const writeTool = coreCanvasTools.find((t) => t.function.name === 'write_task_artifact');
+  const readTool = coreCanvasTools.find((t) => t.function.name === 'read_task_artifact');
+  assert.match(writeTool?.function.description || '', /否决雷区（只追加不删）/);
+  assert.match(readTool?.function.description || '', /否决雷区（只追加不删）/);
+  assert.equal(coreCanvasTools.length, 15);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -9563,5 +9686,6 @@ runBatchK2Regression();
 runBatchK3Regression();
 await runBatchM1Regression();
 await runBatchM2Regression();
+await runBatchM21Regression();
 
 console.log('canvas-agent self-check: ok');

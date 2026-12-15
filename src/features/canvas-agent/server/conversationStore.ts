@@ -82,6 +82,8 @@ export type ConversationCompactCache = {
   hash: string;
   digest: string;
   updatedAt: number;
+  compactedCount?: number;
+  prefixHash?: string;
 };
 
 export function readConversationCompactCache(
@@ -99,7 +101,18 @@ export function readConversationCompactCache(
     const hash = typeof parsed?.hash === "string" ? parsed.hash.trim() : "";
     const digest = typeof parsed?.digest === "string" ? parsed.digest : "";
     if (!hash || !digest.trim()) return null;
-    return { hash, digest, updatedAt: Number(parsed?.updatedAt) || 0 };
+    const rawCount = Number(parsed?.compactedCount);
+    const compactedCount = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : undefined;
+    const prefixHash = typeof parsed?.prefixHash === "string" && parsed.prefixHash.trim()
+      ? parsed.prefixHash.trim()
+      : undefined;
+    return {
+      hash,
+      digest,
+      updatedAt: Number(parsed?.updatedAt) || 0,
+      ...(compactedCount !== undefined ? { compactedCount } : {}),
+      ...(prefixHash !== undefined ? { prefixHash } : {}),
+    };
   } catch {
     return null;
   }
@@ -114,11 +127,22 @@ export function writeConversationCompactCache(
   const hash = String(entry.hash || "").trim();
   const digest = String(entry.digest || "");
   if (!hash || !digest.trim()) return;
+  const rawCount = Number(entry.compactedCount);
+  const compactedCount = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : undefined;
+  const prefixHash = typeof entry.prefixHash === "string" && entry.prefixHash.trim()
+    ? entry.prefixHash.trim()
+    : undefined;
   try {
     db.prepare(
       "UPDATE canvas_agent_conversations SET agent_compact_cache = ? WHERE id = ? AND user_id = ?",
     ).run(
-      JSON.stringify({ hash, digest, updatedAt: Number(entry.updatedAt) || Date.now() }),
+      JSON.stringify({
+        hash,
+        digest,
+        updatedAt: Number(entry.updatedAt) || Date.now(),
+        ...(compactedCount !== undefined ? { compactedCount } : {}),
+        ...(prefixHash !== undefined ? { prefixHash } : {}),
+      }),
       conversationId,
       userId,
     );
