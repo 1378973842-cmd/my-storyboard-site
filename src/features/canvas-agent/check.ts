@@ -120,6 +120,7 @@ import {
   recordConversationCitations,
   recordConversationEffected,
   recordConversationStage,
+  resolveCanvasAgentConversation,
   hasConversationAskHistory,
   setConversationCancelMarker,
   takeConversationCancelMarker,
@@ -10041,6 +10042,39 @@ async function runBatchM5Regression(): Promise<void> {
   }
 }
 
+/** 批次 M5.2 回归：验证超长 {{nodeId}} 前缀标题剥离顺序与首页附图节点化后前置清胶囊 */
+function runBatchM52Regression(): void {
+  const db = new Database(':memory:');
+  try {
+    initCanvasAgentConversationSchema(db);
+    const conv = resolveCanvasAgentConversation(
+      db,
+      'm52-user',
+      'm52-canvas',
+      '',
+      '{{img_736161051fc5f8_1797323546695}} 帮我看看这张图适合做什么风格的短片，记住这是女主初版参考',
+    );
+    assert.equal(conv.title, '帮我看看这张图适合做什么风格的短片，记住这是女主初版参考');
+    assert.notEqual(conv.title, '未命名对话');
+    assert.doesNotMatch(conv.title, /\{\{img_/);
+
+    const tokenOnly = resolveCanvasAgentConversation(
+      db,
+      'm52-user',
+      'm52-canvas',
+      '',
+      '{{img_736161051fc5f8_1797323546695}}',
+    );
+    assert.equal(tokenOnly.title, '未命名对话');
+  } finally {
+    db.close();
+  }
+
+  const panelSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/AgentFloatingPanel.tsx'), 'utf8');
+  assert.match(panelSrc, /const cleanTitle = text[\s\S]*replace\(\/\\\{\\\{\[/);
+  assert.match(panelSrc, /setAttachments\(remainingAttachments\)[\s\S]*await sendText\(/);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -10055,5 +10089,6 @@ await runBatchM21Regression();
 runBatchM3Regression();
 runBatchM4Regression();
 await runBatchM5Regression();
+runBatchM52Regression();
 
 console.log('canvas-agent self-check: ok');

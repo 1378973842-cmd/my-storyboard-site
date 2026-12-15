@@ -2204,7 +2204,14 @@ export function AgentFloatingPanel({
         content: '',
         createdAt: Date.now(),
       };
-      if (title === '探索创作方向' && text) setTitle(text.slice(0, 16));
+      if (title === '探索创作方向' && text) {
+        const cleanTitle = text
+          .replace(/\{\{[^{}]*\}\}/g, ' ')
+          .replace(/\{\{[^{}]*$/, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (cleanTitle) setTitle(cleanTitle.slice(0, 16));
+      }
       setMessages((items) => (text && !regenerate ? [...items, userMessage, assistantMessage] : [...items, assistantMessage]));
       if (!isFromQueue) {
         setInput('');
@@ -2897,16 +2904,18 @@ export function AgentFloatingPanel({
           setMediaUploading(false);
         }
       }
+      if (nodeizedAttachments.length) revokeAttachmentUrls(nodeizedAttachments);
+      const remainingAttachments = [...fallbackAttachments, ...nonImageAttachments];
+      setAttachments(remainingAttachments);
       const basePrompt = String(payload.prompt || '').trim();
       const missingTokens = nodeTokens.filter((token) => !basePrompt.includes(token));
       const finalPrompt = [missingTokens.join(' '), basePrompt].filter(Boolean).join(' ').trim();
       try {
         await sendText(finalPrompt, messages, undefined, false, {
-          attachments: [...fallbackAttachments, ...nonImageAttachments],
+          attachments: remainingAttachments,
           ...(payload.skillId ? { playbookId: payload.skillId } : {}),
         });
       } finally {
-        if (nodeizedAttachments.length) revokeAttachmentUrls(nodeizedAttachments);
         setAttachments([]);
         setHomeScriptMention(null);
       }

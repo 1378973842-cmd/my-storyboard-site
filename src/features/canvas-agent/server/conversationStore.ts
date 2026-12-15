@@ -781,7 +781,7 @@ export function resolveCanvasAgentConversation(
     }
     return existing;
   }
-  return createCanvasAgentConversation(db, userId, canvasId, firstMessage.slice(0, 28));
+  return createCanvasAgentConversation(db, userId, canvasId, normalizeTitle(firstMessage).slice(0, 28));
 }
 
 function normalizeTitle(value: string): string {
