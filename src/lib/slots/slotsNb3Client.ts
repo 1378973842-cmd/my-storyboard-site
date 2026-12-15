@@ -169,6 +169,62 @@ export async function runSlotsNb3PostTool(
   };
 }
 
+export async function runSlotsNb3MaskRepaint(
+  params: {
+    imageUrl: string;
+    maskUrl: string;
+    prompt: string;
+  },
+  opts?: { signal?: AbortSignal },
+): Promise<SlotsNb3PostToolResult> {
+  throwIfAborted(opts?.signal);
+  const imageUrl = String(params.imageUrl || '').trim();
+  const maskUrl = String(params.maskUrl || '').trim();
+  const prompt = String(params.prompt || '').trim();
+
+  if (!imageUrl) throw new Error('缺少待重绘的原图地址');
+  if (!maskUrl) throw new Error('缺少涂抹蒙版图片地址');
+  if (!prompt) throw new Error('请输入局部修改提示词');
+
+  const submitRes = await fetch('/api/runninghub/v2/nb3-tool/submit', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      tool: 'mask_repaint',
+      imageUrl,
+      maskUrl,
+      prompt,
+      preserveOriginalSize: true,
+    }),
+    signal: opts?.signal,
+  });
+  const submitData = (await submitRes.json().catch(() => ({}))) as {
+    taskId?: string;
+    error?: string;
+  };
+  if (!submitRes.ok || !submitData.taskId) {
+    throw new Error(submitData?.error || `提交局部涂抹重绘失败（HTTP ${submitRes.status}）`);
+  }
+
+  const final = await pollTaskUntilSettled<{
+    status?: string;
+    url?: string;
+    width?: number;
+    height?: number;
+    error?: string;
+  }>(`/api/runninghub/v2/nb3-tool/status?taskId=${encodeURIComponent(submitData.taskId)}`, opts?.signal);
+
+  if (!final.url) {
+    throw new Error('局部重绘完成但未返回结果地址');
+  }
+  return {
+    url: final.url,
+    width: final.width,
+    height: final.height,
+  };
+}
+
 /**
  * 智能组装 NB3 生成入参（双轨画风锚点版）：
  * 1) 按资产分类自动择优选择画风锚点：

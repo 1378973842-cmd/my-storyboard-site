@@ -63,6 +63,13 @@ export type SlotsExportOptions = {
   includeHudGroups: boolean;
 };
 
+export type SlotsConceptTrace = {
+  imageUrl: string;
+  visible: boolean;
+  opacity: number;
+  placement: 'under' | 'over';
+};
+
 export type SlotsAssetNode = {
   id: string;
   category: SlotsAssetCategory;

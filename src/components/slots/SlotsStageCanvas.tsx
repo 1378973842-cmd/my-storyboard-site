@@ -1,7 +1,8 @@
 import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { motion } from 'motion/react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   CheckCircle2,
+  Crop,
   ImagePlus,
   Loader2,
   Lock,
@@ -22,6 +23,7 @@ import { isSupportedSlotsImageFile } from '../../lib/slots/uploadSlotsImage';
 import { resolveSlotsAssetImage, useSlotsStore } from '../../store/useSlotsStore';
 import { cn } from '../../lib/utils';
 import type { SlotsRect } from '../../types/slots';
+import { SlotsPhonePreviewPip } from './SlotsPhonePreviewPip';
 
 type ZoomMode = 'fit' | 0.5 | 0.75 | 1;
 type ResizeHandle = 'nw' | 'ne' | 'sw' | 'se';
@@ -60,9 +62,15 @@ function findNearestSnap(value: number, candidates: number[]): { snapped: number
 export const SlotsStageCanvas = memo(function SlotsStageCanvas({
   onUploadFile,
   uploading = false,
+  conceptCropMode = false,
+  onCancelConceptCrop,
+  onCompleteConceptCrop,
 }: {
   onUploadFile: (file: File) => void | Promise<void>;
   uploading?: boolean;
+  conceptCropMode?: boolean;
+  onCancelConceptCrop?: () => void;
+  onCompleteConceptCrop?: (rect: SlotsRect) => void | Promise<void>;
 }) {
   const stageDisplayMode = useSlotsStore((s) => s.stageDisplayMode);
   const viewMode = useSlotsStore((s) => s.viewMode);
@@ -72,6 +80,9 @@ export const SlotsStageCanvas = memo(function SlotsStageCanvas({
   const grayscaleCheck = useSlotsStore((s) => s.grayscaleCheck);
   const hudAssets = useSlotsStore((s) => s.hudAssets);
   const guideLines = useSlotsStore((s) => s.guideLines);
+  const conceptTrace = useSlotsStore((s) => s.conceptTrace);
+  const showJpPlaceholder = useSlotsStore((s) => s.showJpPlaceholder);
+  const showPhonePreview = useSlotsStore((s) => s.showPhonePreview);
   const assets = useSlotsStore((s) => s.assets);
   const selectedAssetId = useSlotsStore((s) => s.selectedAssetId);
   const selectedVariantId = useSlotsStore((s) => s.selectedVariantId);
@@ -102,8 +113,24 @@ export const SlotsStageCanvas = memo(function SlotsStageCanvas({
   const [draftGuide, setDraftGuide] = useState<{ id: string; axis: 'x' | 'y'; pos: number } | null>(
     null,
   );
+  const [cropDraftRect, setCropDraftRect] = useState<SlotsRect | null>(null);
 
   const boardRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!conceptCropMode) {
+      setCropDraftRect(null);
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCancelConceptCrop?.();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [conceptCropMode, onCancelConceptCrop]);
 
   useEffect(() => {
     setHudImgFailed((prev) => ({ ...prev, top: false }));
@@ -178,6 +205,14 @@ export const SlotsStageCanvas = memo(function SlotsStageCanvas({
   );
   const matrixPrimarySymbols = useMemo(() => symbolAssets.slice(0, 15), [symbolAssets]);
   const matrixExtraSymbols = useMemo(() => symbolAssets.slice(15), [symbolAssets]);
+
+  const jpPlaceholderRect: SlotsRect = useMemo(() => {
+    const jpAsset = assets.find((a) => a.id === 'header_jackpot' && a.viewModes.includes(viewMode));
+    if (jpAsset) return jpAsset.targetBounds;
+    const jpGuide = activeGuides.find((g) => /JP|奖池/i.test(g.label || ''));
+    if (jpGuide) return jpGuide;
+    return { x: 337, y: 236, width: 1017, height: 185 };
+  }, [assets, viewMode, activeGuides]);
 
   const startAssetInteraction = (
     e: React.PointerEvent,
@@ -564,12 +599,60 @@ export const SlotsStageCanvas = memo(function SlotsStageCanvas({
   const yTicks = [0, 200, 400, 600, 800, 1000];
 
   const selectedBounds = selectedAsset ? getDisplayBounds(selectedAsset) : null;
+  const selectedHasRenderedImage = Boolean(
+    selectedAsset && visibleLayers.some((l) => l.asset.id === selectedAsset.id),
+  );
   const canInteractiveSelected = Boolean(
     selectedAsset &&
       selectedAsset.visible &&
       selectedAsset.viewModes.includes(viewMode) &&
       (selectedAsset.category !== 'bg' || unlockBgDrag),
   );
+
+  const startConceptCrop = (e: React.PointerEvent) => {
+    if (!conceptCropMode || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const startPt = clientToCanvasCoord(e.clientX, e.clientY);
+    const clampPt = (pt: { x: number; y: number }) => ({
+      x: Math.max(0, Math.min(SLOTS_CANVAS_SPEC.width, Math.round(pt.x))),
+      y: Math.max(0, Math.min(SLOTS_CANVAS_SPEC.height, Math.round(pt.y))),
+    });
+    const p0 = clampPt(startPt);
+    let latestRect: SlotsRect = { x: p0.x, y: p0.y, width: 0, height: 0 };
+    setCropDraftRect(latestRect);
+
+    const onMove = (ev: PointerEvent) => {
+      const p1 = clampPt(clientToCanvasCoord(ev.clientX, ev.clientY));
+      latestRect = {
+        x: Math.min(p0.x, p1.x),
+        y: Math.min(p0.y, p1.y),
+        width: Math.abs(p1.x - p0.x),
+        height: Math.abs(p1.y - p0.y),
+      };
+      setCropDraftRect(latestRect);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      setCropDraftRect(null);
+      if (latestRect.width >= 12 && latestRect.height >= 12) {
+        void onCompleteConceptCrop?.(latestRect);
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const jpTiers = [
+    { label: 'GRAND', amount: '250,000,000', color: '#fbbf24', border: '#f59e0b' },
+    { label: 'MAJOR', amount: '80,000,000', color: '#f87171', border: '#ef4444' },
+    { label: 'MINOR', amount: '12,000,000', color: '#c084fc', border: '#a855f7' },
+    { label: 'MINI', amount: '1,000,000', color: '#60a5fa', border: '#3b82f6' },
+  ];
 
   return (
     <main
@@ -649,11 +732,11 @@ export const SlotsStageCanvas = memo(function SlotsStageCanvas({
         </div>
       </div>
 
-      {/* 1960×1200 等比合成视口（含 20px 标尺框） */}
-      <div className="flex flex-1 items-center justify-center overflow-auto p-3 md:p-5">
+      {/* 1960×1200 等比合成视口（含 20px 标尺框，支持 100% 缩放完整滚动到 (0,0)） */}
+      <div className="flex flex-1 overflow-auto p-3 md:p-5">
         <div
           style={boardFrameStyle}
-          className="grid grid-cols-[20px_1fr] grid-rows-[20px_1fr] select-none"
+          className="m-auto grid grid-cols-[20px_1fr] grid-rows-[20px_1fr] select-none"
         >
           {/* 左上角刻度原点 */}
           <div className="flex items-center justify-center rounded-tl-lg border-b border-r border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-low)] font-mono text-[8px] text-[var(--color-on-surface)]/55">
@@ -731,6 +814,18 @@ export const SlotsStageCanvas = memo(function SlotsStageCanvas({
               className="absolute inset-0 z-[10] isolate"
               style={grayscaleCheck ? { filter: 'grayscale(100%)' } : undefined}
             >
+              {conceptTrace.imageUrl &&
+              conceptTrace.visible &&
+              conceptTrace.placement === 'under' ? (
+                <img
+                  src={conceptTrace.imageUrl}
+                  alt="整机概念底稿（垫底）"
+                  draggable={false}
+                  style={{ zIndex: 150, opacity: conceptTrace.opacity }}
+                  className="pointer-events-none absolute inset-0 h-full w-full object-cover select-none"
+                />
+              ) : null}
+
               {visibleLayers.map(({ asset, url }) => {
                 const isBg = asset.category === 'bg';
                 const isSel = asset.id === selectedAsset?.id;
@@ -780,6 +875,19 @@ export const SlotsStageCanvas = memo(function SlotsStageCanvas({
                 );
               })}
             </div>
+
+            {/* 整机概念底稿叠顶描摹层 */}
+            {conceptTrace.imageUrl &&
+            conceptTrace.visible &&
+            conceptTrace.placement === 'over' ? (
+              <img
+                src={conceptTrace.imageUrl}
+                alt="整机概念底稿（叠顶）"
+                draggable={false}
+                style={{ opacity: conceptTrace.opacity }}
+                className="pointer-events-none absolute inset-0 z-[60] h-full w-full object-cover select-none"
+              />
+            ) : null}
 
             {/* 真实平台 HUD 贴图叠加层（自动按 iPad / iPhone 变位，加载失败静默降级为斜线框） */}
             {realHudMode === 'iphone' ? (
@@ -1161,6 +1269,72 @@ export const SlotsStageCanvas = memo(function SlotsStageCanvas({
                 />
               ) : null}
 
+              {/* 虚拟 JP 假字留白占位检查层（绝不写入导出 PSD） */}
+              {showJpPlaceholder ? (
+                <g>
+                  <rect
+                    x={jpPlaceholderRect.x}
+                    y={jpPlaceholderRect.y}
+                    width={jpPlaceholderRect.width}
+                    height={jpPlaceholderRect.height}
+                    rx="14"
+                    fill="rgba(10, 12, 18, 0.56)"
+                    stroke="#fbbf24"
+                    strokeOpacity="0.65"
+                    strokeWidth="2.5"
+                    strokeDasharray="8 5"
+                  />
+                  {jpTiers.map((tier, idx) => {
+                    const useFourCols = jpPlaceholderRect.width >= 560;
+                    const cols = useFourCols ? 4 : 2;
+                    const rows = useFourCols ? 1 : 2;
+                    const col = idx % cols;
+                    const row = Math.floor(idx / cols);
+                    const pad = 12;
+                    const cellW = (jpPlaceholderRect.width - pad * (cols + 1)) / cols;
+                    const cellH = (jpPlaceholderRect.height - pad * (rows + 1)) / rows;
+                    const bx = jpPlaceholderRect.x + pad + col * (cellW + pad);
+                    const by = jpPlaceholderRect.y + pad + row * (cellH + pad);
+                    return (
+                      <g key={tier.label}>
+                        <rect
+                          x={bx}
+                          y={by}
+                          width={cellW}
+                          height={cellH}
+                          rx="10"
+                          fill="rgba(15, 18, 26, 0.78)"
+                          stroke={tier.border}
+                          strokeOpacity="0.85"
+                          strokeWidth="2"
+                        />
+                        <text
+                          x={bx + cellW / 2}
+                          y={by + cellH * 0.36}
+                          textAnchor="middle"
+                          fill={tier.color}
+                          fontSize={useFourCols ? 18 : 15}
+                          fontWeight="800"
+                          letterSpacing="1.5"
+                        >
+                          {tier.label}
+                        </text>
+                        <text
+                          x={bx + cellW / 2}
+                          y={by + cellH * 0.72}
+                          textAnchor="middle"
+                          fill="#ffffff"
+                          fontSize={useFourCols ? 24 : 18}
+                          fontWeight="700"
+                        >
+                          {tier.amount}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </g>
+              ) : null}
+
               {/* 当前选中资产坐标高亮框与像素角标 */}
               {selectedAsset && selectedBounds ? (
                 <g>
@@ -1242,12 +1416,19 @@ export const SlotsStageCanvas = memo(function SlotsStageCanvas({
               })}
             </div>
 
-            {/* 选中节点交互 Gizmo（直接拖拽移动 + 4 角缩放手柄） */}
-            {selectedAsset && selectedBounds && canInteractiveSelected ? (
+            {/* 选中节点交互 Gizmo（已有图时外框点选穿透不挡上层符号，仅四角手柄可抓；空槽位外框可拖） */}
+            {selectedAsset && selectedBounds && canInteractiveSelected && !conceptCropMode ? (
               <div
                 style={toPercentBox(selectedBounds)}
-                onPointerDown={(e) => startAssetInteraction(e, selectedAsset, 'move')}
-                className="absolute z-[76] cursor-move border border-amber-400/90"
+                onPointerDown={
+                  selectedHasRenderedImage
+                    ? undefined
+                    : (e) => startAssetInteraction(e, selectedAsset, 'move')
+                }
+                className={cn(
+                  'absolute z-[76] border border-amber-400/90',
+                  selectedHasRenderedImage ? 'pointer-events-none' : 'pointer-events-auto cursor-move',
+                )}
                 title="拖动调整位置（按 Alt 临时关闭磁吸，拖四角默认等比缩放、按 Shift 自由缩放）"
               >
                 {(['nw', 'ne', 'sw', 'se'] as const).map((handle) => {
@@ -1266,12 +1447,35 @@ export const SlotsStageCanvas = memo(function SlotsStageCanvas({
                         startAssetInteraction(e, selectedAsset, 'resize', handle)
                       }
                       className={cn(
-                        'absolute h-3 w-3 rounded-[2px] border border-[#2b1700] bg-[#ffb866] shadow',
+                        'pointer-events-auto absolute h-3 w-3 rounded-[2px] border border-[#2b1700] bg-[#ffb866] shadow',
                         posCls,
                       )}
                     />
                   );
                 })}
+              </div>
+            ) : null}
+
+            {/* 整机概念底稿框选截取参考图交互层 */}
+            {conceptCropMode ? (
+              <div
+                onPointerDown={startConceptCrop}
+                className="absolute inset-0 z-[79] cursor-crosshair bg-black/25"
+              >
+                <div className="pointer-events-none absolute left-1/2 top-3 -translate-x-1/2 rounded-full border border-cyan-400/60 bg-black/80 px-3.5 py-1 text-xs font-medium text-cyan-200 shadow-lg backdrop-blur-sm">
+                  <Crop className="mr-1.5 inline h-3.5 w-3.5 text-cyan-300" />
+                  拖出框选区域截取为「{selectedAsset?.name || '当前节点'}」构图参考图（按 Esc 取消）
+                </div>
+                {cropDraftRect && cropDraftRect.width > 0 && cropDraftRect.height > 0 ? (
+                  <div
+                    style={toPercentBox(cropDraftRect)}
+                    className="pointer-events-none absolute border-2 border-cyan-300 bg-cyan-400/15 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]"
+                  >
+                    <span className="absolute -top-6 left-0 rounded bg-cyan-400 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-950">
+                      {cropDraftRect.width}×{cropDraftRect.height}
+                    </span>
+                  </div>
+                ) : null}
               </div>
             ) : null}
 
@@ -1296,6 +1500,11 @@ export const SlotsStageCanvas = memo(function SlotsStageCanvas({
           </motion.div>
         </div>
       </div>
+
+      {/* 手机小屏实机缩略预览窗 */}
+      <AnimatePresence>
+        {showPhonePreview ? <SlotsPhonePreviewPip /> : null}
+      </AnimatePresence>
     </main>
   );
 });

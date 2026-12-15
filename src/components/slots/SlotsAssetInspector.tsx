@@ -16,6 +16,7 @@ import {
   Loader2,
   Lock,
   LockOpen,
+  Paintbrush,
   Scissors,
   Sparkles,
   Trash2,
@@ -197,6 +198,7 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
   onConvertFsMood,
   onCutout,
   onUpscale,
+  onOpenMaskRepaint,
   baseBgHasImage,
 }: {
   onUploadAssetImage: (file: File) => void | Promise<void>;
@@ -214,6 +216,7 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
   onConvertFsMood: () => void;
   onCutout: () => void;
   onUpscale: () => void;
+  onOpenMaskRepaint: () => void;
   baseBgHasImage: boolean;
 }) {
   const sceneStyleAnchorUrl = useSlotsStore((s) => s.sceneStyleAnchorUrl);
@@ -897,6 +900,16 @@ export const SlotsAssetInspector = memo(function SlotsAssetInspector({
                   >
                     <Wand2 className="h-3 w-3" />
                     2K 超分精修
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canPostProcess}
+                    onClick={onOpenMaskRepaint}
+                    title={canPostProcess ? '打开画笔蒙版弹窗对局部区域进行重绘精修' : '当前槽位暂无图片'}
+                    className="col-span-2 inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-lowest)] px-2 py-1.5 text-[11px] font-medium text-[var(--color-on-surface)]/85 transition-colors hover:border-[var(--color-primary)] hover:text-[var(--color-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Paintbrush className="h-3 w-3" />
+                    局部涂抹重绘
                   </button>
                 </div>
               </div>

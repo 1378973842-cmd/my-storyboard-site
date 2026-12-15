@@ -5,12 +5,14 @@ import {
   CheckCircle2,
   ChevronDown,
   Contrast,
+  Crop,
   Download,
   Eye,
   EyeOff,
   FileArchive,
   Folder,
   Grid,
+  Image as ImageIcon,
   LayoutGrid,
   Layers,
   Loader2,
@@ -19,16 +21,21 @@ import {
   Plus,
   RotateCcw,
   ShieldAlert,
+  Smartphone,
+  Trash2,
+  Type,
   Upload,
 } from 'lucide-react';
 import {
   SLOTS_ASSET_CATEGORIES,
+  SLOTS_CANVAS_SPEC,
   SLOTS_HUD_MASK_LABELS,
   SLOTS_LAYOUT_PRESET_LABELS,
   SLOTS_VIEW_MODE_LABELS,
 } from '../constants/slotsSpecs';
 import { SlotsAssetInspector } from '../components/slots/SlotsAssetInspector';
 import { SlotsHudConfigModal } from '../components/slots/SlotsHudConfigModal';
+import { SlotsMaskRepaintModal } from '../components/slots/SlotsMaskRepaintModal';
 import { SlotsStageCanvas } from '../components/slots/SlotsStageCanvas';
 import { exportSlotsPsd, exportSlotsZip } from '../lib/slots/exportSlotsAssets';
 import {
@@ -46,6 +53,7 @@ import type {
   SlotsExportOptions,
   SlotsHudMaskKind,
   SlotsLayoutPreset,
+  SlotsRect,
   SlotsViewMode,
 } from '../types/slots';
 
@@ -97,6 +105,9 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
   const activeHudMasks = useSlotsStore((s) => s.activeHudMasks);
   const showLayoutGuides = useSlotsStore((s) => s.showLayoutGuides);
   const grayscaleCheck = useSlotsStore((s) => s.grayscaleCheck);
+  const conceptTrace = useSlotsStore((s) => s.conceptTrace);
+  const showJpPlaceholder = useSlotsStore((s) => s.showJpPlaceholder);
+  const showPhonePreview = useSlotsStore((s) => s.showPhonePreview);
   const assets = useSlotsStore((s) => s.assets);
   const selectedAssetId = useSlotsStore((s) => s.selectedAssetId);
   const selectedVariantId = useSlotsStore((s) => s.selectedVariantId);
@@ -110,6 +121,10 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
   const toggleHudMask = useSlotsStore((s) => s.toggleHudMask);
   const setShowLayoutGuides = useSlotsStore((s) => s.setShowLayoutGuides);
   const toggleGrayscaleCheck = useSlotsStore((s) => s.toggleGrayscaleCheck);
+  const setConceptTrace = useSlotsStore((s) => s.setConceptTrace);
+  const clearConceptTrace = useSlotsStore((s) => s.clearConceptTrace);
+  const toggleJpPlaceholder = useSlotsStore((s) => s.toggleJpPlaceholder);
+  const togglePhonePreview = useSlotsStore((s) => s.togglePhonePreview);
   const selectAsset = useSlotsStore((s) => s.selectAsset);
   const updateAssetImage = useSlotsStore((s) => s.updateAssetImage);
   const upsertAssetVariant = useSlotsStore((s) => s.upsertAssetVariant);
@@ -134,7 +149,11 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
   });
   const [psdMenuOpen, setPsdMenuOpen] = useState(false);
   const [backupMenuOpen, setBackupMenuOpen] = useState(false);
+  const [conceptMenuOpen, setConceptMenuOpen] = useState(false);
   const [hudModalOpen, setHudModalOpen] = useState(false);
+  const [maskRepaintOpen, setMaskRepaintOpen] = useState(false);
+  const [conceptCropMode, setConceptCropMode] = useState(false);
+  const [uploadingConcept, setUploadingConcept] = useState(false);
 
   const [addFormOpen, setAddFormOpen] = useState(false);
   const [newSlotName, setNewSlotName] = useState('');
@@ -144,8 +163,10 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
 
   const abortMapRef = useRef<Record<string, AbortController>>({});
   const jsonInputRef = useRef<HTMLInputElement | null>(null);
+  const conceptInputRef = useRef<HTMLInputElement | null>(null);
   const psdMenuRef = useRef<HTMLDivElement | null>(null);
   const backupMenuRef = useRef<HTMLDivElement | null>(null);
+  const conceptMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number>(0);
@@ -164,7 +185,7 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
   }, []);
 
   useEffect(() => {
-    if (!psdMenuOpen && !backupMenuOpen) return;
+    if (!psdMenuOpen && !backupMenuOpen && !conceptMenuOpen) return;
     const onDocDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (psdMenuOpen && psdMenuRef.current && !psdMenuRef.current.contains(target)) {
@@ -173,10 +194,13 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
       if (backupMenuOpen && backupMenuRef.current && !backupMenuRef.current.contains(target)) {
         setBackupMenuOpen(false);
       }
+      if (conceptMenuOpen && conceptMenuRef.current && !conceptMenuRef.current.contains(target)) {
+        setConceptMenuOpen(false);
+      }
     };
     document.addEventListener('mousedown', onDocDown);
     return () => document.removeEventListener('mousedown', onDocDown);
-  }, [psdMenuOpen, backupMenuOpen]);
+  }, [psdMenuOpen, backupMenuOpen, conceptMenuOpen]);
 
   const groupedAssets = useMemo(() => {
     const map = new Map<SlotsAssetCategory, typeof assets>();
@@ -199,6 +223,23 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
     () => assets.find((a) => a.id === selectedAssetId) || assets[0] || null,
     [assets, selectedAssetId],
   );
+
+  const activeVariantForSelected = useMemo(() => {
+    if (!selectedAsset || !selectedAsset.variants.length) return null;
+    const vid = selectedVariantId || selectedAsset.variants[0]?.id;
+    return selectedAsset.variants.find((v) => v.id === vid) || selectedAsset.variants[0] || null;
+  }, [selectedAsset, selectedVariantId]);
+
+  const activeImageForSelected = useMemo(() => {
+    if (!selectedAsset) return '';
+    if (activeVariantForSelected) {
+      if (activeVariantForSelected.imageUrl) return activeVariantForSelected.imageUrl;
+      return activeVariantForSelected.id === selectedAsset.variants[0]?.id
+        ? selectedAsset.imageUrl || ''
+        : '';
+    }
+    return resolveSlotsAssetImage(selectedAsset, null) || '';
+  }, [selectedAsset, activeVariantForSelected]);
 
   const baseBgAsset = useMemo(
     () => assets.find((a) => a.id === 'bg_base') || null,
@@ -317,8 +358,10 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
       upsertAssetVariant(selectedAsset.id, goldVariant);
     }
     selectAsset(selectedAsset.id, 'gold');
+    const latestAsset =
+      useSlotsStore.getState().assets.find((a) => a.id === selectedAsset.id) || selectedAsset;
     const payload = composeSlotsGeneratePayload({
-      asset: selectedAsset,
+      asset: latestAsset,
       variant: goldVariant,
       sceneStyleAnchorUrl,
       sceneStyleAnchorLocked,
@@ -327,7 +370,7 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
       extraReferenceUrl: mainImg,
     });
     void runNb3JobForTarget({
-      asset: selectedAsset,
+      asset: latestAsset,
       variantId: 'gold',
       prompt: payload.prompt,
       imageInputs: payload.imageInputs,
@@ -585,6 +628,81 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
     [assets, selectedAssetId, setAssetReferenceImage, notify],
   );
 
+  const handleUploadConceptImage = useCallback(
+    async (file: File) => {
+      setUploadingConcept(true);
+      notify('正在上传整机概念底稿图…', 'info');
+      try {
+        const res = await uploadSlotsImage(file);
+        setConceptTrace({ imageUrl: res.url, visible: true });
+        notify('已载入整机概念底稿，可在舞台垫底或框选截取参考图', 'success');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '概念底稿上传失败', 'error');
+      } finally {
+        setUploadingConcept(false);
+      }
+    },
+    [setConceptTrace, notify],
+  );
+
+  const handleCompleteConceptCrop = useCallback(
+    async (rect: SlotsRect) => {
+      setConceptCropMode(false);
+      if (!selectedAsset || !conceptTrace.imageUrl) return;
+      notify(`正在从概念底稿截取 ${rect.width}×${rect.height} 参考图…`, 'info');
+      let objUrl = '';
+      try {
+        const res = await fetch(conceptTrace.imageUrl, { credentials: 'same-origin' });
+        if (!res.ok) throw new Error(`拉取概念底稿失败（HTTP ${res.status}）`);
+        const blob = await res.blob();
+        objUrl = URL.createObjectURL(blob);
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('概念底稿解码失败'));
+          el.src = objUrl;
+        });
+
+        const cw = SLOTS_CANVAS_SPEC.width;
+        const ch = SLOTS_CANVAS_SPEC.height;
+        const nw = Math.max(1, img.naturalWidth || img.width);
+        const nh = Math.max(1, img.naturalHeight || img.height);
+        const scale = Math.max(cw / nw, ch / nh);
+        const dw = nw * scale;
+        const dh = nh * scale;
+        const dx = (cw - dw) / 2;
+        const dy = (ch - dh) / 2;
+
+        const outW = Math.max(12, Math.round(rect.width));
+        const outH = Math.max(12, Math.round(rect.height));
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('无法创建离屏裁剪上下文');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, dx - rect.x, dy - rect.y, dw, dh);
+
+        const outBlob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob((b) => resolve(b), 'image/png'),
+        );
+        if (!outBlob) throw new Error('参考图裁剪生成失败');
+        const croppedFile = new File([outBlob], `concept-crop-${Date.now()}.png`, {
+          type: 'image/png',
+        });
+        const uploaded = await uploadSlotsImage(croppedFile);
+        setAssetReferenceImage(selectedAsset.id, uploaded.url);
+        notify(`已截取并绑定为「${selectedAsset.name}」局部参考图`, 'success');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '概念图框选截取失败', 'error');
+      } finally {
+        if (objUrl) URL.revokeObjectURL(objUrl);
+      }
+    },
+    [selectedAsset, conceptTrace.imageUrl, setAssetReferenceImage, notify],
+  );
+
   const handleCreateCustomSlot = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = newSlotName.trim();
@@ -655,6 +773,21 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
       <SlotsHudConfigModal
         open={hudModalOpen}
         onClose={() => setHudModalOpen(false)}
+        onNotify={notify}
+      />
+
+      {/* NB3 局部涂抹重绘弹窗 */}
+      <SlotsMaskRepaintModal
+        open={maskRepaintOpen}
+        imageUrl={activeImageForSelected}
+        assetName={selectedAsset?.name || '当前槽位'}
+        onClose={() => setMaskRepaintOpen(false)}
+        onCompleted={(newUrl) => {
+          if (!selectedAsset) return;
+          updateAssetImage(selectedAsset.id, newUrl, {
+            variantId: activeVariantForSelected ? activeVariantForSelected.id : null,
+          });
+        }}
         onNotify={notify}
       />
 
@@ -805,6 +938,185 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
             黑白检查
           </button>
 
+          {/* 整机概念底稿控制浮层 */}
+          <div ref={conceptMenuRef} className="relative">
+            <input
+              ref={conceptInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleUploadConceptImage(f);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => setConceptMenuOpen((v) => !v)}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors',
+                conceptTrace.imageUrl && conceptTrace.visible
+                  ? 'border-cyan-400/55 bg-cyan-400/12 text-cyan-300'
+                  : 'border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]/75 hover:text-[var(--color-on-surface)]',
+              )}
+              title="上传整机概念底稿（垫底/叠顶描摹，并可框选局部截取为当前节点参考图）"
+            >
+              <ImageIcon className="h-3 w-3" />
+              概念底稿
+              <ChevronDown className="h-3 w-3 opacity-70" />
+            </button>
+
+            {conceptMenuOpen ? (
+              <div className="absolute right-0 top-full z-[110] mt-1.5 w-64 space-y-2.5 rounded-xl border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-low)] p-3 text-xs shadow-xl">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[var(--color-on-surface)]">整机概念底稿层</span>
+                  {conceptTrace.imageUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearConceptTrace();
+                        setConceptCropMode(false);
+                      }}
+                      className="inline-flex items-center gap-0.5 text-[10px] text-red-400 hover:underline"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      清除
+                    </button>
+                  ) : null}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={uploadingConcept}
+                  onClick={() => conceptInputRef.current?.click()}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container-lowest)] px-2.5 py-1.5 text-[11px] font-medium hover:border-[var(--color-primary)]"
+                >
+                  {uploadingConcept ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="h-3.5 w-3.5" />
+                  )}
+                  {conceptTrace.imageUrl ? '替换整机概念图' : '上传整机概念图'}
+                </button>
+
+                {conceptTrace.imageUrl ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConceptTrace({ visible: !conceptTrace.visible })}
+                        className={cn(
+                          'inline-flex flex-1 items-center justify-center gap-1 rounded-lg border px-2 py-1 text-[11px]',
+                          conceptTrace.visible
+                            ? 'border-[var(--color-primary)]/60 bg-[var(--color-primary)]/15 text-[var(--color-primary)]'
+                            : 'border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]/70',
+                        )}
+                      >
+                        {conceptTrace.visible ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+                        {conceptTrace.visible ? '显示中' : '已隐藏'}
+                      </button>
+                      <div className="flex overflow-hidden rounded-lg border border-[var(--color-outline-variant)]/45 bg-[var(--color-surface-container-lowest)] text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setConceptTrace({ placement: 'under' })}
+                          className={cn(
+                            'px-2 py-1',
+                            conceptTrace.placement === 'under'
+                              ? 'bg-[var(--color-primary)] font-semibold text-[var(--color-on-primary-fixed)]'
+                              : 'text-[var(--color-on-surface)]/70',
+                          )}
+                        >
+                          垫底
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConceptTrace({ placement: 'over' })}
+                          className={cn(
+                            'px-2 py-1',
+                            conceptTrace.placement === 'over'
+                              ? 'bg-[var(--color-primary)] font-semibold text-[var(--color-on-primary-fixed)]'
+                              : 'text-[var(--color-on-surface)]/70',
+                          )}
+                        >
+                          叠顶
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-[var(--color-on-surface)]/75">不透明度</span>
+                        <span className="font-mono text-[var(--color-primary)]">
+                          {Math.round(conceptTrace.opacity * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={10}
+                        max={90}
+                        step={5}
+                        value={Math.round(conceptTrace.opacity * 100)}
+                        onChange={(e) =>
+                          setConceptTrace({ opacity: Number(e.target.value) / 100 })
+                        }
+                        className="w-full accent-[var(--color-primary)]"
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (stageDisplayMode !== 'board') setStageDisplayMode('board');
+                        setConceptTrace({ visible: true });
+                        setConceptCropMode(true);
+                        setConceptMenuOpen(false);
+                      }}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-cyan-500/20 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-300 ring-1 ring-cyan-400/45 hover:bg-cyan-500/30"
+                    >
+                      <Crop className="h-3.5 w-3.5" />
+                      框选截取到当前参考图
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+
+          {/* 虚拟 JP 假字占位检查 */}
+          <button
+            type="button"
+            aria-pressed={showJpPlaceholder}
+            onClick={toggleJpPlaceholder}
+            className={cn(
+              'inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors',
+              showJpPlaceholder
+                ? 'border-amber-400/60 bg-amber-400/15 text-amber-300'
+                : 'border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]/70 hover:text-[var(--color-on-surface)]',
+            )}
+            title="在 Jackpot 奖池框内叠加 GRAND/MAJOR/MINOR/MINI 假字，仅作留白检查，不导出 PSD"
+          >
+            <Type className="h-3 w-3" />
+            JP 假字
+          </button>
+
+          {/* 手机实机缩略预览小窗 */}
+          <button
+            type="button"
+            aria-pressed={showPhonePreview}
+            onClick={togglePhonePreview}
+            className={cn(
+              'inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors',
+              showPhonePreview
+                ? 'border-[var(--color-primary)]/60 bg-[var(--color-primary)]/15 text-[var(--color-primary)]'
+                : 'border-[var(--color-outline-variant)]/40 bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)]/70 hover:text-[var(--color-on-surface)]',
+            )}
+            title="开启/关闭右下角 340px iPhone 实机缩略预览窗"
+          >
+            <Smartphone className="h-3 w-3" />
+            手机预览
+          </button>
+
           {/* 平台 UI 配置弹窗按钮 */}
           <button
             type="button"
@@ -944,6 +1256,13 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
           <button
             type="button"
             onClick={() => {
+              if (
+                !window.confirm(
+                  '确定要重置当前 Slots 工程吗？未导出的槽位图片绑定、坐标与参考线将被清空。',
+                )
+              ) {
+                return;
+              }
               resetWorkspace();
               notify('已重置为默认 Slots 机台清单', 'info');
             }}
@@ -1191,6 +1510,9 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
         <SlotsStageCanvas
           onUploadFile={handleUploadAssetImage}
           uploading={uploadingTarget === 'asset'}
+          conceptCropMode={conceptCropMode}
+          onCancelConceptCrop={() => setConceptCropMode(false)}
+          onCompleteConceptCrop={handleCompleteConceptCrop}
         />
 
         {/* 右栏：精修控制台 */}
@@ -1210,6 +1532,7 @@ export const SlotsWorkspacePage = memo(function SlotsWorkspacePage({
           onConvertFsMood={handleConvertFsMood}
           onCutout={() => void handlePostTool('cutout')}
           onUpscale={() => void handlePostTool('upscale')}
+          onOpenMaskRepaint={() => setMaskRepaintOpen(true)}
           baseBgHasImage={baseBgHasImage}
         />
       </div>

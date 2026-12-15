@@ -14,6 +14,7 @@ import type {
   SlotsAssetNode,
   SlotsAssetStatus,
   SlotsAssetVariant,
+  SlotsConceptTrace,
   SlotsGuideLine,
   SlotsHudAssets,
   SlotsHudMaskKind,
@@ -102,6 +103,9 @@ export type SlotsStoreState = {
   showLayoutGuides: boolean;
   grayscaleCheck: boolean;
   guideLines: SlotsGuideLine[];
+  conceptTrace: SlotsConceptTrace;
+  showJpPlaceholder: boolean;
+  showPhonePreview: boolean;
   assets: SlotsAssetNode[];
   selectedAssetId: string;
   selectedVariantId: string | null;
@@ -119,6 +123,10 @@ export type SlotsStoreState = {
   toggleHudMask: (mask: SlotsHudMaskKind) => void;
   setShowLayoutGuides: (show: boolean) => void;
   toggleGrayscaleCheck: () => void;
+  setConceptTrace: (patch: Partial<SlotsConceptTrace>) => void;
+  clearConceptTrace: () => void;
+  toggleJpPlaceholder: () => void;
+  togglePhonePreview: () => void;
   addGuideLine: (axis: 'x' | 'y', pos: number) => string;
   updateGuideLine: (id: string, pos: number) => void;
   removeGuideLine: (id: string) => void;
@@ -160,6 +168,15 @@ function makeInitialHudAssets(): SlotsHudAssets {
   };
 }
 
+function makeInitialConceptTrace(): SlotsConceptTrace {
+  return {
+    imageUrl: '',
+    visible: true,
+    opacity: 0.45,
+    placement: 'under',
+  };
+}
+
 function makeInitialState() {
   const assets = createDefaultSlotsAssets();
   return {
@@ -177,6 +194,9 @@ function makeInitialState() {
     showLayoutGuides: true,
     grayscaleCheck: false,
     guideLines: [] as SlotsGuideLine[],
+    conceptTrace: makeInitialConceptTrace(),
+    showJpPlaceholder: false,
+    showPhonePreview: false,
     assets,
     selectedAssetId: assets[0]?.id || '',
     selectedVariantId: (assets[0]?.variants[0]?.id ?? null) as string | null,
@@ -263,6 +283,29 @@ export const useSlotsStore = create<SlotsStoreState>()(
 
       toggleGrayscaleCheck: () =>
         set((state) => ({ grayscaleCheck: !state.grayscaleCheck })),
+
+      setConceptTrace: (patch) =>
+        set((state) => ({
+          conceptTrace: {
+            ...state.conceptTrace,
+            ...patch,
+            opacity:
+              patch.opacity !== undefined
+                ? Math.max(0.05, Math.min(1, patch.opacity))
+                : state.conceptTrace.opacity,
+          },
+        })),
+
+      clearConceptTrace: () =>
+        set(() => ({
+          conceptTrace: makeInitialConceptTrace(),
+        })),
+
+      toggleJpPlaceholder: () =>
+        set((state) => ({ showJpPlaceholder: !state.showJpPlaceholder })),
+
+      togglePhonePreview: () =>
+        set((state) => ({ showPhonePreview: !state.showPhonePreview })),
 
       addGuideLine: (axis, pos) => {
         const id = `guide_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -668,6 +711,9 @@ export const useSlotsStore = create<SlotsStoreState>()(
               showLayoutGuides: s.showLayoutGuides,
               grayscaleCheck: s.grayscaleCheck,
               guideLines: s.guideLines,
+              conceptTrace: s.conceptTrace,
+              showJpPlaceholder: s.showJpPlaceholder,
+              showPhonePreview: s.showPhonePreview,
               assets: s.assets,
               selectedAssetId: s.selectedAssetId,
               selectedVariantId: s.selectedVariantId,
@@ -745,6 +791,11 @@ export const useSlotsStore = create<SlotsStoreState>()(
             ? (payload.hudAssets as Partial<SlotsHudAssets>)
             : {};
 
+        const rawConcept =
+          payload.conceptTrace && typeof payload.conceptTrace === 'object'
+            ? (payload.conceptTrace as Partial<SlotsConceptTrace>)
+            : {};
+
         set({
           projectTitle:
             typeof payload.projectTitle === 'string' && payload.projectTitle.trim()
@@ -793,6 +844,21 @@ export const useSlotsStore = create<SlotsStoreState>()(
                 (g) => g && (g.axis === 'x' || g.axis === 'y') && typeof g.pos === 'number',
               )
             : [],
+          conceptTrace: {
+            ...makeInitialConceptTrace(),
+            ...(typeof rawConcept.imageUrl === 'string' ? { imageUrl: rawConcept.imageUrl } : {}),
+            ...(typeof rawConcept.visible === 'boolean' ? { visible: rawConcept.visible } : {}),
+            ...(typeof rawConcept.opacity === 'number'
+              ? { opacity: Math.max(0.05, Math.min(1, rawConcept.opacity)) }
+              : {}),
+            ...(rawConcept.placement === 'under' || rawConcept.placement === 'over'
+              ? { placement: rawConcept.placement }
+              : {}),
+          },
+          showJpPlaceholder:
+            typeof payload.showJpPlaceholder === 'boolean' ? payload.showJpPlaceholder : false,
+          showPhonePreview:
+            typeof payload.showPhonePreview === 'boolean' ? payload.showPhonePreview : false,
           assets: normalizedAssets,
           selectedAssetId: selectedNode?.id || '',
           selectedVariantId:
@@ -822,6 +888,9 @@ export const useSlotsStore = create<SlotsStoreState>()(
         showLayoutGuides: state.showLayoutGuides,
         grayscaleCheck: state.grayscaleCheck,
         guideLines: state.guideLines,
+        conceptTrace: state.conceptTrace,
+        showJpPlaceholder: state.showJpPlaceholder,
+        showPhonePreview: state.showPhonePreview,
         assets: state.assets,
         selectedAssetId: state.selectedAssetId,
         selectedVariantId: state.selectedVariantId,
@@ -852,6 +921,18 @@ export const useSlotsStore = create<SlotsStoreState>()(
             ...(persisted.hudAssets || {}),
           },
           guideLines: Array.isArray(persisted.guideLines) ? persisted.guideLines : [],
+          conceptTrace: {
+            ...currentState.conceptTrace,
+            ...(persisted.conceptTrace || {}),
+          },
+          showJpPlaceholder:
+            typeof persisted.showJpPlaceholder === 'boolean'
+              ? persisted.showJpPlaceholder
+              : currentState.showJpPlaceholder,
+          showPhonePreview:
+            typeof persisted.showPhonePreview === 'boolean'
+              ? persisted.showPhonePreview
+              : currentState.showPhonePreview,
           assets: mergedAssets,
         };
       },
