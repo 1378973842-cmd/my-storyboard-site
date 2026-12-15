@@ -28,6 +28,56 @@ import { cn } from '../lib/utils';
 
 const spring = { type: 'spring' as const, stiffness: 300, damping: 30 };
 
+const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'm4v', 'avi', 'mkv']);
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif', 'svg']);
+const SCRIPT_EXTS = new Set(['txt', 'md', 'docx', 'pdf']);
+
+function extOfFile(file: File): string {
+  return (file.name.match(/\.([^.]+)$/)?.[1] || '').toLowerCase();
+}
+
+function isPsdFile(file: File): boolean {
+  return (
+    extOfFile(file) === 'psd'
+    || file.type === 'image/vnd.adobe.photoshop'
+    || file.type === 'image/x-photoshop'
+  );
+}
+
+function isScriptDocFile(file: File): boolean {
+  return SCRIPT_EXTS.has(extOfFile(file));
+}
+
+function isVideoFile(file: File): boolean {
+  return file.type.startsWith('video/') || VIDEO_EXTS.has(extOfFile(file));
+}
+
+function isSupportedMediaFile(file: File): boolean {
+  if (isPsdFile(file)) return false;
+  return (
+    file.type.startsWith('image/')
+    || file.type.startsWith('video/')
+    || IMAGE_EXTS.has(extOfFile(file))
+    || VIDEO_EXTS.has(extOfFile(file))
+  );
+}
+
+function isExternalFileDrag(dt: DataTransfer | null): boolean {
+  if (!dt) return false;
+  const types = [...(dt.types || [])];
+  if (types.includes('Files') || types.includes('application/x-moz-file')) return true;
+  return [...(dt.items || [])].some((item) => item?.kind === 'file');
+}
+
+function extractTransferFiles(dt: DataTransfer | null): File[] {
+  if (!dt) return [];
+  if (dt.files?.length) return [...dt.files];
+  return [...(dt.items || [])]
+    .filter((item) => item.kind === 'file')
+    .map((item) => item.getAsFile())
+    .filter((file): file is File => Boolean(file));
+}
+
 function toMs(ts?: number): number {
   const raw = Number(ts || 0);
   if (!raw) return 0;
@@ -76,11 +126,13 @@ export function CoverHomeWorkspace() {
   const [scriptFile, setScriptFile] = useState<File | null>(null);
   const [sending, setSending] = useState(false);
   const [menu, setMenu] = useState<'plus' | 'skills' | null>(null);
+  const [isFileDragOver, setIsFileDragOver] = useState(false);
   const [recent, setRecent] = useState<CanvasListItem[]>([]);
   const [loadingRecent, setLoadingRecent] = useState(false);
   const [creating, setCreating] = useState(false);
   const [openingId, setOpeningId] = useState<string | null>(null);
   const dockRef = useRef<HTMLDivElement | null>(null);
+  const dragDepthRef = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const scriptInputRef = useRef<HTMLInputElement | null>(null);
@@ -131,7 +183,7 @@ export function CoverHomeWorkspace() {
   }, [expanded]);
 
   const addAttachment = (file: File) => {
-    const media = file.type.startsWith('video/') ? 'video' as const : 'image' as const;
+    const media = isVideoFile(file) ? 'video' as const : 'image' as const;
     const id = `home-attachment-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     if (media === 'image') {
       const reader = new FileReader();
@@ -147,23 +199,31 @@ export function CoverHomeWorkspace() {
     ]);
   };
 
-  const handleAttachmentFile = (file: File | undefined) => {
-    if (!file) return;
-    addAttachment(file);
+  const enqueueFiles = (rawFiles: FileList | File[]) => {
+    const files = [...(rawFiles || [])].filter(Boolean);
+    if (!files.length) return;
+    let latestScript: File | null = null;
+    const mediaFiles: File[] = [];
+    for (const file of files) {
+      if (isScriptDocFile(file)) {
+        latestScript = file;
+      } else if (isSupportedMediaFile(file)) {
+        mediaFiles.push(file);
+      }
+    }
+    if (!latestScript && !mediaFiles.length) {
+      addNotice('仅支持拖入或上传图片、视频及 .txt / .md / .docx / .pdf 脚本文档。', 'error');
+      return;
+    }
+    if (latestScript) setScriptFile(latestScript);
+    for (const mediaFile of mediaFiles) addAttachment(mediaFile);
     setExpanded(true);
     setMenu(null);
   };
 
   const handleScriptFile = (file: File | undefined) => {
     if (!file) return;
-    const ext = (file.name.match(/\.([^.]+)$/)?.[1] || '').toLowerCase();
-    if (!['txt', 'md', 'docx', 'pdf'].includes(ext)) {
-      addNotice('只支持 .txt、.md、.docx、.pdf 脚本文档。', 'error');
-      return;
-    }
-    setScriptFile(file);
-    setExpanded(true);
-    setMenu(null);
+    enqueueFiles([file]);
   };
 
   const updateAgentModel = (next: string) => {
@@ -294,7 +354,44 @@ export function CoverHomeWorkspace() {
       <div className="cover-home-main mx-auto flex w-full max-w-[980px] flex-1 flex-col px-6 md:px-10">
         <h1 className="cover-home-title font-headline">把脑海里的画面，直接拍成电影</h1>
         <div ref={dockRef} className={cn('cover-home-agent-dock-wrap', expanded && 'is-expanded')}>
-          <div className={cn('cover-home-agent-shell', expanded && 'is-expanded', hasChips && 'has-chips')}>
+          <div
+            className={cn(
+              'cover-home-agent-shell',
+              expanded && 'is-expanded',
+              hasChips && 'has-chips',
+              isFileDragOver && 'is-file-drag-over',
+            )}
+            onDragEnter={(event) => {
+              if (!isExternalFileDrag(event.dataTransfer)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              dragDepthRef.current += 1;
+              setIsFileDragOver(true);
+            }}
+            onDragOver={(event) => {
+              if (!isExternalFileDrag(event.dataTransfer)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              event.dataTransfer.dropEffect = 'copy';
+              if (!isFileDragOver) setIsFileDragOver(true);
+            }}
+            onDragLeave={(event) => {
+              if (!isExternalFileDrag(event.dataTransfer)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+              if (dragDepthRef.current === 0) setIsFileDragOver(false);
+            }}
+            onDrop={(event) => {
+              if (!isExternalFileDrag(event.dataTransfer)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              dragDepthRef.current = 0;
+              setIsFileDragOver(false);
+              const dropped = extractTransferFiles(event.dataTransfer);
+              if (dropped.length) enqueueFiles(dropped);
+            }}
+          >
             <button
               type="button"
               className="cover-home-agent-capsule cover-home-agent-capsule-row"
@@ -334,7 +431,16 @@ export function CoverHomeWorkspace() {
                         <span>{file.name}</span>
                         <button
                           type="button"
-                          onClick={() => setAttachments((items) => items.filter((item) => item.id !== file.id))}
+                          onClick={() => {
+                            if (typeof file.url === 'string' && file.url.startsWith('blob:')) {
+                              try {
+                                URL.revokeObjectURL(file.url);
+                              } catch {
+                                /* ignore */
+                              }
+                            }
+                            setAttachments((items) => items.filter((item) => item.id !== file.id));
+                          }}
                           aria-label={`移除 ${file.name}`}
                         >
                           <X className="h-3 w-3" />
@@ -355,6 +461,13 @@ export function CoverHomeWorkspace() {
                   ref={textareaRef}
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
+                  onPaste={(event) => {
+                    const pastedFiles = extractTransferFiles(event.clipboardData);
+                    if (!pastedFiles.length) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    enqueueFiles(pastedFiles);
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
@@ -423,11 +536,12 @@ export function CoverHomeWorkspace() {
                   ref={attachmentInputRef}
                   type="file"
                   accept="image/*,video/*"
+                  multiple
                   hidden
                   onChange={(event) => {
-                    const file = event.target.files?.[0];
+                    const files = event.target.files ? [...event.target.files] : [];
                     event.target.value = '';
-                    handleAttachmentFile(file);
+                    if (files.length) enqueueFiles(files);
                   }}
                 />
                 <input

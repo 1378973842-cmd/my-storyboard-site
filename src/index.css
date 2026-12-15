@@ -1998,6 +1998,16 @@ html[data-theme="light"] body {
       0 28px 64px -28px rgba(0, 0, 0, 0.76);
   }
 
+  .cover-home-agent-shell.is-file-drag-over {
+    background: rgba(34, 30, 26, 0.9);
+    outline: 1.5px dashed rgba(255, 184, 102, 0.72);
+    outline-offset: -1.5px;
+    box-shadow:
+      0 0 0 4px rgba(255, 184, 102, 0.14),
+      inset 0 1px 0 rgba(255, 224, 184, 0.14),
+      0 28px 64px -26px rgba(0, 0, 0, 0.82);
+  }
+
   .cover-home-agent-capsule {
     box-sizing: border-box;
     position: absolute;
@@ -2376,6 +2386,15 @@ html[data-theme="light"] body {
     outline-color: rgba(15, 23, 42, 0.22);
     box-shadow:
       0 0 0 4px rgba(15, 23, 42, 0.05),
+      0 18px 44px -16px rgba(15, 23, 42, 0.14);
+  }
+
+  html[data-theme="light"] .cover-home-agent-shell.is-file-drag-over {
+    background: #fffaf3;
+    outline: 1.5px dashed rgba(217, 119, 6, 0.65);
+    outline-offset: -1.5px;
+    box-shadow:
+      0 0 0 4px rgba(217, 119, 6, 0.10),
       0 18px 44px -16px rgba(15, 23, 42, 0.14);
   }
 
