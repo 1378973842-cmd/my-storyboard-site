@@ -81,7 +81,7 @@ import {
   buildStaticSystemPrefix,
 } from './server/turnContextBuilder';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, runLiveReactEngine } from './server/liveReactEngine';
-import { registerCanvasAgentRoutes } from './server/registerCanvasAgentRoutes';
+import { prioritizeVisionNodeIds, registerCanvasAgentRoutes } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { latestActiveConversationError, shouldAutoExpireRunApproval } from './core/conversationUiState';
@@ -107,9 +107,11 @@ import {
   listCanvasAgentMessages,
   pendingAskQuestions,
   readConversationCitedNodes,
+  readConversationCompactCache,
   readConversationEffected,
   readConversationStage,
   readConversationStageData,
+  writeConversationCompactCache,
   writeConversationStageData,
   recordConversationCitations,
   recordConversationEffected,
@@ -149,7 +151,7 @@ import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, sho
 import { declaredNodeIds, missingDeclaredNodes, missingNodeIds } from './core/declaredNodes';
 import { pruneCanvasSnapshots } from '../../services/infiniteCanvasStore';
 import { memoryHitsPrompt, memoryPromptPrefix, searchMemoryHits } from './core/memory';
-import { compactHistory } from './core/history';
+import { compactHistory, compactHistoryWithLlm, computeHistoryHash, type CompactCacheEntry } from './core/history';
 import { createStreamTextFilter } from './core/streamFilter';
 import { actionRequiresApproval, toolContract, toolResultContent } from './core/toolContract';
 import {
@@ -9375,6 +9377,182 @@ async function runBatchM1Regression(): Promise<void> {
   assert.match(panelSrc, /fallbackAttachments/);
 }
 
+/** 批次 M2 回归：验证语义压缩缓存与正则降级、视觉优先级队列、recall_memory source 与三段式 refs.md / 多图纪律 */
+async function runBatchM2Regression(): Promise<void> {
+  // 1) conversationStore agent_compact_cache 读写
+  const cacheDb = new Database(':memory:');
+  initCanvasAgentConversationSchema(cacheDb);
+  const conv = createCanvasAgentConversation(cacheDb, 'm2-user', 'm2-canvas', 'M2 测试会话');
+  assert.equal(readConversationCompactCache(cacheDb, 'm2-user', conv.id), null);
+  writeConversationCompactCache(cacheDb, 'm2-user', conv.id, {
+    hash: 'hash-v1',
+    digest: '[history_summary]\n## 现行审美偏好与调性\n- 赛博霓虹',
+    updatedAt: 123456,
+  });
+  const cachedRow = readConversationCompactCache(cacheDb, 'm2-user', conv.id);
+  assert.equal(cachedRow?.hash, 'hash-v1');
+  assert.match(cachedRow?.digest || '', /赛博霓虹/);
+  cacheDb.close();
+
+  // 2) compactHistoryWithLlm：短历史 / LLM + 缓存命中 / 异常与 fake 降级正则
+  const shortRes = await compactHistoryWithLlm([{ role: 'user', content: '你好' }], 4);
+  assert.equal(shortRes.source, 'none');
+  assert.equal(shortRes.digest, '');
+
+  const longTurns = [
+    { role: 'user' as const, content: '早期偏好：赛博霓虹暗调' },
+    { role: 'assistant' as const, content: '收到，记录暗调' },
+    { role: 'user' as const, content: '推翻之前暗调，改成高饱和日系晴空；别用写实皮肤' },
+    { role: 'assistant' as const, content: '好的，改为日系晴空 {{img_sky_1}}' },
+    { role: 'user' as const, content: '最近一轮：继续保持' },
+    { role: 'assistant' as const, content: '收到' },
+  ];
+  let llmCalls = 0;
+  let persistedCache: CompactCacheEntry | null = null;
+  const llmSummary = [
+    '## 现行审美偏好与调性',
+    '- 高饱和日系晴空（已替代早期暗调）',
+    '## 明确否决雷区',
+    '- 不要写实皮肤',
+    '## 已拍板关键决定',
+    '- 采用日系晴空基调',
+    '## 涉及节点 ID',
+    '- {{img_sky_1}}',
+  ].join('\n');
+  const firstCompact = await compactHistoryWithLlm(longTurns, 2, {
+    cached: persistedCache,
+    onPersistCache: (entry) => { persistedCache = entry; },
+    summarizeWithLlm: async (transcript) => {
+      llmCalls += 1;
+      assert.match(transcript, /推翻之前暗调/);
+      return llmSummary;
+    },
+  });
+  assert.equal(firstCompact.source, 'llm');
+  assert.equal(llmCalls, 1);
+  assert.equal(firstCompact.kept.length, 2);
+  assert.equal(firstCompact.hash, computeHistoryHash(longTurns.slice(0, 4)));
+  assert.match(firstCompact.digest, /现行审美偏好与调性/);
+  assert.ok(persistedCache);
+
+  // 相同 older 历史再压缩应直接命中 cache，不再调用 LLM
+  const secondCompact = await compactHistoryWithLlm(longTurns, 2, {
+    cached: persistedCache,
+    summarizeWithLlm: async () => {
+      llmCalls += 1;
+      return 'should-not-run';
+    },
+  });
+  assert.equal(secondCompact.source, 'cache');
+  assert.equal(llmCalls, 1);
+  assert.equal(secondCompact.digest, firstCompact.digest);
+
+  // LLM 抛错时无缝回退 regex，绝不阻断
+  const errorFallback = await compactHistoryWithLlm(longTurns, 2, {
+    summarizeWithLlm: async () => {
+      throw new Error('simulated timeout');
+    },
+  });
+  assert.equal(errorFallback.source, 'regex');
+  assert.match(errorFallback.digest, /\[history_summary\]/);
+
+  // fake provider 下不走外部请求，直接降级 regex
+  const prevProvider = process.env.TEXT_LLM_PROVIDER;
+  process.env.TEXT_LLM_PROVIDER = 'fake';
+  try {
+    const fakeFallback = await compactHistoryWithLlm(longTurns, 2);
+    assert.equal(fakeFallback.source, 'regex');
+    assert.match(fakeFallback.digest, /\[history_summary\]/);
+  } finally {
+    if (prevProvider === undefined) delete process.env.TEXT_LLM_PROVIDER;
+    else process.env.TEXT_LLM_PROVIDER = prevProvider;
+  }
+
+  // 3) 视觉注意力优先级：绝不被早期字典序 ID 挤掉，且冷历史严格限流 <= 2
+  const coldIds = Array.from({ length: 10 }, (_, idx) => `img_000${idx}`);
+  const prioritizedFull = prioritizeVisionNodeIds({
+    autoWakeIds: ['gen_wake_1'],
+    anchorIds: ['gen_anchor_1'],
+    currentTurnCitedIds: ['img_z_current_1', 'img_z_current_2'],
+    selectedNodeIds: ['img_z_selected_1'],
+    recentUserCitedIds: ['img_z_recent_1', 'img_z_recent_2'],
+    historicalCitedIds: coldIds,
+  });
+  assert.deepEqual(
+    prioritizedFull.map((item) => item.id),
+    ['gen_wake_1', 'gen_anchor_1', 'img_z_current_1', 'img_z_current_2', 'img_z_selected_1', 'img_z_recent_1', 'img_z_recent_2'],
+  );
+  assert.ok(!prioritizedFull.some((item) => item.tier === 'coldHistory'), '1~5 项已 >= 4 时不得带冷历史');
+
+  const prioritizedColdAllowed = prioritizeVisionNodeIds({
+    autoWakeIds: [],
+    anchorIds: [],
+    currentTurnCitedIds: ['img_z_now'],
+    selectedNodeIds: [],
+    recentUserCitedIds: [],
+    historicalCitedIds: coldIds,
+    textOnlyTurn: false,
+  });
+  assert.deepEqual(
+    prioritizedColdAllowed.map((item) => item.id),
+    ['img_z_now', 'img_0000', 'img_0001'],
+  );
+  assert.equal(prioritizedColdAllowed.filter((item) => item.tier === 'coldHistory').length, 2);
+
+  const prioritizedTextOnly = prioritizeVisionNodeIds({
+    autoWakeIds: [],
+    anchorIds: [],
+    currentTurnCitedIds: ['img_z_now'],
+    selectedNodeIds: [],
+    recentUserCitedIds: [],
+    historicalCitedIds: coldIds,
+    textOnlyTurn: true,
+  });
+  assert.deepEqual(prioritizedTextOnly.map((item) => item.id), ['img_z_now']);
+
+  // 4) recall_memory 返回同时含 updatedAt 与 source（liveToolExecutor + mediaInspector 两条路径）
+  const memItems = [
+    { kind: 'preference', key: '画风', value: '暗黑国漫', source: 'user_explicit', scope: 'project' as const, updated_at: 1700000000000 },
+  ];
+  const liveRecall = JSON.parse((await executeLiveTool({
+    id: 'm2-recall-live',
+    type: 'function',
+    function: { name: 'recall_memory', arguments: JSON.stringify({ query: '画风' }) },
+  }, {
+    ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+    db: undefined,
+    memoryItems: memItems,
+  } as never)).content);
+  assert.equal(liveRecall.ok, true);
+  assert.equal(liveRecall.items[0]?.updatedAt, 1700000000000);
+  assert.equal(liveRecall.items[0]?.source, 'user_explicit');
+
+  const inspectRecall = JSON.parse(await executeInspectionTool(
+    { function: { name: 'recall_memory', arguments: JSON.stringify({ query: '画风' }) } },
+    [],
+    [],
+    process.cwd(),
+    memItems,
+  ));
+  assert.equal(inspectRecall.ok, true);
+  assert.equal(inspectRecall.items[0]?.updatedAt, 1700000000000);
+  assert.equal(inspectRecall.items[0]?.source, 'user_explicit');
+
+  // 5) turnContextBuilder & skillRegistry：三段式 refs.md + 多图 view_image 注意力纪律 + 工具数不变量
+  const prefix = buildStaticSystemPrefix({ isSelfCheckRuntime: false, effectivePlaybookId: '', activePlaybookText: '' });
+  assert.match(prefix, /现行审美与创作约束/);
+  assert.match(prefix, /参考图三列索引/);
+  assert.match(prefix, /已推翻历史/);
+  assert.match(prefix, /多图看图注意力纪律/);
+  assert.match(prefix, /锚点放第 1 位/);
+  assert.match(prefix, /同一部位/);
+  const writeTool = coreCanvasTools.find((t) => t.function.name === 'write_task_artifact');
+  assert.match(writeTool?.function.description || '', /现行审美与创作约束/);
+  assert.match(writeTool?.function.description || '', /已推翻历史/);
+  assert.equal(coreCanvasTools.length, 15);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 37);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -9384,5 +9562,6 @@ await runBatchK1Regression();
 runBatchK2Regression();
 runBatchK3Regression();
 await runBatchM1Regression();
+await runBatchM2Regression();
 
 console.log('canvas-agent self-check: ok');

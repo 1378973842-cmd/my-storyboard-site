@@ -39,7 +39,8 @@ export function initCanvasAgentConversationSchema(
       agent_stage_data TEXT NOT NULL DEFAULT '',
       agent_cited_nodes TEXT NOT NULL DEFAULT '',
       agent_effected_nodes TEXT NOT NULL DEFAULT '',
-      agent_cancel_marker TEXT NOT NULL DEFAULT ''
+      agent_cancel_marker TEXT NOT NULL DEFAULT '',
+      agent_compact_cache TEXT NOT NULL DEFAULT ''
     );
     CREATE INDEX IF NOT EXISTS idx_canvas_agent_conversations_owner
       ON canvas_agent_conversations(user_id, canvas_id, updated_at DESC);
@@ -63,6 +64,7 @@ export function initCanvasAgentConversationSchema(
   ensureConversationColumn(db, "agent_effected_nodes", "TEXT NOT NULL DEFAULT ''");
   ensureConversationColumn(db, "agent_cancel_marker", "TEXT NOT NULL DEFAULT ''");
   ensureConversationColumn(db, "agent_stage_data", "TEXT NOT NULL DEFAULT ''");
+  ensureConversationColumn(db, "agent_compact_cache", "TEXT NOT NULL DEFAULT ''");
 }
 
 function ensureConversationColumn(
@@ -73,6 +75,55 @@ function ensureConversationColumn(
   const columns = db.prepare("PRAGMA table_info(canvas_agent_conversations)").all() as { name: string }[];
   if (!columns.some((item) => item.name === column)) {
     db.exec(`ALTER TABLE canvas_agent_conversations ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+export type ConversationCompactCache = {
+  hash: string;
+  digest: string;
+  updatedAt: number;
+};
+
+export function readConversationCompactCache(
+  db: InstanceType<typeof Database>,
+  userId: string,
+  conversationId: string,
+): ConversationCompactCache | null {
+  try {
+    const row = db.prepare(
+      "SELECT agent_compact_cache FROM canvas_agent_conversations WHERE id = ? AND user_id = ?",
+    ).get(conversationId, userId) as { agent_compact_cache?: string } | undefined;
+    const raw = String(row?.agent_compact_cache || "").trim();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ConversationCompactCache>;
+    const hash = typeof parsed?.hash === "string" ? parsed.hash.trim() : "";
+    const digest = typeof parsed?.digest === "string" ? parsed.digest : "";
+    if (!hash || !digest.trim()) return null;
+    return { hash, digest, updatedAt: Number(parsed?.updatedAt) || 0 };
+  } catch {
+    return null;
+  }
+}
+
+export function writeConversationCompactCache(
+  db: InstanceType<typeof Database>,
+  userId: string,
+  conversationId: string,
+  entry: ConversationCompactCache,
+): void {
+  const hash = String(entry.hash || "").trim();
+  const digest = String(entry.digest || "");
+  if (!hash || !digest.trim()) return;
+  try {
+    db.prepare(
+      "UPDATE canvas_agent_conversations SET agent_compact_cache = ? WHERE id = ? AND user_id = ?",
+    ).run(
+      JSON.stringify({ hash, digest, updatedAt: Number(entry.updatedAt) || Date.now() }),
+      conversationId,
+      userId,
+    );
+  } catch {
+    /* 兼容老库未建缓存列 */
   }
 }
 

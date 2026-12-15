@@ -35,14 +35,15 @@ import { declaredNodeIds, missingDeclaredNodes, missingNodeIds, type CanvasNodeL
 import { turnStatePrefix } from '../core/turnState.js';
 
 import type { ActionProposal, CanvasAction } from '../types.js';
-import { appendCanvasAgentMessage, discardPendingRunProposals, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationEffected, readConversationStage, readConversationStageData, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, type CanvasAgentConversation } from './conversationStore.js';
+import { appendCanvasAgentMessage, discardPendingRunProposals, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, type CanvasAgentConversation } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
 import { executeLiveTool, type LiveToolContext } from './liveToolExecutor.js';
 import { initCanvasAgentTraceSchema, recordAgentTrace, type AgentTraceInput } from './agentTraceStore.js';
 import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
 import { countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
 import { initCanvasAgentMemorySchema, listScopedAgentMemory, upsertAgentMemory } from './agentMemoryStore.js';
-import { compactHistory } from '../core/history.js';
+import { compactHistoryWithLlm } from '../core/history.js';
+import { citationsInUserMessage } from '../core/referencePrompt.js';
 import { COMBAT_ANCHOR_NOTICE, COMBAT_OPPONENT_NOTICE, COMBAT_REVIEW_NOTICE, COMBAT_SCENE_NOTICE, combatStageDecision } from '../core/combatStage.js';
 import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, shouldAutoApproveVideoRun, shouldBlockDuplicateRun } from '../core/runProposal.js';
 import { createStreamTextFilter } from '../core/streamFilter.js';
@@ -86,6 +87,62 @@ type ChatBody = {
   selectedNodeIds?: unknown;
   canvasIndex?: unknown;
 };
+
+export type VisionPriorityTier = 'autoWake' | 'anchor' | 'currentTurn' | 'selected' | 'recentHistory' | 'coldHistory';
+
+export type VisionPriorityEntry = {
+  id: string;
+  tier: VisionPriorityTier;
+};
+
+export type VisionPriorityInput = {
+  autoWakeIds: readonly string[];
+  anchorIds: readonly string[];
+  currentTurnCitedIds: readonly string[];
+  selectedNodeIds: readonly string[];
+  recentUserCitedIds: readonly string[];
+  historicalCitedIds: readonly string[];
+  textOnlyTurn?: boolean;
+  cap?: number;
+  coldHistoryTriggerBelow?: number;
+  coldHistoryMax?: number;
+  accept?: (id: string) => boolean;
+};
+
+/**
+ * 视觉输入注意力优先级队列（总上限默认 8 张）：
+ * 1) 本轮自动唤醒产物 > 2) 生产核心锚点 > 3) 本轮显式 @ > 4) 画布选中节点 > 5) 近 2 轮用户活跃 @；
+ * 6) 冷门历史仅当 1~5 总计 < 4 张且非纯文本/改词轮次时，最多补 2 张。
+ */
+export function prioritizeVisionNodeIds(input: VisionPriorityInput): VisionPriorityEntry[] {
+  const cap = Math.max(1, Math.floor(input.cap ?? 8));
+  const coldTriggerBelow = Math.max(0, Math.floor(input.coldHistoryTriggerBelow ?? 4));
+  const coldMax = Math.max(0, Math.floor(input.coldHistoryMax ?? 2));
+  const out: VisionPriorityEntry[] = [];
+  const seen = new Set<string>();
+  const pushTier = (ids: readonly string[], tier: VisionPriorityTier, limit = cap): number => {
+    let added = 0;
+    for (const raw of ids) {
+      if (out.length >= cap || added >= limit) break;
+      const id = String(raw || '').trim();
+      if (!id || seen.has(id)) continue;
+      if (input.accept && !input.accept(id)) continue;
+      seen.add(id);
+      out.push({ id, tier });
+      added += 1;
+    }
+    return added;
+  };
+  pushTier(input.autoWakeIds, 'autoWake');
+  pushTier(input.anchorIds, 'anchor');
+  pushTier(input.currentTurnCitedIds, 'currentTurn');
+  pushTier(input.selectedNodeIds, 'selected');
+  pushTier(input.recentUserCitedIds, 'recentHistory');
+  if (!input.textOnlyTurn && out.length < coldTriggerBelow && coldMax > 0) {
+    pushTier(input.historicalCitedIds, 'coldHistory', coldMax);
+  }
+  return out;
+}
 
 
 
@@ -390,7 +447,18 @@ export function registerCanvasAgentRoutes(
     const compactKeep = stageBeforeHistory === 'storyboard_runs'
       ? 6
       : Math.max(4, Number(process.env.CANVAS_AGENT_COMPACT_THRESHOLD) || 16);
-    const compacted = compactHistory(mappedHistory, compactKeep);
+    const compactCached = db && conversation
+      ? readConversationCompactCache(db, req.authUser?.id || '', conversation.id)
+      : null;
+    const compacted = await compactHistoryWithLlm(mappedHistory, compactKeep, {
+      model,
+      cached: compactCached,
+      onPersistCache: (entry) => {
+        if (db && conversation) {
+          writeConversationCompactCache(db, req.authUser?.id || '', conversation.id, entry);
+        }
+      },
+    });
     const history = compacted.kept;
     const context = String(body.context || '');
     const playbookText = requestedPlaybookId && readPlaybookText ? readPlaybookText(requestedPlaybookId) : '';
@@ -1611,13 +1679,32 @@ export function registerCanvasAgentRoutes(
       ? changelogRuleText
       : `${canvasAgentStagePrefix(storedStage.playbookId, storedStage.stage, requestedPlaybookId, effectedNodes, parseRunStates(body.runStates))}${changelogRuleText}`;
     // 项目记忆与全局偏好已改为纯 Pull 模式：仅通过 recall_memory 工具按需检索，不每轮前置注入。
+    const selectedNodeIds: string[] = Array.isArray(body.selectedNodeIds)
+      ? [...new Set(body.selectedNodeIds.map((id: unknown) => String(id || '').trim()).filter(Boolean))].slice(0, 20)
+      : [];
     const visionPromptEditOnly = (
       (askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '先改提示词')
       || /改.*提示词|修改.*提示词|调整.*提示词|提示词太空|帮我加长|改节奏/.test(turnMessage)
       || askBatch.some((item) => item.selected?.includes('先改提示词'))
     ) && !/看图|检查画风|重画|锚点|像素|参考图|构图/.test(turnMessage);
     const citedIdsForVision = citedNodes.map((node) => String((node as { id?: string }).id || node)).filter(Boolean);
+    const currentTurnCitedIds = [...citationsInUserMessage(turnMessage).nodes];
+    const recentUserCitedIds: string[] = [];
+    const seenRecentCited = new Set<string>();
+    for (const msg of mappedHistory.filter((item) => item.role === 'user').slice(-2).reverse()) {
+      for (const id of citationsInUserMessage(msg.content).nodes) {
+        if (!seenRecentCited.has(id)) {
+          seenRecentCited.add(id);
+          recentUserCitedIds.push(id);
+        }
+      }
+    }
+    const isTextOnlyColdSkip = directIntent
+      || (/优化|润色|改写|改词|提示词|文案|翻译|大纲|台词|剧本|解释|咨询/.test(turnMessage)
+        && !/看图|检查|画风|重画|锚点|像素|参考图|构图|画面|对比|视频|生成/.test(turnMessage));
     const workflowActiveForVision = isProductionWorkflow();
+    const shouldIncludeWorkflowAnchors = workflowActiveForVision
+      && (allAnchorsGenerated || reviewReworking || String(gateFacts.character_anchor || '').startsWith('reference:'));
     const autoWakeGenerated = turnMessage.startsWith('[[自动]]')
       ? [...turnMessage.matchAll(/已生成：(.+?)（id=([\w-]+)，type=([\w-]+)）/g)]
         .map((m) => ({
@@ -1627,7 +1714,7 @@ export function registerCanvasAgentRoutes(
         }))
         .filter((item) => item.id && item.type !== 'video' && item.type !== 'audio')
       : [];
-    const autoWakeGeneratedIds = new Set(autoWakeGenerated.map((item) => item.id));
+    const autoWakeById = new Map(autoWakeGenerated.map((item) => [item.id, item]));
     const visionEntries: Array<{ url: string; label: string }> = [];
     const seenVisionKeys = new Set<string>();
     const visionUrlKey = (raw: string): string => {
@@ -1644,44 +1731,88 @@ export function registerCanvasAgentRoutes(
       seenVisionKeys.add(key);
       visionEntries.push({ url, label });
     };
-    if (conversation && !visionPromptEditOnly && (autoWakeGenerated.length > 0 || (workflowActiveForVision && (allAnchorsGenerated || reviewReworking || String(gateFacts.character_anchor || '').startsWith('reference:'))) || citedIdsForVision.length > 0)) {
+    if (
+      conversation
+      && !visionPromptEditOnly
+      && (
+        autoWakeGenerated.length > 0
+        || shouldIncludeWorkflowAnchors
+        || currentTurnCitedIds.length > 0
+        || selectedNodeIds.length > 0
+        || recentUserCitedIds.length > 0
+        || citedIdsForVision.length > 0
+      )
+    ) {
       try {
         const canvas = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
         const nodes = Array.isArray(canvas.nodes) ? canvas.nodes as Array<Record<string, unknown>> : [];
+        const nodeById = new Map(nodes.map((node) => [String(node.id || ''), node]));
         const liveFacts = taskForTurn?.facts || gateFacts;
-        for (const item of autoWakeGenerated) {
-          const node = nodes.find((n) => String(n.id || '') === item.id);
-          const url = extractNodeImageUrl(node) || resolveNodeImageForVision(node);
-          const title = String(node?.title || node?.name || item.title || item.id);
-          if (url) pushVisionEntry(url, `本次新生成的节点输出「${title}」（id=${item.id}）`);
-        }
-        if (workflowActiveForVision) {
+        const anchorIds: string[] = [];
+        const anchorUrlById = new Map<string, string>();
+        const anchorLabelById = new Map<string, string>();
+        if (shouldIncludeWorkflowAnchors) {
           const visionAnchorKeys = combatAnchorMode
             ? (['character_anchor', 'opponent_anchor', 'scene_anchor'] as const)
             : (['character_anchor', 'scene_anchor'] as const);
           for (const key of visionAnchorKeys) {
             const id = String(liveFacts[key] || '').split(':').pop() || '';
-            if (!id || autoWakeGeneratedIds.has(id)) continue;
-            const node = nodes.find((n) => String(n.id || '') === id);
+            if (!id) continue;
+            const node = nodeById.get(id);
             let url = extractNodeImageUrl(node) || resolveNodeImageForVision(node);
             if (!url) {
               const prevId = String(liveFacts[`${key}_prev`] || '').split(':').pop() || String(node?.replacesNodeId || node?.agentReplaces || '');
-              const prevNode = nodes.find((n) => String(n.id || '') === prevId);
+              const prevNode = nodeById.get(prevId);
               url = extractNodeImageUrl(prevNode) || resolveNodeImageForVision(prevNode);
             }
             const roleName = key === 'character_anchor'
               ? (combatAnchorMode ? '主角锚点' : '角色锚点')
               : key === 'opponent_anchor' ? '对手锚点' : '场景锚点';
-            if (url) pushVisionEntry(url, `${roleName}（id=${id}）`);
+            if (url) {
+              anchorIds.push(id);
+              anchorUrlById.set(id, url);
+              anchorLabelById.set(id, `${roleName}（id=${id}）`);
+            }
           }
         }
-        for (const id of citedIdsForVision) {
-          if (visionEntries.length >= 8) break;
-          if (autoWakeGeneratedIds.has(id)) continue;
-          const node = nodes.find((n) => String(n.id || '') === id);
+        const resolveVisionEntry = (id: string, tier?: VisionPriorityTier): { url: string; label: string } | null => {
+          if (tier === 'autoWake' || autoWakeById.has(id)) {
+            const item = autoWakeById.get(id);
+            const node = nodeById.get(id);
+            const url = extractNodeImageUrl(node) || resolveNodeImageForVision(node);
+            if (!url) return null;
+            const title = String(node?.title || node?.name || item?.title || id);
+            return { url, label: `本次新生成的节点输出「${title}」（id=${id}）` };
+          }
+          if (tier === 'anchor' && anchorUrlById.has(id)) {
+            return { url: anchorUrlById.get(id)!, label: anchorLabelById.get(id) || `锚点（id=${id}）` };
+          }
+          const node = nodeById.get(id);
+          if (!node) return null;
+          const nodeType = String(node.type || '').toLowerCase();
+          if (nodeType === 'video' || nodeType === 'audio') return null;
           const url = extractNodeImageUrl(node) || resolveNodeImageForVision(node);
-          const title = String(node?.title || node?.name || id);
-          if (url) pushVisionEntry(url, `参考图节点「${title}」（id=${id}）`);
+          if (!url) return null;
+          const title = String(node.title || node.name || id);
+          const prefix = tier === 'selected' ? '当前选中节点' : '参考图节点';
+          return { url, label: `${prefix}「${title}」（id=${id}）` };
+        };
+        const prioritized = prioritizeVisionNodeIds({
+          autoWakeIds: autoWakeGenerated.map((item) => item.id),
+          anchorIds,
+          currentTurnCitedIds,
+          selectedNodeIds,
+          recentUserCitedIds,
+          historicalCitedIds: citedIdsForVision,
+          textOnlyTurn: isTextOnlyColdSkip,
+          cap: 8,
+          coldHistoryTriggerBelow: 4,
+          coldHistoryMax: 2,
+          accept: (id) => Boolean(resolveVisionEntry(id)?.url),
+        });
+        for (const picked of prioritized) {
+          const resolved = resolveVisionEntry(picked.id, picked.tier);
+          if (resolved) pushVisionEntry(resolved.url, resolved.label);
         }
         if (/视频|成片|画面|帧|问题|检查|看下/.test(turnMessage) || taskForTurn?.current === 'storyboard_runs' || taskForTurn?.current === 'compose') {
           const videoFrames = await extractVideoFramesForVision(visionRoot, nodes);
@@ -1746,9 +1877,6 @@ export function registerCanvasAgentRoutes(
       effectivePlaybookId,
       activePlaybookText,
     });
-    const selectedNodeIds: string[] = Array.isArray(body.selectedNodeIds)
-      ? [...new Set(body.selectedNodeIds.map((id: unknown) => String(id || '').trim()).filter(Boolean))].slice(0, 20)
-      : [];
     const rawCanvasIndex = body.canvasIndex && typeof body.canvasIndex === 'object'
       ? body.canvasIndex as { items?: unknown; total?: unknown; truncated?: unknown }
       : null;
@@ -2134,6 +2262,7 @@ export function registerCanvasAgentRoutes(
           kind: String(memory.kind || ''),
           key: String(memory.key || ''),
           value: String(memory.value || ''),
+          source: String(memory.source || 'agent'),
           scope: memory.scope,
           updated_at: Number(memory.updated_at) || 0,
         }))

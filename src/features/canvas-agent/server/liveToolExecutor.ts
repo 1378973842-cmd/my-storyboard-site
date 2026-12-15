@@ -48,7 +48,7 @@ export type LiveToolContext = {
   liveCreatedNodeIds: string[];
   visionRoot: string;
   taskSummary: string;
-  memoryItems: Array<{ kind: string; key: string; value: string; scope?: 'project' | 'user'; updated_at?: number }>;
+  memoryItems: Array<{ kind: string; key: string; value: string; source?: string; scope?: 'project' | 'user'; updated_at?: number }>;
   gateFacts: Record<string, unknown>;
   db?: InstanceType<typeof Database>;
   readCanvasNodes: () => CanvasNodeLike[];
@@ -315,6 +315,7 @@ async function recallMemoryHandler(ctx: LiveToolContext, args: Record<string, un
         kind: item.kind,
         key: item.key,
         value: item.value,
+        source: item.source || 'agent',
         updatedAt: item.updated_at || 0,
       })),
       note: '仅作补充线索；如与画布现状或共享工作区文档冲突，以画布和文档为准。',

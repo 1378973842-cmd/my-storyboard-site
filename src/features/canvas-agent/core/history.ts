@@ -1,3 +1,12 @@
+import { createHash } from 'node:crypto';
+import {
+  extractTextLlmMessageContent,
+  normalizeTextLlmModel,
+  parseTextLlmResponseBody,
+  postTextLlm,
+  resolveTextLlmEnv,
+} from '../../../services/canvasTextLlmBridge.js';
+
 /**
  * 会话压缩：只保留最近 N 轮原文；更早的只压「用户答应过什么」：
  * 已确认决定、已约定偏好、关键取舍。
@@ -8,6 +17,27 @@ export type HistoryTurn = { role: 'user' | 'assistant' | 'system'; content: stri
 export type CompactedHistory = {
   kept: HistoryTurn[];
   digest: string;
+};
+
+export type CompactCacheEntry = {
+  hash: string;
+  digest: string;
+  updatedAt: number;
+};
+
+export type CompactHistorySource = 'none' | 'cache' | 'llm' | 'regex';
+
+export type CompactHistoryLlmResult = CompactedHistory & {
+  source: CompactHistorySource;
+  hash: string;
+};
+
+export type CompactHistoryLlmOptions = {
+  model?: string;
+  cached?: CompactCacheEntry | null;
+  timeoutMs?: number;
+  onPersistCache?: (entry: CompactCacheEntry) => void;
+  summarizeWithLlm?: (transcript: string, model: string, timeoutMs: number) => Promise<string>;
 };
 
 const DIGEST_ITEM_MAX = 120;
@@ -99,4 +129,142 @@ export function compactHistory(
   let digest = lines.join('\n').trim();
   if (digest.length > DIGEST_MAX) digest = `${digest.slice(0, DIGEST_MAX)}…（更早的略）`;
   return { kept, digest };
+}
+
+const COMPACT_LLM_TRANSCRIPT_MAX = 16_000;
+const COMPACT_LLM_TURN_MAX = 1_200;
+const COMPACT_LLM_DEFAULT_TIMEOUT_MS = 10_000;
+
+export function computeHistoryHash(turns: readonly HistoryTurn[]): string {
+  const hash = createHash('sha256');
+  for (const turn of turns) {
+    hash.update(String(turn.role || 'user'));
+    hash.update('\0');
+    hash.update(sanitizeText(turn.content));
+    hash.update('\n');
+  }
+  return hash.digest('hex');
+}
+
+function buildCompactTranscript(turns: readonly HistoryTurn[]): string {
+  const lines: string[] = [];
+  let total = 0;
+  for (let idx = 0; idx < turns.length; idx += 1) {
+    const turn = turns[idx];
+    const roleLabel = turn.role === 'assistant' ? '助手' : turn.role === 'system' ? '系统' : '用户';
+    const body = clip(turn.content, COMPACT_LLM_TURN_MAX);
+    if (!body) continue;
+    const line = `[#${idx + 1} ${roleLabel}] ${body}`;
+    if (total + line.length + 1 > COMPACT_LLM_TRANSCRIPT_MAX) {
+      lines.push('…（更早部分已按字符上限省略）');
+      break;
+    }
+    lines.push(line);
+    total += line.length + 1;
+  }
+  return lines.join('\n');
+}
+
+function formatLlmCompactDigest(rawSummary: string): string {
+  const cleaned = String(rawSummary || '')
+    .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
+    .trim();
+  if (!cleaned) return '';
+  const now = new Date().toISOString().slice(0, 16).replace('T', ' ');
+  const header = [
+    `[history_summary] 本块记录截至 ${now} 的结构化语义摘要。`,
+    '本摘要仅作触发器、不作真值源；恢复节点状态或参数前先查参考图索引/账本文件与 get_node_details，以更晚消息、工具结果和画布实态为准。',
+    '',
+  ].join('\n');
+  const full = `${header}${cleaned}`;
+  if (full.length <= DIGEST_MAX) return full;
+  return `${full.slice(0, DIGEST_MAX - 10)}…（更早的略）`;
+}
+
+const COMPACT_SYSTEM_PROMPT = `你是长对话语义压缩器。请把给定的早期对话历史压缩为紧凑、可核对的 4 段结构化中文摘要，总字数严格控制在 1800 字以内。
+必须严格按以下 4 个小节输出（若某小节无内容写“- 无”）：
+## 现行审美偏好与调性
+- 只保留最新生效版的用户审美、画风、色调、镜头/节奏偏好；若后期消息推翻或修改了早期偏好，明确剔除旧偏好，只写最新生效版。
+## 明确否决雷区
+- 列出用户明确拒绝、禁止或要求删除的元素、风格、写法或失败教训。
+## 已拍板关键决定
+- 列出已确认的创作方向、改动取舍与关键参数决定（以较晚轮次覆盖较早轮次）。
+## 涉及节点 ID
+- 原样保留对话中出现过的真实节点 ID（如 {{nodeId}}、img_*、gen_*、vid_*、prompt_*），不要编造 ID。
+
+要求：不复述冗长客套或过程废话；保持客观精炼。`;
+
+export async function compactHistoryWithLlm(
+  turns: readonly HistoryTurn[],
+  keepLast = DEFAULT_KEEP_LAST,
+  options: CompactHistoryLlmOptions = {},
+): Promise<CompactHistoryLlmResult> {
+  const keep = Math.max(1, Math.floor(Number(keepLast) || DEFAULT_KEEP_LAST));
+  if (turns.length <= keep) {
+    return { kept: [...turns], digest: '', source: 'none', hash: '' };
+  }
+  const older = turns.slice(0, turns.length - keep);
+  const kept = turns.slice(turns.length - keep);
+  const hash = computeHistoryHash(older);
+  if (options.cached && options.cached.hash === hash && String(options.cached.digest || '').trim()) {
+    return { kept, digest: options.cached.digest, source: 'cache', hash };
+  }
+  const regexFallback = (): CompactHistoryLlmResult => {
+    const res = compactHistory(turns, keep);
+    return { ...res, source: 'regex', hash };
+  };
+  const targetModel = String(
+    process.env.CANVAS_AGENT_COMPACT_MODEL || options.model || 'gemini-3.5-flash',
+  ).trim() || 'gemini-3.5-flash';
+  const isFake = String(process.env.TEXT_LLM_PROVIDER || '').trim().toLowerCase() === 'fake';
+  let env: { apiBase: string; apiKey: string } = { apiBase: '', apiKey: '' };
+  if (!options.summarizeWithLlm) {
+    if (isFake) return regexFallback();
+    env = resolveTextLlmEnv(targetModel);
+    if (!env.apiBase || !env.apiKey) return regexFallback();
+  }
+  const transcript = buildCompactTranscript(older);
+  if (!transcript.trim()) return regexFallback();
+  const timeoutMs = Math.max(1000, Math.min(30_000, Number(options.timeoutMs) || COMPACT_LLM_DEFAULT_TIMEOUT_MS));
+  try {
+    let rawSummary = '';
+    if (options.summarizeWithLlm) {
+      rawSummary = await options.summarizeWithLlm(transcript, targetModel, timeoutMs);
+    } else {
+      const routedModel = normalizeTextLlmModel(targetModel);
+      const response = await postTextLlm(
+        routedModel,
+        env.apiBase,
+        env.apiKey,
+        {
+          model: routedModel,
+          messages: [
+            { role: 'system', content: COMPACT_SYSTEM_PROMPT },
+            { role: 'user', content: `请压缩以下早期对话：\n\n${transcript}` },
+          ],
+          stream: false,
+          max_tokens: 1200,
+          anthropicThinking: false,
+        },
+        { signal: AbortSignal.timeout(timeoutMs) },
+      );
+      const rawText = await response.text();
+      if (!response.ok) {
+        throw new Error(`compact LLM HTTP ${response.status}: ${rawText.slice(0, 160)}`);
+      }
+      const parsed = parseTextLlmResponseBody(rawText);
+      rawSummary = extractTextLlmMessageContent(routedModel, parsed);
+    }
+    const digest = formatLlmCompactDigest(rawSummary);
+    if (!digest) return regexFallback();
+    try {
+      options.onPersistCache?.({ hash, digest, updatedAt: Date.now() });
+    } catch {
+      /* 缓存写入失败不阻断压缩结果 */
+    }
+    return { kept, digest, source: 'llm', hash };
+  } catch (error) {
+    console.warn('[canvas-agent] compactHistoryWithLlm fallback to regex:', error instanceof Error ? error.message : String(error));
+    return regexFallback();
+  }
 }
