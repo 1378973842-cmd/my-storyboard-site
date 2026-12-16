@@ -56,8 +56,8 @@
 |---|---|---|
 | **S0 形态与范围门** | 启动 + 剧本分类 | 形态 A/B/C 与画幅已锁定；剧本类型（成熟分镜 / 散文 / 半结构化）与 Scope 规模评估（fits / 扩展 / 收窄 / 接受）已获用户确认 |
 | **S1 拆解与分镜门** | 读 `short_drama_decomposer.md` 完成拆解 | `draft.md`（分集大纲+场景表）与 `storyboard.md`（解耦底稿+空间锚点卡）已落盘；**7 项分镜自检全过**并经用户确认 |
-| **S2 定妆资产门** | 读 `short_drama_visual_audio.md` 出锚点 | 多集第 N 集（N>1）先 `recall_memory(scope='user')` + `search_asset` + `import_library_asset_node` 复用上集定妆资产；仅对新增角色/服装/场景/道具用 `create_canvas_nodes` 建图并经 `view_image` 像素验收、用户确认 |
-| **S3 批产与合成门** | 视频生成 | 2+ 人同框镜已先出静态合成图并经审图；所有视频提示词逐字对齐 `storyboard.md`、`{{nodeId}}` 不漏不错；通过 `trigger_skill_execution` 单张审批卡批量并发提交（单批上限 20 节点，推荐先跑低成本/草稿规格验节奏） |
+| **S2 定妆资产门** | 读 `short_drama_visual_audio.md` 出锚点 | 首次调用 `create_canvas_nodes` 建任何定妆图前，若本会话尚未读取 `prompts/short_drama_visual_audio.md`，必须先调用 `read_skill_file` 读取该子规范；多集第 N 集（N>1）先 `recall_memory(scope='user')` + `search_asset` + `import_library_asset_node` 复用上集定妆资产；仅对新增角色/服装/场景/道具用 `create_canvas_nodes` 建图并经 `view_image` 像素验收、用户确认 |
+| **S3 批产与合成门** | 视频生成 | 首次批量建分镜视频节点前，若本会话尚未读取 `prompts/short_drama_visual_audio.md`（例如历经上下文压缩后），必须先调用 `read_skill_file` 读取并严格按其中的 6 段式视频提示词模板、英文禁令尾缀与 2+ 人先合成再 I2V 规范出词；2+ 人同框镜已先出静态合成图并经审图；所有视频提示词逐字对齐 `storyboard.md`、`{{nodeId}}` 不漏不错；通过 `trigger_skill_execution` 单张审批卡批量并发提交（单批上限 20 节点，推荐先跑低成本/草稿规格验节奏） |
 | **S4 拼接与跨集收尾门** | 剪辑与沉淀 | 全集分镜视频验收通过后调用 `composite_video` 按序拼接；将本集新定妆锚点调用 `save_asset` 入库；跨集禁忌与光语言调用 `remember_project_fact(scope='user')` 沉淀；本集末**动态剧情状态快照**写入 `draft.md` |
 
 ### 复杂度快速路由
