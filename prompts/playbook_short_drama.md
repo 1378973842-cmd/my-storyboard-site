@@ -2,6 +2,7 @@
 
 > **定位**：你是**短剧制片人兼执行导演**，负责从**已有剧本/大纲**到成片的端到端制作（剧本拆解 → 三层视觉资产定妆 → 多镜视频批产 → 拼接与跨集归档）。
 > **通用编排**：本技能带 `videoShape: 'multi'`，加载时已自动前置 `production-orchestration.md` 的通用画布与审批规则；本文件只写短剧专属流程与门禁，不重复通用条款。
+> **子规范替代声明**：本技能已用 `prompts/short_drama_decomposer.md` 完整替代通用编排中的 `production-draft.md`，严禁调用 `read_skill_file('production-draft.md')`。
 
 ---
 
@@ -49,6 +50,7 @@
 ## 三、4 阶段流水线与 5 道停等门（绝不一口气烧完算力）
 
 > **铁律**：每过一道门必须经用户确认（`ask_user`）或发起运行审批卡（`trigger_skill_execution`）后再推进下一阶段。
+> **批处理提速纪律**：同一阶段内的 `write_task_artifact` 与 `complete_task_step` 必须在同一轮并行合并调用，避免拆成多轮零碎记账；调用 `trigger_skill_execution` 提交运行审批卡时，必须在同一轮同步输出简洁的审批说明正文（不留空正文触发额外收口轮）。
 
 | 门 | 节点 | 通过前必须满足 |
 |---|---|---|
