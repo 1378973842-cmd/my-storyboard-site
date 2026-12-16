@@ -4608,7 +4608,15 @@ export function registerCanvasAgentRoutes(
           }));
           const followup = await callTurnModel(
             model,
-            [...messages, assistantMessage, ...toolResults],
+            [
+              ...messages,
+              assistantMessage,
+              ...toolResults,
+              {
+                role: 'user',
+                content: '请直接用中文向用户汇报你刚才的检查结论、已执行的画布修改与待审批事项（如有图片自检发现的具体问题与替换原因请逐项写清）；不要再调用任何工具。',
+              },
+            ],
             false,
             controller.signal,
           );

@@ -154,6 +154,31 @@ function attachCacheControlToLastCacheableBlock(message: AnyRecord, cacheControl
   return false;
 }
 
+function mapAnthropicToolChoice(raw: unknown): AnyRecord | undefined {
+  if (typeof raw === 'string') {
+    const mode = raw.trim().toLowerCase();
+    if (mode === 'none') return { type: 'none' };
+    if (mode === 'auto') return { type: 'auto' };
+    if (mode === 'required') return { type: 'any' };
+    return undefined;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const record = raw as AnyRecord;
+  const rawType = String(record.type || '').trim().toLowerCase();
+  if (rawType === 'function') {
+    const fnName = String(asRecord(record.function).name || '').trim();
+    return fnName ? { type: 'tool', name: fnName } : undefined;
+  }
+  if (rawType === 'none' || rawType === 'auto' || rawType === 'any') {
+    return { type: rawType };
+  }
+  if (rawType === 'tool') {
+    const name = String(record.name || '').trim();
+    return name ? { type: 'tool', name } : undefined;
+  }
+  return undefined;
+}
+
 export function toAnthropicRequest(body: AnyRecord, includeThinking = true): AnyRecord {
   const messages = Array.isArray(body.messages) ? body.messages as AnyRecord[] : [];
   const system = systemBlocks(messages);
@@ -186,9 +211,11 @@ export function toAnthropicRequest(body: AnyRecord, includeThinking = true): Any
       remainingBreakpoints -= 1;
     }
   }
+  const mappedToolChoice = tools.length ? mapAnthropicToolChoice(body.tool_choice) : undefined;
+  const forcedToolChoice = mappedToolChoice?.type === 'any' || mappedToolChoice?.type === 'tool';
   const configuredBudget = Number(process.env.ANTHROPIC_THINKING_BUDGET ?? 4096);
   const budget = Number.isFinite(configuredBudget) && configuredBudget > 0 ? Math.floor(configuredBudget) : 0;
-  const thinkingEnabled = includeThinking && budget > 0;
+  const thinkingEnabled = includeThinking && budget > 0 && !forcedToolChoice;
   const desiredMaxTokens = Number(body.max_tokens) || 16384;
   const minMaxTokens = thinkingEnabled ? Math.max(16384, budget + 1) : 4096;
   const maxTokens = Math.max(1, Math.min(32768, Math.max(desiredMaxTokens, minMaxTokens)));
@@ -198,6 +225,7 @@ export function toAnthropicRequest(body: AnyRecord, includeThinking = true): Any
     stream: true,
     ...(system.length ? { system } : {}),
     ...(tools.length ? { tools } : {}),
+    ...(mappedToolChoice ? { tool_choice: mappedToolChoice } : {}),
     messages: convertedMessages,
   };
   if (thinkingEnabled) {

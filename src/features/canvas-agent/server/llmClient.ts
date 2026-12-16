@@ -640,6 +640,15 @@ export async function callModel(
       return { ...message, content: text };
     });
   const fallbackModel = String(process.env.CANVAS_AGENT_FALLBACK_MODEL || '').trim();
+  const historyHasToolMessages = outboundMessages.some((message) => {
+    const record = message as Record<string, unknown>;
+    return String(record.role || '') === 'tool'
+      || (Array.isArray(record.tool_calls) && record.tool_calls.length > 0);
+  });
+  const keepAnthropicToolsForNone = !tools
+    && isAnthropicTextModel(routedModel)
+    && allowedTools.length > 0
+    && historyHasToolMessages;
   const body = applyChatCompletionsToolReasoning(augmentChatCompletionsBody(routedModel, {
     model: routedModel,
     messages: outboundMessages.slice(),
@@ -655,7 +664,12 @@ export async function callModel(
           ? { type: 'function', function: { name: 'ask_user' } }
           : 'auto',
       }
-      : {}),
+      : keepAnthropicToolsForNone
+        ? {
+          tools: allowedTools,
+          tool_choice: 'none',
+        }
+        : {}),
   }), routedModel);
   let response: Awaited<ReturnType<typeof postTextLlm>>;
   let raw = '';

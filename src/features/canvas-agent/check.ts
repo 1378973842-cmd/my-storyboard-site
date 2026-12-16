@@ -10734,6 +10734,86 @@ function runShortDramaSkillRegression(): void {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
+/** 批次 P2.3 回归：验证 Anthropic tool_choice 映射、tool_result+user 合并、收口保缓存与汇报提示词 */
+function runBatchP23Regression(): void {
+  const sampleTools = [
+    { type: 'function', function: { name: 'get_node_details', description: 'read', parameters: { type: 'object', properties: {} } } },
+    { type: 'function', function: { name: 'ask_user', description: 'ask', parameters: { type: 'object', properties: {} } } },
+  ];
+  const baseMsgs = [
+    { role: 'system', content: '系统前缀' },
+    { role: 'user', content: '检查节点' },
+  ];
+
+  // (a) tools 非空时映射四种 tool_choice；tools 为空时不输出 tool_choice
+  const noneReq = toAnthropicRequest({ model: 'claude-sonnet-5-5', tools: sampleTools, tool_choice: 'none', messages: baseMsgs }, false);
+  assert.deepEqual(noneReq.tool_choice, { type: 'none' });
+  assert.equal(noneReq.thinking, undefined);
+
+  const autoReq = toAnthropicRequest({ model: 'claude-sonnet-5-5', tools: sampleTools, tool_choice: 'auto', messages: baseMsgs });
+  assert.deepEqual(autoReq.tool_choice, { type: 'auto' });
+
+  const reqReq = toAnthropicRequest({ model: 'claude-sonnet-5-5', tools: sampleTools, tool_choice: 'required', messages: baseMsgs });
+  assert.deepEqual(reqReq.tool_choice, { type: 'any' });
+  assert.equal(reqReq.thinking, undefined);
+
+  const fnReq = toAnthropicRequest({
+    model: 'claude-sonnet-5-5',
+    tools: sampleTools,
+    tool_choice: { type: 'function', function: { name: 'ask_user' } },
+    messages: baseMsgs,
+  });
+  assert.deepEqual(fnReq.tool_choice, { type: 'tool', name: 'ask_user' });
+  assert.equal(fnReq.thinking, undefined);
+
+  const emptyToolsReq = toAnthropicRequest({ model: 'claude-sonnet-5-5', tools: [], tool_choice: 'none', messages: baseMsgs }, false);
+  assert.equal('tool_choice' in emptyToolsReq, false);
+  assert.equal('tools' in emptyToolsReq, false);
+
+  // (b) role: 'tool' 后紧跟 role: 'user' 时必须合并进同一条 Anthropic user 消息
+  const mergedReq = toAnthropicRequest({
+    model: 'claude-sonnet-5-5',
+    tools: sampleTools,
+    tool_choice: 'none',
+    messages: [
+      { role: 'system', content: '系统' },
+      { role: 'user', content: '请自检并汇报' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'toolu_check_1', type: 'function', function: { name: 'get_node_details', arguments: '{}' } }],
+      },
+      { role: 'tool', tool_call_id: 'toolu_check_1', content: '{"ok":true}' },
+      { role: 'user', content: '请直接汇报检查结论，不要再调用任何工具。' },
+    ],
+  }, false);
+  const converted = mergedReq.messages as Array<{ role: string; content: Array<{ type: string; tool_use_id?: string; text?: string }> }>;
+  for (let i = 1; i < converted.length; i += 1) {
+    assert.notEqual(
+      converted[i].role === 'user' && converted[i - 1].role === 'user',
+      true,
+      '严禁出现相邻两条 role: user 消息',
+    );
+  }
+  const tailMsg = converted[converted.length - 1];
+  assert.equal(tailMsg?.role, 'user');
+  assert.equal(tailMsg?.content?.[0]?.type, 'tool_result');
+  assert.equal(tailMsg?.content?.[0]?.tool_use_id, 'toolu_check_1');
+  assert.equal(tailMsg?.content?.[1]?.type, 'text');
+  assert.match(String(tailMsg?.content?.[1]?.text || ''), /不要再调用任何工具/);
+
+  // (c) llmClient 保缓存禁工具逻辑 & routes 收口轮汇报提示词校验
+  const llmClientSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/llmClient.ts'), 'utf8');
+  assert.match(llmClientSrc, /keepAnthropicToolsForNone/);
+  assert.match(llmClientSrc, /tool_choice:\s*'none'/);
+
+  const routesSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/registerCanvasAgentRoutes.ts'), 'utf8');
+  assert.match(routesSrc, /请直接用中文向用户汇报你刚才的检查结论、已执行的画布修改与待审批事项/);
+
+  assert.equal(agentPlaybooks.length, 8);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -10755,5 +10835,6 @@ runBatchM56Regression();
 await runBatchP1Regression();
 await runBatchP2Regression();
 runShortDramaSkillRegression();
+runBatchP23Regression();
 
 console.log('canvas-agent self-check: ok');
