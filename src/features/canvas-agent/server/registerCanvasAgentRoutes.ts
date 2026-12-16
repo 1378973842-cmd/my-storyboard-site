@@ -58,7 +58,7 @@ import {
   buildStaticSystemPrefix,
 } from './turnContextBuilder.js';
 import { buildCleanAnchorPrompts, formatDirectorOverviewMarkdown } from './legacyStageCompat.js';
-import { actionsForTool, compressedVisionUrls, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent, streamText, toolLogLabel, userContentWithImages } from './routeHelpers.js';
+import { actionsForTool, compressedVisionUrls, extractStreamingToolLabel, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent, streamText, toolLogLabel, userContentWithImages } from './routeHelpers.js';
 import { splitPromptSections, type PromptIndex } from '../core/promptIndex.js';
 import { extractReasoningText } from '../core/reasoning.js';
 
@@ -1640,12 +1640,28 @@ export function registerCanvasAgentRoutes(
           },
         });
         liveTextRoundStarted = false;
+        const lastEmittedLabelByToolKey = new Map<string, string>();
         return callModel(modelArg, turnMessages, useToolsFlag, signal, ask, turnTools, stage, onUsage, includeThinkingFlag, (text) => {
           streamFilter.push(text);
         }, (text) => {
           if (!text) return;
           liveThinkingStreamed = true;
           sendEvent(res, { type: 'thinking', text });
+        }, (toolDelta) => {
+          if (!toolDelta.name) return;
+          const toolKey = toolDelta.id || `stream-tool-${round}-${toolDelta.index}`;
+          const label = extractStreamingToolLabel(toolDelta.name, toolDelta.argumentsAccumulated);
+          if (lastEmittedLabelByToolKey.get(toolKey) === label) return;
+          lastEmittedLabelByToolKey.set(toolKey, label);
+          sendEvent(res, {
+            type: 'tool',
+            log: {
+              id: toolKey,
+              name: toolDelta.name,
+              label,
+              state: 'running',
+            },
+          });
         })
           .then((result) => {
             recordLlmTrace(startedAt, round, useToolsFlag, result);
@@ -2508,6 +2524,20 @@ export function registerCanvasAgentRoutes(
             liveVisionMessage = { role: 'user', content: userContentWithImages('补充画布感知图片，请直接观察像素。', urls) };
             nextMessages.push(liveVisionMessage);
           },
+          onToolStart: (call) => {
+            const toolName = call.function.name;
+            const stableId = call.id || `live-tool-${toolName}`;
+            const label = extractStreamingToolLabel(toolName, call.function.arguments);
+            sendEvent(res, {
+              type: 'tool',
+              log: {
+                id: stableId,
+                name: toolName,
+                label,
+                state: 'running',
+              },
+            });
+          },
           onToolLog: (call, outcome) => {
             const toolName = call.function.name;
             const toolArgs = safeArgs(call as unknown as ToolCall);
@@ -2537,7 +2567,7 @@ export function registerCanvasAgentRoutes(
                                 ? '已合成视频'
                                 : `画布感知：${toolName}`;
             const log = {
-              id: `live-tool-${toolName}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              id: call.id || `live-tool-${toolName}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               name: toolName,
               label,
               state: outcome.content.includes('"status":"error"') ? 'failed' as const : 'done' as const,

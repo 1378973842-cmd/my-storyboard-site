@@ -138,9 +138,17 @@ function extractStreamErrorMessage(chunk: Record<string, unknown>): string {
  * 支持分片思考（reasoning_summary_text / reasoning）、正文（output_text.delta）、
  * 多函数调用（output_item.added + function_call_arguments.delta/done）与尾帧 flush。
  */
+export type ResponsesToolCallDelta = {
+  index: number;
+  id?: string;
+  name?: string;
+  argumentsDelta?: string;
+  argumentsAccumulated: string;
+};
+
 export async function readResponsesSseBody(
   response: Response,
-  callbacks: LlmStreamCallbacks = {},
+  callbacks: LlmStreamCallbacks & { onToolCallDelta?: (delta: ResponsesToolCallDelta) => void } = {},
 ): Promise<{
   raw: string;
   data: Record<string, unknown>;
@@ -271,6 +279,13 @@ export async function readResponsesSseBody(
           ...(entry.name ? { name: entry.name } : {}),
           ...(entry.arguments ? { argumentsDelta: entry.arguments } : {}),
         });
+        callbacks.onToolCallDelta?.({
+          index: entry.index,
+          ...(entry.id ? { id: entry.id } : {}),
+          ...(entry.name ? { name: entry.name } : {}),
+          ...(entry.arguments ? { argumentsDelta: entry.arguments } : {}),
+          argumentsAccumulated: entry.arguments,
+        });
       }
       return;
     }
@@ -292,6 +307,13 @@ export async function readResponsesSseBody(
           ...(entry.name ? { name: entry.name } : {}),
           argumentsDelta: delta,
         });
+        callbacks.onToolCallDelta?.({
+          index: entry.index,
+          ...(entry.id ? { id: entry.id } : {}),
+          ...(entry.name ? { name: entry.name } : {}),
+          argumentsDelta: delta,
+          argumentsAccumulated: entry.arguments,
+        });
       }
       return;
     }
@@ -311,6 +333,12 @@ export async function readResponsesSseBody(
           ...(entry.id ? { id: entry.id } : {}),
           ...(entry.name ? { name: entry.name } : {}),
           argumentsFull: entry.arguments,
+        });
+        callbacks.onToolCallDelta?.({
+          index: entry.index,
+          ...(entry.id ? { id: entry.id } : {}),
+          ...(entry.name ? { name: entry.name } : {}),
+          argumentsAccumulated: entry.arguments,
         });
       }
       return;

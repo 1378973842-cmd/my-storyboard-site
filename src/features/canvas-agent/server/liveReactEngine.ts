@@ -47,6 +47,7 @@ export type LiveReactDeps = {
   guardUnexecutedClaims?: boolean;
   guardUnfulfilledNarration?: boolean;
   signal: AbortSignal;
+  onToolStart?: (call: LiveToolCall) => void;
   onToolLog?: (call: LiveToolCall, outcome: LiveToolOutcome) => void;
   maxToolRounds?: number;
   /** 同批次连续只读安全工具的最大并发度，默认 4。 */
@@ -331,6 +332,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       if (deps.signal.aborted) {
         return { content: JSON.stringify({ status: 'error', error: 'aborted' }) };
       }
+      deps.onToolStart?.(call);
       try {
         return await deps.executeTool(call, { round });
       } catch (error) {

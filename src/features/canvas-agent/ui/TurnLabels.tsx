@@ -9,11 +9,57 @@ import {
   type EffectedNode,
 } from '../core/effectLedger';
 
-export function ThinkingFold({ text, children }: { text: string; children: ReactNode }) {
+/**
+ * 从流式/完整思考文本中提取最新一行有意义的纯文本摘要（剥离 Markdown 符号）。
+ */
+export function extractThinkingPreview(thinkingText: string, maxChars = 42): string {
+  const raw = String(thinkingText || '');
+  if (!raw.trim()) return '';
+  const limit = Math.max(8, Math.floor(Number(maxChars) || 42));
+  const lines = raw.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    let line = lines[i].trim();
+    if (!line) continue;
+    line = line
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/^>\s*/, '')
+      .replace(/^(?:[-*+•]|\d+[.)、])\s+/, '')
+      .replace(/\*\*|__|`/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!line || /^[#*_\-–—•·.。，,：:;；!！?？]+$/.test(line)) continue;
+    return line.length <= limit ? line : `${line.slice(0, limit)}…`;
+  }
+  return '';
+}
+
+export function ThinkingFold({
+  text,
+  isStreaming = false,
+  previewText,
+  children,
+}: {
+  text: string;
+  isStreaming?: boolean;
+  previewText?: string;
+  children: ReactNode;
+}) {
   if (!text.trim()) return null;
+  const resolvedPreview = isStreaming
+    ? (previewText !== undefined ? previewText : extractThinkingPreview(text))
+    : '';
   return (
-    <details className="canvas-agent-turn-label">
-      <summary>思考过程</summary>
+    <details className={`canvas-agent-turn-label${isStreaming ? ' is-streaming' : ''}`}>
+      <summary>
+        {isStreaming ? (
+          <>
+            <span className="canvas-agent-thinking-title">正在思考</span>
+            {resolvedPreview ? (
+              <span className="canvas-agent-thinking-preview">{resolvedPreview}</span>
+            ) : null}
+          </>
+        ) : '思考过程'}
+      </summary>
       {children}
     </details>
   );

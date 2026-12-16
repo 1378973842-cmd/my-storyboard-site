@@ -84,7 +84,7 @@ import {
   buildCompactSummaryReminder,
   buildStaticSystemPrefix,
 } from './server/turnContextBuilder';
-import { actionsForTool } from './server/routeHelpers';
+import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, runLiveReactEngine } from './server/liveReactEngine';
 import { prioritizeVisionNodeIds, registerCanvasAgentRoutes } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
@@ -10548,6 +10548,120 @@ async function runBatchP1Regression(): Promise<void> {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
+/** 批次 P2 回归：验证流式工具名/节点名增量解析、思考摘要提取、onToolCallDelta 与 ThinkingFold 双态渲染 */
+async function runBatchP2Regression(): Promise<void> {
+  // 1) extractStreamingToolLabel 全用例
+  assert.equal(extractStreamingToolLabel('create_canvas_nodes', ''), '正在构思画布节点…');
+  assert.equal(extractStreamingToolLabel('create_canvas_nodes', '{"nodes":[{"tempId":"g1","initialParams":{"ti'), '正在构思画布节点…');
+  assert.equal(
+    extractStreamingToolLabel('create_canvas_nodes', '{"nodes":[{"tempId":"g1","initialParams":{"title":"林小雨·雨夜森林","prompt":"a'),
+    '正在构建节点「林小雨·雨夜森林」',
+  );
+  assert.equal(
+    extractStreamingToolLabel(
+      'create_canvas_nodes',
+      '{"nodes":[{"initialParams":{"title":"方案B"}},{"initialParams":{"title":"方案C"}}]}',
+    ),
+    '正在构建节点「方案C」（共 2 个）',
+  );
+  assert.equal(
+    extractStreamingToolLabel('create_canvas_nodes', '{"nodes":[{"initialParams":{"name":"第1镜\\"雨夜\\""}}]}'),
+    '正在构建节点「第1镜"雨夜"」',
+  );
+  const longTitle = '这是一个非常非常长超过二十四个字数的测试节点标题内容需要被截断';
+  const truncatedLabel = extractStreamingToolLabel('create_canvas_nodes', JSON.stringify({ nodes: [{ initialParams: { title: longTitle } }] }));
+  assert.match(truncatedLabel, /…」$/);
+
+  assert.equal(extractStreamingToolLabel('update_node_config', '{"updates":[{"patch":{"title":"女主·初版三视图"}}]}'), '正在更新节点「女主·初版三视图」');
+  assert.equal(extractStreamingToolLabel('update_node_config', '{"updates":[{"nodeId":"n1"}]}'), '正在调整节点参数…');
+
+  assert.equal(extractStreamingToolLabel('write_task_artifact', '{"kind":"refs"}'), '正在更新参考账本…');
+  assert.equal(extractStreamingToolLabel('write_task_artifact', '{"kind":"storyboard"}'), '正在撰写分镜脚本…');
+  assert.equal(extractStreamingToolLabel('write_task_artifact', '{"kind":"draft"}'), '正在整理创作方案…');
+  assert.equal(extractStreamingToolLabel('write_task_artifact', '{"kind":"anchors"}'), '正在记录视觉锚点…');
+  assert.equal(extractStreamingToolLabel('write_task_artifact', '{"kind":"index"}'), '正在更新项目索引…');
+  assert.equal(extractStreamingToolLabel('write_task_artifact', '{"kind":"other"}'), '正在更新项目文档…');
+
+  assert.equal(extractStreamingToolLabel('view_image'), '正在细看画布参考图…');
+  assert.equal(extractStreamingToolLabel('get_node_details'), '正在读取节点详情…');
+  assert.equal(extractStreamingToolLabel('search_asset'), '正在检索素材库…');
+  assert.equal(extractStreamingToolLabel('import_library_asset_node'), '正在导入素材到画布…');
+  assert.equal(extractStreamingToolLabel('save_asset'), '正在保存到素材库…');
+  assert.equal(extractStreamingToolLabel('composite_video'), '正在剪辑合成视频…');
+  assert.equal(extractStreamingToolLabel('trigger_skill_execution'), '正在准备生成审批卡…');
+  assert.equal(extractStreamingToolLabel('ask_user_choice'), '正在整理确认选项…');
+  assert.equal(extractStreamingToolLabel('ask_user'), '正在整理确认选项…');
+  assert.equal(extractStreamingToolLabel('recall_memory'), '正在检索项目记忆…');
+  assert.equal(extractStreamingToolLabel('remember_project_fact'), '正在记录项目偏好…');
+  const unknownLabel = extractStreamingToolLabel('mystery_internal_tool', '{}');
+  assert.equal(unknownLabel, '正在执行画布操作…');
+  assert.doesNotMatch(unknownLabel, /mystery_internal_tool/);
+
+  // 2) extractThinkingPreview 全用例
+  assert.equal(extractThinkingPreview(''), '');
+  assert.equal(
+    extractThinkingPreview('### 第一步分析\n- 确认角色特征\n- 检查**光色约束**与 `refs.md`\n\n  \n---'),
+    '检查光色约束与 refs.md',
+  );
+  const longThought = '先核对林小雨初版三视图里的发色眼色与披风铜扣然后再决定如何重写光影结构与雨夜湿润环境';
+  const preview = extractThinkingPreview(longThought, 20);
+  assert.equal(preview.length, 21);
+  assert.ok(preview.endsWith('…'));
+
+  // 3) readLlmResponseBody onToolCallDelta 回调校验
+  const sseChunks = [
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_p2_1","type":"function","function":{"name":"create_canvas_nodes","arguments":""}}]}}]}\n\n',
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"nodes\\":[{\\"initialParams\\":{"}}]}}]}\n\n',
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"title\\":\\"林小雨·特写\\"}}]}"}}]}}]}\n\n',
+    'data: [DONE]\n\n',
+  ];
+  const mockStream = new ReadableStream({
+    start(controller) {
+      const encoder = new TextEncoder();
+      for (const c of sseChunks) controller.enqueue(encoder.encode(c));
+      controller.close();
+    },
+  });
+  const mockResp = new Response(mockStream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  const deltaLabels: string[] = [];
+  await readLlmResponseBody(
+    mockResp as never,
+    undefined,
+    undefined,
+    undefined,
+    (delta) => {
+      if (delta.name) deltaLabels.push(extractStreamingToolLabel(delta.name, delta.argumentsAccumulated));
+    },
+  );
+  assert.equal(deltaLabels[0], '正在构思画布节点…');
+  assert.equal(deltaLabels[deltaLabels.length - 1], '正在构建节点「林小雨·特写」');
+
+  // 4) TurnLabels ThinkingFold 双态源码契约 + AgentFloatingPanel 接通 + canvas-agent.css 合规与工具数不变量
+  const turnLabelsSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/TurnLabels.tsx'), 'utf8');
+  assert.match(turnLabelsSrc, /export function extractThinkingPreview/);
+  assert.match(turnLabelsSrc, /isStreaming\?: boolean/);
+  assert.match(turnLabelsSrc, /previewText\?: string/);
+  assert.match(turnLabelsSrc, /canvas-agent-thinking-title">正在思考/);
+  assert.match(turnLabelsSrc, /canvas-agent-thinking-preview/);
+  assert.match(turnLabelsSrc, /思考过程/);
+  assert.match(turnLabelsSrc, /is-streaming/);
+  assert.doesNotMatch(turnLabelsSrc, /<details[^>]*\bopen\b/);
+
+  const panelSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/AgentFloatingPanel.tsx'), 'utf8');
+  assert.match(panelSrc, /extractThinkingPreview/);
+  assert.match(panelSrc, /canvas-agent-live-status/);
+  assert.match(panelSrc, /正在构思方案…/);
+  assert.match(panelSrc, /正在分析上下文…/);
+
+  const cssSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/canvas-agent.css'), 'utf8');
+  assert.doesNotMatch(cssSrc, /overflow-x:\s*auto/);
+  assert.match(cssSrc, /\.canvas-agent-thinking-preview/);
+  assert.match(cssSrc, /\.canvas-agent-live-status-dot/);
+  assert.match(cssSrc, /\.infinite-canvas-root:not\(\.theme-dark\)\s+\.canvas-agent-live-status/);
+  assert.equal(allCanvasAITools.length + runtimeInspectionTools.length + postProductionTools.length, 38);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -10567,5 +10681,6 @@ await runBatchM54Regression();
 await runBatchM55Regression();
 runBatchM56Regression();
 await runBatchP1Regression();
+await runBatchP2Regression();
 
 console.log('canvas-agent self-check: ok');

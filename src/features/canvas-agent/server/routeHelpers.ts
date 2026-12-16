@@ -78,6 +78,131 @@ export function toolLogLabel(name: string): string {
   return name.replace(/_/g, ' ');
 }
 
+function unescapeJsonStringFragment(raw: string): string {
+  return String(raw || '')
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, '\\')
+    .replace(/\\n/g, ' ')
+    .replace(/\\r/g, '')
+    .replace(/\\t/g, ' ')
+    .trim();
+}
+
+function extractJsonStringValues(raw: string, keys: readonly string[]): string[] {
+  const input = String(raw || '');
+  if (!input || !keys.length) return [];
+  const escapedKeys = keys.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const pattern = new RegExp(`"(?:${escapedKeys})"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`, 'g');
+  const values: string[] = [];
+  for (const match of input.matchAll(pattern)) {
+    const val = unescapeJsonStringFragment(match[1] || '');
+    if (val) values.push(val);
+  }
+  return values;
+}
+
+function truncateLabelTitle(text: string, maxChars = 24): string {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+const STREAMING_TOOL_STATIC_LABELS: Record<string, string> = {
+  view_image: '正在细看画布参考图…',
+  view_video: '正在检查视频画面…',
+  frame_grid: '正在检查视频画面…',
+  get_node_details: '正在读取节点详情…',
+  search_canvas_nodes: '正在检索画布节点…',
+  search_asset: '正在检索素材库…',
+  import_library_asset_node: '正在导入素材到画布…',
+  save_asset: '正在保存到素材库…',
+  composite_video: '正在剪辑合成视频…',
+  extract_video_frames: '正在抽取视频关键帧…',
+  connect_workflow_edges: '正在连接画布节点…',
+  arrange_canvas_layout: '正在整理画布排布…',
+  trigger_skill_execution: '正在准备生成审批卡…',
+  ask_user: '正在整理确认选项…',
+  ask_user_choice: '正在整理确认选项…',
+  recall_memory: '正在检索项目记忆…',
+  remember_project_fact: '正在记录项目偏好…',
+  grounded_search: '正在检索联网资料…',
+  load_skill: '正在加载创作规范…',
+  read_skill_file: '正在加载创作规范…',
+};
+
+const WRITE_ARTIFACT_LABELS: Record<string, string> = {
+  refs: '正在更新参考账本…',
+  storyboard: '正在撰写分镜脚本…',
+  draft: '正在整理创作方案…',
+  anchors: '正在记录视觉锚点…',
+  index: '正在更新项目索引…',
+};
+
+const READ_ARTIFACT_LABELS: Record<string, string> = {
+  refs: '正在查阅参考账本…',
+  storyboard: '正在查阅分镜脚本…',
+  draft: '正在查阅创作方案…',
+  anchors: '正在查阅视觉锚点…',
+  index: '正在查阅项目索引…',
+};
+
+/**
+ * 从流式工具增量（不完整 JSON 参数）或完整工具调用参数中提取自然中文进度文案，
+ * 避免长 JSON 生成期前端完全静默，也绝不暴露英文底层工具名。
+ */
+export function extractStreamingToolLabel(toolName: string, accumulatedArgs = ''): string {
+  const name = String(toolName || '').trim();
+  const rawArgs = String(accumulatedArgs || '');
+  if (name === 'create_canvas_nodes') {
+    const titles = extractJsonStringValues(rawArgs, ['title', 'name']);
+    if (!titles.length) return '正在构思画布节点…';
+    const last = truncateLabelTitle(titles[titles.length - 1], 24);
+    return titles.length === 1
+      ? `正在构建节点「${last}」`
+      : `正在构建节点「${last}」（共 ${titles.length} 个）`;
+  }
+  if (name === 'update_node_config' || name === 'update_node_params') {
+    const titles = extractJsonStringValues(rawArgs, ['title', 'name']);
+    if (!titles.length) return '正在调整节点参数…';
+    return `正在更新节点「${truncateLabelTitle(titles[titles.length - 1], 24)}」`;
+  }
+  if (name === 'write_task_artifact') {
+    const kinds = extractJsonStringValues(rawArgs, ['kind']);
+    const kind = kinds.length ? normalizeArtifactKind(kinds[kinds.length - 1]).toLowerCase() : '';
+    return WRITE_ARTIFACT_LABELS[kind] || '正在更新项目文档…';
+  }
+  if (name === 'read_task_artifact') {
+    const kinds = extractJsonStringValues(rawArgs, ['kind']);
+    const kind = kinds.length ? normalizeArtifactKind(kinds[kinds.length - 1]).toLowerCase() : '';
+    return READ_ARTIFACT_LABELS[kind] || '正在查阅项目文档…';
+  }
+  return STREAMING_TOOL_STATIC_LABELS[name] || '正在执行画布操作…';
+}
+
+/**
+ * 从流式/完整思考文本中提取最新一行有意义的纯文本摘要（剥离 Markdown 符号）。
+ */
+export function extractThinkingPreview(thinkingText: string, maxChars = 42): string {
+  const raw = String(thinkingText || '');
+  if (!raw.trim()) return '';
+  const limit = Math.max(8, Math.floor(Number(maxChars) || 42));
+  const lines = raw.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    let line = lines[i].trim();
+    if (!line) continue;
+    line = line
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/^>\s*/, '')
+      .replace(/^(?:[-*+•]|\d+[.)、])\s+/, '')
+      .replace(/\*\*|__|`/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!line || /^[#*_\-–—•·.。，,：:;；!！?？]+$/.test(line)) continue;
+    return line.length <= limit ? line : `${line.slice(0, limit)}…`;
+  }
+  return '';
+}
+
 export function classifyAnchorRole(label: string, prompt = ''): 'protagonist' | 'opponent' | 'scene' | '' {
   const text = `${label} ${prompt}`;
   if (/场景|空镜|背景|废墟|神殿|庭院|环境/i.test(text)) return 'scene';

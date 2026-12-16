@@ -97,7 +97,7 @@ import { mediaRunState, mergeEffectedNodes } from '../core/effectLedger';
 import { latestActiveConversationError, nodeAlreadyRunForApproval, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
-import { EffectLabels, ThinkingFold } from './TurnLabels';
+import { EffectLabels, extractThinkingPreview, ThinkingFold } from './TurnLabels';
 import { TurnTimeline } from './TurnTimeline';
 import { ProposalPreviewCard } from './ProposalPreviewCard';
 import { AssistantMarkdown } from './assistantMarkdown';
@@ -2065,8 +2065,19 @@ export function AgentFloatingPanel({
             ? { ...card, node_keys: card.node_keys.map((id) => idMap[id] || id) }
             : card
         ));
+        setToolLogs((items) => items.map((item) => (
+          item.state === 'running' ? { ...item, state: 'done' } : item
+        )));
         setMessages((items) => items.map((item) => (
-          item.id === assistantId ? { ...item, asks: mappedAsks } : item
+          item.id === assistantId
+            ? {
+              ...item,
+              asks: mappedAsks,
+              ...(item.toolLogs?.some((log) => log.state === 'running')
+                ? { toolLogs: item.toolLogs.map((log) => (log.state === 'running' ? { ...log, state: 'done' } : log)) }
+                : {}),
+            }
+            : item
         )));
         mappedAsks.forEach((card) => {
           if (card.mode === 'approve_run_node') rememberRunScope(assistantId, card);
@@ -2119,10 +2130,26 @@ export function AgentFloatingPanel({
         // 模型侧失败（比如余额不足）时别再挂「这一轮还在进行中」。
         setActiveJob(null);
         jobIdRef.current = '';
+        setToolLogs((items) => items.map((item) => (
+          item.state === 'running' ? { ...item, state: 'failed' } : item
+        )));
+        setMessages((items) => items.map((item) => (
+          item.id === assistantId && item.toolLogs?.some((log) => log.state === 'running')
+            ? { ...item, toolLogs: item.toolLogs.map((log) => (log.state === 'running' ? { ...log, state: 'failed' } : log)) }
+            : item
+        )));
         streamingRef.current = false;
         setStreaming(false);
         finishTurn(assistantId);
       } else if (event.type === 'done') {
+        setToolLogs((items) => items.map((item) => (
+          item.state === 'running' ? { ...item, state: 'done' } : item
+        )));
+        setMessages((items) => items.map((item) => (
+          item.id === assistantId && item.toolLogs?.some((log) => log.state === 'running')
+            ? { ...item, toolLogs: item.toolLogs.map((log) => (log.state === 'running' ? { ...log, state: 'done' } : log)) }
+            : item
+        )));
         deliverProposalDone(assistantId, finishTurn, () => {
           flushProposalWriteQueue(
             writeQueueRef.current,
@@ -4087,7 +4114,18 @@ export function AgentFloatingPanel({
                   </ol>
                 </details>
               ) : null}
-              {messages.filter((message) => !(message.role === 'user' && message.content.startsWith('[[自动]]'))).map((message) => (
+              {(() => {
+                const visibleMessages = messages.filter((message) => !(message.role === 'user' && message.content.startsWith('[[自动]]')));
+                const latestAssistantId = [...visibleMessages].reverse().find((m) => m.role === 'assistant')?.id || '';
+                return visibleMessages.map((message) => {
+                  const isLatestAssistant = message.role === 'assistant' && message.id === latestAssistantId;
+                  const isActiveStreamingMessage = Boolean(streaming && isLatestAssistant);
+                  const runningTool = isActiveStreamingMessage
+                    ? [...(message.toolLogs || [])].reverse().find((log) => log.state === 'running')
+                    : undefined;
+                  const liveStatusText = runningTool?.label
+                    || (message.thinking?.trim() ? '正在构思方案…' : '正在分析上下文…');
+                  return (
                 <article key={message.id} className={`canvas-agent-message is-${message.role}`}>
                   <div className="canvas-agent-message-head">
                     {message.role === 'assistant' ? (
@@ -4180,16 +4218,31 @@ export function AgentFloatingPanel({
                     );
                   })()}
                   {message.role === 'assistant' && message.thinking ? (
-                    <ThinkingFold text={message.thinking}>
+                    <ThinkingFold text={message.thinking} isStreaming={isActiveStreamingMessage} previewText={isActiveStreamingMessage ? extractThinkingPreview(message.thinking) : undefined}>
                       <AssistantMarkdown text={replaceNodeTokens(message.thinking, renderNodes)} />
                     </ThinkingFold>
                   ) : null}
                   {message.role === 'user' ? (
                     <p>{message.content ? <UserMessageBody content={message.content} skillLabel={message.skillLabel} onLocateNode={locateNodeOnCanvas} snapshot={renderSnapshot} /> : null}</p>
-                  ) : message.content ? (
-                    <AssistantMarkdown text={replaceNodeTokens(message.content, renderNodes)} />
                   ) : (
-                    <AssistantMarkdown text={streaming && !message.asks?.length ? '正在构思…' : ''} />
+                    <>
+                      {message.content ? (
+                        <AssistantMarkdown text={replaceNodeTokens(message.content, renderNodes)} />
+                      ) : null}
+                      {isActiveStreamingMessage && !message.asks?.length && (!message.content || Boolean(runningTool)) ? (
+                        <motion.div
+                          className="canvas-agent-live-status"
+                          initial={{ opacity: 0, y: 2 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          transition={{ duration: 0.16 }}
+                          role="status"
+                          aria-live="polite"
+                        >
+                          <span className="canvas-agent-live-status-dot" aria-hidden="true" />
+                          <span className="canvas-agent-live-status-text">{liveStatusText}</span>
+                        </motion.div>
+                      ) : null}
+                    </>
                   )}
                   {message.asks?.length ? (() => {
                     const cards = message.asks || [];
@@ -4270,7 +4323,9 @@ export function AgentFloatingPanel({
                     </div>
                   ) : null}
                 </article>
-              ))}
+                  );
+                });
+              })()}
               {(() => {
                 // 只有「还在进行/待处理」的提案展开成卡；已应用/已过期收进一条操作记录，
                 // 同一批节点的重复待批运行只保留最新一张。

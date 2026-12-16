@@ -8,11 +8,20 @@ export type ToolCall = {
   function: { name: string; arguments: string };
 };
 
+export type ToolCallDelta = {
+  index: number;
+  id?: string;
+  name?: string;
+  argumentsDelta?: string;
+  argumentsAccumulated: string;
+};
+
 export async function readLlmResponseBody(
   response: Awaited<ReturnType<typeof postTextLlm>>,
   onChunk?: () => void,
   onTextDelta?: (text: string) => void,
   onThinkingDelta?: (text: string) => void,
+  onToolCallDelta?: (delta: ToolCallDelta) => void,
 ): Promise<{ raw: string; data: Record<string, unknown> }> {
   const contentType = String(response.headers.get('content-type') || '');
   if (!response.ok || !contentType.includes('text/event-stream') || !response.body) {
@@ -67,11 +76,21 @@ export async function readLlmResponseBody(
       const index = Number(rawCall.index ?? 0);
       const current = toolCalls.get(index) || { function: { arguments: '' } };
       const fn = (rawCall.function || {}) as Record<string, unknown>;
-      if (typeof rawCall.id === 'string') current.id = rawCall.id;
-      if (typeof rawCall.type === 'string') current.type = rawCall.type;
+      if (typeof rawCall.id === 'string' && rawCall.id) current.id = rawCall.id;
+      if (typeof rawCall.type === 'string' && rawCall.type) current.type = rawCall.type;
       if (typeof fn.name === 'string' && fn.name) current.function.name = fn.name;
-      if (typeof fn.arguments === 'string') current.function.arguments += fn.arguments;
+      const argsDelta = typeof fn.arguments === 'string' ? fn.arguments : '';
+      if (argsDelta) current.function.arguments += argsDelta;
       toolCalls.set(index, current);
+      if ((current.function.name || argsDelta) && onToolCallDelta) {
+        onToolCallDelta({
+          index,
+          ...(current.id ? { id: current.id } : {}),
+          ...(current.function.name ? { name: current.function.name } : {}),
+          ...(argsDelta ? { argumentsDelta: argsDelta } : {}),
+          argumentsAccumulated: current.function.arguments,
+        });
+      }
     }
   };
   try {
@@ -422,6 +441,7 @@ async function callModelViaResponses(
   onUsage?: (model: string, usage: Record<string, unknown>) => void,
   onTextDelta?: (text: string) => void,
   onThinkingDelta?: (text: string) => void,
+  onToolCallDelta?: (delta: ToolCallDelta) => void,
 ): Promise<Record<string, unknown>> {
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
@@ -467,7 +487,7 @@ async function callModelViaResponses(
           continue;
         }
         if (!emittedText && [502, 503, 504].includes(response.status) && hasFallback) {
-          return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta);
+          return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta);
         }
         throw lastError;
       }
@@ -477,6 +497,7 @@ async function callModelViaResponses(
           onChunk: resetIdle,
           onTextDelta: attemptOnTextDelta,
           onThinkingDelta: attemptOnThinkingDelta,
+          onToolCallDelta,
         });
         if (parsedSse.data.usage) onUsage?.(model, parsedSse.data.usage as Record<string, unknown>);
         return parsedSse.data;
@@ -515,7 +536,7 @@ async function callModelViaResponses(
           throw new Error('模型请求超时（已接收部分输出，已停止重试以避免正文重复）。');
         }
         if (hasFallback) {
-          return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta);
+          return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta);
         }
         if (attempt < 2) {
           await abortableSleep(attempt === 0 ? 800 : 1800, signal);
@@ -548,7 +569,7 @@ async function callModelViaResponses(
         continue;
       }
       if (failover !== 'none') {
-        return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta);
+        return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta);
       }
       throw new Error(`GPT-6.1 responses 请求失败：${formatFetchErrorDetail(error)}`);
     } finally {
@@ -589,6 +610,7 @@ export async function callModel(
   includeThinking = true,
   onTextDelta?: (text: string) => void,
   onThinkingDelta?: (text: string) => void,
+  onToolCallDelta?: (delta: ToolCallDelta) => void,
 ): Promise<Record<string, unknown>> {
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
@@ -604,6 +626,7 @@ export async function callModel(
       onUsage,
       onTextDelta,
       onThinkingDelta,
+      onToolCallDelta,
     );
   }
   const outboundMessages = isAnthropicTextModel(routedModel)
@@ -687,7 +710,7 @@ export async function callModel(
     resetIdle();
     try {
       response = await postTextLlm(routedModel, apiBase, apiKey, body, { signal: attemptCtrl.signal });
-      const parsedResponse = await readLlmResponseBody(response, resetIdle, attemptOnTextDelta, attemptOnThinkingDelta);
+      const parsedResponse = await readLlmResponseBody(response, resetIdle, attemptOnTextDelta, attemptOnThinkingDelta, onToolCallDelta);
       raw = parsedResponse.raw;
       data = parsedResponse.data;
     } catch (error) {
@@ -707,7 +730,7 @@ export async function callModel(
           throw new Error('模型请求超时（已接收部分输出，已停止重试以避免正文重复）。');
         }
         if (hasFallback) {
-          return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta);
+          return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta);
         }
         if (attempt < 1 && ['storyboard_runs', 'compose'].includes(String(stage || ''))) {
           delete (body as Record<string, unknown>).tools;
@@ -752,7 +775,7 @@ export async function callModel(
         continue;
       }
       if (failover !== 'none') {
-        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta);
+        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta);
       }
       throw new Error(formatFetchErrorDetail(error));
     } finally {
@@ -771,11 +794,11 @@ export async function callModel(
       || /temporarily unavailable|overloaded|rate limit/i.test(raw)
     );
     if (!emittedText && !response.ok && fallbackModel && model !== fallbackModel && [502, 503, 504].includes(response.status)) {
-      return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta);
+      return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta);
     }
     if (refused) {
       if (!emittedText && fallbackModel && model !== fallbackModel) {
-        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta);
+        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta);
       }
       throw new Error('模型拒绝生成，请调整描述后重试。');
     }
