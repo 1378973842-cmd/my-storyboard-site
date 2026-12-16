@@ -33,6 +33,19 @@ export function extractThinkingPreview(thinkingText: string, maxChars = 42): str
   return '';
 }
 
+export function SparkleGlyph({ small = false }: { small?: boolean }) {
+  return (
+    <span className={small ? 'canvas-agent-sparkle is-sm' : 'canvas-agent-sparkle'} aria-hidden="true">
+      <svg viewBox="0 0 16 16" width="100%" height="100%" aria-hidden="true">
+        <path
+          d="M8 1.2C8.55 4.85 11.15 7.45 14.8 8C11.15 8.55 8.55 11.15 8 14.8C7.45 11.15 4.85 8.55 1.2 8C4.85 7.45 7.45 4.85 8 1.2Z"
+          fill="currentColor"
+        />
+      </svg>
+    </span>
+  );
+}
+
 export type ActivityStep = {
   id: string;
   name?: string;
@@ -98,7 +111,7 @@ export function ThinkingFold({
       <summary>
         {isStreaming ? (
           <>
-            <span className="canvas-agent-shimmer-ring" aria-hidden="true" />
+            <SparkleGlyph />
             <span className="canvas-agent-thinking-title canvas-agent-shimmer-text">
               {summary.runningStep ? summary.runningStep.label : '正在思考'}
             </span>
@@ -114,7 +127,7 @@ export function ThinkingFold({
             <li key={step.id} className={`canvas-agent-activity-item is-${step.state}`}>
               <span className="canvas-agent-activity-mark" aria-hidden="true">
                 {step.state === 'running' ? (
-                  <span className="canvas-agent-shimmer-ring is-sm" />
+                  <SparkleGlyph small />
                 ) : step.state === 'failed' ? '×' : '✓'}
               </span>
               <span className="canvas-agent-activity-label">{step.label}</span>

@@ -3617,7 +3617,7 @@ details.canvas-agent-turn-label[open] > summary::after {
   color: #44403c;
 }
 
-/* —— Batch P2 / P2.1: 实时思考摘要、流光 Shimmer 与简约进度轨迹 —— */
+/* —— Batch P2 / P2.1 / P2.2: 实时思考摘要、流光 Shimmer、四角星芒呼吸与简约进度轨迹 —— */
 @keyframes canvas-agent-shimmer {
   0% {
     background-position: 120% 50%;
@@ -3627,9 +3627,14 @@ details.canvas-agent-turn-label[open] > summary::after {
   }
 }
 
-@keyframes canvas-agent-spin {
-  to {
-    transform: rotate(360deg);
+@keyframes canvas-agent-sparkle-breathe {
+  0%, 100% {
+    transform: scale(0.92);
+    opacity: 0.62;
+  }
+  50% {
+    transform: scale(1.04);
+    opacity: 1;
   }
 }
 
@@ -3637,20 +3642,27 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
   display: none;
 }
 
-.canvas-agent-shimmer-ring {
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
+.canvas-agent-sparkle {
+  width: 13px;
+  height: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
-  border: 1.5px solid rgba(229, 226, 225, 0.18);
-  border-top-color: rgba(255, 184, 102, 0.88);
-  animation: canvas-agent-spin 1.1s linear infinite;
+  color: var(--strong, #ffb866);
+  filter: drop-shadow(0 0 4px rgba(255, 184, 102, 0.28));
+  animation: canvas-agent-sparkle-breathe 2.4s ease-in-out infinite;
 }
 
-.canvas-agent-shimmer-ring.is-sm {
+.canvas-agent-sparkle > svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.canvas-agent-sparkle.is-sm {
   width: 10px;
   height: 10px;
-  border-width: 1.25px;
 }
 
 .canvas-agent-shimmer-text {
@@ -3814,12 +3826,14 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .canvas-agent-shimmer-ring,
-  .canvas-agent-shimmer-text {
+  .canvas-agent-sparkle {
     animation: none;
+    opacity: 0.9;
+    transform: none;
   }
 
   .canvas-agent-shimmer-text {
+    animation: none;
     background-image: none;
     color: #e5e2e1;
     -webkit-text-fill-color: currentColor;
@@ -3845,9 +3859,9 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
   color: #292524;
 }
 
-.infinite-canvas-root:not(.theme-dark) .canvas-agent-shimmer-ring {
-  border-color: rgba(28, 25, 23, 0.14);
-  border-top-color: #b77100;
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-sparkle {
+  color: #b77100;
+  filter: none;
 }
 
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-shimmer-text {

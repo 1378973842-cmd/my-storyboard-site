@@ -97,7 +97,7 @@ import { mediaRunState, mergeEffectedNodes } from '../core/effectLedger';
 import { latestActiveConversationError, nodeAlreadyRunForApproval, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
-import { EffectLabels, extractThinkingPreview, summarizeActivitySteps, ThinkingFold } from './TurnLabels';
+import { EffectLabels, extractThinkingPreview, SparkleGlyph, summarizeActivitySteps, ThinkingFold } from './TurnLabels';
 import { TurnTimeline } from './TurnTimeline';
 import { ProposalPreviewCard } from './ProposalPreviewCard';
 import { AssistantMarkdown } from './assistantMarkdown';
@@ -4243,7 +4243,7 @@ export function AgentFloatingPanel({
                           aria-live="polite"
                         >
                           <div className="canvas-agent-live-status-row">
-                            <span className="canvas-agent-shimmer-ring" aria-hidden="true" />
+                            <SparkleGlyph />
                             <AnimatePresence mode="wait" initial={false}>
                               <motion.span
                                 key={liveStatusText}
@@ -4263,7 +4263,7 @@ export function AgentFloatingPanel({
                                 <li key={step.id} className={`canvas-agent-live-trail-item is-${step.state}`}>
                                   <span className="canvas-agent-live-trail-mark" aria-hidden="true">
                                     {step.state === 'running' ? (
-                                      <span className="canvas-agent-shimmer-ring is-sm" />
+                                      <SparkleGlyph small />
                                     ) : step.state === 'failed' ? '×' : '✓'}
                                   </span>
                                   <span className="canvas-agent-live-trail-label">{step.label}</span>
