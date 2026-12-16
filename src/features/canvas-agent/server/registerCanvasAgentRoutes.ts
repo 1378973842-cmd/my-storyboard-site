@@ -58,7 +58,7 @@ import {
   buildStaticSystemPrefix,
 } from './turnContextBuilder.js';
 import { buildCleanAnchorPrompts, formatDirectorOverviewMarkdown } from './legacyStageCompat.js';
-import { actionsForTool, compressedVisionUrls, extractStreamingToolLabel, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent, streamText, toolLogLabel, userContentWithImages } from './routeHelpers.js';
+import { actionsForTool, compressedVisionUrls, extractStreamingToolLabel, formatCompletedToolLabel, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent, SILENT_RETRY_SAFE_TOOLS, streamText, toolLogLabel, userContentWithImages } from './routeHelpers.js';
 import { splitPromptSections, type PromptIndex } from '../core/promptIndex.js';
 import { extractReasoningText } from '../core/reasoning.js';
 
@@ -2541,36 +2541,25 @@ export function registerCanvasAgentRoutes(
           onToolLog: (call, outcome) => {
             const toolName = call.function.name;
             const toolArgs = safeArgs(call as unknown as ToolCall);
-            const label = toolName === 'load_skill'
-              ? `加载技能：${String(toolArgs.name || '')}`
-              : toolName === 'read_skill_file'
-                ? `读知识文件：${String(toolArgs.relative_path || toolArgs.file || '')}`
-                : toolName === 'write_task_artifact'
-                  ? `文件账本：已写入 ${String(toolArgs.kind || '')}.md`
-                  : toolName === 'confirm_character_anchor'
-                    ? `锚点确认：${String(toolArgs.role || 'protagonist')}`
-                    : toolName === 'complete_task_step'
-                      ? `任务推进：完成步骤（${String(toolArgs.step || '')}）`
-                      : toolName === 'set_next_action'
-                        ? '下一步计划'
-                        : toolName === 'create_canvas_nodes'
-                      ? '已直接落盘节点'
-                      : toolName === 'connect_workflow_edges'
-                        ? '已直接落盘连线'
-                        : toolName === 'update_node_config'
-                          ? '已直接更新节点配置'
-                          : toolName === 'import_library_asset_node'
-                            ? '素材库落节点'
-                            : toolName === 'extract_video_frames'
-                              ? '已抽取视频帧'
-                              : toolName === 'composite_video'
-                                ? '已合成视频'
-                                : `画布感知：${toolName}`;
+            const logId = call.id || `live-tool-${toolName}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            const isError = outcome.content.includes('"status":"error"');
+            if (isError && SILENT_RETRY_SAFE_TOOLS.has(toolName)) {
+              sendEvent(res, {
+                type: 'tool',
+                log: {
+                  id: logId,
+                  name: toolName,
+                  label: '',
+                  state: 'dismissed' as const,
+                },
+              });
+              return;
+            }
             const log = {
-              id: call.id || `live-tool-${toolName}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              id: logId,
               name: toolName,
-              label,
-              state: outcome.content.includes('"status":"error"') ? 'failed' as const : 'done' as const,
+              label: formatCompletedToolLabel(toolName, toolArgs),
+              state: isError ? 'failed' as const : 'done' as const,
             };
             persistedToolLogs.push(log);
             sendEvent(res, { type: 'tool', log });

@@ -50,7 +50,7 @@ export type ActivityStep = {
   id: string;
   name?: string;
   label: string;
-  state: 'running' | 'queued' | 'done' | 'failed';
+  state: 'running' | 'queued' | 'done' | 'failed' | 'dismissed';
 };
 
 export function summarizeActivitySteps(logs?: ActivityStep[]): {
@@ -58,22 +58,21 @@ export function summarizeActivitySteps(logs?: ActivityStep[]): {
   doneCount: number;
   runningStep: ActivityStep | null;
 } {
-  const steps: ActivityStep[] = [];
-  const indexById = new Map<string, number>();
+  const stepById = new Map<string, ActivityStep>();
+  let fallbackIndex = 0;
   for (const item of logs || []) {
     if (!item || typeof item !== 'object') continue;
+    const id = String(item.id || `step-${fallbackIndex}`);
+    fallbackIndex += 1;
+    if (item.state === 'dismissed') {
+      stepById.delete(id);
+      continue;
+    }
     const label = String(item.label || '').trim();
     if (!label) continue;
-    const id = String(item.id || `${steps.length}`);
-    const normalized: ActivityStep = { ...item, id, label };
-    const existingIdx = indexById.get(id);
-    if (existingIdx !== undefined) {
-      steps[existingIdx] = normalized;
-    } else {
-      indexById.set(id, steps.length);
-      steps.push(normalized);
-    }
+    stepById.set(id, { ...item, id, label });
   }
+  const steps = Array.from(stepById.values());
   let doneCount = 0;
   let runningStep: ActivityStep | null = null;
   for (const step of steps) {

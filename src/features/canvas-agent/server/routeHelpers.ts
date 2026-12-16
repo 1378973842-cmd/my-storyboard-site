@@ -75,7 +75,123 @@ export function toolLogLabel(name: string): string {
   if (name === 'trigger_skill_execution') return '运行节点';
   if (name === 'create_canvas_nodes') return '新增节点';
   if (name === 'connect_workflow_edges') return '连接节点';
-  return name.replace(/_/g, ' ');
+  return '执行画布操作';
+}
+
+/** 无扣费、无画布写副作用的纯只读试探工具；偶发参数/路径自愈失败时不向用户展示红叉，改为静默消除进行中状态 */
+export const SILENT_RETRY_SAFE_TOOLS = new Set<string>([
+  'read_skill_file',
+  'read_task_artifact',
+  'list_task_artifacts',
+  'get_node_details',
+  'search_canvas_nodes',
+  'list_canvas_nodes',
+  'recall_memory',
+  'search_asset',
+]);
+
+const COMPLETED_SKILL_CN_LABELS: Record<string, string> = {
+  'ai-short-drama-production': 'AI 短剧制片',
+  'canvas-video-piece': '剧情动画',
+  'canvas-opening-animation': '开场动画',
+  'canvas-combat-fx': '特效打斗',
+  'basic-video-production': '通用视频制片',
+  'seedance-group-character-reveal': '群像角色集结动画',
+  'sd25-pe-shot-director': 'Seedance 提示词导演',
+  'mx-shell-prompt': '分镜提示词导演',
+};
+
+const COMPLETED_ARTIFACT_KIND_CN: Record<string, string> = {
+  draft: '定稿',
+  index: '总账',
+  anchors: '锚点表',
+  storyboard: '分镜表',
+  refs: '参考索引',
+};
+
+const COMPLETED_TASK_STEP_CN: Record<string, string> = {
+  draft: '定稿',
+  anchors: '锚点设定',
+  storyboard: '分镜脚本',
+  review: '质检验收',
+  anchor_runs: '锚点批运行',
+  storyboard_runs: '分镜批运行',
+  compose: '合成交付',
+  deliver: '成片交付',
+  models: '模型选型',
+  prompt: '提示词定稿',
+};
+
+const COMPLETED_TOOL_STATIC_LABELS: Record<string, string> = {
+  read_skill_file: '查阅技能参考手册',
+  list_task_artifacts: '查看工作区账本目录',
+  list_workspace_files: '查看工作区账本目录',
+  get_node_details: '查看画布节点详情',
+  search_canvas_nodes: '检索画布节点',
+  list_canvas_nodes: '检索画布节点',
+  inspect_canvas: '检索画布节点',
+  get_canvas_snapshot: '检索画布节点',
+  view_image: '放大检视画面细节',
+  view_video: '检视视频成片',
+  frame_grid: '检视视频成片',
+  analyze_audio: '核验音频与人声',
+  search_asset: '检索素材库',
+  search_library_assets: '检索素材库',
+  save_asset: '保存至素材库',
+  save_library_asset: '保存至素材库',
+  import_library_asset_node: '从素材库导入画布节点',
+  recall_memory: '回顾项目记忆',
+  remember_project_fact: '记录项目设定',
+  start_production_task: '启动制片任务',
+  set_next_action: '更新下一步计划',
+  confirm_character_anchor: '确认角色锚点',
+  create_canvas_nodes: '已直接落盘节点',
+  connect_workflow_edges: '已直接落盘连线',
+  update_node_config: '已直接更新节点配置',
+  extract_video_frames: '已抽取视频帧',
+  composite_video: '已合成视频',
+  edit_video: '已剪辑视频',
+  edit_video_v4: '已剪辑视频',
+  edit_audio: '已处理音频',
+  ask_user: '向你确认决策',
+  ask_user_choice: '向你确认决策',
+  trigger_skill_execution: '提交节点运行审批',
+  arrange_canvas_layout: '已整理画布排布',
+  grounded_search: '已完成联网检索',
+};
+
+/**
+ * 统一格式化工具完成态/失败态展示文案：全中文化、绝不暴露底层英文 toolName，
+ * 同时保留 AgentFloatingPanel.tsx (/已写入\s+[a-z]+\.md/) 与收口摘要正则所需关键字。
+ */
+export function formatCompletedToolLabel(
+  toolName: string,
+  toolArgs?: Record<string, unknown>,
+): string {
+  const name = String(toolName || '').trim();
+  const args = toolArgs || {};
+  if (name === 'load_skill') {
+    const skillId = String(args.name || '').trim();
+    const skillCn = COMPLETED_SKILL_CN_LABELS[skillId];
+    return skillCn ? `已加载技能（${skillCn}）` : '已加载创作技能';
+  }
+  if (name === 'write_task_artifact') {
+    const rawKind = normalizeArtifactKind(args.kind).toLowerCase();
+    return rawKind && COMPLETED_ARTIFACT_KIND_CN[rawKind]
+      ? `工作区账本：已写入 ${rawKind}.md`
+      : '工作区账本：已更新';
+  }
+  if (name === 'read_task_artifact') {
+    const rawKind = normalizeArtifactKind(args.kind).toLowerCase();
+    const kindCn = COMPLETED_ARTIFACT_KIND_CN[rawKind];
+    return kindCn ? `读取工作区账本（${kindCn}）` : '读取工作区账本';
+  }
+  if (name === 'complete_task_step') {
+    const rawStep = normalizeTaskStep(args.step).toLowerCase();
+    const stepCn = COMPLETED_TASK_STEP_CN[rawStep];
+    return stepCn ? `完成步骤（${stepCn}）` : '完成阶段步骤';
+  }
+  return COMPLETED_TOOL_STATIC_LABELS[name] || '读取画布与项目上下文';
 }
 
 function unescapeJsonStringFragment(raw: string): string {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { transformSync as esbuildTransformSync } from 'esbuild';
 import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -84,7 +85,7 @@ import {
   buildCompactSummaryReminder,
   buildStaticSystemPrefix,
 } from './server/turnContextBuilder';
-import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview } from './server/routeHelpers';
+import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, runLiveReactEngine } from './server/liveReactEngine';
 import { prioritizeVisionNodeIds, registerCanvasAgentRoutes } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
@@ -10859,6 +10860,96 @@ function runBatchP23Regression(): void {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
+/** 批次 P2.4 回归：折叠胶囊去英文工具名 + 无副作用只读自愈红点治理 */
+function runBatchP24Regression(): void {
+  const asciiToolPattern = /[a-z]+_[a-z_]+/i;
+  const readArtifactDraft = formatCompletedToolLabel('read_task_artifact', { kind: 'draft' });
+  assert.equal(readArtifactDraft, '读取工作区账本（定稿）');
+  assert.doesNotMatch(readArtifactDraft, asciiToolPattern);
+
+  const readSkill = formatCompletedToolLabel('read_skill_file', { relative_path: 'prompts/short_drama_decomposer.md' });
+  assert.equal(readSkill, '查阅技能参考手册');
+  assert.doesNotMatch(readSkill, asciiToolPattern);
+
+  const getDetails = formatCompletedToolLabel('get_node_details', { nodeIds: ['gen_1'] });
+  assert.equal(getDetails, '查看画布节点详情');
+  assert.doesNotMatch(getDetails, asciiToolPattern);
+
+  const viewImg = formatCompletedToolLabel('view_image', { nodeIds: ['img_1'] });
+  assert.equal(viewImg, '放大检视画面细节');
+  assert.doesNotMatch(viewImg, asciiToolPattern);
+
+  const stepDone = formatCompletedToolLabel('complete_task_step', { step: 'anchors' });
+  assert.equal(stepDone, '完成步骤（锚点设定）');
+  assert.ok(stepDone.includes('完成步骤'));
+  assert.doesNotMatch(stepDone, asciiToolPattern);
+
+  const writeIndex = formatCompletedToolLabel('write_task_artifact', { kind: 'index' });
+  assert.equal(writeIndex, '工作区账本：已写入 index.md');
+  assert.match(writeIndex, /已写入\s+[a-z]+\.md/);
+
+  const loadKnownSkill = formatCompletedToolLabel('load_skill', { name: 'ai-short-drama-production' });
+  assert.equal(loadKnownSkill, '已加载技能（AI 短剧制片）');
+  assert.ok(loadKnownSkill.includes('已加载'));
+
+  assert.equal(formatCompletedToolLabel('create_canvas_nodes'), '已直接落盘节点');
+  assert.equal(formatCompletedToolLabel('connect_workflow_edges'), '已直接落盘连线');
+  assert.equal(formatCompletedToolLabel('update_node_config'), '已直接更新节点配置');
+
+  const unknownCompleted = formatCompletedToolLabel('some_unknown_future_tool', {});
+  assert.equal(unknownCompleted, '读取画布与项目上下文');
+  assert.doesNotMatch(unknownCompleted, asciiToolPattern);
+
+  assert.equal(toolLogLabel('some_unknown_future_tool'), '执行画布操作');
+  assert.doesNotMatch(toolLogLabel('some_unknown_future_tool'), asciiToolPattern);
+
+  assert.equal(SILENT_RETRY_SAFE_TOOLS.has('read_skill_file'), true);
+  assert.equal(SILENT_RETRY_SAFE_TOOLS.has('create_canvas_nodes'), false);
+
+  // 直接编译执行 TurnLabels.tsx 内的真实 summarizeActivitySteps 函数（避免拉入浏览器 canvasEngine）
+  const turnLabelsSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/TurnLabels.tsx'), 'utf8');
+  const startIdx = turnLabelsSrc.indexOf('export function summarizeActivitySteps');
+  const endIdx = turnLabelsSrc.indexOf('\nexport function ThinkingFold');
+  assert.ok(startIdx >= 0 && endIdx > startIdx, 'TurnLabels.tsx 必须导出 summarizeActivitySteps');
+  const fnTs = turnLabelsSrc.slice(startIdx, endIdx);
+  const compiled = esbuildTransformSync(fnTs, { loader: 'ts', format: 'cjs' }).code;
+  type SummarizeFn = (logs: Array<{ id: string; name?: string; label: string; state: string }>) => {
+    steps: Array<{ id: string; label: string; state: string }>;
+    doneCount: number;
+    runningStep: { id: string } | null;
+  };
+  const mod: { exports: { summarizeActivitySteps?: SummarizeFn } } = { exports: {} };
+  new Function('module', 'exports', compiled)(mod, mod.exports);
+  const summarize = mod.exports.summarizeActivitySteps!;
+  assert.equal(typeof summarize, 'function');
+
+  // 1) running -> dismissed 同 id 干净消除
+  const dismissedOnly = summarize([
+    { id: 't-read-1', name: 'read_skill_file', label: '正在加载创作规范…', state: 'running' },
+    { id: 't-read-1', name: 'read_skill_file', label: '', state: 'dismissed' },
+  ]);
+  assert.equal(dismissedOnly.steps.length, 0);
+  assert.equal(dismissedOnly.doneCount, 0);
+  assert.equal(dismissedOnly.runningStep, null);
+
+  // 2) 中间只读自愈被 dismissed 时保持其余顺序，真实写工具 failed 依然保留可见
+  const mixedResult = summarize([
+    { id: 'step-1', name: 'load_skill', label: '已加载技能（AI 短剧制片）', state: 'done' },
+    { id: 'step-2', name: 'read_skill_file', label: '正在加载创作规范…', state: 'running' },
+    { id: 'step-2', name: 'read_skill_file', label: '', state: 'dismissed' },
+    { id: 'step-3', name: 'create_canvas_nodes', label: '已直接落盘节点', state: 'failed' },
+  ]);
+  assert.deepEqual(mixedResult.steps.map((s) => `${s.id}:${s.state}`), ['step-1:done', 'step-3:failed']);
+  assert.equal(mixedResult.doneCount, 1);
+
+  const routesSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/registerCanvasAgentRoutes.ts'), 'utf8');
+  assert.match(routesSrc, /formatCompletedToolLabel\(/);
+  assert.match(routesSrc, /SILENT_RETRY_SAFE_TOOLS\.has\(/);
+  assert.match(routesSrc, /state:\s*'dismissed'/);
+  assert.equal(agentPlaybooks.length, 8);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -10881,5 +10972,6 @@ await runBatchP1Regression();
 await runBatchP2Regression();
 runShortDramaSkillRegression();
 runBatchP23Regression();
+runBatchP24Regression();
 
 console.log('canvas-agent self-check: ok');

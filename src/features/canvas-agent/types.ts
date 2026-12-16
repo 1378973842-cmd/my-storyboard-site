@@ -192,7 +192,7 @@ export type AgentToolLog = {
   id: string;
   name: string;
   label: string;
-  state: 'running' | 'queued' | 'done' | 'failed';
+  state: 'running' | 'queued' | 'done' | 'failed' | 'dismissed';
 };
 
 export type AgentConversation = {
