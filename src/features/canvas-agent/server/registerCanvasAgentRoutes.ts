@@ -4596,27 +4596,42 @@ export function registerCanvasAgentRoutes(
             ? baseText
             : `${baseText}\n\n${approvalTail}`;
         } else if (calls.length && bodyLead.trim().length < 80) {
-          const assistantMessage = {
-            role: 'assistant',
-            content: safeFirstText || null,
-            tool_calls: calls,
+          const existingToolResultIds = new Set(
+            messages
+              .filter((item) => String((item as { role?: unknown }).role || '') === 'tool')
+              .map((item) => String((item as { tool_call_id?: unknown }).tool_call_id || '').trim())
+              .filter(Boolean),
+          );
+          const pendingCalls = calls.filter((call) => {
+            const callId = String(call.id || '').trim();
+            return !callId || !existingToolResultIds.has(callId);
+          });
+          const closingPromptMessage = {
+            role: 'user',
+            content: '请直接用中文向用户汇报你刚才的检查结论、已执行的画布修改与待审批事项（如有图片自检发现的具体问题与替换原因请逐项写清）；不要再调用任何工具。',
           };
-          const toolResults = calls.map((call) => ({
-            role: 'tool',
-            tool_call_id: call.id,
-            content: JSON.stringify(toolResultContent(call.function.name, toolNames)),
-          }));
+          const followupMessages = pendingCalls.length
+            ? [
+              ...messages,
+              {
+                role: 'assistant',
+                content: safeFirstText || null,
+                tool_calls: pendingCalls,
+              },
+              ...pendingCalls.map((call) => ({
+                role: 'tool',
+                tool_call_id: call.id,
+                content: JSON.stringify(toolResultContent(call.function.name, toolNames)),
+              })),
+              closingPromptMessage,
+            ]
+            : [
+              ...messages,
+              closingPromptMessage,
+            ];
           const followup = await callTurnModel(
             model,
-            [
-              ...messages,
-              assistantMessage,
-              ...toolResults,
-              {
-                role: 'user',
-                content: '请直接用中文向用户汇报你刚才的检查结论、已执行的画布修改与待审批事项（如有图片自检发现的具体问题与替换原因请逐项写清）；不要再调用任何工具。',
-              },
-            ],
+            followupMessages,
             false,
             controller.signal,
           );

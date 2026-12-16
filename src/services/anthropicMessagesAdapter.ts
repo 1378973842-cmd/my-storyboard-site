@@ -67,6 +67,8 @@ function contentBlocks(content: unknown): AnyRecord[] {
 
 function convertMessages(messages: AnyRecord[]): AnyRecord[] {
   const out: AnyRecord[] = [];
+  const seenToolUseIds = new Set<string>();
+  const seenToolResultIds = new Set<string>();
   const push = (role: 'user' | 'assistant', content: AnyRecord[]) => {
     if (!content.length) return;
     const last = out[out.length - 1] as { role?: string; content?: AnyRecord[] } | undefined;
@@ -77,9 +79,14 @@ function convertMessages(messages: AnyRecord[]): AnyRecord[] {
     const role = String(message.role || '');
     if (role === 'system') continue;
     if (role === 'tool') {
+      const toolUseId = String(message.tool_call_id || '').trim();
+      if (toolUseId) {
+        if (seenToolResultIds.has(toolUseId)) continue;
+        seenToolResultIds.add(toolUseId);
+      }
       push('user', [{
         type: 'tool_result',
-        tool_use_id: String(message.tool_call_id || ''),
+        tool_use_id: toolUseId || String(message.tool_call_id || ''),
         content: String(message.content || ''),
       }]);
       continue;
@@ -92,16 +99,19 @@ function convertMessages(messages: AnyRecord[]): AnyRecord[] {
       const calls = Array.isArray(message.tool_calls) ? message.tool_calls as AnyRecord[] : [];
       for (const call of calls) {
         const fn = asRecord(call.function);
+        const callId = String(call.id || '').trim() || `toolu_${Math.random().toString(36).slice(2, 10)}`;
+        if (seenToolUseIds.has(callId)) continue;
+        seenToolUseIds.add(callId);
         let input: AnyRecord = {};
         try { input = asRecord(JSON.parse(String(fn.arguments || '{}'))); } catch { input = {}; }
         blocks.push({
           type: 'tool_use',
-          id: String(call.id || `toolu_${Math.random().toString(36).slice(2, 10)}`),
+          id: callId,
           name: String(fn.name || ''),
           input,
         });
       }
-      push('assistant', blocks);
+      if (blocks.length) push('assistant', blocks);
       continue;
     }
     const blocks = contentBlocks(message.content);

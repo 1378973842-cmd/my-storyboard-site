@@ -10802,13 +10802,58 @@ function runBatchP23Regression(): void {
   assert.equal(tailMsg?.content?.[1]?.type, 'text');
   assert.match(String(tailMsg?.content?.[1]?.text || ''), /不要再调用任何工具/);
 
-  // (c) llmClient 保缓存禁工具逻辑 & routes 收口轮汇报提示词校验
+  // (c) P2.3.1：混合工具轮重复 tool_use / tool_result 去重保护且严禁产生空 content: [] 消息
+  const dupToolReq = toAnthropicRequest({
+    model: 'claude-sonnet-5-5',
+    tools: sampleTools,
+    tool_choice: 'none',
+    messages: [
+      { role: 'system', content: '系统' },
+      { role: 'user', content: '自检并提交审批' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          { id: 'toolu_dup_1', type: 'function', function: { name: 'get_node_details', arguments: '{}' } },
+          { id: 'toolu_dup_2', type: 'function', function: { name: 'ask_user', arguments: '{}' } },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'toolu_dup_1', content: '{"ok":true}' },
+      { role: 'tool', tool_call_id: 'toolu_dup_2', content: '{"status":"pending_user_approval"}' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          { id: 'toolu_dup_1', type: 'function', function: { name: 'get_node_details', arguments: '{}' } },
+          { id: 'toolu_dup_2', type: 'function', function: { name: 'ask_user', arguments: '{}' } },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'toolu_dup_1', content: '{"ok":true}' },
+      { role: 'tool', tool_call_id: 'toolu_dup_2', content: '{"status":"pending_user_approval"}' },
+      { role: 'user', content: '请直接汇报检查结论，不要再调用任何工具。' },
+    ],
+  }, false);
+  const dupConverted = dupToolReq.messages as Array<{ role: string; content: Array<{ type: string; id?: string; tool_use_id?: string }> }>;
+  const seenUseIds: string[] = [];
+  const seenResultIds: string[] = [];
+  for (const msg of dupConverted) {
+    assert.ok(Array.isArray(msg.content) && msg.content.length > 0, '严禁产生 content 为空的 Anthropic 消息');
+    for (const block of msg.content) {
+      if (block.type === 'tool_use' && block.id) seenUseIds.push(block.id);
+      if (block.type === 'tool_result' && block.tool_use_id) seenResultIds.push(block.tool_use_id);
+    }
+  }
+  assert.deepEqual(seenUseIds, ['toolu_dup_1', 'toolu_dup_2']);
+  assert.deepEqual(seenResultIds, ['toolu_dup_1', 'toolu_dup_2']);
+
+  // (d) llmClient 保缓存禁工具逻辑 & routes 收口轮汇报提示词 + existingToolResultIds 去重保护校验
   const llmClientSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/llmClient.ts'), 'utf8');
   assert.match(llmClientSrc, /keepAnthropicToolsForNone/);
   assert.match(llmClientSrc, /tool_choice:\s*'none'/);
 
   const routesSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/registerCanvasAgentRoutes.ts'), 'utf8');
   assert.match(routesSrc, /请直接用中文向用户汇报你刚才的检查结论、已执行的画布修改与待审批事项/);
+  assert.match(routesSrc, /existingToolResultIds/);
 
   assert.equal(agentPlaybooks.length, 8);
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
