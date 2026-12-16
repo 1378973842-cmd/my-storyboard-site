@@ -39,7 +39,7 @@ import { completeTaskStep, ensureTask, listTaskArtifacts, readRefsArtifactStats,
 import { validateLibraryAssetId, validateLibraryAssetSource } from './core/assetImport';
 import { buildAutoWakeSuffix, evaluateAutoWake } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
-import { toAnthropicRequest } from '../../services/anthropicMessagesAdapter';
+import { countAnthropicCacheBreakpoints, toAnthropicRequest } from '../../services/anthropicMessagesAdapter';
 import { calculateMediaCost, isIntegratedMediaModel } from './core/mediaPricing';
 import { coerceReferenceImageModel } from './core/referencePrompt';
 import {
@@ -10420,6 +10420,134 @@ function runBatchM56Regression(): void {
   }
 }
 
+/** 批次 P1 回归：验证 create_canvas_nodes 自动补线回传、Anthropic 4 断点封顶、预压缩与免冗余审批收口 */
+async function runBatchP1Regression(): Promise<void> {
+  // 1) create_canvas_nodes 兼容 referenceNodeIds 并返回 autoConnectedEdges & autoConnectNote
+  const p1Nodes: Array<Record<string, unknown>> = [
+    { id: 'img_ref_1', type: 'image', title: '角色参考', url: '/uploads/canvas/c1.png' },
+    { id: 'img_ref_2', type: 'image', title: '光色参考', url: '/uploads/canvas/c2.png' },
+  ];
+  const p1Connections: Array<Record<string, unknown>> = [];
+  const p1Ctx = {
+    userId: 'p1_u',
+    canvasId: 'p1_c',
+    conversationId: 'p1_conv',
+    requestedPlaybookId: '',
+    effectivePlaybookId: '',
+    runtimePlaybooks: [],
+    turnIdMap: {},
+    visionInputs: [],
+    liveCreatedNodeIds: [],
+    visionRoot: process.cwd(),
+    taskSummary: '',
+    memoryItems: [],
+    gateFacts: {},
+    readCanvasNodes: () => p1Nodes,
+    readCanvasDoc: () => ({ nodes: p1Nodes, connections: p1Connections }),
+    patchCanvas: (ops: Array<{ op: string; node?: Record<string, unknown>; edges?: Array<Record<string, unknown>> }>) => {
+      for (const op of ops) {
+        if (op.op === 'upsert_node' && op.node) p1Nodes.push(op.node);
+        if (op.op === 'add_edges' && Array.isArray(op.edges)) p1Connections.push(...op.edges);
+      }
+      return { updated_at: Date.now(), nodes: p1Nodes, connections: p1Connections };
+    },
+    notifyCanvasMutation: () => {},
+    notifyArtifactsUpdated: () => {},
+    notifyAnchorsHistory: () => {},
+    appendEffectedNodes: () => {},
+    resolveCleanNodePosition: () => ({ x: 400, y: 200 }),
+    assertAnchorNodesOnCanvas: () => '',
+    persistFacts: () => {},
+    normalizeArtifactKind: (v: unknown) => String(v || ''),
+    normalizeTaskStep: (v: unknown) => String(v || ''),
+  } as never;
+
+  const createRes = JSON.parse((await executeLiveTool({
+    id: 'p1-create',
+    type: 'function',
+    function: {
+      name: 'create_canvas_nodes',
+      arguments: JSON.stringify({
+        nodes: [{
+          tempId: 'gen_p1_1',
+          nodeType: 'generator',
+          initialParams: {
+            title: '林小雨主画面',
+            prompt: '以 {{img_ref_1}} 为人物依据',
+            referenceNodeIds: ['img_ref_2'],
+          },
+        }],
+      }),
+    },
+  }, p1Ctx)).content);
+  assert.equal(createRes.ok, true);
+  const newGenId = createRes.createdNodes[0]?.id;
+  assert.ok(newGenId);
+  assert.equal(createRes.autoConnectedEdges?.length, 2, '应自动建出 prompt + referenceNodeIds 两条边');
+  assert.deepEqual(
+    createRes.autoConnectedEdges,
+    [
+      { from: 'img_ref_1', to: newGenId },
+      { from: 'img_ref_2', to: newGenId },
+    ],
+  );
+  assert.match(String(createRes.autoConnectNote || ''), /connect_workflow_edges/);
+
+  // 2) anthropicMessagesAdapter 用满 4 断点且严格 <= 4
+  const multiRoundReq = toAnthropicRequest({
+    model: 'claude-sonnet-5-5',
+    tools: [
+      { type: 'function', function: { name: 'get_node_details', description: 'read', parameters: { type: 'object', properties: {} } } },
+      { type: 'function', function: { name: 'create_canvas_nodes', description: 'create', parameters: { type: 'object', properties: {} } } },
+    ],
+    messages: [
+      { role: 'system', content: '静态系统前缀', cache_control: { type: 'ephemeral' } },
+      { role: 'system', content: '动态上下文' },
+      { role: 'user', content: '第一轮需求' },
+      { role: 'assistant', content: '第一轮回复' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'get_node_details', arguments: '{}' } }],
+      },
+      { role: 'tool', tool_call_id: 'tc_1', content: '{"ok":true}' },
+    ],
+  });
+  assert.equal(countAnthropicCacheBreakpoints(multiRoundReq), 4, 'system(1)+tools(1)+messages(2) 应恰好用满 4 个断点');
+  const reqMsgs = multiRoundReq.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+  const lastBlock = reqMsgs[reqMsgs.length - 1].content.at(-1);
+  assert.deepEqual(lastBlock?.cache_control, { type: 'ephemeral' }, '末尾 tool_result 消息应挂上缓存断点');
+  const thirdFromEndBlock = reqMsgs[reqMsgs.length - 3].content.at(-1);
+  assert.deepEqual(thirdFromEndBlock?.cache_control, { type: 'ephemeral' }, '倒数第 3 条稳定消息应挂上缓存断点');
+
+  const saturatedReq = toAnthropicRequest({
+    model: 'claude-sonnet-5-5',
+    tools: [{ type: 'function', function: { name: 't1', description: 'd1', parameters: { type: 'object', properties: {} } } }],
+    messages: [
+      { role: 'system', content: 'sys1', cache_control: { type: 'ephemeral' } },
+      { role: 'system', content: 'sys2', cache_control: { type: 'ephemeral' } },
+      { role: 'system', content: 'sys3', cache_control: { type: 'ephemeral' } },
+      { role: 'user', content: 'u1' },
+      { role: 'assistant', content: 'a1' },
+      { role: 'user', content: 'u2' },
+    ],
+  });
+  assert.equal(countAnthropicCacheBreakpoints(saturatedReq), 4, 'system(3)+tools(1) 已达 4 断点时不得额外再挂导致超限');
+
+  // 3) registerCanvasAgentRoutes 与 skillRegistry 静态断言 + 工具数不变量
+  const routeSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/registerCanvasAgentRoutes.ts'), 'utf8');
+  assert.match(routeSrc, /preCompactInFlight/);
+  assert.match(routeSrc, /scheduleBackgroundPreCompact/);
+  assert.match(routeSrc, /\[canvas-agent\] pre-compact/);
+  assert.match(routeSrc, /skipRedundantApprovalFollowup/);
+
+  const registrySrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/tools/skillRegistry.ts'), 'utf8');
+  assert.match(registrySrc, /autoConnectedEdges/);
+  assert.match(registrySrc, /no extra closing round/);
+  assert.equal(allCanvasAITools.length + runtimeInspectionTools.length + postProductionTools.length, 38);
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -10438,5 +10566,6 @@ runBatchM52Regression();
 await runBatchM54Regression();
 await runBatchM55Regression();
 runBatchM56Regression();
+await runBatchP1Regression();
 
 console.log('canvas-agent self-check: ok');

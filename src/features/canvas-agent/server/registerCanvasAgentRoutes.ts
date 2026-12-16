@@ -168,6 +168,59 @@ export function prioritizeVisionNodeIds(input: VisionPriorityInput): VisionPrior
 
 
 
+const preCompactInFlight = new Set<string>();
+
+type PreCompactHistoryTurn = { role: 'user' | 'assistant' | 'system'; content: string };
+
+/**
+ * 响应结束后的 fire-and-forget 异步预压缩：
+ * 提前把已滑出 compactKeep 窗口的前缀算好写入 agent_compact_cache，
+ * 使下一轮开局直接命中 mode='cache'，消除同步 LLM 压缩阻塞。
+ */
+function scheduleBackgroundPreCompact(params: {
+  db: InstanceType<typeof Database>;
+  userId: string;
+  conversationId: string;
+  model: string;
+  nextMappedHistory: PreCompactHistoryTurn[];
+  compactKeep: number;
+}): void {
+  const { db, userId, conversationId, model, nextMappedHistory, compactKeep } = params;
+  if (!db || !conversationId || !userId) return;
+  if (process.env.TEXT_LLM_PROVIDER === 'fake') return;
+  if (nextMappedHistory.length <= compactKeep) return;
+  if (preCompactInFlight.has(conversationId)) return;
+
+  preCompactInFlight.add(conversationId);
+  void (async () => {
+    try {
+      const latestCached = readConversationCompactCache(db, userId, conversationId);
+      const result = await compactHistoryWithLlm(nextMappedHistory, compactKeep, {
+        model,
+        cached: latestCached,
+        onPersistCache: (entry) => {
+          writeConversationCompactCache(db, userId, conversationId, entry);
+        },
+      });
+      if (result.olderCount > 0) {
+        console.log('[canvas-agent] pre-compact', {
+          conversationId,
+          mode: result.mode,
+          olderCount: result.olderCount,
+          keptCount: result.keptCount,
+          digestChars: result.digestChars,
+          durationMs: result.durationMs,
+          ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
+        });
+      }
+    } catch (error) {
+      console.warn('[canvas-agent] pre-compact skipped:', error instanceof Error ? error.message : String(error));
+    } finally {
+      preCompactInFlight.delete(conversationId);
+    }
+  })();
+}
+
 export function registerCanvasAgentRoutes(
   app: Express,
   gate?: RequestHandler,
@@ -4501,7 +4554,18 @@ export function registerCanvasAgentRoutes(
         persistedProposal = proposal;
 
         let explanation = interpreted ? interpreted.prose : safeFirstText;
-        if (calls.length && bodyLead.trim().length < 80) {
+        const isTriggerApprovalOnly = actionCalls.length > 0 && actionCalls.every((call) => call.function.name === 'trigger_skill_execution');
+        const priorTurnNarrative = liveStreamedText.trim() || (lastNonEmptyContent.trim().startsWith('{') ? '' : lastNonEmptyContent.trim());
+        const skipRedundantApprovalFollowup = isTriggerApprovalOnly && priorTurnNarrative.length >= 40;
+        if (skipRedundantApprovalFollowup) {
+          const approvalTail = `已提交运行审批卡${proposal.summary ? `（${proposal.summary}）` : ''}，请在下方审批卡点击「批准」后开始生成。`;
+          const baseText = bodyLead.trim()
+            ? (priorTurnNarrative.includes(bodyLead.trim()) ? priorTurnNarrative : `${priorTurnNarrative}\n\n${bodyLead.trim()}`)
+            : priorTurnNarrative;
+          explanation = baseText.includes('审批卡') && baseText.includes('批准')
+            ? baseText
+            : `${baseText}\n\n${approvalTail}`;
+        } else if (calls.length && bodyLead.trim().length < 80) {
           const assistantMessage = {
             role: 'assistant',
             content: safeFirstText || null,
@@ -4914,6 +4978,44 @@ export function registerCanvasAgentRoutes(
       }
       sendEvent(res, { type: 'done' });
       res.end();
+      if (!isSelfCheckRuntime && !controller.signal.aborted && db && conversation) {
+        let thisTurnUserEntry: PreCompactHistoryTurn | null = null;
+        if (!regenerate) {
+          if (askBatch.length) {
+            thisTurnUserEntry = { role: 'user', content: askBatch.map(formatAskAnswerForLlm).join('\n') };
+          } else if (askAnswer) {
+            thisTurnUserEntry = { role: 'user', content: formatAskAnswerForLlm(askAnswer) };
+          } else {
+            const rawTurnUser = String(message || (continueJobId ? '（继续）' : '')).slice(0, 6000);
+            if (rawTurnUser.startsWith('[[自动]]')) {
+              thisTurnUserEntry = {
+                role: 'system',
+                content: `[系统通知] 生成状态更新（不是用户发言，不代表用户提出修改）：${rawTurnUser.slice(6)}`,
+              };
+            } else if (rawTurnUser.trim()) {
+              thisTurnUserEntry = { role: 'user', content: rawTurnUser };
+            }
+          }
+        }
+        const assistantEntryContent = persistedText.slice(0, 6000);
+        const nextMappedHistory: PreCompactHistoryTurn[] = [
+          ...mappedHistory,
+          ...(thisTurnUserEntry ? [thisTurnUserEntry] : []),
+          ...(assistantEntryContent.trim() ? [{ role: 'assistant' as const, content: assistantEntryContent }] : []),
+        ];
+        const nextStage = String(readTaskState(conversation.id)?.current || '');
+        const nextCompactKeep = nextStage === 'storyboard_runs'
+          ? 6
+          : Math.max(4, Number(process.env.CANVAS_AGENT_COMPACT_THRESHOLD) || 16);
+        scheduleBackgroundPreCompact({
+          db,
+          userId: req.authUser?.id || '',
+          conversationId: conversation.id,
+          model,
+          nextMappedHistory,
+          compactKeep: nextCompactKeep,
+        });
+      }
     } catch (error) {
       if (db && conversation && !controller.signal.aborted) {
         appendCanvasAgentMessage(

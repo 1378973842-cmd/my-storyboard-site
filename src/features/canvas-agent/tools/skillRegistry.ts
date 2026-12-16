@@ -166,7 +166,7 @@ export const IMMUTABLE_NODE_MEDIA_FIELDS = Object.freeze([
   'endFrameImageNodeId',
 ] as const);
 
-const CREATE_NODES_LEAD = 'Propose one or more workflow nodes. Use stable tempId values so later tools can connect them. Video nodes sourced from dialogue must carry strict fidelity metadata; never invent measured speech duration. Node type selection: use "generator" for text-to-image, "video" for text-to-video, "prompt" for text content. "image" is a static display node for existing images — it cannot be executed. Do not propose execution for image nodes. For video nodes, put the complete final video prompt directly in initialParams.prompt; never use the literal __FROM_VIDEO_PROMPT_TAG__. Write initialParams.prompt / text / story in the user\'s conversation language (or the script\'s language) — for Chinese chats, use natural, vivid, cinematic/photographic Chinese instead of translating to English unless explicitly requested or rendering literal English on-screen text/logos, while preserving {原文} dialogue and {{node_key}} tokens.';
+const CREATE_NODES_LEAD = 'Propose one or more workflow nodes. Use stable tempId values. Reference edges from {{nodeId}} tokens in prompt and referenceImageNodeIds / referenceNodeIds are automatically created and confirmed in autoConnectedEdges, so do not make an extra connect_workflow_edges call for those reference links. Video nodes sourced from dialogue must carry strict fidelity metadata; never invent measured speech duration. Node type selection: use "generator" for text-to-image, "video" for text-to-video, "prompt" for text content. "image" is a static display node for existing images — it cannot be executed. Do not propose execution for image nodes. For video nodes, put the complete final video prompt directly in initialParams.prompt; never use the literal __FROM_VIDEO_PROMPT_TAG__. Write initialParams.prompt / text / story in the user\'s conversation language (or the script\'s language) — for Chinese chats, use natural, vivid, cinematic/photographic Chinese instead of translating to English unless explicitly requested or rendering literal English on-screen text/logos, while preserving {原文} dialogue and {{node_key}} tokens.';
 const CREATE_NODES_TAIL = '不填 model 时使用该 provider 的默认模型。同一批新建的节点如果不指定 model，会全部落到同一个默认值。可选值见上下文的 availableModels。';
 
 export function describeCreateCanvasNodes(keys: readonly string[]): string {
@@ -228,7 +228,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'connect_workflow_edges',
-      description: 'Propose directed workflow connections from source outputs to target inputs.',
+      description: 'Propose directed workflow connections for non-reference links only. Reference edges from {{nodeId}} in prompt or referenceImageNodeIds / referenceNodeIds are already created by create_canvas_nodes (returned in autoConnectedEdges) — do not call this redundantly for them.',
       parameters: objectSchema(
         {
           edges: {
@@ -484,7 +484,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
     function: {
       name: 'trigger_skill_execution',
       description:
-        'Propose running existing node skills. Generation always requires explicit user approval.',
+        'Propose running existing node skills. Generation always requires explicit user approval. In the same turn when calling this tool, include a clear summary of created/updated nodes and what awaits approval in your text response so no extra closing round is needed.',
       parameters: objectSchema(
         {
           nodeIds: { type: 'array', items: nodeRef },

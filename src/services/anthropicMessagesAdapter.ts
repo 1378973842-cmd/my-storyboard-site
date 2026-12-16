@@ -114,6 +114,46 @@ function convertMessages(messages: AnyRecord[]): AnyRecord[] {
   return out;
 }
 
+export function countAnthropicCacheBreakpoints(request: AnyRecord): number {
+  let count = 0;
+  const sys = Array.isArray(request.system) ? request.system as AnyRecord[] : [];
+  for (const block of sys) {
+    if (block && typeof block === 'object' && block.cache_control) count += 1;
+  }
+  const tools = Array.isArray(request.tools) ? request.tools as AnyRecord[] : [];
+  for (const tool of tools) {
+    if (tool && typeof tool === 'object' && tool.cache_control) count += 1;
+  }
+  const msgs = Array.isArray(request.messages) ? request.messages as AnyRecord[] : [];
+  for (const msg of msgs) {
+    const content = Array.isArray(msg?.content) ? msg.content as AnyRecord[] : [];
+    for (const block of content) {
+      if (block && typeof block === 'object' && block.cache_control) count += 1;
+    }
+  }
+  return count;
+}
+
+function isCacheableMessageBlock(block: AnyRecord): boolean {
+  const type = String(block.type || '');
+  if (type === 'text') return Boolean(String(block.text || '').trim());
+  return type === 'tool_use' || type === 'tool_result';
+}
+
+function attachCacheControlToLastCacheableBlock(message: AnyRecord, cacheControl: AnyRecord): boolean {
+  const content = Array.isArray(message.content) ? message.content as AnyRecord[] : [];
+  for (let i = content.length - 1; i >= 0; i -= 1) {
+    const block = content[i];
+    if (!block || typeof block !== 'object') continue;
+    if (block.cache_control) return false;
+    if (isCacheableMessageBlock(block)) {
+      content[i] = { ...block, cache_control: { ...cacheControl } };
+      return true;
+    }
+  }
+  return false;
+}
+
 export function toAnthropicRequest(body: AnyRecord, includeThinking = true): AnyRecord {
   const messages = Array.isArray(body.messages) ? body.messages as AnyRecord[] : [];
   const system = systemBlocks(messages);
@@ -126,12 +166,25 @@ export function toAnthropicRequest(body: AnyRecord, includeThinking = true): Any
       ...(raw.cache_control ? { cache_control: raw.cache_control } : {}),
     };
   });
-  if (tools.length) {
-    const extendedCacheTtl = String(process.env.APIMART_CLAUDE_CACHE_TTL || '').trim().toLowerCase() === '1h';
+  const extendedCacheTtl = String(process.env.APIMART_CLAUDE_CACHE_TTL || '').trim().toLowerCase() === '1h';
+  const defaultCacheControl: AnyRecord = { type: 'ephemeral', ...(extendedCacheTtl ? { ttl: '1h' } : {}) };
+  if (tools.length && !tools[tools.length - 1].cache_control) {
     tools[tools.length - 1] = {
       ...tools[tools.length - 1],
-      cache_control: { type: 'ephemeral', ...(extendedCacheTtl ? { ttl: '1h' } : {}) },
+      cache_control: { ...defaultCacheControl },
     };
+  }
+  const convertedMessages = convertMessages(messages);
+  let remainingBreakpoints = Math.max(0, 4 - countAnthropicCacheBreakpoints({ system, tools, messages: convertedMessages }));
+  if (remainingBreakpoints >= 1 && convertedMessages.length >= 1) {
+    if (attachCacheControlToLastCacheableBlock(convertedMessages[convertedMessages.length - 1], defaultCacheControl)) {
+      remainingBreakpoints -= 1;
+    }
+  }
+  if (remainingBreakpoints >= 1 && convertedMessages.length >= 3) {
+    if (attachCacheControlToLastCacheableBlock(convertedMessages[convertedMessages.length - 3], defaultCacheControl)) {
+      remainingBreakpoints -= 1;
+    }
   }
   const configuredBudget = Number(process.env.ANTHROPIC_THINKING_BUDGET ?? 4096);
   const budget = Number.isFinite(configuredBudget) && configuredBudget > 0 ? Math.floor(configuredBudget) : 0;
@@ -145,7 +198,7 @@ export function toAnthropicRequest(body: AnyRecord, includeThinking = true): Any
     stream: true,
     ...(system.length ? { system } : {}),
     ...(tools.length ? { tools } : {}),
-    messages: convertMessages(messages),
+    messages: convertedMessages,
   };
   if (thinkingEnabled) {
     request.thinking = { type: 'enabled', budget_tokens: budget };

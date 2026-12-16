@@ -553,7 +553,7 @@ function collectReferencedNodeIds(params: Record<string, unknown>, idMap: Record
   for (const match of prompt.matchAll(PROMPT_REF_TOKEN_RE)) {
     pushRef(match[1]);
   }
-  for (const field of ['referenceImageNodeIds', 'imageNodeIds'] as const) {
+  for (const field of ['referenceImageNodeIds', 'imageNodeIds', 'referenceNodeIds'] as const) {
     const list = params[field];
     if (!Array.isArray(list)) continue;
     for (const item of list) pushRef(item);
@@ -658,7 +658,23 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     ...(modelWarnings.has(String(node.id || '')) ? { warning: modelWarnings.get(String(node.id || '')) } : {}),
   }));
   const warnings = createdNodeDetails.flatMap((node) => node.warning ? [{ id: node.id, warning: node.warning }] : []);
-  return { content: JSON.stringify({ ok: true, idMap, createdNodes: createdNodeDetails, warnings, updatedNodeIds: updated.map((node) => node.id) }) };
+  const autoConnectedEdges = autoEdges.map((edge) => ({
+    from: String(edge.from || ''),
+    to: String(edge.to || ''),
+  }));
+  return {
+    content: JSON.stringify({
+      ok: true,
+      idMap,
+      createdNodes: createdNodeDetails,
+      warnings,
+      updatedNodeIds: updated.map((node) => node.id),
+      autoConnectedEdges,
+      ...(autoConnectedEdges.length
+        ? { autoConnectNote: `已自动补建 ${autoConnectedEdges.length} 条参考连线并落盘，无需再重复调用 connect_workflow_edges。` }
+        : {}),
+    }),
+  };
 }
 
 async function connectWorkflowEdgesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
