@@ -3617,15 +3617,67 @@ details.canvas-agent-turn-label[open] > summary::after {
   color: #44403c;
 }
 
-/* —— Batch P2: 实时思考摘要与流式等待态 —— */
+/* —— Batch P2 / P2.1: 实时思考摘要、流光 Shimmer 与简约进度轨迹 —— */
+@keyframes canvas-agent-shimmer {
+  0% {
+    background-position: 120% 50%;
+  }
+  100% {
+    background-position: -100% 50%;
+  }
+}
+
+@keyframes canvas-agent-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 details.canvas-agent-turn-label.is-streaming > summary::before {
-  animation: canvas-agent-asking 1.6s ease-in-out infinite;
+  display: none;
+}
+
+.canvas-agent-shimmer-ring {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  flex: none;
+  border: 1.5px solid rgba(229, 226, 225, 0.18);
+  border-top-color: rgba(255, 184, 102, 0.88);
+  animation: canvas-agent-spin 1.1s linear infinite;
+}
+
+.canvas-agent-shimmer-ring.is-sm {
+  width: 10px;
+  height: 10px;
+  border-width: 1.25px;
+}
+
+.canvas-agent-shimmer-text {
+  background-image: linear-gradient(
+    100deg,
+    rgba(214, 210, 208, 0.68) 0%,
+    rgba(214, 210, 208, 0.68) 38%,
+    rgba(255, 252, 248, 0.96) 50%,
+    rgba(214, 210, 208, 0.68) 62%,
+    rgba(214, 210, 208, 0.68) 100%
+  );
+  background-size: 220% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  animation: canvas-agent-shimmer 2.2s linear infinite;
 }
 
 .canvas-agent-thinking-title {
   flex: none;
   color: #e5e2e1;
   font-weight: 500;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .canvas-agent-thinking-preview {
@@ -3639,12 +3691,60 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
   font-weight: 400;
 }
 
-.canvas-agent-live-status {
+.canvas-agent-activity-list {
+  margin: 0 0 8px;
+  padding: 2px 12px 6px;
+  list-style: none;
+  display: grid;
+  gap: 4px;
+}
+
+.canvas-agent-activity-item {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #9e9996;
+  min-width: 0;
+}
+
+.canvas-agent-activity-item.is-running {
+  color: #e5e2e1;
+}
+
+.canvas-agent-activity-item.is-failed {
+  color: #f08a80;
+}
+
+.canvas-agent-activity-mark {
+  width: 12px;
+  height: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  font-size: 10.5px;
+  color: #7c7775;
+}
+
+.canvas-agent-activity-item.is-failed .canvas-agent-activity-mark {
+  color: #f08a80;
+}
+
+.canvas-agent-activity-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.canvas-agent-live-status {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
   margin-top: 6px;
-  padding: 6px 10px;
+  padding: 7px 10px;
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.035);
   color: #c8c4c2;
@@ -3653,16 +3753,60 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
   min-width: 0;
 }
 
-.canvas-agent-live-status-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex: none;
-  background: var(--strong, #ffb866);
-  animation: canvas-agent-asking 1.6s ease-in-out infinite;
+.canvas-agent-live-status-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .canvas-agent-live-status-text {
+  display: inline-block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.canvas-agent-live-trail {
+  margin: 0;
+  padding: 2px 0 0 2px;
+  list-style: none;
+  display: grid;
+  gap: 3px;
+}
+
+.canvas-agent-live-trail-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: rgba(196, 191, 188, 0.66);
+  min-width: 0;
+}
+
+.canvas-agent-live-trail-item.is-running {
+  color: rgba(240, 237, 235, 0.92);
+}
+
+.canvas-agent-live-trail-item.is-failed {
+  color: rgba(240, 138, 128, 0.85);
+}
+
+.canvas-agent-live-trail-mark {
+  width: 12px;
+  height: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  font-size: 10px;
+  color: rgba(168, 163, 161, 0.72);
+}
+
+.canvas-agent-live-trail-label {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3670,9 +3814,20 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  details.canvas-agent-turn-label.is-streaming > summary::before,
-  .canvas-agent-live-status-dot {
+  .canvas-agent-shimmer-ring,
+  .canvas-agent-shimmer-text {
     animation: none;
+  }
+
+  .canvas-agent-shimmer-text {
+    background-image: none;
+    color: #e5e2e1;
+    -webkit-text-fill-color: currentColor;
+  }
+
+  .infinite-canvas-root:not(.theme-dark) .canvas-agent-shimmer-text {
+    color: #292524;
+    -webkit-text-fill-color: currentColor;
   }
 }
 
@@ -3690,6 +3845,22 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
   color: #292524;
 }
 
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-shimmer-ring {
+  border-color: rgba(28, 25, 23, 0.14);
+  border-top-color: #b77100;
+}
+
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-shimmer-text {
+  background-image: linear-gradient(
+    100deg,
+    rgba(68, 64, 60, 0.70) 0%,
+    rgba(68, 64, 60, 0.70) 38%,
+    rgba(28, 25, 23, 0.98) 50%,
+    rgba(68, 64, 60, 0.70) 62%,
+    rgba(68, 64, 60, 0.70) 100%
+  );
+}
+
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-thinking-title {
   color: #1c1917;
 }
@@ -3698,9 +3869,42 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
   color: #78716c;
 }
 
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-activity-item {
+  color: #5c554c;
+}
+
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-activity-item.is-running {
+  color: #1c1917;
+}
+
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-activity-item.is-failed,
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-activity-item.is-failed .canvas-agent-activity-mark {
+  color: #c24136;
+}
+
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-activity-mark {
+  color: #78716c;
+}
+
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-live-status {
   background: rgba(28, 25, 23, 0.045);
   color: #44403c;
   outline: 0.5px solid rgba(28, 25, 23, 0.08);
   outline-offset: -0.5px;
+}
+
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-live-trail-item {
+  color: rgba(68, 64, 60, 0.72);
+}
+
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-live-trail-item.is-running {
+  color: #1c1917;
+}
+
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-live-trail-item.is-failed {
+  color: #c24136;
+}
+
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-live-trail-mark {
+  color: rgba(87, 83, 78, 0.78);
 }

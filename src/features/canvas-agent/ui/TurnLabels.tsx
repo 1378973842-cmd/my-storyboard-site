@@ -33,34 +33,96 @@ export function extractThinkingPreview(thinkingText: string, maxChars = 42): str
   return '';
 }
 
+export type ActivityStep = {
+  id: string;
+  name?: string;
+  label: string;
+  state: 'running' | 'queued' | 'done' | 'failed';
+};
+
+export function summarizeActivitySteps(logs?: ActivityStep[]): {
+  steps: ActivityStep[];
+  doneCount: number;
+  runningStep: ActivityStep | null;
+} {
+  const steps: ActivityStep[] = [];
+  const indexById = new Map<string, number>();
+  for (const item of logs || []) {
+    if (!item || typeof item !== 'object') continue;
+    const label = String(item.label || '').trim();
+    if (!label) continue;
+    const id = String(item.id || `${steps.length}`);
+    const normalized: ActivityStep = { ...item, id, label };
+    const existingIdx = indexById.get(id);
+    if (existingIdx !== undefined) {
+      steps[existingIdx] = normalized;
+    } else {
+      indexById.set(id, steps.length);
+      steps.push(normalized);
+    }
+  }
+  let doneCount = 0;
+  let runningStep: ActivityStep | null = null;
+  for (const step of steps) {
+    if (step.state === 'done') doneCount += 1;
+    if (step.state === 'running') runningStep = step;
+  }
+  return { steps, doneCount, runningStep };
+}
+
 export function ThinkingFold({
   text,
   isStreaming = false,
   previewText,
+  steps,
   children,
 }: {
   text: string;
   isStreaming?: boolean;
   previewText?: string;
-  children: ReactNode;
+  steps?: ActivityStep[];
+  children?: ReactNode;
 }) {
-  if (!text.trim()) return null;
+  const hasThinking = Boolean(String(text || '').trim());
+  const summary = summarizeActivitySteps(steps);
+  if (!hasThinking && !summary.steps.length) return null;
   const resolvedPreview = isStreaming
     ? (previewText !== undefined ? previewText : extractThinkingPreview(text))
     : '';
+  const stepTotal = summary.doneCount || summary.steps.length;
+  const doneSummaryLabel = summary.steps.length
+    ? (hasThinking ? `已完成 ${stepTotal} 步 · 思考过程` : `已完成 ${stepTotal} 步`)
+    : '思考过程';
   return (
     <details className={`canvas-agent-turn-label${isStreaming ? ' is-streaming' : ''}`}>
       <summary>
         {isStreaming ? (
           <>
-            <span className="canvas-agent-thinking-title">正在思考</span>
-            {resolvedPreview ? (
+            <span className="canvas-agent-shimmer-ring" aria-hidden="true" />
+            <span className="canvas-agent-thinking-title canvas-agent-shimmer-text">
+              {summary.runningStep ? summary.runningStep.label : '正在思考'}
+            </span>
+            {!summary.runningStep && resolvedPreview ? (
               <span className="canvas-agent-thinking-preview">{resolvedPreview}</span>
             ) : null}
           </>
-        ) : '思考过程'}
+        ) : doneSummaryLabel}
       </summary>
-      {children}
+      {summary.steps.length ? (
+        <ul className="canvas-agent-activity-list">
+          {summary.steps.map((step) => (
+            <li key={step.id} className={`canvas-agent-activity-item is-${step.state}`}>
+              <span className="canvas-agent-activity-mark" aria-hidden="true">
+                {step.state === 'running' ? (
+                  <span className="canvas-agent-shimmer-ring is-sm" />
+                ) : step.state === 'failed' ? '×' : '✓'}
+              </span>
+              <span className="canvas-agent-activity-label">{step.label}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {hasThinking ? children : null}
     </details>
   );
 }

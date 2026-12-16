@@ -10636,12 +10636,19 @@ async function runBatchP2Regression(): Promise<void> {
   assert.equal(deltaLabels[0], '正在构思画布节点…');
   assert.equal(deltaLabels[deltaLabels.length - 1], '正在构建节点「林小雨·特写」');
 
-  // 4) TurnLabels ThinkingFold 双态源码契约 + AgentFloatingPanel 接通 + canvas-agent.css 合规与工具数不变量
+  // 4) TurnLabels ThinkingFold 双态源码契约 + P2.1 流光轨迹 + AgentFloatingPanel + canvas-agent.css 合规与工具数不变量
   const turnLabelsSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/TurnLabels.tsx'), 'utf8');
   assert.match(turnLabelsSrc, /export function extractThinkingPreview/);
+  assert.match(turnLabelsSrc, /export function summarizeActivitySteps/);
   assert.match(turnLabelsSrc, /isStreaming\?: boolean/);
   assert.match(turnLabelsSrc, /previewText\?: string/);
-  assert.match(turnLabelsSrc, /canvas-agent-thinking-title">正在思考/);
+  assert.match(turnLabelsSrc, /steps\?: ActivityStep\[\]/);
+  assert.match(turnLabelsSrc, /canvas-agent-thinking-title canvas-agent-shimmer-text/);
+  assert.match(turnLabelsSrc, /正在思考/);
+  assert.match(turnLabelsSrc, /已完成/);
+  assert.match(turnLabelsSrc, /canvas-agent-activity-list/);
+  assert.match(turnLabelsSrc, /canvas-agent-shimmer-text/);
+  assert.match(turnLabelsSrc, /canvas-agent-shimmer-ring/);
   assert.match(turnLabelsSrc, /canvas-agent-thinking-preview/);
   assert.match(turnLabelsSrc, /思考过程/);
   assert.match(turnLabelsSrc, /is-streaming/);
@@ -10649,15 +10656,25 @@ async function runBatchP2Regression(): Promise<void> {
 
   const panelSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/AgentFloatingPanel.tsx'), 'utf8');
   assert.match(panelSrc, /extractThinkingPreview/);
+  assert.match(panelSrc, /summarizeActivitySteps/);
+  assert.match(panelSrc, /AnimatePresence/);
   assert.match(panelSrc, /canvas-agent-live-status/);
+  assert.match(panelSrc, /canvas-agent-live-trail/);
   assert.match(panelSrc, /正在构思方案…/);
   assert.match(panelSrc, /正在分析上下文…/);
 
   const cssSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/canvas-agent.css'), 'utf8');
   assert.doesNotMatch(cssSrc, /overflow-x:\s*auto/);
+  assert.match(cssSrc, /@keyframes canvas-agent-shimmer/);
+  assert.match(cssSrc, /@keyframes canvas-agent-spin/);
+  assert.match(cssSrc, /\.canvas-agent-shimmer-text/);
+  assert.match(cssSrc, /\.canvas-agent-shimmer-ring/);
+  assert.match(cssSrc, /\.canvas-agent-activity-list/);
+  assert.match(cssSrc, /\.canvas-agent-live-trail/);
   assert.match(cssSrc, /\.canvas-agent-thinking-preview/);
-  assert.match(cssSrc, /\.canvas-agent-live-status-dot/);
+  assert.match(cssSrc, /prefers-reduced-motion:\s*reduce/);
   assert.match(cssSrc, /\.infinite-canvas-root:not\(\.theme-dark\)\s+\.canvas-agent-live-status/);
+  assert.match(cssSrc, /\.infinite-canvas-root:not\(\.theme-dark\)\s+\.canvas-agent-shimmer-text/);
   assert.equal(allCanvasAITools.length + runtimeInspectionTools.length + postProductionTools.length, 38);
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }

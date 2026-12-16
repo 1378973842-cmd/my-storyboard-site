@@ -97,7 +97,7 @@ import { mediaRunState, mergeEffectedNodes } from '../core/effectLedger';
 import { latestActiveConversationError, nodeAlreadyRunForApproval, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
-import { EffectLabels, extractThinkingPreview, ThinkingFold } from './TurnLabels';
+import { EffectLabels, extractThinkingPreview, summarizeActivitySteps, ThinkingFold } from './TurnLabels';
 import { TurnTimeline } from './TurnTimeline';
 import { ProposalPreviewCard } from './ProposalPreviewCard';
 import { AssistantMarkdown } from './assistantMarkdown';
@@ -4120,9 +4120,11 @@ export function AgentFloatingPanel({
                 return visibleMessages.map((message) => {
                   const isLatestAssistant = message.role === 'assistant' && message.id === latestAssistantId;
                   const isActiveStreamingMessage = Boolean(streaming && isLatestAssistant);
+                  const activitySummary = summarizeActivitySteps(message.toolLogs);
                   const runningTool = isActiveStreamingMessage
-                    ? [...(message.toolLogs || [])].reverse().find((log) => log.state === 'running')
+                    ? (activitySummary.runningStep || undefined)
                     : undefined;
+                  const recentTrail = isActiveStreamingMessage ? activitySummary.steps.slice(-3) : [];
                   const liveStatusText = runningTool?.label
                     || (message.thinking?.trim() ? '正在构思方案…' : '正在分析上下文…');
                   return (
@@ -4217,9 +4219,11 @@ export function AgentFloatingPanel({
                       </div>
                     );
                   })()}
-                  {message.role === 'assistant' && message.thinking ? (
-                    <ThinkingFold text={message.thinking} isStreaming={isActiveStreamingMessage} previewText={isActiveStreamingMessage ? extractThinkingPreview(message.thinking) : undefined}>
-                      <AssistantMarkdown text={replaceNodeTokens(message.thinking, renderNodes)} />
+                  {message.role === 'assistant' && (message.thinking || message.toolLogs?.length) ? (
+                    <ThinkingFold text={message.thinking || ''} isStreaming={isActiveStreamingMessage} previewText={isActiveStreamingMessage ? extractThinkingPreview(message.thinking || '') : undefined} steps={message.toolLogs}>
+                      {message.thinking ? (
+                        <AssistantMarkdown text={replaceNodeTokens(message.thinking, renderNodes)} />
+                      ) : null}
                     </ThinkingFold>
                   ) : null}
                   {message.role === 'user' ? (
@@ -4238,8 +4242,35 @@ export function AgentFloatingPanel({
                           role="status"
                           aria-live="polite"
                         >
-                          <span className="canvas-agent-live-status-dot" aria-hidden="true" />
-                          <span className="canvas-agent-live-status-text">{liveStatusText}</span>
+                          <div className="canvas-agent-live-status-row">
+                            <span className="canvas-agent-shimmer-ring" aria-hidden="true" />
+                            <AnimatePresence mode="wait" initial={false}>
+                              <motion.span
+                                key={liveStatusText}
+                                className="canvas-agent-live-status-text canvas-agent-shimmer-text"
+                                initial={{ opacity: 0, y: 3 }}
+                                animate={{ opacity: 1, y: 0 }}
+                                exit={{ opacity: 0, y: -3 }}
+                                transition={{ duration: 0.18 }}
+                              >
+                                {liveStatusText}
+                              </motion.span>
+                            </AnimatePresence>
+                          </div>
+                          {recentTrail.length ? (
+                            <ul className="canvas-agent-live-trail">
+                              {recentTrail.map((step) => (
+                                <li key={step.id} className={`canvas-agent-live-trail-item is-${step.state}`}>
+                                  <span className="canvas-agent-live-trail-mark" aria-hidden="true">
+                                    {step.state === 'running' ? (
+                                      <span className="canvas-agent-shimmer-ring is-sm" />
+                                    ) : step.state === 'failed' ? '×' : '✓'}
+                                  </span>
+                                  <span className="canvas-agent-live-trail-label">{step.label}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : null}
                         </motion.div>
                       ) : null}
                     </>
