@@ -2084,7 +2084,7 @@ assert.equal(
   withPlaybookBody,
   intakePrompt.replace('Playbooks loaded: none.', 'Playbooks loaded: 正文甲.'),
 );
-assert.equal(agentPlaybooks.length, 7);
+assert.equal(agentPlaybooks.length, 8);
 assert.equal(agentPlaybooks[0]?.id, 'canvas-video-piece');
 assert.equal(agentPlaybooks[0]?.title, '剧情动画');
 assert.equal(agentPlaybooks[0]?.when, '用户要多段剧情片时（每段 25–40 秒，分 2–3 段，主角跨段存活）');
@@ -10682,6 +10682,58 @@ async function runBatchP2Regression(): Promise<void> {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
+/** 批次 SD1 回归：验证 ai-short-drama-production 接线与 3 份短剧规范文件静态合约 */
+function runShortDramaSkillRegression(): void {
+  const shortDrama = agentPlaybooks.find((item) => item.id === 'ai-short-drama-production');
+  assert.ok(shortDrama, 'agentPlaybooks 必须包含 ai-short-drama-production');
+  assert.equal(shortDrama.title, 'AI 短剧制片');
+  assert.equal(shortDrama.path, 'prompts/playbook_short_drama.md');
+  assert.equal(shortDrama.videoShape, 'multi');
+  assert.equal(shortDrama.hiddenInPicker, undefined);
+  assert.equal(shortDrama.knowledgeFiles?.length, 2);
+  assert.equal(isProductionPlaybook('ai-short-drama-production'), true);
+
+  const mainDoc = readFileSync(path.join(process.cwd(), 'prompts/playbook_short_drama.md'), 'utf8');
+  const decomposerDoc = readFileSync(path.join(process.cwd(), 'prompts/short_drama_decomposer.md'), 'utf8');
+  const visualAudioDoc = readFileSync(path.join(process.cwd(), 'prompts/short_drama_visual_audio.md'), 'utf8');
+  assert.ok(mainDoc.trim().length > 0, 'playbook_short_drama.md 必须非空');
+  assert.ok(decomposerDoc.trim().length > 0, 'short_drama_decomposer.md 必须非空');
+  assert.ok(visualAudioDoc.trim().length > 0, 'short_drama_visual_audio.md 必须非空');
+
+  const registeredMain = readRegisteredPlaybookText(process.cwd(), 'ai-short-drama-production');
+  assert.ok(registeredMain.trim().length > 0);
+  const loadedDecomposer = readPlaybookSkillFile(process.cwd(), 'ai-short-drama-production', 'short_drama_decomposer.md');
+  const loadedVisualAudio = readPlaybookSkillFile(process.cwd(), 'ai-short-drama-production', 'short_drama_visual_audio.md');
+  assert.ok(loadedDecomposer.trim().length > 0);
+  assert.ok(loadedVisualAudio.trim().length > 0);
+
+  const forbiddenTokens = [
+    'generate_image_v3',
+    'generate_video_v3',
+    'generate_audio',
+    'write_file_v2',
+    'ask_human',
+    'analyze_video',
+    '<<<image_',
+    'prompt_template',
+  ];
+  for (const [docName, content] of [
+    ['playbook_short_drama.md', mainDoc],
+    ['short_drama_decomposer.md', decomposerDoc],
+    ['short_drama_visual_audio.md', visualAudioDoc],
+  ] as const) {
+    for (const token of forbiddenTokens) {
+      assert.ok(!content.includes(token), `${docName} 严禁包含禁用词 ${token}`);
+    }
+  }
+
+  const combined = `${mainDoc}\n${decomposerDoc}\n${visualAudioDoc}`;
+  for (const required of ['9:16', '16:9', 'import_library_asset_node', '动态剧情状态快照', '三路口型混合']) {
+    assert.ok(combined.includes(required), `短剧 Skill 三文件合计必须包含关键词 ${required}`);
+  }
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -10702,5 +10754,6 @@ await runBatchM55Regression();
 runBatchM56Regression();
 await runBatchP1Regression();
 await runBatchP2Regression();
+runShortDramaSkillRegression();
 
 console.log('canvas-agent self-check: ok');

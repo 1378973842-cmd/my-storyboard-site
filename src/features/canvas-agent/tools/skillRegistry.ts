@@ -606,6 +606,27 @@ export const agentPlaybooks: AgentPlaybook[] = [
       { path: 'skills/mx-shell-prompt/references/camera-moves.md', when: '写运镜、景别或校验运镜四件套', needsRead: true, use: 'camera-moves' },
     ],
   },
+  {
+    id: 'ai-short-drama-production',
+    title: 'AI 短剧制片',
+    when: '用户提供剧本、小说或分集大纲，需要拆解分镜脚本并制作 9:16 竖屏或 16:9 横屏单集/多集 AI 短剧时加载；单条无剧情画面或纯生图不加载。',
+    path: 'prompts/playbook_short_drama.md',
+    videoShape: 'multi',
+    knowledgeFiles: [
+      {
+        path: 'prompts/short_drama_decomposer.md',
+        when: '进入 Phase 1 剧本分类、Scope 评估、动作台词解耦、语速时长、空间锚点卡与动态剧情状态快照前必读',
+        needsRead: true,
+        use: 'decomposer',
+      },
+      {
+        path: 'prompts/short_drama_visual_audio.md',
+        when: '进入 Phase 2–3 双画幅安全区、三层定妆与跨画布资产导入、2+ 人同框合成、三路口型混合、三大易崩场景避坑与后期拼接前必读',
+        needsRead: true,
+        use: 'visual-audio',
+      },
+    ],
+  },
 ];
 
 export function isProductionPlaybook(playbookId: string | null | undefined): boolean {
