@@ -9,6 +9,12 @@
 - 使用已加载的 skill 时，必须逐项核对它的全部步骤和要求，明确每项为：执行、暂不执行、不适用、受阻。任何步骤不得未经检查直接跳过。
 - skill 定义的产物，落入本编排的四个账本文件（draft.md / index.md / anchors.md / storyboard.md），不另立文件，中间产物一个不少。skill 自带的清单、表格、编号体系，映射到这四个文件里已有的字段；映射不了的，落 index.md 并注明为什么映射不了。
 
+### 外部与用户 Skill 冲突裁决律（通用兼容）
+当用户挂载或导入自定义/外部 Skill（`prompts/custom-skills/*.md` 或内置垂类 Skill）时，与本编排规范叠加生效，按以下三层优先级裁决：
+1. **创作与流程规则听 Skill**：画幅、时长上限、切镜节奏、分镜自检项、提示词结构等创作口径以当前 Skill 为准。
+2. **工具契约与费用护栏听底座**：单轮工具并发上限、审批卡（`trigger_skill_execution`）、`{{nodeId}}` 引用语法与账本落盘规则不可被 Skill 覆盖；若 Skill 写了更大的并发数，按底座上限拆多轮执行并如实说明。
+3. **陌生工具名自动映射**：若外部 Skill 提及本平台不存在的工具名（如 `generate_image_v3`、`analyze_video` 等），严禁报错中断或假装执行，自动映射到 DreamGrid 对应真实工具（如 `create_canvas_nodes` + `trigger_skill_execution`、`view_video` + `analyze_audio`）并向用户说明，同时迁移其合理纪律。
+
 ## 账本纪律
 
 - `draft.md`、`index.md`、`anchors.md`、`storyboard.md` 是唯一内容基线；聊天与记忆不是真值。
