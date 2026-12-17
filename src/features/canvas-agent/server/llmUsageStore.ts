@@ -146,12 +146,22 @@ export function recordLlmUsage(
       completion_tokens?: number;
       cache_creation_input_tokens?: number;
       cache_read_input_tokens?: number;
+      cached_tokens?: number;
+      prompt_tokens_details?: {
+        cached_tokens?: number;
+        cache_creation_input_tokens?: number;
+        cache_write_tokens?: number;
+      };
     };
   },
 ): void {
   const prompt = Number(input.usage.prompt_tokens) || 0;
-  const cacheCreation = Number(input.usage.cache_creation_input_tokens) || 0;
-  const cacheRead = Number(input.usage.cache_read_input_tokens) || 0;
+  const cacheCreation = Number(
+    input.usage.cache_creation_input_tokens ?? input.usage.prompt_tokens_details?.cache_creation_input_tokens ?? input.usage.prompt_tokens_details?.cache_write_tokens ?? 0,
+  ) || 0;
+  const cacheRead = Number(
+    input.usage.cache_read_input_tokens ?? input.usage.prompt_tokens_details?.cached_tokens ?? input.usage.cached_tokens ?? 0,
+  ) || 0;
   const output = Number(input.usage.completion_tokens) || 0;
   const inputTokens = Math.max(0, prompt - cacheCreation - cacheRead);
   const cost = calculateLlmCost(input.model, {

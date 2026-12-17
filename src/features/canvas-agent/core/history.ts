@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import {
   extractTextLlmMessageContent,
+  isAnthropicTextModel,
+  isMoonshotTextModel,
   normalizeTextLlmModel,
   parseTextLlmResponseBody,
   postTextLlm,
@@ -363,6 +365,7 @@ export async function compactHistoryWithLlm(
       rawSummary = await options.summarizeWithLlm(llmInput, targetModel, timeoutMs);
     } else {
       const routedModel = normalizeTextLlmModel(targetModel);
+      const isMoonshotCompact = isMoonshotTextModel(targetModel);
       const response = await postTextLlm(
         routedModel,
         env.apiBase,
@@ -374,8 +377,9 @@ export async function compactHistoryWithLlm(
             { role: 'user', content: userPrompt },
           ],
           stream: false,
-          max_tokens: 1200,
-          anthropicThinking: false,
+          max_tokens: isMoonshotCompact ? 2400 : 1200,
+          ...(isMoonshotCompact ? { reasoning_effort: 'low' } : {}),
+          ...(isAnthropicTextModel(routedModel) ? { anthropicThinking: false } : {}),
         },
         { signal: AbortSignal.timeout(timeoutMs) },
       );

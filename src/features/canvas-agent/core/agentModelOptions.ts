@@ -5,6 +5,8 @@ export const AGENT_MODEL_OPTIONS = [
   { id: 'apimart:claude-sonnet-5-5', label: 'APIMart · Sonnet 5.5' },
   { id: 'apimart:claude-opus-5-5', label: 'APIMart · Opus 5.5' },
   { id: 'apimart:gpt-6.1-sol', label: 'APIMart · GPT-6.1 Sol' },
+  { id: 'moonshot:kimi-k3.1-pro-highspeed', label: 'Kimi K3.1 Pro Highspeed (直连)' },
+  { id: 'moonshot:kimi-k3.1-pro', label: 'Kimi K3.1 Pro (直连)' },
 ] as const;
 
 export type AgentModelId = typeof AGENT_MODEL_OPTIONS[number]['id'];

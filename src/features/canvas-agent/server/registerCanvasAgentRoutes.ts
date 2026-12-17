@@ -1579,6 +1579,12 @@ export function registerCanvasAgentRoutes(
               completion_tokens?: number;
               cache_creation_input_tokens?: number;
               cache_read_input_tokens?: number;
+              cached_tokens?: number;
+              prompt_tokens_details?: {
+                cached_tokens?: number;
+                cache_creation_input_tokens?: number;
+                cache_write_tokens?: number;
+              };
             },
           });
         } catch (error) {
@@ -1593,6 +1599,9 @@ export function registerCanvasAgentRoutes(
         error?: unknown,
       ) => {
         const usage = (result?.usage && typeof result.usage === 'object' ? result.usage : {}) as Record<string, unknown>;
+        const promptDetails = (usage.prompt_tokens_details && typeof usage.prompt_tokens_details === 'object'
+          ? usage.prompt_tokens_details
+          : {}) as Record<string, unknown>;
         const choices = Array.isArray(result?.choices) ? result.choices as Array<{ finish_reason?: unknown }> : [];
         let resultSummary = '';
         if (result) {
@@ -1608,8 +1617,8 @@ export function registerCanvasAgentRoutes(
           resultSummary,
           error: error instanceof Error ? error.message : error ? String(error) : '',
           inputTokens: Number(usage.prompt_tokens ?? usage.input_tokens ?? 0),
-          cacheCreationTokens: Number(usage.cache_creation_input_tokens ?? 0),
-          cacheReadTokens: Number(usage.cache_read_input_tokens ?? 0),
+          cacheCreationTokens: Number(usage.cache_creation_input_tokens ?? promptDetails.cache_creation_input_tokens ?? promptDetails.cache_write_tokens ?? 0) || 0,
+          cacheReadTokens: Number(usage.cache_read_input_tokens ?? promptDetails.cached_tokens ?? usage.cached_tokens ?? 0) || 0,
           outputTokens: Number(usage.completion_tokens ?? usage.output_tokens ?? 0),
           finishReason: String(choices[0]?.finish_reason || ''),
         });
@@ -2137,15 +2146,21 @@ export function registerCanvasAgentRoutes(
             completion_tokens?: number;
             cache_creation_input_tokens?: number;
             cache_read_input_tokens?: number;
-            prompt_tokens_details?: { cached_tokens?: number };
+            cached_tokens?: number;
+            prompt_tokens_details?: { cached_tokens?: number; cache_creation_input_tokens?: number; cache_write_tokens?: number };
           };
         }).usage;
         if (!usage) return;
         const inputTokens = Number(usage.input_tokens ?? usage.prompt_tokens ?? 0) || 0;
         const outputTokens = Number(usage.output_tokens ?? usage.completion_tokens ?? 0) || 0;
-        const cacheCreation = Number(usage.cache_creation_input_tokens) || 0;
-        const cacheRead = Number(usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens) || 0;
-        const usedTokens = inputTokens + cacheCreation + cacheRead + outputTokens;
+        const cacheCreation = Number(usage.cache_creation_input_tokens ?? usage.prompt_tokens_details?.cache_creation_input_tokens ?? usage.prompt_tokens_details?.cache_write_tokens ?? 0) || 0;
+        const cacheRead = Number(usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? 0) || 0;
+        const isAnthropicInputAccounting = isAnthropicTextModel(model)
+          || (usage.input_tokens !== undefined && usage.prompt_tokens === undefined);
+        const totalInputTokens = isAnthropicInputAccounting
+          ? inputTokens + cacheCreation + cacheRead
+          : inputTokens;
+        const usedTokens = totalInputTokens + outputTokens;
         const remainingPercent = Math.max(0, Math.min(100, Math.round((1 - usedTokens / contextLimit) * 100)));
         persistedContextUsage = { usedTokens, contextLimit, cacheReadTokens: cacheRead, remainingPercent };
         sendEvent(res, { type: 'context_usage', usedTokens, contextLimit, cacheReadTokens: cacheRead, remainingPercent });
@@ -4599,12 +4614,19 @@ export function registerCanvasAgentRoutes(
             role: 'user',
             content: '请直接用中文向用户汇报你刚才的检查结论、已执行的画布修改与待审批事项（如有图片自检发现的具体问题与替换原因请逐项写清）；不要再调用任何工具。',
           };
+          const firstMessage = Array.isArray((first as { choices?: unknown }).choices)
+            ? ((first as { choices: Array<{ message?: Record<string, unknown> }> }).choices[0]?.message)
+            : undefined;
+          const firstReasoning = typeof firstMessage?.reasoning_content === 'string' && firstMessage.reasoning_content.trim()
+            ? firstMessage.reasoning_content
+            : '';
           const followupMessages = pendingCalls.length
             ? [
               ...messages,
               {
                 role: 'assistant',
                 content: safeFirstText || null,
+                ...(firstReasoning ? { reasoning_content: firstReasoning } : {}),
                 tool_calls: pendingCalls,
               },
               ...pendingCalls.map((call) => ({

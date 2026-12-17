@@ -1,6 +1,6 @@
 
 import { allCanvasAITools } from '../tools/skillRegistry.js';
-import { augmentChatCompletionsBody, isAnthropicTextModel, isApimartTextModel, normalizeTextLlmModel, parseTextLlmResponseBody, postApimartResponses, postTextLlm, resolveTextLlmEnv, textLlmConfigError } from '../../../services/canvasTextLlmBridge.js';
+import { augmentChatCompletionsBody, isAnthropicTextModel, isApimartTextModel, isMoonshotTextModel, normalizeTextLlmModel, parseTextLlmResponseBody, postApimartResponses, postTextLlm, resolveTextLlmEnv, textLlmConfigError } from '../../../services/canvasTextLlmBridge.js';
 import { normalizeResponsesUsage, readResponsesSseBody } from './providers/openaiResponsesStream.js';
 export type ToolCall = {
   id: string;
@@ -598,6 +598,14 @@ export function applyChatCompletionsToolReasoning(
   return body;
 }
 
+export function resolveMoonshotReasoningEffort(
+  raw = process.env.MOONSHOT_REASONING_EFFORT,
+): 'low' | 'high' | 'max' {
+  const normalized = String(raw || '').trim().toLowerCase();
+  if (normalized === 'low' || normalized === 'high' || normalized === 'max') return normalized;
+  return 'high';
+}
+
 export async function callModel(
   model: string,
   messages: Array<Record<string, unknown>>,
@@ -629,7 +637,9 @@ export async function callModel(
       onToolCallDelta,
     );
   }
-  const outboundMessages = isAnthropicTextModel(routedModel)
+  const isAnthropic = isAnthropicTextModel(routedModel);
+  const isMoonshot = isMoonshotTextModel(model);
+  const outboundMessages = isAnthropic
     ? messages.map((message) => ({ ...message }))
     : messages.map((message, index) => {
       if (index !== 0 || !Array.isArray(message.content)) return { ...message };
@@ -646,18 +656,31 @@ export async function callModel(
       || (Array.isArray(record.tool_calls) && record.tool_calls.length > 0);
   });
   const keepAnthropicToolsForNone = !tools
-    && isAnthropicTextModel(routedModel)
+    && isAnthropic
     && allowedTools.length > 0
     && historyHasToolMessages;
+  const outboundTools = isMoonshot
+    ? allowedTools.map((tool) => ({
+      ...tool,
+      function: {
+        ...tool.function,
+        strict: false,
+      },
+    }))
+    : allowedTools;
   const body = applyChatCompletionsToolReasoning(augmentChatCompletionsBody(routedModel, {
     model: routedModel,
     messages: outboundMessages.slice(),
     max_tokens: Number(process.env.CANVAS_AGENT_MAX_TOKENS || 16384),
     stream: true,
-    ...(!includeThinking ? { anthropicThinking: false } : {}),
+    ...(isMoonshot ? {
+      reasoning_effort: resolveMoonshotReasoningEffort(),
+      stream_options: { include_usage: true },
+    } : {}),
+    ...(!includeThinking && isAnthropic ? { anthropicThinking: false } : {}),
     ...(tools
       ? {
-        tools: allowedTools,
+        tools: outboundTools,
         // Google 系（RunningHub）对 tool_choice=对象/required 支持不好：
         // 会变成 length 截断 + 用正文描述调用。这里只给它 auto，靠提示词约束。
         tool_choice: forceAsk && !/^google\//i.test(routedModel)
@@ -666,7 +689,7 @@ export async function callModel(
       }
       : keepAnthropicToolsForNone
         ? {
-          tools: allowedTools,
+          tools: outboundTools,
           tool_choice: 'none',
         }
         : {}),
@@ -848,14 +871,15 @@ export async function callModel(
     const cache = usage as {
       cache_creation_input_tokens?: number;
       cache_read_input_tokens?: number;
-      prompt_tokens_details?: { cached_tokens?: number; cache_creation_input_tokens?: number };
+      cached_tokens?: number;
+      prompt_tokens_details?: { cached_tokens?: number; cache_creation_input_tokens?: number; cache_write_tokens?: number };
     };
     console.log('[canvas-agent] usage', model, {
       prompt: usage.prompt_tokens,
       completion: usage.completion_tokens,
       total: usage.total_tokens,
-      cache_creation_input_tokens: cache.cache_creation_input_tokens ?? cache.prompt_tokens_details?.cache_creation_input_tokens ?? 0,
-      cache_read_input_tokens: cache.cache_read_input_tokens ?? cache.prompt_tokens_details?.cached_tokens ?? 0,
+      cache_creation_input_tokens: cache.cache_creation_input_tokens ?? cache.prompt_tokens_details?.cache_creation_input_tokens ?? cache.prompt_tokens_details?.cache_write_tokens ?? 0,
+      cache_read_input_tokens: cache.cache_read_input_tokens ?? cache.prompt_tokens_details?.cached_tokens ?? cache.cached_tokens ?? 0,
     });
     onUsage?.(model, usage as unknown as Record<string, unknown>);
   }

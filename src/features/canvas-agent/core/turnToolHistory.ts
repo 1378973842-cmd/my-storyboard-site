@@ -62,9 +62,13 @@ export function sanitizeTurnToolMessages(messages: readonly TurnToolMessage[]): 
         },
       };
     });
+    const reasoningContent = typeof message.reasoning_content === 'string' && message.reasoning_content.trim()
+      ? message.reasoning_content
+      : '';
     output.push({
       role: 'assistant',
       content: '',
+      ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
       tool_calls: sanitizedCalls,
     });
     for (const id of ids) {

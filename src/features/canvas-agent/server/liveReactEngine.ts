@@ -315,9 +315,16 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       break;
     }
 
+    const firstMessage = Array.isArray((first as { choices?: unknown }).choices)
+      ? ((first as { choices: Array<{ message?: Record<string, unknown> }> }).choices[0]?.message)
+      : undefined;
+    const reasoningContent = typeof firstMessage?.reasoning_content === 'string' && firstMessage.reasoning_content.trim()
+      ? firstMessage.reasoning_content
+      : '';
     const assistantToolMessage: Record<string, unknown> = {
       role: 'assistant',
       content: deps.visibleText(first),
+      ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
       tool_calls: calls.map((call) => ({
         id: call.id,
         type: 'function',

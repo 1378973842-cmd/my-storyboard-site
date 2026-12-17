@@ -10,6 +10,9 @@ export const RUNNINGHUB_LLM_DEFAULT_BASE = "https://llm.runninghub.ai";
 /** APIMart OpenAI Chat Completions（gemini-3.5-flash 等多模态 Gemini） */
 export const APIMART_DEFAULT_BASE = "https://api.apimart.ai";
 
+/** Moonshot / Kimi 官方直连 OpenAI Chat Completions */
+export const MOONSHOT_DEFAULT_BASE = "https://api.moonshot.cn/v1";
+
 export function stripBearerKey(key: string): string {
   let k = String(key || "").trim();
   if (/^bearer\s+/i.test(k)) k = k.replace(/^bearer\s+/i, "").trim();
@@ -29,12 +32,12 @@ export function isRunningHubChatModel(model: string): boolean {
     || m.startsWith("anthropic/");
 }
 
-export type TextLlmProvider = 'runninghub' | 'apimart' | 'default';
+export type TextLlmProvider = 'runninghub' | 'apimart' | 'moonshot' | 'default';
 
-/** 剥离 runninghub: / apimart: 前缀，返回供应商与真实模型 ID。 */
+/** 剥离 runninghub: / apimart: / moonshot: 前缀，返回供应商与真实模型 ID。 */
 export function parseTextLlmModel(model: string): { provider: TextLlmProvider; model: string } {
   const raw = String(model || '').trim();
-  const match = raw.match(/^(runninghub|apimart):(.+)$/i);
+  const match = raw.match(/^(runninghub|apimart|moonshot):(.+)$/i);
   if (!match) return { provider: 'default', model: raw };
   return { provider: match[1].toLowerCase() as TextLlmProvider, model: match[2].trim() };
 }
@@ -50,6 +53,10 @@ export function isAnthropicTextModel(model: string): boolean {
 
 export function isApimartTextModel(model: string): boolean {
   return parseTextLlmModel(model).provider === 'apimart';
+}
+
+export function isMoonshotTextModel(model: string): boolean {
+  return parseTextLlmModel(model).provider === 'moonshot';
 }
 
 /** 仅 gemini-3.5-flash 走 APIMart Chat Completions；/v1/responses 仅支持 GPT 系列多模态 */
@@ -106,6 +113,13 @@ export function resolveTextLlmEnv(model?: string): { apiBase: string; apiKey: st
     const apiKey = stripBearerKey((process.env.APIMART_API_KEY || "").trim());
     return { apiBase, apiKey };
   }
+  if (parsed.provider === 'moonshot') {
+    const apiBase = normalizeOpenAiApiBase(
+      (process.env.MOONSHOT_API_BASE || "").trim() || MOONSHOT_DEFAULT_BASE
+    );
+    const apiKey = stripBearerKey((process.env.MOONSHOT_API_KEY || "").trim());
+    return { apiBase, apiKey };
+  }
   if (parsed.provider === 'runninghub' || isRunningHubChatModel(m)) {
     const apiBase = normalizeOpenAiApiBase(
       (process.env.RUNNINGHUB_LLM_API_BASE || "").trim() || RUNNINGHUB_LLM_DEFAULT_BASE
@@ -142,6 +156,9 @@ export function augmentChatCompletionsBody(
   body: Record<string, unknown>
 ): Record<string, unknown> {
   const out: Record<string, unknown> = { ...body };
+  if (!isAnthropicTextModel(model)) {
+    delete out.anthropicThinking;
+  }
   // APIMart（含 api.apib.ai 大陆入口）默认 SSE 流式；服务端需完整 JSON 响应
   if (isApimartGeminiFlashModel(model) && out.stream === undefined) {
     out.stream = false;
@@ -514,6 +531,9 @@ export function textLlmConfigError(model?: string): string {
   const parsed = parseTextLlmModel(String(model || ''));
   if (parsed.provider === 'apimart') {
     return "请先在 .env 中配置 APIMART_API_KEY 并重启服务。";
+  }
+  if (parsed.provider === 'moonshot') {
+    return "请先在 .env 中配置 MOONSHOT_API_KEY 并重启服务。";
   }
   if (isRunningHubChatModel(model || "")) {
     return "缺少 RunningHub 文本 LLM 配置。请在 .env 中设置 RUNNINGHUB_LLM_API_KEY（或复用 STORYBOARD_IMAGE_API_KEY），保存后重启 npm run dev。";

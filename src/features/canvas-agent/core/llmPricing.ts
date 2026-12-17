@@ -31,7 +31,7 @@ const DEFAULT_PRICING: Record<string, LlmPricing> = {
 };
 
 function stripProviderPrefix(model: string): string {
-  return String(model || '').trim().replace(/^(runninghub|apimart):/i, '');
+  return String(model || '').trim().replace(/^(runninghub|apimart|moonshot):/i, '');
 }
 
 function envPricing(): Record<string, LlmPricing> {

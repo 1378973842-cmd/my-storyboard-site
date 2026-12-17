@@ -72,7 +72,7 @@ import { groundedSearch } from './core/groundedSearch';
 import { buildCompositeFilterGraph, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
 import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, executeLiveTool, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
-import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
+import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
 import {
@@ -152,7 +152,7 @@ import { rollbackCanvasPlan } from './core/rollbackPlan';
 import { extractReasoningText } from './core/reasoning';
 import { replaceNodeTokens } from './core/displayText';
 import { COMBAT_ANCHOR_NOTICE, combatStageDecision } from './core/combatStage';
-import { isAnthropicTextModel, isRunningHubChatModel, parseTextLlmModel, textFromChatResponse } from '../../services/canvasTextLlmBridge';
+import { augmentChatCompletionsBody, isAnthropicTextModel, isMoonshotTextModel, isRunningHubChatModel, parseTextLlmModel, resolveTextLlmEnv, textFromChatResponse } from '../../services/canvasTextLlmBridge';
 import { splitPromptSections } from './core/promptIndex';
 import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, shouldAutoApproveVideoRun, shouldBlockDuplicateRun } from './core/runProposal';
 import { declaredNodeIds, missingDeclaredNodes, missingNodeIds } from './core/declaredNodes';
@@ -188,6 +188,7 @@ import {
 } from './server/agentApiKeyStore';
 import { extractPdfText, INVALID_PDF_ERROR, SCANNED_PDF_ERROR, ScriptDocumentError } from './server/scriptDocumentText';
 import { writeCanvasTaskResult } from '../../services/canvasTaskWriteback';
+import { initCanvasAgentLlmUsageSchema, recordLlmUsage } from './server/llmUsageStore';
 import { createMediaTaskQueue, ffmpegQueueSnapshot } from './server/mediaTaskQueue';
 import { ProposalPreviewCard } from './ui/ProposalPreviewCard';
 import { AssistantMarkdown } from './ui/assistantMarkdown';
@@ -10950,6 +10951,112 @@ function runBatchP24Regression(): void {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
+function runMoonshotIntegrationRegression(): void {
+  const parsedHighspeed = parseTextLlmModel('moonshot:kimi-k3.1-pro-highspeed');
+  assert.deepEqual(parsedHighspeed, { provider: 'moonshot', model: 'kimi-k3.1-pro-highspeed' });
+  assert.equal(isMoonshotTextModel('moonshot:kimi-k3.1-pro-highspeed'), true);
+  assert.equal(isMoonshotTextModel('moonshot:kimi-k3.1-pro'), true);
+  assert.equal(isMoonshotTextModel('apimart:claude-sonnet-5-5'), false);
+
+  assert.ok(AGENT_MODEL_OPTIONS.some((item) => item.id === 'moonshot:kimi-k3.1-pro-highspeed'));
+  assert.ok(AGENT_MODEL_OPTIONS.some((item) => item.id === 'moonshot:kimi-k3.1-pro'));
+
+  assert.equal(resolveMoonshotReasoningEffort('low'), 'low');
+  assert.equal(resolveMoonshotReasoningEffort('high'), 'high');
+  assert.equal(resolveMoonshotReasoningEffort('max'), 'max');
+  assert.equal(resolveMoonshotReasoningEffort('medium'), 'high');
+  assert.equal(resolveMoonshotReasoningEffort(''), 'high');
+  assert.equal(resolveMoonshotReasoningEffort(undefined), 'high');
+
+  const sanitizedBody = augmentChatCompletionsBody('kimi-k3.1-pro-highspeed', {
+    model: 'kimi-k3.1-pro-highspeed',
+    anthropicThinking: false,
+    stream: true,
+  });
+  assert.equal('anthropicThinking' in sanitizedBody, false);
+
+  const sanitizedTools = sanitizeTurnToolMessages([
+    {
+      role: 'assistant',
+      content: '',
+      reasoning_content: '需要先检查画布节点',
+      tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'search_canvas_nodes', arguments: '{}' } }],
+    },
+    { role: 'tool', tool_call_id: 'call_1', content: '{"ok":true}' },
+    {
+      role: 'assistant',
+      content: '',
+      reasoning_content: '   ',
+      tool_calls: [{ id: 'call_2', type: 'function', function: { name: 'search_canvas_nodes', arguments: '{}' } }],
+    },
+    { role: 'tool', tool_call_id: 'call_2', content: '{"ok":true}' },
+  ]);
+  assert.equal(sanitizedTools[0]?.reasoning_content, '需要先检查画布节点');
+  assert.equal('reasoning_content' in (sanitizedTools[2] || {}), false);
+
+  const anthropicReq = toAnthropicRequest({
+    model: 'claude-sonnet-5-5',
+    messages: [
+      { role: 'user', content: '查一下节点' },
+      ...sanitizedTools,
+    ],
+  });
+  const anthropicSerialized = JSON.stringify(anthropicReq);
+  assert.equal(anthropicSerialized.includes('reasoning_content'), false);
+
+  assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
+  assert.equal(agentPlaybooks.length, 8);
+
+  const memDb = new Database(':memory:');
+  try {
+    initCanvasAgentLlmUsageSchema(memDb);
+    recordLlmUsage(memDb, {
+      userId: 'u1',
+      canvasId: 'c1',
+      conversationId: 'conv1',
+      turnId: 'turn1',
+      model: 'moonshot:kimi-k3.1-pro-highspeed',
+      usage: {
+        prompt_tokens: 18454,
+        completion_tokens: 385,
+        prompt_tokens_details: { cache_write_tokens: 18432 },
+      },
+    });
+    recordLlmUsage(memDb, {
+      userId: 'u1',
+      canvasId: 'c1',
+      conversationId: 'conv1',
+      turnId: 'turn2',
+      model: 'moonshot:kimi-k3.1-pro-highspeed',
+      usage: {
+        prompt_tokens: 18931,
+        completion_tokens: 847,
+        prompt_tokens_details: { cached_tokens: 18432 },
+      },
+    });
+    const rows = memDb.prepare(
+      'SELECT turn_id, input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens FROM canvas_agent_llm_usage ORDER BY created_at ASC, rowid ASC',
+    ).all() as Array<{ turn_id: string; input_tokens: number; cache_creation_tokens: number; cache_read_tokens: number; output_tokens: number }>;
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows[0], {
+      turn_id: 'turn1',
+      input_tokens: 22,
+      cache_creation_tokens: 18432,
+      cache_read_tokens: 0,
+      output_tokens: 385,
+    });
+    assert.deepEqual(rows[1], {
+      turn_id: 'turn2',
+      input_tokens: 499,
+      cache_creation_tokens: 0,
+      cache_read_tokens: 18432,
+      output_tokens: 847,
+    });
+  } finally {
+    memDb.close();
+  }
+}
+
 await runBatchC2Regression();
 await runBatchDRegression();
 await runBatchGRegression();
@@ -10973,5 +11080,6 @@ await runBatchP2Regression();
 runShortDramaSkillRegression();
 runBatchP23Regression();
 runBatchP24Regression();
+runMoonshotIntegrationRegression();
 
 console.log('canvas-agent self-check: ok');
