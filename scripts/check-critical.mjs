@@ -14,7 +14,7 @@ const checks = [
   ["node", ["scripts/check-server-task-ledger.mjs"]],
   ["npx", ["tsx", "scripts/check-canvas-agent-conversations.ts"]],
   ["node", ["scripts/check-canvas-connect-reason.mjs"]],
-  ["node", ["--experimental-strip-types", "scripts/check-canvas-delete-save.mjs"]],
+  ["node", ["--import", "tsx", "scripts/check-canvas-delete-save.mjs"]],
   ["npx", ["tsx", "scripts/check-layer-decompose.ts"]],
 ];
 
@@ -33,5 +33,4 @@ for (const [command, args] of checks) {
 }
 
 console.log(`critical checks: ${checks.length}/${checks.length} passed`);
-
 

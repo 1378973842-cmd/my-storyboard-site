@@ -24621,6 +24621,7 @@ async function runReplicaAgent(nodeId, opts={}){
         scheduleSave();
         await saveCanvas();
         if(opts.cascade){
+            if(data.task_id) opts.onSubmitted?.();
             const status = await pollReplicaAgentTask(data.task_id);
             if(status !== 'completed') throw new Error(node.runError || (langIsEn() ? 'Replica Agent failed' : '复刻 Agent 失败'));
             node.runStatus = 'done';
@@ -24709,6 +24710,7 @@ async function runImageRepairAgent(nodeId, opts={}){
         refreshRunNodes(node, host);
         scheduleSave();
         await saveCanvas();
+        opts.onSubmitted?.();
         setStatus(langIsEn() ? `Repair Agent queued ×${count}` : `已排队 ${count} 个修图任务`);
     } catch(err) {
         syncAgentRunStatusAfterTask(node, {failed:!opts.cascade, error: err.message || String(err)});
@@ -37938,6 +37940,7 @@ async function runRhNode(nodeId, opts={}){
             });
         }
         scheduleSave();
+        if(pending) opts.onSubmitted?.();
         const status = await pollRunningHubTask(taskId);
         if(status === 'failed'){
             const errMsg = node.runError || tr('canvas.rhFailed');
@@ -38848,6 +38851,7 @@ async function runGeneratorSingle(gen, prompt, refs, opts={}){
     if(!pendingIds.some(id => isPendingActive(host, id))) return out;
     pendingIds.forEach((id, index) => stampPendingCanvasTask(gen, id, taskInfos[index]?.task_id));
     scheduleSave();
+    if(taskInfos.every(task => task?.task_id)) opts.onSubmitted?.();
     await saveCanvas();
     const pollAll = () => Promise.all(taskInfos.map(task => pollCanvasImageTask(task.task_id)));
     if(opts.cascade){
@@ -38915,6 +38919,7 @@ async function runGeneratorBatchParallel(gen, prompt, perItemJobs, opts={}){
     if(!specs.some(item => isPendingActive(host, item.pendingId))) return out;
     submitted.forEach(item => stampPendingCanvasTask(gen, item.pendingId, item.taskInfo?.task_id));
     scheduleSave();
+    if(submitted.every(item => item.taskInfo?.task_id)) opts.onSubmitted?.();
     await saveCanvas();
     let done = 0;
     const pollAll = async () => {
@@ -39041,6 +39046,7 @@ async function runGenerator(genId, opts={}){
         const singlePrompt = promptOptional ? prompt : (prompt || 'Edit the reference images.');
         await runGeneratorSingle(gen, singlePrompt, refs, {
             appendGenerated:Boolean(opts.cascade),
+            onSubmitted:opts.onSubmitted,
             cascade:Boolean(opts.cascade)
         });
         if(opts.cascade){
@@ -39214,6 +39220,7 @@ async function runVideoNode(nodeId, opts={}){
     if(!pendingIds.some(id => isPendingActive(host, id))) return;
     pendingIds.forEach((id, index) => stampPendingCanvasTask(node, id, taskInfos[index]?.task_id));
     scheduleSave();
+    if(taskInfos.every(task => task?.task_id)) opts.onSubmitted?.();
     await saveCanvas();
     const pollAll = () => Promise.all(taskInfos.map(task => pollCanvasVideoTask(task.task_id)));
     if(opts.cascade){
@@ -39845,7 +39852,7 @@ function rejectCanvasAgentExecution(node, message){
     return Promise.reject(new Error(message));
 }
 /** 委托既有单节点 runner；不复制或改变手动执行逻辑。 */
-export function executeCanvasAgentNodeSkill(nodeId){
+export function executeCanvasAgentNodeSkill(nodeId, onSubmitted){
     const id = String(nodeId || '');
     const node = nodes.find(item => item.id === id);
     if(!node) return Promise.reject(new Error(`Canvas node not found: ${nodeId}`));
@@ -39864,7 +39871,8 @@ export function executeCanvasAgentNodeSkill(nodeId){
             reject(new Error(message));
         }, canvasAgentExecutionTimeoutMs(node));
         (async () => {
-            const result = await runCascadeNodeByType(node, {cascade:true, agent:true});
+            // 上报 task_id 已绑定不等于执行成功；原来的等待、超时和失败结算保持不变。
+            const result = await runCascadeNodeByType(node, {cascade:true, agent:true, onSubmitted});
             // 轮询完成回调里，从清掉 _pending 到给 running 赋值之间禁止 await。
             // 这两步之间一旦让出，while 会在产出写回之前判定完成，Agent 读到的仍是旧产出（cascade:false 直接返回的那个缺陷）。
             // 现有测试只在函数返回后拍节点快照，构造不出这个间隙，所以抓不到。

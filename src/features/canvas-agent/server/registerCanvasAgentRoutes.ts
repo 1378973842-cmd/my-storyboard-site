@@ -79,6 +79,7 @@ type ChatBody = {
   mode?: string;
   visionImages?: unknown;
   runStates?: unknown;
+  watchingNodeIds?: unknown;
   askAnswer?: unknown;
   askAnswers?: unknown;
   continueJobId?: string;
@@ -463,13 +464,18 @@ export function registerCanvasAgentRoutes(
         seq: traceSeq,
       });
     };
-    if (!isSelfCheckRuntime && askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '批准') {
-      const text = '已提交节点生成任务（生成过程异步执行，完成后将自动进行视觉核验，期间可继续调整其他节点）。';
-      streamText(res, text);
+    if ((!isSelfCheckRuntime || Array.isArray(body.watchingNodeIds)) && askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '批准') {
+      let watchingNodeIds: string[] = [];
       if (db && conversation && jobId) {
-        const watchingNodeIds = latestRunApprovalNodeIds(db, req.authUser?.id || '', conversation.id, askAnswer.cardId);
+        watchingNodeIds = latestRunApprovalNodeIds(db, req.authUser?.id || '', conversation.id, askAnswer.cardId, body.watchingNodeIds);
         if (watchingNodeIds.length) setAgentJobWatchingNodeIds(db, req.authUser?.id || '', jobId, watchingNodeIds);
       }
+      const text = Array.isArray(body.watchingNodeIds) && !body.watchingNodeIds.length
+        ? '没有节点成功提交，请检查画布或提案上的错误。'
+        : !watchingNodeIds.length && Array.isArray(body.watchingNodeIds)
+          ? '任务已提交，但未匹配到审批卡，重新打开后请手动核验结果。'
+          : '已提交节点生成任务（生成过程异步执行，完成后将自动进行视觉核验，期间可继续调整其他节点）。';
+      streamText(res, text);
       if (db && conversation) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, {});
       if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'finish', { result: { approved: true } });
       if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: text.length, proposalActions: 0 });
@@ -5118,7 +5124,6 @@ export function registerCanvasAgentRoutes(
     }
   });
 }
-
 
 
 

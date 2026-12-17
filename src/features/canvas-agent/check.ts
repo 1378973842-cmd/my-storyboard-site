@@ -2177,6 +2177,10 @@ const wakeReady = evaluateAutoWake(wakeInput);
 assert.equal(wakeReady.action, 'wake');
 assert.deepEqual(wakeReady.done.sort(), ['a', 'b', 'c']);
 assert.equal(evaluateAutoWake({ ...wakeInput, alreadyWoken: true }).action, 'wait');
+assert.equal(evaluateAutoWake({ ...wakeInput, nodes: wakeNodes.slice(1) }).action, 'wait');
+assert.equal(evaluateAutoWake({ ...wakeInput, nodes: [
+  ...wakeNodes.slice(1), { id: 'a', type: 'generator', runStatus: 'running', url: '/old.png' },
+] }).action, 'wait');
 const selectionIndex = compactCanvasIndex([
   { id: 'n1', title: '节点一', type: 'generator', runStatus: 'done', prompt: 'secret', generatedOutputs: ['/x.jpg'] },
   { id: 'n2', title: '节点二', type: 'video', runStatus: 'running', prompt: 'secret' },
@@ -7856,6 +7860,47 @@ try {
     const wakeJson = await wakeRes.json() as { needsWakeup?: boolean; hasActiveWorkflow?: boolean };
     assert.equal(wakeJson.needsWakeup, true);
     assert.equal(wakeJson.hasActiveWorkflow, false);
+
+    // 模拟批准后关页：旧提案已不是 pending，新 job 必须持有整批真实 ID，重开时不能审旧图。
+    {
+      const userId = 'user-guard-1';
+      const batchBoard = createCanvas({ title: '批量审批刷新' }, { userId });
+      const batchConv = createCanvasAgentConversation(guardDb, userId, batchBoard.id, '批量审批刷新');
+      const ids = Array.from({ length: 7 }, (_, i) => `gen_reopen_${i}`);
+      const batchNodes = ids.map((id, i) => ({ id, type: 'generator', url: `/old-${i}.png`, runStatus: i < 5 ? 'done' : 'running' }));
+      saveCanvas(batchBoard.id, { nodes: batchNodes, connections: [] }, { userId });
+      const card = approveRunCard(['temp', ...ids.slice(1), 'not-submitted'])!;
+      const wakeUrl = `${baseUrl}/api/canvas-agent/conversations/${batchConv.id}/pending-wakeup`;
+      for (const status of ['applying', 'applied'] as const) {
+        const proposal = { ...raceProposal, id: `batch-${status}`, status };
+        appendCanvasAgentMessage(guardDb, userId, batchConv.id, 'assistant', '', { proposal, asks: [card] });
+        updateCanvasAgentProposalOutcome(guardDb, userId, proposal.id, {
+          ...diskProposalOutcome(proposal), idMap: { temp: ids[0] },
+        });
+        const res = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            canvasId: batchBoard.id, conversationId: batchConv.id,
+            askAnswer: { mode: card.mode, cardId: card.id, selected: ['批准'] },
+            watchingNodeIds: [...ids, ids[0], 'outside-card'],
+          }),
+        });
+        assert.equal(res.status, 200);
+        assert.match(await res.text(), /已提交节点生成任务/);
+        const jobs = listAgentJobs(guardDb, userId, { conversationId: batchConv.id });
+        assert.deepEqual(jobs[0].watching_node_ids, ids);
+        const waiting = await (await fetch(wakeUrl)).json() as { needsWakeup: boolean; watchingNodeIds: string[] };
+        assert.equal(waiting.needsWakeup, false);
+        assert.deepEqual(waiting.watchingNodeIds, ids);
+      }
+      batchNodes[5].runStatus = 'done';
+      batchNodes[6].runStatus = 'failed';
+      saveCanvas(batchBoard.id, { nodes: batchNodes, connections: [] }, { userId });
+      const ready = await (await fetch(wakeUrl)).json() as { needsWakeup: boolean; completedIds: string[]; failedIds: string[] };
+      assert.equal(ready.needsWakeup, true);
+      assert.deepEqual(ready.completedIds, ids.slice(0, 6));
+      assert.deepEqual(ready.failedIds, ids.slice(6));
+    }
 
     // 2) 真制作流程：调用 start_production_task 后必须同步落库 skill/stage 且不误杀
     const wfConv = createCanvasAgentConversation(guardDb, 'user-guard-1', board.id, '做一个15秒国漫短片');

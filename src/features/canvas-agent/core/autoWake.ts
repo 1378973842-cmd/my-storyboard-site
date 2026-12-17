@@ -24,6 +24,8 @@ export type AutoWakeInput = {
 function mediaState(node: CanvasNodeSnapshot | undefined): 'created' | 'generated' | 'failed' {
   if (!node) return 'created';
   const record = node as unknown as Record<string, unknown>;
+  // 重跑时旧图、历史与上次失败信息可能仍在；必须先等本次生成进入终态。
+  if (record.running || /^(running|queued|pending)$/i.test(String(record.runStatus || ''))) return 'created';
   const raw = record.agentLastError;
   const message = raw && typeof raw === 'object'
     ? String((raw as { message?: unknown }).message || '').trim()
@@ -47,7 +49,7 @@ function mediaState(node: CanvasNodeSnapshot | undefined): 'created' | 'generate
  */
 export function evaluateAutoWake(input: AutoWakeInput): AutoWakeDecision {
   const nodeById = new Map(input.nodes.map((node) => [String(node.id || ''), node]));
-  const watched = input.watchedIds.filter((id) => nodeById.has(id));
+  const watched = [...input.watchedIds];
   const fallback = (input.fallbackIds || []).filter((id) => nodeById.has(id));
   const targets = watched.length ? watched : fallback;
   const signature = [...targets].sort().join(',');

@@ -728,6 +728,7 @@ export function appendCanvasAgentMessage(
 
 export type CanvasAgentProposalOutcome = {
   status: string;
+  idMap?: Record<string, string>;
   error: string | null;
   partialSkipped: number | null;
   droppedConnects: number | null;
@@ -749,7 +750,8 @@ export function updateCanvasAgentProposalOutcome(
        '$.proposal.error', ?,
        '$.proposal.partialSkipped', ?,
        '$.proposal.droppedConnects', ?,
-       '$.proposal.reason', ?
+       '$.proposal.reason', ?,
+       '$.proposal.idMap', json(COALESCE(?, json_extract(metadata_json, '$.proposal.idMap'), '{}'))
      )
      WHERE user_id = ?
        AND json_extract(metadata_json, '$.proposal.id') = ?`
@@ -759,6 +761,7 @@ export function updateCanvasAgentProposalOutcome(
     outcome.partialSkipped,
     outcome.droppedConnects,
     outcome.reason,
+    outcome.idMap ? JSON.stringify(outcome.idMap) : null,
     userId,
     proposalId,
   );

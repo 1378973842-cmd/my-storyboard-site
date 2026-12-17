@@ -51,7 +51,23 @@ const canConnectDefs = source.match(/function canConnect\(/g) || [];
 assert.equal(canConnectDefs.length, 1);
 // 28 → 30：图层拆分新增 2 处（原图 → 图层节点、图层节点 → 合并图）都带 canConnect 守卫
 // 30 → 32：图层扩展再增 2 处（图层节点 → 单层拆出图片、图层节点 → 识别文字文本节点）
-assert.equal(canConnectCalls.length - canConnectDefs.length, 32);
+// 32 → 36：批量拆图、单图各 1 处；图生视频 2 处（锚点 → 首帧 → 视频）。
+// 36 → 38：NB3 生成器 → 多结果图片、生成器 → 拆分图层组各 1 处。
+assert.equal(canConnectCalls.length - canConnectDefs.length, 38);
+// 同时检查新增守卫所在的函数和端点，避免其他调用恰好抵消缺失的守卫。
+for (const [name, endpoints] of [
+  ['spawnImagesFromUrls', ['anchorNode.id, imageNode.id']],
+  ['spawnImageFromImageUrl', ['anchorNode.id, imageNode.id']],
+  ['spawnVideoFromImageUrl', ['anchorNode.id, imageNode.id', 'imageNode.id, videoNode.id']],
+  ['spawnNb3MultiResultNodes', ['gen.id, next.id']],
+  ['spawnNb3LayerGroupFromImages', ['gen.id, group.id']],
+]) {
+  const start = source.indexOf(`function ${name}(`);
+  const end = source.indexOf('\n}', start);
+  assert.ok(start >= 0 && end > start, `missing ${name}`);
+  const guards = [...source.slice(start, end).matchAll(/if\s*\(\s*canConnect\(([^)]+)\)/g)];
+  assert.deepEqual(guards.map((match) => match[1]), endpoints, name);
+}
 assert.equal((source.match(/canvasAgentConnectRejectReason\(/g) || []).length, 2);
 assert.equal(source.includes('Invalid canvas connection'), false);
 assert.equal(

@@ -91,8 +91,17 @@ function connect() {
 }
 
 async function main() {
+  const hudDir = path.join(ROOT, 'dist', 'slots-hud');
+  for (const name of ['top-bar.png', 'bottom-bar.png']) {
+    const file = statSync(path.join(hudDir, name), { throwIfNoEntry: false });
+    if (!file?.isFile() || !file.size) {
+      throw new Error(`缺少有效的 dist/slots-hud/${name}，请检查 public/slots-hud 并重新构建`);
+    }
+  }
+
   const conn = await connect();
   console.log('>>> SSH 已连接，拉取代码并安装依赖…');
+  // prompts/ 和 skills/ 由下方 Git 同步，发布前需将对应变更推到 deploy 分支。
   await sshExec(
     conn,
     // 2G ECS：不要装 transformers/onnxruntime（GitHub 302 + OOM）。从 package.json/lock 卸掉再装其余依赖。
@@ -110,6 +119,8 @@ async function main() {
   await sftpUploadDir(sftp, path.join(ROOT, 'dist', 'assets'), `${REMOTE}/dist/assets`);
   console.log('>>> 上传 dist/canvas …');
   await sftpUploadDir(sftp, path.join(ROOT, 'dist', 'canvas'), `${REMOTE}/dist/canvas`);
+  console.log('>>> 上传 dist/slots-hud …');
+  await sftpUploadDir(sftp, hudDir, `${REMOTE}/dist/slots-hud`);
   console.log('>>> 上传 dist/index.html …');
   await sftpUploadFile(sftp, path.join(ROOT, 'dist', 'index.html'), `${REMOTE}/dist/index.html`);
   const versionJson = path.join(ROOT, 'dist', 'version.json');

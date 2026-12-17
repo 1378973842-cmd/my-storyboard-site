@@ -354,6 +354,8 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           proposalId,
           {
             status,
+            ...(status === 'applied' && req.body?.idMap && typeof req.body.idMap === 'object' && !Array.isArray(req.body.idMap)
+              ? { idMap: req.body.idMap as Record<string, string> } : {}),
             error: typeof rawError === 'string' && rawError ? rawError : null,
             partialSkipped: typeof rawSkipped === 'number' && Number.isFinite(rawSkipped) ? rawSkipped : null,
             droppedConnects: typeof rawDropped === 'number' && Number.isFinite(rawDropped) && rawDropped > 0
@@ -644,7 +646,7 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
         const pendingIds: string[] = [];
         for (const nodeId of job.watching_node_ids) {
           const node = nodes.find((item) => String(item.id || '') === nodeId);
-          if (!node) {
+          if (!node || node.running || /^(running|queued|pending)$/i.test(String(node.runStatus || ''))) {
             pendingIds.push(nodeId);
             continue;
           }
@@ -657,7 +659,7 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           else pendingIds.push(nodeId);
         }
         if ((!completedIds.length && !failedIds.length) || pendingIds.length) {
-          return res.json({ needsWakeup: false, hasActiveWorkflow });
+          return res.json({ needsWakeup: false, hasActiveWorkflow, watchingNodeIds: job.watching_node_ids });
         }
         const labelOf = (nodeId: string) => String(nodes.find((item) => String(item.id || '') === nodeId)?.title || nodeId);
         const summary = [

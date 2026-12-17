@@ -1745,7 +1745,7 @@ export function AgentFloatingPanel({
   }, [replaceProposals]);
 
   const applyProposal = useCallback(
-    async (proposal: ActionProposal, approvedNodeIds?: string[]) => {
+    async (proposal: ActionProposal, approvedNodeIds?: string[], onSubmitted?: (ids: string[]) => void) => {
       if (proposal.status !== 'pending' && proposal.status !== 'exec_failed') return;
       const retryingFailed = proposal.status === 'exec_failed';
       if (retryingFailed) updateProposal(proposal.id, { status: 'applying', error: '' });
@@ -1761,7 +1761,8 @@ export function AgentFloatingPanel({
       }
       // 作业账本：批准即从「等用户」进「执行中」。失败不影响画布操作。
       const proposalJobId = jobIdOfProposal(proposal);
-      if (proposalJobId) {
+      // 答卡会结束旧 job。由提交后的批准请求给新 job 登记监听，避免 execute 和 finish 竞争。
+      if (proposalJobId && !onSubmitted) {
         void ackAgentJob(proposalJobId, 'execute', {
           stepTotal: runNodeIds.length || 1,
           result: { proposalId: proposal.id, runNodeIds },
@@ -1794,6 +1795,7 @@ export function AgentFloatingPanel({
                 ...(step.message ? { error: step.message } : {}),
               }).catch(() => { /* 观察写不上不阻断 */ });
             },
+            onSubmitted,
           );
           if (result.effected.length || result.changelog) {
             updateProposal(proposal.id, { effectedNodes: result.effected, changelog: result.changelog });
@@ -1823,7 +1825,7 @@ export function AgentFloatingPanel({
           log.state === 'queued' ? { ...log, state: logState } : log
         )));
       }
-      if (proposalJobId) {
+      if (proposalJobId && !onSubmitted) {
         void ackAgentJob(proposalJobId, 'finish', {
           result: { proposalId: proposal.id, status: settled || '' },
         }).catch(() => { /* 账本失败不阻断 */ });
@@ -2348,9 +2350,7 @@ export function AgentFloatingPanel({
     if (waitingForAnswer) return;
     const nodes = getCanvasSnapshot().nodes;
     const isWorkflowWakeup = Boolean(sessionPlaybookRef.current || playbookIdRef.current || hasActiveWorkflowRef.current);
-    const watched = [...autoWatchRef.current].filter((nodeId) => (
-      nodes.some((node) => node.id === nodeId)
-    ));
+    const watched = [...autoWatchRef.current];
     // 审批卡上的 id 可能对不上（临时 id/换版本）：仅在活跃制作流程中退化为按标题盯锚点节点。
     const anchorNodes = isWorkflowWakeup
       ? nodes.filter((node) => {
@@ -2427,12 +2427,19 @@ export function AgentFloatingPanel({
       && !currentAnswers[`${latestAssistant.id}:${card.id}`]
     )));
     if (waitingForAnswer) return;
-    checkedWakeupConversationRef.current = conversationId;
     let cancelled = false;
     const checkPendingWakeup = async () => {
       const pending = await getPendingAgentWakeup(conversationId);
-      if (cancelled || !pending.needsWakeup) return;
+      if (cancelled || conversationIdRef.current !== conversationId) return;
+      checkedWakeupConversationRef.current = conversationId;
       if (pending.hasActiveWorkflow) hasActiveWorkflowRef.current = true;
+      if (!pending.needsWakeup) {
+        // 重开时可能只完成了前几张；把整批交还现有的画布监听，不能只盯余下的节点。
+        if (pending.watchingNodeIds.length && !autoWatchRef.current.size) {
+          autoWatchRef.current = new Set(pending.watchingNodeIds);
+        }
+        return;
+      }
       const isWorkflowWakeup = Boolean(
         pending.hasActiveWorkflow
         || sessionPlaybookRef.current
@@ -2631,28 +2638,38 @@ export function AgentFloatingPanel({
     abortRef.current = controller;
     let nodesDispatched = false;
     void (async () => {
+      let watchingNodeIds: string[] | undefined;
       if (runNodes.length) {
         const pending = proposalsRef.current.find((proposal) => (
-          proposal.status === 'pending'
+          proposal.messageId === messageId && proposal.status === 'pending'
           && proposal.actions.some((action) => (
             action.type === 'execute_node_skill'
             && (runNodes.includes(action.nodeId) || runNodes.includes(lastIdMapRef.current[action.nodeId] || ''))
           ))
         ));
         nodesDispatched = true;
-        if (pending) {
-          await applyRef.current(pending, runNodes);
-        } else {
+        // 只等待整批 task_id 绑定；原执行 Promise 在后台继续结算提案、失败及逐步观察。
+        watchingNodeIds = await new Promise<string[]>((submitted, reject) => {
           // 混合提案的结构已经落板，没有 pending 提案可挂。上面那张活卡校验保证：
           // 跑的就是卡上列出的这批节点，且内容仍是发出卡时的那一份。
-          await batchApplyChanges(
-            runNodes.map((nodeId) => ({ type: 'execute_node_skill', nodeId })),
-            undefined,
-            undefined,
-            conversationIdRef.current,
-            [...citedNodesRef.current, ...effectedRef.current.map((node) => node.id)],
-          );
-        }
+          const execution = pending
+            ? applyRef.current(pending, runNodes, submitted)
+            : batchApplyChanges(
+              runNodes.map((nodeId) => ({ type: 'execute_node_skill', nodeId })),
+              undefined,
+              undefined,
+              conversationIdRef.current,
+              [...citedNodesRef.current, ...effectedRef.current.map((node) => node.id)],
+              undefined,
+              submitted,
+            );
+          // 整批前置拒绝时不会进入 runner，也必须解除等待。
+          void execution.then(() => submitted([]), reject);
+        });
+        if (activeStreamIdRef.current !== streamId) return;
+        autoWatchRef.current = new Set(watchingNodeIds);
+        anchorWatchRef.current = false;
+        wokenBatchSignaturesRef.current.delete([...watchingNodeIds].sort().join(','));
       }
       const latestSnapshot = getCanvasSnapshot();
       if (runNodes.length) {
@@ -2667,6 +2684,7 @@ export function AgentFloatingPanel({
         message: '',
         model: agentModel,
         askAnswer: effectiveAnswer,
+        watchingNodeIds,
         messages: [...messages, ...prior],
         snapshot: latestSnapshot,
         conversationId: conversationId || undefined,
@@ -5211,6 +5229,4 @@ export function AgentFloatingPanel({
     portalRoot,
   );
 }
-
-
 

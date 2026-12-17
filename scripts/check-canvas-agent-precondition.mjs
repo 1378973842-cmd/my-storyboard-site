@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import { settleAgentStaleAfterExecution, nodeLifecycle, assertAgentCanExecute } from '../src/features/canvas-agent/core/operatingModel.ts';
 import { settleBatchProposal, pendingExecutionFeedback } from '../src/features/canvas-agent/core/proposal.ts';
 import { serializeCanvasContext } from '../src/features/canvas-agent/core/contextSerializer.ts';
+import { runApprovedBatch } from '../src/features/canvas-agent/core/executionOrder.ts';
 
 const lines = fs.readFileSync('src/lib/infiniteCanvas/canvasEngine.js', 'utf8').split(/\n/);
 function sliceFn(start){
@@ -21,6 +22,9 @@ const engineFns = [
     'function isNodeDisabled(node){',
     'function isMxShellFamilyAgent(nodeOrType){',
     'function isMxShellPolishAgent(nodeOrType){',
+    'function normalizeLegacyImageModelId(value){',
+    'function isNanoBanana3Model(model){',
+    'function normalizeNb3Mode(raw){',
     'function composeGeneratorPrompt(gen, sources){',
     'function rejectCanvasAgentPrecondition(node, message, opts, recordStatus){',
     'async function runViewpointAgent(nodeId, opts={}){',
@@ -30,6 +34,15 @@ const engineFns = [
     'async function runDeepWhiteShotAgent(nodeId, opts={}){',
     'async function runScreenwritingAgent(nodeId, opts={}){',
     'async function runPixarAdScriptAgent(nodeId, opts={}){',
+    'function normalizeBatchPosterPipelineMode(mode){',
+    'function batchPosterSlotSnapshot(slot, index, pipelineMode){',
+    'function persistBatchPosterSlots(node, slots, pipelineMode){',
+    'function isVideoUrl(url){',
+    'function isAudioUrl(url){',
+    'function isTextUrl(url){',
+    'function outputUrlValue(item){',
+    'function mediaKindForOutputItem(item){',
+    'function mergeGeneratedOutputs(node, outputs, append=false){',
     'async function runBatchPosterAgent(nodeId, opts={}){',
     'async function runNineGridPhaseA(nodeId, opts={}){',
     'async function runNineGridPhaseB(nodeId, opts={}){',
@@ -53,7 +66,7 @@ const engineFns = [
     'async function runCanvasGenerate(nodeId){',
     'function canvasRunTypes(){',
     'function stampCanvasAgentLastError(node, message){',
-    'function executeCanvasAgentNodeSkill(nodeId){',
+    'function executeCanvasAgentNodeSkill(nodeId, onSubmitted){',
     'function flushCanvasAgentSave(){',
 ].map(sliceFn).join('\n');
 
@@ -229,7 +242,10 @@ async function buildGeneratorTaskPayload(){ return {}; }
 function dropUnboundGenPending(){}
 function pendingHostForNode(node){ return node; }
 function isPendingActive(){ return true; }
-function stampPendingCanvasTask(){}
+function stampPendingCanvasTask(node, pendingId, taskId){
+    if(taskId) gate.bound?.push(node.id);
+    return Boolean(taskId);
+}
 async function saveCanvas(){}
 async function responseErrorMessage(_res, fallback){ return fallback || 'failed'; }
 function resolveVideoProviderId(id){ return id || 'comfly'; }
@@ -254,6 +270,7 @@ function syncAgentRunStatusAfterTask(gen, opts){
 }
 async function pollCanvasImageTask(){
     reached.push('image-poll');
+    if(gate.holdPoll) await gate.holdPoll;
     const node = nodes.find((item) => item.type === 'generator');
     if(gate.genFail){
         if(node){ node.runStatus = 'failed'; node.runError = gate.genFail; }
@@ -264,6 +281,7 @@ async function pollCanvasImageTask(){
 }
 async function pollCanvasVideoTask(){
     reached.push('video-poll');
+    if(gate.holdPoll) await gate.holdPoll;
     const node = nodes.find((item) => item.type === 'video');
     if(gate.videoFail){
         if(node){ node.runStatus = 'failed'; node.runError = gate.videoFail; }
@@ -310,7 +328,7 @@ async function brainstormBatchPosterThemes(){ return [{ theme: '夜戏' }]; }
 async function runBatchPosterImageSlot(){
     reached.push('poster');
     if(gate.posterFail) return { status: 'failed', error: gate.posterFail };
-    return { status: 'succeeded' };
+    return { status: 'succeeded', url: '/poster-result.png' };
 }
 function finishBatchPosterRun(node, _token, opts){
     if(opts && opts.error){
@@ -795,6 +813,44 @@ armPrompt();
 gate.videoOk = true;
 await expectSuccess('success-video', videoNode);
 
+// 混合图/视频批准：人为挂起所有轮询，超过 5 路和旧 12 节点预算也要先拿齐 task_id。
+{
+    fresh('generator');
+    nodes.length = 0;
+    const ids = Array.from({ length: 20 }, (_, i) => `batch-${i}`);
+    ids.forEach((id, i) => nodes.push(blank(i % 2 ? 'video' : 'generator', { id })));
+    armPrompt();
+    gate.imageOk = gate.videoOk = true;
+    gate.bound = [];
+    let release;
+    gate.holdPoll = new Promise(resolve => { release = resolve; });
+    const reports = [];
+    let completed = 0;
+    const execution = runApprovedBatch([...ids, ids[0], 'missing-node'], async (id, submitted) => {
+        try {
+            await api.executeCanvasAgentNodeSkill(id, submitted);
+            completed++;
+            return true;
+        } catch (err) {
+            assert.equal(id, 'missing-node', String(err));
+            return false;
+        }
+    }, accepted => reports.push({ accepted, bound: [...gate.bound] }));
+    await new Promise(resolve => setImmediate(resolve));
+    const doneBeforeRelease = completed;
+    const reportsBeforeRelease = reports.slice();
+    release();
+    await execution;
+    delete gate.holdPoll;
+    delete gate.bound;
+    assert.equal(doneBeforeRelease, 0);
+    assert.equal(reportsBeforeRelease.length, 1);
+    assert.deepEqual(reportsBeforeRelease[0].accepted, ids);
+    assert.deepEqual(reportsBeforeRelease[0].bound.sort(), [...ids].sort());
+    assert.equal(completed, ids.length);
+    assert.equal(reports.length, 1);
+}
+
 const replicaNode = fresh('replicaAgent');
 gate.background = { id: 'img', url: '/a.png' };
 gate.replicaRun = true;
@@ -802,7 +858,10 @@ await expectSuccess('success-replica', replicaNode);
 
 const posterNode = fresh('batchPosterAgent', { batch_count: 1 });
 gate.poster = { url: '/poster.png' };
-await expectSuccess('success-poster', posterNode);
+const posterResult = await expectSuccess('success-poster', posterNode);
+assert.equal(posterResult.saved.lastBatchSlots?.[0]?.status, 'succeeded');
+assert.equal(posterResult.saved.lastBatchSlots?.[0]?.url, '/poster-result.png');
+assert.deepEqual(posterResult.saved.generatedOutputs, ['/poster-result.png']);
 
 const busy = 'RunningHub 任务失败 [1011]：The service is currently busy. Please try again later. | 当前服务繁忙，请稍后重试';
 const genFail = fresh('generator');

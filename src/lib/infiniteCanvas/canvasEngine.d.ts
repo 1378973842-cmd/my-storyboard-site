@@ -99,7 +99,7 @@ export function applyServerCanvasMutation(mutation: {
   connections?: Array<Record<string, unknown>>;
   updatedAt?: number;
 }): void;
-export function executeCanvasAgentNodeSkill(nodeId: string): Promise<unknown>;
+export function executeCanvasAgentNodeSkill(nodeId: string, onSubmitted?: () => void): Promise<unknown>;
 export function withCanvasAgentNode(
   nodeId: string,
   mutate: (node: Record<string, unknown> & { id: string }) => void,

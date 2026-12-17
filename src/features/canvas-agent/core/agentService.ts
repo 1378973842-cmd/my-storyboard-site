@@ -20,6 +20,7 @@ export type AgentStreamRequest = {
   attachments?: Array<{ url: string; media: 'image' | 'video' }>;
   citedNodeIds?: readonly string[];
   askAnswer?: AgentChatMessage['askAnswer'];
+  watchingNodeIds?: string[];
   askAnswers?: AgentChatMessage['askAnswers'];
   continueJobId?: string;
   regenerate?: boolean;
@@ -42,11 +43,22 @@ export async function streamCanvasAgent(request: AgentStreamRequest): Promise<vo
     ...request,
     citedNodeIds: (request.citedNodeIds || []).filter((id) => request.message.includes(id)),
   };
+  // 批准只需登记任务，不发送整张画布与聊天历史；小请求可在刷新时继续送达。
+  const approval = request.askAnswer?.mode === 'approve_run_node'
+    && request.askAnswer.selected[0] === '批准' && Array.isArray(request.watchingNodeIds);
   const response = await fetch('/api/canvas-agent/chat', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-    body: JSON.stringify({
+    keepalive: approval,
+    body: JSON.stringify(approval ? {
+      canvasId: request.snapshot.canvasId,
+      conversationId: request.conversationId,
+      model: request.model,
+      playbookId: request.playbookId,
+      askAnswer: request.askAnswer,
+      watchingNodeIds: request.watchingNodeIds,
+    } : {
       message: request.message,
       model: request.model,
       canvasId: request.snapshot.canvasId,
@@ -73,7 +85,7 @@ export async function streamCanvasAgent(request: AgentStreamRequest): Promise<vo
       ...(request.regenerate ? { regenerate: true } : {}),
       ...(request.cancelMarker ? { cancelMarker: request.cancelMarker } : {}),
     }),
-    signal: request.signal,
+    signal: approval ? undefined : request.signal,
   });
   if (!response.ok || !response.body) {
     let error = `Agent 请求失败 (${response.status})`;

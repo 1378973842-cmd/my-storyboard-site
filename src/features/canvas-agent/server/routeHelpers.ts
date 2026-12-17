@@ -429,6 +429,7 @@ export function latestRunApprovalNodeIds(
   userId: string,
   conversationId: string,
   cardId = '',
+  submitted?: unknown,
 ): string[] {
   const row = db.prepare(
     `SELECT metadata_json FROM canvas_agent_messages
@@ -438,13 +439,20 @@ export function latestRunApprovalNodeIds(
   ).get(conversationId, userId) as { metadata_json?: string } | undefined;
   if (!row?.metadata_json) return [];
   try {
-    const parsed = JSON.parse(String(row.metadata_json || '{}')) as { asks?: AskCard[]; proposal?: { status?: string } };
+    const parsed = JSON.parse(String(row.metadata_json || '{}')) as {
+      asks?: AskCard[];
+      proposal?: { status?: string; idMap?: Record<string, string> };
+    };
     const proposalStatus = String(parsed.proposal?.status || 'pending').toLowerCase();
-    if (proposalStatus !== 'pending') return [];
+    // 仅登记当前卡片中确已提交的节点；结构已落板或快任务已结算时并非 pending。
+    if (submitted === undefined && proposalStatus !== 'pending') return [];
+    if (!['pending', 'applying', 'applied', 'partial', 'exec_failed'].includes(proposalStatus)) return [];
     const cards = Array.isArray(parsed.asks) ? parsed.asks : [];
-    const card = (cardId ? cards.find((item) => item.id === cardId) : null)
-      || [...cards].reverse().find((item) => item.mode === 'approve_run_node');
-    return [...new Set((card?.node_keys || []).map((id) => String(id || '').trim()).filter(Boolean))];
+    const card = [...cards].reverse().find((item) => item.mode === 'approve_run_node' && (!cardId || item.id === cardId));
+    const ids = [...new Set((card?.node_keys || []).map((id) => String(parsed.proposal?.idMap?.[id] || id).trim()).filter(Boolean))];
+    if (submitted === undefined) return ids;
+    if (!Array.isArray(submitted) || !cardId) return [];
+    return ids.filter((id) => submitted.includes(id));
   } catch {
     return [];
   }

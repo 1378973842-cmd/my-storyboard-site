@@ -143,3 +143,29 @@ export function sortBatchExecutions(
   });
   return ordered.map((index) => executions[index]);
 }
+
+/** 一次启动全部已批准节点。task_id 绑定与执行结算是两个不同的时间点。
+ * 无异步任务的 runner 以返回为准；前置失败不占住提交屏障，也不加入待审图清单。 */
+export async function runApprovedBatch(
+  nodeIds: string[],
+  execute: (id: string, submitted: () => void) => Promise<boolean>,
+  onSubmitted: (ids: string[]) => void,
+): Promise<void> {
+  const ids = [...new Set(nodeIds)];
+  const awaiting = new Set(ids);
+  const accepted = new Set<string>();
+  if (!ids.length) onSubmitted([]);
+  await Promise.all(ids.map(async (id) => {
+    const report = (ok: boolean) => {
+      if (!awaiting.delete(id)) return;
+      if (ok) accepted.add(id);
+      if (!awaiting.size) onSubmitted(ids.filter((key) => accepted.has(key)));
+    };
+    let ok = false;
+    try {
+      ok = await execute(id, () => report(true));
+    } finally {
+      report(ok);
+    }
+  }));
+}

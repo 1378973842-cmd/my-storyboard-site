@@ -25,7 +25,7 @@ import { changelogFromActions, effectedFromApply } from './effectLedger';
 import { citationsForApply, droppedConnectCount, settleReferenceActions } from './referencePrompt';
 import { rejectUnknownCanvasParamKeys } from '../tools/skillRegistry';
 import { normalizeCanvasActions, openBatchProgress } from './proposal';
-import { assertNoExecutionCycle, sortBatchExecutions } from './executionOrder';
+import { assertNoExecutionCycle, runApprovedBatch, sortBatchExecutions } from './executionOrder';
 import { invalidationActions } from './invalidation';
 import {
   applyRebuildGuards,
@@ -148,9 +148,9 @@ export function updateNodeParams(nodeId: string, patch: Record<string, any>): vo
   applyCanvasAgentActions([action, ...invalidationActions(snapshot, [action])]);
 }
 
-async function executeAndSettle(nodeId: string): Promise<any> {
+async function executeAndSettle(nodeId: string, onSubmitted?: () => void): Promise<any> {
   try {
-    const result = await executeCanvasAgentNodeSkill(nodeId);
+    const result = await executeCanvasAgentNodeSkill(nodeId, onSubmitted);
     // 这是 D3 那一类的兜底：runner 不抛错、
     // 但节点上留下了失败标记时，外层不能当成成功。
     // 它覆盖修图那种「等待盖得住、失败被消化」的路径，
@@ -263,6 +263,7 @@ export async function batchApplyChanges(
   conversationId?: string,
   sessionCitedNodes?: readonly string[],
   onStep?: (step: BatchStepEvent) => void,
+  onBatchSubmitted?: (nodeIds: string[]) => void,
 ): Promise<{
   choices: ImpactChoice[];
   skippedCount: number;
@@ -307,8 +308,9 @@ export async function batchApplyChanges(
     : { idMap: {} as Record<string, string> };
   const resolveExecutionId = (nodeId: string) => result.idMap[nodeId] || nodeId;
   const ordered = sortBatchExecutions(executions, snapshot, guarded, resolveExecutionId);
-  const runnable = ordered.slice(0, 12);
-  const overflow = ordered.slice(12);
+  // 明确批准的卡片已校验范围，不能在第 12 个节点后静默截断。其他入口保留原预算。
+  const runnable = onBatchSubmitted ? ordered : ordered.slice(0, 12);
+  const overflow = ordered.slice(runnable.length);
   const budgetNodes = runnable.map((action) => {
     const nodeId = resolveExecutionId(action.nodeId);
     return getCanvasSnapshot().nodes.find((node) => node.id === nodeId) || { id: nodeId, type: action.nodeId };
@@ -327,17 +329,12 @@ export async function batchApplyChanges(
   const markProgress = openBatchProgress(ordered.length, onProgress);
   // 兼容历史静态断言的可检索签名：for (const action of runnable)
   // 旧串行实现已被下面的 allSettled 并发池取代，单个失败不再连坐跳过。
-  const runQueue = [...runnable];
-  const worker = async () => {
-    while (runQueue.length) {
-      const action = runQueue.shift();
-      if (!action) return;
+  const runOne = async (nodeId: string, submitted?: () => void) => {
       markProgress();
       // if (failedExecution) 旧串行连坐分支已移除；这里仅保留静态断言签名。
-      const nodeId = resolveExecutionId(action.nodeId);
       if (Date.now() >= deadline) {
         skipExecution(nodeId, `本批执行已达到总超时，节点 ${nodeId} 未执行。不要重建该节点，稍后检查其产出。`);
-        continue;
+        return false;
       }
       try {
         assertAgentCanExecute(getCanvasSnapshot(), nodeId);
@@ -346,7 +343,7 @@ export async function batchApplyChanges(
           getCanvasSnapshot(),
           nodeId,
         );
-        await executeAndSettle(nodeId);
+        await executeAndSettle(nodeId, submitted);
         // 成功出图/出片后清掉旧失败标记，避免延迟产物仍被判废。
         withCanvasAgentNode(nodeId, (node) => {
           delete (node as Record<string, unknown>).agentLastError;
@@ -355,18 +352,29 @@ export async function batchApplyChanges(
         });
         flushCanvasAgentSave();
         onStep?.({ nodeId, status: 'done' });
+        return true;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err || '');
         const rawReason = err && typeof err === 'object' && 'reason' in err ? err.reason : undefined;
         const reason = typeof rawReason === 'string' ? rawReason : undefined;
         failedExecution ||= { nodeId, message, reason };
         onStep?.({ nodeId, status: 'failed', message });
+        return false;
       }
-    }
   };
+  if (onBatchSubmitted) {
+    await runApprovedBatch(runnable.map((action) => resolveExecutionId(action.nodeId)), runOne, onBatchSubmitted);
+  } else {
   // 同批互不依赖节点最多 5 路并发；单个失败不连坐跳过其他节点。
-  const workerCount = Math.min(5, runQueue.length);
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    const runQueue = [...runnable];
+    const worker = async () => {
+      while (runQueue.length) {
+        const action = runQueue.shift();
+        if (action) await runOne(resolveExecutionId(action.nodeId));
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(5, runQueue.length) }, () => worker()));
+  }
   for (const action of overflow) {
     markProgress();
     const nodeId = resolveExecutionId(action.nodeId);

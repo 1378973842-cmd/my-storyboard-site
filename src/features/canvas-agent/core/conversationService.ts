@@ -142,6 +142,7 @@ export async function listAgentJobs(
 
 export type AgentPendingWakeup = {
   needsWakeup: boolean;
+  watchingNodeIds: string[];
   completedIds: string[];
   failedIds: string[];
   summary: string;
@@ -150,12 +151,13 @@ export type AgentPendingWakeup = {
 
 /** 刷新/重开页面后，用服务端 job 的 watchingNodeIds 与画布真实状态补齐审图续接。 */
 export async function getPendingAgentWakeup(conversationId: string): Promise<AgentPendingWakeup> {
-  if (!conversationId) return { needsWakeup: false, completedIds: [], failedIds: [], summary: '', hasActiveWorkflow: false };
+  if (!conversationId) return { needsWakeup: false, watchingNodeIds: [], completedIds: [], failedIds: [], summary: '', hasActiveWorkflow: false };
   const data = await requestJson<Partial<AgentPendingWakeup>>(
     `/api/canvas-agent/conversations/${encodeURIComponent(conversationId)}/pending-wakeup`,
   );
   return {
     needsWakeup: data?.needsWakeup === true,
+    watchingNodeIds: Array.isArray(data?.watchingNodeIds) ? data.watchingNodeIds.map(String).filter(Boolean) : [],
     completedIds: Array.isArray(data?.completedIds) ? data.completedIds.map(String) : [],
     failedIds: Array.isArray(data?.failedIds) ? data.failedIds.map(String) : [],
     summary: String(data?.summary || ''),

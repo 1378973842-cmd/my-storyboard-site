@@ -63,8 +63,8 @@ assert.match(panel, /loadAgentConversation/);
 // 这个字面量现在在 proposalPersistence.ts，
 // 文本锁锁的是实现位置而不是行为。
 assert.match(panel, /canvas-agent-open/);
-assert.match(panel, /切换为浮窗/);
-assert.match(panel, /停靠在右侧/);
+assert.match(panel, /aria-label=\{expanded && !floating \? '停靠回右侧' : '展开居中浮窗'\}/);
+assert.match(panel, /title=\{expanded && !floating \? '停靠回右侧' : '展开居中浮窗'\}/);
 assert.match(panel, /beginPanelDrag/);
 assert.match(panel, /requestAnimationFrame\(paint\)/);
 assert.match(panel, /resolveFloatingPlacement/);
@@ -72,10 +72,13 @@ assert.match(panel, /FLOATING_OBSTACLE_SELECTOR/);
 assert.match(panel, /原节点重做/);
 assert.match(panel, /mentionQueryAt/);
 assert.match(css, /\.canvas-agent-mentions/);
-assert.doesNotMatch(
-  panel.slice(panel.indexOf('const beginPanelDrag'), panel.indexOf('const beginResize')),
-  /setFloatingPosition\(\{[\s\S]*moveEvent\.clientX/,
-);
+// finish 定义在 move 之前；不能让跨函数的正则把结束时落位误判成逐帧 setState。
+const drag = panel.slice(panel.indexOf('const beginPanelDrag'), panel.indexOf('const beginResize'));
+const finish = drag.match(/const finish = \(\) => \{[\s\S]*?\n      \};/)?.[0];
+assert.ok(finish, '拖拽缺少结束回调');
+assert.match(finish, /setFloatingPosition\(\{ x: placement\.x, y: placement\.y \}\)/);
+assert.doesNotMatch(drag.replace(finish, ''), /setFloatingPosition\s*\(|setExpandedRect\s*\(/);
+assert.match(drag, /const move = [\s\S]*moveEvent\.clientX[\s\S]*requestAnimationFrame\(paint\)/);
 assert.match(css, /\.infinite-canvas-root\.canvas-agent-open \.minimap/);
 assert.match(css, /html\.canvas-image-edit-open \.canvas-agent-layer/);
 assert.match(css, /\.canvas-agent-panel\.is-expanded\s*\{\s*top:\s*72px/);
