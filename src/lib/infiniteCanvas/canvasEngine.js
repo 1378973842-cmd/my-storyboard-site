@@ -33,10 +33,7 @@ import {
 } from '../../features/canvas-agent/core/assetLibraryCache.ts';
 import { coerceReferenceImageModel, referenceCapsuleLabel, referenceConnectionOrder } from '../../features/canvas-agent/core/referencePrompt.ts';
 import { bumpCanvasMutation, resetCanvasBridge, setCanvasAgentActivity, syncCanvasBridge } from '../../stores/useCanvasBridgeStore.ts';
-import {
-    enrichLiveNodesFromRemote,
-    mergeCanvasConnectionLists,
-} from './canvasConflictMerge.js';
+import { mergeCanvasThreeWay } from './canvasConflictMerge.js';
 import {
     canOrphanOntoCurrent,
     shouldParkTaskResult,
@@ -1491,7 +1488,9 @@ let localStructureRevision = 0;
 let structureRevisionAtLastSuccessfulSave = 0;
 /** 只在本次页面的显式删节点/删边时为 true。不写入草稿，服务恢复后的整板重放不带。 */
 let saveCarriesIntentionalDelete = false;
-function markIntentionalStructureDelete(){
+const deletedCanvasNodeIds = new Set();
+function markIntentionalStructureDelete(ids = []){
+    for(const id of ids) deletedCanvasNodeIds.add(id);
     saveCarriesIntentionalDelete = true;
 }
 /** 最近一次已知落盘的节点数，用于阻止误写空 nodes */
@@ -1513,7 +1512,22 @@ let remoteSyncBusy = false;
 let canvasEventSource = null;
 let canvasEventSourceCanvasId = '';
 let lastCanvasUpdatedAt = 0;
-/** 后端任务终态已原子写回画布：只推进版本基座，不碰任何本地节点坐标。 */
+// 增量事件只推进已见版本。全量 PUT 必须使用与完整快照成对的版本。
+let lastAcknowledgedSnapshot = null;
+let canvasConflictPaused = false;
+function acknowledgeCanvas(doc, reset = false){
+    const {id, updated_at, nodes, connections} = doc;
+    lastAcknowledgedSnapshot = structuredClone({id, updated_at, nodes, connections});
+    canvasConflictPaused = false;
+    lastCanvasUpdatedAt = reset ? Number(updated_at) : Math.max(lastCanvasUpdatedAt, Number(updated_at));
+    if(reset){
+        deletedCanvasNodeIds.clear();
+        saveCarriesIntentionalDelete = false;
+        canvasSaveConflictRetries = 0;
+        saveCanvasAgain = false;
+    }
+}
+/** 后端任务终态已原子写回画布：只推进已见版本，不碰任何本地节点坐标。 */
 function syncCanvasTaskUpdatedAt(value, taskCanvasId=''){
     const updatedAt = Number(value || 0);
     if(!updatedAt || updatedAt <= lastCanvasUpdatedAt) return;
@@ -5952,7 +5966,8 @@ function stashLiveCanvasDraft({ persistSession = true } = {}){
             id: canvas.id,
             dirty: Boolean(localCanvasDirty || saveTimer || saveCanvasAgain || savingCanvasNow),
             stashed_at: Date.now(),
-            base_updated_at: Number(lastCanvasUpdatedAt || canvas.updated_at || 0),
+            base_updated_at: lastAcknowledgedSnapshot?.updated_at || 0,
+            deletedNodeIds: [...deletedCanvasNodeIds],
             title: canvas.title,
             icon: canvas.icon || '🧩',
             nodes: serializableCanvasNodes(),
@@ -5962,11 +5977,16 @@ function stashLiveCanvasDraft({ persistSession = true } = {}){
             settings: canvas.settings || {},
         };
         window[LIVE_CANVAS_DRAFT_KEY] = draft;
+        if(draft.dirty) draft.base = lastAcknowledgedSnapshot;
         if(!persistSession) return;
         try {
             sessionStorage.setItem(LIVE_CANVAS_DRAFT_KEY, JSON.stringify(draft));
         } catch(err) {
-            // quota / Invalid string length：保留内存草稿即可，勿打断生图
+            // 超出配额时优先保留本地草稿，缺基准的旧版本不能自动提交。
+            try {
+                sessionStorage.setItem(LIVE_CANVAS_DRAFT_KEY, JSON.stringify({...draft, base:undefined}));
+                return;
+            } catch(_) {}
             console.warn('[infinite-canvas] session draft skipped', err?.message || err);
         }
     } catch(e) {
@@ -6016,7 +6036,7 @@ function readLiveCanvasDraft(canvasId){
         } catch(_) { draft = null; }
     }
     if(!draft || draft.id !== canvasId) return null;
-    if(!Array.isArray(draft.nodes) || !draft.nodes.length) return null;
+    if(!Array.isArray(draft.nodes) || (!draft.nodes.length && !draft.deletedNodeIds?.length)) return null;
     const age = Date.now() - Number(draft.stashed_at || 0);
     if(age > 10 * 60 * 1000) return null;
     return draft;
@@ -6050,7 +6070,15 @@ function adoptLiveCanvasDraft(serverCanvas){
     canvas.icon = draft.icon || canvas.icon;
     canvas.settings = draft.settings || canvas.settings || {};
     if(Array.isArray(draft.logs)) canvas.logs = draft.logs;
-    lastCanvasUpdatedAt = Math.max(serverUpdated, draftBase);
+    for(const id of draft.deletedNodeIds || []) deletedCanvasNodeIds.add(id);
+    if(draftBase !== serverUpdated){
+        // 旧草稿不能借用刚打开的服务器版本直接保存。
+        lastAcknowledgedSnapshot = draft.base || null;
+        if(!mergeRemoteCanvas(serverCanvas)){
+            retainConflictedDraft();
+            return false;
+        }
+    }
     localCanvasDirty = Boolean(draft.dirty) || draftBase >= serverUpdated;
     console.info('[infinite-canvas] adopted live draft after remount', canvas.id, { dirty: draft.dirty });
     return true;
@@ -6125,6 +6153,10 @@ function pullFocusedEditableIntoModel(){
 /** 离开页面前尽量把脏画布带上（keepalive，不阻塞卸载） */
 function flushCanvasSaveKeepalive(){
     if(!canvas || applyingRemoteCanvas || openingCanvas) return;
+    if(canvasConflictPaused || !lastAcknowledgedSnapshot?.updated_at || lastAcknowledgedSnapshot.id !== canvas.id){
+        flushLiveCanvasDraftPersist();
+        return;
+    }
     if(!localCanvasDirty && !saveTimer && !saveCanvasAgain && !savingCanvasNow) return;
     clearTimeout(saveTimer);
     saveTimer = null;
@@ -6146,7 +6178,7 @@ function flushCanvasSaveKeepalive(){
             logs:canvas.logs || [],
             settings: canvas.settings || {},
             client_id:CLIENT_ID,
-            base_updated_at:Number(lastCanvasUpdatedAt || canvas.updated_at || 0),
+            base_updated_at:lastAcknowledgedSnapshot.updated_at,
             allow_empty_nodes: intentionalEmpty || undefined,
             intentional_delete: saveCarriesIntentionalDelete || undefined,
         });
@@ -6183,7 +6215,7 @@ function wireCanvasSaveLifecycle(){
     // 硬关机时 pagehide/keepalive 来不及跑；脏画布每 8s 强制落盘，缩短丢失窗口
     if(!window.__canvasDirtySaveHeartbeat){
         window.__canvasDirtySaveHeartbeat = setInterval(() => {
-            if(!canvas || applyingRemoteCanvas || openingCanvas) return;
+            if(!canvas || applyingRemoteCanvas || openingCanvas || canvasConflictPaused) return;
             if(!localCanvasDirty && !saveTimer && !saveCanvasAgain) return;
             if(savingCanvasNow) return;
             if(isCanvasTextEditing()) return;
@@ -6338,13 +6370,39 @@ function serializableCanvasNode(node){
 function serializableCanvasNodes(list=nodes){
     return (list || []).map(serializableCanvasNode);
 }
-function canvasNodesRichness(list){
-    const nodesList = Array.isArray(list) ? list : [];
-    let urls = 0;
-    for(const n of nodesList){
-        if(n && String(n.url || '').trim()) urls += 1;
-    }
-    return { count: nodesList.length, urls };
+function retainConflictedDraft(){
+    canvasConflictPaused = true;
+    saveCanvasAgain = false;
+    localCanvasDirty = true;
+    stashLiveCanvasDraft({ persistSession: true });
+    const message = langIsEn() ? 'Canvas conflict. Draft kept locally. Check both versions before saving.'
+        : '画布版本冲突，已保留本地草稿。请核对两个版本后再保存。';
+    setStatus(message);
+    softAlert(message);
+}
+function mergeRemoteCanvas(remote){
+    if(!remote?.updated_at || remote.id !== canvas.id || Number(remote.updated_at) < lastCanvasUpdatedAt) return false;
+    const local = { id: canvas.id, nodes: serializableCanvasNodes(), connections };
+    const merged = mergeCanvasThreeWay(lastAcknowledgedSnapshot, local, remote, deletedCanvasNodeIds);
+    if(!merged) return false;
+    // 保持引用和未序列化的运行态。仅删除三路合并明确移除的持久字段。
+    const live = new Map(nodes.map((node, i) => [node.id, { node, saved: local.nodes[i] }]));
+    nodes = merged.nodes.map(next => {
+        const entry = live.get(next.id);
+        if(!entry) return next;
+        for(const key of Object.keys(entry.saved)){
+            if(!Object.hasOwn(next, key)) delete entry.node[key];
+        }
+        return Object.assign(entry.node, next);
+    });
+    connections = merged.connections;
+    acknowledgeCanvas(remote);
+    lastKnownSavedNodeCount = remote.nodes.length;
+    canvas.nodes = nodes;
+    canvas.connections = connections;
+    canvas.logs = mergeCanvasLogLists(canvas.logs, remote.logs);
+    canvas.updated_at = remote.updated_at;
+    return true;
 }
 function canPersistEmptyCanvasNodes(){
     // 用户删过节点/连线后的空板允许落盘；打开中/远程半截空板仍拒绝
@@ -6371,6 +6429,8 @@ function mergeCanvasLogLists(localList, remoteList){
 let canvasSaveConflictRetries = 0;
 async function saveCanvas(){
     if(!canvas || applyingRemoteCanvas || openingCanvas) return;
+    clearTimeout(saveTimer);
+    saveTimer = null;
     if(savingCanvasNow || canvasSaveInFlight){
         saveCanvasAgain = true;
         return;
@@ -6383,7 +6443,10 @@ async function saveCanvas(){
     const savedSettings = canvas.settings || {};
     const savedLogs = canvas.logs || [];
     const savedViewport = viewport;
-    const savedBaseUpdatedAt = Number(lastCanvasUpdatedAt || canvas.updated_at || 0);
+    const savedBaseUpdatedAt = Number(lastAcknowledgedSnapshot?.updated_at);
+    if(!savedBaseUpdatedAt || lastAcknowledgedSnapshot.id !== savedId) return retainConflictedDraft();
+    const savedEpoch = canvasMediaEpoch;
+    const savedRevision = localStructureRevision;
     sanitizeConnections();
     const savedConnections = connections;
     const nodePayload = serializableCanvasNodes();
@@ -6442,78 +6505,48 @@ async function saveCanvas(){
         }
         if(res.status === 409){
             const data = await res.json().catch(() => ({}));
-            // 单标签页也可能出现一次 409：那是「保存进行中又收到远端新版本」的恢复周期，
-            // 这里只做一次诊断留痕，随后采用远端 rev 重试（不会连续报错）。
-            console.warn('[canvas-save] 409 conflict, adopting remote rev', {
-                canvasId: savedId,
-                retries: canvasSaveConflictRetries,
-            });
+            if(canvas?.id !== savedId || savedEpoch !== canvasMediaEpoch) return;
             const remote = data.detail?.canvas || data.canvas;
-            const remoteUpdated = Number(data.detail?.updated_at || data.updated_at || remote?.updated_at || 0);
-            // 禁止「抬版本号后用本地残缺稿强盖」。冲突时：本地结构为准，仅就地充实内容后重试。
-            if(!remote){
-                setStatus('Save failed');
-                return;
-            }
-            canvasSaveConflictRetries += 1;
-            lastCanvasUpdatedAt = remoteUpdated || lastCanvasUpdatedAt;
-            // 拖拽/输入中禁止动图：避免坐标对象脱节、或远端旧 prompt 冲掉正在打的字
-            if(!isCanvasInteracting() && !isCanvasTextEditing()){
-                const before = canvasNodesRichness(nodes);
-                const contentChanged = enrichLiveNodesFromRemote(nodes, remote.nodes);
-                // 连线/节点集合以当前内存为准（删除必须生效）；不再并集远端独有项
-                connections = mergeCanvasConnectionLists(connections, remote.connections);
-                sanitizeConnections();
-                canvas.nodes = serializableCanvasNodes();
-                canvas.connections = connections;
-                canvas.logs = mergeCanvasLogLists(canvas.logs, remote.logs);
-                const after = canvasNodesRichness(nodes);
-                if(contentChanged || before.urls !== after.urls){
-                    safeRender({ force: true });
-                } else {
-                    scheduleLinkGeometryRefresh();
-                }
-            } else {
-                // 仅抬版本；文本/结构以内存为准，稍后 saveCanvasAgain 再存
-                canvas.logs = mergeCanvasLogLists(canvas.logs, remote.logs);
-            }
-            lastKnownSavedNodeCount = Math.max(
-                lastKnownSavedNodeCount || 0,
-                nodes.length,
-                canvasNodesRichness(remote.nodes).count
-            );
-            if(canvasSaveConflictRetries > 2){
-                console.warn('[infinite-canvas] save conflict retries exhausted', canvas.id);
-                saveCanvasAgain = false;
-                localCanvasDirty = true;
-                setStatus(langIsEn() ? 'Sync conflict — will retry' : '同步冲突，稍后重试');
-                return;
-            }
-            saveCanvasAgain = true;
             localCanvasDirty = true;
+            if(isCanvasInteracting() || isCanvasTextEditing()){
+                // 交互结束后仍用旧基准重新请求，不能提前承认尚未合并的版本。
+                saveCanvasAgain = false;
+                clearTimeout(saveTimer);
+                saveTimer = setTimeout(saveCanvas, 1200);
+                return;
+            }
+            if(++canvasSaveConflictRetries > 2 || !mergeRemoteCanvas(remote)){
+                canvasSaveConflictRetries = 0;
+                return retainConflictedDraft();
+            }
+            safeRender({ force: true });
+            saveCanvasAgain = true;
             setStatus('Saving...');
             return;
         }
         if(!res.ok) throw new Error('save failed');
         const data = await res.json().catch(() => ({}));
-        if(canvas?.id !== savedId) return;
+        if(canvas?.id !== savedId || savedEpoch !== canvasMediaEpoch) return;
         // 禁止用回包里的 nodes/connections 覆盖内存：存盘往返期间用户可能还在打字
-        if(data.canvas){
-            const srv = data.canvas;
-            canvas = {
-                ...canvas,
-                ...srv,
-                nodes: serializableCanvasNodes(),
-                connections,
-                logs: Array.isArray(srv.logs) ? mergeCanvasLogLists(canvas.logs, srv.logs) : (canvas.logs || []),
-                settings: srv.settings ?? canvas.settings,
-            };
+        const srv = data.canvas;
+        if(srv?.id !== savedId || !srv.updated_at || !Array.isArray(srv.nodes) || !Array.isArray(srv.connections)){
+            return retainConflictedDraft();
         }
-        canvas.updated_at = Number(canvas.updated_at || Date.now());
-        lastCanvasUpdatedAt = canvas.updated_at;
-        lastKnownSavedNodeCount = nodes.length || nodePayload.length;
-        markCanvasStructureSaved();
-        saveCarriesIntentionalDelete = false;
+        acknowledgeCanvas(srv);
+        canvas = {
+            ...canvas,
+            ...srv,
+            nodes: serializableCanvasNodes(),
+            connections,
+            logs: Array.isArray(srv.logs) ? mergeCanvasLogLists(canvas.logs, srv.logs) : (canvas.logs || []),
+            settings: srv.settings ?? canvas.settings,
+        };
+        lastKnownSavedNodeCount = srv.nodes.length;
+        structureRevisionAtLastSuccessfulSave = savedRevision;
+        if(savedRevision === localStructureRevision){
+            saveCarriesIntentionalDelete = false;
+            deletedCanvasNodeIds.clear();
+        }
         canvasSaveConflictRetries = 0;
         localCanvasDirty = Boolean(saveCanvasAgain);
         if(!localCanvasDirty) clearLiveCanvasDraft(canvas.id);
@@ -6529,7 +6562,7 @@ async function saveCanvas(){
     } finally {
         savingCanvasNow = false;
         canvasSaveInFlight = false;
-        if(saveCanvasAgain && canvas?.id === savedId && !applyingRemoteCanvas && !openingCanvas){
+        if(saveCanvasAgain && canvas && !applyingRemoteCanvas && !openingCanvas){
             saveCanvasAgain = false;
             localCanvasDirty = true;
             setTimeout(saveCanvas, 0);
@@ -7649,6 +7682,7 @@ async function createCanvas(options = {}){
             return;
         }
         canvas = data.canvas;
+        acknowledgeCanvas(canvas, true);
         canvas.logs = canvas.logs || [];
                 nodes = canvas.nodes || [];
         connections = canvas.connections || [];
@@ -7891,6 +7925,7 @@ async function openCanvas(id, options = {}){
     // 先停旧板解码/onload，切板才不会被出图队列堵住
     stopCanvasRemotePolling();
     abortCanvasMediaLoads();
+    const openEpoch = canvasMediaEpoch;
     clearTimeout(saveTimer);
     saveTimer = null;
     clearTimeout(viewportSaveTimer);
@@ -7909,6 +7944,7 @@ async function openCanvas(id, options = {}){
         const res = await apiFetch(`/api/canvases/${id}`);
         if(!res.ok) throw new Error(tr('canvas.openFailed'));
         const data = await res.json();
+        if(openEpoch !== canvasMediaEpoch) return;
         canvas = data.canvas;
         if((canvas.kind || 'classic') === 'smart'){
             notifySmartCanvasUnavailable();
@@ -7921,7 +7957,7 @@ async function openCanvas(id, options = {}){
         undoStack = [];
         redoStack = [];
         viewport = canvas.viewport || {x:0, y:0, scale:1};
-        lastCanvasUpdatedAt = Number(canvas.updated_at || 0);
+        acknowledgeCanvas(canvas, true);
         lastKnownSavedNodeCount = nodes.length;
         markCanvasStructureSaved();
         localCanvasDirty = false;
@@ -7965,10 +8001,11 @@ async function openCanvas(id, options = {}){
         // openingCanvas 仍为 true 时 scheduleSave 会被挡；finally 后再落盘脏草稿
         if(adoptedDraft){
             queueMicrotask(() => {
-                if(canvas) scheduleSave();
+                if(canvas?.id === id && openEpoch === canvasMediaEpoch) scheduleSave();
             });
         }
     } catch(e) {
+        if(openEpoch !== canvasMediaEpoch) return;
         canvas = null;
         nodes = [];
         connections = [];
@@ -7983,7 +8020,7 @@ async function openCanvas(id, options = {}){
         );
         console.error(e);
     } finally {
-        openingCanvas = false;
+        if(openEpoch === canvasMediaEpoch) openingCanvas = false;
     }
 }
 function remoteCanvasContentEquals(remote){
@@ -7996,7 +8033,7 @@ function remoteCanvasContentEquals(remote){
     }
 }
 function applyRemoteCanvasData(remote, opts = {}){
-    if(!remote || !canvas || remote.id !== canvas.id) return;
+    if(!remote?.updated_at || !canvas || openingCanvas || remote.id !== canvas.id) return;
     const force = Boolean(opts.force);
     if(!force && (localCanvasDirty || saveTimer || savingCanvasNow || saveCanvasAgain)){
         clearTimeout(remoteSyncTimer);
@@ -8030,7 +8067,7 @@ function applyRemoteCanvasData(remote, opts = {}){
         const remoteUpdatedAt = Number(remote.updated_at || Date.now());
         applyCanvasTheme(canvasThemeMode);
         if(viewportOnly){
-            lastCanvasUpdatedAt = remoteUpdatedAt;
+            acknowledgeCanvas(remote);
             canvas.updated_at = remoteUpdatedAt;
             if(remote.title != null) canvas.title = remote.title;
             if(!localViewport) viewport = remote.viewport || viewport;
@@ -8040,35 +8077,16 @@ function applyRemoteCanvasData(remote, opts = {}){
             setStatus('Synced');
             return;
         }
-        // 默认软同步：绝不整表替换 nodes（否则提示词/模型会被旧云端稿打回）
+        // 软同步与 409 重试使用同一个完整基准。
         if(!force){
-            const before = canvasNodesRichness(nodes);
-            const contentChanged = enrichLiveNodesFromRemote(nodes, remote.nodes || []);
+            if(!mergeRemoteCanvas(remote)) return retainConflictedDraft();
             if(nodes.length > 0) dismissCurrentEmptyGuide();
-            connections = mergeCanvasConnectionLists(connections, remote.connections);
-            sanitizeConnections();
-            canvas.logs = mergeCanvasLogLists(canvas.logs, remote.logs);
             if(remote.title != null) canvas.title = remote.title;
             if(remote.icon != null) canvas.icon = remote.icon;
             if(remote.settings) canvas.settings = remote.settings;
-            canvas.updated_at = remoteUpdatedAt;
-            lastCanvasUpdatedAt = remoteUpdatedAt;
-            lastKnownSavedNodeCount = Math.max(lastKnownSavedNodeCount || 0, nodes.length);
             if(localViewport) viewport = localViewport;
             else if(remote.viewport) viewport = remote.viewport;
-            const after = canvasNodesRichness(nodes);
-            if(contentChanged || before.urls !== after.urls){
-                if(Date.now() - lastBoardInteractionAt >= CANVAS_INTERACTION_COOLDOWN_MS && !isCanvasTextEditing()){
-                    safeRender({ force: true });
-                } else {
-                    applyViewport();
-                    updateLinksGeometry();
-                    refreshSelectionVisuals();
-                }
-            } else {
-                applyViewport();
-                updateLinksGeometry();
-            }
+            safeRender({ force: true });
             if(currentCanvasTitle) currentCanvasTitle.textContent = canvas.title || tr('canvas.untitled');
             syncCurrentCanvasTimeLabel(canvas.updated_at || canvas.created_at);
             syncSaveSubtitleTime();
@@ -8077,7 +8095,7 @@ function applyRemoteCanvasData(remote, opts = {}){
         }
         canvas = remote;
         canvas.logs = canvas.logs || [];
-        lastCanvasUpdatedAt = remoteUpdatedAt;
+        acknowledgeCanvas(remote, true);
         lastKnownSavedNodeCount = Array.isArray(canvas.nodes) ? canvas.nodes.length : 0;
         localCanvasDirty = false;
         nodes = canvas.nodes || [];
@@ -8298,6 +8316,7 @@ function handleCanvasUpdatedMessage(data){
 }
 async function returnToCanvasManager(){
     abortCanvasMediaLoads();
+    openingCanvas = false;
     clearTimeout(saveTimer);
     saveTimer = null;
     clearTimeout(viewportSaveTimer);
@@ -12772,6 +12791,32 @@ function sourceMediaStageSize(sourceNode){
 }
 /** 截帧 / 剪辑派生节点相对源视频台右侧间距（world px） */
 const VIDEO_DERIVED_NODE_GAP_X = 160;
+function canvasSourceMediaKey(node){
+    if(!node) return '';
+    return JSON.stringify([node.type, node.url, node.primaryUrl, node._lightboxFocusUrl,
+        node.previewIndex, node.images?.map(outputUrlValue), node.previewRoundUrls?.map(outputUrlValue),
+        node.generatedOutputs?.map(outputUrlValue), node.history?.map(outputUrlValue)]);
+}
+function captureCanvasOperationContext(sourceNodeId){
+    const source = nodes.find(node => node.id === sourceNodeId);
+    return {
+        operationId: uid('op'), canvasId: canvas?.id, sourceNodeId, startedAt: Date.now(),
+        epoch: canvasMediaEpoch, sourceMediaKey: canvasSourceMediaKey(source),
+    };
+}
+// 异步工作全部在外部完成。通过校验以后只允许同步修改，一批共用一次撤销与保存。
+function commitCanvasOperation(ctx, apply, active = ctx){
+    const source = nodes.find(node => node.id === ctx.sourceNodeId);
+    if(openingCanvas || active !== ctx || !ctx.canvasId || canvas?.id !== ctx.canvasId || ctx.epoch !== canvasMediaEpoch
+        || !source || canvasSourceMediaKey(source) !== ctx.sourceMediaKey){
+        softAlert(langIsEn() ? 'Canvas or source changed. Result discarded.' : '画布或源素材已变化，本次结果未写入。');
+        return null;
+    }
+    pushUndo();
+    const result = apply(source);
+    if(result) scheduleSave();
+    return result;
+}
 function placeCapturedFrameImageNode(sourceNode, url, name='', opts={}){
     if(!sourceNode || !url) return null;
     const stage = sourceMediaStageSize(sourceNode);
@@ -12822,6 +12867,7 @@ async function captureVideoFrameFromNode(nodeId, opts={}){
         softAlert(langIsEn() ? 'Video player not found' : '未找到视频播放器');
         return null;
     }
+    const operation = captureCanvasOperationContext(nodeId);
     const restoreAt = await seekVideoForCaptureMode(video, mode);
     const w = video.videoWidth;
     const h = video.videoHeight;
@@ -12853,18 +12899,17 @@ async function captureVideoFrameFromNode(nodeId, opts={}){
     const data = await res.json();
     const file = (data.files || [])[0];
     if(!file?.url) throw new Error(langIsEn() ? 'Upload returned no image URL' : '上传未返回图片地址');
-    pushUndo();
     const label = mode === 'first'
         ? (langIsEn() ? `${baseName} · first frame` : `${baseName} · 首帧`)
         : mode === 'last'
             ? (langIsEn() ? `${baseName} · last frame` : `${baseName} · 尾帧`)
             : (langIsEn() ? `${baseName} · frame` : `${baseName} · 当前帧`);
-    const imgNode = placeCapturedFrameImageNode(node, file.url, file.name || label, {nw:w, nh:h});
-    if(!imgNode) throw new Error(langIsEn() ? 'Failed to create image node' : '创建图片节点失败');
+    const imgNode = commitCanvasOperation(operation, node =>
+        placeCapturedFrameImageNode(node, file.url, file.name || label, {nw:w, nh:h}));
+    if(!imgNode) return null;
     selected.clear();
     selected.add(node.id);
     render();
-    scheduleSave();
     setStatus(langIsEn() ? 'Frame captured → image node' : '已截帧并连出图片节点');
     return {url:file.url, imageNodeId:imgNode.id, width:w, height:h, time:captureTime, mode};
 }
@@ -13286,7 +13331,7 @@ async function exportTrimmedVideoBlob(url, startSec, endSec){
 async function commitVideoTrim(){
     if(!videoTrimState) return;
     const en = langIsEn();
-    const {nodeId, url, start, end, duration, host} = videoTrimState;
+    const {nodeId, url, start, end, duration, host, operation} = videoTrimState;
     const node = nodes.find(n => n.id === nodeId);
     if(!node || !url) return;
     const startSec = start * duration;
@@ -13311,17 +13356,16 @@ async function commitVideoTrim(){
         const data = await res.json();
         const file = (data.files || [])[0];
         if(!file?.url) throw new Error(en ? 'Upload returned no video URL' : '上传未返回视频地址');
-        pushUndo();
         const label = en
             ? `${baseName} · ${(endSec - startSec).toFixed(2)}s`
             : `${baseName} · ${(endSec - startSec).toFixed(2)}秒`;
-        const out = placeTrimmedVideoNode(node, file.url, file.name || label);
-        if(!out) throw new Error(en ? 'Failed to create video node' : '创建视频节点失败');
-        closeVideoTrimDock();
+        const out = commitCanvasOperation(operation, source =>
+            placeTrimmedVideoNode(source, file.url, file.name || label), videoTrimState?.operation ?? null);
+        if(videoTrimState?.operation === operation) closeVideoTrimDock();
+        if(!out) return;
         selected.clear();
         selected.add(node.id);
         render();
-        scheduleSave();
         setStatus(en ? 'Clip created → video node' : '已剪辑并连出视频节点');
     } catch(err) {
         softAlert(err?.message || (en ? 'Failed to export clip' : '剪辑导出失败'));
@@ -13365,6 +13409,7 @@ function openVideoTrimDock(node){
     `;
     (canvasRoot || document.body).appendChild(host);
     videoTrimState = {
+        operation: captureCanvasOperationContext(node.id),
         nodeId: node.id,
         url,
         duration: 0,
@@ -16579,7 +16624,7 @@ function replaceGeneratorMediaUrl(gen, oldUrl, newUrl, opts={}){
     }
     return changed;
 }
-async function commitImageEditorFile(file){
+function commitImageEditorFile(file, managed = false){
     if(!cropState || !file?.url) return false;
     const target = cropState.saveTarget || {type:'node', nodeId:cropState.nodeId};
     const queueRefresh = (id) => {
@@ -16615,26 +16660,26 @@ async function commitImageEditorFile(file){
         queueRefresh(owner.id);
         // 编辑焦点会挡住 refreshNodes；关闭编辑器后再刷
         if(!(cropState && imageEditFocusNodeId === owner.id)) refreshNodes([owner.id]);
-        if(!String(file.url).startsWith('blob:')) scheduleSaveNow();
+        if(!managed && !String(file.url).startsWith('blob:')) scheduleSaveNow();
         return true;
     }
     if(target.type === 'generator'){
         const owner = nodes.find(n => n.id === target.ownerNodeId);
         if(!owner) return false;
-        try { pushUndo(); } catch(_){ /* ignore */ }
+        if(!managed) pushUndo();
         // 裁剪/画笔/旋转：不改写生图台原图，右侧连出新图片节点
         const spawned = spawnEditedImageNodeFromSource(file, owner, {editOrigin: imageEditMode, sourceUrl: target.url});
         if(!spawned) return false;
-        if(!String(file.url).startsWith('blob:')) scheduleSaveNow();
+        if(!managed && !String(file.url).startsWith('blob:')) scheduleSaveNow();
         return true;
     }
     const node = nodes.find(n => n.id === (target.nodeId || cropState.nodeId));
     if(!node) return false;
-    try { pushUndo(); } catch(_){ /* ignore */ }
+    if(!managed) pushUndo();
     // 图片节点同样：保存后连出新图，保留原节点
     const spawned = spawnEditedImageNodeFromSource(file, node, {editOrigin: imageEditMode, sourceUrl: node.url});
     if(!spawned) return false;
-    if(!String(file.url).startsWith('blob:')) scheduleSaveNow();
+    if(!managed && !String(file.url).startsWith('blob:')) scheduleSaveNow();
     return true;
 }
 function syncBrushApplyLabel(){
@@ -16691,6 +16736,7 @@ async function openImageEditorCore({nodeId, url, name, saveTarget, mode='crop'})
     detachInplaceEditSurface();
     setImageEditSourceHidden('', false);
     cropState = {
+        operation: captureCanvasOperationContext(focusId),
         nodeId: nodeId || saveTarget?.ownerNodeId || '',
         x:0, y:0, w:0, h:0,
         saveTarget: saveTarget || {type:'node', nodeId},
@@ -17256,6 +17302,7 @@ async function applyImageBrush(){
         return;
     }
     const srcUrl = editExportSourceUrl();
+    const {operation, saveTarget} = cropState;
     const btn = domGet('imageEditBrushSaveBtn');
     imageEditApplyLock = true;
     if(btn) btn.disabled = true;
@@ -17271,14 +17318,14 @@ async function applyImageBrush(){
         const ctx = canvasEl.getContext('2d');
         ctx.drawImage(baseImg, 0, 0, canvasEl.width, canvasEl.height);
         ctx.drawImage(draw, 0, 0, canvasEl.width, canvasEl.height);
-        const baseName = cropState.saveTarget?.name || cropState.saveTarget?.url || 'image';
+        const baseName = saveTarget?.name || saveTarget?.url || 'image';
         const base = String(baseName).replace(/\.[^.]+$/, '').split('/').pop() || 'image';
         const suffix = brushTool === 'label' ? '_mark' : '_paint';
-        if(await commitEditedCanvasAndUpload(canvasEl, `${base}${suffix}.png`)){
+        const file = await uploadCroppedBlob(await canvasToPngBlob(canvasEl), `${base}${suffix}.png`);
+        if(!file?.url) throw new Error('upload empty');
+        if(commitCanvasOperation(operation, () => commitImageEditorFile(file, true), cropState?.operation ?? null)){
             editDrawDirty = false;
             closeImageEditor();
-        } else {
-            imageEditNotice(langIsEn() ? 'Could not write painted image back to the node.' : '画笔结果未能写回节点。');
         }
     } catch(err){
         console.warn('[applyImageBrush]', err);
@@ -17292,6 +17339,7 @@ async function applyImageBrush(){
 }
 async function applyImageGridSplit(){
     if(!cropState) return;
+    const {operation} = cropState;
     const node = nodes.find(n => n.id === cropState.nodeId);
     const srcUrl = editExportSourceUrl() || node?.url;
     let img = null;
@@ -17311,22 +17359,20 @@ async function applyImageGridSplit(){
         const blob = await new Promise(resolve => canvasEl.toBlob(resolve, 'image/png'));
         if(blob) blobs.push({blob, name:`${base}_r${rect.row + 1}_c${rect.col + 1}.png`});
     }
-    if(!blobs.length) return;
+    if(blobs.length !== rects.length){
+        softAlert(langIsEn() ? 'Grid export incomplete.' : '宫格导出不完整，未写入画布。');
+        return;
+    }
     const files = await uploadImageBlobs(blobs);
-    if(files.length){
-        const urls = files.map(file => file.url).filter(Boolean);
-        if(urls.length === 1){
-            await spawnImageFromImageUrl(node, {
-                url:urls[0],
-                title:`${base}_split`,
-                statusText:langIsEn() ? 'Grid split image added.' : '已拆出宫格图片。',
-            });
-        } else {
-            spawnImagesFromUrls(node, urls, { titlePrefix:base, columns:3 });
-        }
+    const urls = files.map(file => String(file?.url || '').trim());
+    if(urls.length !== rects.length || urls.some(url => !url)){
+        softAlert(langIsEn() ? 'Grid upload incomplete.' : '宫格上传不完整，未写入画布。');
+        return;
+    }
+    if(commitCanvasOperation(operation, source =>
+        spawnImagesFromUrls(source, urls, { titlePrefix:base, columns:3 }), cropState?.operation ?? null)){
         closeImageEditor();
         render();
-        scheduleSave();
     }
 }
 function imageEditNotice(message){
@@ -23227,35 +23273,32 @@ function spawnImagesFromUrls(anchorNode, urls, { titlePrefix='Image', columns=3 
     const tileH = 180;
     const gap = 18;
     const start = findRightSpawnPoint(anchorNode, tileW, tileH);
-    const created = [];
-    pushUndo();
-    withSilentAddNode(() => {
-        list.forEach((url, index) => {
-            const col = index % Math.max(1, columns);
-            const row = Math.floor(index / Math.max(1, columns));
-            const imageNode = addImageNode({
-                x:start.x + col * (tileW + gap),
-                y:start.y + row * (tileH + gap),
-            });
-            imageNode.w = tileW;
-            imageNode.h = tileH;
-            imageNode.url = url;
-            imageNode.name = `${titlePrefix} ${String(index + 1).padStart(2, '0')}`;
-            imageNode.title = imageNode.name;
-            imageNode.previewRoundUrls = [url];
-            imageNode.runStatus = 'done';
-            if(canConnect(anchorNode.id, imageNode.id)){
-                connections.push({id:uid('c'), from:anchorNode.id, to:imageNode.id});
-            }
-            created.push(imageNode);
-        });
+    const created = list.map((url, index) => {
+        const col = index % Math.max(1, columns);
+        const row = Math.floor(index / Math.max(1, columns));
+        const name = list.length === 1 ? `${titlePrefix}_split` : `${titlePrefix} ${String(index + 1).padStart(2, '0')}`;
+        return {
+            id:uid('img'), type:'image', x:start.x + col * (tileW + gap), y:start.y + row * (tileH + gap),
+            w:tileW, h:tileH, url, name, title:name, prompt:'', previewRoundUrls:[url], runStatus:'done',
+        };
     });
-    if(!created.length) return [];
+    nodes.push(...created);
+    const edges = [];
+    try {
+        for(const imageNode of created){
+            if(canConnect(anchorNode.id, imageNode.id)){
+                edges.push({id:uid('c'), from:anchorNode.id, to:imageNode.id});
+            }
+        }
+    } catch(err) {
+        nodes.length -= created.length;
+        throw err;
+    }
+    connections.push(...edges);
     commitStructureDomPatch({addedIds:created.map(node => node.id), refreshIds:created.map(node => node.id)});
     selected.clear();
     created.forEach(node => selected.add(node.id));
     refreshSelectionVisuals();
-    scheduleSave();
     return created;
 }
 async function spawnImageFromImageUrl(anchorNode, { url, title, statusText } = {}){
@@ -39634,6 +39677,7 @@ export function applyServerCanvasMutation(mutation = {}){
     for(const raw of incomingNodes){
         if(!raw || !raw.id) continue;
         const existing = nodes.find(node => node.id === raw.id);
+        if(!existing && deletedCanvasNodeIds.has(raw.id)) continue;
         if(existing) {
             const incoming = {...raw};
             // 拖拽/缩放中的节点保留本地实时坐标，服务端旧 x/y 不得弹回。
@@ -40402,7 +40446,7 @@ function deleteNode(id, event){
     nodes = nodes.filter(n => n.id !== id);
     // 级联摘掉以这颗节点为端点的边
     connections = connections.filter(c => c.from !== id && c.to !== id);
-    markIntentionalStructureDelete();
+    markIntentionalStructureDelete([id]);
     selected.delete(id);
     syncGeneratorInputs();
     const refreshIds = [...new Set([...neighborIds, ...owningGroups])]
@@ -49176,7 +49220,7 @@ function deleteSelectedNodes(){
     const neighborIds = consumerNeighborIdsAfterDelete(toDelete);
     nodes = nodes.filter(n => !toDelete.has(n.id));
     connections = connections.filter(c => !toDelete.has(c.from) && !toDelete.has(c.to));
-    markIntentionalStructureDelete();
+    markIntentionalStructureDelete(toDelete);
     selected.clear();
     syncGeneratorInputs();
     const refreshIds = [...new Set(neighborIds)].filter(nid => nodes.some(n => n.id === nid));

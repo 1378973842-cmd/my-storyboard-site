@@ -3,6 +3,7 @@ import {
   enrichLiveNodesFromRemote,
   mergeCanvasConnectionLists,
   mergeCanvasNodeLists,
+  mergeCanvasThreeWay,
 } from '../src/lib/infiniteCanvas/canvasConflictMerge.js';
 
 // 删除的节点不得被远端并集复活
@@ -106,4 +107,38 @@ import {
   assert.equal(live[0].prompt, 'typing');
 }
 
+{
+  const base = {
+    id: 'board', updated_at: 1,
+    nodes: [...'ABCDE'].map(id => ({id, title:id, history:['old']})),
+    connections: [{id:'ac', from:'A', to:'C'}],
+  };
+  const local = structuredClone(base);
+  const remote = structuredClone(base);
+  remote.updated_at++;
+  remote.nodes.push({id:'F', url:'/split.png'});
+  remote.connections.push({id:'bf', from:'B', to:'F'});
+  local.nodes[1].title = '新标题';
+  const merged = mergeCanvasThreeWay(base, local, remote);
+  assert.equal(merged.nodes.length, 6);
+  assert.equal(merged.nodes[1].title, '新标题');
+  assert.deepEqual(merged.nodes.at(-1), remote.nodes.at(-1));
+  assert.deepEqual(merged.connections, remote.connections);
+
+  local.nodes.splice(2, 1);
+  local.connections = [];
+  assert.equal(mergeCanvasThreeWay(base, local, remote), null, '缺少删除依据，禁止覆盖');
+  const deleted = new Set(['C']);
+  const afterDelete = mergeCanvasThreeWay(base, local, remote, deleted);
+  assert.deepEqual(afterDelete.nodes.map(n => n.id), [...'ABDEF']);
+  assert.deepEqual(afterDelete.connections, [remote.connections[1]]);
+  local.nodes[1].history = ['local'];
+  Object.assign(remote.nodes[1], {url:'/result.png', history:['old','new'], runStatus:'done'});
+  const b = mergeCanvasThreeWay(base, local, remote, deleted).nodes[1];
+  assert.deepEqual(b, {id:'B', title:'新标题', url:'/result.png', history:['local','new'], runStatus:'done'});
+  assert.deepEqual(base.nodes[1].history, ['old']);
+  remote.connections.push({id:'cf', from:'C', to:'F'});
+  assert.equal(mergeCanvasThreeWay(base, local, remote, deleted), null, '新边指向本地删除节点时保留草稿');
+  console.log('[Wave 2] 409 三路合并、显式删除、媒体历史、结构冲突通过');
+}
 console.log('check-canvas-conflict-merge: ok');

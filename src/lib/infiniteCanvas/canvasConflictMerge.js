@@ -1,5 +1,5 @@
 /**
- * 画布 409 冲突合并（纯函数）。
+ * 旧版双向合并的兼容接口。保存和软同步使用下方 mergeCanvasThreeWay。
  * 原则：本地结构为准（删除/断线不复活）；同 id 可吸取远端媒体更丰内容；
  * 坐标与表单文本始终本地（避免打字中被远端旧 prompt 冲掉）。
  *
@@ -107,4 +107,88 @@ export function enrichLiveNodesFromRemote(liveNodes, remoteList) {
     changed = true;
   }
   return changed;
+}
+
+const same = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+const mediaLists = new Set(['history', 'generatedOutputs', 'previewRoundUrls', 'images']);
+const mediaKey = item => item?.url || item?.id || JSON.stringify(item);
+
+// 保留双方新产物，任何一方已裁掉的旧图都不能从另一方的历史里补回来。
+function mergeMedia(base, local, remote) {
+  const original = new Set((Array.isArray(base) ? base : []).map(mediaKey));
+  const remoteKeys = new Set(remote.map(mediaKey));
+  const result = local.filter(item => !original.has(mediaKey(item)) || remoteKeys.has(mediaKey(item)));
+  const seen = new Set(result.map(mediaKey));
+  for (const item of remote) {
+    const key = mediaKey(item);
+    if (!original.has(key) && !seen.has(key)) {
+      result.push(item);
+      seen.add(key);
+    }
+  }
+  return result;
+}
+
+function indexById(list) {
+  if (!Array.isArray(list)) return null;
+  const map = new Map();
+  for (const item of list) {
+    if (!item?.id || map.has(item.id)) return null;
+    map.set(item.id, item);
+  }
+  return map;
+}
+
+// null 表示不能安全重试。结果按本地原序排列，再追加远端新对象。
+export function mergeCanvasThreeWay(base, local, remote, deletedNodeIds = new Set()) {
+  if (!base || !local || !remote || base.id !== remote.id || base.id !== local.id) return null;
+  const nodes = [];
+  const connections = [];
+  for (const key of ['nodes', 'connections']) {
+    const before = indexById(base[key]);
+    const ours = indexById(local[key]);
+    const theirs = indexById(remote[key]);
+    if (!before || !ours || !theirs) return null;
+    const edge = key === 'connections';
+    const result = edge ? connections : nodes;
+    for (const [id, left] of ours) {
+      const old = before.get(id);
+      const right = theirs.get(id);
+      if (!old) {
+        // Agent 增量事件可能已提前送达同一新增项。
+        if (right && Object.keys(right).some(k => Object.hasOwn(left, k) && !same(left[k], right[k]))) return null;
+        result.push(right ? {...right, ...left} : left);
+        continue;
+      }
+      if (!right) {
+        if (!same(left, old)) return null;
+        continue;
+      }
+      const merged = { ...left };
+      for (const field of new Set([...Object.keys(old), ...Object.keys(right)])) {
+        const prev = old[field], a = left[field], b = right[field];
+        if (same(b, prev) || same(a, b)) continue;
+        if (same(a, prev)) {
+          if (Object.hasOwn(right, field)) merged[field] = b;
+          else delete merged[field];
+        } else if (mediaLists.has(field) && Array.isArray(b) && (a == null || Array.isArray(a))) {
+          merged[field] = mergeMedia(prev, a || [], b);
+        } else if (edge || ['type', 'items', 'url'].includes(field)) {
+          return null;
+        }
+        // 双方都编辑了同一个普通字段时保留本地值。
+      }
+      result.push(merged);
+    }
+    for (const [id, right] of theirs) {
+      if (ours.has(id)) continue;
+      if (!before.has(id)) {
+        if (!edge && deletedNodeIds.has(id)) return null;
+        result.push(right);
+      } else if (edge ? !same(before.get(id), right) : !deletedNodeIds.has(id)) return null;
+    }
+  }
+  const ids = new Set(nodes.map(node => node.id));
+  if (connections.some(edge => !ids.has(edge.from) || !ids.has(edge.to))) return null;
+  return { nodes, connections };
 }
