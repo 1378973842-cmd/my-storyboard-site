@@ -93,7 +93,7 @@ import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilled
 import { prioritizeVisionNodeIds, registerCanvasAgentRoutes } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
-import { latestActiveConversationError, shouldAutoExpireRunApproval } from './core/conversationUiState';
+import { latestActiveConversationError, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
 import { AGENT_MODEL_OPTIONS, AGENT_MODEL_STORAGE_KEY, readStoredAgentModel, writeStoredAgentModel } from './core/agentModelOptions';
 import { HOME_AGENT_LAUNCH_EVENT, HOME_AGENT_LAUNCH_TTL_MS, clearPendingHomeAgentLaunch, consumePendingHomeAgentLaunch, setPendingHomeAgentLaunch } from './core/homeAgentHandoff';
 import { AskCardView } from './ui/AskCardView';
@@ -3325,6 +3325,45 @@ metaDb.close();
 
 
 const approvalPanelSource = readFileSync(new URL('./ui/AgentFloatingPanel.tsx', import.meta.url), 'utf8');
+function checkApprovalComposer() {
+  const run = approveRunCard(['a', 'b'])!;
+  const batch = { id: 'first', asks: [run] };
+  const followup = [batch, { id: 'question' }, { id: 'reply' }];
+  const pending = pendingAskDock(followup, {});
+  assert.deepEqual(pending, pendingAskDock([batch], {}));
+  assert.equal(pending.showComposer, true);
+  assert.equal(pending.nodeCount, 2);
+  assert.equal(pending.approvalId, batch.id);
+  const question = pendingAskDock([...followup, { id: 'ask', asks: [asked[0]] }], {});
+  assert.equal(question.showComposer, false);
+  assert.equal(question.approvalId, batch.id);
+  assert.equal(runApprovalBusy(true, 0, 'saved'), true);
+  for (const count of [2, 1]) assert.equal(runApprovalBusy(false, count, 'saved'), true);
+  assert.equal(runApprovalBusy(false, 0, 'saving'), true);
+  assert.equal(runApprovalBusy(false, 0, 'error'), true);
+  assert.equal(runApprovalBusy(false, 0, 'saved'), false);
+  const targets = pending.approvals[0].node_keys!;
+  const remaining = [{ id: 'a', type: 'generator', running: true }];
+  assert.equal(shouldAutoExpireRunApproval(remaining, targets, 'pending', 'live'), false);
+  assert.equal(shouldAutoExpireRunApproval([], targets, 'pending', 'live'), true);
+  const next = [...followup, { id: 'next', asks: [approveRunCard(['c'])!] }];
+  assert.equal(pendingAskDock(next, {}).nodeCount, 1);
+  assert.equal(pendingAskDock(next, {}).approvalId, 'next');
+  for (const choice of ['批准', '拒绝', '先改提示词', '跳过']) {
+    const answered = pendingAskDock(next, { [`next:${run.id}`]: {
+      cardId: run.id, mode: 'approve_run_node', selected: choice === '跳过' ? [] : [choice], skipped: choice === '跳过',
+    } });
+    assert.equal(answered.approvals.length, 0);
+    assert.equal(answered.showComposer, true);
+  }
+  assert.match(approvalPanelSource, /canvas-agent-run-approval[\s\S]*aria-expanded=\{!approvalCollapsed\}[\s\S]*submitAsk\(approvalId, answer\)[\s\S]*\{showComposer && \(\s*<div className="canvas-agent-composer"/);
+  assert.match(approvalPanelSource, /if \(!pendingRun\) void ackAgentJob\(previousJob, 'finish'/);
+  assert.match(approvalPanelSource, /<fieldset disabled=\{approvalBusy\}>/);
+  assert.match(approvalPanelSource, /const submitAsk =[\s\S]*?approvalBlocked\(\).*return;\s*askedRef.current.add\(key\)/);
+  assert.match(approvalPanelSource, /expireRunApproval\(previous.approvalId, card, proposal\)/);
+  console.log('[ApprovalComposer] 追问保留审批及输入框、折叠、忙碌与保存保护、部分删除保留、全删失效、替换与四种答复、普通卡互斥通过');
+}
+checkApprovalComposer();
 assert.match(approvalPanelSource, /useState<AgentMode>\('auto'\)/);
 assert.match(approvalPanelSource, /setMode\('auto'\)/);
 assert.match(approvalPanelSource, /手动确认：建\/连\/改直接落板/);
