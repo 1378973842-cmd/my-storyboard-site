@@ -1279,6 +1279,31 @@ async function checkInterleavedTrace() {
     globalThis.fetch = original;
   }
   assert.deepEqual(ui, completed);
+  const replay = executionBlocks({ content, traceBlocks: row.metadata.traceBlocks });
+  assert.deepEqual(executionBlocks(ui), replay);
+  assert.deepEqual(replay.map((b) => b.type === 'text' ? b.text : b.round), ['先看参考图。', 1, '再看视频。', 2]);
+  const adjacent: ExecutionTrace = {
+    content: '',
+    traceBlocks: [1, 2, 3].map((round) => ({
+      type: 'tools', round,
+      toolLogs: [{
+        ...step, state: round === 3 ? 'running' : 'done',
+        media: [{ ...media[0], nodeId: 'n' + round, url: '/crop-' + round + '.jpg' }],
+      }],
+    })),
+  };
+  const originalBlocks = structuredClone(adjacent.traceBlocks);
+  const merged = executionBlocks(adjacent);
+  assert.equal(merged.length, 1);
+  const group = merged[0];
+  assert.ok(group.type === 'tools');
+  assert.equal(group.round, 1);
+  assert.equal(group.toolLogs[2].state, 'running');
+  assert.equal(new Set(group.toolLogs.map((log) => log.id)).size, 3);
+  assert.deepEqual(group.toolLogs.flatMap((log) => log.media),
+    originalBlocks.flatMap((b) => b.type === 'tools' ? b.toolLogs[0].media : []));
+  assert.deepEqual(adjacent.traceBlocks, originalBlocks);
+  console.log('[ExecutionTrace] 相邻工具三轮归一、跨轮同 ID 保留图片和节点、过场白分隔与回放一致通过');
   console.log('[ExecutionTrace] 多轮交错、轮间保留、SSE 回放、正文去重、SQLite 重开及旧消息兼容通过');
 }
 await checkInterleavedTrace();
@@ -1839,8 +1864,8 @@ const turnLabelSource = readFileSync(new URL('./ui/TurnLabels.tsx', import.meta.
 assert.match(turnLabelSource, /思考过程/);
 assert.match(turnLabelSource, /<details/);
 assert.match(turnLabelSource, /data-collapsed="false"/);
-// 仅流式当前工具组可自动展开，历史与思考过程默认折叠。
-assert.doesNotMatch(turnLabelSource, /<details[^>]*\bopen\b(?!=\{liveTools\})/);
+// 只有媒体步骤默认展开，外层历史和思考过程仍默认折叠。
+assert.doesNotMatch(turnLabelSource, /<details(?! className="canvas-agent-step-media")[^>]*\bopen\b(?!=\{liveTools\})/);
 assert.equal(mediaRunState({ id: 'gen', type: 'generator', agentLastError: { message: '跑失败' } }), 'failed');
 assert.equal(mediaRunState({ id: 'gen', type: 'generator', url: '/uploads/a.png' }), 'generated');
 assert.equal(mediaRunState({ id: 'gen', type: 'generator' }), 'created');
@@ -7583,6 +7608,8 @@ try {
     activePlaybookText: '',
   });
   assert.equal(prefixA, prefixB);
+  assert.match(prefixA, /同一轮并行检查/);
+  assert.match(prefixA, /同一阶段内无需重复说明/);
   assert.ok(prefixA.length > 500);
   const todayIso = new Date().toISOString().slice(0, 10);
   assert.equal(prefixA.includes(todayIso), false);
@@ -11178,7 +11205,9 @@ async function runBatchP2Regression(): Promise<void> {
   assert.match(turnLabelsSrc, /canvas-agent-thinking-title canvas-agent-shimmer-text/);
   assert.match(turnLabelsSrc, /正在思考/);
   assert.match(turnLabelsSrc, /查看执行过程 · /);
-  assert.match(turnLabelsSrc, /<details className="canvas-agent-step-media"/);
+  assert.match(turnLabelsSrc, /<StepMedia label=\{step.label\} media=\{step.media\}[^>]*\/>\s*: step.label/);
+  assert.match(turnLabelsSrc, /<details className="canvas-agent-step-media" open>\s*<summary>\s*<span>\{label\} · \{detail\}/);
+  assert.doesNotMatch(turnLabelsSrc, /已读取视频关键帧|已放大查看局部|expanded && <div className="canvas-agent-step-strip"/);
   assert.match(turnLabelsSrc, /<img src=\{item.url\} loading="lazy"/);
   assert.match(turnLabelsSrc, /showModal\(\)/);
   assert.match(turnLabelsSrc, /event.target === event.currentTarget.*close\(\)/);
@@ -11214,6 +11243,8 @@ async function runBatchP2Regression(): Promise<void> {
   assert.match(panelSrc, /正在分析上下文…/);
 
   const cssSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/canvas-agent.css'), 'utf8');
+  assert.match(cssSrc, /turn-label > summary, \.canvas-agent-step-media > summary, \.canvas-agent-step-strip button\):focus\s*\{\s*outline: none/);
+  assert.match(cssSrc, /turn-label > summary, \.canvas-agent-step-media > summary, \.canvas-agent-step-strip button\):focus-visible\s*\{\s*outline: 1px solid/);
   assert.doesNotMatch(cssSrc, /overflow-x:\s*auto/);
   assert.match(cssSrc, /@keyframes canvas-agent-shimmer/);
   assert.match(cssSrc, /@keyframes canvas-agent-sparkle-breathe/);

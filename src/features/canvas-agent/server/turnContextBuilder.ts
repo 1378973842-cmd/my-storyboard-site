@@ -70,7 +70,9 @@ export function buildStaticSystemPrefix(input: {
   const skillBlock = input.isSelfCheckRuntime && input.activePlaybookText
     ? `\n\n<active_user_skill id="${input.effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${input.activePlaybookText}\n</active_user_skill>`
     : '';
-  return `${SYSTEM_PROMPT}\n${operatingPrompt('', '')}\n\n${CHANNEL_RULES}${skillBlock}`;
+  const pacing = `多图或多节点优先在同一轮并行检查，除非存在先后依赖。
+进入新的检查或执行阶段前，用用户的语言自然简短地说一句下一步要做什么，不提内部工具名，同一阶段内无需重复说明。`;
+  return `${SYSTEM_PROMPT}\n${operatingPrompt('', '')}\n\n${pacing}\n${CHANNEL_RULES}${skillBlock}`;
 }
 
 export function buildClosingPrompt(isProductionWorkflow: boolean): string {

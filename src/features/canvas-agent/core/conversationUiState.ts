@@ -58,8 +58,33 @@ export function advanceExecutionTrace(state: ExecutionTrace, event: TraceEvent):
 }
 
 export function executionBlocks(message: ExecutionTrace): AgentTraceBlock[] {
-  if (message.traceBlocks?.length) return message.traceBlocks;
-  return message.toolLogs?.length ? [{ type: 'tools', round: 0, toolLogs: message.toolLogs }] : [];
+  if (!message.traceBlocks?.length) {
+    return message.toolLogs?.length ? [{ type: 'tools', round: 0, toolLogs: message.toolLogs }] : [];
+  }
+  // 只归并展示副本，沿用首轮 round 作为折叠树的稳定 key。
+  const visible: AgentTraceBlock[] = [];
+  const stepIds = new Set<string>();
+  for (const block of message.traceBlocks) {
+    if (block.type === 'text') {
+      if (block.text.trim()) visible.push(block);
+      continue;
+    }
+    if (!block.toolLogs.length) continue;
+    let group = visible.at(-1);
+    if (group?.type !== 'tools') {
+      stepIds.clear();
+      group = { ...block, toolLogs: [] };
+      visible.push(group);
+    }
+    // 工具 ID 可能跨轮复用，避免步骤列表按 ID 去重时吞掉另一轮的图片。
+    for (const log of block.toolLogs) {
+      let id = log.id;
+      while (stepIds.has(id)) id = `${block.round}:${id}`;
+      stepIds.add(id);
+      group.toolLogs.push(id === log.id ? log : { ...log, id });
+    }
+  }
+  return visible;
 }
 
 /** 收口文案有时会把先前的说明原样拼在开头。只移除明确重复的段落。 */

@@ -1885,13 +1885,18 @@ details.canvas-agent-turn-label {
   padding: 0;
   background: transparent;
   min-width: 0;
+  margin-block: -3px;
 }
 
 details.canvas-agent-turn-label > summary {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 12px;
+  width: fit-content;
+  max-width: 100%;
+  box-sizing: border-box;
+  gap: 6px;
+  padding: 3px 3px 3px 0;
+  line-height: 18px;
   color: #a8a3a1;
   font-size: 12px;
   letter-spacing: 0.02em;
@@ -1904,21 +1909,18 @@ details.canvas-agent-turn-label > summary::-webkit-details-marker {
   display: none;
 }
 
-details.canvas-agent-turn-label > summary::before {
-  content: "";
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--strong, #ffb866);
+details.canvas-agent-turn-label > summary > svg {
+  flex: none;
+  opacity: 0.8;
 }
 
 details.canvas-agent-turn-label > summary::after {
   content: "";
-  width: 7px;
-  height: 7px;
-  margin-left: auto;
-  border-right: 1.5px solid #8d8886;
-  border-bottom: 1.5px solid #8d8886;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
   transform: rotate(-45deg);
   transition: transform 0.18s ease;
 }
@@ -3656,10 +3658,6 @@ details.canvas-agent-turn-label > .canvas-agent-md {
   }
 }
 
-details.canvas-agent-turn-label.is-streaming > summary::before {
-  display: none;
-}
-
 .canvas-agent-sparkle {
   width: 13px;
   height: 13px;
@@ -3770,20 +3768,27 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
   overflow-wrap: anywhere;
 }
 
-.canvas-agent-step-media {
-  margin: 5px 0 0 3px;
-  padding-left: 10px;
-  border-left: 1px solid color-mix(in srgb, currentColor 24%, transparent);
-}
 .canvas-agent-step-media > summary {
   display: flex;
   align-items: center;
+  width: fit-content;
+  max-width: 100%;
   gap: 4px;
   cursor: pointer;
-  font-size: 11px;
+  list-style: none;
 }
+.canvas-agent-step-media > summary svg { flex: none; }
 .canvas-agent-step-media > summary::-webkit-details-marker { display: none; }
 .canvas-agent-step-media[open] > summary svg { transform: rotate(90deg); }
+
+.canvas-agent-message :is(details.canvas-agent-turn-label > summary, .canvas-agent-step-media > summary, .canvas-agent-step-strip button):focus {
+  outline: none;
+}
+.canvas-agent-message :is(details.canvas-agent-turn-label > summary, .canvas-agent-step-media > summary, .canvas-agent-step-strip button):focus-visible {
+  outline: 1px solid color-mix(in srgb, var(--dg-accent, currentColor) 65%, transparent);
+  outline-offset: 2px;
+}
+
 .canvas-agent-step-strip {
   display: flex;
   flex-wrap: wrap;

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { ChevronRight, FileText, Image as ImageIcon, LocateFixed, Video, X } from 'lucide-react';
+import { ChevronRight, FileText, Image as ImageIcon, ListTree, LocateFixed, Video, X } from 'lucide-react';
 import type { AgentToolMedia } from '../types';
 import { getCanvasSnapshot } from '../core/canvasFacade';
 import {
@@ -103,6 +103,7 @@ export function ThinkingFold({
   const summary = summarizeActivitySteps(steps);
   if (!hasThinking && !summary.steps.length) return null;
   const liveTools = isStreaming && summary.steps.length > 0;
+  const showActivity = isStreaming && (!liveTools || summary.runningStep !== null);
   const resolvedPreview = isStreaming && !liveTools
     ? (previewText !== undefined ? previewText : extractThinkingPreview(text))
     : '';
@@ -112,17 +113,22 @@ export function ThinkingFold({
   return (
     <details className={`canvas-agent-turn-label${isStreaming ? ' is-streaming' : ''}`} open={liveTools}>
       <summary>
-        {isStreaming ? (
+        {showActivity ? (
           <>
             <SparkleGlyph />
             <span className="canvas-agent-thinking-title canvas-agent-shimmer-text">
-              {liveTools ? (summary.runningStep ? `正在执行 · ${summary.steps.length} 步` : doneSummaryLabel) : '正在思考'}
+              {liveTools ? `正在执行 · ${summary.steps.length} 步` : '正在思考'}
             </span>
             {!summary.runningStep && resolvedPreview ? (
               <span className="canvas-agent-thinking-preview">{resolvedPreview}</span>
             ) : null}
           </>
-        ) : doneSummaryLabel}
+        ) : (
+          <>
+            <ListTree size={13} strokeWidth={1.5} aria-hidden="true" />
+            <span>{doneSummaryLabel}</span>
+          </>
+        )}
       </summary>
       {summary.steps.length ? (
         <ul className="canvas-agent-activity-list">
@@ -135,8 +141,9 @@ export function ThinkingFold({
                 ) : step.state === 'failed' ? '×' : step.state === 'queued' ? '·' : '✓'}
               </span>
               <div className="canvas-agent-activity-label">
-                {step.label}
-                {step.media?.length ? <StepMedia media={step.media} onLocateNode={onLocateNode} /> : null}
+                {step.media?.length
+                  ? <StepMedia label={step.label} media={step.media} onLocateNode={onLocateNode} />
+                  : step.label}
               </div>
             </li>
           ))}
@@ -152,35 +159,38 @@ export function ThinkingFold({
   );
 }
 
-function StepMedia({ media, onLocateNode }: {
+function StepMedia({ label, media, onLocateNode }: {
+  label: string;
   media: AgentToolMedia[];
   onLocateNode?: (id: string) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
   const [preview, setPreview] = useState<AgentToolMedia | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     if (preview) dialog.current?.showModal();
   }, [preview]);
   const kind = media[0].kind;
-  const title = kind === 'crop' ? '已放大查看局部'
-    : kind === 'contact_sheet' ? '已读取视频接触表'
-    : kind === 'video_frame' ? '已读取视频关键帧'
-    : `已读取 ${media.length} 张图片`;
+  const detail = kind === 'crop' ? '局部放大'
+    : kind === 'contact_sheet' ? '视频接触表'
+    : kind === 'video_frame' ? `${media.length} 帧`
+    : `${media.length} 张图`;
   const caption = (item: AgentToolMedia) => [
-    item.label || title, item.timestampSec != null ? `${item.timestampSec.toFixed(2)} 秒` : '',
+    item.label || label, item.timestampSec != null ? `${item.timestampSec.toFixed(2)} 秒` : '',
   ].filter(Boolean).join(' · ');
   return (
-    <details className="canvas-agent-step-media" onToggle={(event) => setExpanded(event.currentTarget.open)}>
-      <summary><ChevronRight size={12} />{title}</summary>
-      {expanded && <div className="canvas-agent-step-strip">
+    <details className="canvas-agent-step-media" open>
+      <summary>
+        <span>{label} · {detail}</span>
+        <ChevronRight size={12} aria-hidden="true" />
+      </summary>
+      <div className="canvas-agent-step-strip">
         {media.map((item, index) => (
           <button type="button" key={index} title={caption(item)} onClick={() => setPreview(item)}>
             <img src={item.url} loading="lazy" referrerPolicy="no-referrer" alt={caption(item)} />
             {item.timestampSec != null && <span>{item.timestampSec.toFixed(2)}s</span>}
           </button>
         ))}
-      </div>}
+      </div>
       {preview && (
         <dialog ref={dialog} className="canvas-agent-media-lightbox" aria-label={caption(preview)}
           onKeyDown={(event) => event.stopPropagation()}
