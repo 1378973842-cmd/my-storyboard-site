@@ -1,6 +1,7 @@
 
 import { allCanvasAITools } from '../tools/skillRegistry.js';
-import { augmentChatCompletionsBody, isAnthropicTextModel, isApimartTextModel, isMoonshotTextModel, normalizeTextLlmModel, parseTextLlmResponseBody, postApimartResponses, postTextLlm, resolveTextLlmEnv, textLlmConfigError } from '../../../services/canvasTextLlmBridge.js';
+import { resolveAgentTextModel } from '../core/agentModelOptions.js';
+import { augmentChatCompletionsBody, isAnthropicTextModel, isApimartTextModel, isMoonshotTextModel, isSub2ApiTextModel, normalizeTextLlmModel, parseTextLlmResponseBody, postApimartResponses, postTextLlm, resolveSub2ApiReasoningEffort, resolveTextLlmEnv, textLlmConfigError } from '../../../services/canvasTextLlmBridge.js';
 import { normalizeResponsesUsage, readResponsesSseBody } from './providers/openaiResponsesStream.js';
 export type ToolCall = {
   id: string;
@@ -230,7 +231,8 @@ function isGpt61Model(model: string): boolean {
 
 /** GPT-6.1 在 chat/completions 带 tools 会被上游拒绝；只有 /v1/responses 支持原生工具。 */
 export function shouldUseResponsesApiForTools(model: string, tools: boolean): boolean {
-  return tools && isApimartTextModel(model) && isGpt61Model(normalizeTextLlmModel(model));
+  return isSub2ApiTextModel(model)
+    || (tools && isApimartTextModel(model) && isGpt61Model(normalizeTextLlmModel(model)));
 }
 
 function responsesMessageText(content: unknown): string {
@@ -313,24 +315,35 @@ export function shouldStreamResponsesApi(): boolean {
   return raw !== '0' && raw !== 'false';
 }
 
+type ResponsesOptions = {
+  reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  maxOutputTokens?: number;
+};
+
 export function buildResponsesToolRequest(
   model: string,
   messages: Array<Record<string, unknown>>,
   tools: typeof allCanvasAITools,
   forceAsk = false,
+  options: ResponsesOptions = {},
 ): Record<string, unknown> {
+  const sub2api = isSub2ApiTextModel(model);
+  const effort = options.reasoningEffort ?? (sub2api ? resolveSub2ApiReasoningEffort() : undefined);
   return {
     model: normalizeTextLlmModel(model),
     input: buildResponsesInput(messages),
-    tools: tools.map((tool) => ({
-      type: 'function',
-      name: tool.function.name,
-      description: tool.function.description,
-      parameters: tool.function.parameters,
-    })),
-    tool_choice: forceAsk ? { type: 'function', name: 'ask_user' } : 'auto',
-    stream: shouldStreamResponsesApi(),
-    max_output_tokens: Number(process.env.CANVAS_AGENT_MAX_TOKENS || 16384),
+    ...(tools.length ? {
+      tools: tools.map((tool) => ({
+        type: 'function',
+        name: tool.function.name,
+        description: tool.function.description,
+        parameters: tool.function.parameters,
+      })),
+      tool_choice: forceAsk ? { type: 'function', name: 'ask_user' } : 'auto',
+    } : {}),
+    ...(effort ? { reasoning: { effort } } : {}),
+    stream: sub2api || shouldStreamResponsesApi(),
+    max_output_tokens: options.maxOutputTokens ?? Number(process.env.CANVAS_AGENT_MAX_TOKENS || 16384),
   };
 }
 
@@ -436,12 +449,13 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-async function callModelViaResponses(
+export async function callModelViaResponses(
   model: string,
   messages: Array<Record<string, unknown>>,
   tools: typeof allCanvasAITools,
   forceAsk: boolean,
   signal: AbortSignal,
+  options: ResponsesOptions = {},
   stage = '',
   onUsage?: (model: string, usage: Record<string, unknown>) => void,
   onTextDelta?: (text: string) => void,
@@ -450,9 +464,10 @@ async function callModelViaResponses(
 ): Promise<Record<string, unknown>> {
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
-  const fallbackModel = String(process.env.CANVAS_AGENT_FALLBACK_MODEL || '').trim();
+  const fallbackModel = configuredFallbackModel();
   const hasFallback = Boolean(fallbackModel && model !== fallbackModel);
-  const body = buildResponsesToolRequest(model, messages, tools, forceAsk);
+  const body = buildResponsesToolRequest(model, messages, tools, forceAsk, options);
+  const label = isSub2ApiTextModel(model) ? 'Sub2API' : 'GPT-6.1';
   const streamEnabled = Boolean(body.stream);
   let lastError: unknown = null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -486,13 +501,13 @@ async function callModelViaResponses(
       });
       if ([429, 500, 502, 503, 504].includes(response.status)) {
         await response.body?.cancel().catch(() => {});
-        lastError = new Error(`GPT-6.1 responses HTTP ${response.status}`);
+        lastError = new Error(`${label} responses HTTP ${response.status}`);
         if (!emittedText && attempt < 2) {
           await abortableSleep(attempt === 0 ? 800 : 1800, signal);
           continue;
         }
         if (!emittedText && [502, 503, 504].includes(response.status) && hasFallback) {
-          return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta);
+          return callModel(fallbackModel, messages, tools.length > 0, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, options);
         }
         throw lastError;
       }
@@ -513,11 +528,11 @@ async function callModelViaResponses(
       try {
         parsed = JSON.parse(raw) as Record<string, unknown>;
       } catch {
-        throw new Error(`GPT-6.1 responses 返回非 JSON（HTTP ${response.status}）`);
+        throw new Error(`${label} responses 返回非 JSON（HTTP ${response.status}）`);
       }
       if (!response.ok) {
         const error = (parsed.error || {}) as { message?: unknown };
-        throw new Error(String(error.message || `GPT-6.1 responses HTTP ${response.status}`));
+        throw new Error(String(error.message || `${label} responses HTTP ${response.status}`));
       }
       const data = normalizeResponsesToolResponse(parsed);
       const message = (data.choices as Array<{ message?: { content?: unknown; reasoning_content?: unknown } }>)[0]?.message;
@@ -541,13 +556,13 @@ async function callModelViaResponses(
           throw new Error('模型请求超时（已接收部分输出，已停止重试以避免正文重复）。');
         }
         if (hasFallback) {
-          return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta);
+          return callModel(fallbackModel, messages, tools.length > 0, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, options);
         }
         if (attempt < 2) {
           await abortableSleep(attempt === 0 ? 800 : 1800, signal);
           continue;
         }
-        throw new Error('GPT-6.1 responses 请求超时（120s 无数据 / 240s 总时长）。');
+        throw new Error(`${label} responses 请求超时（120s 无数据 / 240s 总时长）。`);
       }
       const errMeta = extractFetchErrorMeta(error);
       const retryable = isRetryableResponsesError(error);
@@ -567,23 +582,23 @@ async function callModelViaResponses(
         failover,
       });
       if (emittedText) {
-        throw new Error(`GPT-6.1 responses 流式中断（已接收部分输出，已停止重试以避免正文重复）：${formatFetchErrorDetail(error)}`);
+        throw new Error(`${label} responses 流式中断（已接收部分输出，已停止重试以避免正文重复）：${formatFetchErrorDetail(error)}`);
       }
       if (willRetry) {
         await abortableSleep(attempt === 0 ? 800 : 1800, signal);
         continue;
       }
       if (failover !== 'none') {
-        return callModel(fallbackModel, messages, true, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta);
+        return callModel(fallbackModel, messages, tools.length > 0, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, options);
       }
-      throw new Error(`GPT-6.1 responses 请求失败：${formatFetchErrorDetail(error)}`);
+      throw new Error(`${label} responses 请求失败：${formatFetchErrorDetail(error)}`);
     } finally {
       if (idleTimer) clearTimeout(idleTimer);
       clearTimeout(totalTimer);
       signal.removeEventListener('abort', onAbort);
     }
   }
-  throw new Error(`GPT-6.1 responses 请求失败：${formatFetchErrorDetail(lastError)}`);
+  throw new Error(`${label} responses 请求失败：${formatFetchErrorDetail(lastError)}`);
 }
 
 /**
@@ -611,6 +626,11 @@ export function resolveMoonshotReasoningEffort(
   return 'high';
 }
 
+function configuredFallbackModel(): string {
+  const fallback = process.env.CANVAS_AGENT_FALLBACK_MODEL?.trim();
+  return fallback ? resolveAgentTextModel(fallback) : '';
+}
+
 export async function callModel(
   model: string,
   messages: Array<Record<string, unknown>>,
@@ -624,17 +644,20 @@ export async function callModel(
   onTextDelta?: (text: string) => void,
   onThinkingDelta?: (text: string) => void,
   onToolCallDelta?: (delta: ToolCallDelta) => void,
+  responsesOptions: ResponsesOptions = {},
 ): Promise<Record<string, unknown>> {
+  model = resolveAgentTextModel(model);
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
   const routedModel = normalizeTextLlmModel(model);
-  if (shouldUseResponsesApiForTools(model, tools)) {
+  if (apiBase !== 'fixture://text-llm' && shouldUseResponsesApiForTools(model, tools)) {
     return callModelViaResponses(
       model,
       messages,
-      allowedTools,
+      tools ? allowedTools : [],
       forceAsk,
       signal,
+      responsesOptions,
       stage,
       onUsage,
       onTextDelta,
@@ -654,7 +677,7 @@ export async function callModel(
         .join('\n');
       return { ...message, content: text };
     });
-  const fallbackModel = String(process.env.CANVAS_AGENT_FALLBACK_MODEL || '').trim();
+  const fallbackModel = configuredFallbackModel();
   const historyHasToolMessages = outboundMessages.some((message) => {
     const record = message as Record<string, unknown>;
     return String(record.role || '') === 'tool'

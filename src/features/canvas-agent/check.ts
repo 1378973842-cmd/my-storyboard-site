@@ -94,7 +94,7 @@ import { prioritizeVisionNodeIds, registerCanvasAgentRoutes } from './server/reg
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { latestActiveConversationError, shouldAutoExpireRunApproval } from './core/conversationUiState';
-import { AGENT_MODEL_OPTIONS, AGENT_MODEL_STORAGE_KEY } from './core/agentModelOptions';
+import { AGENT_MODEL_OPTIONS, AGENT_MODEL_STORAGE_KEY, readStoredAgentModel, writeStoredAgentModel } from './core/agentModelOptions';
 import { HOME_AGENT_LAUNCH_EVENT, HOME_AGENT_LAUNCH_TTL_MS, clearPendingHomeAgentLaunch, consumePendingHomeAgentLaunch, setPendingHomeAgentLaunch } from './core/homeAgentHandoff';
 import { AskCardView } from './ui/AskCardView';
 import { AskPager } from './ui/AskPager';
@@ -3760,7 +3760,10 @@ assert.match(approvalPanelSource, /expireRunApproval/);
 
 // 主页 → Agent 一次性交接：不能误消费其它画布，也不能重复消费。
 assert.equal(AGENT_MODEL_STORAGE_KEY, 'canvas-agent:agent-model');
-assert.ok(AGENT_MODEL_OPTIONS.length >= 4);
+assert.deepEqual(AGENT_MODEL_OPTIONS.map(({ id }) => id), [
+  'sub2api:gpt-6.2-sol', 'sub2api:gpt-6.3-astra',
+  'moonshot:kimi-k3.1-pro-highspeed', 'moonshot:kimi-k3.1-pro',
+]);
 setPendingHomeAgentLaunch({
   canvasId: 'home-canvas-a',
   prompt: '画一条雨夜地铁',
@@ -7285,7 +7288,7 @@ try {
       { role: 'user', content: 'hello' },
     ];
     const callerSnapshot = JSON.stringify(callerMessages);
-    await callModel('apimart:claude-sonnet-5-5', callerMessages, true, new AbortController().signal);
+    await callModel('claude-sonnet-5-5', callerMessages, true, new AbortController().signal);
     assert.equal(JSON.stringify(callerMessages), callerSnapshot);
   } finally {
     if (prevProvider === undefined) delete process.env.TEXT_LLM_PROVIDER;
@@ -8114,6 +8117,7 @@ try {
       body: JSON.stringify({
         canvasId: board.id,
         conversationId: conv.id,
+        model: 'runninghub:anthropic/claude-sonnet-5.5',
         message: `[[自动]] 已生成：场景背景光影微调（id=${sceneEditNodeId}，type=generator）`,
         runStates: {
           [glassNodeId]: 'generated',
@@ -8124,6 +8128,9 @@ try {
     assert.equal(chatRes.status, 200);
     const chatBody = await chatRes.text();
     assert.match(chatBody, /"hasActiveWorkflow":false/);
+    assert.match(chatBody, /"model":"sub2api:gpt-6\.2-sol"/);
+    assert.deepEqual(guardDb.prepare('SELECT model FROM canvas_agent_turns WHERE conversation_id = ?').get(conv.id),
+      { model: 'sub2api:gpt-6.2-sol' });
 
     const stageAfterDirect = readConversationStageData(guardDb, 'user-guard-1', conv.id);
     assert.equal(stageAfterDirect.stage, '');
@@ -11302,6 +11309,124 @@ function runBatchP24Regression(): void {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
+async function runSub2ApiRegression(): Promise<void> {
+  const env = process.env;
+  const fetchBefore = globalThis.fetch;
+  const messages = [{ role: 'user', content: '检查画布' }];
+  const signal = new AbortController().signal;
+  const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  try {
+    process.env = {
+      SUB2API_KEY: 'fixture', APIMART_API_KEY: 'fixture', MOONSHOT_API_KEY: 'fixture',
+      APIMART_API_BASE: 'https://apimart.invalid/v1', MOONSHOT_API_BASE: 'https://kimi.invalid/v1',
+    };
+    globalThis.fetch = async (url, init) => {
+      assert.ok(new Headers(init?.headers).get('Authorization') === 'Bearer fixture');
+      const body = JSON.parse(String(init?.body));
+      calls.push({ url: String(url), body });
+      if (String(url).endsWith('/chat/completions')) {
+        return Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] });
+      }
+      const events = [
+        { type: 'response.output_text.delta', delta: '已确认' },
+        ...(body.tools ? [
+          { type: 'response.output_item.added', output_index: 0, item: {
+            type: 'function_call', id: 'fc', call_id: 'call_1', name: 'search_canvas_nodes',
+          } },
+          { type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc', delta: '{"query":"hero"}' },
+        ] : []),
+        { type: 'response.completed', response: { output: [], usage: {
+          input_tokens: 120, output_tokens: 30, input_tokens_details: { cached_tokens: 80 },
+        } } },
+      ];
+      return new Response(events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join(''),
+        { headers: { 'Content-Type': 'text/event-stream' } });
+    };
+    await assert.rejects(callModel('sub2api:gpt-6.2-sol', messages, false, signal), /SUB2API_BASE_URL/);
+    assert.equal(calls.length, 0);
+    process.env.SUB2API_BASE_URL = 'https://sub2api.invalid/v1///';
+    for (const [name, input, cacheRead, output] of [
+      ['gpt-6.2-sol', 2, 0.10, 10], ['gpt-6.3-astra', 8, 0.40, 40],
+    ] as const) {
+      const model = 'sub2api:' + name;
+      assert.ok(AGENT_MODEL_OPTIONS.some((item) => item.id === model));
+      assert.deepEqual(calculateLlmCost(model, {
+        inputTokens: 1, cacheCreationTokens: 0, cacheReadTokens: 1, outputTokens: 1,
+      }).pricing, { input, cacheWrite: 0, cacheRead, output });
+      for (const tools of [true, false]) {
+        let text = '';
+        let usage: Record<string, unknown> = {};
+        const data = await callModel(model, messages, tools, signal, false, allCanvasAITools, '',
+          (_, value) => { usage = value; }, true, (delta) => { text += delta; });
+        const { url, body } = calls.at(-1)!;
+        assert.equal(url, 'https://sub2api.invalid/v1/responses');
+        assert.equal(body.model, name);
+        assert.equal(body.stream, true);
+        assert.equal('tools' in body, tools);
+        assert.equal('tool_choice' in body, tools);
+        assert.deepEqual(body.reasoning, { effort: 'high' });
+        assert.equal(text, '已确认');
+        assert.equal(usage.prompt_tokens, 120);
+        assert.equal(usage.completion_tokens, 30);
+        assert.equal(usage.cache_read_input_tokens, 80);
+        if (tools) {
+          const choice = (data.choices as Array<{ message: { tool_calls: Array<{ function: unknown }> } }>)[0];
+          assert.deepEqual(choice.message.tool_calls[0].function, { name: 'search_canvas_nodes', arguments: '{"query":"hero"}' });
+        }
+      }
+    }
+    console.log('[Sub2API] 双模型有工具/无工具、鉴权、SSE、缓存用量和单价通过');
+    const model = 'sub2api:gpt-6.2-sol';
+    for (const effort of ['invalid', 'low', 'medium', 'high', 'xhigh', 'max']) {
+      process.env.SUB2API_REASONING_EFFORT = effort;
+      assert.deepEqual(buildResponsesToolRequest(model, messages, []).reasoning, { effort: effort === 'invalid' ? 'high' : effort });
+    }
+    const compact = await compactHistoryWithLlm([
+      { role: 'user', content: '确认横屏' }, { role: 'assistant', content: '好的' },
+    ], 1, { model });
+    assert.equal(compact.source, 'llm');
+    assert.match(compact.digest, /已确认/);
+    const last = calls.at(-1)!;
+    assert.equal(last.url, 'https://sub2api.invalid/v1/responses');
+    assert.deepEqual(last.body.reasoning, { effort: 'low' });
+    assert.equal(last.body.max_output_tokens, 4096);
+    assert.equal('tools' in last.body, false);
+    console.log('[Sub2API] 五档推理、非法值回退、历史压缩覆盖为 low 且输出上限 4096 通过');
+    const defaultModel = 'sub2api:gpt-6.2-sol';
+    memoryStorage.removeItem(AGENT_MODEL_STORAGE_KEY);
+    assert.equal(readStoredAgentModel(), defaultModel);
+    for (const { id } of AGENT_MODEL_OPTIONS) {
+      assert.equal(writeStoredAgentModel(id), id);
+      assert.equal(readStoredAgentModel(), id);
+    }
+    for (const old of ['runninghub:anthropic/claude-sonnet-5.5', 'apimart:claude-sonnet-5-5',
+      'apimart:claude-opus-5-5', 'apimart:gpt-6.1-sol']) {
+      memoryStorage.setItem(AGENT_MODEL_STORAGE_KEY, old);
+      assert.equal(readStoredAgentModel(), defaultModel);
+      assert.equal(writeStoredAgentModel(old), defaultModel);
+      for (const tools of [true, false]) {
+        await callModel(old, messages, tools, signal);
+        assert.equal(calls.at(-1)?.url, 'https://sub2api.invalid/v1/responses');
+        assert.equal(calls.at(-1)?.body.model, 'gpt-6.2-sol');
+      }
+    }
+    memoryStorage.removeItem(AGENT_MODEL_STORAGE_KEY);
+    console.log('[Sub2API] 四项菜单、默认 Sol、旧模型本地存储与后端有/无工具回落通过');
+    await callModel('apimart:gpt-6.1', messages, true, signal);
+    assert.equal(calls.at(-1)?.url, 'https://apimart.invalid/v1/responses');
+    assert.equal(calls.at(-1)?.body.reasoning, undefined);
+    await callModel('apimart:gpt-6.1', messages, false, signal);
+    assert.equal(calls.at(-1)?.url, 'https://apimart.invalid/v1/chat/completions');
+    await callModel('moonshot:kimi-k3.1-pro', messages, true, signal);
+    assert.equal(calls.at(-1)?.url, 'https://kimi.invalid/v1/chat/completions');
+    assert.equal(calls.at(-1)?.body.reasoning_effort, 'high');
+    console.log('[Sub2API] 其他显式配置的 APIMart 模型和 Kimi 原有路由通过');
+  } finally {
+    globalThis.fetch = fetchBefore;
+    process.env = env;
+  }
+}
+
 function runMoonshotIntegrationRegression(): void {
   const parsedHighspeed = parseTextLlmModel('moonshot:kimi-k3.1-pro-highspeed');
   assert.deepEqual(parsedHighspeed, { provider: 'moonshot', model: 'kimi-k3.1-pro-highspeed' });
@@ -11432,5 +11557,6 @@ runShortDramaSkillRegression();
 runBatchP23Regression();
 runBatchP24Regression();
 runMoonshotIntegrationRegression();
+await runSub2ApiRegression();
 
 console.log('canvas-agent self-check: ok');

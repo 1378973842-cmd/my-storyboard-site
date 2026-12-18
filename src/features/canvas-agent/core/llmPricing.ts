@@ -26,12 +26,14 @@ const DEFAULT_PRICING: Record<string, LlmPricing> = {
   'claude-sonnet-5-5': { input: 1.6, cacheWrite: 2.0, cacheWrite1h: 3.2, cacheRead: 0.08, output: 8.0 },
   'claude-opus-5-5': { input: 3.2, cacheWrite: 4.0, cacheWrite1h: 6.4, cacheRead: 0.16, output: 16.0 },
   'gpt-6.1-sol': { input: 1.6, cacheWrite: 0, cacheRead: 0, output: 8.0 },
+  'gpt-6.2-sol': { input: 2, cacheWrite: 0, cacheRead: 0.10, output: 10 },
+  'gpt-6.3-astra': { input: 8, cacheWrite: 0, cacheRead: 0.40, output: 40 },
   'qwen/': { input: 0.295, cacheWrite: 0.368, cacheRead: 0.03, output: 1.177 },
   'qwen/#high': { input: 0.883, cacheWrite: 1.103, cacheRead: 0.089, output: 3.53 },
 };
 
 function stripProviderPrefix(model: string): string {
-  return String(model || '').trim().replace(/^(runninghub|apimart|moonshot):/i, '');
+  return String(model || '').trim().replace(/^(runninghub|apimart|moonshot|sub2api):/i, '');
 }
 
 function envPricing(): Record<string, LlmPricing> {

@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import { callModelViaResponses } from '../server/llmClient.js';
 import {
   extractTextLlmMessageContent,
   isAnthropicTextModel,
   isMoonshotTextModel,
+  isSub2ApiTextModel,
   normalizeTextLlmModel,
   parseTextLlmResponseBody,
   postTextLlm,
@@ -363,6 +365,15 @@ export async function compactHistoryWithLlm(
     let rawSummary = '';
     if (options.summarizeWithLlm) {
       rawSummary = await options.summarizeWithLlm(llmInput, targetModel, timeoutMs);
+    } else if (isSub2ApiTextModel(targetModel)) {
+      // Responses 的输出额度同时包含推理和正文。压缩禁用工具，沿用原有超时。
+      const summary = await callModelViaResponses(targetModel, [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ], [], false, AbortSignal.timeout(timeoutMs), { reasoningEffort: 'low', maxOutputTokens: 4096 });
+      const choice = (summary.choices as Array<{ finish_reason?: string }>)?.[0];
+      if (choice?.finish_reason !== 'stop') return regexFallback('incomplete_summary');
+      rawSummary = extractTextLlmMessageContent(targetModel, summary);
     } else {
       const routedModel = normalizeTextLlmModel(targetModel);
       const isMoonshotCompact = isMoonshotTextModel(targetModel);

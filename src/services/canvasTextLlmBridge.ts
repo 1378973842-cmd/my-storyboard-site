@@ -32,12 +32,12 @@ export function isRunningHubChatModel(model: string): boolean {
     || m.startsWith("anthropic/");
 }
 
-export type TextLlmProvider = 'runninghub' | 'apimart' | 'moonshot' | 'default';
+export type TextLlmProvider = 'runninghub' | 'apimart' | 'moonshot' | 'sub2api' | 'default';
 
-/** 剥离 runninghub: / apimart: / moonshot: 前缀，返回供应商与真实模型 ID。 */
+/** 剥离供应商前缀，返回供应商与真实模型 ID。 */
 export function parseTextLlmModel(model: string): { provider: TextLlmProvider; model: string } {
   const raw = String(model || '').trim();
-  const match = raw.match(/^(runninghub|apimart|moonshot):(.+)$/i);
+  const match = raw.match(/^(runninghub|apimart|moonshot|sub2api):(.+)$/i);
   if (!match) return { provider: 'default', model: raw };
   return { provider: match[1].toLowerCase() as TextLlmProvider, model: match[2].trim() };
 }
@@ -57,6 +57,15 @@ export function isApimartTextModel(model: string): boolean {
 
 export function isMoonshotTextModel(model: string): boolean {
   return parseTextLlmModel(model).provider === 'moonshot';
+}
+
+export function isSub2ApiTextModel(model: string): boolean {
+  return parseTextLlmModel(model).provider === 'sub2api';
+}
+
+export function resolveSub2ApiReasoningEffort(raw = process.env.SUB2API_REASONING_EFFORT) {
+  const effort = String(raw || '').trim().toLowerCase();
+  return ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort) ? effort : 'high';
 }
 
 /** 仅 gemini-3.5-flash 走 APIMart Chat Completions；/v1/responses 仅支持 GPT 系列多模态 */
@@ -106,6 +115,12 @@ export function resolveTextLlmEnv(model?: string): { apiBase: string; apiKey: st
   }
   const parsed = parseTextLlmModel(String(model || ''));
   const m = parsed.model;
+  if (parsed.provider === 'sub2api') {
+    return {
+      apiBase: normalizeOpenAiApiBase(process.env.SUB2API_BASE_URL || ''),
+      apiKey: stripBearerKey((process.env.SUB2API_KEY || '').trim()),
+    };
+  }
   if (parsed.provider === 'apimart') {
     const apiBase = normalizeOpenAiApiBase(
       (process.env.APIMART_API_BASE || "").trim() || APIMART_DEFAULT_BASE
@@ -529,6 +544,9 @@ export async function postApimartResponses(
 
 export function textLlmConfigError(model?: string): string {
   const parsed = parseTextLlmModel(String(model || ''));
+  if (parsed.provider === 'sub2api') {
+    return '请在服务端配置 SUB2API_BASE_URL 和 SUB2API_KEY 后重启服务。';
+  }
   if (parsed.provider === 'apimart') {
     return "请先在 .env 中配置 APIMART_API_KEY 并重启服务。";
   }

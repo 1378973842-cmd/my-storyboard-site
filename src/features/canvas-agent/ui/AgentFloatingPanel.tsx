@@ -1582,7 +1582,7 @@ export function AgentFloatingPanel({
     setExpanded(false);
     setExpandedRect(null);
     setMenu('');
-    if (payload.agentModel && AGENT_MODEL_OPTIONS.some((item) => item.id === payload.agentModel)) {
+    if (payload.agentModel) {
       setAgentModel(writeStoredAgentModel(payload.agentModel));
     }
     if (payload.skillId && agentPlaybooks.some((item) => item.id === payload.skillId)) {

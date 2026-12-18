@@ -43,6 +43,7 @@ import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJo
 import { countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
 import { deleteAgentMemory, initCanvasAgentMemorySchema, listScopedAgentMemory, upsertAgentMemory } from './agentMemoryStore.js';
 import { compactHistoryWithLlm } from '../core/history.js';
+import { resolveAgentTextModel } from '../core/agentModelOptions.js';
 import { citationsInUserMessage } from '../core/referencePrompt.js';
 import { COMBAT_ANCHOR_NOTICE, COMBAT_OPPONENT_NOTICE, COMBAT_REVIEW_NOTICE, COMBAT_SCENE_NOTICE, combatStageDecision } from '../core/combatStage.js';
 import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, shouldAutoApproveVideoRun, shouldBlockDuplicateRun } from '../core/runProposal.js';
@@ -411,7 +412,7 @@ export function registerCanvasAgentRoutes(
     res.on('close', () => emitAgentActivity('idle'));
     res.on('finish', () => emitAgentActivity('idle'));
 
-    const model = String(body.model || process.env.TEXT_MODEL || 'gemini-3.5-flash').trim();
+    const model = resolveAgentTextModel(body.model);
     const turnId = db && conversation
       ? startAgentTurn(db, {
         userId: req.authUser?.id || '',
