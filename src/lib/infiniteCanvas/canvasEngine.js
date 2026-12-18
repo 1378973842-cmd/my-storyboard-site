@@ -33,7 +33,7 @@ import {
 } from '../../features/canvas-agent/core/assetLibraryCache.ts';
 import { coerceReferenceImageModel, referenceCapsuleLabel, referenceConnectionOrder } from '../../features/canvas-agent/core/referencePrompt.ts';
 import { bumpCanvasMutation, resetCanvasBridge, setCanvasAgentActivity, syncCanvasBridge } from '../../stores/useCanvasBridgeStore.ts';
-import { mergeCanvasThreeWay } from './canvasConflictMerge.js';
+import { mergeCanvasThreeWay, normalizeNodeStacks } from './canvasConflictMerge.js';
 import {
     canOrphanOntoCurrent,
     shouldParkTaskResult,
@@ -796,6 +796,7 @@ function commitStructureDomPatch({ addedIds = [], removedIds = [], refreshIds = 
         }
         if(refresh.length) refreshNodes(refresh);
         syncLinkDomToConnections();
+        if(removed.length) syncCanvasPinHub({force:true});
         const touch = new Set([...added, ...removed, ...refresh]);
         scheduleLinkGeometryRefresh(touch.size ? touch : null);
         refreshGeometryAfterLayout();
@@ -1516,8 +1517,8 @@ let lastCanvasUpdatedAt = 0;
 let lastAcknowledgedSnapshot = null;
 let canvasConflictPaused = false;
 function acknowledgeCanvas(doc, reset = false){
-    const {id, updated_at, nodes, connections} = doc;
-    lastAcknowledgedSnapshot = structuredClone({id, updated_at, nodes, connections});
+    const {id, updated_at, nodes, connections, settings} = doc;
+    lastAcknowledgedSnapshot = structuredClone({id, updated_at, nodes, connections, settings});
     canvasConflictPaused = false;
     lastCanvasUpdatedAt = reset ? Number(updated_at) : Math.max(lastCanvasUpdatedAt, Number(updated_at));
     if(reset){
@@ -3335,18 +3336,19 @@ const GEN_MATCH_MAX_W = 960;
 const CANVAS_MEDIA_MIN_EDGE = 496;
 /** @deprecated 旧名：曾表示最长边；现为最短边别名，避免散落调用断裂 */
 const CANVAS_MEDIA_MAX_EDGE = CANVAS_MEDIA_MIN_EDGE;
-/** 画布 Pin：六色（对齐工具栏取色条） */
+/** 旧画布的 rose / orange 兼容到红 / 黄。 */
 const CANVAS_PIN_COLORS = Object.freeze([
-    { id: 'rose', hex: '#f36d78', zh: '红色', en: 'Red' },
-    { id: 'orange', hex: '#f0a04b', zh: '橙色', en: 'Orange' },
-    { id: 'yellow', hex: '#e8c84a', zh: '黄色', en: 'Yellow' },
-    { id: 'green', hex: '#5dcf7a', zh: '绿色', en: 'Green' },
-    { id: 'blue', hex: '#5bb8e8', zh: '蓝色', en: 'Blue' },
+    { id: 'yellow', hex: '#e8c84a', zh: '待确认', en: 'Review' },
+    { id: 'green', hex: '#5dcf7a', zh: '已通过', en: 'Approved' },
+    { id: 'red', hex: '#f36d78', zh: '需修改', en: 'Revise' },
+    { id: 'blue', hex: '#5bb8e8', zh: '重点参考', en: 'Reference' },
     { id: 'purple', hex: '#a78bfa', zh: '紫色', en: 'Purple' },
 ]);
 const CANVAS_PIN_COLOR_IDS = new Set(CANVAS_PIN_COLORS.map(c => c.id));
 function normalizePinColor(raw){
     const id = String(raw || '').trim().toLowerCase();
+    if(id === 'rose') return 'red';
+    if(id === 'orange') return 'yellow';
     return CANVAS_PIN_COLOR_IDS.has(id) ? id : '';
 }
 function pinColorMeta(id){
@@ -3364,13 +3366,14 @@ function defaultPinLabel(id){
 function pinLabelForColor(id){
     const key = normalizePinColor(id);
     if(!key) return '';
-    const custom = canvas?.settings?.pinLabels?.[key];
+    const labels = canvas?.settings?.pinLabels;
+    const custom = labels?.[key] ?? (key === 'red' ? labels?.rose : key === 'yellow' ? labels?.orange : '');
     const text = String(custom || '').trim();
     return text || defaultPinLabel(key);
 }
 function isPinCapableNode(node){
     if(!node || isNodeDisabled(node)) return false;
-    return node.type === 'image' || node.type === 'generator' || node.type === 'prompt' || node.type === 'video';
+    return !!node.id;
 }
 function canvasPinnedNodes(colorId=''){
     const want = normalizePinColor(colorId);
@@ -5411,7 +5414,7 @@ function focusCanvasPinnedTarget(nodeId){
         return false;
     }
     // 与收藏 / 节点搜索定位完全同路径：缩放到 0.4 + 中心对准 + 边缘琥珀流光
-    focusCanvasNodeById(node.id);
+    focusCanvasNodeById(node.id, true);
     setStatus(langIsEn() ? 'Located pinned node' : '已定位到 Pin 节点');
     return true;
 }
@@ -5545,7 +5548,7 @@ function bindCanvasPinControls(host, node){
 }
 function pinNodeDisplayTitle(node){
     if(!node) return 'Node';
-    const custom = String(node.floatTitle || '').trim();
+    const custom = String(node.floatTitle || node.title || '').trim();
     if(custom) return custom;
     if(node.type === 'image') return String(node.name || 'Image').trim() || 'Image';
     if(node.type === 'generator'){
@@ -5706,12 +5709,20 @@ function renderCanvasPinHubTriggers(host, colorIds){
     const row = host?.querySelector?.('.canvas-pin-hub-triggers');
     if(!row) return;
     const colors = colorIds || canvasPinUsedColorIds();
+    const counts = new Map();
+    for(const node of canvasPinnedNodes()){
+        const id = normalizePinColor(node.pinColor);
+        counts.set(id, (counts.get(id) || 0) + 1);
+    }
     const existing = [...row.querySelectorAll('[data-pin-hub-color]')].map(b => b.getAttribute('data-pin-hub-color'));
     // 色序未变：只同步 is-open，禁止整排重建（render 热路径）
     if(existing.length === colors.length && existing.every((id, i) => id === colors[i])){
         row.querySelectorAll('[data-pin-hub-color]').forEach(btn => {
             const id = btn.getAttribute('data-pin-hub-color') || '';
             const open = canvasPinHubOpen && canvasPinHubOpenColor === id;
+            const count = String(counts.get(id) || 0);
+            const badge = btn.querySelector('.canvas-pin-count');
+            if(badge && badge.textContent !== count) badge.textContent = count;
             btn.classList.toggle('is-open', open);
             btn.setAttribute('aria-expanded', open ? 'true' : 'false');
         });
@@ -5724,6 +5735,7 @@ function renderCanvasPinHubTriggers(host, colorIds){
         const open = canvasPinHubOpen && canvasPinHubOpenColor === colorId;
         return `<button type="button" class="canvas-pin-hub-trigger ${open ? 'is-open' : ''}" data-pin-hub-color="${escapeAttr(colorId)}" style="--pin-hub-accent:${hex}" title="${escapeAttr(label)}" aria-label="${escapeAttr(label)}" aria-expanded="${open ? 'true' : 'false'}">
             <span class="canvas-pin-hub-core" aria-hidden="true" style="background:${hex}"></span>
+            <span class="canvas-pin-count">${counts.get(colorId) || 0}</span>
         </button>`;
     }).join('');
     row.querySelectorAll('[data-pin-hub-color]').forEach(btn => {
@@ -6325,6 +6337,7 @@ function scrubGeneratorHistoryBloat(gen){
 }
 function serializableCanvasNode(node){
     const copy = {...(node || {})};
+    if(copy.pinColor) copy.pinColor = normalizePinColor(copy.pinColor);
     // 运行时字段禁止落盘，否则重开会出现假「运行中」/编辑态残留
     delete copy._ltxEditor;
     delete copy.running;
@@ -6382,7 +6395,7 @@ function retainConflictedDraft(){
 }
 function mergeRemoteCanvas(remote){
     if(!remote?.updated_at || remote.id !== canvas.id || Number(remote.updated_at) < lastCanvasUpdatedAt) return false;
-    const local = { id: canvas.id, nodes: serializableCanvasNodes(), connections };
+    const local = { id: canvas.id, nodes: serializableCanvasNodes(), connections, settings:canvas.settings };
     const merged = mergeCanvasThreeWay(lastAcknowledgedSnapshot, local, remote, deletedCanvasNodeIds);
     if(!merged) return false;
     // 保持引用和未序列化的运行态。仅删除三路合并明确移除的持久字段。
@@ -6400,6 +6413,7 @@ function mergeRemoteCanvas(remote){
     lastKnownSavedNodeCount = remote.nodes.length;
     canvas.nodes = nodes;
     canvas.connections = connections;
+    canvas.settings = merged.settings;
     canvas.logs = mergeCanvasLogLists(canvas.logs, remote.logs);
     canvas.updated_at = remote.updated_at;
     return true;
@@ -6539,7 +6553,7 @@ async function saveCanvas(){
             nodes: serializableCanvasNodes(),
             connections,
             logs: Array.isArray(srv.logs) ? mergeCanvasLogLists(canvas.logs, srv.logs) : (canvas.logs || []),
-            settings: srv.settings ?? canvas.settings,
+            settings: saveCanvasAgain ? canvas.settings : (srv.settings ?? canvas.settings),
         };
         lastKnownSavedNodeCount = srv.nodes.length;
         structureRevisionAtLastSuccessfulSave = savedRevision;
@@ -8027,7 +8041,8 @@ function remoteCanvasContentEquals(remote){
     if(!remote) return false;
     try {
         return JSON.stringify(remote.nodes || []) === JSON.stringify(nodes || [])
-            && JSON.stringify(remote.connections || []) === JSON.stringify(connections || []);
+            && JSON.stringify(remote.connections || []) === JSON.stringify(connections || [])
+            && JSON.stringify(remote.settings?.stacks || []) === JSON.stringify(canvas.settings?.stacks || []);
     } catch(_) {
         return false;
     }
@@ -8083,7 +8098,7 @@ function applyRemoteCanvasData(remote, opts = {}){
             if(nodes.length > 0) dismissCurrentEmptyGuide();
             if(remote.title != null) canvas.title = remote.title;
             if(remote.icon != null) canvas.icon = remote.icon;
-            if(remote.settings) canvas.settings = remote.settings;
+            if(remote.settings) canvas.settings = {...remote.settings, stacks:canvas.settings.stacks};
             if(localViewport) viewport = localViewport;
             else if(remote.viewport) viewport = remote.viewport;
             safeRender({ force: true });
@@ -16228,6 +16243,7 @@ function spawnEditedImageNodeFromSource(file, sourceNode, opts={}){
     }
     const origin = normalizeImageEditOrigin(opts.editOrigin || imageEditMode);
     if(origin) next.editOrigin = origin;
+    if(origin === 'brush') next.annotationSourceId = sourceNode.id;
     // 记录原图 URL，供放大查看里的「原图 vs 结果」滑块对比
     const sourceUrl = String(opts.sourceUrl || '').trim();
     if(sourceUrl) next._editSourceUrl = sourceUrl;
@@ -17323,7 +17339,9 @@ async function applyImageBrush(){
         const suffix = brushTool === 'label' ? '_mark' : '_paint';
         const file = await uploadCroppedBlob(await canvasToPngBlob(canvasEl), `${base}${suffix}.png`);
         if(!file?.url) throw new Error('upload empty');
-        if(commitCanvasOperation(operation, () => commitImageEditorFile(file, true), cropState?.operation ?? null)){
+        if(commitCanvasOperation(operation, source => spawnEditedImageNodeFromSource(file, source, {
+            editOrigin:'brush', sourceUrl:saveTarget?.url || source.url || srcUrl,
+        }), cropState?.operation ?? null)){
             editDrawDirty = false;
             closeImageEditor();
         }
@@ -17600,6 +17618,7 @@ function render(options = {}){
     unwrapPortDotShells(nodesEl);
     refreshIcons(nodesEl);
     refreshGeometry();
+    syncNodeStacks();
     refreshGeometryAfterLayout();
     refreshOutputTimer();
     syncImageGenDock();
@@ -18343,6 +18362,17 @@ function renderNode(node){
         el.appendChild(body);
     }
     syncNodePinDot(el, node);
+    syncNodeStackBadge(el, node.id);
+    // 没有图片或文本工具栏的节点也复用同一套 Pin 控件。
+    if(isPinCapableNode(node) && node.type !== 'prompt' && !resolveImageActionBarTarget(node)){
+        const pin = document.createElement('div');
+        pin.className = 'node-pin-tools';
+        pin.dataset.noDrag = '1';
+        pin.innerHTML = canvasPinActionBtnHtml(node) + canvasPinSwatchRailHtml(node.pinColor);
+        pin.onpointerdown = pin.onmousedown = e => e.stopPropagation();
+        bindCanvasPinControls(pin, node);
+        el.appendChild(pin);
+    }
     if(node.type === 'promptGroup') bindPromptGroupOutputDrop(node, el);
     el.querySelectorAll('button, select, textarea, input').forEach(control => {
         if(control.classList.contains('node-delete-btn')) return;
@@ -28776,6 +28806,14 @@ function attachNodesToAgent(nodeIds){
     setStatus(langIsEn() ? `Sent ${ids.length} node(s) to Agent` : `已发给 Agent：${ids.length} 个节点`);
     return true;
 }
+function attachImageToAgent(node){
+    if(!node.annotationSourceId) return attachNodesToAgent([node.id]);
+    if(!nodes.some(item => item.id === node.annotationSourceId)){
+        softAlert(langIsEn() ? 'The original node was removed.' : '原图节点已删除，无法同时引用两张图。');
+        return false;
+    }
+    return attachNodesToAgent([node.annotationSourceId, node.id]);
+}
 function bindImageActionBar(host, target){
     if(!host || !target?.node) return;
     const {node, url, kind, histItem} = target;
@@ -28887,7 +28925,7 @@ function bindImageActionBar(host, target){
     });
     host.querySelector('[data-action="send-agent"]')?.addEventListener('click', e => {
         e.stopPropagation();
-        attachNodesToAgent([node.id]);
+        attachImageToAgent(node);
     });
 }
 function closeImageRepaintMenu(){
@@ -31342,6 +31380,8 @@ function imageActionBarHtmlForTarget(target){
                     </button>
                 </div>
             </span>`;
+    const agentLabel = target.node.annotationSourceId
+        ? (en ? 'Edit with Agent' : '发给 Agent 修改') : (en ? 'Send to Agent' : '发给 Agent');
     const imageBar = `
         <div class="image-action-bar" role="toolbar" aria-label="${escapeAttr(en ? 'Image actions' : '图片操作')}">
             <button type="button" class="image-action-bar-btn" data-action="crop" title="${escapeAttr(en ? 'Crop' : '裁剪')}" aria-label="crop"><i data-lucide="crop"></i></button>
@@ -31378,7 +31418,7 @@ function imageActionBarHtmlForTarget(target){
             <button type="button" class="image-action-bar-btn" data-action="download" title="${escapeAttr(en ? 'Download' : '下载')}" aria-label="download"><i data-lucide="download"></i></button>
             ${(target?.node?.svgUrl || /\.svg(?:[?#]|$)/i.test(String(target?.url || ''))) ? `<button type="button" class="image-action-bar-btn is-labeled" data-action="download-svg" title="${escapeAttr(en ? 'Download SVG' : '下载 SVG')}"><span>SVG</span></button><button type="button" class="image-action-bar-btn is-labeled" data-action="edit-svg-text" title="${escapeAttr(en ? 'Edit SVG text' : '编辑 SVG 文字')}"><span>${en ? 'Edit SVG' : '编辑文字'}</span></button>` : ''}
             <button type="button" class="image-action-bar-btn" data-action="enlarge" title="${escapeAttr(en ? 'Enlarge' : '放大查看')}" aria-label="enlarge"><i data-lucide="maximize-2"></i></button>
-            <button type="button" class="image-action-bar-btn is-labeled is-agent" data-action="send-agent" title="${escapeAttr(en ? 'Send to Agent' : '发给 Agent')}"><i data-lucide="sparkles"></i><span>${escapeHtml(en ? 'Send to Agent' : '发给 Agent')}</span></button>
+            <button type="button" class="image-action-bar-btn is-labeled is-agent" data-action="send-agent" title="${escapeAttr(agentLabel)}"><i data-lucide="sparkles"></i><span>${escapeHtml(agentLabel)}</span></button>
         </div>`;
     return imageBar;
 }
@@ -44933,12 +44973,134 @@ export function organizeAllCanvasNodes(){
     return true;
 }
 
+// 堆叠仅改变展示。所有成员继续使用原节点、坐标、端口和任务。
+const stackByMember = new Map();
+function canvasStacks(){
+    return Array.isArray(canvas?.settings?.stacks) ? canvas.settings.stacks : [];
+}
+function stackMemberHidden(id){
+    const stack = stackByMember.get(id);
+    return !!stack?.collapsed && stack.activeNodeId !== id;
+}
+function syncNodeStackBadge(el, id){
+    const stack = stackByMember.get(id);
+    el.classList.toggle('stack-member-hidden', stackMemberHidden(id));
+    let badge = el.querySelector(':scope > .node-stack-badge');
+    if(!stack || stack.activeNodeId !== id){
+        badge?.remove();
+        return;
+    }
+    if(!badge){
+        badge = document.createElement('button');
+        badge.type = 'button';
+        badge.className = 'node-stack-badge';
+        badge.dataset.noDrag = '1';
+        badge.onpointerdown = badge.onmousedown = e => e.stopPropagation();
+        badge.onclick = e => {
+            e.stopPropagation();
+            openStackMenu(badge, stackByMember.get(id));
+        };
+        el.appendChild(badge);
+    }
+    badge.title = langIsEn() ? 'Manage stack' : '管理堆叠';
+    badge.textContent = '×' + stack.memberIds.length;
+    badge.setAttribute('aria-expanded', String(!stack.collapsed));
+}
+function syncNodeStacks(){
+    if(!stackByMember.size && !canvasStacks().length) return;
+    stackByMember.clear();
+    if(canvasStacks().length){
+        const stacks = normalizeNodeStacks(canvasStacks(), new Set(nodes.map(n => n.id)));
+        canvas.settings.stacks = stacks;
+        for(const stack of stacks){
+            for(const id of stack.memberIds) stackByMember.set(id, stack);
+        }
+    }
+    nodesEl?.querySelectorAll('.node[data-id]').forEach(el => syncNodeStackBadge(el, el.dataset.id));
+    const hiddenLinks = new Set(connections.filter(c => stackMemberHidden(c.from) || stackMemberHidden(c.to)).map(c => c.id));
+    for(const root of [linksEl, linkControlsEl]){
+        root?.querySelectorAll('[data-connection-id]').forEach(el =>
+            el.classList.toggle('stack-member-hidden', hiddenLinks.has(el.dataset.connectionId)));
+    }
+}
+function setCanvasStacks(stacks, activeId){
+    pushUndo();
+    canvas.settings = {...canvas.settings, stacks};
+    syncNodeStacks();
+    selected.clear();
+    if(activeId) selected.add(activeId);
+    refreshSelectionVisuals();
+    scheduleLinkGeometryRefresh();
+    scheduleSave();
+}
+function stackSelectedNodes(){
+    const memberIds = [...selected];
+    if(memberIds.length < 2 || memberIds.length > 50){
+        return softAlert(langIsEn() ? 'Select 2–50 nodes.' : '每叠请选择 2–50 个节点。');
+    }
+    if(memberIds.some(id => stackByMember.has(id))){
+        return softAlert(langIsEn() ? 'Remove existing stack members first.' : '请先将已入叠的节点移出原堆叠。');
+    }
+    const activeNodeId = memberIds[0];
+    setCanvasStacks([...canvasStacks(), {id:uid('stack'), memberIds, activeNodeId, collapsed:true}], activeNodeId);
+}
+function editNodeStack(stack, patch){
+    const next = canvasStacks().flatMap(item => item.id !== stack.id ? [item] : patch ? [{...item, ...patch}] : []);
+    const stacks = normalizeNodeStacks(next, new Set(nodes.map(n => n.id)));
+    setCanvasStacks(stacks, stacks.find(item => item.id === stack.id)?.activeNodeId);
+}
+function revealStackMember(id){
+    if(stackMemberHidden(id)) editNodeStack(stackByMember.get(id), {collapsed:false});
+}
+function openStackMenu(badge, stack){
+    if(!stack) return;
+    const en = langIsEn();
+    const menu = document.createElement('div');
+    menu.className = 'canvas-stack-menu';
+    menu.popover = 'auto';
+    const byId = new Map(nodes.map(n => [n.id,n]));
+    const toggle = stack.collapsed ? (en ? 'Expand' : '展开堆叠') : (en ? 'Collapse' : '折叠堆叠');
+    menu.innerHTML = `<header><button data-stack-action="toggle">${toggle}</button>
+        <button data-stack-action="dissolve">${en ? 'Unstack' : '解散堆叠'}</button></header>
+        ${stack.memberIds.map((id,i) => `<div>
+            <button data-stack-action="top" data-index="${i}" title="${en ? 'Show on top' : '设为顶层'}" aria-pressed="${id === stack.activeNodeId}">${escapeHtml(canvasNodeSearchTitle(byId.get(id)))}</button>
+            <button data-stack-action="remove" data-index="${i}">${en ? 'Remove' : '移出'}</button></div>`).join('')}`;
+    menu.onpointerdown = menu.onmousedown = e => e.stopPropagation();
+    menu.onclick = e => {
+        const btn = e.target.closest('[data-stack-action]');
+        if(!btn) return;
+        menu.hidePopover();
+        const current = stackByMember.get(stack.activeNodeId);
+        if(current?.id !== stack.id) return;
+        const id = stack.memberIds[Number(btn.dataset.index)];
+        switch(btn.dataset.stackAction){
+            case 'toggle': editNodeStack(current, {collapsed:!current.collapsed}); break;
+            case 'dissolve': editNodeStack(current, null); break;
+            case 'remove': editNodeStack(current, {memberIds:current.memberIds.filter(item => item !== id)}); break;
+            case 'top':
+                editNodeStack(current, {activeNodeId:id, collapsed:true});
+                focusCanvasNodeById(id, true);
+                break;
+        }
+    };
+    menu.ontoggle = e => { if(e.newState === 'closed') menu.remove(); };
+    canvasRoot.appendChild(menu);
+    menu.showPopover();
+    const rect = badge.getBoundingClientRect();
+    menu.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - menu.offsetWidth - 8)) + 'px';
+    menu.style.top = Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - menu.offsetHeight - 8)) + 'px';
+}
 function canvasNodeSearchLabel(node){
     if(!node) return '';
-    return `${canvasNodeSearchTitle(node)} ${canvasNodeSearchSub(node)} ${node.type || ''} ${node.id || ''} ${node.name || ''}`;
+    return [canvasNodeSearchTitle(node), node.floatTitle, node.title, node.name, node.prompt, node.text, node.type, node.id].join(' ');
+}
+function matchesCanvasNodeSearch(node, query, color){
+    return (!color || normalizePinColor(node.pinColor) === color)
+        && (!query || canvasNodeSearchLabel(node).toLowerCase().includes(query));
 }
 function canvasNodeSearchTitle(node){
     if(!node) return '';
+    if(node.floatTitle || node.title) return String(node.floatTitle || node.title);
     if(node.type === 'generator' || node.type === 'msgen') return langIsEn() ? 'Image generate' : '图片生成';
     if(node.type === 'video') return langIsEn() ? 'Video generate' : '视频生成';
     if(node.type === 'prompt'){
@@ -45046,7 +45208,7 @@ function flashLocateNodeOnCanvas(nodeId){
     );
     return flashFavoriteLocateEl(prefer || nodeEl);
 }
-function focusCanvasNodeById(nodeId){
+function focusCanvasNodeById(nodeId, select = false){
     if(!canvas || !board || !nodesEl) return;
     rebindDomIfStale();
     const node = nodes.find(n => n.id === nodeId);
@@ -45054,8 +45216,9 @@ function focusCanvasNodeById(nodeId){
         setStatus(langIsEn() ? 'Node not found on this canvas' : '未在画布上找到该节点');
         return;
     }
-    // 同收藏定位：不选中，避免弹出生成控制台；弹簧飞到可视中心并边缘流光
+    revealStackMember(nodeId);
     selected.clear();
+    if(select) selected.add(nodeId);
     refreshSelectionVisuals();
     void animateCanvasLocateToNode(node.id, {
         onArrived: () => flashLocateNodeOnCanvas(node.id),
@@ -45144,6 +45307,10 @@ function openCanvasNodeSearch(){
                 <input class="canvas-node-search-input" type="search" placeholder="${escapeAttr(langIsEn() ? 'Search nodes…' : '搜索节点...')}" autocomplete="off" />
             </label>
             <div class="canvas-node-search-cats" role="tablist">${catHtml}</div>
+            <div class="canvas-search-pins">
+                <button type="button" data-color="" aria-pressed="true">${langIsEn() ? 'All pins & unmarked' : '不限标记'}</button>
+                ${CANVAS_PIN_COLORS.map(c => `<button type="button" data-color="${c.id}" aria-pressed="false" style="--pin:${c.hex}">${escapeHtml(pinLabelForColor(c.id))}</button>`).join('')}
+            </div>
             <div class="canvas-node-search-list"></div>
             <div class="canvas-node-search-hint">${escapeHtml(langIsEn() ? 'Enter locate · Esc close · ↑↓ select' : 'Enter 定位 · Esc 关闭 · ↑↓ 选择')}</div>
         </div>
@@ -45153,24 +45320,19 @@ function openCanvasNodeSearch(){
     const catsEl = modal.querySelector('.canvas-node-search-cats');
     let activeIndex = 0;
     let activeCat = 'all';
+    let activePin = '';
     let matches = [];
     const renderList = () => {
         const q = String(input.value || '').trim().toLowerCase();
         matches = nodes
-            .filter(n => canvasNodeSearchCatMatch(n, activeCat))
+            .filter(n => canvasNodeSearchCatMatch(n, activeCat) && matchesCanvasNodeSearch(n, q, activePin))
             .map(n => ({
                 node:n,
                 title:canvasNodeSearchTitle(n),
                 sub:canvasNodeSearchSub(n),
-                label:canvasNodeSearchLabel(n),
                 thumb:canvasNodeSearchThumbUrl(n),
                 icon:canvasNodeSearchIcon(n),
             }))
-            .filter(row => !q
-                || row.label.toLowerCase().includes(q)
-                || row.title.toLowerCase().includes(q)
-                || String(row.node.type || '').toLowerCase().includes(q)
-                || String(row.node.id || '').toLowerCase().includes(q))
             .slice(0, 60);
         activeIndex = Math.min(activeIndex, Math.max(0, matches.length - 1));
         list.innerHTML = matches.length
@@ -45188,11 +45350,19 @@ function openCanvasNodeSearch(){
                 const hit = matches[idx];
                 if(!hit) return;
                 closeCanvasNodeSearch();
-                focusCanvasNodeById(hit.node.id);
+                focusCanvasNodeById(hit.node.id, true);
             };
         });
         refreshIcons(list);
     };
+    const pins = modal.querySelectorAll('.canvas-search-pins button');
+    pins.forEach(btn => btn.onclick = () => {
+        activePin = btn.dataset.color;
+        pins.forEach(item => item.setAttribute('aria-pressed', String(item === btn)));
+        activeIndex = 0;
+        renderList();
+        input.focus();
+    });
     catsEl?.querySelectorAll('.canvas-node-search-cat').forEach(btn => {
         btn.onmousedown = e => e.preventDefault();
         btn.onclick = () => {
@@ -45217,7 +45387,7 @@ function openCanvasNodeSearch(){
             const hit = matches[activeIndex];
             if(!hit) return;
             closeCanvasNodeSearch();
-            focusCanvasNodeById(hit.node.id);
+            focusCanvasNodeById(hit.node.id, true);
         }
     });
     root.appendChild(modal);
@@ -45462,6 +45632,9 @@ function remountSelectionActionBar(){
     host.onclick = e => e.stopPropagation();
     host.innerHTML = `
         <div class="image-action-bar selection-action-bar" role="toolbar" aria-label="${escapeAttr(en ? 'Selection actions' : '多选操作')}">
+            <button type="button" class="image-action-bar-btn is-labeled" data-action="stack" data-no-drag="1">
+                <i data-lucide="layers"></i><span>${en ? 'Stack' : '堆叠'}</span>
+            </button>
             <button type="button" class="image-action-bar-btn is-labeled" data-action="group" data-no-drag="1" title="${escapeAttr(en ? 'Group' : '打组')}">
                 <i data-lucide="group"></i><span>${escapeHtml(en ? 'Group' : '打组')}</span>
             </button>
@@ -45475,6 +45648,7 @@ function remountSelectionActionBar(){
             <button type="button" class="image-action-bar-btn" data-action="save-library" data-no-drag="1" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}" aria-label="save-library"><i data-lucide="folder-plus"></i></button>
             <button type="button" class="image-action-bar-btn" data-action="download" data-no-drag="1" title="${escapeAttr(en ? 'Batch download' : '批量下载')}" aria-label="download"><i data-lucide="download"></i></button>
         </div>`;
+    host.querySelector('[data-action="stack"]').onclick = stackSelectedNodes;
     host.querySelector('[data-action="group"]')?.addEventListener('click', e => {
         e.stopPropagation();
         groupSelectedFromToolbar(e.currentTarget);
@@ -45609,6 +45783,7 @@ function finishSelection(e){
     }
     selected.clear();
     nodesEl.querySelectorAll('.node').forEach(el => {
+        if(stackMemberHidden(el.dataset.id)) return;
         const r = el.getBoundingClientRect();
         const overlaps = r.left < rect.right && r.right > rect.left && r.top < rect.bottom && r.bottom > rect.top;
         if(overlaps) selected.add(el.dataset.id);
@@ -45790,12 +45965,13 @@ function cloneCanvasHistoryPayload(){
     const connSnap = connections || [];
     try {
         if(typeof structuredClone === 'function'){
-            return { nodes: structuredClone(nodeSnap), connections: structuredClone(connSnap) };
+            return { nodes: structuredClone(nodeSnap), connections: structuredClone(connSnap), stacks:structuredClone(canvas?.settings?.stacks || []) };
         }
     } catch(_) { /* fall through */ }
     return {
         nodes: JSON.parse(JSON.stringify(nodeSnap)),
         connections: JSON.parse(JSON.stringify(connSnap)),
+        stacks: JSON.parse(JSON.stringify(canvas?.settings?.stacks || [])),
     };
 }
 const ARROW_NUDGE_UNDO_WINDOW_MS = 400;
@@ -45824,6 +46000,7 @@ function applyCanvasHistoryState(state){
     try { closeLinkCreateMenu(); } catch(_) {}
     nodes = Array.isArray(state?.nodes) ? state.nodes : [];
     connections = Array.isArray(state?.connections) ? state.connections : [];
+    if(canvas && state?.stacks) canvas.settings = {...canvas.settings, stacks:state.stacks};
     if(nodes.length > 0) dismissCurrentEmptyGuide();
     selected.clear();
     // 回滚后立刻丢掉孤儿边，避免随后 save 把无效连线写盘
@@ -47607,6 +47784,7 @@ function syncLinkDomToConnections(){
     if(!linksEl || !linkControlsEl) return;
     pruneOrphanLinkDom();
     connections.forEach(c => ensureConnectionLinkDom(c));
+    syncNodeStacks();
     syncWiredPortVisibility();
     if(tempLink) syncTempLinkDom();
     if(knifeActive) renderKnifeTrail();
@@ -47711,6 +47889,7 @@ function renderLinks(){
         syncLinkSemanticLabelDom(c, fromNode, toNode, a, b);
         linksEl.appendChild(linkHitEl(a.x, a.y, b.x, b.y, c.id));
     });
+    syncNodeStacks();
     syncWiredPortVisibility();
     if(tempLink) syncTempLinkDom();
     else setTempLinkLayerActive(false);
@@ -49125,9 +49304,8 @@ on(window, 'keydown', e => {
         e.preventDefault();
         performRedo();
     }
-    if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        const tag = document.activeElement?.tagName;
-        if(tag === 'INPUT' || tag === 'TEXTAREA' || document.activeElement?.isContentEditable) return;
+    if((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && ['k','f'].includes(e.key.toLowerCase())) {
+        if(isEditableTarget(document.activeElement) || isCanvasTextEditing()) return;
         if(!isInfiniteCanvasEditorOpen()) return;
         e.preventDefault();
         openCanvasNodeSearch();

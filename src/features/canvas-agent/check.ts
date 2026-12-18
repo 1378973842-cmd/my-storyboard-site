@@ -4,6 +4,7 @@ import { transformSync as esbuildTransformSync } from 'esbuild';
 import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { mergeCanvasThreeWay, normalizeNodeStacks } from '../../lib/infiniteCanvas/canvasConflictMerge.js';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
@@ -6948,6 +6949,89 @@ const patchRoot = mkdtempSync(path.join(tmpdir(), 'canvas-patch-'));
 try {
   initInfiniteCanvasStore(patchRoot);
   const patchCtx = { userId: 'patch-user' };
+  {
+    // 直接执行引擎函数，替换浏览器 DOM、撤销和事件出口。
+    const names = ['serializableCanvasNode', 'normalizePinColor', 'canvasStacks', 'stackMemberHidden',
+      'syncNodeStacks', 'setCanvasStacks', 'stackSelectedNodes', 'editNodeStack', 'revealStackMember',
+      'canvasNodeSearchLabel', 'matchesCanvasNodeSearch', 'canvasNodeSearchTitle',
+      'spawnEditedImageNodeFromSource', 'addGeneratedImageNode', 'attachImageToAgent'];
+    const source = names.map(name => {
+      const start = engineSource.indexOf('function ' + name + '(');
+      assert.ok(start >= 0, name);
+      return engineSource.slice(start, engineSource.indexOf('\n}', start) + 2);
+    }).join('\n');
+    const nodes = [
+      {id:'a', type:'image', url:'/original.png', pinColor:'red'},
+      {id:'b', type:'generator', prompt:'x'.repeat(80) + 'sunrise', pinColor:'green'},
+      {id:'c', type:'prompt', text:'完整正文', title:'角色名'},
+    ];
+    const refs = [...nodes];
+    const edges = [{id:'ac', from:'a', to:'c'}];
+    const canvas = {settings:{}};
+    let attached: string[] = [];
+    const api = new Function('nodes', 'connections', 'canvas', 'normalizeNodeStacks', 'attachNodesToAgent', `
+      const CANVAS_PIN_COLOR_IDS = new Set(['yellow','green','red','blue','purple']);
+      const nodesEl=null, linksEl=null, linkControlsEl=null, stackByMember=new Map();
+      const selected=new Set(nodes.map(n=>n.id)), pendingImageEditRefreshIds=new Set();
+      const uid=prefix=>prefix+'-1', langIsEn=()=>false, pushUndo=()=>{}, scheduleSave=()=>{};
+      const refreshSelectionVisuals=()=>{}, scheduleLinkGeometryRefresh=()=>{}, canConnect=()=>true, commitStructureDomPatch=()=>{};
+      const imageEditSpawnOffsetX=()=>0, nodeEditSpawnLayoutSize=()=>({}), normalizeImageEditOrigin=k=>k;
+      const normalizePsAnchor=()=>null, imageEditorOutputPoint=()=>({x:1,y:1});
+      ${source}
+      return { ${names.join(',')} };
+    `)(nodes, edges, canvas, normalizeNodeStacks, (ids: string[]) => { attached = ids; });
+    api.stackSelectedNodes();
+    const [stack] = api.canvasStacks();
+    assert.deepEqual(stack.memberIds, ['a','b','c']);
+    const board = createCanvas({title:'wave3'}, patchCtx);
+    saveCanvas(board.id, { nodes:nodes.map(api.serializableCanvasNode), connections:edges, settings:canvas.settings }, patchCtx);
+    const saved = getCanvas(board.id, true, patchCtx);
+    assert.deepEqual(saved.settings?.stacks, [stack]);
+    const local = structuredClone(saved);
+    (local.nodes[0] as Record<string, unknown>).pinColor = 'yellow';
+    const remote = structuredClone(saved);
+    remote.settings = {stacks:[{...stack, activeNodeId:'c'}]};
+    const merged = mergeCanvasThreeWay(saved, local, remote);
+    assert.equal(merged?.nodes[0].pinColor, 'yellow');
+    assert.equal(merged?.settings.stacks[0].activeNodeId, 'c');
+    const reversed = mergeCanvasThreeWay(saved, remote, local);
+    assert.equal(reversed?.nodes[0].pinColor, 'yellow');
+    assert.equal(reversed?.settings.stacks[0].activeNodeId, 'c');
+    assert.equal(mergeCanvasThreeWay(saved, {...saved, settings:{stacks:[]}}, remote), null);
+    assert.equal((saved.nodes[0] as Record<string, unknown>).pinColor, 'red');
+    console.log('[Wave 3] Pin 与堆叠序列化、存储重开和三路合并通过');
+
+    assert.ok(api.stackMemberHidden('b'));
+    assert.ok(api.matchesCanvasNodeSearch(nodes[1], 'sunrise', 'green'));
+    assert.ok(!api.matchesCanvasNodeSearch(nodes[1], 'sunrise', 'red'));
+    assert.ok(api.matchesCanvasNodeSearch(nodes[2], '完整正文', ''));
+    assert.ok(api.matchesCanvasNodeSearch(nodes[2], '角色名', ''));
+    api.revealStackMember('b');
+    assert.ok(!api.stackMemberHidden('b'));
+    console.log('[Wave 3] Pin 筛选、长 Prompt、标题、正文和折叠成员定位通过');
+
+    api.editNodeStack(stack, {activeNodeId:'b', collapsed:true});
+    assert.equal(api.canvasStacks()[0].activeNodeId, 'b');
+    api.editNodeStack(stack, null);
+    assert.equal(api.canvasStacks().length, 0);
+    assert.deepEqual(nodes.map(n => n.id), ['a','b','c']);
+    assert.ok(nodes.every((n,i) => n === refs[i]));
+    assert.deepEqual(edges, [{id:'ac', from:'a', to:'c'}]);
+    assert.equal(normalizeNodeStacks([stack], new Set(['a'])).length, 0);
+    assert.equal(normalizeNodeStacks([stack], new Set(['b','c']))[0].activeNodeId, 'b');
+    const tooMany = Array.from({length:51}, (_,i) => String(i));
+    assert.equal(normalizeNodeStacks([{...stack, memberIds:tooMany}], new Set(tooMany)).length, 0);
+    console.log('[Wave 3] 堆叠创建、切换、解散、删除补位及节点引用不变通过');
+
+    const original = structuredClone(nodes[0]);
+    const marked = api.spawnEditedImageNodeFromSource({url:'/marked.png'}, nodes[0], {editOrigin:'brush',sourceUrl:original.url});
+    api.attachImageToAgent(marked);
+    assert.deepEqual(attached, [original.id, marked.id]);
+    assert.notEqual(marked.id, original.id);
+    assert.equal(marked.url, '/marked.png');
+    assert.deepEqual(nodes[0], original);
+    console.log('[Wave 3] 标注保留原图并将原图和标注图同时交给 Agent 通过');
+  }
   const patchDoc = createCanvas({ title: 'patch-test' }, patchCtx);
   saveCanvas(patchDoc.id, {
     nodes: [

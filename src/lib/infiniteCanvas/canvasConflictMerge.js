@@ -139,6 +139,44 @@ function indexById(list) {
   return map;
 }
 
+// 堆叠只保存展示关系。成员仍是原画布节点，移除顶层时按原序补位。
+export function normalizeNodeStacks(stacks, nodeIds) {
+  const result = [];
+  const taken = new Set();
+  for (const stack of stacks || []) {
+    if (!stack?.id || !Array.isArray(stack.memberIds)) continue;
+    const memberIds = [...new Set(stack.memberIds)].filter(id => nodeIds.has(id) && !taken.has(id));
+    if (memberIds.length < 2 || memberIds.length > 50) continue;
+    memberIds.forEach(id => taken.add(id));
+    const activeNodeId = memberIds.includes(stack.activeNodeId) ? stack.activeNodeId : memberIds[0];
+    result.push({id:stack.id, memberIds, activeNodeId, collapsed:!!stack.collapsed});
+  }
+  return result;
+}
+
+function mergeStackSettings(base, local, remote, nodeIds) {
+  const settings = {...remote.settings, ...local.settings};
+  const [before, ours, theirs] = [base, local, remote].map(doc => indexById(doc.settings?.stacks ?? []));
+  if (!before || !ours || !theirs) return null;
+  if (!before.size && !ours.size && !theirs.size) return settings;
+  const merged = [];
+  const taken = new Set();
+  for (const id of new Set([...ours.keys(), ...theirs.keys()])) {
+    const old = before.get(id), left = ours.get(id), right = theirs.get(id);
+    if (!same(old, left) && !same(old, right) && !same(left, right)) return null;
+    const stack = same(old, left) ? right : left;
+    if (!stack) continue;
+    if (!Array.isArray(stack.memberIds) || stack.memberIds.length > 50) return null;
+    for (const member of stack.memberIds) {
+      if (taken.has(member)) return null;
+      taken.add(member);
+    }
+    merged.push(stack);
+  }
+  settings.stacks = normalizeNodeStacks(merged, nodeIds);
+  return settings;
+}
+
 // null 表示不能安全重试。结果按本地原序排列，再追加远端新对象。
 export function mergeCanvasThreeWay(base, local, remote, deletedNodeIds = new Set()) {
   if (!base || !local || !remote || base.id !== remote.id || base.id !== local.id) return null;
@@ -190,5 +228,6 @@ export function mergeCanvasThreeWay(base, local, remote, deletedNodeIds = new Se
   }
   const ids = new Set(nodes.map(node => node.id));
   if (connections.some(edge => !ids.has(edge.from) || !ids.has(edge.to))) return null;
-  return { nodes, connections };
+  const settings = mergeStackSettings(base, local, remote, ids);
+  return settings && { nodes, connections, settings };
 }

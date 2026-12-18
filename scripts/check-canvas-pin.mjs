@@ -16,7 +16,7 @@ const textBarFn = eng.slice(textBarStart, eng.indexOf('\nfunction ', textBarStar
 
 const checks = [
   [eng.includes('const CANVAS_PIN_COLORS'), 'CANVAS_PIN_COLORS defined'],
-  [eng.includes("id: 'rose'") && eng.includes("id: 'purple'"), 'six pin colors'],
+  [['yellow','green','red','blue','purple'].every(id => eng.includes(`id: '${id}'`)) && eng.includes("id === 'rose'") && eng.includes("id === 'orange'"), 'five pin colors and legacy mappings'],
   [eng.includes('function normalizePinColor'), 'normalizePinColor'],
   [eng.includes('function setNodePinColor'), 'setNodePinColor'],
   [eng.includes('function syncNodePinDot'), 'syncNodePinDot'],

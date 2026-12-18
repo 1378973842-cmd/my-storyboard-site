@@ -16,7 +16,8 @@ const checks = [
   [eng.includes('CANVAS_NODE_SEARCH_CATS') && eng.includes("id:'world'"), 'category filters'],
   [eng.includes('function canvasNodeSearchThumbUrl') && eng.includes('canvas-node-search-thumb'), 'thumbnails in list'],
   [eng.includes('搜索节点...') || eng.includes('Search nodes'), 'search placeholder'],
-  [eng.includes('flashLocateNodeOnCanvas') && eng.includes('viewport.scale = 0.4'), 'search locate uses favorite-style focus'],
+  [eng.includes('focusCanvasNodeById(hit.node.id, true)') && eng.includes('flashLocateNodeOnCanvas(node.id)')
+    && /function viewportTargetForCanvasLocate\(nodeId\)[\s\S]*?const scale = 0\.4;/.test(eng), 'search selects and highlights at 0.4 scale'],
   [eng.includes('setCanvasNodeSearchBtnActive'), 'dock active state sync'],
   [css.includes('.canvas-node-search-cats') && css.includes('.canvas-node-search-thumb'), 'panel CSS'],
 ];
