@@ -762,6 +762,8 @@ html.canvas-image-edit-open .canvas-agent-layer {
 
 .canvas-agent-composer {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  container-type: inline-size;
   min-width: 0;
   gap: 8px;
   padding: 12px;
@@ -795,6 +797,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
 
 .canvas-agent-composer-bar {
   display: flex;
+  min-width: 0;
   align-items: center;
   gap: 4px;
 }
@@ -813,13 +816,13 @@ html.canvas-image-edit-open .canvas-agent-layer {
 
 .canvas-agent-agent-model {
   width: 150px;
+  min-width: 0;
   height: 32px;
   padding: 0 24px 0 10px;
-  border-radius: 10px;
-  border: 0;
-  outline: 0;
-  color: #c8c4c2;
-  background: #1a1918;
+  border-radius: var(--dg-radius-control);
+  border: 1px solid var(--dg-border);
+  color: var(--dg-text);
+  background: var(--dg-panel);
   font: 650 11px/1 Manrope, Inter, sans-serif;
   appearance: auto;
   cursor: pointer;
@@ -2842,6 +2845,10 @@ details.canvas-agent-turn-label > .canvas-agent-md {
 .canvas-agent-composer-bar .canvas-agent-send {
   margin-left: 0;
 }
+@container (max-width: 345px) {
+  .canvas-agent-composer-bar { flex-wrap: wrap; }
+  .canvas-agent-agent-model { order: -1; flex: 1 0 100%; }
+}
 
 .canvas-agent-user-skill-chip {
   display: inline-flex;
@@ -3323,9 +3330,9 @@ details.canvas-agent-turn-label > .canvas-agent-md {
   background: rgba(180, 112, 30, 0.1);
   color: #7c3f08;
 }
-.infinite-canvas-root:not(.theme-dark) .canvas-agent-agent-model {
-  background: rgba(28, 25, 23, 0.055);
-  color: #292524;
+.infinite-canvas-root .canvas-agent-agent-model:focus-visible {
+  outline: 2px solid var(--dg-accent);
+  outline-offset: 1px;
 }
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-chip,
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-skill-chip,
@@ -4018,3 +4025,42 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-live-trail-mark {
   color: rgba(87, 83, 78, 0.78);
 }
+
+/* 浮层和输入区跟随站点主题，画布上的内容仍由画布主题控制。 */
+html[data-theme] .infinite-canvas-root .canvas-agent-panel {
+  background: var(--dg-glass);
+  color: var(--dg-text);
+  border-color: var(--dg-border);
+  box-shadow: var(--dg-shadow);
+}
+html[data-theme] .infinite-canvas-root .canvas-agent-menu {
+  background: var(--dg-popover);
+  color: var(--dg-text);
+  border-radius: var(--dg-radius-panel);
+  outline: 1px solid var(--dg-border);
+  box-shadow: var(--dg-shadow);
+}
+html[data-theme] .infinite-canvas-root :is(.canvas-agent-composer, .canvas-agent-ask-dock, .canvas-agent-history-search-wrap) {
+  background: var(--dg-field);
+  color: var(--dg-text);
+  outline: 1px solid var(--dg-border);
+  border-radius: var(--dg-radius-panel);
+}
+html[data-theme] .infinite-canvas-root .canvas-agent-history-search-wrap { border-radius: var(--dg-radius-control); }
+html[data-theme] .infinite-canvas-root .canvas-agent-run-approval {
+  outline-color: color-mix(in srgb, var(--dg-accent) 45%, transparent);
+  box-shadow: var(--dg-shadow);
+}
+html[data-theme] .infinite-canvas-root :is(.canvas-agent-composer, .canvas-agent-history-search-wrap):focus-within {
+  outline-color: var(--dg-accent);
+  box-shadow: var(--dg-focus-ring);
+}
+html[data-theme] .infinite-canvas-root :is(.canvas-agent-ask-dock, .canvas-agent-composer, .canvas-agent-menu) button:focus-visible {
+  outline: 2px solid var(--dg-accent);
+  outline-offset: -2px;
+}
+html[data-theme] .infinite-canvas-root :is(.canvas-agent-composer-input, .canvas-agent-history-search, .canvas-agent-history-title) {
+  color: var(--dg-text);
+}
+html[data-theme] .infinite-canvas-root :is(.canvas-agent-ask-dock-head small, .canvas-agent-history-date),
+html[data-theme] .infinite-canvas-root .canvas-agent-composer-input.is-empty::after { color: var(--dg-muted); }

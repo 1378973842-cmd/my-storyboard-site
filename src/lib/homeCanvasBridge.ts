@@ -35,8 +35,11 @@ export async function fetchRecentCanvases(limit = 3): Promise<CanvasListItem[]> 
 export async function waitForOpenCanvas(timeoutMs = 12000): Promise<(id: string) => Promise<unknown>> {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
-    if (typeof window.openCanvas === 'function') {
-      return window.openCanvas.bind(window);
+    const root = document.querySelector<HTMLElement>('.infinite-canvas-root');
+    if (root && typeof window.openCanvas === 'function') {
+      // 引擎模块加载时就会注册 openCanvas，画布 DOM 与收藏夹可能还没绑定。
+      const { isInfiniteCanvasEngineMountedOn } = await import('./infiniteCanvas/canvasEngine.js');
+      if (isInfiniteCanvasEngineMountedOn(root)) return window.openCanvas.bind(window);
     }
     await new Promise((r) => window.setTimeout(r, 50));
   }

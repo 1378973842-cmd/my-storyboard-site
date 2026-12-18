@@ -6,7 +6,14 @@
     <title>DreamGrid</title>
     <link rel="icon" type="image/png" href="/brand-logo.png" />
     <script>
-      document.documentElement.dataset.theme = 'dark';
+      // 首帧与应用的 readStoredUiThemePreference / resolveUiTheme 保持一致。
+      try {
+        const theme = localStorage.getItem('dreamgrid_ui_theme');
+        const light = theme === 'light' || (theme === 'system' && matchMedia('(prefers-color-scheme: light)').matches);
+        document.documentElement.dataset.theme = light ? 'light' : 'dark';
+      } catch {
+        document.documentElement.dataset.theme = 'dark';
+      }
     </script>
   </head>
   <body>

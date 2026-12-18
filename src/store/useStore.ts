@@ -12,20 +12,23 @@ function applyRootUiTheme(resolved: UiTheme) {
   if (typeof document !== 'undefined') {
     document.documentElement.setAttribute('data-theme', resolved);
   }
-}
-
-function syncCanvasThemeWithSite(resolved: UiTheme) {
+  // 首次加载也同步旧画布的偏好，避免系统主题在关闭页面期间变化后顶栏与画布色调不同。
   try {
     if (typeof localStorage !== 'undefined') localStorage.setItem('canvas_theme', resolved);
   } catch {
     /* ignore */
   }
-  if (typeof document !== 'undefined') {
+  if (typeof document !== 'undefined' && document.body) {
     document.body.dataset.canvasTheme = resolved;
   }
+}
+
+function syncCanvasThemeWithSite(resolved: UiTheme) {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('canvas-theme-change', { detail: { mode: resolved } }));
   }
+  // 登录页切换主题时不提前加载画布引擎，避免在画布挂载前注册 openCanvas。
+  if (typeof document === 'undefined' || !document.querySelector('.infinite-canvas-root')) return;
   void import('../lib/infiniteCanvas/canvasEngine.js')
     .then((mod) => {
       mod.setCanvasThemeMode?.(resolved);

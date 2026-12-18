@@ -689,11 +689,11 @@
 }
 .shortcuts-modal {
   width:min(880px, calc(100vw - 48px)); max-height:calc(100vh - 64px); overflow:auto;
-  padding:22px 26px 26px; border-radius:24px; color:#e5e2e1;
+  padding:clamp(16px, 4vw, 26px); border-radius:var(--dg-radius-card); color:var(--dg-text);
   /* 用近乎不透明的底色代替重度 backdrop-filter，避免开关动画时反复合成模糊层造成的卡顿/延迟 */
-  background:var(--node-charcoal, linear-gradient(180deg, rgba(48,48,52,.98), rgba(38,38,42,.99)));
-  outline:0.5px solid rgba(255,255,255,.1);
-  box-shadow:0 40px 96px -32px rgba(0,0,0,.65), 0 1px 0 rgba(255,255,255,.05) inset;
+  background:var(--dg-popover);
+  outline:1px solid var(--dg-border);
+  box-shadow:var(--dg-shadow);
   will-change:transform, opacity;
 }
 .shortcuts-modal-head {
@@ -1164,10 +1164,14 @@
   font-family:var(--font-label); font-size:10.5px; font-weight:700; white-space:nowrap;
   box-shadow:inset 0 1px 0 rgba(255,255,255,.06);
 }
-.infinite-canvas-root:not(.theme-dark) .shortcuts-modal {
-  color:#111827;
-  background:linear-gradient(180deg, rgba(255,255,255,.98) 0%, rgba(248,250,252,.99) 100%);
-  outline:0.5px solid rgba(15,23,42,.08);
+.infinite-canvas-root .shortcuts-modal .shortcuts-modal-close:focus-visible {
+  outline:2px solid var(--dg-accent);
+  box-shadow:var(--dg-focus-ring);
+}
+@media (max-width: 480px) {
+  .shortcuts-columns { grid-template-columns:minmax(0, 1fr); }
+  .shortcuts-row, .shortcuts-keys { flex-wrap:wrap; }
+  .shortcuts-keys { max-width:100%; }
 }
 .infinite-canvas-root:not(.theme-dark) .shortcuts-modal-head { color:#111827; }
 .infinite-canvas-root:not(.theme-dark) .shortcuts-modal-close { background:rgba(15,23,42,.06); color:#64748b; }
