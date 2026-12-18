@@ -3862,23 +3862,14 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
 
 .canvas-agent-live-status {
   display: flex;
-  flex-direction: column;
-  gap: 5px;
-  margin-top: 6px;
-  padding: 7px 10px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.035);
-  color: #c8c4c2;
-  font-size: 12.5px;
-  line-height: 1.45;
-  min-width: 0;
-}
-
-.canvas-agent-live-status-row {
-  display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  margin-top: 4px;
+  padding: 3px 0;
+  color: #c8c4c2;
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .canvas-agent-live-status-text {
@@ -3890,48 +3881,16 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
   font-weight: 500;
 }
 
-.canvas-agent-live-trail {
-  margin: 0;
-  padding: 2px 0 0 2px;
-  list-style: none;
-  display: grid;
-  gap: 3px;
-}
-
-.canvas-agent-live-trail-item {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 11.5px;
-  line-height: 1.4;
-  color: rgba(196, 191, 188, 0.66);
+.canvas-agent-trace-thinking {
   min-width: 0;
+  margin-left: 12px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
-.canvas-agent-live-trail-item.is-running {
-  color: rgba(240, 237, 235, 0.92);
-}
-
-.canvas-agent-live-trail-item.is-failed {
-  color: rgba(240, 138, 128, 0.85);
-}
-
-.canvas-agent-live-trail-mark {
-  width: 12px;
-  height: 12px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  font-size: 10px;
-  color: rgba(168, 163, 161, 0.72);
-}
-
-.canvas-agent-live-trail-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.canvas-agent-trace-thinking > summary {
+  cursor: pointer;
+  opacity: 0.8;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -4004,26 +3963,7 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
 }
 
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-live-status {
-  background: rgba(28, 25, 23, 0.045);
   color: #44403c;
-  outline: 0.5px solid rgba(28, 25, 23, 0.08);
-  outline-offset: -0.5px;
-}
-
-.infinite-canvas-root:not(.theme-dark) .canvas-agent-live-trail-item {
-  color: rgba(68, 64, 60, 0.72);
-}
-
-.infinite-canvas-root:not(.theme-dark) .canvas-agent-live-trail-item.is-running {
-  color: #1c1917;
-}
-
-.infinite-canvas-root:not(.theme-dark) .canvas-agent-live-trail-item.is-failed {
-  color: #c24136;
-}
-
-.infinite-canvas-root:not(.theme-dark) .canvas-agent-live-trail-mark {
-  color: rgba(87, 83, 78, 0.78);
 }
 
 /* 浮层和输入区跟随站点主题，画布上的内容仍由画布主题控制。 */

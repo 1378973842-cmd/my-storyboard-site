@@ -94,10 +94,10 @@ import type { CanvasNodeSnapshot } from '../types';
 import { AskCardView } from './AskCardView';
 import { buildAutoWakeSuffix, evaluateAutoWake } from '../core/autoWake';
 import { mediaRunState, mergeEffectedNodes } from '../core/effectLedger';
-import { latestActiveConversationError, nodeAlreadyRunForApproval, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
+import { advanceExecutionTrace, executionBlocks, latestActiveConversationError, nodeAlreadyRunForApproval, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
-import { EffectLabels, extractThinkingPreview, SparkleGlyph, summarizeActivitySteps, ThinkingFold } from './TurnLabels';
+import { EffectLabels, SparkleGlyph, ThinkingFold } from './TurnLabels';
 import { TurnTimeline } from './TurnTimeline';
 import { ProposalPreviewCard } from './ProposalPreviewCard';
 import { AssistantMarkdown } from './assistantMarkdown';
@@ -1418,7 +1418,7 @@ export function AgentFloatingPanel({
 
   const showConversation = useCallback(async (id: string) => {
     const epoch = ++sessionEpochRef.current;
-    activeStreamIdRef.current += 1;
+    const loadStream = ++activeStreamIdRef.current;
     abortRef.current?.abort();
     abortRef.current = null;
     streamingRef.current = false;
@@ -1437,7 +1437,7 @@ export function AgentFloatingPanel({
     setRollbackConfirmId('');
     setActiveJob(null);
     const data = await loadAgentConversation(id);
-    if (sessionEpochRef.current !== epoch) return;
+    if (sessionEpochRef.current !== epoch || activeStreamIdRef.current !== loadStream) return;
     runScopeRef.current.clear();
     lastIdMapRef.current = {};
     const liveNodes = getCanvasSnapshot().nodes;
@@ -1533,6 +1533,7 @@ export function AgentFloatingPanel({
           elapsedMs: Number(message.metadata?.elapsedMs) || undefined,
           thinking: typeof message.metadata?.thinking === 'string' ? message.metadata.thinking : undefined,
           toolLogs: Array.isArray(message.metadata?.toolLogs) ? message.metadata.toolLogs : undefined,
+          traceBlocks: Array.isArray(message.metadata?.traceBlocks) ? message.metadata.traceBlocks : undefined,
           asks: Array.isArray(message.metadata?.asks) ? message.metadata.asks : undefined,
           ...(storedSkillLabel ? { skillLabel: storedSkillLabel } : {}),
         }];
@@ -1634,13 +1635,14 @@ export function AgentFloatingPanel({
     loadedCanvasIdRef.current = canvasId;
     clearConversationView({ clearList: true });
     const loadEpoch = sessionEpochRef.current;
+    const loadStream = activeStreamIdRef.current;
     void refreshConversations(canvasId)
       .then((items) => {
-        if (sessionEpochRef.current !== loadEpoch) return;
+        if (sessionEpochRef.current !== loadEpoch || activeStreamIdRef.current !== loadStream) return;
         if (items[0]) void showConversation(items[0].id);
       })
       .catch((loadError) => {
-        if (sessionEpochRef.current !== loadEpoch) return;
+        if (sessionEpochRef.current !== loadEpoch || activeStreamIdRef.current !== loadStream) return;
         loadedCanvasIdRef.current = '';
         setError(loadError instanceof Error ? loadError.message : String(loadError));
       });
@@ -1825,9 +1827,17 @@ export function AgentFloatingPanel({
           : null;
       if (logState) {
         const messageId = proposalsRef.current.find((item) => item.id === proposal.id)?.messageId;
-        if (messageId) setMessages((items) => items.map((item) => item.id === messageId && item.toolLogs
-          ? { ...item, toolLogs: item.toolLogs.map((log) => log.state === 'queued' ? { ...log, state: logState } : log) }
-          : item));
+        if (messageId) setMessages((items) => items.map((item) => {
+          if (item.id !== messageId || !item.toolLogs) return item;
+          const settle = (logs: NonNullable<ChatTurn['toolLogs']>): NonNullable<ChatTurn['toolLogs']> =>
+            logs.map((log) => log.state === 'queued' ? { ...log, state: logState } : log);
+          return {
+            ...item,
+            toolLogs: settle(item.toolLogs),
+            traceBlocks: item.traceBlocks?.map((block) => block.type === 'tools'
+              ? { ...block, toolLogs: settle(block.toolLogs) } : block),
+          };
+        }));
       }
       if (proposalJobId && !onSubmitted) {
         void ackAgentJob(proposalJobId, 'finish', {
@@ -2091,6 +2101,11 @@ export function AgentFloatingPanel({
           pendingFeedbackIdRef.current = '';
         }
       }
+      if (event.type === 'delta' || event.type === 'tool' || event.type === 'ask'
+        || event.type === 'done' || event.type === 'error') {
+        setMessages((items) => items.map((item) => item.id === assistantId
+          ? { ...item, ...advanceExecutionTrace(item, event) } : item));
+      }
       if (event.type === 'meta') {
         if (event.conversationId) {
           conversationIdRef.current = event.conversationId;
@@ -2104,12 +2119,6 @@ export function AgentFloatingPanel({
         setAnchorHistory(Array.isArray(event.history) ? event.history : []);
       } else if (event.type === 'promptIndex') {
         setPromptIndexes((current) => ({ ...current, [assistantId]: event.index }));
-      } else if (event.type === 'delta') {
-        setMessages((items) =>
-          items.map((item) =>
-            item.id === assistantId ? { ...item, content: `${item.content}${event.text}` } : item,
-          ),
-        );
       } else if (event.type === 'thinking') {
         setMessages((items) => items.map((item) => (item.id === assistantId
           ? { ...item, thinking: `${item.thinking || ''}${event.text}` }
@@ -2129,9 +2138,6 @@ export function AgentFloatingPanel({
             ? {
               ...item,
               asks: mappedAsks,
-              ...(item.toolLogs?.some((log) => log.state === 'running')
-                ? { toolLogs: item.toolLogs.map((log) => (log.state === 'running' ? { ...log, state: 'done' } : log)) }
-                : {}),
             }
             : item
         )));
@@ -2182,33 +2188,15 @@ export function AgentFloatingPanel({
         } else if (!proposalWaitsForClick(modeRef.current, event.proposal)) {
           void applyRef.current(event.proposal);
         }
-      } else if (event.type === 'tool') {
-        setMessages((items) => items.map((item) => {
-          if (item.id !== assistantId) return item;
-          const logs = item.toolLogs || [];
-          return { ...item, toolLogs: logs.some((log) => log.id === event.log.id)
-            ? logs.map((log) => log.id === event.log.id ? event.log : log)
-            : [...logs, event.log] };
-        }));
       } else if (event.type === 'error') {
         setError(event.error);
         // 模型侧失败（比如余额不足）时别再挂「这一轮还在进行中」。
         setActiveJob(null);
         jobIdRef.current = '';
-        setMessages((items) => items.map((item) => (
-          item.id === assistantId && item.toolLogs?.some((log) => log.state === 'running')
-            ? { ...item, toolLogs: item.toolLogs.map((log) => (log.state === 'running' ? { ...log, state: 'failed' } : log)) }
-            : item
-        )));
         streamingRef.current = false;
         setStreaming(false);
         finishTurn(assistantId);
       } else if (event.type === 'done') {
-        setMessages((items) => items.map((item) => (
-          item.id === assistantId && item.toolLogs?.some((log) => log.state === 'running')
-            ? { ...item, toolLogs: item.toolLogs.map((log) => (log.state === 'running' ? { ...log, state: 'done' } : log)) }
-            : item
-        )));
         deliverProposalDone(assistantId, finishTurn, () => {
           flushProposalWriteQueue(
             writeQueueRef.current,
@@ -2754,7 +2742,7 @@ export function AgentFloatingPanel({
             askHistoryRef.current = prior;
           }
           setMessages((items) => items.filter((item) => (
-            item.id !== assistantMessage.id || Boolean(item.content) || Boolean(item.thinking)
+            item.id !== assistantMessage.id || Boolean(item.content) || Boolean(item.thinking) || Boolean(item.toolLogs?.length || item.traceBlocks?.length)
           )));
         }
         finishTurn(assistantMessage.id);
@@ -2852,7 +2840,7 @@ export function AgentFloatingPanel({
           });
           askHistoryRef.current = prior;
           setMessages((items) => items.filter((item) => (
-            item.id !== assistantMessage.id || Boolean(item.content) || Boolean(item.thinking)
+            item.id !== assistantMessage.id || Boolean(item.content) || Boolean(item.thinking) || Boolean(item.toolLogs?.length || item.traceBlocks?.length)
           )));
         }
         finishTurn(assistantMessage.id);
@@ -4180,13 +4168,10 @@ export function AgentFloatingPanel({
                 return visibleMessages.map((message) => {
                   const isLatestAssistant = message.role === 'assistant' && message.id === latestAssistantId;
                   const isActiveStreamingMessage = Boolean(streaming && isLatestAssistant);
-                  const activitySummary = summarizeActivitySteps(message.toolLogs);
-                  const runningTool = isActiveStreamingMessage
-                    ? (activitySummary.runningStep || undefined)
-                    : undefined;
-                  const recentTrail = isActiveStreamingMessage ? activitySummary.steps.slice(-3) : [];
-                  const liveStatusText = runningTool?.label
-                    || (message.thinking?.trim() ? '正在构思方案…' : '正在分析上下文…');
+                  const blocks = executionBlocks(message);
+                  const firstGroup = blocks.findIndex((block) => block.type === 'tools');
+                  const waiting = isActiveStreamingMessage && !message.asks?.length && !message.content.trim()
+                    && !message.toolLogs?.some((log) => log.state === 'running');
                   return (
                 <article key={message.id} className={`canvas-agent-message is-${message.role}`}>
                   <div className="canvas-agent-message-head">
@@ -4279,59 +4264,38 @@ export function AgentFloatingPanel({
                       </div>
                     );
                   })()}
-                  {message.role === 'assistant' && (message.thinking || message.toolLogs?.length) ? (
-                    <ThinkingFold text={message.thinking || ''} isStreaming={isActiveStreamingMessage} previewText={isActiveStreamingMessage ? extractThinkingPreview(message.thinking || '') : undefined} steps={message.toolLogs} onLocateNode={locateNodeOnCanvas}>
-                      {message.thinking ? (
-                        <AssistantMarkdown text={replaceNodeTokens(message.thinking, renderNodes)} />
-                      ) : null}
-                    </ThinkingFold>
-                  ) : null}
                   {message.role === 'user' ? (
                     <p>{message.content ? <UserMessageBody content={message.content} skillLabel={message.skillLabel} onLocateNode={locateNodeOnCanvas} snapshot={renderSnapshot} /> : null}</p>
                   ) : (
                     <>
+                      {firstGroup < 0 && message.thinking ? (
+                        <ThinkingFold text={message.thinking} isStreaming={waiting && !blocks.length}>
+                          <AssistantMarkdown text={replaceNodeTokens(message.thinking, renderNodes)} />
+                        </ThinkingFold>
+                      ) : null}
+                      {blocks.map((block, index) => {
+                        if (block.type === 'text') return (
+                          <AssistantMarkdown key={`lead-${index}`} text={replaceNodeTokens(block.text, renderNodes)} />
+                        );
+                        const thinking = index === firstGroup ? message.thinking : '';
+                        return (
+                          <ThinkingFold key={`round-${block.round}`} text={thinking || ''}
+                            isStreaming={isActiveStreamingMessage && !message.asks?.length && index === blocks.length - 1}
+                            steps={block.toolLogs} onLocateNode={locateNodeOnCanvas}>
+                            {thinking ? <AssistantMarkdown text={replaceNodeTokens(thinking, renderNodes)} /> : null}
+                          </ThinkingFold>
+                        );
+                      })}
                       {message.content ? (
                         <AssistantMarkdown text={replaceNodeTokens(message.content, renderNodes)} />
                       ) : null}
-                      {isActiveStreamingMessage && !message.asks?.length && (!message.content || Boolean(runningTool)) ? (
-                        <motion.div
-                          className="canvas-agent-live-status"
-                          initial={{ opacity: 0, y: 2 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          transition={{ duration: 0.16 }}
-                          role="status"
-                          aria-live="polite"
-                        >
-                          <div className="canvas-agent-live-status-row">
-                            <SparkleGlyph />
-                            <AnimatePresence mode="wait" initial={false}>
-                              <motion.span
-                                key={liveStatusText}
-                                className="canvas-agent-live-status-text canvas-agent-shimmer-text"
-                                initial={{ opacity: 0, y: 3 }}
-                                animate={{ opacity: 1, y: 0 }}
-                                exit={{ opacity: 0, y: -3 }}
-                                transition={{ duration: 0.18 }}
-                              >
-                                {liveStatusText}
-                              </motion.span>
-                            </AnimatePresence>
-                          </div>
-                          {recentTrail.length ? (
-                            <ul className="canvas-agent-live-trail">
-                              {recentTrail.map((step) => (
-                                <li key={step.id} className={`canvas-agent-live-trail-item is-${step.state}`}>
-                                  <span className="canvas-agent-live-trail-mark" aria-hidden="true">
-                                    {step.state === 'running' ? (
-                                      <SparkleGlyph small />
-                                    ) : step.state === 'failed' ? '×' : '✓'}
-                                  </span>
-                                  <span className="canvas-agent-live-trail-label">{step.label}</span>
-                                </li>
-                              ))}
-                            </ul>
-                          ) : null}
-                        </motion.div>
+                      {waiting && (blocks.length > 0 || !message.thinking) ? (
+                        <div className="canvas-agent-live-status" role="status" aria-live="polite">
+                          <SparkleGlyph />
+                          <span className="canvas-agent-live-status-text canvas-agent-shimmer-text">
+                            {blocks.length ? '正在思考下一步…' : '正在分析上下文…'}
+                          </span>
+                        </div>
                       ) : null}
                     </>
                   )}

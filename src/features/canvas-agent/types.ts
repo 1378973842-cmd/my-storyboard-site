@@ -186,7 +186,12 @@ export type AgentChatMessage = {
   thinking?: string;
   skillLabel?: string;
   toolLogs?: AgentToolLog[];
+  traceBlocks?: AgentTraceBlock[];
 };
+
+export type AgentTraceBlock =
+  | { type: 'text'; text: string }
+  | { type: 'tools'; round: number; toolLogs: AgentToolLog[] };
 
 export type AgentToolMedia = {
   kind: 'image' | 'crop' | 'video_frame' | 'contact_sheet';
@@ -220,6 +225,7 @@ export type AgentStoredMessage = {
   metadata: {
     proposal?: ActionProposal;
     toolLogs?: AgentToolLog[];
+    traceBlocks?: AgentTraceBlock[];
     error?: string;
     elapsedMs?: number;
     thinking?: string;
@@ -248,11 +254,11 @@ export type CanvasAgentStreamEvent =
   | { type: 'meta'; model: string; conversationId?: string; jobId?: string; citedNodes?: string[]; effectedNodes?: Array<{ id: string; nodeType: string; label?: string }>; hasActiveWorkflow?: boolean }
   | { type: 'anchors'; history: AnchorHistoryEntry[] }
   | { type: 'promptIndex'; index: PromptIndex }
-  | { type: 'delta'; text: string }
+  | { type: 'delta'; text: string; round?: number }
   | { type: 'thinking'; text: string }
-  | { type: 'tool'; log: AgentToolLog }
+  | { type: 'tool'; log: AgentToolLog; round?: number }
   | { type: 'proposal'; proposal: ActionProposal }
-  | { type: 'done' }
+  | { type: 'done'; content?: string }
   | { type: 'error'; error: string }
   | { type: 'ask'; asks: AskCard[] }
   | { type: 'canvas_mutated'; nodes: Array<Record<string, unknown>>; connections: Array<Record<string, unknown>>; updated_at?: number }

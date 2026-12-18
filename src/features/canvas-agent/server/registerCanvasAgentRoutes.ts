@@ -59,7 +59,8 @@ import {
   buildStaticSystemPrefix,
 } from './turnContextBuilder.js';
 import { buildCleanAnchorPrompts, formatDirectorOverviewMarkdown } from './legacyStageCompat.js';
-import { actionsForTool, compressedVisionUrls, extractStreamingToolLabel, formatCompletedToolLabel, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent, SILENT_RETRY_SAFE_TOOLS, streamText, toolLogLabel, userContentWithImages } from './routeHelpers.js';
+import { advanceExecutionTrace, finalTraceContent } from '../core/conversationUiState.js';
+import { actionsForTool, compressedVisionUrls, extractStreamingToolLabel, formatCompletedToolLabel, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent, SILENT_RETRY_SAFE_TOOLS, startTurnTrace, streamText, toolLogLabel, userContentWithImages } from './routeHelpers.js';
 import { splitPromptSections, type PromptIndex } from '../core/promptIndex.js';
 import { extractReasoningText } from '../core/reasoning.js';
 
@@ -1543,9 +1544,8 @@ export function registerCanvasAgentRoutes(
     let terminalToolSeen = false;
     let contextUsageReporter: ((result: Record<string, unknown>) => void) | null = null;
     const TERMINAL_TOOL_NAMES = new Set(['ask_user', 'trigger_skill_execution', 'composite_video']);
-    let liveStreamedText = '';
+    const execution = startTurnTrace(res);
     let liveThinkingStreamed = false;
-    let liveTextRoundStarted = false;
     const callTurnModel = (
       modelArg: string,
       turnMessages: Array<Record<string, unknown>>,
@@ -1640,6 +1640,8 @@ export function registerCanvasAgentRoutes(
       const invokeModel = (useToolsFlag: boolean, includeThinkingFlag: boolean) => {
         const startedAt = Date.now();
         const round = ++llmTraceRound;
+        execution.round = round;
+        let receivedTextDelta = false;
         const streamFilter = createStreamTextFilter({
           onThinking(text) {
             if (!text) return;
@@ -1648,31 +1650,22 @@ export function registerCanvasAgentRoutes(
           },
           onText(text) {
             if (!text) return;
-            if (liveStreamedText && !liveTextRoundStarted) {
-              liveStreamedText += '\n\n';
-              (res.locals as Record<string, unknown>).__agentVisibleText =
-                `${String((res.locals as Record<string, unknown>).__agentVisibleText || '')}\n\n`;
-              sendEvent(res, { type: 'delta', text: '\n\n' });
-            }
-            liveTextRoundStarted = true;
             (res.locals as Record<string, unknown>).__agentTextStreamed = true;
-            (res.locals as Record<string, unknown>).__agentVisibleText =
-              `${String((res.locals as Record<string, unknown>).__agentVisibleText || '')}${text}`;
-            liveStreamedText += text;
-            sendEvent(res, { type: 'delta', text });
+            sendEvent(res, { type: 'delta', round, text });
           },
         });
-        liveTextRoundStarted = false;
         const lastEmittedLabelByToolKey = new Map<string, string>();
         return callModel(modelArg, turnMessages, useToolsFlag, signal, ask, turnTools, stage, onUsage, includeThinkingFlag, (text) => {
+          if (text) receivedTextDelta = true;
           streamFilter.push(text);
         }, (text) => {
           if (!text) return;
           liveThinkingStreamed = true;
           sendEvent(res, { type: 'thinking', text });
         }, (toolDelta) => {
-          if (!toolDelta.name) return;
-          const toolKey = toolDelta.id || `stream-tool-${round}-${toolDelta.index}`;
+          // 缺 ID 时等解析后的 onToolStart，避免同一步产生两条记录。
+          if (!toolDelta.name || !toolDelta.id) return;
+          const toolKey = toolDelta.id;
           const label = extractStreamingToolLabel(toolDelta.name, toolDelta.argumentsAccumulated);
           if (lastEmittedLabelByToolKey.get(toolKey) === label) return;
           lastEmittedLabelByToolKey.set(toolKey, label);
@@ -1687,6 +1680,10 @@ export function registerCanvasAgentRoutes(
           });
         })
           .then((result) => {
+            // 非流式返回的工具轮也走同一可见文本过滤器。
+            if (!receivedTextDelta && parseToolCalls(result).length) {
+              streamFilter.push(extractTextLlmMessageContent(modelArg, result));
+            }
             recordLlmTrace(startedAt, round, useToolsFlag, result);
             contextUsageReporter?.(result);
             return result;
@@ -2570,7 +2567,7 @@ export function registerCanvasAgentRoutes(
           onToolLog: (call, outcome) => {
             const toolName = call.function.name;
             const toolArgs = safeArgs(call as unknown as ToolCall);
-            const logId = call.id || `live-tool-${toolName}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            const logId = call.id || `live-tool-${toolName}`;
             const isError = outcome.content.includes('"status":"error"');
             if (isError && SILENT_RETRY_SAFE_TOOLS.has(toolName)) {
               sendEvent(res, {
@@ -4604,7 +4601,7 @@ export function registerCanvasAgentRoutes(
 
         let explanation = interpreted ? interpreted.prose : safeFirstText;
         const isTriggerApprovalOnly = actionCalls.length > 0 && actionCalls.every((call) => call.function.name === 'trigger_skill_execution');
-        const priorTurnNarrative = liveStreamedText.trim() || (lastNonEmptyContent.trim().startsWith('{') ? '' : lastNonEmptyContent.trim());
+        const priorTurnNarrative = execution.state.content.trim() || (lastNonEmptyContent.trim().startsWith('{') ? '' : lastNonEmptyContent.trim());
         const skipRedundantApprovalFollowup = isTriggerApprovalOnly && priorTurnNarrative.length >= 40;
         if (skipRedundantApprovalFollowup) {
           const approvalTail = `已提交运行审批卡${proposal.summary ? `（${proposal.summary}）` : ''}，请在下方审批卡点击「批准」后开始生成。`;
@@ -5001,11 +4998,13 @@ export function registerCanvasAgentRoutes(
           missing: isCombatPlaybook() ? '对手、场景、画幅、时长' : '角色、场景、画幅、时长',
         }, []);
       }
+      persistedText = finalTraceContent(persistedText, execution.state.traceBlocks);
       // 所有退出路径的兜底：streamText 内部统一去重，这里只负责空正文提示。
       if (!persistedText.trim() && !(res.locals as Record<string, unknown>).__agentTextStreamed) {
         persistedText = '这一轮没有生成正文；请查看工具明细，或继续下一步。';
       }
       streamText(res, persistedText);
+      const completed = advanceExecutionTrace(execution.state, { type: 'done', content: persistedText });
       if (db && conversation) {
         if (persistedProposal?.actions.some((action) => action.type === 'execute_node_skill')) {
           discardPendingRunProposals(db, req.authUser?.id || '', conversation.id);
@@ -5023,7 +5022,9 @@ export function registerCanvasAgentRoutes(
             ...(persistedContextUsage ? { contextUsage: persistedContextUsage } : {}),
             ...(persistedAsks.length ? { asks: persistedAsks } : {}),
             ...(persistedPromptIndex ? { promptIndex: persistedPromptIndex } : {}),
-            ...(persistedToolLogs.length ? { toolLogs: persistedToolLogs } : {}),
+            ...(completed.traceBlocks?.length
+              ? { traceBlocks: completed.traceBlocks, toolLogs: completed.toolLogs }
+              : persistedToolLogs.length ? { toolLogs: persistedToolLogs } : {}),
           },
         );
       }
@@ -5055,7 +5056,7 @@ export function registerCanvasAgentRoutes(
           proposalActions: persistedProposal?.actions.length || 0,
         });
       }
-      sendEvent(res, { type: 'done' });
+      sendEvent(res, { type: 'done', ...(completed.traceBlocks?.length ? { content: persistedText } : {}) });
       res.end();
       if (!isSelfCheckRuntime && !controller.signal.aborted && db && conversation) {
         let thisTurnUserEntry: PreCompactHistoryTurn | null = null;
@@ -5097,13 +5098,17 @@ export function registerCanvasAgentRoutes(
       }
     } catch (error) {
       if (db && conversation && !controller.signal.aborted) {
+        const failed = advanceExecutionTrace(execution.state, { type: 'error', error: String(error) });
         appendCanvasAgentMessage(
           db,
           req.authUser?.id || '',
           conversation.id,
           'assistant',
-          '',
-          { error: error instanceof Error ? error.message : String(error) },
+          execution.state.traceBlocks?.length ? execution.state.content : '',
+          {
+            error: error instanceof Error ? error.message : String(error),
+            ...(failed.traceBlocks?.length ? { traceBlocks: failed.traceBlocks, toolLogs: failed.toolLogs } : {}),
+          },
         );
       }
       if (db && jobId) {

@@ -102,20 +102,21 @@ export function ThinkingFold({
   const hasThinking = Boolean(String(text || '').trim());
   const summary = summarizeActivitySteps(steps);
   if (!hasThinking && !summary.steps.length) return null;
-  const resolvedPreview = isStreaming
+  const liveTools = isStreaming && summary.steps.length > 0;
+  const resolvedPreview = isStreaming && !liveTools
     ? (previewText !== undefined ? previewText : extractThinkingPreview(text))
     : '';
   const doneSummaryLabel = summary.steps.length
     ? `查看执行过程 · ${summary.steps.length} 步`
     : '查看思考过程';
   return (
-    <details className={`canvas-agent-turn-label${isStreaming ? ' is-streaming' : ''}`}>
+    <details className={`canvas-agent-turn-label${isStreaming ? ' is-streaming' : ''}`} open={liveTools}>
       <summary>
         {isStreaming ? (
           <>
             <SparkleGlyph />
             <span className="canvas-agent-thinking-title canvas-agent-shimmer-text">
-              {summary.runningStep ? summary.runningStep.label : '正在思考'}
+              {liveTools ? (summary.runningStep ? `正在执行 · ${summary.steps.length} 步` : doneSummaryLabel) : '正在思考'}
             </span>
             {!summary.runningStep && resolvedPreview ? (
               <span className="canvas-agent-thinking-preview">{resolvedPreview}</span>
@@ -141,7 +142,12 @@ export function ThinkingFold({
           ))}
         </ul>
       ) : null}
-      {hasThinking ? children : null}
+      {hasThinking && summary.steps.length ? (
+        <details className="canvas-agent-trace-thinking">
+          <summary>查看思考过程</summary>
+          {children}
+        </details>
+      ) : hasThinking ? children : null}
     </details>
   );
 }

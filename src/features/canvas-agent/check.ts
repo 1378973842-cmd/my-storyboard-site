@@ -30,7 +30,9 @@ import { initAssetLibraryStore } from '../../services/assetLibraryStore';
 import { formatNineGridRefLooksForPhaseA } from '../../services/canvasNineGridBridge';
 import { checkCanvasContentFidelity } from '../../services/canvasContentFidelity';
 import { sortBatchExecutions } from './core/executionOrder';
-import { buildChronologicalHistory } from './core/agentService';
+import { buildChronologicalHistory, streamCanvasAgent } from './core/agentService';
+import { advanceExecutionTrace, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
+import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
 import { approveRunCard, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
 import { actionsReleasedForApproval, runScopeDigest, runScopeMatches } from './core/runApproval';
@@ -1204,6 +1206,82 @@ assert.equal(reopenedApplyFailed.partialSkipped, null);
   db.close();
   console.log('[Wave 1] SQLite 505 → 6–505 升序通过');
 }
+
+async function checkInterleavedTrace() {
+  const frames: string[] = [];
+  const res = { locals: {}, write: (frame: string) => frames.push(frame) } as unknown as Parameters<typeof sendEvent>[0];
+  const trace = startTurnTrace(res);
+  const step = { id: 'a', name: 'view_image', label: '细看参考图', state: 'running' } as const;
+  const media = [{ kind: 'crop' as const, nodeId: 'n1', url: '/crop.jpg', crop: [0, 0, 80, 80] as [number, number, number, number] }];
+  trace.round = 1;
+  sendEvent(res, { type: 'delta', round: 1, text: '先看参考图。' });
+  sendEvent(res, { type: 'tool', log: step });
+  sendEvent(res, { type: 'tool', log: { ...step, state: 'done', media } });
+  sendEvent(res, { type: 'tool', log: step }); // 迟到的 running 不得覆盖完成或丢掉图片
+  assert.equal(trace.state.toolLogs?.[0].state, 'done');
+  trace.round = 2;
+  sendEvent(res, { type: 'delta', round: 2, text: '再看' });
+  sendEvent(res, { type: 'tool', log: { ...step, id: 'b' } });
+  sendEvent(res, { type: 'delta', round: 2, text: '视频。' });
+  sendEvent(res, { type: 'tool', log: { ...step, id: 'b', state: 'done', media: [
+    { kind: 'video_frame', nodeId: 'v', url: '/frame.jpg', timestampSec: 1.5 },
+  ] } });
+  trace.round = 3;
+  sendEvent(res, { type: 'tool', log: { ...step, state: 'done' } }); // 无过场白，跨轮复用 ID
+  sendEvent(res, { type: 'delta', round: 4, text: '最终' });
+  const full = '先看参考图。\n\n再看视频。\n\n最终答复。';
+  const content = finalTraceContent(full, trace.state.traceBlocks);
+  streamText(res, full);
+  assert.equal(trace.state.content, '最终答复。');
+  const done = { type: 'done', content } as const;
+  const completed = advanceExecutionTrace(trace.state, done);
+  sendEvent(res, done);
+  assert.deepEqual(completed.traceBlocks?.map((b) => b.type === 'text' ? b.text : b.round),
+    ['先看参考图。', 1, '再看视频。', 2, 3]);
+  assert.deepEqual(completed.toolLogs?.[0].media, media);
+  assert.equal(completed.toolLogs?.length, 3);
+  const db = new Database(':memory:');
+  initCanvasAgentConversationSchema(db);
+  const { id } = createCanvasAgentConversation(db, 'user', 'trace');
+  appendCanvasAgentMessage(db, 'user', id, 'assistant', content, {
+    traceBlocks: completed.traceBlocks, toolLogs: completed.toolLogs,
+  });
+  const row = listCanvasAgentMessages(db, 'user', id)[0];
+  db.close();
+  assert.equal(row.content, '最终答复。');
+  assert.deepEqual(row.metadata.traceBlocks, completed.traceBlocks);
+  assert.deepEqual(row.metadata.toolLogs, completed.toolLogs);
+  assert.deepEqual(executionBlocks({ content, toolLogs: row.metadata.toolLogs }),
+    [{ type: 'tools', round: 0, toolLogs: completed.toolLogs }]);
+  const original = globalThis.fetch;
+  let ui: ExecutionTrace = { content: '' };
+  try {
+    globalThis.fetch = async (_, init) => {
+      assert.deepEqual(JSON.parse(String(init?.body)).messages, [{ role: 'assistant', content: '最终答复。' }]);
+      return new Response(frames.join(''), { headers: { 'Content-Type': 'text/event-stream' } });
+    };
+    await streamCanvasAgent({
+      message: '继续', snapshot: blankSnapshot,
+      messages: [{ ...completed, role: 'assistant', id: row.id, createdAt: 1 }],
+      onEvent(event) {
+        if (event.type !== 'tool' && event.type !== 'delta' && event.type !== 'done') return;
+        const before = ui.toolLogs?.length || 0;
+        ui = advanceExecutionTrace(ui, event);
+        assert.ok((ui.toolLogs?.length || 0) >= before);
+        if (before) assert.equal(ui.traceBlocks?.[0].type, 'text');
+        if (event.type === 'tool' && event.log.state === 'done') {
+          assert.equal(ui.content, '');
+          assert.equal(ui.toolLogs?.length, event.round);
+        }
+      },
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+  assert.deepEqual(ui, completed);
+  console.log('[ExecutionTrace] 多轮交错、轮间保留、SSE 回放、正文去重、SQLite 重开及旧消息兼容通过');
+}
+await checkInterleavedTrace();
 {
   const card = { id: 'card', role: 'user' as const, content: '', createdAt: 10, historySeq: 0,
     askAnswer: { cardId: 'ratio', mode: 'single' as const, selected: ['竖屏'] } };
@@ -1761,8 +1839,8 @@ const turnLabelSource = readFileSync(new URL('./ui/TurnLabels.tsx', import.meta.
 assert.match(turnLabelSource, /思考过程/);
 assert.match(turnLabelSource, /<details/);
 assert.match(turnLabelSource, /data-collapsed="false"/);
-// 思考过程默认折叠；窗口里直接显示的是真正回复。
-assert.doesNotMatch(turnLabelSource, /<details[^>]*\bopen\b/);
+// 仅流式当前工具组可自动展开，历史与思考过程默认折叠。
+assert.doesNotMatch(turnLabelSource, /<details[^>]*\bopen\b(?!=\{liveTools\})/);
 assert.equal(mediaRunState({ id: 'gen', type: 'generator', agentLastError: { message: '跑失败' } }), 'failed');
 assert.equal(mediaRunState({ id: 'gen', type: 'generator', url: '/uploads/a.png' }), 'generated');
 assert.equal(mediaRunState({ id: 'gen', type: 'generator' }), 'created');
@@ -11106,11 +11184,14 @@ async function runBatchP2Regression(): Promise<void> {
   assert.match(turnLabelsSrc, /event.target === event.currentTarget.*close\(\)/);
   assert.match(turnLabelsSrc, /定位到画布节点/);
   assert.doesNotMatch(approvalPanelSource, /工具调用明细/);
-  assert.match(approvalPanelSource, /steps=\{message.toolLogs\} onLocateNode=\{locateNodeOnCanvas\}/);
+  assert.match(approvalPanelSource, /steps=\{block.toolLogs\} onLocateNode=\{locateNodeOnCanvas\}/);
+  assert.match(approvalPanelSource, /message.metadata\?\.traceBlocks/);
+  assert.match(approvalPanelSource, /blocks\.map\(\(block, index\)[\s\S]*?replaceNodeTokens\(message\.content, renderNodes\)/);
   assert.match(approvalPanelSource, /操作记录 · /);
   const traceRoute = readFileSync(new URL('./server/registerCanvasAgentRoutes.ts', import.meta.url), 'utf8');
   assert.match(traceRoute, /media: outcome\.media[\s\S]{0,100}persistedToolLogs\.push\(log\);\s*sendEvent\(res, \{ type: 'tool', log \}\)/);
-  assert.match(traceRoute, /toolLogs: persistedToolLogs/);
+  assert.match(traceRoute, /traceBlocks: completed.traceBlocks, toolLogs: completed.toolLogs/);
+  assert.match(traceRoute, /execution\.round = round/);
   console.log('[ExecutionTrace] 消息折叠树、缩略图、灯箱定位与底部去重通过');
   assert.match(turnLabelsSrc, /canvas-agent-activity-list/);
   assert.match(turnLabelsSrc, /canvas-agent-shimmer-text/);
@@ -11118,16 +11199,18 @@ async function runBatchP2Regression(): Promise<void> {
   assert.match(turnLabelsSrc, /canvas-agent-thinking-preview/);
   assert.match(turnLabelsSrc, /思考过程/);
   assert.match(turnLabelsSrc, /is-streaming/);
-  assert.doesNotMatch(turnLabelsSrc, /<details[^>]*\bopen\b/);
+  assert.match(turnLabelsSrc, /liveTools = isStreaming && summary.steps.length > 0/);
+  assert.match(turnLabelsSrc, /open=\{liveTools\}/);
+  assert.doesNotMatch(turnLabelsSrc, /summary\.runningStep\.label/);
 
   const panelSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/AgentFloatingPanel.tsx'), 'utf8');
-  assert.match(panelSrc, /extractThinkingPreview/);
-  assert.match(panelSrc, /summarizeActivitySteps/);
+  assert.match(turnLabelsSrc, /extractThinkingPreview\(text\)/);
+  assert.match(turnLabelsSrc, /summarizeActivitySteps\(steps\)/);
   assert.match(panelSrc, /SparkleGlyph/);
   assert.match(panelSrc, /AnimatePresence/);
   assert.match(panelSrc, /canvas-agent-live-status/);
-  assert.match(panelSrc, /canvas-agent-live-trail/);
-  assert.match(panelSrc, /正在构思方案…/);
+  assert.doesNotMatch(panelSrc, /canvas-agent-live-trail|Boolean\(runningTool\)/);
+  assert.match(panelSrc, /正在思考下一步…/);
   assert.match(panelSrc, /正在分析上下文…/);
 
   const cssSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/canvas-agent.css'), 'utf8');
@@ -11137,7 +11220,7 @@ async function runBatchP2Regression(): Promise<void> {
   assert.match(cssSrc, /\.canvas-agent-shimmer-text/);
   assert.match(cssSrc, /\.canvas-agent-sparkle/);
   assert.match(cssSrc, /\.canvas-agent-activity-list/);
-  assert.match(cssSrc, /\.canvas-agent-live-trail/);
+  assert.match(cssSrc, /\.canvas-agent-trace-thinking/);
   assert.match(cssSrc, /\.canvas-agent-thinking-preview/);
   assert.match(cssSrc, /prefers-reduced-motion:\s*reduce/);
   assert.match(cssSrc, /\.infinite-canvas-root:not\(\.theme-dark\)\s+\.canvas-agent-live-status/);

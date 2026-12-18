@@ -1,4 +1,5 @@
 import type { Response } from 'express';
+import { advanceExecutionTrace, finalTraceContent, type ExecutionTrace } from '../core/conversationUiState.js';
 import type Database from 'better-sqlite3';
 import { VISION_IMAGE_CAP } from '../core/contextSerializer.js';
 import { compressImageForGeminiVision, readImageBufferForGemini } from '../../../services/canvasReplicaAgentBridge.js';
@@ -22,7 +23,20 @@ export function normalizeTaskStep(raw: unknown): string {
   return map[value] || value;
 }
 
+type TurnTrace = { round: number; state: ExecutionTrace };
+
+export function startTurnTrace(res: Response): TurnTrace {
+  const trace = { round: 0, state: { content: '' } };
+  res.locals.agentTurnTrace = trace;
+  return trace;
+}
+
 export function sendEvent(res: Response, event: CanvasAgentStreamEvent) {
+  const trace: TurnTrace | undefined = res.locals?.agentTurnTrace;
+  if (trace && (event.type === 'tool' || event.type === 'delta' || event.type === 'ask')) {
+    if (event.type === 'tool') event = { ...event, round: event.round ?? (trace.round || 1) };
+    trace.state = advanceExecutionTrace(trace.state, event);
+  }
   res.write(`data: ${JSON.stringify(event)}\n\n`);
 }
 
@@ -364,10 +378,12 @@ export function streamText(
   res: Response,
   text: string,
 ): void {
+  const trace: TurnTrace | undefined = res.locals.agentTurnTrace;
+  if (trace?.state.traceBlocks?.length) text = finalTraceContent(text, trace.state.traceBlocks);
   const next = text.trim();
   if (!next) return;
   const locals = res.locals as Record<string, unknown>;
-  const existing = String(locals.__agentVisibleText || '').trim();
+  const existing = trace ? trace.state.content.trim() : String(locals.__agentVisibleText || '').trim();
   if (existing && (existing === next || existing.includes(next))) return;
   let visible = text;
   if (existing && next.startsWith(existing)) {
@@ -376,7 +392,7 @@ export function streamText(
     visible = suffix;
   }
   locals.__agentTextStreamed = true;
-  locals.__agentVisibleText = `${String(locals.__agentVisibleText || '')}${visible}`;
+  if (!trace) locals.__agentVisibleText = `${String(locals.__agentVisibleText || '')}${visible}`;
   const chunks = visible.match(/.{1,18}/gs) || [];
   chunks.forEach((chunk) => sendEvent(res, { type: 'delta', text: chunk }));
 }

@@ -1,6 +1,77 @@
-import type { AgentChatMessage, AgentStoredMessage, CanvasNodeSnapshot } from '../types';
+import type { AgentChatMessage, AgentStoredMessage, AgentToolLog, AgentTraceBlock, CanvasAgentStreamEvent, CanvasNodeSnapshot } from '../types';
 import type { AskAnswer } from './askCard';
 import { mediaRunState } from './effectLedger';
+
+export type ExecutionTrace = Pick<AgentChatMessage, 'content' | 'toolLogs' | 'traceBlocks'>;
+type TraceEvent = Extract<CanvasAgentStreamEvent, { type: 'delta' | 'tool' | 'done' | 'error' | 'ask' }>;
+
+function updateStep(logs: AgentToolLog[], log: AgentToolLog) {
+  const at = logs.findIndex((item) => item.id === log.id);
+  if (at < 0) return log.state === 'dismissed' ? logs : [...logs, log];
+  if (logs[at].state === 'done' && log.state !== 'done') return logs;
+  if (log.state === 'dismissed') return logs.filter((_, i) => i !== at);
+  return logs.map((item, i) => i === at ? { ...item, ...log } : item);
+}
+
+/** 服务端写库和面板共用同一顺序。文本先流入正文，出现工具时才判定为该轮过场白。 */
+export function advanceExecutionTrace(state: ExecutionTrace, event: TraceEvent): ExecutionTrace {
+  const blocks = state.traceBlocks || [];
+  const tail = blocks.at(-1);
+  if (event.type === 'delta') {
+    // 某些供应商在工具参数之后还会吐出本轮文字。
+    if (tail?.type === 'tools' && event.round === tail.round) {
+      const before = blocks.at(-2);
+      const hasText = before?.type === 'text';
+      const text = (hasText ? before.text : '') + event.text;
+      if (!text.trim()) return state;
+      return { ...state, traceBlocks: [...blocks.slice(0, hasText ? -2 : -1), { type: 'text', text }, tail] };
+    }
+    return { ...state, content: state.content + event.text };
+  }
+  if (event.type === 'tool' && !event.round) {
+    return { ...state, toolLogs: updateStep(state.toolLogs || [], event.log) };
+  }
+  let content = state.content;
+  let traceBlocks: AgentTraceBlock[];
+  if (event.type === 'tool') {
+    const round = event.round!;
+    const index = blocks.findIndex((b) => b.type === 'tools' && b.round === round);
+    if (index < 0) {
+      if (event.log.state === 'dismissed') return state;
+      traceBlocks = [...blocks];
+      if (content.trim()) traceBlocks.push({ type: 'text', text: content.trim() });
+      traceBlocks.push({ type: 'tools', round, toolLogs: [event.log] });
+      content = '';
+    } else {
+      traceBlocks = blocks.map((b, i) => i === index && b.type === 'tools'
+        ? { ...b, toolLogs: updateStep(b.toolLogs, event.log) } : b);
+    }
+  } else {
+    const settle = (log: AgentToolLog): AgentToolLog => log.state === 'running'
+      ? { ...log, state: event.type === 'error' ? 'failed' : 'done' } : log;
+    if (event.type === 'done' && event.content != null) content = event.content;
+    if (!blocks.length) return { ...state, content, toolLogs: state.toolLogs?.map(settle) };
+    traceBlocks = blocks.flatMap<AgentTraceBlock>((b) => b.type === 'text' ? [b]
+      : b.toolLogs.length ? [{ ...b, toolLogs: b.toolLogs.map(settle) }] : []);
+  }
+  return { ...state, content, traceBlocks, toolLogs: traceBlocks.flatMap((b) => b.type === 'tools' ? b.toolLogs : []) };
+}
+
+export function executionBlocks(message: ExecutionTrace): AgentTraceBlock[] {
+  if (message.traceBlocks?.length) return message.traceBlocks;
+  return message.toolLogs?.length ? [{ type: 'tools', round: 0, toolLogs: message.toolLogs }] : [];
+}
+
+/** 收口文案有时会把先前的说明原样拼在开头。只移除明确重复的段落。 */
+export function finalTraceContent(text: string, blocks: AgentTraceBlock[] = []) {
+  let result = text.trim();
+  for (const block of blocks) {
+    if (block.type !== 'text') continue;
+    const lead = block.text.trim();
+    if (result === lead || result.startsWith(lead + '\n')) result = result.slice(lead.length).trimStart();
+  }
+  return result;
+}
 
 export function runApprovalBusy(streaming: boolean, applying: number, saveKind: string): boolean {
   return streaming || applying > 0 || saveKind === 'saving' || saveKind === 'error';
