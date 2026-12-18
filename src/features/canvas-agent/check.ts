@@ -1864,8 +1864,8 @@ const turnLabelSource = readFileSync(new URL('./ui/TurnLabels.tsx', import.meta.
 assert.match(turnLabelSource, /思考过程/);
 assert.match(turnLabelSource, /<details/);
 assert.match(turnLabelSource, /data-collapsed="false"/);
-// 只有媒体步骤默认展开，外层历史和思考过程仍默认折叠。
-assert.doesNotMatch(turnLabelSource, /<details(?! className="canvas-agent-step-media")[^>]*\bopen\b(?!=\{liveTools\})/);
+// 只有媒体步骤默认展开，流式和历史消息的外层折叠状态均由用户控制。
+assert.doesNotMatch(turnLabelSource, /<details(?! className="canvas-agent-step-media")[^>]*\sopen\b/);
 assert.equal(mediaRunState({ id: 'gen', type: 'generator', agentLastError: { message: '跑失败' } }), 'failed');
 assert.equal(mediaRunState({ id: 'gen', type: 'generator', url: '/uploads/a.png' }), 'generated');
 assert.equal(mediaRunState({ id: 'gen', type: 'generator' }), 'created');
@@ -11229,8 +11229,8 @@ async function runBatchP2Regression(): Promise<void> {
   assert.match(turnLabelsSrc, /思考过程/);
   assert.match(turnLabelsSrc, /is-streaming/);
   assert.match(turnLabelsSrc, /liveTools = isStreaming && summary.steps.length > 0/);
-  assert.match(turnLabelsSrc, /open=\{liveTools\}/);
-  assert.doesNotMatch(turnLabelsSrc, /summary\.runningStep\.label/);
+  assert.doesNotMatch(turnLabelsSrc, /open=\{liveTools\}/);
+  assert.match(turnLabelsSrc, /summary\.runningStep && !expanded \? summary\.runningStep\.label/);
 
   const panelSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/AgentFloatingPanel.tsx'), 'utf8');
   assert.match(turnLabelsSrc, /extractThinkingPreview\(text\)/);
