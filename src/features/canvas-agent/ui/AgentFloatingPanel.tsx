@@ -106,7 +106,6 @@ import type {
   ActionProposal,
   AgentChatMessage,
   AgentConversation,
-  AgentToolLog,
   CanvasAgentStreamEvent,
   PromptIndex,
 } from '../types';
@@ -1038,8 +1037,6 @@ export function AgentFloatingPanel({
     setJobNoticeHidden(false);
     refreshActiveJob();
   }, [open, conversationId, messages.length, refreshActiveJob]);
-  const [toolLogs, setToolLogs] = useState<AgentToolLog[]>([]);
-  const [logsOpen, setLogsOpen] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState('');
   const [mode, setMode] = useState<AgentMode>('auto');
@@ -1172,7 +1169,7 @@ export function AgentFloatingPanel({
   useEffect(() => {
     if (!autoFollowRef.current) return;
     bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight, behavior: 'smooth' });
-  }, [messages, proposals, toolLogs, error, impactChoice]);
+  }, [messages, proposals, error, impactChoice]);
 
   useEffect(
     () => () => {
@@ -1295,7 +1292,7 @@ export function AgentFloatingPanel({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
       const target = event.target as HTMLElement | null;
-      if (target?.closest?.('.canvas-agent-history-rename-input, .canvas-agent-title-input')) return;
+      if (target?.closest?.('.canvas-agent-media-lightbox, .canvas-agent-history-rename-input, .canvas-agent-title-input')) return;
       event.preventDefault();
       event.stopPropagation();
       exitExpanded();
@@ -1402,7 +1399,6 @@ export function AgentFloatingPanel({
     setMessages([]);
     replaceProposals([]);
     if (options?.clearList) setConversations([]);
-    setToolLogs([]);
     setError('');
     setNotice('');
     setActiveJob(null);
@@ -1566,11 +1562,6 @@ export function AgentFloatingPanel({
         }
       });
     });
-    setToolLogs(
-      data.messages.flatMap((message) =>
-        Array.isArray(message.metadata?.toolLogs) ? message.metadata.toolLogs : [],
-      ),
-    );
     const latestError = latestActiveConversationError(data.messages);
     setError(latestError);
     setNotice('');
@@ -1833,9 +1824,10 @@ export function AgentFloatingPanel({
           ? 'done'
           : null;
       if (logState) {
-        setToolLogs((items) => items.map((log) => (
-          log.state === 'queued' ? { ...log, state: logState } : log
-        )));
+        const messageId = proposalsRef.current.find((item) => item.id === proposal.id)?.messageId;
+        if (messageId) setMessages((items) => items.map((item) => item.id === messageId && item.toolLogs
+          ? { ...item, toolLogs: item.toolLogs.map((log) => log.state === 'queued' ? { ...log, state: logState } : log) }
+          : item));
       }
       if (proposalJobId && !onSubmitted) {
         void ackAgentJob(proposalJobId, 'finish', {
@@ -2132,9 +2124,6 @@ export function AgentFloatingPanel({
         if (mappedAsks.some((card) => card.mode === 'approve_run_node')) {
           replaceRunApproval(assistantId);
         }
-        setToolLogs((items) => items.map((item) => (
-          item.state === 'running' ? { ...item, state: 'done' } : item
-        )));
         setMessages((items) => items.map((item) => (
           item.id === assistantId
             ? {
@@ -2194,23 +2183,18 @@ export function AgentFloatingPanel({
           void applyRef.current(event.proposal);
         }
       } else if (event.type === 'tool') {
-        setToolLogs((items) => {
-          const exists = items.some((item) => item.id === event.log.id);
-          return exists
-            ? items.map((item) => (item.id === event.log.id ? event.log : item))
-            : [...items, event.log];
-        });
-        setMessages((items) => items.map((item) => (item.id === assistantId
-          ? { ...item, toolLogs: [...(item.toolLogs || []).filter((log) => log.id !== event.log.id), event.log] }
-          : item)));
+        setMessages((items) => items.map((item) => {
+          if (item.id !== assistantId) return item;
+          const logs = item.toolLogs || [];
+          return { ...item, toolLogs: logs.some((log) => log.id === event.log.id)
+            ? logs.map((log) => log.id === event.log.id ? event.log : log)
+            : [...logs, event.log] };
+        }));
       } else if (event.type === 'error') {
         setError(event.error);
         // 模型侧失败（比如余额不足）时别再挂「这一轮还在进行中」。
         setActiveJob(null);
         jobIdRef.current = '';
-        setToolLogs((items) => items.map((item) => (
-          item.state === 'running' ? { ...item, state: 'failed' } : item
-        )));
         setMessages((items) => items.map((item) => (
           item.id === assistantId && item.toolLogs?.some((log) => log.state === 'running')
             ? { ...item, toolLogs: item.toolLogs.map((log) => (log.state === 'running' ? { ...log, state: 'failed' } : log)) }
@@ -2220,9 +2204,6 @@ export function AgentFloatingPanel({
         setStreaming(false);
         finishTurn(assistantId);
       } else if (event.type === 'done') {
-        setToolLogs((items) => items.map((item) => (
-          item.state === 'running' ? { ...item, state: 'done' } : item
-        )));
         setMessages((items) => items.map((item) => (
           item.id === assistantId && item.toolLogs?.some((log) => log.state === 'running')
             ? { ...item, toolLogs: item.toolLogs.map((log) => (log.state === 'running' ? { ...log, state: 'done' } : log)) }
@@ -2328,7 +2309,6 @@ export function AgentFloatingPanel({
       }
       setError('');
       setNotice('');
-      setToolLogs([]);
       setMenu('');
       manualStopRef.current = false;
       streamingRef.current = true;
@@ -4300,7 +4280,7 @@ export function AgentFloatingPanel({
                     );
                   })()}
                   {message.role === 'assistant' && (message.thinking || message.toolLogs?.length) ? (
-                    <ThinkingFold text={message.thinking || ''} isStreaming={isActiveStreamingMessage} previewText={isActiveStreamingMessage ? extractThinkingPreview(message.thinking || '') : undefined} steps={message.toolLogs}>
+                    <ThinkingFold text={message.thinking || ''} isStreaming={isActiveStreamingMessage} previewText={isActiveStreamingMessage ? extractThinkingPreview(message.thinking || '') : undefined} steps={message.toolLogs} onLocateNode={locateNodeOnCanvas}>
                       {message.thinking ? (
                         <AssistantMarkdown text={replaceNodeTokens(message.thinking, renderNodes)} />
                       ) : null}
@@ -4535,24 +4515,6 @@ export function AgentFloatingPanel({
                   </>
                 );
               })()}
-              {toolLogs.length ? (
-                <div className="canvas-agent-processed">
-                  <button type="button" onClick={() => setLogsOpen((value) => !value)}>
-                    工具调用明细
-                    <ChevronDown className={logsOpen ? 'is-open' : ''} aria-hidden="true" />
-                  </button>
-                  {logsOpen
-                    ? toolLogs.map((log) => (
-                        <div key={log.id}>
-                          <span>{log.label}</span>
-                          {log.state === 'queued' ? null : (
-                            <small>{log.state === 'running' ? '运行中' : log.state === 'done' ? '已执行' : '失败'}</small>
-                          )}
-                        </div>
-                      ))
-                    : null}
-                </div>
-              ) : null}
               {impactChoice?.length ? (
                 <section className="canvas-agent-impact" aria-label="下游处理">
                   <h4>下游已有成片</h4>

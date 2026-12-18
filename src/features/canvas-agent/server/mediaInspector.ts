@@ -8,9 +8,33 @@ import sharp from 'sharp';
 import { skillAssistant } from '../core/skillAssistant.js';
 import { recallFromMemoryItems } from './agentMemoryStore.js';
 import { runFfmpegTask } from './mediaTaskQueue.js';
-import type { AIToolDefinition } from '../types.js';
+import type { AgentToolMedia, AIToolDefinition } from '../types.js';
 
 type NodeLike = Record<string, unknown>;
+
+/** 仅供本次工具日志使用。模型的视觉输入与工具返回值仍走原路径。 */
+function recordMedia(media: AgentToolMedia[] | undefined, node: NodeLike, item: AgentToolMedia) {
+  if (!media || media.length >= 12) return;
+  const url = item.url.trim();
+  if (!url || url.length > 2048 || !/^(?:https?:\/\/|\/(?!\/))/i.test(url) || /data:|;base64,|\\/i.test(url)) return;
+  try {
+    const parsed = new URL(url, 'https://canvas.invalid');
+    if (parsed.username || parsed.password) return;
+    for (const [key, value] of parsed.searchParams) {
+      if (/data:|;base64,/i.test(value)
+        || /^(?:x-amz-|x-goog-|x-oss-|q-sign-|ossaccesskeyid|awsaccesskeyid|key-pair-id|policy|expires?|auth_?key|hdnts|wssecret)/i.test(key)
+        || /(?:^|[-_])(?:signature|sign|sig|token|credential|authorization|auth|accesskey|api_?key)(?:$|[-_])/i.test(key)) return;
+    }
+  } catch { return; }
+  const nodeId = String(node.id || '');
+  const label = String(node.title || '').trim().slice(0, 80);
+  const safeText = (s: string) => s && !/data:|base64,|https?:\/\/|\?/i.test(s);
+  media.push({
+    ...item, url,
+    ...(safeText(nodeId) && nodeId.length <= 160 ? { nodeId } : {}),
+    ...(safeText(label) ? { label } : {}),
+  });
+}
 
 const require = createRequire(import.meta.url);
 const ffmpegStatic = require('ffmpeg-static') as string | null;
@@ -123,6 +147,7 @@ export type VideoFrameResult = {
 };
 
 type VideoFrameOptions = {
+  media?: AgentToolMedia[];
   startSec?: number;
   endSec?: number;
   atSec?: number[];
@@ -358,6 +383,13 @@ async function extractVideoFramesForVisionUnlocked(
       }
     }
   }
+  // 接触表合成会删除原单帧，只登记最终保留的文件。
+  frames.forEach((url, index) => {
+    if (!resolveLocalMediaPath(url, visionRoot)) return;
+    recordMedia(options.media, latest, sheetCount
+      ? { kind: 'contact_sheet', url }
+      : { kind: 'video_frame', url, timestampSec: extracted[index].time });
+  });
   const result = {
     frames,
     frameTimestamps: extracted.map((item) => `${item.time.toFixed(2)}s`),
@@ -743,7 +775,7 @@ export async function executeInspectionTool(
   visionInputs: string[],
   visionRoot: string,
   memoryItems: Array<{ kind: string; key: string; value: string; source?: string; scope?: 'project' | 'user'; updated_at?: number }> = [],
-  context: { root?: string; taskSummary?: string } = {},
+  context: { root?: string; taskSummary?: string; media?: AgentToolMedia[] } = {},
 ): Promise<string> {
   let args: Record<string, unknown> = {};
   try { args = JSON.parse(call.function.arguments || '{}'); } catch { /* ignore */ }
@@ -815,6 +847,7 @@ export async function executeInspectionTool(
           outUrl = `/uploads/canvas/${filename}`;
         }
         if (!visionInputs.includes(outUrl)) visionInputs.push(outUrl);
+        recordMedia(context.media, n, crop ? { kind: 'crop', url: outUrl, crop } : { kind: 'image', url: outUrl });
         imageMeta.push({
           nodeId: n.id,
           url: sanitizeToolUrl(outUrl),
@@ -849,6 +882,7 @@ export async function executeInspectionTool(
       : undefined;
     const everyFrame = args.everyFrame === true || args.every_frame === true;
     const videoResult = await extractVideoFramesForVision(visionRoot, selected, {
+      media: context.media,
       startSec: Number(args.startSec ?? args.start_sec),
       endSec: Number(args.endSec ?? args.end_sec),
       atSec,
@@ -928,6 +962,7 @@ export async function executeInspectionTool(
         if (nodeKey) seenNodeIds.add(nodeKey);
         seenImageUrls.add(candidateUrl);
         if (!visionInputs.includes(candidateUrl)) visionInputs.push(candidateUrl);
+        recordMedia(context.media, n, { kind: 'image', url: candidateUrl });
         visionImagesAttached += 1;
       }
     }

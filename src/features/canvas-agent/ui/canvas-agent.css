@@ -169,7 +169,6 @@ html.canvas-image-edit-open .canvas-agent-layer {
 .canvas-agent-header button,
 .canvas-agent-composer-bar button,
 .canvas-agent-message-tools button,
-.canvas-agent-processed > button,
 .canvas-agent-menu button {
   display: inline-flex;
   align-items: center;
@@ -481,8 +480,7 @@ html.canvas-image-edit-open .canvas-agent-layer {
 }
 
 .canvas-agent-meta,
-.canvas-agent-message-tools,
-.canvas-agent-processed > button {
+.canvas-agent-message-tools {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -490,38 +488,19 @@ html.canvas-image-edit-open .canvas-agent-layer {
   font-size: 11px;
 }
 
-.canvas-agent-message-tools button,
-.canvas-agent-processed > button {
+.canvas-agent-message-tools button {
   width: 24px;
   height: 24px;
   padding: 0;
 }
 
-.canvas-agent-message-tools svg,
-.canvas-agent-processed svg {
+.canvas-agent-message-tools svg {
   width: 14px;
   height: 14px;
 }
 
 .canvas-agent-message-tools .is-active {
   color: var(--strong, #ffb866);
-}
-
-.canvas-agent-processed {
-  display: grid;
-  gap: 6px;
-  margin-bottom: 16px;
-  color: #8d8886;
-  font-size: 12px;
-}
-
-.canvas-agent-processed > button {
-  width: auto;
-  justify-content: flex-start;
-}
-
-.canvas-agent-processed svg.is-open {
-  transform: rotate(180deg);
 }
 
 .canvas-agent-tool-logs {
@@ -1901,7 +1880,8 @@ html.canvas-image-edit-open .canvas-agent-layer {
 
 details.canvas-agent-turn-label {
   padding: 0;
-  background: #171616;
+  background: transparent;
+  min-width: 0;
 }
 
 details.canvas-agent-turn-label > summary {
@@ -2266,17 +2246,6 @@ details.canvas-agent-turn-label > .canvas-agent-md {
 
 .canvas-agent-prompt-index tbody tr:nth-child(odd) {
   background: rgba(229, 226, 225, 0.03);
-}
-/* 思考过程默认折叠，只露出真正的回复 */
-details.canvas-agent-turn-label > summary::after {
-  content: '⌄';
-  margin-left: auto;
-  color: #6f6a68;
-  transition: transform 0.18s ease;
-}
-
-details.canvas-agent-turn-label[open] > summary::after {
-  transform: rotate(180deg);
 }
 /* —— 历史提案收成一条记录，不再一屏「画布操作建议」—— */
 .canvas-agent-proposal-history {
@@ -3166,8 +3135,6 @@ details.canvas-agent-turn-label[open] > summary::after {
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-empty,
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-meta,
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-message-tools,
-.infinite-canvas-root:not(.theme-dark) .canvas-agent-processed,
-.infinite-canvas-root:not(.theme-dark) .canvas-agent-processed > button,
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-notice,
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal-time,
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-proposal > p,
@@ -3748,18 +3715,20 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
 }
 
 .canvas-agent-activity-list {
-  margin: 0 0 8px;
-  padding: 2px 12px 6px;
+  margin: 0 0 8px 14px;
+  padding: 0 0 0 10px;
+  border-left: 1px solid color-mix(in srgb, currentColor 20%, transparent);
   list-style: none;
   display: grid;
-  gap: 4px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
 }
 
 .canvas-agent-activity-item {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 7px;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.45;
   color: #9e9996;
   min-width: 0;
@@ -3790,10 +3759,99 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
 
 .canvas-agent-activity-label {
   min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.canvas-agent-step-media {
+  margin: 5px 0 0 3px;
+  padding-left: 10px;
+  border-left: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+}
+.canvas-agent-step-media > summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  font-size: 11px;
+}
+.canvas-agent-step-media > summary::-webkit-details-marker { display: none; }
+.canvas-agent-step-media[open] > summary svg { transform: rotate(90deg); }
+.canvas-agent-step-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 0 4px;
+}
+.canvas-agent-step-strip button {
+  position: relative;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  overflow: hidden;
+  background: transparent;
+  cursor: zoom-in;
+}
+.canvas-agent-step-strip img {
+  display: block;
+  width: 72px;
+  height: 56px;
+  object-fit: cover;
+}
+.canvas-agent-step-strip button span {
+  position: absolute;
+  bottom: 3px;
+  right: 3px;
+  background: #000a;
+  color: white;
+  border-radius: 4px;
+  padding: 1px 4px;
+  font-size: 10px;
+}
+.canvas-agent-media-lightbox {
+  margin: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 14px;
+  color: var(--text, #eee);
+  background: var(--card-solid, #202022);
+  max-width: 94vw;
+  max-height: 94dvh;
+  box-shadow: 0 12px 60px #0005;
+}
+.canvas-agent-media-lightbox::backdrop { background: #080808bc; }
+.canvas-agent-media-lightbox > img {
+  display: block;
+  margin: auto;
+  max-width: 94vw;
+  max-height: 80dvh;
+  object-fit: contain;
+}
+.canvas-agent-media-lightbox > div,
+.canvas-agent-media-lightbox button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.canvas-agent-media-lightbox > div { padding: 8px 12px; }
+.canvas-agent-media-lightbox span {
+  flex: 1;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
+.canvas-agent-media-lightbox button {
+  flex: none;
+  padding: 7px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.canvas-agent-media-lightbox button:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
 
 .canvas-agent-live-status {
   display: flex;
@@ -3887,12 +3945,6 @@ details.canvas-agent-turn-label.is-streaming > summary::before {
     color: #292524;
     -webkit-text-fill-color: currentColor;
   }
-}
-
-.infinite-canvas-root:not(.theme-dark) details.canvas-agent-turn-label {
-  background: rgba(28, 25, 23, 0.045);
-  outline: 0.5px solid rgba(28, 25, 23, 0.08);
-  outline-offset: -0.5px;
 }
 
 .infinite-canvas-root:not(.theme-dark) details.canvas-agent-turn-label > summary {

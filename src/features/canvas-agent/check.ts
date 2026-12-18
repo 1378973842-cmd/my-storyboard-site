@@ -3380,7 +3380,7 @@ assert.match(approvalPanelSource, /runScopeMatches\(/);
 assert.match(approvalPanelSource, /cancelAgentTurn\(/);
 assert.match(approvalPanelSource, /nodeLabelsFor\(/);
 assert.doesNotMatch(approvalPanelSource, /等待确认/);
-assert.match(approvalPanelSource, /'已执行'/);
+assert.match(turnLabelSource, /'已执行'/);
 assert.match(approvalPanelSource, /status: 'applying'/);
 assert.match(approvalPanelSource, /ackAgentJob\(/);
 assert.match(approvalPanelSource, /event\.jobId/);
@@ -6597,6 +6597,49 @@ assert.equal(traceRows[1].output_tokens, 6);
 traceDb.close();
 
 assert.equal(typeof executeLiveTool, 'function');
+
+function traceInspection(root: string, nodes: Record<string, unknown>[], visionInputs: string[] = []) {
+  const ctx = { visionRoot: root, visionInputs, readCanvasNodes: () => nodes, memoryItems: [] };
+  return (name: string, args: Record<string, unknown>) => executeLiveTool({
+    id: name + '-' + String(args.nodeId), function: { name, arguments: JSON.stringify(args) },
+  }, ctx as unknown as Parameters<typeof executeLiveTool>[1]);
+}
+
+async function checkImageTrace(root: string, image: { id: string; url: string; title: string }, inline: typeof image) {
+  const shared: string[] = [];
+  const second = { ...image, id: 'second', url: image.url + '?v=2' };
+  const inspect = traceInspection(root, [image, second, inline,
+    { ...image, id: 'signed', url: 'https://example.invalid/test.png?X-Amz-Signature=mock' }], shared);
+  const crop = [0, 0, 0.5, 0.5];
+  const [full, detail, part, data, signed, noImage] = await Promise.all([
+    inspect('view_image', { nodeId: image.id }),
+    inspect('get_node_details', { nodeId: second.id }),
+    inspect('view_image', { nodeId: image.id, crop }),
+    inspect('view_image', { nodeId: inline.id }),
+    inspect('get_node_details', { nodeId: 'signed' }),
+    inspect('get_node_details', { nodeId: second.id, includeImages: false }),
+  ]);
+  assert.deepEqual(full.media, [{ kind: 'image', nodeId: image.id, url: image.url, label: image.title }]);
+  assert.deepEqual(detail.media, [{ kind: 'image', nodeId: second.id, url: second.url, label: second.title }]);
+  const cropUrl = JSON.parse(part.content).images[0].url;
+  assert.ok(resolveLocalMediaPath(cropUrl, root));
+  assert.deepEqual(part.media, [{ kind: 'crop', nodeId: image.id, url: cropUrl, crop, label: image.title }]);
+  for (const skipped of [data, signed, noImage]) assert.equal(skipped.media, undefined);
+  assert.ok(shared.includes(image.url) && shared.includes(second.url) && shared.includes(cropUrl));
+  const many = Array.from({ length: 14 }, (_, i) => ({ ...image, id: String(i) }));
+  assert.equal((await traceInspection(root, many)('view_image', {})).media?.length, 12);
+  const db = new Database(':memory:');
+  try {
+    initCanvasAgentConversationSchema(db);
+    const { id } = createCanvasAgentConversation(db, 'user', 'trace');
+    const toolLogs = [full, detail, part].map(({ media }, index) => ({
+      id: String(index), name: index === 1 ? 'get_node_details' : 'view_image', label: '读图', state: 'done', media,
+    }));
+    appendCanvasAgentMessage(db, 'user', id, 'assistant', '已查看', { toolLogs });
+    assert.deepEqual(listCanvasAgentMessages(db, 'user', id)[0].metadata.toolLogs, toolLogs);
+  } finally { db.close(); }
+  console.log('[ExecutionTrace] 并行整图、裁切与节点详情独立归属，过滤内联图与签名链接，12 项上限及 SQLite 重开通过');
+}
 for (const name of ['load_skill', 'create_canvas_nodes', 'save_asset', 'grounded_search', 'connect_workflow_edges', 'update_node_params']) {
   assert.ok(LIVE_INLINE_HANDLER_NAMES.includes(name), `缺少 live inline handler: ${name}`);
 }
@@ -6638,6 +6681,7 @@ try {
     id: 'inline-view-test',
     url: `data:image/png;base64,${inlineBuffer.toString('base64')}`,
   };
+  await checkImageTrace(viewImageRoot, viewNode, inlineNode);
   const inlineInputs: string[] = [];
   const inlineResult = JSON.parse(await executeInspectionTool(
     { function: { name: 'view_image', arguments: JSON.stringify({ nodeIds: ['inline-view-test'] }) } },
@@ -6733,7 +6777,12 @@ try {
   const framesDir = path.join(videoUploads, 'agent-frames');
   const seqBeforeSheet = readdirSync(framesDir).filter((name) => name.startsWith('seq-') && name.endsWith('.jpg')).length;
 
-  const sheetResult = await callVideo('view_video', { nodeIds: ['video-test'], startSec: 0, endSec: 1, everyFrame: true });
+  const inspectVideo = traceInspection(videoRoot, [videoNode]);
+  const sheetTrace = await inspectVideo('view_video', { nodeIds: ['video-test'], startSec: 0, endSec: 1, everyFrame: true });
+  const sheetResult = JSON.parse(sheetTrace.content);
+  assert.deepEqual(sheetTrace.media, [{
+    kind: 'contact_sheet', nodeId: videoNode.id, label: videoNode.title, url: sheetResult.frames[0],
+  }]);
   assert.equal(sheetResult.mode, 'every_frame');
   assert.ok(sheetResult.frameCount > 8);
   assert.equal(sheetResult.sheetCount, 1);
@@ -6742,12 +6791,17 @@ try {
   const seqAfterSheet = readdirSync(framesDir).filter((name) => name.startsWith('seq-') && name.endsWith('.jpg')).length;
   assert.equal(seqAfterSheet, seqBeforeSheet, '接触表生成后应清理临时单帧');
 
-  const gridResult = await callVideo('frame_grid', { node_key: 'video-test', every_sec: 0.25 });
+  const gridTrace = await inspectVideo('frame_grid', { node_key: 'video-test', every_sec: 0.25 });
+  const gridResult = JSON.parse(gridTrace.content);
+  assert.deepEqual(gridTrace.media, gridResult.frames.map((url: string, index: number) => ({
+    kind: 'video_frame', url, nodeId: videoNode.id, label: videoNode.title, timestampSec: index * 0.25,
+  })));
   assert.equal(gridResult.mode, 'grid');
   assert.equal(gridResult.frameCount, 4);
   assert.equal(gridResult.frames.length, 4);
   assert.equal(gridResult.sheetCount, 0);
   for (const frame of gridResult.frames) assert.ok(resolveLocalMediaPath(frame, videoRoot), frame);
+  console.log('[ExecutionTrace] 视频帧时间及接触表仅引用保留文件通过');
 } finally {
   rmSync(videoRoot, { recursive: true, force: true });
 }
@@ -11045,7 +11099,19 @@ async function runBatchP2Regression(): Promise<void> {
   assert.match(turnLabelsSrc, /steps\?: ActivityStep\[\]/);
   assert.match(turnLabelsSrc, /canvas-agent-thinking-title canvas-agent-shimmer-text/);
   assert.match(turnLabelsSrc, /正在思考/);
-  assert.match(turnLabelsSrc, /已完成/);
+  assert.match(turnLabelsSrc, /查看执行过程 · /);
+  assert.match(turnLabelsSrc, /<details className="canvas-agent-step-media"/);
+  assert.match(turnLabelsSrc, /<img src=\{item.url\} loading="lazy"/);
+  assert.match(turnLabelsSrc, /showModal\(\)/);
+  assert.match(turnLabelsSrc, /event.target === event.currentTarget.*close\(\)/);
+  assert.match(turnLabelsSrc, /定位到画布节点/);
+  assert.doesNotMatch(approvalPanelSource, /工具调用明细/);
+  assert.match(approvalPanelSource, /steps=\{message.toolLogs\} onLocateNode=\{locateNodeOnCanvas\}/);
+  assert.match(approvalPanelSource, /操作记录 · /);
+  const traceRoute = readFileSync(new URL('./server/registerCanvasAgentRoutes.ts', import.meta.url), 'utf8');
+  assert.match(traceRoute, /media: outcome\.media[\s\S]{0,100}persistedToolLogs\.push\(log\);\s*sendEvent\(res, \{ type: 'tool', log \}\)/);
+  assert.match(traceRoute, /toolLogs: persistedToolLogs/);
+  console.log('[ExecutionTrace] 消息折叠树、缩略图、灯箱定位与底部去重通过');
   assert.match(turnLabelsSrc, /canvas-agent-activity-list/);
   assert.match(turnLabelsSrc, /canvas-agent-shimmer-text/);
   assert.match(turnLabelsSrc, /canvas-agent-sparkle/);

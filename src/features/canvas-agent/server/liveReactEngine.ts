@@ -6,6 +6,7 @@ import {
 } from '../core/reactLoopTools.js';
 import { isConcurrencySafeLiveTool } from './liveToolExecutor.js';
 import { sanitizeErrorForModel } from './mediaInspector.js';
+import type { AgentToolMedia } from '../types.js';
 
 export type LiveToolCall = {
   id: string;
@@ -15,6 +16,7 @@ export type LiveToolCall = {
 
 export type LiveToolOutcome = {
   content: string;
+  media?: AgentToolMedia[];
   visionAdded?: boolean;
   visionStartIndex?: number;
   highDetail?: boolean;

@@ -2589,6 +2589,7 @@ export function registerCanvasAgentRoutes(
               name: toolName,
               label: formatCompletedToolLabel(toolName, toolArgs),
               state: isError ? 'failed' as const : 'done' as const,
+              ...(outcome.media?.length ? { media: outcome.media } : {}),
             };
             persistedToolLogs.push(log);
             sendEvent(res, { type: 'tool', log });

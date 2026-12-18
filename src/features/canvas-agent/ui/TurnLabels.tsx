@@ -1,5 +1,6 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { FileText, Image as ImageIcon, Video } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ChevronRight, FileText, Image as ImageIcon, LocateFixed, Video, X } from 'lucide-react';
+import type { AgentToolMedia } from '../types';
 import { getCanvasSnapshot } from '../core/canvasFacade';
 import {
   isSavedTextNode,
@@ -50,6 +51,7 @@ export type ActivityStep = {
   id: string;
   name?: string;
   label: string;
+  media?: AgentToolMedia[];
   state: 'running' | 'queued' | 'done' | 'failed' | 'dismissed';
 };
 
@@ -87,12 +89,14 @@ export function ThinkingFold({
   isStreaming = false,
   previewText,
   steps,
+  onLocateNode,
   children,
 }: {
   text: string;
   isStreaming?: boolean;
   previewText?: string;
   steps?: ActivityStep[];
+  onLocateNode?: (id: string) => void;
   children?: ReactNode;
 }) {
   const hasThinking = Boolean(String(text || '').trim());
@@ -101,10 +105,9 @@ export function ThinkingFold({
   const resolvedPreview = isStreaming
     ? (previewText !== undefined ? previewText : extractThinkingPreview(text))
     : '';
-  const stepTotal = summary.doneCount || summary.steps.length;
   const doneSummaryLabel = summary.steps.length
-    ? (hasThinking ? `已完成 ${stepTotal} 步 · 思考过程` : `已完成 ${stepTotal} 步`)
-    : '思考过程';
+    ? `查看执行过程 · ${summary.steps.length} 步`
+    : '查看思考过程';
   return (
     <details className={`canvas-agent-turn-label${isStreaming ? ' is-streaming' : ''}`}>
       <summary>
@@ -124,17 +127,72 @@ export function ThinkingFold({
         <ul className="canvas-agent-activity-list">
           {summary.steps.map((step) => (
             <li key={step.id} className={`canvas-agent-activity-item is-${step.state}`}>
-              <span className="canvas-agent-activity-mark" aria-hidden="true">
+              <span className="canvas-agent-activity-mark" role="img"
+                aria-label={step.state === 'done' ? '已执行' : step.state === 'failed' ? '失败' : step.state === 'queued' ? '排队中' : '运行中'}>
                 {step.state === 'running' ? (
                   <SparkleGlyph small />
-                ) : step.state === 'failed' ? '×' : '✓'}
+                ) : step.state === 'failed' ? '×' : step.state === 'queued' ? '·' : '✓'}
               </span>
-              <span className="canvas-agent-activity-label">{step.label}</span>
+              <div className="canvas-agent-activity-label">
+                {step.label}
+                {step.media?.length ? <StepMedia media={step.media} onLocateNode={onLocateNode} /> : null}
+              </div>
             </li>
           ))}
         </ul>
       ) : null}
       {hasThinking ? children : null}
+    </details>
+  );
+}
+
+function StepMedia({ media, onLocateNode }: {
+  media: AgentToolMedia[];
+  onLocateNode?: (id: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [preview, setPreview] = useState<AgentToolMedia | null>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (preview) dialog.current?.showModal();
+  }, [preview]);
+  const kind = media[0].kind;
+  const title = kind === 'crop' ? '已放大查看局部'
+    : kind === 'contact_sheet' ? '已读取视频接触表'
+    : kind === 'video_frame' ? '已读取视频关键帧'
+    : `已读取 ${media.length} 张图片`;
+  const caption = (item: AgentToolMedia) => [
+    item.label || title, item.timestampSec != null ? `${item.timestampSec.toFixed(2)} 秒` : '',
+  ].filter(Boolean).join(' · ');
+  return (
+    <details className="canvas-agent-step-media" onToggle={(event) => setExpanded(event.currentTarget.open)}>
+      <summary><ChevronRight size={12} />{title}</summary>
+      {expanded && <div className="canvas-agent-step-strip">
+        {media.map((item, index) => (
+          <button type="button" key={index} title={caption(item)} onClick={() => setPreview(item)}>
+            <img src={item.url} loading="lazy" referrerPolicy="no-referrer" alt={caption(item)} />
+            {item.timestampSec != null && <span>{item.timestampSec.toFixed(2)}s</span>}
+          </button>
+        ))}
+      </div>}
+      {preview && (
+        <dialog ref={dialog} className="canvas-agent-media-lightbox" aria-label={caption(preview)}
+          onKeyDown={(event) => event.stopPropagation()}
+          onClose={() => setPreview(null)}
+          onClick={(event) => { if (event.target === event.currentTarget) dialog.current?.close(); }}>
+          <img src={preview.url} alt={caption(preview)} referrerPolicy="no-referrer" />
+          <div>
+            <span>{caption(preview)}</span>
+            {preview.nodeId && onLocateNode && (
+              <button type="button" onClick={() => {
+                dialog.current?.close();
+                if (preview.nodeId) onLocateNode(preview.nodeId);
+              }}><LocateFixed size={14} />定位到画布节点</button>
+            )}
+            <button type="button" aria-label="关闭预览" onClick={() => dialog.current?.close()}><X size={16} /></button>
+          </div>
+        </dialog>
+      )}
     </details>
   );
 }

@@ -188,10 +188,20 @@ export type AgentChatMessage = {
   toolLogs?: AgentToolLog[];
 };
 
+export type AgentToolMedia = {
+  kind: 'image' | 'crop' | 'video_frame' | 'contact_sheet';
+  nodeId?: string;
+  url: string;
+  label?: string;
+  timestampSec?: number;
+  crop?: [number, number, number, number];
+};
+
 export type AgentToolLog = {
   id: string;
   name: string;
   label: string;
+  media?: AgentToolMedia[];
   state: 'running' | 'queued' | 'done' | 'failed' | 'dismissed';
 };
 

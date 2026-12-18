@@ -12,6 +12,7 @@ import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/asse
 import type { CanvasNodeLike } from '../core/declaredNodes.js';
 import { IMMUTABLE_NODE_MEDIA_FIELDS, UPDATE_PARAM_KEYS, type AgentPlaybook } from '../tools/skillRegistry.js';
 import type { LiveToolCall, LiveToolOutcome } from './liveReactEngine.js';
+import type { AgentToolMedia } from '../types.js';
 import { executeInspectionTool, validateSaveAssetNode } from './mediaInspector.js';
 import {
   upsertAgentMemory,
@@ -941,17 +942,22 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
 }
 
 async function inspectionFallback(ctx: LiveToolContext, args: Record<string, unknown>, call: LiveToolCall): Promise<LiveToolOutcome> {
-  const beforeVision = ctx.visionInputs.length;
+  const media: AgentToolMedia[] = [];
+  const inputs: string[] = [];
   const content = await executeInspectionTool(
     call as unknown as { function: { name: string; arguments: string } },
     ctx.readCanvasNodes() as unknown as Array<Record<string, unknown>>,
-    ctx.visionInputs,
+    inputs,
     ctx.visionRoot,
     ctx.memoryItems,
-    { root: process.cwd(), taskSummary: ctx.taskSummary },
+    { root: process.cwd(), taskSummary: ctx.taskSummary, media },
   );
+  // 并发读取各自收集，完成后同步合并，避免从共享数组反推单次调用的素材。
+  const beforeVision = ctx.visionInputs.length;
+  for (const url of inputs) if (!ctx.visionInputs.includes(url)) ctx.visionInputs.push(url);
   return {
     content,
+    ...(media.length ? { media } : {}),
     visionAdded: ctx.visionInputs.length > beforeVision,
     visionStartIndex: beforeVision,
     highDetail: call.function.name === 'view_image' && String(args.detail || '') === 'high',
