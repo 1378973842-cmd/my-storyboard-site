@@ -81,13 +81,12 @@ function extractFallbackOutput(data: Record<string, unknown>): {
     if (item?.type === 'function_call') {
       const callId = String(item.call_id || item.id || `call-${toolCalls.length}`);
       const name = String(item.name || '').trim();
-      if (!name) continue;
       toolCalls.push({
         id: callId,
         name,
         arguments: typeof item.arguments === 'string'
           ? item.arguments
-          : JSON.stringify(item.arguments || {}),
+          : JSON.stringify(item.arguments ?? null),
       });
       continue;
     }
@@ -167,6 +166,7 @@ export async function readResponsesSseBody(
   let streamedText = false;
   let streamedThinking = false;
   let finishReason: LlmFinishReason | '' = '';
+  let receivedDone = false;
   let completedResponse: Record<string, unknown> | undefined;
   let usage: LlmUsageSnapshot | undefined;
   let streamError: string | null = null;
@@ -231,7 +231,11 @@ export async function readResponsesSseBody(
     }
     if (!trimmed.startsWith('data:')) return;
     const payload = trimmed.slice(5).trim();
-    if (!payload || payload === '[DONE]') return;
+    if (!payload) return;
+    if (payload === '[DONE]') {
+      receivedDone = true;
+      return;
+    }
 
     let chunk: Record<string, unknown>;
     try {
@@ -438,15 +442,14 @@ export async function readResponsesSseBody(
         name: call.name || '',
         arguments: call.arguments,
       },
-    }))
-    .filter((call) => Boolean(call.function.name));
+    }));
 
   const message: Record<string, unknown> = { role: 'assistant', content };
   if (reasoning) message.reasoning_content = reasoning;
   if (orderedCalls.length) message.tool_calls = orderedCalls;
 
   const resolvedFinishReason: LlmFinishReason =
-    finishReason || (orderedCalls.length ? 'tool_calls' : 'stop');
+    finishReason || (!completedResponse && !receivedDone ? 'interrupted' : orderedCalls.length ? 'tool_calls' : 'stop');
   const data: Record<string, unknown> = {
     choices: [{ message, finish_reason: resolvedFinishReason }],
     ...(usage ? { usage } : {}),

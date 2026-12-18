@@ -311,9 +311,12 @@ export async function batchApplyChanges(
   // 明确批准的卡片已校验范围，不能在第 12 个节点后静默截断。其他入口保留原预算。
   const runnable = onBatchSubmitted ? ordered : ordered.slice(0, 12);
   const overflow = ordered.slice(runnable.length);
+  const budgetById = new Map(runnable.length
+    ? getCanvasSnapshot().nodes.map((node) => [node.id, node] as const)
+    : []);
   const budgetNodes = runnable.map((action) => {
     const nodeId = resolveExecutionId(action.nodeId);
-    return getCanvasSnapshot().nodes.find((node) => node.id === nodeId) || { id: nodeId, type: action.nodeId };
+    return budgetById.get(nodeId) || { id: nodeId, type: action.nodeId };
   });
   const deadline = Date.now() + canvasAgentBatchTimeoutMs(budgetNodes);
   let skippedCount = 0;
@@ -337,12 +340,9 @@ export async function batchApplyChanges(
         return false;
       }
       try {
-        assertAgentCanExecute(getCanvasSnapshot(), nodeId);
-        rejectActionContent(
-          { type: 'execute_node_skill', nodeId },
-          getCanvasSnapshot(),
-          nodeId,
-        );
+        const current = getCanvasSnapshot();
+        assertAgentCanExecute(current, nodeId);
+        rejectActionContent({ type: 'execute_node_skill', nodeId }, current, nodeId);
         await executeAndSettle(nodeId, submitted);
         // 成功出图/出片后清掉旧失败标记，避免延迟产物仍被判废。
         withCanvasAgentNode(nodeId, (node) => {

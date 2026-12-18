@@ -369,11 +369,14 @@ export async function postAnthropicMessages(
   let outputTokens = 0;
   let cacheCreation = 0;
   let cacheRead = 0;
-  let finishReason = 'stop';
+  let finishReason: string | undefined;
   let sentDone = false;
   const emitDone = (controller: ReadableStreamDefaultController<Uint8Array>, encoder: TextEncoder) => {
     if (sentDone) return;
     sentDone = true;
+    controller.enqueue(encoder.encode(sseLine({
+      choices: [{ delta: {}, finish_reason: finishReason || 'stop' }],
+    })));
     controller.enqueue(encoder.encode('data: [DONE]\n\n'));
   };
   const toolBlocks = new Map<number, number>();
@@ -383,19 +386,18 @@ export async function postAnthropicMessages(
       const encoder = new TextEncoder();
       while (true) {
         const { done, value } = await upstream.read();
-        if (done) {
-          emitDone(controller, encoder);
-          controller.close();
-          return;
-        }
-        buffer += decoder.decode(value, { stream: true });
+        buffer += decoder.decode(value, { stream: !done });
         const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() || '';
+        buffer = done ? '' : lines.pop() || '';
         for (const line of lines) {
           const trimmed = line.trim();
           if (!trimmed.startsWith('data:')) continue;
           const payloadText = trimmed.slice(5).trim();
-          if (!payloadText || payloadText === '[DONE]') continue;
+          if (!payloadText) continue;
+          if (payloadText === '[DONE]') {
+            emitDone(controller, encoder);
+            continue;
+          }
           let event: AnyRecord;
           try { event = JSON.parse(payloadText) as AnyRecord; } catch { continue; }
           const type = String(event.type || '');
@@ -459,11 +461,11 @@ export async function postAnthropicMessages(
             }
           } else if (type === 'message_delta') {
             const delta = asRecord(event.delta);
-            finishReason = mapStopReason(delta.stop_reason);
+            if (delta.stop_reason) finishReason = mapStopReason(delta.stop_reason);
             const usage = asRecord(event.usage);
             outputTokens = Number(usage.output_tokens) || outputTokens;
             controller.enqueue(encoder.encode(sseLine({
-              choices: [{ delta: {}, finish_reason: finishReason }],
+              choices: [{ delta: {}, finish_reason: null }],
               usage: {
                 prompt_tokens: inputTokens,
                 completion_tokens: outputTokens,
@@ -475,6 +477,14 @@ export async function postAnthropicMessages(
           } else if (type === 'message_stop') {
             emitDone(controller, encoder);
           }
+        }
+        if (done) {
+          // 只有 message_stop 或显式 [DONE] 才确认整条消息完成。
+          if (!sentDone) controller.enqueue(encoder.encode(sseLine({
+            choices: [{ delta: {}, finish_reason: 'interrupted' }],
+          })));
+          controller.close();
+          return;
         }
       }
     },

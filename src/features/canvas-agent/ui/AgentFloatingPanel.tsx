@@ -63,7 +63,7 @@ import {
 } from '../core/proposalPersistence';
 import { serializeCanvasContext } from '../core/contextSerializer';
 import { remainingRunNodes, runNodeIdsOf } from '../core/jobPlan';
-import { streamCanvasAgent, cancelAgentTurn } from '../core/agentService';
+import { buildChronologicalHistory, streamCanvasAgent, cancelAgentTurn } from '../core/agentService';
 import {
   ackAgentJob,
   deleteAgentConversation,
@@ -159,6 +159,7 @@ function appliedStageOutcome(playbookId: string, current: ActionProposal) {
 }
 type AgentMode = 'confirm' | 'auto';
 type ChatTurn = AgentChatMessage & {
+  historySeq: number;
   elapsedMs?: number;
   contextRatio?: number;
   reaction?: 'up' | 'down';
@@ -929,6 +930,7 @@ export function AgentFloatingPanel({
   const runScopeRef = useRef<Map<string, RunScope>>(new Map());
   const lastIdMapRef = useRef<Record<string, string>>({});
   const askHistoryRef = useRef<ChatTurn[]>([]);
+  const historySeqRef = useRef(0);
   const askedRef = useRef(new Set<string>());
   /** 已在画布手动跑完而自动关闭的审批卡，避免 2s 轮询重复结算。 */
   const manualRunSettledRef = useRef(new Set<string>());
@@ -1458,7 +1460,8 @@ export function AgentFloatingPanel({
     const restoredHistory: ChatTurn[] = [];
     const expiredProposalIds = new Set<string>();
     let askMessageId = '';
-    data.messages.forEach((message) => {
+    historySeqRef.current = data.messages.length;
+    data.messages.forEach((message, historySeq) => {
       if (message.role === 'assistant' && message.metadata?.asks?.length) askMessageId = message.id;
       const batch = parseAskAnswers(message.metadata?.askAnswers);
       const answer = batch.length ? null : parseAskAnswer(message.metadata?.askAnswer);
@@ -1472,6 +1475,7 @@ export function AgentFloatingPanel({
         role: 'user',
         content: '',
         createdAt: message.created_at,
+        historySeq,
         ...(batch.length ? { askAnswers: batch } : { askAnswer: answer || undefined }),
       });
     });
@@ -1503,7 +1507,7 @@ export function AgentFloatingPanel({
     askedRef.current = new Set(Object.keys(restoredAnswers));
     setAskAnswers(restoredAnswers);
     setMessages(
-      data.messages.flatMap((message) => {
+      data.messages.flatMap((message, historySeq) => {
         if (message.role === 'user' && !message.content.trim()) return [];
         const storedPlaybookId = typeof message.metadata?.playbookId === 'string'
           ? message.metadata.playbookId.trim()
@@ -1522,6 +1526,7 @@ export function AgentFloatingPanel({
           role: message.role,
           content: message.content,
           createdAt: message.created_at,
+          historySeq,
           elapsedMs: Number(message.metadata?.elapsedMs) || undefined,
           thinking: typeof message.metadata?.thinking === 'string' ? message.metadata.thinking : undefined,
           toolLogs: Array.isArray(message.metadata?.toolLogs) ? message.metadata.toolLogs : undefined,
@@ -2220,6 +2225,7 @@ export function AgentFloatingPanel({
         role: 'user',
         content: text,
         createdAt: Date.now(),
+        historySeq: historySeqRef.current++,
         contextRatio,
         ...(sentPlaybookId ? {
           skillLabel: agentPlaybooks.find((item) => item.id === sentPlaybookId)?.title
@@ -2232,6 +2238,7 @@ export function AgentFloatingPanel({
         role: 'assistant',
         content: '',
         createdAt: Date.now(),
+        historySeq: historySeqRef.current++,
       };
       if (title === '探索创作方向' && text) {
         const cleanTitle = text
@@ -2259,20 +2266,16 @@ export function AgentFloatingPanel({
       abortRef.current = controller;
       // 执行反馈只在同一会话内、刷新前有效。重开会话时 proposal 变为 expired 且 error 被删，失败信息不可恢复。这是已知边界，不是遗漏。
       const feedback = pendingExecutionFeedback(proposals);
-      const requestMessages = [
-        ...(feedback
-          ? [
-              ...history,
-              {
-                id: uid('feedback'),
-                role: 'user' as const,
-                content: feedback.content,
-                createdAt: Date.now(),
-              },
-            ]
-          : history),
-        ...askHistoryRef.current,
-      ];
+      const requestMessages = buildChronologicalHistory(
+        feedback ? [...history, {
+          id: uid('feedback'),
+          role: 'user' as const,
+          content: feedback.content,
+          createdAt: Date.now(),
+          historySeq: historySeqRef.current++,
+        }] : history,
+        askHistoryRef.current,
+      );
       pendingFeedbackIdRef.current = feedback ? feedback.id : '';
       const pendingCancelMarker = pendingCancelMarkerRef.current;
       pendingCancelMarkerRef.current = false;
@@ -2619,6 +2622,7 @@ export function AgentFloatingPanel({
       role: 'user',
       content: '',
       createdAt: Date.now(),
+      historySeq: historySeqRef.current++,
       askAnswer: effectiveAnswer,
     };
     const prior = askHistoryRef.current;
@@ -2628,6 +2632,7 @@ export function AgentFloatingPanel({
       role: 'assistant',
       content: '',
       createdAt: Date.now(),
+      historySeq: historySeqRef.current++,
     };
     setMessages((items) => [...items, assistantMessage]);
     setStreaming(true);
@@ -2685,7 +2690,7 @@ export function AgentFloatingPanel({
         model: agentModel,
         askAnswer: effectiveAnswer,
         watchingNodeIds,
-        messages: [...messages, ...prior],
+        messages: buildChronologicalHistory(messages, prior),
         snapshot: latestSnapshot,
         conversationId: conversationId || undefined,
         playbookId: sessionPlaybookRef.current || playbookId || undefined,
@@ -2759,6 +2764,7 @@ export function AgentFloatingPanel({
       role: 'user',
       content: '',
       createdAt: Date.now(),
+      historySeq: historySeqRef.current++,
       askAnswers: answers,
     };
     const prior = askHistoryRef.current;
@@ -2768,6 +2774,7 @@ export function AgentFloatingPanel({
       role: 'assistant',
       content: '',
       createdAt: Date.now(),
+      historySeq: historySeqRef.current++,
     };
     setMessages((items) => [...items, assistantMessage]);
     setStreaming(true);
@@ -2781,7 +2788,7 @@ export function AgentFloatingPanel({
       message: '',
       model: agentModel,
       askAnswers: answers,
-      messages: [...messages, ...prior],
+      messages: buildChronologicalHistory(messages, prior),
       snapshot,
       conversationId: conversationId || undefined,
       playbookId: sessionPlaybookRef.current || playbookId || undefined,

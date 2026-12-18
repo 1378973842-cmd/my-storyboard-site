@@ -216,11 +216,29 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
 
   for (let round = 0; round < maxRounds; round += 1) {
     deps.stripTransientVision?.();
+    const choice = (first.choices as Array<{
+      finish_reason?: string;
+      message?: { tool_calls?: unknown[] };
+    }> | undefined)?.[0];
+    const finishReason = choice?.finish_reason;
     const calls = deps.parseToolCalls(first);
+    // 在拆分停机、并发和写入工具前检查整批，不能先落板再发现后面的连线残缺。
+    if (finishReason === 'interrupted' || finishReason === 'incomplete'
+      || (finishReason === 'length' && calls.length)) {
+      throw new Error('模型输出中断或被截断，本批工具未执行，请重试。');
+    }
+    const rawCalls = choice?.message?.tool_calls;
+    if ((rawCalls && rawCalls.length !== calls.length) || calls.some((call) => {
+      try {
+        const args = JSON.parse(call.function.arguments);
+        return !call.function.name.trim() || !args || typeof args !== 'object' || Array.isArray(args);
+      } catch {
+        return true;
+      }
+    })) {
+      throw new Error('模型工具调用参数不完整，本批工具未执行，请重试。');
+    }
     if (!calls.length) {
-      const finishReason = String((first as {
-        choices?: Array<{ finish_reason?: unknown }>;
-      }).choices?.[0]?.finish_reason || '');
       if (finishReason === 'length' && !truncatedRetried) {
         truncatedRetried = true;
         const workflowActive = typeof deps.isProductionWorkflow === 'function'

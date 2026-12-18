@@ -29,6 +29,14 @@ export type AgentStreamRequest = {
   onEvent: (event: CanvasAgentStreamEvent) => void;
 };
 
+// 同毫秒按产生顺序合并，重开时 historySeq 对应数据库返回的行序。
+export function buildChronologicalHistory<T extends AgentChatMessage & { historySeq: number }>(
+  messages: readonly T[],
+  askHistory: readonly T[],
+): T[] {
+  return [...messages, ...askHistory].sort((a, b) => a.createdAt - b.createdAt || a.historySeq - b.historySeq);
+}
+
 function parseEvent(raw: string): CanvasAgentStreamEvent | null {
   try {
     return JSON.parse(raw) as CanvasAgentStreamEvent;

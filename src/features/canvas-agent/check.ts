@@ -29,6 +29,7 @@ import { initAssetLibraryStore } from '../../services/assetLibraryStore';
 import { formatNineGridRefLooksForPhaseA } from '../../services/canvasNineGridBridge';
 import { checkCanvasContentFidelity } from '../../services/canvasContentFidelity';
 import { sortBatchExecutions } from './core/executionOrder';
+import { buildChronologicalHistory } from './core/agentService';
 import { approveRunCard, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
 import { actionsReleasedForApproval, runScopeDigest, runScopeMatches } from './core/runApproval';
@@ -40,7 +41,7 @@ import { completeTaskStep, ensureTask, listTaskArtifacts, readRefsArtifactStats,
 import { validateLibraryAssetId, validateLibraryAssetSource } from './core/assetImport';
 import { buildAutoWakeSuffix, evaluateAutoWake } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
-import { countAnthropicCacheBreakpoints, toAnthropicRequest } from '../../services/anthropicMessagesAdapter';
+import { countAnthropicCacheBreakpoints, postAnthropicMessages, toAnthropicRequest } from '../../services/anthropicMessagesAdapter';
 import { calculateMediaCost, isIntegratedMediaModel } from './core/mediaPricing';
 import { coerceReferenceImageModel } from './core/referencePrompt';
 import {
@@ -75,6 +76,7 @@ import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_H
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
+import { parseToolCalls } from './server/llmClient';
 import {
   CHANNEL_RULES,
   SYSTEM_PROMPT,
@@ -1182,6 +1184,36 @@ const reopenedApplyFailed = proposalOnReopen({
 assert.equal(reopenedApplyFailed.status, 'failed');
 assert.equal(reopenedApplyFailed.error, 'tempId "shot" 重复，第 1 个和第 2 个节点都用了它');
 assert.equal(reopenedApplyFailed.partialSkipped, null);
+
+{
+  const db = new Database(':memory:');
+  initCanvasAgentConversationSchema(db);
+  const { id } = createCanvasAgentConversation(db, 'user', 'long-chat');
+  const insert = db.prepare(`INSERT INTO canvas_agent_messages
+    (id, conversation_id, user_id, role, content, metadata_json, created_at)
+    VALUES (?, ?, 'user', 'assistant', ?, '{}', ?)`);
+  // 第 5、6 条同毫秒，截断边界也必须按 rowid 取最新。
+  for (let i = 1; i <= 505; i++) insert.run(String(i), id, String(i), Math.floor(i / 10));
+  const rows = listCanvasAgentMessages(db, 'user', id);
+  assert.deepEqual(rows.map((row) => Number(row.content)), Array.from({ length: 500 }, (_, i) => i + 6));
+  assert.deepEqual(Object.keys(rows[0]).sort(), ['content', 'created_at', 'id', 'metadata', 'role']);
+  db.close();
+  console.log('[Wave 1] SQLite 505 → 6–505 升序通过');
+}
+{
+  const card = { id: 'card', role: 'user' as const, content: '', createdAt: 10, historySeq: 0,
+    askAnswer: { cardId: 'ratio', mode: 'single' as const, selected: ['竖屏'] } };
+  const auto = { id: 'auto', role: 'user' as const, content: '[[自动]] 已完成', createdAt: 10, historySeq: 1 };
+  const edit = { id: 'edit', role: 'user' as const, content: '改为横屏', createdAt: 20, historySeq: 2 };
+  const history = buildChronologicalHistory([auto, edit], [card]);
+  assert.deepEqual(history, [card, auto, edit]);
+  const mapped = history.map((turn) => turn.id === card.id
+    ? { role: 'user' as const, content: formatAskAnswerForLlm(card.askAnswer) } : turn);
+  assert.equal(computeHistoryHash(mapped), computeHistoryHash([
+    { role: 'user', content: formatAskAnswerForLlm(card.askAnswer) }, auto, edit,
+  ]));
+  console.log('[Wave 1] 竖屏答卡 → 同毫秒自动事件 → 横屏修正顺序通过');
+}
 
 const outcomeDb = new Database(':memory:');
 initCanvasAgentConversationSchema(outcomeDb);
@@ -4711,6 +4743,45 @@ assert.throws(
   /未知键：params/,
 );
 const facadeSource = readFileSync(new URL('./core/canvasFacade.ts', import.meta.url), 'utf8');
+{
+  // 编译真实 facade，仅替换浏览器画布引擎。预算后改变状态，确保执行前仍会读新快照。
+  const nodes = Array.from({ length: 20 }, (_, i) => ({
+    id: 'batch-' + i, type: 'generator', x: 0, y: 0, prompt: '画面', runStatus: '',
+  }));
+  const ids = nodes.map((node) => node.id);
+  const executed: string[] = [];
+  let reads = 0;
+  const engine = {
+    CANVAS_GENERATOR_TYPES: GENERATOR_TYPES,
+    getCanvasAgentSnapshot: () => {
+      reads++;
+      return structuredClone({ ...snapshot, nodes, connections: [], selectedNodeIds: [] });
+    },
+    canvasAgentBatchTimeoutMs: (budget: CanvasNodeSnapshot[]) => {
+      assert.deepEqual(budget.map((node) => node.id), ids);
+      nodes[0].runStatus = 'running';
+      nodes[1].prompt = '';
+      return 60_000;
+    },
+    executeCanvasAgentNodeSkill: async (id: string) => { executed.push(id); },
+    withCanvasAgentNode() {}, flushCanvasAgentSave() {}, takeCanvasAgentOutputHost() {},
+  };
+  const mod = { exports: {} as typeof import('./core/canvasFacade') };
+  const load = createRequire(new URL('./core/canvasFacade.ts', import.meta.url));
+  const compiled = esbuildTransformSync(facadeSource, { loader: 'ts', format: 'cjs' }).code;
+  new Function('module', 'exports', 'require', compiled)(mod, mod.exports,
+    (name: string) => name.endsWith('/canvasEngine.js') ? engine : load(name));
+  const failures: string[] = [];
+  await mod.exports.batchApplyChanges(ids.map((nodeId) => ({ type: 'execute_node_skill', nodeId })),
+    undefined, undefined, undefined, undefined,
+    (step) => { if (step.status === 'failed') failures.push(step.message || ''); },
+    (accepted) => assert.deepEqual(accepted, ids.slice(2)));
+  assert.equal(reads - 2, 21); // 排除批次开始与落板后的两次固定读取
+  assert.deepEqual(executed, ids.slice(2));
+  assert.match(failures[0], /正在运行/);
+  assert.match(failures[1], /没有内容/);
+  console.log('[Wave 1] 20 节点预算与校验共 21 次快照，18 通过、2 拒绝');
+}
 const batchSource = facadeSource.slice(facadeSource.indexOf('export async function batchApplyChanges'));
 const promptSource = [
   './server/registerCanvasAgentRoutes.ts',
@@ -7221,6 +7292,52 @@ try {
       controller.close();
     },
   }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+
+  {
+    const reason = (data: Record<string, unknown>) => (data.choices as Array<{ finish_reason: string }>)[0].finish_reason;
+    const writes: string[] = [];
+    const checkBlocked = async (first: Record<string, unknown>, expected: string) => {
+      assert.equal(reason(first), expected);
+      await assert.rejects(runLiveReactEngine({
+        first, messages: [], parseToolCalls, visibleText: () => '', captureThinking() {},
+        callTurnModel: async () => assert.fail('残缺工具批次不能继续调用模型'),
+        executeTool: async (call) => { writes.push(call.function.name); return { content: '{}' }; },
+        hadToolExecution: () => false, closingPrompt: '', signal: new AbortController().signal,
+      }), /本批工具未执行/);
+      assert.deepEqual(writes, []);
+    };
+    const batch = (args: string, finish?: string) => makeSseStream([
+      'data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [
+        { index: 0, function: { name: 'create_canvas_nodes', arguments: '{"nodes":[{"nodeType":"prompt"}]}' } },
+        { index: 1, function: { name: 'connect_workflow_edges', arguments: args } },
+      ] }, finish_reason: finish }] }),
+    ]);
+    for (const finish of [undefined, 'length', 'tool_calls']) {
+      await checkBlocked((await readLlmResponseBody(batch('{"edges":[', finish))).data, finish || 'interrupted');
+    }
+    for (const finish of [undefined, 'length']) {
+      await checkBlocked((await readLlmResponseBody(batch('{}', finish))).data, finish || 'interrupted');
+    }
+    assert.equal(reason((await readLlmResponseBody(makeSseStream(['data: [DONE]']))).data), 'stop');
+    await checkBlocked((await readResponsesSseBody(makeSseStream([
+      'data: {"type":"response.output_item.added","item":{"type":"function_call","name":"create_canvas_nodes","arguments":"{}"}}',
+    ]))).data, 'interrupted');
+    const originalFetch = globalThis.fetch;
+    try {
+      const anthropic = async (stop: boolean) => {
+        globalThis.fetch = async () => makeSseStream([
+          'data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}\n',
+          ...(stop ? ['data: {"type":"message_stop"}'] : []),
+        ]);
+        return readLlmResponseBody(await postAnthropicMessages('https://mock.invalid', '', { messages: [] }));
+      };
+      await checkBlocked((await anthropic(false)).data, 'interrupted');
+      assert.equal(reason((await anthropic(true)).data), 'length');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    console.log('[Wave 1] SSE 静默 EOF、length 和残缺 JSON 均零派发，终帧通过');
+  }
 
   // 5.1 流式思考 + 正文 + usage + 终帧兜底不重复叠加
   const streamedThinking: string[] = [];

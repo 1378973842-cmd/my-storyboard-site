@@ -674,9 +674,12 @@ export function listCanvasAgentMessages(
   if (!getOwnedCanvasAgentConversation(db, userId, conversationId)) return [];
   const rows = db.prepare(
     `SELECT id, role, content, metadata_json, created_at
-     FROM canvas_agent_messages
-     WHERE conversation_id = ? AND user_id = ?
-     ORDER BY created_at ASC, rowid ASC LIMIT 500`
+     FROM (
+       SELECT id, role, content, metadata_json, created_at, rowid AS seq
+       FROM canvas_agent_messages
+       WHERE conversation_id = ? AND user_id = ?
+       ORDER BY created_at DESC, rowid DESC LIMIT 500
+     ) ORDER BY created_at ASC, seq ASC`
   ).all(conversationId, userId) as Array<{
     id: string;
     role: "user" | "assistant";

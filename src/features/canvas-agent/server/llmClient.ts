@@ -35,17 +35,23 @@ export async function readLlmResponseBody(
   let content = '';
   let reasoning = '';
   let finishReason: unknown = '';
+  let receivedDone = false;
   let usage: unknown;
   const toolCalls = new Map<number, { id?: string; type?: string; function: { name?: string; arguments: string } }>();
   const processLine = (line: string) => {
     const trimmed = line.trim();
     if (!trimmed.startsWith('data:')) return;
     const payload = trimmed.slice(5).trim();
-    if (!payload || payload === '[DONE]') return;
+    if (!payload) return;
+    if (payload === '[DONE]') {
+      receivedDone = true;
+      return;
+    }
     let chunk: Record<string, unknown>;
     try { chunk = JSON.parse(payload) as Record<string, unknown>; } catch { return; }
     if (chunk.usage) usage = chunk.usage;
     const nativeType = String(chunk.type || '');
+    if (nativeType === 'message_stop') receivedDone = true;
     if (nativeType === 'content_block_delta') {
       const nativeDelta = (chunk.delta || {}) as Record<string, unknown>;
       if (nativeDelta.type === 'text_delta' && typeof nativeDelta.text === 'string') {
@@ -121,7 +127,7 @@ export async function readLlmResponseBody(
     function: call.function,
   }));
   const data = {
-    choices: [{ message, finish_reason: finishReason || 'stop' }],
+    choices: [{ message, finish_reason: finishReason || (receivedDone ? 'stop' : 'interrupted') }],
     ...(usage ? { usage } : {}),
   };
   return { raw: JSON.stringify(data), data };
@@ -145,7 +151,7 @@ export function parseToolCalls(data: Record<string, unknown>): ToolCall[] {  con
           arguments:
             typeof item.function?.arguments === 'string'
               ? item.function.arguments
-              : JSON.stringify(item.function?.arguments || {}),
+              : JSON.stringify(item.function?.arguments ?? null),
         },
       };
     })
@@ -337,13 +343,12 @@ export function normalizeResponsesToolResponse(data: Record<string, unknown>): R
     if (item?.type === 'function_call') {
       const callId = String(item.call_id || item.id || `call-${toolCalls.length}`);
       const name = String(item.name || '').trim();
-      if (!name) continue;
       toolCalls.push({
         id: callId,
         type: 'function',
         function: {
           name,
-          arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments || {}),
+          arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? null),
         },
       });
       continue;
@@ -376,7 +381,7 @@ export function normalizeResponsesToolResponse(data: Record<string, unknown>): R
   const rawUsage = data.usage && typeof data.usage === 'object' ? data.usage as Record<string, unknown> : undefined;
   const usage = normalizeResponsesUsage(rawUsage);
   return {
-    choices: [{ message, finish_reason: toolCalls.length ? 'tool_calls' : 'stop' }],
+    choices: [{ message, finish_reason: data.status === 'incomplete' ? 'incomplete' : toolCalls.length ? 'tool_calls' : 'stop' }],
     ...(usage ? { usage } : {}),
   };
 }
