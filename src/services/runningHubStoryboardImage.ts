@@ -456,7 +456,6 @@ export async function submitAndPollRunningHub(
   logTag: string,
   hooks?: { onUpstreamTaskId?: (taskId: string) => void; onSuccessPayload?: (payload: unknown) => void }
 ): Promise<string> {
-  const pollMs = Number(process.env.STORYBOARD_IMAGE_POLL_MS || 2000);
   const deadline = Date.now() + Number(process.env.STORYBOARD_IMAGE_TIMEOUT_MS || 1800000);
 
   console.log(`[${logTag}] submit`, {
@@ -480,16 +479,27 @@ export async function submitAndPollRunningHub(
     throw new Error(`RunningHub 提交失败 (${submitRes.status})：${msg}`);
   }
 
+  const taskId = extractTaskId(submitRaw);
+  if (taskId) hooks?.onUpstreamTaskId?.(taskId);
   const immediate = extractResultUrl(submitRaw);
   if (immediate) {
     hooks?.onSuccessPayload?.(submitRaw);
     return immediate;
   }
 
-  const taskId = extractTaskId(submitRaw);
   if (!taskId) throw new Error(`RunningHub 未返回 taskId：${JSON.stringify(submitRaw).slice(0, 500)}`);
+  return pollRunningHubTask(env, taskId, logTag, hooks?.onSuccessPayload, deadline);
+}
 
-  hooks?.onUpstreamTaskId?.(taskId);
+/** 恢复入口只持有查询参数，不能提交生成请求。 */
+export async function pollRunningHubTask(
+  env: StoryboardImageEnv,
+  taskId: string,
+  logTag: string,
+  onSuccessPayload?: (payload: unknown) => void,
+  deadline = Date.now() + Number(process.env.STORYBOARD_IMAGE_TIMEOUT_MS || 1800000),
+): Promise<string> {
+  const pollMs = Number(process.env.STORYBOARD_IMAGE_POLL_MS || 2000);
   console.log(`[${logTag}] taskId=${taskId}, polling…`);
 
   let lastPayload: unknown = null;
@@ -518,7 +528,7 @@ export async function submitAndPollRunningHub(
     if (isTerminalSuccess(status)) {
       const url = extractResultUrl(qRaw);
       if (!url) throw new Error(`RunningHub 任务成功但未解析到 results[0].url：${JSON.stringify(qRaw).slice(0, 500)}`);
-      hooks?.onSuccessPayload?.(qRaw);
+      onSuccessPayload?.(qRaw);
       console.log(`[${logTag}] taskId=${taskId} success`);
       return url;
     }

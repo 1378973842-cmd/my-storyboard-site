@@ -38,7 +38,7 @@ import { createCanvasAgentConversation, deleteCanvasAgentConversation, getOwnedC
 import { queryBillingSummary } from './llmUsageStore.js';
 
 import { listRecentTraces, listTurnTraces, type AgentTraceRow } from './agentTraceStore.js';
-import { appendAgentJobObservation, cancelActiveJobsForConversation, createAgentJob, getAgentJob, listAgentJobs, setAgentJobWatchingNodeIds, setAgentJobSteps, touchAgentJob, transitionAgentJob, isStaleAgentJob } from './agentJobStore.js';
+import { appendAgentJobObservation, cancelActiveJobsForConversation, createAgentJob, getAgentJob, latestWatchingJob, listAgentJobs, setAgentJobWatchingNodeIds, setAgentJobSteps, touchAgentJob, transitionAgentJob, isStaleAgentJob } from './agentJobStore.js';
 import { summarizeAgentTurns } from './agentTurnStore.js';
 import { deleteAgentMemory, listAgentMemory, upsertAgentMemory } from './agentMemoryStore.js';
 
@@ -625,15 +625,15 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
         const conversation = getOwnedCanvasAgentConversation(db, userId, req.params.id);
         if (!conversation) return res.status(404).json({ error: 'Agent 会话不存在' });
         const hasActiveWorkflow = conversationHasActiveWorkflow(userId, conversation.id);
-        const job = listAgentJobs(db, userId, { conversationId: conversation.id, limit: 20 })
-          .find((item) => item.watching_node_ids.length > 0);
+        const job = latestWatchingJob(db, userId, conversation.id);
         if (!job) return res.json({ needsWakeup: false, hasActiveWorkflow });
         const reviewed = db.prepare(
-          `SELECT 1 AS ok FROM canvas_agent_turns
-           WHERE user_id = ? AND conversation_id = ? AND started_at > ?
+          `SELECT 1 AS ok FROM canvas_agent_turns t JOIN canvas_agent_jobs j ON j.id = t.job_id
+           WHERE t.user_id = ? AND t.conversation_id = ? AND t.started_at >= ? AND t.status = 'ok'
+             AND json_extract(j.request_json, '$.reviewOf') = ?
            LIMIT 1`,
-        ).get(userId, conversation.id, job.watching_started_at || job.updated_at) as { ok?: number } | undefined;
-        if (reviewed?.ok) return res.json({ needsWakeup: false, hasActiveWorkflow });
+        ).get(userId, conversation.id, job.watching_started_at || job.updated_at, job.id);
+        if (reviewed) return res.json({ needsWakeup: false, hasActiveWorkflow });
         let doc: { nodes?: unknown };
         try {
           doc = getCanvas(conversation.canvas_id, true, { userId });

@@ -1,4 +1,5 @@
 import { getCanvas, patchCanvas } from './infiniteCanvasStore.js';
+import type Database from 'better-sqlite3';
 
 export type CanvasTaskWritebackInput = {
   canvasId: string;
@@ -47,7 +48,7 @@ function mergeUniqueUrls(existing: unknown, incoming: string[]): string[] {
  * 图片/视频任务终态回写。只 patch 目标节点，不重建、不覆盖坐标或其它参数。
  * 目标节点被用户删除时静默跳过；调用方不会因此得到 500。
  */
-export function writeCanvasTaskResult(input: CanvasTaskWritebackInput): CanvasTaskWritebackResult {
+export function writeCanvasTaskResult(input: CanvasTaskWritebackInput, db?: InstanceType<typeof Database>): CanvasTaskWritebackResult {
   const canvasId = String(input.canvasId || '').trim();
   const nodeId = String(input.nodeId || '').trim();
   const userId = String(input.userId || '').trim();
@@ -67,31 +68,22 @@ export function writeCanvasTaskResult(input: CanvasTaskWritebackInput): CanvasTa
     return { mutated: false, updatedAt: 0 };
   }
 
+  // 以提交代次而非完成时间排序。同毫秒用首次入账的 rowid 决胜，重启不改变顺序。
+  const taskId = String(input.taskId || '').trim();
+  const startedAt = Number(input.taskStartedAt || 0);
+  const lastId = String(node.lastCompletedTaskId || '');
+  const lastAt = Number(node.lastCompletedTaskAt || 0);
+  const sameTime = taskId && lastId && lastAt === startedAt && taskId !== lastId;
+  const newerAtSameTime = sameTime && db?.prepare(
+    'SELECT 1 FROM canvas_tasks a JOIN canvas_tasks b ON a.rowid > b.rowid WHERE a.task_id = ? AND b.task_id = ?'
+  ).get(taskId, lastId);
+  if ((taskId && taskId === lastId) || (startedAt > 0 && startedAt < lastAt)
+    || (sameTime && !newerAtSameTime) || (taskId && lastId && !startedAt)) {
+    return { mutated: false, updatedAt: 0 };
+  }
+
   let patch: Record<string, unknown>;
   if (input.kind === 'failure') {
-    const hasCompletedArtifact = String(node.runStatus || '') === 'done' && (
-      Boolean(outputUrl(node))
-      || (Array.isArray(node.generatedOutputs) && node.generatedOutputs.length > 0)
-    );
-    const incomingStartedAt = Number(input.taskStartedAt || 0);
-    const lastCompletedTaskAt = Number(node.lastCompletedTaskAt || 0);
-    const lastCompletedTaskId = String(node.lastCompletedTaskId || '');
-    const incomingTaskId = String(input.taskId || '').trim();
-    const isStaleFailure = hasCompletedArtifact && (
-      (Number.isFinite(incomingStartedAt) && incomingStartedAt > 0 && lastCompletedTaskAt > incomingStartedAt)
-      || (Boolean(incomingTaskId) && Boolean(lastCompletedTaskId) && incomingTaskId !== lastCompletedTaskId && lastCompletedTaskAt >= incomingStartedAt)
-    );
-    if (isStaleFailure) {
-      console.warn('[canvas-task-writeback] stale failure ignored', {
-        canvasId,
-        nodeId,
-        taskId: incomingTaskId,
-        incomingStartedAt,
-        lastCompletedTaskId,
-        lastCompletedTaskAt,
-      });
-      return { mutated: false, updatedAt: 0 };
-    }
     const error = String(input.error || '生成失败').trim() || '生成失败';
     patch = {
       runStatus: 'failed',
@@ -145,7 +137,6 @@ export function writeCanvasTaskResult(input: CanvasTaskWritebackInput): CanvasTa
         ? Number(input.taskStartedAt)
         : Date.now(),
     );
-    const taskId = String(input.taskId || '').trim();
     const svgUrl = String(input.svgUrl || '').trim();
     patch = {
       url: firstUrl,

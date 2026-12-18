@@ -831,7 +831,7 @@ async function runCanvasImageTask(
       model: String(payload.model || ""),
       taskId: task.id,
       taskStartedAt: task.created_at,
-    });
+    }, deps.db);
     task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistImageTask(task, deps);
   } catch (e) {
@@ -846,7 +846,7 @@ async function runCanvasImageTask(
       error: task.error,
       taskId: task.id,
       taskStartedAt: task.created_at,
-    });
+    }, deps.db);
     task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistImageTask(task, deps);
   }

@@ -2198,12 +2198,14 @@ export function AgentFloatingPanel({
         sessionPlaybookRef.current = sentPlaybookId;
         hasActiveWorkflowRef.current = true;
       }
-      // 上一轮作业如果还挂着，这一条新消息就意味着它已经结束（作业账本不留悬空）。
-      // 但「继续下一步」是在同一份作业上推进，不能把它收掉。
+      // 普通追问不结算运行审批。答卡时按提案找到原作业。
       const previousJob = jobIdRef.current;
       if (previousJob && previousJob !== continueJobId) {
         jobIdRef.current = '';
-        void ackAgentJob(previousJob, 'finish', { result: { superseded: true } }).catch(() => {});
+        const pendingRun = proposalsRef.current.some((proposal) => proposal.status === 'pending'
+          && jobIdOfProposal(proposal) === previousJob
+          && proposal.actions.some((action) => action.type === 'execute_node_skill'));
+        if (!pendingRun) void ackAgentJob(previousJob, 'finish', { result: { superseded: true } }).catch(() => {});
       }
       setActiveJob(null);
       setJobNoticeHidden(false);
@@ -2329,6 +2331,7 @@ export function AgentFloatingPanel({
       conversationId,
       finishTurn,
       handleAgentEvent,
+      jobIdOfProposal,
       playbookId,
       preferredModel,
       proposals,
@@ -2391,7 +2394,7 @@ export function AgentFloatingPanel({
     const typeOf = (nodeId: string) => String(nodes.find((node) => node.id === nodeId)?.type || '');
     const parts = [
       ...decision.done.map((nodeId) => `已生成：${labelOf(nodeId)}（id=${nodeId}，type=${typeOf(nodeId)}）`),
-      ...decision.failed.map((nodeId) => `生成失败：${labelOf(nodeId)}`),
+      ...decision.failed.map((nodeId) => `生成失败：${labelOf(nodeId)}（id=${nodeId}，type=${typeOf(nodeId)}）`),
     ];
     if (!parts.length) return;
     // 让下一轮真的能看到生成结果：把这些节点加进本次会话引用，
@@ -2460,7 +2463,7 @@ export function AgentFloatingPanel({
       const typeOf = (nodeId: string) => String(nodes.find((node) => node.id === nodeId)?.type || '');
       const parts = [
         ...pending.completedIds.map((nodeId) => `已生成：${labelOf(nodeId)}（id=${nodeId}，type=${typeOf(nodeId)}）`),
-        ...pending.failedIds.map((nodeId) => `生成失败：${labelOf(nodeId)}`),
+        ...pending.failedIds.map((nodeId) => `生成失败：${labelOf(nodeId)}（id=${nodeId}，type=${typeOf(nodeId)}）`),
       ];
       if (pending.completedIds.length) {
         citedNodesRef.current = [...new Set([...citedNodesRef.current, ...pending.completedIds])];
@@ -2610,7 +2613,8 @@ export function AgentFloatingPanel({
       }
     }
     // 答卡会发一次新请求；上一轮的作业到这里就算结束，别留成永远「等用户」。
-    const previousJob = jobIdRef.current;
+    const previousJob = answer.mode === 'approve_run_node' && cardProposal
+      ? jobIdOfProposal(cardProposal) : jobIdRef.current;
     if (previousJob) {
       jobIdRef.current = '';
       void ackAgentJob(previousJob, 'finish', { result: { answered: true } }).catch(() => {});
@@ -2734,6 +2738,7 @@ export function AgentFloatingPanel({
     discardProposal,
     finishTurn,
     handleAgentEvent,
+    jobIdOfProposal,
     messages,
     playbookId,
     preferredModel,

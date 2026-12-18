@@ -613,12 +613,11 @@ export function registerInfiniteCanvasRoutes(
 
   registerCanvasLlmRoutes(app, projectRoot, gate);
   registerCanvasAgentRoutes(app, gate, deps?.db, (playbookId) => readPlaybookForAgent(projectRoot, playbookId), (playbookId) => readPlaybookKnowledge(projectRoot, playbookId), (playbookId, file) => readPlaybookSkillFile(projectRoot, playbookId, file));
-  registerCanvasVideoRoutes(app, {
+  const recoverInterruptedCanvasTasks = registerCanvasVideoRoutes(app, {
     projectRoot,
     requireGate: gate,
     db: deps?.db,
-    onPersisted: (localUrl, req, meta) => {
-      const userId = req.authUser?.id;
+    onPersisted: (localUrl, userId, meta) => {
       if (!userId || !deps?.db) return;
       recordFileOwnership(deps.db, localUrl, userId);
       recordCanvasGeneration(deps.db, {
@@ -926,4 +925,5 @@ export function registerInfiniteCanvasRoutes(
   };
   app.post("/api/generate", gate, aiStub);
   app.post("/api/upload", gate, aiStub);
+  return recoverInterruptedCanvasTasks;
 }

@@ -10,7 +10,8 @@ import {
   isSparkVideo20Model,
   runSparkVideo20Job,
 } from "./runningHubSparkVideo.js";
-import { HAILUO_H3_MODEL_ID, isHailuoH3Model, runHailuoH3VideoJob } from "./runningHubHailuoVideo.js";
+import { getRunningHubEnv, HAILUO_H3_MODEL_ID, isHailuoH3Model, runHailuoH3VideoJob } from "./runningHubHailuoVideo.js";
+import { pollRunningHubTask } from "./runningHubStoryboardImage.js";
 import {
   initCanvasTaskLedger,
   readCanvasTask,
@@ -59,7 +60,7 @@ type CanvasVideoBridgeDeps = {
   db?: InstanceType<typeof Database>;
   requireGate?: RequestHandler;
   /** 可选：登记文件归属 / 写入生成历史 */
-  onPersisted?: (localUrl: string, req: Request, meta?: CanvasVideoPersistMeta) => void;
+  onPersisted?: (localUrl: string, userId: string, meta?: CanvasVideoPersistMeta) => void;
 };
 
 type CanvasVideoResult = {
@@ -251,7 +252,7 @@ function validateVideoPayload(payload: CanvasVideoPayload): { prompt: string; mo
 }
 
 async function executeCanvasVideoJob(
-  req: Request,
+  userId: string,
   payload: CanvasVideoPayload,
   deps: CanvasVideoBridgeDeps,
   hooks?: { onUpstreamTaskId?: (taskId: string) => void }
@@ -265,7 +266,6 @@ async function executeCanvasVideoJob(
     ? payload.audios.map((v) => String(v || "").trim()).filter(Boolean)
     : [];
   const spark = isSparkVideo20Model(model);
-  const resolvedModel = spark ? SEEDANCE_2_MODEL_ID : HAILUO_H3_MODEL_ID;
   const logTag = spark ? "canvas-video/seedance-2.0" : "canvas-video/hailuo-h3";
   let upstreamCostUsd: number | undefined;
 
@@ -317,12 +317,20 @@ async function executeCanvasVideoJob(
         },
       });
 
+  return persistVideoResult(userId, payload, deps, upstreamUrl, upstreamCostUsd);
+}
+
+async function persistVideoResult(
+  userId: string, payload: CanvasVideoPayload, deps: CanvasVideoBridgeDeps,
+  upstreamUrl: string, upstreamCostUsd?: number,
+): Promise<CanvasVideoResult> {
+  const resolvedModel = isSparkVideo20Model(String(payload.model || "")) ? SEEDANCE_2_MODEL_ID : HAILUO_H3_MODEL_ID;
   const localUrl = await persistRemoteVideo(upstreamUrl, deps.projectRoot);
   try {
     if (deps.db && payload.canvas_id && isIntegratedMediaModel(resolvedModel, 'video')) {
       const duration = Number(payload.duration) > 0 ? Number(payload.duration) : 5;
       recordMediaUsage(deps.db, {
-        userId: String(req.authUser?.id || ''),
+        userId,
         canvasId: payload.canvas_id,
         nodeId: payload.node_id,
         kind: 'video',
@@ -330,22 +338,22 @@ async function executeCanvasVideoJob(
         resolution: payload.resolution,
         durationSec: duration,
         count: 1,
-        referenceImages: images.length,
+        referenceImages: collectUrls(payload.images).length,
         upstreamCostUsd,
       });
     }
   } catch (error) {
     console.warn('[billing] media video record failed:', error instanceof Error ? error.message : String(error));
   }
-  deps.onPersisted?.(localUrl, req, {
-    prompt,
+  deps.onPersisted?.(localUrl, userId, {
+    prompt: String(payload.prompt || "").trim(),
     model: resolvedModel,
     duration: payload.duration,
     aspect_ratio: payload.aspect_ratio,
     resolution: payload.resolution,
   });
 
-  console.log(`[${logTag}] done`, {
+  console.log(`[canvas-video/${resolvedModel}] done`, {
     localUrl,
     upstream: String(upstreamUrl || "").slice(0, 120),
   });
@@ -359,24 +367,16 @@ async function executeCanvasVideoJob(
 }
 
 async function runCanvasVideoTask(
-  taskId: string,
-  req: Request,
-  payload: CanvasVideoPayload,
-  deps: CanvasVideoBridgeDeps
+  task: CanvasVideoTask,
+  deps: CanvasVideoBridgeDeps,
+  execute: () => Promise<CanvasVideoResult>,
 ): Promise<void> {
-  const task = tasks.get(taskId);
-  if (!task) return;
+  const { payload } = task;
   task.status = "running";
   task.updated_at = Date.now();
   persistVideoTask(task, deps);
   try {
-    const result = await executeCanvasVideoJob(req, payload, deps, {
-      onUpstreamTaskId(upstreamId) {
-        task.upstreamTaskId = upstreamId;
-        task.updated_at = Date.now();
-        saveCanvasTaskUpstreamId(deps.db, task.id, upstreamId);
-      },
-    });
+    const result = await execute();
     task.status = "succeeded";
     task.result = result;
     task.error = "";
@@ -391,7 +391,7 @@ async function runCanvasVideoTask(
       model: result.model,
       taskId: task.id,
       taskStartedAt: task.created_at,
-    });
+    }, deps.db);
     task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistVideoTask(task, deps);
   } catch (e) {
@@ -406,11 +406,45 @@ async function runCanvasVideoTask(
       error: task.error,
       taskId: task.id,
       taskStartedAt: task.created_at,
-    });
+    }, deps.db);
     task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistVideoTask(task, deps);
-    console.error("[canvas-video-task] failed:", taskId, task.error);
+    console.error("[canvas-video-task] failed:", task.id, task.error);
   }
+}
+
+export async function recoverInterruptedCanvasTasks(deps: CanvasVideoBridgeDeps): Promise<void> {
+  const { db } = deps;
+  if (!db) return;
+  const rows = db.prepare(`SELECT task_id, user_id, upstream_query_path FROM canvas_tasks
+    WHERE task_type = 'canvas-video' AND status IN ('queued', 'running') ORDER BY rowid`
+  ).all() as Array<{ task_id: string; user_id: string; upstream_query_path: string }>;
+  await Promise.all(rows.map(async (row) => {
+    try {
+      if (tasks.has(row.task_id)) return;
+      const saved = readCanvasTask<CanvasVideoResult>(db, row.task_id, row.user_id);
+      if (!saved || !["queued", "running"].includes(saved.status)) return;
+      const task: CanvasVideoTask = {
+        ...saved, payload: (saved.payload || {}) as CanvasVideoPayload,
+        created_at: saved.createdAt, updated_at: saved.updatedAt,
+      };
+      tasks.set(task.id, task);
+      await runCanvasVideoTask(task, deps, async () => {
+        const upstreamId = task.upstreamTaskId?.trim();
+        if (!upstreamId) throw new Error("服务重启中断，缺少上游任务 ID。请核对后手动重试，未自动重提。");
+        // 两种视频模型共用 RunningHub 查询接口。旧记录没有路径时沿用服务端配置。
+        const env = getRunningHubEnv();
+        if (row.upstream_query_path) env.queryPath = row.upstream_query_path;
+        let cost: number | undefined;
+        const url = await pollRunningHubTask(env, upstreamId, "canvas-video/recover", (response) => {
+          cost = extractUpstreamCost(response) ?? undefined;
+        });
+        return persistVideoResult(task.userId, task.payload, deps, url, cost);
+      });
+    } catch {
+      console.error("[canvas-video] recovery failed", row.task_id);
+    }
+  }));
 }
 
 async function handleCanvasVideoSync(
@@ -421,7 +455,7 @@ async function handleCanvasVideoSync(
   const payload = (req.body || {}) as CanvasVideoPayload;
   try {
     validateVideoPayload(payload);
-    const result = await executeCanvasVideoJob(req, payload, deps);
+    const result = await executeCanvasVideoJob(req.authUser?.id || "", payload, deps);
     res.json(result);
   } catch (e) {
     const err = e as Error & { status?: number; fidelityIssues?: FidelityIssue[] };
@@ -435,7 +469,7 @@ async function handleCanvasVideoSync(
   }
 }
 
-export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeDeps): void {
+export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeDeps) {
   const gate = deps.requireGate;
   if (deps.db) initCanvasTaskLedger(deps.db);
 
@@ -457,8 +491,15 @@ export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeD
         result: null,
         error: "",
       });
-      persistVideoTask(tasks.get(taskId)!, deps);
-      void runCanvasVideoTask(taskId, req, payload, deps);
+      const task = tasks.get(taskId)!;
+      persistVideoTask(task, deps);
+      void runCanvasVideoTask(task, deps, () => executeCanvasVideoJob(task.userId, payload, deps, {
+        onUpstreamTaskId(upstreamId) {
+          task.upstreamTaskId = upstreamId;
+          task.updated_at = Date.now();
+          saveCanvasTaskUpstreamId(deps.db, task.id, upstreamId, getRunningHubEnv().queryPath);
+        },
+      }));
       res.json({ task_id: taskId, status: "queued" });
     } catch (e) {
       const err = e as Error & { status?: number; fidelityIssues?: FidelityIssue[] };
@@ -499,4 +540,5 @@ export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeD
     },
   ];
   app.post("/api/canvas-video", ...syncHandlers);
+  return () => recoverInterruptedCanvasTasks(deps);
 }

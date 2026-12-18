@@ -39,7 +39,7 @@ import { appendCanvasAgentMessage, discardPendingRunProposals, initCanvasAgentCo
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
 import { executeLiveTool, type LiveToolContext } from './liveToolExecutor.js';
 import { initCanvasAgentTraceSchema, recordAgentTrace, type AgentTraceInput } from './agentTraceStore.js';
-import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
+import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
 import { countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
 import { deleteAgentMemory, initCanvasAgentMemorySchema, listScopedAgentMemory, upsertAgentMemory } from './agentMemoryStore.js';
 import { compactHistoryWithLlm } from '../core/history.js';
@@ -347,12 +347,19 @@ export function registerCanvasAgentRoutes(
           jobId = resumedJob.id;
         } else {
           // 一轮 Agent 任务从请求进来的这一秒开始记账。之后关页面、断线都不影响这行。
+          const watched = message.startsWith('[[自动]]')
+            ? latestWatchingJob(db, req.authUser?.id || '', conversation.id) : null;
+          // 在消息截短前匹配整批节点，把核验轮次绑定到具体作业。
+          const reviewOf = watched?.watching_node_ids.length
+            && watched.watching_node_ids.every((id) => message.includes(`（id=${id}，type=`))
+            ? watched.id : undefined;
           const job = createAgentJob(db, {
             userId: req.authUser?.id || '',
             canvasId,
             conversationId: conversation.id,
             request: {
               message: message.slice(0, 500),
+              reviewOf,
               askAnswer: askAnswer
                 ? { cardId: askAnswer.cardId, selected: askAnswer.selected }
                 : undefined,

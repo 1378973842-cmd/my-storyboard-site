@@ -185,6 +185,17 @@ export function getAgentJob(
   return row ? rowToJob(row) : null;
 }
 
+/** 普通追问再多也不能把待核验批次挤出最近 20 条作业。 */
+export function latestWatchingJob(
+  db: InstanceType<typeof Database>, userId: string, conversationId: string,
+): AgentJob | null {
+  const row = db.prepare(
+    `SELECT * FROM canvas_agent_jobs WHERE user_id = ? AND conversation_id = ?
+     AND watching_node_ids <> '[]' ORDER BY watching_started_at DESC, rowid DESC LIMIT 1`
+  ).get(userId, conversationId) as JobRow | undefined;
+  return row && row.status !== 'cancelled' ? rowToJob(row) : null;
+}
+
 export function listAgentJobs(
   db: InstanceType<typeof Database>,
   userId: string,
@@ -217,6 +228,9 @@ export function transitionAgentJob(
 ): AgentJob | null {
   const current = getAgentJob(db, userId, jobId);
   if (!current) return null;
+  // 旧面板在普通追问前也会发送 superseded。
+  if (event === 'finish' && patch.result?.superseded && current.status === 'waiting_approval'
+    && current.result.proposalId) return current;
   const next = nextAgentJobStatus(current.status, event);
   if (!next) return null;
   const now = Date.now();
@@ -305,6 +319,8 @@ export function touchAgentJob(
   userId: string,
   conversationId: string,
 ): number {
+  db.prepare(`UPDATE canvas_agent_jobs SET watching_node_ids = '[]'
+    WHERE user_id = ? AND conversation_id = ? AND watching_node_ids <> '[]'`).run(userId, conversationId);
   const rows = db.prepare(
     `SELECT id FROM canvas_agent_jobs
      WHERE user_id = ? AND conversation_id = ? AND status IN ('queued','running','waiting_approval','executing')`

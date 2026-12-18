@@ -89,13 +89,15 @@ export function initCanvasTaskLedger(db: InstanceType<typeof Database>): void {
   `);
   ensureColumn(db, "canvas_tasks", "params_hash", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "canvas_tasks", "upstream_task_id", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "canvas_tasks", "upstream_query_path", "TEXT NOT NULL DEFAULT ''");
+  // 视频由启动后的恢复入口处理，重复初始化也不能提前结束其 run。
   const now = Date.now();
   db.prepare(
     `UPDATE canvas_task_runs
      SET finished_at = ?, outcome = 'failed'
      WHERE outcome IS NULL
        AND task_id IN (
-         SELECT task_id FROM canvas_tasks WHERE status IN ('queued', 'running')
+         SELECT task_id FROM canvas_tasks WHERE status IN ('queued', 'running') AND task_type <> 'canvas-video'
        )`
   ).run(now);
   db.prepare(
@@ -103,13 +105,13 @@ export function initCanvasTaskLedger(db: InstanceType<typeof Database>): void {
      SET status = 'failed',
          error = '服务重启中断了本地执行；未自动重试以避免重复扣费',
          updated_at = ?
-     WHERE status IN ('queued', 'running')`
+     WHERE status IN ('queued', 'running') AND task_type <> 'canvas-video'`
   ).run(now);
   db.prepare(
     `DELETE FROM canvas_task_runs
-     WHERE task_id IN (SELECT task_id FROM canvas_tasks WHERE updated_at < ?)`
+     WHERE task_id IN (SELECT task_id FROM canvas_tasks WHERE updated_at < ? AND status IN ('succeeded','failed'))`
   ).run(now - 30 * 24 * 60 * 60 * 1000);
-  db.prepare("DELETE FROM canvas_tasks WHERE updated_at < ?").run(
+  db.prepare("DELETE FROM canvas_tasks WHERE updated_at < ? AND status IN ('succeeded','failed')").run(
     now - 30 * 24 * 60 * 60 * 1000
   );
   db.prepare("DELETE FROM canvas_task_bindings WHERE updated_at < ?").run(
@@ -224,15 +226,16 @@ export function saveCanvasTask(
 export function saveCanvasTaskUpstreamId(
   db: InstanceType<typeof Database> | undefined,
   taskId: string,
-  upstreamTaskId: string
+  upstreamTaskId: string,
+  queryPath = ""
 ): void {
   const upstream = String(upstreamTaskId || "").trim();
   if (!db || !taskId || !upstream) return;
   db.prepare(
     `UPDATE canvas_tasks
-     SET upstream_task_id = ?, updated_at = ?
+     SET upstream_task_id = ?, upstream_query_path = ?, updated_at = ?
      WHERE task_id = ?`
-  ).run(upstream, Date.now(), taskId);
+  ).run(upstream, queryPath.split(/[?#]/)[0], Date.now(), taskId);
 }
 
 export function readCanvasTask<TResult>(

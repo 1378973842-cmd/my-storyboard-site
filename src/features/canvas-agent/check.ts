@@ -191,6 +191,9 @@ import {
 } from './server/agentApiKeyStore';
 import { extractPdfText, INVALID_PDF_ERROR, SCANNED_PDF_ERROR, ScriptDocumentError } from './server/scriptDocumentText';
 import { writeCanvasTaskResult } from '../../services/canvasTaskWriteback';
+import { initCanvasTaskLedger, readCanvasTask, saveCanvasTask, saveCanvasTaskUpstreamId } from '../../services/canvasTaskLedger';
+import { recoverInterruptedCanvasTasks } from '../../services/canvasVideoBridge';
+import { initCanvasMediaUsageSchema } from './server/llmUsageStore';
 import { initCanvasAgentLlmUsageSchema, recordLlmUsage } from './server/llmUsageStore';
 import { createMediaTaskQueue, ffmpegQueueSnapshot } from './server/mediaTaskQueue';
 import { ProposalPreviewCard } from './ui/ProposalPreviewCard';
@@ -2748,6 +2751,19 @@ const approvalDb = new Database(':memory:');
 initCanvasAgentConversationSchema(approvalDb);
 const approvalConversation = createCanvasAgentConversation(approvalDb, 'user', 'canvas', '审批');
 assert.equal(hasPendingRunApproval(approvalDb, 'user', approvalConversation.id), false);
+for (const choice of ['批准', '拒绝']) {
+  const thread = createCanvasAgentConversation(approvalDb, 'user', 'canvas', choice);
+  const card = approveRunCard(['vid_pending'])!;
+  appendCanvasAgentMessage(approvalDb, 'user', thread.id, 'assistant', '', { asks: [card] });
+  appendCanvasAgentMessage(approvalDb, 'user', thread.id, 'user', '能解释一下费用吗？', {});
+  appendCanvasAgentMessage(approvalDb, 'user', thread.id, 'assistant', '按时长计费。', {});
+  assert.equal(hasPendingRunApproval(approvalDb, 'user', thread.id), true);
+  appendCanvasAgentMessage(approvalDb, 'user', thread.id, 'user', '', {
+    askAnswer: { cardId: card.id, mode: 'approve_run_node', selected: [choice] },
+  });
+  assert.equal(hasPendingRunApproval(approvalDb, 'user', thread.id), false);
+}
+console.log('[Wave 4-Lite] 普通追问保留审批卡，批准和拒绝分别结算');
 assert.equal(hasConversationAskHistory(approvalDb, 'user', approvalConversation.id), false);
 appendCanvasAgentMessage(approvalDb, 'user', approvalConversation.id, 'assistant', '', {
   asks: [{ id: 'q', mode: 'single', question: '几秒？', options: [] }],
@@ -6840,7 +6856,7 @@ await assert.rejects(
 
 // ---- 后端媒体任务终态写回：成功/失败/已删节点 ----
 const writebackRoot = mkdtempSync(path.join(tmpdir(), 'canvas-writeback-'));
-try {
+async function checkTaskWriteback() {
   initInfiniteCanvasStore(writebackRoot);
   const writebackCtx = { userId: 'writeback-user' };
   const writebackDoc = createCanvas({ title: 'writeback-test' }, writebackCtx);
@@ -6918,6 +6934,77 @@ try {
   });
   assert.equal(deletedWrite.mutated, false);
   assert.equal(writebackNodes().some((node) => node.id === 'deleted-writeback'), false);
+
+  const ledger = new Database(':memory:');
+  const originalFetch = globalThis.fetch;
+  const originalEnv = process.env;
+  try {
+    initCanvasTaskLedger(ledger);
+    initCanvasMediaUsageSchema(ledger);
+    const now = Date.now() + 1;
+    const video = { ...writebackCtx, canvasId: writebackDoc.id, nodeId: 'vid-writeback' };
+    const task = {
+      ...video, taskType: 'canvas-video', status: 'running' as const, createdAt: now, updatedAt: now,
+      payload: { model: 'seedance-2.0', prompt: '恢复测试', canvas_id: video.canvasId, node_id: video.nodeId },
+      result: null, error: '',
+    };
+    saveCanvasTask(ledger, { ...task, id: 'recover-video' });
+    saveCanvasTaskUpstreamId(ledger, 'recover-video', 'upstream-1', '/saved/query');
+    saveCanvasTask(ledger, { ...task, id: 'missing-id', nodeId: 'gen-writeback', status: 'queued' });
+    initCanvasTaskLedger(ledger);
+    process.env = { STORYBOARD_IMAGE_API_KEY: 'test-only', STORYBOARD_IMAGE_API_BASE: 'https://mock.invalid', STORYBOARD_IMAGE_POLL_MS: '1' };
+    let polls = 0, submits = 0, downloads = 0, persisted = 0;
+    globalThis.fetch = async (url, init) => {
+      if (String(url) === 'https://mock.invalid/saved/query') {
+        polls++;
+        assert.deepEqual(JSON.parse(String(init?.body)), { taskId: 'upstream-1' });
+        return Response.json({ status: 'SUCCESS', results: [{ url: 'https://mock.invalid/out.mp4' }] });
+      }
+      if (String(url) === 'https://mock.invalid/out.mp4') {
+        downloads++;
+        return new Response('test-video', { headers: { 'content-type': 'video/mp4' } });
+      }
+      submits++;
+      throw new Error('恢复不能提交生成请求');
+    };
+    const recover = () => recoverInterruptedCanvasTasks({
+      db: ledger, projectRoot: writebackRoot,
+      onPersisted: (_, owner) => { assert.equal(owner, video.userId); persisted++; },
+    });
+    await Promise.all([recover(), recover()]);
+    await recover();
+    assert.deepEqual({ polls, submits, downloads, persisted }, { polls: 1, submits: 0, downloads: 1, persisted: 1 });
+    assert.equal(readCanvasTask(ledger, 'recover-video', video.userId)?.status, 'succeeded');
+    const missing = readCanvasTask(ledger, 'missing-id', video.userId);
+    assert.equal(missing?.status, 'failed');
+    assert.match(missing?.error || '', /手动重试/);
+    const recovered = writebackNodes().find((n) => n.id === video.nodeId)!;
+    assert.equal(recovered.lastCompletedTaskId, 'recover-video');
+    assert.equal((recovered.history as unknown[]).length, 2);
+    assert.equal(writeCanvasTaskResult({ ...video, kind: 'video', taskId: 'recover-video',
+      taskStartedAt: now, urls: ['/uploads/duplicate.mp4'] }, ledger).mutated, false);
+    assert.deepEqual(writebackNodes().find((n) => n.id === video.nodeId), recovered);
+    console.log('[Wave 4-Lite] 视频恢复 poll=1 submit=0 download=1，重复恢复幂等，无 ID 失败可手动重试');
+
+    // 同毫秒发起 T1、T2，T2 先完成。T1 迟到成功或失败都不能改变 T2。
+    for (const id of ['T1', 'T2']) saveCanvasTask(ledger, { ...task, id });
+    const finish = (id: string) => writeCanvasTaskResult({ ...video, taskId: id,
+      taskStartedAt: now, kind: 'video', urls: [`/uploads/${id}.mp4`] }, ledger);
+    assert.equal(finish('T2').mutated, true);
+    assert.equal(finish('T1').mutated, false);
+    const current = writebackNodes().find((n) => n.id === video.nodeId)!;
+    assert.equal(current.videoUrl, '/uploads/T2.mp4');
+    assert.equal(current.runStatus, 'done');
+    assert.equal(current.lastCompletedTaskId, 'T2');
+    console.log('[Wave 4-Lite] 同毫秒发起的 T1 视频迟到，不覆盖 T2');
+  } finally {
+    process.env = originalEnv;
+    globalThis.fetch = originalFetch;
+    ledger.close();
+  }
+}
+try {
+  await checkTaskWriteback();
 } finally {
   rmSync(writebackRoot, { recursive: true, force: true });
 }
@@ -7252,6 +7339,10 @@ try {
     assert.equal(afterMulti.imageUrl, '/uploads/first-cover.png');
     assert.equal(afterMulti.mediaUrl, '/uploads/first-cover.png');
     assert.equal(afterMulti.previewIndex, 0);
+    assert.equal(writeCanvasTaskResult({
+      ...wbCtx, canvasId: wbDoc.id, nodeId: 'gen-multi', kind: 'image',
+      taskId: 'task-old', taskStartedAt: 1000, urls: ['/uploads/late.png'],
+    }).mutated, false);
 
     const staleFail = writeCanvasTaskResult({
       canvasId: wbDoc.id,
@@ -7266,6 +7357,8 @@ try {
     const afterStaleFail = (getCanvas(wbDoc.id, true, wbCtx).nodes as Array<Record<string, unknown>>).find((n) => n.id === 'gen-multi') || {};
     assert.equal(afterStaleFail.runStatus, 'done');
     assert.equal(afterStaleFail.url, '/uploads/first-cover.png');
+    assert.deepEqual(afterStaleFail, afterMulti);
+    console.log('[Wave 4-Lite] 旧图片任务迟到成功和失败均保持新主图与状态');
   } finally {
     rmSync(multiWriteRoot, { recursive: true, force: true });
   }
@@ -8097,10 +8190,22 @@ try {
       batchNodes[5].runStatus = 'done';
       batchNodes[6].runStatus = 'failed';
       saveCanvas(batchBoard.id, { nodes: batchNodes, connections: [] }, { userId });
+      const chat = async (message: string) => {
+        const res = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ canvasId: batchBoard.id, conversationId: batchConv.id, message }),
+        });
+        assert.equal(res.status, 200);
+        await res.text();
+      };
+      await chat('还有多久能完成？');
       const ready = await (await fetch(wakeUrl)).json() as { needsWakeup: boolean; completedIds: string[]; failedIds: string[] };
       assert.equal(ready.needsWakeup, true);
       assert.deepEqual(ready.completedIds, ids.slice(0, 6));
       assert.deepEqual(ready.failedIds, ids.slice(6));
+      await chat('[[自动]] ' + ids.map((id, i) => `${i < 6 ? '已生成' : '生成失败'}：图（id=${id}，type=generator）`).join('；'));
+      assert.equal((await (await fetch(wakeUrl)).json() as { needsWakeup: boolean }).needsWakeup, false);
+      console.log('[Wave 4-Lite] 普通对话后仍待核验，整批自动核验成功后不再唤醒');
     }
 
     // 2) 真制作流程：调用 start_production_task 后必须同步落库 skill/stage 且不误杀

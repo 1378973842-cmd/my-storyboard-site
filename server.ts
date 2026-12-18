@@ -818,7 +818,7 @@ async function startServer() {
   };
 
   /** 无限画布：内置存储（data/canvases），无需单独启动 canvas_source Python */
-  registerInfiniteCanvasRoutes(app, projectRoot, {
+  const recoverInterruptedCanvasTasks = registerInfiniteCanvasRoutes(app, projectRoot, {
     persistImage: persistImageWithBilling,
     requireGate: requireAuth,
     requireAdmin,
@@ -2419,6 +2419,9 @@ ${pixarInstruction}
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
+    setImmediate(() => {
+      void recoverInterruptedCanvasTasks().catch(() => console.error("[canvas-video] recovery unavailable"));
+    });
   });
 }
 
