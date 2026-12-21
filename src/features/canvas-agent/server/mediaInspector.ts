@@ -803,6 +803,7 @@ export async function executeInspectionTool(
       id: n.id, type: n.type, title: n.title, model: n.model, duration: n.duration,
       ratio: n.ratio, resolution: n.resolution, prompt: n.prompt, runStatus: n.runStatus,
       agentLastError: n.agentLastError, url: sanitizeToolUrl(summaryUrl), agentParamClamped: n.agentParamClamped,
+      ...(n.locked === true ? { locked: true } : {}),
     };
   });
   if (call.function.name === 'view_image') {

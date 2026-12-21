@@ -140,9 +140,43 @@ export function downstreamChoices(snapshot: CanvasSnapshot, actions: CanvasActio
     });
 }
 
+export function assertAgentNodeUnlocked(node: Record<string, unknown> | undefined, operation: string): void {
+  if (node?.locked !== true) return;
+  const label = String(node.title || node.name || node.id || '定稿');
+  throw Object.assign(new Error(
+    `「${label}」节点已锁定，不可${operation}。请新建独立版本节点，不带 replacesNodeId，保留原节点。`,
+  ), { code: 'AGENT_NODE_LOCKED' });
+}
+
+// 只允许系统生成的失效提醒穿过锁。混入任何其他键时按完整内容变更处理。
+export function assertAgentPatchAllowed(node: Record<string, unknown> | undefined, patch: Record<string, unknown>): void {
+  if (Object.hasOwn(patch, 'locked')) throw new Error('只有画布用户可以锁定或解锁节点。');
+  if (patch.agentStale === true && Object.keys(patch).every(
+    key => key === 'agentStale' || key === 'agentStaleReason' || key === 'agentImpactPath',
+  )) return;
+  assertAgentNodeUnlocked(node, '原地修改或覆盖');
+}
+
+export function assertAgentActionsUnlocked(actions: readonly CanvasAction[], nodes: readonly Record<string, unknown>[]): void {
+  const byId = new Map(nodes.map(node => [String(node.id), node]));
+  for (const action of actions) {
+    if (action.type === 'create_node') {
+      const oldId = String(action.initialParams?.replacesNodeId || '').trim().split(':').pop();
+      if (oldId) assertAgentNodeUnlocked(byId.get(oldId), '替换或标废');
+    } else if (action.type === 'update_node_params') {
+      assertAgentPatchAllowed(byId.get(action.nodeId), action.patch);
+    } else if (action.type === 'connect_nodes') {
+      assertAgentNodeUnlocked(byId.get(action.targetNodeId), '修改入边');
+    } else if (action.type === 'execute_node_skill') {
+      assertAgentNodeUnlocked(byId.get(action.nodeId), '重新运行或重抽');
+    }
+  }
+}
+
 export function assertAgentCanExecute(snapshot: CanvasSnapshot, nodeId: string): void {
   const node = snapshot.nodes.find((item) => item.id === nodeId);
   if (!node) return;
+  assertAgentNodeUnlocked(node, '重新运行或重抽');
   if (String(node.runStatus || '') === 'running') {
     throw Object.assign(
       new Error(`节点 ${nodeLabel(node)} 正在运行，已拒绝重复提交，避免双倍扣费。`),
@@ -314,6 +348,7 @@ export function assertCanvasVideoShotTimelines(
 }
 
 export function applyRebuildGuards(actions: CanvasAction[], snapshot: CanvasSnapshot): CanvasAction[] {
+  assertAgentActionsUnlocked(actions, snapshot.nodes);
   const discards: CanvasAction[] = [];
   const next = actions.map((action) => {
     if (action.type === 'execute_node_skill') {

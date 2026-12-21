@@ -5370,6 +5370,21 @@ html.canvas-text-expand-open { overflow:hidden; }
     0 0 0 2px rgba(14,14,14,.85),
     0 0 0 3.5px rgba(229,226,225,.55);
 }
+.canvas-lock-btn[aria-pressed="true"] { color:#ffca82 !important; background:#ffbb5520; }
+.node > .canvas-lock-badge {
+  position:absolute; top:-22px; right:28px; z-index:7; pointer-events:none;
+  display:grid; place-items:center; width:18px; height:18px; border-radius:6px;
+  background:#302b25; color:#ffca82; box-shadow:0 0 0 1px #ffca8255;
+}
+.canvas-lock-badge svg { width:12px; height:12px; }
+.canvas-lock-notice {
+  position:fixed; top:72px; left:50%; transform:translateX(-50%); z-index:10000;
+  pointer-events:none; padding:8px 14px; border-radius:10px; font-size:13px;
+  color:#fafafa; background:#29292e; box-shadow:0 3px 14px #0003;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-lock-btn[aria-pressed="true"],
+.infinite-canvas-root:not(.theme-dark) .canvas-lock-badge { color:#834507 !important; background:#fff0d7; }
+.infinite-canvas-root:not(.theme-dark) .canvas-lock-notice { color:#24252c; background:white; }
 .canvas-pin-btn.is-on {
   color:var(--pin-accent, #f36d78) !important;
 }

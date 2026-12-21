@@ -1,4 +1,5 @@
 import type { CanvasAction } from '../types';
+import { assertAgentNodeUnlocked } from './operatingModel.js';
 
 export type CanvasNodeRecord = Record<string, unknown> & { id: string };
 export type CanvasEdgeRecord = { id: string; from: string; to: string };
@@ -37,6 +38,7 @@ function edgeKey(from: string, to: string): string {
  */
 export function rollbackCanvasPlan(input: RollbackInput): RollbackPlan {
   const created = new Set(input.createdNodeIds.filter(Boolean));
+  const currentById = new Map(input.current.nodes.map((node) => [node.id, node]));
   const touchedNodes = new Set<string>();
   const touchedEdges = new Set<string>();
   input.actions.forEach((action) => {
@@ -45,14 +47,14 @@ export function rollbackCanvasPlan(input: RollbackInput): RollbackPlan {
       touchedNodes.add(action.nodeId);
     }
     if (action.type === 'connect_nodes') {
-      touchedNodes.add(action.sourceNodeId);
+      // 连出引用不改变上游，回滚不能用历史快照覆盖锁定的来源。
+      if (currentById.get(action.sourceNodeId)?.locked !== true) touchedNodes.add(action.sourceNodeId);
       touchedNodes.add(action.targetNodeId);
       touchedEdges.add(edgeKey(action.sourceNodeId, action.targetNodeId));
     }
   });
 
   const beforeNodes = new Map(input.before.nodes.map((node) => [node.id, node]));
-  const currentById = new Map(input.current.nodes.map((node) => [node.id, node]));
   const currentIds = new Set(input.current.nodes.map((node) => node.id));
   const removedNodes: string[] = [];
   const restoredNodes: string[] = [];
@@ -72,12 +74,18 @@ export function rollbackCanvasPlan(input: RollbackInput): RollbackPlan {
   const nodes: CanvasNodeRecord[] = [];
   input.current.nodes.forEach((node) => {
     if (created.has(node.id)) {
+      assertAgentNodeUnlocked(node, '回滚删除');
       removedNodes.push(node.id);
       return;
     }
     const previous = beforeNodes.get(node.id);
     if (previous && touchedNodes.has(node.id)) {
-      nodes.push(previous);
+      assertAgentNodeUnlocked(node, '回滚覆盖');
+      // 当前用户已解锁时，不能从旧快照恢复锁。
+      const restored = { ...previous };
+      if (node.locked === false) restored.locked = false;
+      else delete restored.locked;
+      nodes.push(restored);
       restoredNodes.push(node.id);
       return;
     }
@@ -100,11 +108,13 @@ export function rollbackCanvasPlan(input: RollbackInput): RollbackPlan {
   input.current.connections.forEach((edge) => {
     const key = edgeKey(edge.from, edge.to);
     if (removedNodeSet.has(edge.from) || removedNodeSet.has(edge.to)) {
+      assertAgentNodeUnlocked(currentById.get(edge.to), '回滚修改入边');
       removedEdges += 1;
       return;
     }
     // 这份提案连的、apply 前不存在的边：删掉
     if (touchedEdges.has(key) && !beforeEdges.has(key)) {
+      assertAgentNodeUnlocked(currentById.get(edge.to), '回滚修改入边');
       removedEdges += 1;
       return;
     }
@@ -116,6 +126,7 @@ export function rollbackCanvasPlan(input: RollbackInput): RollbackPlan {
     const key = edgeKey(edge.from, edge.to);
     if (keptKeys.has(key)) return;
     if (!touchedEdges.has(key)) return;
+    assertAgentNodeUnlocked(currentById.get(edge.to), '回滚修改入边');
     kept.push(edge);
     keptKeys.add(key);
     restoredEdges += 1;

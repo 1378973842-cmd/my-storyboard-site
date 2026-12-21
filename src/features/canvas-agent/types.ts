@@ -62,6 +62,7 @@ export type CanvasNodeSnapshot = Record<string, unknown> & {
   y?: number;
   w?: number;
   h?: number;
+  locked?: boolean;
   agentSources?: CanvasAgentSourceSummary[];
 };
 

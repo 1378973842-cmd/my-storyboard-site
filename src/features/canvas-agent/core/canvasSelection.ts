@@ -4,6 +4,7 @@ export type CompactCanvasNode = {
   type: string;
   runStatus: string;
   hasMedia: boolean;
+  locked?: boolean;
   agentStale: boolean;
   replacesNodeId: string;
   deprecated: boolean;
@@ -36,6 +37,7 @@ export function compactCanvasIndex(
     type: String(node.type || node.nodeType || ''),
     runStatus: String(node.runStatus || ''),
     hasMedia: hasCanvasMedia(node),
+    ...(node.locked === true ? { locked: true } : {}),
     agentStale: Boolean(node.agentStale),
     replacesNodeId: valueOf(node, 'replacesNodeId'),
     deprecated: node.deprecated === true || node.agentLifecycle === 'discarded',

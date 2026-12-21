@@ -21,7 +21,7 @@ import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
 
 import { collectAskCards, formatAskAnswerForLlm, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
 import { actionReasonText, interpretCanvasProposalText, normalizeCanvasActions, recoverCanvasProposalSummary, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
-import { assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
+import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
 import { completeTaskStep, ensureTask, nextActionForStep, readRefsArtifactStats, readTaskArtifact, readTaskState, reopenTaskStep, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
@@ -37,7 +37,7 @@ import { turnStatePrefix } from '../core/turnState.js';
 import type { ActionProposal, CanvasAction } from '../types.js';
 import { appendCanvasAgentMessage, discardPendingRunProposals, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, type CanvasAgentConversation } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
-import { executeLiveTool, type LiveToolContext } from './liveToolExecutor.js';
+import { assertAgentCanvasWrite, executeLiveTool, type LiveToolContext } from './liveToolExecutor.js';
 import { initCanvasAgentTraceSchema, recordAgentTrace, type AgentTraceInput } from './agentTraceStore.js';
 import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
 import { countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
@@ -222,6 +222,13 @@ function scheduleBackgroundPreCompact(params: {
       preCompactInFlight.delete(conversationId);
     }
   })();
+}
+
+// 在实际写回前重读，防止工具计算期间用户已锁定。普通用户保存与任务回填不经过此入口。
+function patchAgentCanvas(id: string, ops: CanvasPatchOp[], ctx: Parameters<typeof patchCanvas>[2]) {
+  const latest = getCanvas(id, true, ctx);
+  assertAgentCanvasWrite(latest.nodes as Record<string, unknown>[], ops);
+  return patchCanvas(id, ops, ctx);
 }
 
 export function registerCanvasAgentRoutes(
@@ -596,7 +603,7 @@ export function registerCanvasAgentRoutes(
               nodeId: String(item.id || ''),
               patch: { agentStale: true, agentStaleReason: staleReason },
             }));
-            const patched = patchCanvas(conversation.canvas_id, staleOps, {
+            const patched = patchAgentCanvas(conversation.canvas_id, staleOps, {
               userId: req.authUser?.id || '',
               isAdmin: req.authUser?.role === 'admin',
             });
@@ -1023,7 +1030,7 @@ export function registerCanvasAgentRoutes(
           const anchorEdges = keepCharacterReference && combatAnchors
             ? [{ sourceNodeId: refAnchorId.slice('reference:'.length), targetNodeId: created[0].id }]
             : [];
-          patchCanvas(conversation.canvas_id, [
+          patchAgentCanvas(conversation.canvas_id, [
             ...createdAnchorNodes.map((node) => ({ op: 'upsert_node' as const, node })),
             ...(anchorEdges.length ? [{ op: 'add_edges' as const, edges: anchorEdges }] : []),
           ], {
@@ -2022,6 +2029,7 @@ export function registerCanvasAgentRoutes(
           type: String(record.type || ''),
           runStatus: String(record.runStatus || ''),
           hasMedia: Boolean(record.hasMedia),
+          ...(record.locked === true ? { locked: true } : {}),
           agentStale: Boolean(record.agentStale),
           replacesNodeId: String(record.replacesNodeId || ''),
           deprecated: Boolean(record.deprecated),
@@ -2452,7 +2460,7 @@ export function registerCanvasAgentRoutes(
         },
         patchCanvas: (ops: CanvasPatchOp[]) => {
           if (!conversation) throw new Error('没有会话，无法保存画布。');
-          const result = patchCanvas(conversation.canvas_id, ops, {
+          const result = patchAgentCanvas(conversation.canvas_id, ops, {
             userId: req.authUser?.id || '',
             isAdmin: req.authUser?.role === 'admin',
           });
@@ -3098,6 +3106,10 @@ export function registerCanvasAgentRoutes(
           try {
             const liveDoc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
             const liveNodes = Array.isArray(liveDoc.nodes) ? liveDoc.nodes as Array<Record<string, unknown>> : [];
+            const reuseKey = String(args.reuseNodeId || '').trim();
+            const reuseNodeId = turnIdMap[reuseKey] || reuseKey;
+            const reuseNode = liveNodes.find((node) => String(node.id || '') === reuseNodeId);
+            assertAgentNodeUnlocked(reuseNode, '后期覆盖');
             let result: Record<string, unknown> = {};
             let nodeType = 'image';
             let title = '后期产物';
@@ -3141,8 +3153,6 @@ export function registerCanvasAgentRoutes(
             }
             const sourceNode = liveNodes.find((node) => String(node.url || node.previewUrl || '') === sourcePath)
               || liveNodes.find((node) => String(node.id || '').length > 0);
-            const reuseNodeId = String(args.reuseNodeId || '');
-            const reuseNode = liveNodes.find((node) => String(node.id || '') === reuseNodeId);
             const realId = reuseNode ? reuseNodeId : `${nodeType === 'video' ? 'vid' : 'img'}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
             const node: Record<string, unknown> = reuseNode || {
               id: realId,
@@ -3165,7 +3175,7 @@ export function registerCanvasAgentRoutes(
               previewRoundUrls: [result.imageUrl],
             };
             Object.assign(node, mediaPatch);
-            const patched = patchCanvas(conversation.canvas_id, [
+            const patched = patchAgentCanvas(conversation.canvas_id, [
               reuseNode
                 ? { op: 'patch_node', nodeId: realId, patch: mediaPatch }
                 : { op: 'upsert_node', node },
@@ -4172,6 +4182,7 @@ export function registerCanvasAgentRoutes(
         try {
           const doc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
           const existingNodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
+          assertAgentActionsUnlocked(actions, existingNodes);
           const existingConnections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
           const idMap: Record<string, string> = {};
           const created: Array<Record<string, unknown>> = [];
@@ -4203,6 +4214,7 @@ export function registerCanvasAgentRoutes(
               w: Number(params.w) || 260,
               title: String(params.title || params.name || (type === 'video' ? '成片视频' : '生成节点')),
             };
+            delete node.locked;
             const oldId = String(params.replacesNodeId || '').split(':').pop() || '';
             const oldNode = oldId ? existingNodes.find((n) => String(n.id || '') === oldId) : undefined;
             const position = !isSelfCheckRuntime
@@ -4264,7 +4276,7 @@ export function registerCanvasAgentRoutes(
             patchOps.push({ op: 'patch_node', nodeId: String(target.id || ''), patch });
           }
           if (newEdges.length) patchOps.push({ op: 'add_edges', edges: newEdges });
-          const patched = patchCanvas(conversation.canvas_id, patchOps, {
+          const patched = patchAgentCanvas(conversation.canvas_id, patchOps, {
             userId: req.authUser?.id || '',
             isAdmin: req.authUser?.role === 'admin',
           });
@@ -4340,6 +4352,7 @@ export function registerCanvasAgentRoutes(
               ? { ...action, nodeId: idMap[action.nodeId] || action.nodeId }
               : action);
         } catch (error) {
+          if ((error as { code?: string })?.code === 'AGENT_NODE_LOCKED') throw error;
           console.warn('[canvas-agent] direct canvas write failed:', error instanceof Error ? error.message : String(error));
         }
       }
@@ -4378,6 +4391,9 @@ export function registerCanvasAgentRoutes(
       const runApprovalIds = [...new Set(actions.flatMap((action) => (
         action.type === 'execute_node_skill' ? [action.nodeId] : []
       )))];
+      if (conversation && runApprovalIds.length) {
+        assertAgentActionsUnlocked(actions.filter(action => action.type === 'execute_node_skill'), readCanvasNodes());
+      }
       let asks = collectAskCards(
         actionCalls.filter((call) => call.function.name === 'ask_user').map((call) => safeArgs(call)),
         // 不再从正文 JSON 生成卡片；正文只由 tool_calls 或服务端兜底卡产生。

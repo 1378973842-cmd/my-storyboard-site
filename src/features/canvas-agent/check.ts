@@ -10,6 +10,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import express from 'express';
 import sharp from 'sharp';
+import type { CanvasPatchOp } from '../../services/infiniteCanvasStore';
 import { createCanvas, getCanvas, initInfiniteCanvasStore, listCanvases, listDeletedCanvases, patchCanvas, purgeCanvas, restoreCanvas, saveCanvas, softDeleteCanvas } from '../../services/infiniteCanvasStore';
 import { canvasEventBus, createInMemoryCanvasEventBus, type CanvasAgentActivityEvent, type CanvasRealtimeEvent } from '../../services/canvasEventBus';
 import { bumpCanvasMutation, resetCanvasBridge, syncCanvasBridge, useCanvasBridgeStore } from '../../stores/useCanvasBridgeStore';
@@ -75,7 +76,7 @@ import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
 import { buildCompositeFilterGraph, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
-import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, executeLiveTool, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
+import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, executeLiveTool, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
@@ -206,6 +207,7 @@ import { readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readP
 import { downstreamImpactPaths, invalidationActions, nodeHasGeneratedOutput, upstreamDigest } from './core/invalidation';
 import {
   applyRebuildGuards,
+  assertAgentCanExecute,
   assertAgentActionContent,
   assertCanvasVideoShotTimelines,
   assertVideoShotTimeline,
@@ -6940,6 +6942,129 @@ const liveToolSanitizerContext = {
   normalizeArtifactKind: () => 'draft',
   normalizeTaskStep: () => 'draft',
 } as never;
+// Wave 2：同一批中最后一个目标被锁，前面的节点也不能先写入。
+async function checkDirectorNodeLock() {
+  const fixed = { id: 'fixed', type: 'video', locked: true, x: 10, y: 10, prompt: '定稿' };
+  const free = { id: 'free', type: 'generator', x: 10, y: 10, prompt: '草稿' };
+  const nodes: Record<string, unknown>[] = [fixed, free, { ...free, id: 'other' }];
+  const board = { ...snapshot, nodes: [fixed, free], connections: [], selectedNodeIds: ['fixed'] };
+  const writes: CanvasPatchOp[] = [];
+  const links: Record<string, unknown>[] = [];
+  const ctx = {
+    ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+    turnIdMap: { alias: fixed.id }, liveCreatedNodeIds: [],
+    readCanvasDoc: () => ({ nodes, connections: links }), readCanvasNodes: () => nodes,
+    patchCanvas: (ops: CanvasPatchOp[]) => {
+      assertAgentCanvasWrite(nodes, ops);
+      writes.push(...ops);
+      return { updated_at: 1, nodes, connections: links };
+    },
+  };
+  const run = (name: string, args: Record<string, unknown>) => executeLiveTool({
+    id: name, type: 'function', function: { name, arguments: JSON.stringify(args) },
+  }, ctx as unknown as Parameters<typeof executeLiveTool>[1]);
+  const locked = /节点已锁定.*独立版本.*replacesNodeId/;
+  for (const name of ['update_node_params', 'update_node_config']) {
+    await assert.rejects(run(name, { updates: [
+      { nodeId: 'free', patch: { prompt: '不能先改' } }, { nodeId: 'alias', patch: { title: '改名' } },
+    ] }), locked);
+    await assert.rejects(run(name, { updates: [{ nodeId: 'free', patch: { locked: true } }] }), /locked/);
+    await assert.rejects(run(name, { updates: [{ nodeId: 'fixed', patch: { locked: false } }] }), locked);
+  }
+  await assert.rejects(run('create_canvas_nodes', { nodes: [
+    { tempId: 'temp', nodeType: 'generator' },
+    { nodeType: 'video', initialParams: { replacesNodeId: 'video:fixed' } },
+  ] }), locked);
+  assert.equal(nodes.length, 3);
+  assert.deepEqual(ctx.liveCreatedNodeIds, []);
+  assert.deepEqual(ctx.turnIdMap, { alias: 'fixed' });
+  const outgoing = { sourceNodeId: 'fixed', targetNodeId: 'free' };
+  await assert.rejects(run('connect_workflow_edges', { edges: [
+    outgoing, { sourceNodeId: 'other', targetNodeId: 'alias' },
+  ] }), locked);
+  assert.equal(links.length, 0);
+  await assert.rejects(run('composite_video', { reuseNodeId: 'alias', videoList: [{}] }), locked);
+  assert.equal(writes.length, 0);
+  assert.equal(free.prompt, '草稿');
+  assert.throws(() => assertAgentCanExecute(board, 'fixed'), locked);
+  assert.throws(() => applyRebuildGuards([
+    { type: 'execute_node_skill', nodeId: 'free' }, { type: 'execute_node_skill', nodeId: 'fixed' },
+  ], board), locked);
+  assert.throws(() => applyRebuildGuards([
+    { type: 'create_node', nodeType: 'video', initialParams: { replacesNodeId: 'fixed' } },
+  ], board), locked);
+  assert.doesNotThrow(() => assertAgentCanvasWrite(nodes, [
+    { op: 'patch_node', nodeId: 'fixed', patch: { agentStale: true, agentStaleReason: '上游变化', agentImpactPath: ['fixed'] } },
+  ]));
+  assert.throws(() => assertAgentCanvasWrite(nodes, [
+    { op: 'patch_node', nodeId: 'fixed', patch: { agentStale: true, prompt: '夹带更改' } },
+  ]), locked);
+  assert.throws(() => assertAgentCanvasWrite(nodes, [
+    { op: 'add_edges', edges: [{ from: 'free', to: 'fixed' }] },
+  ]), locked);
+  assert.throws(() => assertAgentCanvasWrite(nodes, [{ op: 'upsert_node', node: { id: 'fixed' } }]), locked);
+  assert.throws(() => assertAgentCanvasWrite(nodes, [
+    { op: 'patch_node', nodeId: 'free', patch: { locked: false } },
+  ]), /画布用户/);
+  const rollback = { before: board, current: board, actions: [], createdNodeIds: ['fixed'] };
+  assert.throws(() => rollbackCanvasPlan(rollback), locked);
+  assert.throws(() => rollbackCanvasPlan({ ...rollback, createdNodeIds: [],
+    actions: [{ type: 'update_node_params', nodeId: 'fixed', patch: { prompt: '旧' } }],
+  }), locked);
+  assert.throws(() => rollbackCanvasPlan({ ...rollback, createdNodeIds: ['free'],
+    current: { ...board, connections: [{ id: 'in', from: 'free', to: 'fixed' }] },
+  }), locked);
+  assert.equal(collectCanvasContext(board).activeSelectedNodes[0].locked, true);
+  assert.match(serializeCanvasContext(board), /"locked":true/);
+  const compact = compactCanvasIndex([fixed, free, { ...free, locked: 'true' }]);
+  assert.deepEqual(compact.items.map(n => n.locked), [true, undefined, undefined]);
+  const details = await run('get_node_details', { nodeIds: ['fixed'], includeImages: false });
+  assert.equal(JSON.parse(details.content).nodes[0].locked, true);
+  await run('connect_workflow_edges', { edges: [outgoing] });
+  assert.equal(writes[0]?.op, 'add_edges');
+  writes.length = 0;
+  await run('arrange_canvas_layout', { mode: 'grid' });
+  assert.ok(writes.length > 0 && writes.every(op => op.op === 'patch_node' && op.nodeId !== 'fixed'));
+  assert.deepEqual([fixed.x, fixed.y], [10, 10]);
+  await run('create_canvas_nodes', { nodes: [{ nodeType: 'video', initialParams: { locked: true } }] });
+  const created = writes.find(op => op.op === 'upsert_node');
+  assert.ok(created && !Object.hasOwn(created.node, 'locked'));
+  // 复用真实开关、序列化与受保护字段过滤。仅替换 DOM、撤销和保存出口。
+  const userNode = { id: 'ui', pinColor: 'blue', locked: false, running: true };
+  const history: boolean[] = [];
+  const saved: boolean[] = [];
+  const notices: string[] = [];
+  const controls = new Function('nodes', 'pushUndo', 'scheduleSaveNow', 'notices', `
+    const nodesEl = null, syncCanvasNodeLock = () => {}, agentPendingCount = () => 0;
+    const langIsEn = () => false, setTimeout = () => {}, normalizePinColor = value => value;
+    const canvasRoot = {querySelector: () => null, appendChild: el => notices.push(el.textContent)};
+    const document = {createElement: () => ({setAttribute(){}})};
+    ${engineSlice(engineSource, 'function toggleCanvasNodeLock(', 'function bindCanvasLockButton(')}
+    ${engineSlice(engineSource, 'function serializableCanvasNode(', 'function serializableCanvasNodes(')}
+    ${engineSlice(engineSource, 'const CANVAS_AGENT_PROTECTED_NODE_KEYS', 'function canvasAgentClone(')}
+    ${engineSlice(engineSource, 'function canvasAgentSafePatch(', '// 单条来源正文上限')}
+    return { toggleCanvasNodeLock, serializableCanvasNode, canvasAgentSafePatch };
+  `)([userNode], () => history.push(userNode.locked), () => saved.push(userNode.locked), notices);
+  controls.toggleCanvasNodeLock('ui');
+  assert.deepEqual(notices, ['节点生成完成后再锁定']);
+  userNode.running = false;
+  controls.toggleCanvasNodeLock('ui');
+  assert.equal(controls.serializableCanvasNode(userNode).locked, true);
+  assert.deepEqual(controls.canvasAgentSafePatch({ locked: false, prompt: '正文' }), { prompt: '正文' });
+  controls.toggleCanvasNodeLock('ui');
+  assert.deepEqual(history, [false, true]);
+  assert.deepEqual(saved, [true, false]);
+  assert.equal(userNode.pinColor, 'blue');
+  const base = { id: 'lock-check', nodes: [free], connections: [] };
+  const local = { ...base, nodes: [{ ...free, locked: true }] };
+  const remote = { ...base, nodes: [{ ...free, x: 420 }] };
+  for (const result of [mergeCanvasThreeWay(base, local, remote), mergeCanvasThreeWay(base, remote, local)]) {
+    assert.equal(result?.nodes[0].locked, true);
+    assert.equal(result?.nodes[0].x, 420);
+  }
+  console.log('[Wave 2] 定稿锁、批量预检、连线方向、合成前拦截、排版、回滚、防伪造、失效提醒、上下文和 409 合并通过');
+}
+await checkDirectorNodeLock();
 const longSkillResult = await executeLiveTool({
   id: 'sanitize-load-skill',
   type: 'function',
@@ -7269,6 +7394,16 @@ try {
     api.stackSelectedNodes();
     const [stack] = api.canvasStacks();
     assert.deepEqual(stack.memberIds, ['a','b','c']);
+    const lockedBoard = createCanvas({title:'wave2-lock'}, patchCtx);
+    saveCanvas(lockedBoard.id, {
+      nodes: [api.serializableCanvasNode({ ...nodes[0], locked: true })], connections: [],
+    }, patchCtx);
+    const persisted = getCanvas(lockedBoard.id, true, patchCtx).nodes as Record<string, unknown>[];
+    assert.equal(persisted[0].locked, true);
+    assert.equal(persisted[0].pinColor, 'red');
+    assert.throws(() => assertAgentCanvasWrite(persisted, [
+      { op: 'patch_node', nodeId: 'a', patch: { url: 'changed' } },
+    ]), /节点已锁定/);
     const board = createCanvas({title:'wave3'}, patchCtx);
     saveCanvas(board.id, { nodes:nodes.map(api.serializableCanvasNode), connections:edges, settings:canvas.settings }, patchCtx);
     const saved = getCanvas(board.id, true, patchCtx);

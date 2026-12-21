@@ -8,6 +8,7 @@
    - `allRegisteredTools === 38`
    - `LIVE_DISPATCH_TOOL_NAMES === 38`
    - `agentPlaybooks === 8`
+   - 仅画布用户可切换节点锁。Agent 对 `locked === true` 的节点只读，返修须新建独立版本，禁止用 `replacesNodeId` 标废原节点。
 5. **必跑门禁**
    - `npx tsc --noEmit`（退出码 0）
    - `npx tsx src/features/canvas-agent/check.ts`（退出码 0）

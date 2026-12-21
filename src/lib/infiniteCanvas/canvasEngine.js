@@ -33,6 +33,7 @@ import {
 } from '../../features/canvas-agent/core/assetLibraryCache.ts';
 import { coerceReferenceImageModel, referenceCapsuleLabel, referenceConnectionOrder } from '../../features/canvas-agent/core/referencePrompt.ts';
 import { bumpCanvasMutation, resetCanvasBridge, setCanvasAgentActivity, syncCanvasBridge } from '../../stores/useCanvasBridgeStore.ts';
+import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../../features/canvas-agent/core/operatingModel.ts';
 import { mergeCanvasThreeWay, normalizeNodeStacks } from './canvasConflictMerge.js';
 import {
     canOrphanOntoCurrent,
@@ -5471,6 +5472,69 @@ function canvasPinSwatchRailHtml(current=''){
         `<button type="button" class="canvas-pin-swatch ${cur === c.id ? 'is-on' : ''}" data-pin-color="${c.id}" style="background:${c.hex}" title="${escapeAttr(langIsEn() ? c.en : c.zh)}" aria-label="${escapeAttr(langIsEn() ? c.en : c.zh)}"></button>`
     ).join('')}</div>`;
 }
+function canvasLockButtonHtml(btnClass='image-action-bar-btn'){
+    return `<button type="button" class="${btnClass} canvas-lock-btn"></button>`;
+}
+function syncCanvasLockButton(host, node){
+    const button = host?.querySelector('.canvas-lock-btn');
+    if(!button) return;
+    const locked = node.locked === true;
+    if(button.getAttribute('aria-pressed') === String(locked)) return;
+    const label = locked ? (langIsEn() ? 'Unlock node' : '解锁节点') : (langIsEn() ? 'Lock against Agent edits' : '锁定节点，防止 Agent 修改');
+    button.setAttribute('aria-pressed', String(locked));
+    button.setAttribute('aria-label', label);
+    if(button.dataset.tooltipStash) button.dataset.tooltipStash = label;
+    else button.title = label;
+    button.innerHTML = `<i data-lucide="${locked ? 'lock' : 'lock-open'}"></i>`;
+    refreshIcons(button);
+}
+function syncCanvasNodeLock(el, node){
+    const badge = el?.querySelector(':scope > .canvas-lock-badge');
+    if(node.locked !== true) badge?.remove();
+    else if(el && !badge){
+        const icon = document.createElement('span');
+        icon.className = 'canvas-lock-badge';
+        icon.setAttribute('role', 'img');
+        icon.setAttribute('aria-label', langIsEn() ? 'Locked' : '已锁定');
+        icon.innerHTML = '<i data-lucide="lock"></i>';
+        el.appendChild(icon);
+        refreshIcons(icon);
+    }
+    if(el) syncCanvasLockButton(el, node);
+    if(imageActionBarNodeId === node.id) syncCanvasLockButton(imageActionBarEl, node);
+    if(textFormatBarNodeId === node.id) syncCanvasLockButton(textFormatBarEl, node);
+}
+function toggleCanvasNodeLock(id){
+    const node = nodes.find(item => item.id === id);
+    if(!node) return;
+    const locking = node.locked !== true;
+    if(locking && (node.running || node.pending || node._pending?.length || agentPendingCount(id) > 0
+        || ['pending','running','queued','executing','generating'].includes(String(node.runStatus || '').toLowerCase()))){
+        canvasRoot.querySelector('.canvas-lock-notice')?.remove();
+        const notice = document.createElement('div');
+        notice.className = 'canvas-lock-notice';
+        notice.setAttribute('role', 'status');
+        notice.textContent = langIsEn() ? 'Wait for generation to finish before locking.' : '节点生成完成后再锁定';
+        canvasRoot.appendChild(notice);
+        setTimeout(() => notice.remove(), 2200);
+        return;
+    }
+    pushUndo();
+    node.locked = locking;
+    scheduleSaveNow();
+    syncCanvasNodeLock(nodesEl?.querySelector(`.node[data-id="${CSS.escape(id)}"]`), node);
+}
+function bindCanvasLockButton(host, node){
+    const button = host.querySelector('.canvas-lock-btn');
+    if(!button) return;
+    syncCanvasLockButton(host, node);
+    button.onclick = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        closeCanvasPinSwatchRail();
+        toggleCanvasNodeLock(node.id);
+    };
+}
 function canvasPinActionBtnHtml(node, { attr='data-action', value='pin', btnClass='image-action-bar-btn' } = {}){
     const color = normalizePinColor(node?.pinColor);
     const on = Boolean(color);
@@ -6338,6 +6402,7 @@ function scrubGeneratorHistoryBloat(gen){
 function serializableCanvasNode(node){
     const copy = {...(node || {})};
     if(copy.pinColor) copy.pinColor = normalizePinColor(copy.pinColor);
+    if(typeof copy.locked !== 'boolean') delete copy.locked;
     // 运行时字段禁止落盘，否则重开会出现假「运行中」/编辑态残留
     delete copy._ltxEditor;
     delete copy.running;
@@ -17599,6 +17664,7 @@ function render(options = {}){
         if(old && keepWholeNodeIds.has(node.id)){
             nodesEl.appendChild(old);
             try { patchNodeHeadStatus(old, node); } catch(_){ /* ignore */ }
+            syncCanvasNodeLock(old, node);
             try { syncNodePinDot(old, node); } catch(_){ /* ignore */ }
             return;
         }
@@ -18361,6 +18427,7 @@ function renderNode(node){
     } else {
         el.appendChild(body);
     }
+    syncCanvasNodeLock(el, node);
     syncNodePinDot(el, node);
     syncNodeStackBadge(el, node.id);
     // 没有图片或文本工具栏的节点也复用同一套 Pin 控件。
@@ -18368,9 +18435,10 @@ function renderNode(node){
         const pin = document.createElement('div');
         pin.className = 'node-pin-tools';
         pin.dataset.noDrag = '1';
-        pin.innerHTML = canvasPinActionBtnHtml(node) + canvasPinSwatchRailHtml(node.pinColor);
+        pin.innerHTML = canvasPinActionBtnHtml(node) + canvasLockButtonHtml() + canvasPinSwatchRailHtml(node.pinColor);
         pin.onpointerdown = pin.onmousedown = e => e.stopPropagation();
         bindCanvasPinControls(pin, node);
+        bindCanvasLockButton(pin, node);
         el.appendChild(pin);
     }
     if(node.type === 'promptGroup') bindPromptGroupOutputDrop(node, el);
@@ -28818,6 +28886,7 @@ function bindImageActionBar(host, target){
     if(!host || !target?.node) return;
     const {node, url, kind, histItem} = target;
     bindCanvasPinControls(host, node);
+    bindCanvasLockButton(host, node);
     const openEdit = (mode) => {
         if(kind === 'image') openImageEditor(node.id, {mode});
         else {
@@ -31352,7 +31421,7 @@ function imageActionBarHtmlForTarget(target){
             <button type="button" class="image-action-bar-btn" data-action="edit" title="${escapeAttr(en ? 'Edit / trim' : '剪辑')}" aria-label="edit"><i data-lucide="scissors"></i></button>
             <button type="button" class="image-action-bar-btn" data-action="capture" title="${escapeAttr(en ? 'Capture frame' : '截帧')}" aria-label="capture"><i data-lucide="camera"></i></button>
             <span class="image-action-bar-sep" aria-hidden="true"></span>
-            ${pinBtn}
+            ${pinBtn}${canvasLockButtonHtml()}
             <button type="button" class="image-action-bar-btn" data-action="save-library" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}" aria-label="save-library"><i data-lucide="folder-plus"></i></button>
             <button type="button" class="image-action-bar-btn" data-action="download" title="${escapeAttr(en ? 'Download' : '下载')}" aria-label="download"><i data-lucide="download"></i></button>
             ${(target?.node?.svgUrl || /\.svg(?:[?#]|$)/i.test(String(target?.url || ''))) ? `<button type="button" class="image-action-bar-btn is-labeled" data-action="download-svg" title="${escapeAttr(en ? 'Download SVG' : '下载 SVG')}"><span>SVG</span></button><button type="button" class="image-action-bar-btn is-labeled" data-action="edit-svg-text" title="${escapeAttr(en ? 'Edit SVG text' : '编辑 SVG 文字')}"><span>${en ? 'Edit SVG' : '编辑文字'}</span></button>` : ''}
@@ -31413,7 +31482,7 @@ function imageActionBarHtmlForTarget(target){
             ${target?.kind === 'image' ? layerDecomposeEntryHtml(target.node) : ''}
             ${target?.kind === 'image' ? psInplaceEntryHtml(target.node) : ''}
             <span class="image-action-bar-sep" aria-hidden="true"></span>
-            ${pinBtn}
+            ${pinBtn}${canvasLockButtonHtml()}
             <button type="button" class="image-action-bar-btn" data-action="save-library" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}" aria-label="save-library"><i data-lucide="folder-plus"></i></button>
             <button type="button" class="image-action-bar-btn" data-action="download" title="${escapeAttr(en ? 'Download' : '下载')}" aria-label="download"><i data-lucide="download"></i></button>
             ${(target?.node?.svgUrl || /\.svg(?:[?#]|$)/i.test(String(target?.url || ''))) ? `<button type="button" class="image-action-bar-btn is-labeled" data-action="download-svg" title="${escapeAttr(en ? 'Download SVG' : '下载 SVG')}"><span>SVG</span></button><button type="button" class="image-action-bar-btn is-labeled" data-action="edit-svg-text" title="${escapeAttr(en ? 'Edit SVG text' : '编辑 SVG 文字')}"><span>${en ? 'Edit SVG' : '编辑文字'}</span></button>` : ''}
@@ -35251,12 +35320,14 @@ function remountTextFormatBar(node){
             <button type="button" class="text-format-bar-btn" data-cmd="insertHorizontalRule" title="${escapeAttr(en ? 'Divider' : '分割线')}"><i data-lucide="minus"></i></button>
             <span class="text-format-bar-sep" aria-hidden="true"></span>
             ${canvasPinActionBtnHtml(node, { attr: 'data-cmd', value: 'pin', btnClass: 'text-format-bar-btn' })}
+            ${canvasLockButtonHtml('text-format-bar-btn')}
             <button type="button" class="text-format-bar-btn" data-cmd="copy" title="${escapeAttr(en ? 'Copy text' : '复制文本')}"><i data-lucide="copy"></i></button>
             <button type="button" class="text-format-bar-btn" data-cmd="saveLibrary" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}"><i data-lucide="folder-plus"></i></button>
             <button type="button" class="text-format-bar-btn" data-cmd="expand" title="${escapeAttr(en ? 'Expand editor' : '展开编辑')}"><i data-lucide="maximize-2"></i></button>
         </div>
     `;
     bindCanvasPinControls(host, node);
+    bindCanvasLockButton(host, node);
     host.querySelector('.text-format-bg-btn')?.addEventListener('click', e => {
         e.preventDefault();
         e.stopPropagation();
@@ -39558,7 +39629,7 @@ function canvasRunTypes(){
 }
 // reason 只给提案卡片看。写进节点会变成画布状态，和「只展示」相反。
 const CANVAS_AGENT_PROTECTED_NODE_KEYS = new Set([
-    'id','type','x','y','running','runStatus','runError','_pending','_cascadeIdx',
+    'id','type','x','y','locked','running','runStatus','runError','_pending','_cascadeIdx',
     '_cascadeFailed','_agentStopRequested','_batchProgress','reason','agentConversationId',
     '__proto__','prototype','constructor',
 ]);
@@ -39782,6 +39853,7 @@ export function applyCanvasAgentActions(rawActions=[], session){
     if(!canvas) throw new Error('Canvas is not open');
     const actions = Array.isArray(rawActions) ? rawActions : [];
     if(!actions.length) return {createdNodeIds:[], idMap:{}};
+    assertAgentActionsUnlocked(actions, nodes);
     const conversationId = String(session && session.conversationId || '').trim();
     const before = snapshotCanvasState();
     const idMap = new Map();
@@ -39842,7 +39914,9 @@ export function applyCanvasAgentActions(rawActions=[], session){
             const nodeId = resolveId(action.nodeId);
             const node = nodes.find(item => item.id === nodeId);
             if(!node) throw new Error(`Canvas node not found: ${nodeId}`);
-            Object.assign(node, canvasAgentSafePatch(flattenCanvasAgentParameters(action.patch)));
+            const patch = flattenCanvasAgentParameters(action.patch);
+            assertAgentPatchAllowed(node, patch);
+            Object.assign(node, canvasAgentSafePatch(patch));
             // update_node_params 的 nodeId 无条件进 invalidationActions 的 roots，
             // 所以改一个 video 的 duration 会让它自己和全部下游标脏。
             // 本轮的留痕直接写活节点、不走 actions，
@@ -39854,6 +39928,7 @@ export function applyCanvasAgentActions(rawActions=[], session){
             const from = resolveId(action.sourceNodeId);
             const to = resolveId(action.targetNodeId);
             if(connections.some(item => item.from === from && item.to === to)) return;
+            assertAgentNodeUnlocked(nodes.find(item => item.id === to), '修改入边');
             if(!canConnect(from, to)) {
                 throw new Error(canvasAgentConnectRejectReason(from, to));
             }
@@ -39940,6 +40015,10 @@ export function executeCanvasAgentNodeSkill(nodeId, onSubmitted){
     const id = String(nodeId || '');
     const node = nodes.find(item => item.id === id);
     if(!node) return Promise.reject(new Error(`Canvas node not found: ${nodeId}`));
+    if(node.locked === true){
+        try { assertAgentNodeUnlocked(node, '重新运行或重抽'); }
+        catch(error) { return Promise.reject(error); }
+    }
     if(!canvasRunTypes().includes(node.type)){
         return rejectCanvasAgentExecution(node, canvasAgentNotExecutableMessage(node));
     }

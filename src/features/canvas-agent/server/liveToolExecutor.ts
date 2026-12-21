@@ -1,3 +1,4 @@
+import { assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../core/operatingModel.js';
 import { isIP } from 'node:net';
 import type Database from 'better-sqlite3';
 import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
@@ -176,6 +177,28 @@ async function readResponseBufferWithLimit(response: Response, maxBytes: number)
 function objectArgs(args: Record<string, unknown>, key: string): Array<Record<string, unknown>> {
   const value = args[key];
   return Array.isArray(value) ? value.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object') : [];
+}
+
+// 只用于 Agent 的增量写入。手工操作及已提交任务的异步回填走各自的保存路径。
+export function assertAgentCanvasWrite(nodes: Record<string, unknown>[], ops: CanvasPatchOp[]): void {
+  const byId = new Map(nodes.map(node => [String(node.id), node]));
+  for (const op of ops) {
+    if (op.op === 'patch_node') {
+      assertAgentPatchAllowed(byId.get(op.nodeId.trim()), op.patch);
+    } else if (op.op === 'upsert_node') {
+      if (Object.hasOwn(op.node, 'locked')) throw new Error('只有画布用户可以锁定或解锁节点。');
+      assertAgentNodeUnlocked(byId.get(String(op.node.id).trim()), '覆盖');
+      const oldId = String(op.node.replacesNodeId || '').trim().split(':').pop();
+      if (oldId) assertAgentNodeUnlocked(byId.get(oldId), '替换或标废');
+    } else if (op.op === 'add_edges') {
+      for (const edge of op.edges) {
+        const target = String(edge.to ?? edge.targetNodeId ?? edge.target ?? '').trim();
+        assertAgentNodeUnlocked(byId.get(target), '修改入边');
+      }
+    } else {
+      throw new Error('Agent 不支持直接删除节点或替换整板连线。');
+    }
+  }
 }
 
 function readCanvasDoc(ctx: LiveToolContext) {
@@ -590,8 +613,16 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
   const created: Array<Record<string, unknown>> = [];
   const updated: Array<Record<string, unknown>> = [];
   const modelWarnings = new Map<string, string>();
-  for (const raw of objectArgs(args, 'nodes')) {
-    const params = (raw.initialParams || {}) as Record<string, unknown>;
+  // 先校验整批，再分配临时 ID、移动或标废旧节点。
+  const requests = objectArgs(args, 'nodes').map(raw => {
+    const params = { ...((raw.initialParams || {}) as Record<string, unknown>) };
+    delete params.locked;
+    const key = String(params.replacesNodeId || '').trim().split(':').pop() || '';
+    const replacedId = ctx.turnIdMap[key] || key;
+    if (replacedId) assertAgentNodeUnlocked(nodes.find(node => node.id === replacedId), '替换或标废');
+    return { raw, params, replacedId };
+  });
+  for (const { raw, params, replacedId } of requests) {
     if (String(params.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
     const type = String(raw.nodeType || 'image');
     const id = `${type === 'video' ? 'vid' : type === 'generator' ? 'gen' : 'img'}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
@@ -609,7 +640,6 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     }
     created.push(node);
     nodes.push(node);
-    const replacedId = String(params.replacesNodeId || '').split(':').pop() || '';
     if (replacedId) {
       const deprecated = markReplacedNodeDeprecated(nodes, replacedId, id);
       if (deprecated) updated.push(deprecated);
@@ -682,7 +712,12 @@ async function connectWorkflowEdgesHandler(ctx: LiveToolContext, args: Record<st
   const { nodes, connections } = readCanvasDoc(ctx);
   const ids = new Set(nodes.map((node) => String(node.id || '')));
   const newEdges: Array<Record<string, unknown>> = [];
-  for (const raw of objectArgs(args, 'edges')) {
+  const edges = objectArgs(args, 'edges');
+  for (const raw of edges) {
+    const key = String(raw.targetNodeId || '');
+    assertAgentNodeUnlocked(nodes.find(node => node.id === (ctx.turnIdMap[key] || key)), '修改入边');
+  }
+  for (const raw of edges) {
     const from = ctx.turnIdMap[String(raw.sourceNodeId || '')] || String(raw.sourceNodeId || '');
     const to = ctx.turnIdMap[String(raw.targetNodeId || '')] || String(raw.targetNodeId || '');
     if (!ids.has(from) || !ids.has(to)) throw new Error(`连线节点不存在：${from} → ${to}`);
@@ -737,6 +772,7 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
     const resolvedId = ctx.turnIdMap[String(raw.nodeId || '')] || String(raw.nodeId || '');
     const target = nodes.find((node) => String(node.id || '') === resolvedId);
     if (!target) throw new Error(`节点不存在：${String(raw.nodeId || '')}`);
+    assertAgentNodeUnlocked(target, '原地改参或改名');
     const targetId = String(target.id || '');
     const runStatus = String(target.runStatus || '').toLowerCase();
     if (['pending', 'running', 'queued'].includes(runStatus) || executingNodeIds.has(targetId)) {
@@ -818,9 +854,14 @@ async function arrangeCanvasLayoutHandler(ctx: LiveToolContext, args: Record<str
   const nodeById = new Map(nodes.map((node) => [String(node.id || ''), node]));
   const ops: CanvasPatchOp[] = [];
   const updatedNodes: Array<Record<string, unknown>> = [];
+  let skippedLocked = 0;
   for (const u of layout.updates) {
     const target = nodeById.get(u.id);
     if (!target) continue;
+    if (target.locked === true) {
+      skippedLocked++;
+      continue;
+    }
     if (Number(target.x) === u.x && Number(target.y) === u.y) continue;
     ops.push({
       op: 'patch_node',
@@ -839,7 +880,8 @@ async function arrangeCanvasLayoutHandler(ctx: LiveToolContext, args: Record<str
     content: JSON.stringify({
       ok: true,
       mode: layout.mode,
-      arrangedCount: layout.arrangedCount,
+      arrangedCount: layout.arrangedCount - skippedLocked,
+      ...(skippedLocked ? { skippedLocked } : {}),
       movedCount: ops.length,
       componentsCount: layout.componentsCount,
       bounds: layout.bounds,
@@ -874,6 +916,9 @@ async function extractVideoFramesHandler(ctx: LiveToolContext, args: Record<stri
 
 async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const { nodes, connections } = readCanvasDoc(ctx);
+  const rawReuseId = String(args.reuseNodeId || '').trim();
+  const resolvedReuseId = rawReuseId ? (ctx.turnIdMap[rawReuseId] || rawReuseId) : '';
+  if (resolvedReuseId) assertAgentNodeUnlocked(nodes.find(node => node.id === resolvedReuseId), '合成覆盖');
   const rawVideos = objectArgs(args, 'videoList');
   if (!rawVideos.length) throw new Error('composite_video 需要 videoList');
   const composite = await compositeVideos({
@@ -909,8 +954,6 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
     width: composite.width,
     height: composite.height,
   };
-  const rawReuseId = String(args.reuseNodeId || '').trim();
-  const resolvedReuseId = rawReuseId ? (ctx.turnIdMap[rawReuseId] || rawReuseId) : '';
   const existingReuseNode = resolvedReuseId
     ? nodes.find((item) => String(item.id || '') === resolvedReuseId && String(item.type || item.nodeType || '') === 'video')
     : undefined;

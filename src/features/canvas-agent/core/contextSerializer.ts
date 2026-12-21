@@ -150,6 +150,7 @@ function mediaUrls(node: CanvasNodeSnapshot): string[] {
 
 function compactNode(node: CanvasNodeSnapshot, textMax = MAX_TEXT): Record<string, unknown> {
   const output: Record<string, unknown> = { id: node.id, type: node.type };
+  if (node.locked === true) output.locked = true;
   for (const key of TEXT_KEYS) {
     const value = node[key];
     if (typeof value === 'string' && value.trim()) output[key] = compactText(value, textMax);

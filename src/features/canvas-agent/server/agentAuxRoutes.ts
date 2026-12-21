@@ -253,18 +253,23 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
         } catch {
           return res.status(404).json({ error: '画布不存在' });
         }
-        const plan = rollbackCanvasPlan({
-          before: {
-            nodes: snapshot.nodes as Array<Record<string, unknown> & { id: string }>,
-            connections: snapshot.connections as Array<{ id: string; from: string; to: string }>,
-          },
-          current: {
-            nodes: (Array.isArray(current.nodes) ? current.nodes : []) as Array<Record<string, unknown> & { id: string }>,
-            connections: (Array.isArray(current.connections) ? current.connections : []) as Array<{ id: string; from: string; to: string }>,
-          },
-          actions: context.actions,
-          createdNodeIds: context.effectedNodeIds,
-        });
+        let plan: ReturnType<typeof rollbackCanvasPlan>;
+        try {
+          plan = rollbackCanvasPlan({
+            before: {
+              nodes: snapshot.nodes as Array<Record<string, unknown> & { id: string }>,
+              connections: snapshot.connections as Array<{ id: string; from: string; to: string }>,
+            },
+            current: {
+              nodes: (Array.isArray(current.nodes) ? current.nodes : []) as Array<Record<string, unknown> & { id: string }>,
+              connections: (Array.isArray(current.connections) ? current.connections : []) as Array<{ id: string; from: string; to: string }>,
+            },
+            actions: context.actions,
+            createdNodeIds: context.effectedNodeIds,
+          });
+        } catch (error) {
+          return res.status(409).json({ error: error instanceof Error ? error.message : String(error) });
+        }
         if (req.body?.dryRun) return res.json({ dryRun: true, summary: plan.summary });
         try {
           saveCanvas(context.canvasId, {
