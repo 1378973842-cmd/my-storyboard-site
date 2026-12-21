@@ -48,7 +48,7 @@ import { citationsInUserMessage } from '../core/referencePrompt.js';
 import { COMBAT_ANCHOR_NOTICE, COMBAT_OPPONENT_NOTICE, COMBAT_REVIEW_NOTICE, COMBAT_SCENE_NOTICE, combatStageDecision } from '../core/combatStage.js';
 import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, shouldAutoApproveVideoRun, shouldBlockDuplicateRun } from '../core/runProposal.js';
 import { createStreamTextFilter } from '../core/streamFilter.js';
-import { callModel, parseToolCalls, safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
+import { callModel, ModelConnectTimeoutError, parseToolCalls, safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
 import { registerCanvasAgentAuxRoutes } from './agentAuxRoutes.js';
 import {
   buildCanvasChangelogPrompt,
@@ -2387,15 +2387,16 @@ export function registerCanvasAgentRoutes(
         && !hasDetailedBrief
         && (!taskForTurn || Boolean(taskForTurn.preparing))
         && (gateStage === '' || gateStage === 'direction' || gateStage === 'params');
-      const isAbortedError = (err: unknown): boolean => Boolean(
+      const shouldStopRetrying = (err: unknown): boolean => Boolean(
         controller.signal.aborted
+        || err instanceof ModelConnectTimeoutError
         || (err instanceof Error && (err.name === 'AbortError' || err.message === '请求已中止')),
       );
       try {
         const deferAskForSkillLoad = !isSelfCheckRuntime && (!effectivePlaybookId || Boolean(requestedPlaybookId));
         first = await callTurnModel(model, messages, true, controller.signal, forceAsk && !deferAskForSkillLoad);
       } catch (toolCallError) {
-        if (isAbortedError(toolCallError)) throw toolCallError;
+        if (shouldStopRetrying(toolCallError)) throw toolCallError;
         const cause = (toolCallError as { cause?: { code?: unknown; message?: unknown } } | null)?.cause;
         console.warn(
           '[canvas-agent] forced ask_user unavailable, retrying auto tools:',
@@ -2405,7 +2406,7 @@ export function registerCanvasAgentRoutes(
         try {
           first = await callTurnModel(model, messages, true, controller.signal);
         } catch (fallbackError) {
-          if (isAbortedError(fallbackError)) throw fallbackError;
+          if (shouldStopRetrying(fallbackError)) throw fallbackError;
           const fallbackCause = (fallbackError as { cause?: { code?: unknown; message?: unknown } } | null)?.cause;
           console.warn(
             '[canvas-agent] native tools unavailable, retrying structured fallback:',

@@ -1,10 +1,10 @@
 export const AGENT_MODEL_STORAGE_KEY = 'canvas-agent:agent-model';
 
 export const AGENT_MODEL_OPTIONS = [
-  { id: 'sub2api:gpt-6.2-sol', label: 'GPT-6.2 Sol (Sub2API) · 推荐' },
+  { id: 'moonshot:kimi-k3.1-pro', label: 'Kimi K3.1 Pro (直连) · 推荐' },
+  { id: 'sub2api:gpt-6.2-sol', label: 'GPT-6.2 Sol (Sub2API)' },
   { id: 'sub2api:gpt-6.3-astra', label: 'GPT-6.3 Astra (Sub2API) · 旗舰' },
   { id: 'moonshot:kimi-k3.1-pro-highspeed', label: 'Kimi K3.1 Pro Highspeed (直连)' },
-  { id: 'moonshot:kimi-k3.1-pro', label: 'Kimi K3.1 Pro (直连)' },
 ] as const;
 
 export type AgentModelId = typeof AGENT_MODEL_OPTIONS[number]['id'];

@@ -212,7 +212,7 @@ function appendImageEdit504Hint(details: string): string {
 setGlobalDispatcher(new Agent({
   headersTimeout: 300000, // 5 minutes
   bodyTimeout: 300000,    // 5 minutes
-  connectTimeout: 60000   // 1 minute
+  connectTimeout: 10_000  // 10 seconds
 }));
 
 function extractJSON(content: string): any {

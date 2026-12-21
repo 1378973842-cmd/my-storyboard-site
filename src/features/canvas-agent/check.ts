@@ -80,7 +80,7 @@ import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_H
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
-import { parseToolCalls } from './server/llmClient';
+import { ModelConnectTimeoutError, parseToolCalls } from './server/llmClient';
 import {
   CHANNEL_RULES,
   SYSTEM_PROMPT,
@@ -3905,8 +3905,9 @@ assert.match(approvalPanelSource, /expireRunApproval/);
 // 主页 → Agent 一次性交接：不能误消费其它画布，也不能重复消费。
 assert.equal(AGENT_MODEL_STORAGE_KEY, 'canvas-agent:agent-model');
 assert.deepEqual(AGENT_MODEL_OPTIONS.map(({ id }) => id), [
+  'moonshot:kimi-k3.1-pro',
   'sub2api:gpt-6.2-sol', 'sub2api:gpt-6.3-astra',
-  'moonshot:kimi-k3.1-pro-highspeed', 'moonshot:kimi-k3.1-pro',
+  'moonshot:kimi-k3.1-pro-highspeed',
 ]);
 setPendingHomeAgentLaunch({
   canvasId: 'home-canvas-a',
@@ -8682,9 +8683,9 @@ try {
     assert.equal(chatRes.status, 200);
     const chatBody = await chatRes.text();
     assert.match(chatBody, /"hasActiveWorkflow":false/);
-    assert.match(chatBody, /"model":"sub2api:gpt-6\.2-sol"/);
+    assert.match(chatBody, /"model":"moonshot:kimi-k3\.1-pro"/);
     assert.deepEqual(guardDb.prepare('SELECT model FROM canvas_agent_turns WHERE conversation_id = ?').get(conv.id),
-      { model: 'sub2api:gpt-6.2-sol' });
+      { model: 'moonshot:kimi-k3.1-pro' });
 
     const stageAfterDirect = readConversationStageData(guardDb, 'user-guard-1', conv.id);
     assert.equal(stageAfterDirect.stage, '');
@@ -11967,7 +11968,7 @@ async function runSub2ApiRegression(): Promise<void> {
     assert.equal(last.body.max_output_tokens, 4096);
     assert.equal('tools' in last.body, false);
     console.log('[Sub2API] 五档推理、非法值回退、历史压缩覆盖为 low 且输出上限 4096 通过');
-    const defaultModel = 'sub2api:gpt-6.2-sol';
+    const defaultModel = 'moonshot:kimi-k3.1-pro';
     memoryStorage.removeItem(AGENT_MODEL_STORAGE_KEY);
     assert.equal(readStoredAgentModel(), defaultModel);
     for (const { id } of AGENT_MODEL_OPTIONS) {
@@ -11981,12 +11982,12 @@ async function runSub2ApiRegression(): Promise<void> {
       assert.equal(writeStoredAgentModel(old), defaultModel);
       for (const tools of [true, false]) {
         await callModel(old, messages, tools, signal);
-        assert.equal(calls.at(-1)?.url, 'https://sub2api.invalid/v1/responses');
-        assert.equal(calls.at(-1)?.body.model, 'gpt-6.2-sol');
+        assert.equal(calls.at(-1)?.url, 'https://kimi.invalid/v1/chat/completions');
+        assert.equal(calls.at(-1)?.body.model, 'kimi-k3.1-pro');
       }
     }
     memoryStorage.removeItem(AGENT_MODEL_STORAGE_KEY);
-    console.log('[Sub2API] 四项菜单、默认 Sol、旧模型本地存储与后端有/无工具回落通过');
+    console.log('[画布模型] 默认 Kimi K3.1 Pro、保留 Sub2API、旧模型迁移通过');
     await callModel('apimart:gpt-6.1', messages, true, signal);
     assert.equal(calls.at(-1)?.url, 'https://apimart.invalid/v1/responses');
     assert.equal(calls.at(-1)?.body.reasoning, undefined);
@@ -11996,6 +11997,18 @@ async function runSub2ApiRegression(): Promise<void> {
     assert.equal(calls.at(-1)?.url, 'https://kimi.invalid/v1/chat/completions');
     assert.equal(calls.at(-1)?.body.reasoning_effort, 'high');
     console.log('[Sub2API] 其他显式配置的 APIMart 模型和 Kimi 原有路由通过');
+    for (const target of [model, defaultModel]) {
+      let attempts = 0;
+      globalThis.fetch = async () => {
+        attempts++;
+        const cause = Object.assign(new Error('connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' });
+        throw target === model ? new TypeError('fetch failed', { cause }) : cause;
+      };
+      await assert.rejects(callModel(target, messages, true, signal),
+        (err: unknown) => err instanceof ModelConnectTimeoutError && /连接超时.*切换模型/.test(err.message));
+      assert.equal(attempts, 1);
+    }
+    console.log('[连接超时] Sub2API 与 Kimi 均只发起一次请求，提示切换模型');
   } finally {
     globalThis.fetch = fetchBefore;
     process.env = env;

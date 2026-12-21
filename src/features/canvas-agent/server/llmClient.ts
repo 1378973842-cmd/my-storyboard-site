@@ -426,6 +426,17 @@ export function formatFetchErrorDetail(error: unknown): string {
   return cause && !message.includes(cause) ? `${message}（cause: ${cause}）` : message;
 }
 
+export class ModelConnectTimeoutError extends Error {
+  readonly code = 'UND_ERR_CONNECT_TIMEOUT';
+}
+
+function failFastOnConnectTimeout(error: unknown): void {
+  const err = error as { code?: unknown; cause?: { code?: unknown } } | null;
+  if (err?.code === 'UND_ERR_CONNECT_TIMEOUT' || err?.cause?.code === 'UND_ERR_CONNECT_TIMEOUT') {
+    throw new ModelConnectTimeoutError('无法连接模型服务（连接超时），请切换模型后重试。');
+  }
+}
+
 function isRetryableResponsesError(error: unknown): boolean {
   const row = (error || {}) as { name?: unknown; message?: unknown; cause?: { code?: unknown; message?: unknown } };
   const name = String(row.name || '');
@@ -545,6 +556,7 @@ export async function callModelViaResponses(
       if (signal.aborted || (error instanceof Error && error.message === '请求已中止')) {
         throw new Error('请求已中止');
       }
+      failFastOnConnectTimeout(error);
       if (timedOut) {
         console.warn('[canvas-agent] responses llm timeout', {
           model,
@@ -782,6 +794,7 @@ export async function callModel(
       if (signal.aborted || (error instanceof Error && error.message === '请求已中止')) {
         throw new Error('请求已中止');
       }
+      failFastOnConnectTimeout(error);
       const hasFallback = Boolean(fallbackModel && model !== fallbackModel);
       if (timedOut) {
         console.warn('[canvas-agent] llm timeout', {
