@@ -12722,7 +12722,7 @@ async function seekVideoFrameForCapture(video, errMsg){
         await waitVideoSeek(video, targetTime, errMsg);
     } else if(atTarget && targetTime <= 0.0005){
         await waitVideoSeek(video, Math.min(0.001, duration || 0.001), errMsg);
-        if(targetTime > 0) await waitVideoSeek(video, targetTime, errMsg);
+        await waitVideoSeek(video, targetTime, errMsg);
     } else {
         await waitVideoSeek(video, targetTime, errMsg);
     }
@@ -12829,19 +12829,18 @@ async function seekVideoForCaptureMode(video, mode='current'){
     const errMsg = langIsEn()
         ? 'Failed to decode this frame. Scrub the timeline and try again.'
         : '无法解码当前帧，请拖动进度条后再截取。';
-    await waitForVideoFrameReady(video);
+    video.pause();
     const restoreAt = Number(video.currentTime) || 0;
+    await waitForVideoFrameReady(video);
     const duration = Number.isFinite(video.duration) ? video.duration : 0;
     const m = String(mode || 'current');
     if(m === 'first'){
         await waitVideoSeek(video, 0, errMsg);
         await waitVideoPaintSync();
     } else if(m === 'last'){
-        const t = duration > 0 ? Math.max(0, duration - 0.05) : restoreAt;
+        const t = duration > 0 ? Math.max(0, duration - 0.001) : restoreAt;
         await waitVideoSeek(video, t, errMsg);
         await waitVideoPaintSync();
-    } else {
-        await seekVideoFrameForCapture(video, errMsg);
     }
     return restoreAt;
 }
@@ -12958,7 +12957,10 @@ async function captureVideoFrameFromNode(nodeId, opts={}){
     const ctx = canvas.getContext('2d', {willReadFrequently:true});
     if(!ctx) throw new Error(langIsEn() ? 'Failed to capture frame' : '截取失败');
     ctx.drawImage(video, 0, 0, w, h);
-    const captureTime = Number(video.currentTime) || 0;
+    const captureTime = video.currentTime;
+    const videoFrameContext = Number.isFinite(captureTime)
+        ? sourceFrameContext(nodeId, captureTime, video.duration, videoFrameFps(video))
+        : undefined;
     if(mode === 'first' || mode === 'last'){
         try { await waitVideoSeek(video, restoreAt, langIsEn() ? 'Seek restore failed' : '恢复进度失败'); }
         catch(_){ /* 截帧已成功，恢复失败可忽略 */ }
@@ -12984,8 +12986,11 @@ async function captureVideoFrameFromNode(nodeId, opts={}){
         : mode === 'last'
             ? (langIsEn() ? `${baseName} · last frame` : `${baseName} · 尾帧`)
             : (langIsEn() ? `${baseName} · frame` : `${baseName} · 当前帧`);
-    const imgNode = commitCanvasOperation(operation, node =>
-        placeCapturedFrameImageNode(node, file.url, file.name || label, {nw:w, nh:h}));
+    const imgNode = commitCanvasOperation(operation, node => {
+        const frame = placeCapturedFrameImageNode(node, file.url, file.name || label, {nw:w, nh:h});
+        if(frame && videoFrameContext) frame.videoFrameContext = videoFrameContext;
+        return frame;
+    });
     if(!imgNode) return null;
     selected.clear();
     selected.add(node.id);
@@ -13053,6 +13058,7 @@ function bindVideoCaptureFrame(body, node){
     const btn = body.querySelector('.btn-capture-frame');
     const video = body.querySelector('video');
     if(!btn || !video) return;
+    bindVideoFrameControls(video.closest('.video-player-wrap'), video, node);
     btn.onmousedown = e => {
         e.preventDefault();
         e.stopPropagation();
@@ -13108,11 +13114,11 @@ function attachVideoTrimPreview(opts={}){
                 try { video.currentTime = r.startSec; } catch(_){ /* ignore */ }
                 return;
             }
-            if(t >= r.endSec - 0.04){
+            if(video.paused){
+                // 暂停逐帧定位可停在选区最后 40ms，不能被播放循环拉回起点。
+                if(t >= r.endSec) video.currentTime = Math.max(r.startSec, r.endSec - 0.001);
+            } else if(t >= r.endSec - 0.04){
                 try { video.currentTime = r.startSec; } catch(_){ /* ignore */ }
-                if(video.paused){
-                    /* 停在选区起点 */
-                }
             }
         };
         const handlers = {
@@ -13146,7 +13152,7 @@ function attachVideoTrimPreview(opts={}){
         try { video.currentTime = Math.max(r.startSec, r.endSec - 0.05); } catch(_){ /* ignore */ }
     } else if(opts.seek === 'start' || opts.seek === 'keep'){
         const t = Number(video.currentTime) || 0;
-        if(opts.seek === 'start' || t < r.startSec - 0.02 || t >= r.endSec - 0.04){
+        if(opts.seek === 'start' || t < r.startSec - 0.02 || t >= r.endSec){
             try { video.currentTime = r.startSec; } catch(_){ /* ignore */ }
         }
     }
@@ -16308,7 +16314,10 @@ function spawnEditedImageNodeFromSource(file, sourceNode, opts={}){
     }
     const origin = normalizeImageEditOrigin(opts.editOrigin || imageEditMode);
     if(origin) next.editOrigin = origin;
-    if(origin === 'brush') next.annotationSourceId = sourceNode.id;
+    if(origin === 'brush'){
+        next.annotationSourceId = sourceNode.id;
+        if(sourceNode.videoFrameContext) next.videoFrameContext = {...sourceNode.videoFrameContext};
+    }
     // 记录原图 URL，供放大查看里的「原图 vs 结果」滑块对比
     const sourceUrl = String(opts.sourceUrl || '').trim();
     if(sourceUrl) next._editSourceUrl = sourceUrl;
@@ -18128,7 +18137,7 @@ function renderNode(node){
             body.innerHTML = `${floatBadge}<div class="image-preview-wrap">${previewInner}${skipBadge}</div>${stillCaption}`;
             if(!missing && mediaKind !== 'image'){
                 const mediaHtml = mediaKind === 'video'
-                    ? `<div class="media-card video-card"><div class="video-player-wrap"><video src="${escapeAttr(node.url)}" data-url="${escapeAttr(node.url)}" controls preload="auto" playsinline disablepictureinpicture controlslist="nodownload noplaybackrate noremoteplayback"></video><button type="button" class="btn-capture-frame">${langIsEn() ? 'Capture frame' : '截取当前帧'}</button></div></div>`
+                    ? `<div class="media-card video-card"><div class="video-player-wrap"><video src="${escapeAttr(node.url)}" data-url="${escapeAttr(node.url)}" controls preload="auto" playsinline disablepictureinpicture controlslist="nodownload noplaybackrate noremoteplayback"></video>${videoFrameControlsHtml()}<button type="button" class="btn-capture-frame">${langIsEn() ? 'Capture frame' : '截取当前帧'}</button></div></div>`
                     : `<div class="media-card audio-card"><i data-lucide="file-audio" class="w-8 h-8"></i><div class="audio-title">${escapeHtml(node.name || 'Audio')}</div><div class="audio-sub">AUDIO</div><audio src="${escapeAttr(node.url)}" data-url="${escapeAttr(node.url)}" controls preload="metadata"></audio></div>`;
                 body.innerHTML = `${floatBadge}<div class="image-preview-wrap">${mediaHtml}</div><div class="image-caption text-[11px] text-gray-400 truncate">${escapeHtml(node.name || nodeTitleForMedia(node))}</div>`;
                 if(mediaKind === 'video') bindVideoCaptureFrame(body, node);
@@ -26243,8 +26252,6 @@ function bindGenStageVideoPlayers(root, node){
         const muteBtn = shell.querySelector('[data-video-action="mute"]');
         const expandBtn = shell.querySelector('[data-video-action="expand"]');
         const seek = shell.querySelector('.gen-stage-video-seek');
-        const tcur = shell.querySelector('.gen-stage-video-tcur');
-        const tdur = shell.querySelector('.gen-stage-video-tdur');
         // 收起+生成中：播放器控件禁用（展开格看进度仍可点右上角 expand）
         const controlsLocked = () => {
             const stage = shell.closest('.gen-stage');
@@ -26270,26 +26277,7 @@ function bindGenStageVideoPlayers(root, node){
         const trimRangeForNode = () => (
             videoTrimState?.nodeId === node.id ? videoTrimRangeSecs() : null
         );
-        const syncTime = () => {
-            const trim = trimRangeForNode();
-            if(trim){
-                const clipDur = Math.max(0.05, trim.endSec - trim.startSec);
-                const cur = Math.max(0, Math.min(clipDur, (Number(video.currentTime) || 0) - trim.startSec));
-                if(tcur) tcur.textContent = formatGenStageVideoTime(cur);
-                if(tdur) tdur.textContent = formatGenStageVideoTime(clipDur);
-                if(seek && !seek.matches(':active')){
-                    seek.value = String(Math.round((cur / clipDur) * 1000));
-                }
-                return;
-            }
-            const dur = Number(video.duration);
-            const cur = Number(video.currentTime) || 0;
-            if(tcur) tcur.textContent = formatGenStageVideoTime(cur);
-            if(tdur) tdur.textContent = Number.isFinite(dur) ? formatGenStageVideoTime(dur) : '0.0s';
-            if(seek && Number.isFinite(dur) && dur > 0 && !seek.matches(':active')){
-                seek.value = String(Math.round((cur / dur) * 1000));
-            }
-        };
+        const syncTime = bindVideoFrameControls(shell, video, node, controlsLocked);
         shell.querySelectorAll('button, input').forEach(el => {
             el.onmousedown = e => e.stopPropagation();
             el.ondblclick = e => { e.preventDefault(); e.stopPropagation(); };
@@ -26356,8 +26344,6 @@ function bindGenStageVideoPlayers(root, node){
         video.onplay = syncPlayIcon;
         video.onpause = syncPlayIcon;
         video.onended = () => { syncPlayIcon(); syncTime(); };
-        video.ontimeupdate = syncTime;
-        video.onloadedmetadata = syncTime;
         syncPlayIcon();
         syncMuteIcon();
         syncTime();
@@ -26370,10 +26356,95 @@ function genStageMediaHtml(url, className=''){
     }
     return `<img${cls} src="${escapeAttr(canvasThumbUrl(url))}" data-full-src="${escapeAttr(url)}" alt="" draggable="false" loading="eager" decoding="async">`;
 }
+const VIDEO_FRAME_RATES = [24, 25, 30, 50, 60];
+function videoFrameFps(video){
+    const fps = Number(video.dataset.frameFps);
+    return VIDEO_FRAME_RATES.includes(fps) ? fps : 24;
+}
 function formatGenStageVideoTime(sec){
-    const n = Math.max(0, Number(sec) || 0);
-    if(!Number.isFinite(n)) return '0.0s';
-    return `${n.toFixed(1)}s`;
+    const ms = Number.isFinite(sec) ? Math.round(Math.max(0, sec) * 1000) : 0;
+    const pad = n => String(n).padStart(2, '0');
+    return `${pad(Math.floor(ms / 60000))}:${pad(Math.floor(ms / 1000) % 60)}.${String(ms % 1000).padStart(3, '0')}`;
+}
+function sourceFrameContext(nodeId, time, duration, fps){
+    const limit = Number.isFinite(duration) && duration > 0 ? duration : Infinity;
+    const t = Math.min(limit, Math.max(0, Number(time) || 0));
+    const last = Math.max(1, Math.ceil(limit * fps - 1e-6));
+    const sourceFrame = Math.min(last, Math.floor(t * fps + 1e-6) + 1);
+    return {nodeId, timecode:formatGenStageVideoTime(t), sourceFrame, fps};
+}
+function videoStepTarget(time, direction, fps, start, end){
+    // duration 为开区间终点。自然播完再后退时从最后一帧起算。
+    const lastStart = Math.max(start, (Math.ceil(end * fps - 1e-6) - 1) / fps);
+    const current = time >= end ? lastStart : Math.max(start, time);
+    const next = current + direction / fps;
+    // 媒体时钟常量化到微秒。仅在帧边界向上取整，避免 1/24 被截成 0.041666 后仍显示第 1 帧。
+    const target = next >= end - 1e-8 ? Math.max(current, lastStart) : Math.max(start, next);
+    const nearest = Math.round(target * fps) / fps;
+    const rounded = Math.ceil(nearest * 1e6 - 1e-6) / 1e6;
+    return Math.abs(target - nearest) <= 1.01e-6 && rounded >= start && rounded < end ? rounded : target;
+}
+function videoFrameControlsHtml(){
+    const en = langIsEn();
+    const unit = en ? '1f' : '1帧';
+    return `<div class="video-frame-controls">
+        <button type="button" data-frame-step="-1" title="${en ? 'Previous frame' : '上一帧'}">◀ ${unit}</button>
+        <span class="gen-stage-video-tcur"></span>
+        <button type="button" data-frame-step="1" title="${en ? 'Next frame' : '下一帧'}">▶ ${unit}</button>
+        <button type="button" class="video-frame-fps" title="${en ? 'Change estimated FPS' : '切换估算帧率'}"></button>
+        <span class="video-frame-clip"></span>
+    </div>`;
+}
+function bindVideoFrameControls(shell, video, node, controlsLocked = () => false){
+    const bar = shell.querySelector('.video-frame-controls');
+    const clock = bar.querySelector('.gen-stage-video-tcur');
+    const clip = bar.querySelector('.video-frame-clip');
+    const rate = bar.querySelector('.video-frame-fps');
+    const seek = shell.querySelector('.gen-stage-video-seek');
+    const range = () => videoTrimState?._previewVideo === video ? videoTrimRangeSecs() : null;
+    const syncTime = () => {
+        const trim = range();
+        const duration = video.duration;
+        const time = video.currentTime || 0;
+        const frame = sourceFrameContext(node.id, time, duration, videoFrameFps(video));
+        const cur = trim ? Math.max(0, time - trim.startSec) : time;
+        const length = trim ? trim.endSec - trim.startSec : duration;
+        const en = langIsEn();
+        const prefix = trim ? (en ? 'Source ' : '源 ') : '';
+        clock.textContent = `${prefix}${frame.timecode} / ${formatGenStageVideoTime(duration)}`;
+        clip.textContent = trim ? `${en ? 'Clip' : '选区'} ${formatGenStageVideoTime(Math.min(cur, length))} / ${formatGenStageVideoTime(length)}` : '';
+        rate.textContent = `≈ ${en ? '#' + frame.sourceFrame : '第' + frame.sourceFrame + '帧'} · ${frame.fps} fps`;
+        if(seek && Number.isFinite(length) && length > 0 && !seek.matches(':active')){
+            seek.value = String(Math.round(cur / length * 1000));
+        }
+    };
+    bar.onpointerdown = bar.onmousedown = bar.ondblclick = e => e.stopPropagation();
+    bar.onclick = async e => {
+        e.stopPropagation();
+        const button = e.target.closest('button');
+        if(!button || controlsLocked()) return;
+        if(button === rate){
+            const index = VIDEO_FRAME_RATES.indexOf(videoFrameFps(video));
+            video.dataset.frameFps = String(VIDEO_FRAME_RATES[(index + 1) % VIDEO_FRAME_RATES.length]);
+            syncTime();
+            return;
+        }
+        video.pause();
+        if(!Number.isFinite(video.duration) || video.duration <= 0) return;
+        const trim = range();
+        const end = Math.min(video.duration, trim?.endSec ?? video.duration);
+        const target = videoStepTarget(video.currentTime, Number(button.dataset.frameStep), videoFrameFps(video), trim?.startSec ?? 0, end);
+        try {
+            await waitVideoSeek(video, target, langIsEn() ? 'Seek failed' : '逐帧定位失败');
+            await waitVideoPaintSync();
+        } catch(err) {
+            softAlert(err.message);
+        }
+        syncTime();
+    };
+    video.ontimeupdate = video.onseeked = video.onloadedmetadata = video.ondurationchange = syncTime;
+    syncTime();
+    return syncTime;
 }
 /** 视频台播放器：左上静音+收藏，底栏播放/进度/时长/放大（对齐参考） */
 function genStageVideoPlayerHtml(url){
@@ -26391,11 +26462,10 @@ function genStageVideoPlayerHtml(url){
             <button type="button" class="gen-stage-video-chip" data-video-action="mute" title="${escapeAttr(muteTitle)}" aria-label="${escapeAttr(muteTitle)}"><i data-lucide="volume-x"></i></button>
             <button type="button" class="gen-stage-video-chip gen-stage-cover-fav${favActive ? ' is-active' : ''}" data-action="fav" data-url="${safe}" title="${escapeAttr(favTitle)}" aria-pressed="${favActive ? 'true' : 'false'}"><i data-lucide="star"></i></button>
         </div>
+        ${videoFrameControlsHtml()}
         <div class="gen-stage-video-bar">
             <button type="button" class="gen-stage-video-bar-btn" data-video-action="play" title="${escapeAttr(playTitle)}" aria-label="${escapeAttr(playTitle)}"><i data-lucide="play"></i></button>
-            <span class="gen-stage-video-tcur" aria-live="off">0.0s</span>
             <input class="gen-stage-video-seek" type="range" min="0" max="1000" value="0" step="1" aria-label="${escapeAttr(langIsEn() ? 'Seek' : '进度')}">
-            <span class="gen-stage-video-tdur">0.0s</span>
             <button type="button" class="gen-stage-video-bar-btn" data-video-action="expand" title="${escapeAttr(expandTitle)}" aria-label="${escapeAttr(expandTitle)}"><i data-lucide="maximize"></i></button>
         </div>
     </div>`;
@@ -28867,20 +28937,25 @@ async function openAssetLibrarySaveModal(url, name='', items=null){
 function isVideoActionBarKind(kind){
     return kind === 'video-image' || kind === 'video-gen';
 }
-function attachNodesToAgent(nodeIds){
+function attachNodesToAgent(nodeIds, sourceContexts){
     const ids = [...new Set((Array.isArray(nodeIds) ? nodeIds : [nodeIds]).map(id => String(id || '').trim()).filter(Boolean))];
     if(!ids.length || typeof window === 'undefined') return false;
-    window.dispatchEvent(new CustomEvent('canvas-agent:attach-nodes', { detail: { nodeIds: ids } }));
+    window.dispatchEvent(new CustomEvent('canvas-agent:attach-nodes', {
+        detail: { nodeIds: ids, ...(sourceContexts ? {sourceContexts} : {}) }
+    }));
     setStatus(langIsEn() ? `Sent ${ids.length} node(s) to Agent` : `已发给 Agent：${ids.length} 个节点`);
     return true;
 }
 function attachImageToAgent(node){
     if(!node.annotationSourceId) return attachNodesToAgent([node.id]);
-    if(!nodes.some(item => item.id === node.annotationSourceId)){
+    const original = nodes.find(item => item.id === node.annotationSourceId);
+    if(!original){
         softAlert(langIsEn() ? 'The original node was removed.' : '原图节点已删除，无法同时引用两张图。');
         return false;
     }
-    return attachNodesToAgent([node.annotationSourceId, node.id]);
+    const context = node.videoFrameContext || original.videoFrameContext;
+    return attachNodesToAgent([original.id, node.id], context
+        ? {[original.id]: context, [node.id]: context} : undefined);
 }
 function bindImageActionBar(host, target){
     if(!host || !target?.node) return;
@@ -36967,8 +37042,6 @@ function bindRhOutputVideoShell(shell, node){
     const muteBtn = shell.querySelector('[data-video-action="mute"]');
     const expandBtn = shell.querySelector('[data-video-action="expand"]');
     const seek = shell.querySelector('.gen-stage-video-seek');
-    const tcur = shell.querySelector('.gen-stage-video-tcur');
-    const tdur = shell.querySelector('.gen-stage-video-tdur');
     const syncPlayIcon = () => {
         if(!playBtn) return;
         const paused = video.paused;
@@ -36986,15 +37059,7 @@ function bindRhOutputVideoShell(shell, node){
         muteBtn.classList.toggle('is-muted', muted);
         refreshIcons(muteBtn);
     };
-    const syncTime = () => {
-        const dur = Number(video.duration);
-        const cur = Number(video.currentTime) || 0;
-        if(tcur) tcur.textContent = formatGenStageVideoTime(cur);
-        if(tdur) tdur.textContent = Number.isFinite(dur) ? formatGenStageVideoTime(dur) : '0.0s';
-        if(seek && Number.isFinite(dur) && dur > 0 && !seek.matches(':active')){
-            seek.value = String(Math.round((cur / dur) * 1000));
-        }
-    };
+    const syncTime = bindVideoFrameControls(shell, video, node);
     shell.querySelectorAll('button, input').forEach(el => {
         el.onmousedown = e => e.stopPropagation();
         el.ondblclick = e => { e.preventDefault(); e.stopPropagation(); };
@@ -37039,8 +37104,6 @@ function bindRhOutputVideoShell(shell, node){
     video.onplay = syncPlayIcon;
     video.onpause = syncPlayIcon;
     video.onended = () => { syncPlayIcon(); syncTime(); };
-    video.ontimeupdate = syncTime;
-    video.onloadedmetadata = syncTime;
     syncPlayIcon();
     syncMuteIcon();
     syncTime();

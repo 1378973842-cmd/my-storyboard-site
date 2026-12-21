@@ -4380,15 +4380,33 @@ html.canvas-text-expand-open { overflow:hidden; }
   stroke:#ffffff;
   stroke-width:0;
 }
-.gen-stage-video-tcur,
-.gen-stage-video-tdur {
-  flex:0 0 auto;
-  font-family:var(--font-body);
-  font-size:13.5px; font-weight:700; letter-spacing:.01em;
-  color:#ffffff;
-  text-shadow:0 1px 3px rgba(0,0,0,.6);
-  min-width:2.8em;
-  line-height:1;
+.gen-stage-video-shell, .video-player-wrap { container:video-player / inline-size; }
+.video-frame-controls {
+  display:grid; grid-template-columns:auto auto auto auto; align-items:center;
+  justify-content:center; gap:2px 6px; flex:none; white-space:nowrap;
+  color:var(--text); font:600 11px/1.3 var(--font-body); font-variant-numeric:tabular-nums;
+  user-select:none;
+}
+.gen-stage-video-shell .video-frame-controls {
+  position:absolute; z-index:8; bottom:54px; left:50%; transform:translateX(-50%);
+  background:rgba(10,14,22,.78); color:white; padding:3px 5px; border-radius:9px;
+}
+.video-frame-controls button {
+  font:inherit; color:inherit; border:0; border-radius:6px; padding:5px;
+  background:color-mix(in srgb, currentColor 10%, transparent); cursor:pointer;
+}
+.video-frame-controls button:hover { background:color-mix(in srgb, currentColor 22%, transparent); }
+.gen-stage-video-tcur { font-size:13.5px; }
+.video-frame-clip { grid-column:1/-1; text-align:center; opacity:.88; }
+.video-frame-clip:empty { display:none; }
+@container video-player (max-width:420px) {
+  .video-frame-controls { grid-template-columns:auto auto auto; gap:2px; font-size:clamp(8px, 3.7cqw, 11px); }
+  .gen-stage-video-tcur { grid-column:1/-1; grid-row:1; text-align:center; font-size:inherit; }
+  .video-frame-fps { grid-column:2; grid-row:2; }
+  .video-frame-controls button { padding:3px; }
+  .gen-stage-video-shell .video-frame-controls { bottom:40px; }
+  .gen-stage-video-bar { left:3px; right:3px; bottom:2px; gap:4px; min-height:34px; }
+  .gen-stage-video-seek { min-width:0; }
 }
 .gen-stage-video-seek {
   flex:1 1 auto; min-width:56px; height:24px; margin:0;
@@ -4546,6 +4564,7 @@ html.canvas-text-expand-open { overflow:hidden; }
 }
 /* 视频生成中（收起叠卡）：播放器控件不可点，仅右上角展开可点 */
 .video-node .gen-stage.is-busy:not(.is-grid) .gen-stage-video-top,
+.video-node .gen-stage.is-busy:not(.is-grid) .video-frame-controls,
 .video-node .gen-stage.is-busy:not(.is-grid) .gen-stage-video-bar {
   pointer-events:none !important;
   opacity:.38;

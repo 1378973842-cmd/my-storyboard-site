@@ -93,7 +93,7 @@ import {
 } from './server/turnContextBuilder';
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, runLiveReactEngine } from './server/liveReactEngine';
-import { filterPersistedRuns, liveDecisionCalls, persistedGenerators, prioritizeVisionNodeIds, registerCanvasAgentRoutes } from './server/registerCanvasAgentRoutes';
+import { filterPersistedRuns, liveDecisionCalls, persistedGenerators, prioritizeVisionNodeIds, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { latestActiveConversationError, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
@@ -7169,6 +7169,123 @@ async function checkDirectorNodeLock() {
   console.log('[Wave 2] 定稿锁、批量预检、连线方向、合成前拦截、排版、回滚、防伪造、失效提醒、上下文和 409 合并通过');
 }
 await checkDirectorNodeLock();
+
+async function checkVideoFrameContext() {
+  // 执行真实播放器、画笔和事件函数，只替换浏览器及画布外部依赖。
+  const actions: string[] = [];
+  const player = new Function('actions', `
+    const langIsEn = () => false, videoTrimState = null;
+    const waitVideoSeek = async (video, t) => { actions.push('seek'); video.currentTime = t; };
+    const waitVideoPaintSync = async () => { actions.push('paint'); };
+    const nodes = [{id:'vid_source', name:'clip'}], connections = [], pendingImageEditRefreshIds = new Set();
+    const selected = new Set(), render = () => {}, ensureCanvas = () => true, isCanvasVideoSourceNode = () => true;
+    const resolveVideoCaptureUrl = () => '/source.mp4', captureCanvasOperationContext = () => ({});
+    const commitCanvasOperation = (op, apply) => apply(nodes[0]), canvasFitByMinEdge = () => ({w:400,h:300});
+    const clip = {dataset:{}, duration:5, currentTime:82/24, videoWidth:400, videoHeight:300};
+    const resolveVideoElementForCapture = () => clip, seekVideoForCaptureMode = async () => 0;
+    const document = {createElement: () => ({getContext: () => ({drawImage(){}}), toBlob: fn => fn(new Blob())})};
+    const apiFetch = async () => ({ok:true, json: async () => ({files:[{url:'/uploads/c.jpg'}]})});
+    const sourceMediaStageSize = () => ({w:400, h:300}), VIDEO_DERIVED_NODE_GAP_X = 10;
+    const uid = () => 'capture', ensureFloatTitleIndexByKind = () => {}, canConnect = () => false;
+    const nodeEditSpawnLayoutSize = () => ({}), imageEditSpawnOffsetX = () => 0;
+    const normalizeImageEditOrigin = value => value, commitStructureDomPatch = () => {};
+    const addGeneratedImageNode = file => ({id:'brush', type:'image', url:file.url});
+    const setStatus = () => {}, window = {dispatchEvent(e){this.detail=e.detail;}};
+    class CustomEvent { constructor(type, init){this.detail=init.detail;} }
+    ${engineSlice(engineSource, 'const VIDEO_FRAME_RATES =', 'function genStageVideoPlayerHtml(')}
+    ${engineSlice(engineSource, 'function placeCapturedFrameImageNode(', 'function closeVideoCaptureMenu(')}
+    ${engineSlice(engineSource, 'function serializableCanvasNode(', 'function serializableCanvasNodes(')}
+    ${engineSlice(engineSource, 'function spawnEditedImageNodeFromSource(', 'function resetImageEditRotateState(')}
+    ${engineSlice(engineSource, 'function attachNodesToAgent(', 'function bindImageActionBar(')}
+    return {formatGenStageVideoTime, sourceFrameContext, videoStepTarget, bindVideoFrameControls,
+      captureVideoFrameFromNode, serializableCanvasNode, spawnEditedImageNodeFromSource, attachImageToAgent, window, nodes};
+  `)(actions);
+  const frame = (t: number, fps = 24, duration = 5) => player.sourceFrameContext('vid_source', t, duration, fps);
+  assert.equal(frame(0).timecode, '00:00.000');
+  assert.equal(frame(0).sourceFrame, 1);
+  assert.equal(frame(-1).sourceFrame, 1);
+  assert.equal(player.formatGenStageVideoTime(59.9999), '01:00.000');
+  assert.equal(player.formatGenStageVideoTime(NaN), '00:00.000');
+  for (const fps of [24, 25, 30, 50, 60]) {
+    assert.equal(frame(1 / fps - 1e-10, fps).sourceFrame, 2);
+    assert.equal(frame(5, fps).sourceFrame, 5 * fps);
+    assert.equal(frame(6, fps, 5.002).sourceFrame, 5 * fps + 1);
+    assert.equal(player.videoStepTarget(2, -1, fps, 2, 4), 2);
+    assert.equal(frame(player.videoStepTarget(4, -1, fps, 2, 4), fps).sourceFrame, 4 * fps - 1);
+    assert.equal(frame(player.videoStepTarget(4, 1, fps, 2, 4), fps).sourceFrame, 4 * fps);
+    let time = 0;
+    for (let i = 1; i <= fps; i++) {
+      time = player.videoStepTarget(time, 1, fps, 0, 2);
+      assert.equal(frame(time, fps).sourceFrame, i + 1);
+    }
+    for (let i = fps; i > 0; i--) {
+      time = player.videoStepTarget(time, -1, fps, 0, 2);
+      assert.equal(frame(time, fps).sourceFrame, i);
+    }
+  }
+  const rate = { textContent: '' };
+  const bar = { querySelector: (s: string) => s === '.video-frame-fps' ? rate : {}, onclick: null as any };
+  const shell = { querySelector: (s: string) => s === '.video-frame-controls' ? bar : null };
+  const video = { duration: 5, currentTime: 0, dataset: {}, pause: () => actions.push('pause') };
+  player.bindVideoFrameControls(shell, video, { id: 'vid_source' });
+  const click = (button: unknown) => bar.onclick({ stopPropagation() {}, target: { closest: () => button } });
+  await click(rate);
+  await click({ dataset: { frameStep: '1' } });
+  assert.deepEqual(actions, ['pause', 'seek', 'paint']);
+  assert.equal(video.currentTime, 1 / 25);
+  assert.equal(rate.textContent, '≈ 第2帧 · 25 fps');
+
+  const context = frame(82 / 24);
+  assert.deepEqual(context, { nodeId: 'vid_source', timecode: '00:03.417', sourceFrame: 83, fps: 24 });
+  await player.captureVideoFrameFromNode(context.nodeId, { mode: 'last' });
+  const capture = player.nodes[1];
+  const saved = JSON.parse(JSON.stringify(player.serializableCanvasNode(capture)));
+  assert.deepEqual(saved.videoFrameContext, context);
+  const base = { id: 'frames', nodes: [{ id: 'capture', type: 'image', x: 0 }], connections: [] };
+  const merged = mergeCanvasThreeWay(base, { ...base, nodes: [saved] }, { ...base, nodes: [{ ...base.nodes[0], locked: true }] });
+  assert.deepEqual(merged?.nodes[0].videoFrameContext, context);
+  assert.equal(merged?.nodes[0].locked, true);
+  const edit = (editOrigin: string) => player.spawnEditedImageNodeFromSource({ url: '/uploads/b.jpg' }, saved, { editOrigin });
+  assert.equal(edit('crop').videoFrameContext, undefined);
+  const brush = edit('brush');
+  assert.deepEqual(brush.videoFrameContext, context);
+  assert.notEqual(brush.videoFrameContext, saved.videoFrameContext);
+  player.attachImageToAgent(brush);
+  assert.deepEqual(player.window.detail, { nodeIds: ['capture', 'brush'], sourceContexts: { capture: context, brush: context } });
+  delete brush.videoFrameContext;
+  player.attachImageToAgent(brush);
+  assert.deepEqual(player.window.detail.sourceContexts.brush, context);
+  delete capture.videoFrameContext;
+  player.attachImageToAgent(brush);
+  assert.deepEqual(player.window.detail, { nodeIds: ['capture', 'brush'] });
+
+  const panel = esbuildTransformSync(engineSlice(agentPanelSource, 'function activeFrameBindings(', 'function caretQuery('), { loader: 'ts' });
+  const { activeFrameBindings, withFrameContexts } = new Function(panel.code + '\nreturn {activeFrameBindings, withFrameContexts};')();
+  const original = {}, annotation = {};
+  const bindings = [{ original, annotation, context, epoch: 1 }];
+  const active = (pills: object[], epoch = 1) => activeFrameBindings({ contains: (p: object) => pills.includes(p) }, bindings, epoch);
+  const text = '{{capture}} {{brush}}';
+  const message = withFrameContexts(text, active([original, annotation]));
+  assert.equal(message, text + '\n\n[SourceContext]\n{"nodeId":"vid_source","timecode":"00:03.417","sourceFrame":83,"fps":24}');
+  for (const removed of [active([]), active([original]), active([annotation]), active([original, {}]), active([original, annotation], 2)]) {
+    assert.equal(withFrameContexts(text, removed), text);
+  }
+  assert.deepEqual([...citationsInUserMessage(message).nodes], ['capture', 'brush']);
+  assert.deepEqual(visionImageUrlsForTurn({ ...snapshot, nodes: [saved, brush], connections: [], selectedNodeIds: [] }, message),
+    ['/uploads/c.jpg', '/uploads/b.jpg']);
+  for (const intent of ['看下这帧画面问题', '检查视频', '不要看全片', '只改标注']) {
+    assert.equal(shouldAutoExtractVideoFrames(intent + message, true, 'compose'), false);
+  }
+  for (const intent of ['检查整条视频', '抽整段视频帧', '看全片']) {
+    assert.equal(shouldAutoExtractVideoFrames(intent + message, true), true);
+  }
+  assert.equal(shouldAutoExtractVideoFrames('看下' + message, false), true);
+  assert.equal(shouldAutoExtractVideoFrames('检查画面', true), true);
+  assert.equal(shouldAutoExtractVideoFrames('只改标注', true), false);
+  assert.equal(shouldAutoExtractVideoFrames('继续', true, 'storyboard_runs'), true);
+  console.log('[Wave 3] 毫秒时间码、五档 FPS、步进与边界、截帧持久化与 409、画笔继承、双图绑定与清理、自动抽帧分流通过');
+}
+await checkVideoFrameContext();
 const longSkillResult = await executeLiveTool({
   id: 'sanitize-load-skill',
   type: 'function',

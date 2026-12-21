@@ -330,6 +330,29 @@ function composerPlainText(root: HTMLElement): string {
   return out.replace(/\u00a0/g, ' ').replace(/[ \t]+\n/g, '\n').trim();
 }
 
+type VideoFrameContext = { nodeId: string; timecode: string; sourceFrame: number; fps: number };
+type FrameBinding = {
+  epoch: number;
+  original: HTMLElement;
+  annotation: HTMLElement;
+  context: VideoFrameContext;
+};
+
+// 绑定真实胶囊。删掉后重新 @ 同名节点或粘贴同样的文本，均不能恢复旧上下文。
+function activeFrameBindings(root: HTMLElement | null, bindings: FrameBinding[], epoch: number) {
+  return bindings.filter(item => item.epoch === epoch
+    && root?.contains(item.original) && root.contains(item.annotation));
+}
+
+function withFrameContexts(text: string, bindings: FrameBinding[]) {
+  const blocks = new Set<string>();
+  for (const { context } of bindings) {
+    const { nodeId, timecode, sourceFrame, fps } = context;
+    blocks.add('[SourceContext]\n' + JSON.stringify({ nodeId, timecode, sourceFrame, fps }));
+  }
+  return [text, ...blocks].join('\n\n');
+}
+
 function caretQuery(root: HTMLElement): string | null {
   const sel = window.getSelection();
   if (!sel || !sel.rangeCount || !root.contains(sel.anchorNode)) return null;
@@ -1086,7 +1109,10 @@ export function AgentFloatingPanel({
   const [dropCaret, setDropCaret] = useState<{ x: number; y: number; height: number } | null>(null);
   const dragDepthRef = useRef(0);
   const dropRangeRef = useRef<Range | null>(null);
-  const [pendingAttachIds, setPendingAttachIds] = useState<string[]>([]);
+  const [pendingAttach, setPendingAttach] = useState<{
+    ids: string[]; epoch: number; context?: VideoFrameContext;
+  } | null>(null);
+  const [frameBindings, setFrameBindings] = useState<FrameBinding[]>([]);
   const [pendingGuide, setPendingGuide] = useState<{ skillId: string; prompt: string } | null>(null);
   const [pendingScriptPicker, setPendingScriptPicker] = useState(false);
   const fieldRef = useRef<HTMLDivElement | null>(null);
@@ -1366,6 +1392,8 @@ export function AgentFloatingPanel({
 
   const clearConversationView = useCallback((options?: { clearList?: boolean }) => {
     sessionEpochRef.current += 1;
+    setPendingAttach(null);
+    setFrameBindings([]);
     activeStreamIdRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
@@ -1418,6 +1446,8 @@ export function AgentFloatingPanel({
 
   const showConversation = useCallback(async (id: string) => {
     const epoch = ++sessionEpochRef.current;
+    setPendingAttach(null);
+    setFrameBindings([]);
     const loadStream = ++activeStreamIdRef.current;
     abortRef.current?.abort();
     abortRef.current = null;
@@ -2255,6 +2285,7 @@ export function AgentFloatingPanel({
       setJobNoticeHidden(false);
       if (!isFromQueue) {
         closeMentionPreviews();
+        setFrameBindings([]);
         if (composerRef.current) {
           replaceComposerText(composerRef.current, '');
           ensureSkillChip(composerRef.current, null);
@@ -2869,6 +2900,12 @@ export function AgentFloatingPanel({
     streaming,
   ]);
 
+  useLayoutEffect(() => {
+    if (!frameBindings.length) return;
+    const live = activeFrameBindings(composerRef.current, frameBindings, sessionEpochRef.current);
+    if (live.length !== frameBindings.length) setFrameBindings(live);
+  }, [input, frameBindings, open, visible, showComposer]);
+
   const syncComposer = useCallback(() => {
     const root = composerRef.current;
     if (!root) return;
@@ -3010,14 +3047,17 @@ export function AgentFloatingPanel({
 
   useEffect(() => {
     const onAttach = (event: Event) => {
-      const detail = (event as CustomEvent<{ nodeIds?: unknown }>).detail;
+      const detail = (event as CustomEvent<{
+        nodeIds?: unknown; sourceContexts?: Record<string, VideoFrameContext>;
+      }>).detail;
       const ids = Array.isArray(detail?.nodeIds)
         ? [...new Set(detail.nodeIds.map((id) => String(id || '').trim()).filter(Boolean))]
         : [];
       if (!ids.length) return;
       setMenu('');
       setOpen(true);
-      setPendingAttachIds(ids);
+      const context = ids.length === 2 ? detail.sourceContexts?.[ids[1]] ?? detail.sourceContexts?.[ids[0]] : undefined;
+      setPendingAttach({ ids, epoch: sessionEpochRef.current, context });
     };
     const onTryGuide = (event: Event) => {
       const detail = (event as CustomEvent<{ skillId?: unknown; prompt?: unknown }>).detail;
@@ -3048,10 +3088,12 @@ export function AgentFloatingPanel({
   }, []);
 
   useEffect(() => {
-    if (!open || !pendingAttachIds.length) return;
+    if (!open || !pendingAttach || !composerRef.current || pendingAttach.epoch !== sessionEpochRef.current) return;
+    const { ids, epoch, context } = pendingAttach;
+    const root = composerRef.current;
     const snapshot = getCanvasSnapshot();
     const byId = new Map(snapshot.nodes.map((node) => [node.id, node]));
-    pendingAttachIds.forEach((id) => {
+    ids.forEach((id) => {
       const node = byId.get(id);
       if (!node) return;
       const look = mentionLook(node);
@@ -3064,9 +3106,20 @@ export function AgentFloatingPanel({
         ...(look.media ? { media: look.media } : {}),
       });
     });
-    setPendingAttachIds([]);
+    if (context && ids.every(id => byId.has(id))) {
+      const [original, annotation] = ids.map(id => root.querySelector<HTMLElement>(
+        `[data-mention-kind="node"][data-mention-id="${CSS.escape(id)}"]`,
+      ));
+      if (original && annotation) {
+        setFrameBindings(previous => [
+          ...previous.filter(item => item.annotation !== annotation),
+          { original, annotation, epoch, context },
+        ]);
+      }
+    }
+    setPendingAttach(null);
     requestAnimationFrame(() => composerRef.current?.focus());
-  }, [open, pendingAttachIds, addMention]);
+  }, [open, pendingAttach, addMention, visible, showComposer]);
 
   useEffect(() => {
     if (!pendingGuide) return;
@@ -3228,10 +3281,15 @@ export function AgentFloatingPanel({
     }
   }, [syncComposer]);
 
+  const composerMessage = useCallback(() => {
+    const root = composerRef.current;
+    const text = root ? composerPlainText(root) : input.trim();
+    return withFrameContexts(text, activeFrameBindings(root, frameBindings, sessionEpochRef.current));
+  }, [input, frameBindings]);
+
   const sendMessage = useCallback(() => {
-    const text = composerRef.current ? composerPlainText(composerRef.current) : input.trim();
-    void sendText(text, messages);
-  }, [input, messages, sendText]);
+    void sendText(composerMessage(), messages);
+  }, [composerMessage, messages, sendText]);
 
   const retryFrom = useCallback(
     (assistantId: string) => {
@@ -3364,7 +3422,7 @@ export function AgentFloatingPanel({
 
   /** 流式输出期间入队一条待发送消息，保留当前流并清空输入框与草稿附件（不 revoke blob URL）。 */
   const enqueueComposerMessage = useCallback(() => {
-    const text = composerRef.current ? composerPlainText(composerRef.current) : input.trim();
+    const text = composerMessage();
     const queuedAttachments = attachmentsRef.current.slice();
     const queuedPlaybookId = playbookIdRef.current;
     if (!text && !queuedAttachments.length) return;
@@ -3378,6 +3436,7 @@ export function AgentFloatingPanel({
     queuedMessagesRef.current = nextQueue;
     setQueuedMessages(nextQueue);
     closeMentionPreviews();
+    setFrameBindings([]);
     if (composerRef.current) {
       replaceComposerText(composerRef.current, '');
       ensureSkillChip(composerRef.current, null);
@@ -3387,7 +3446,7 @@ export function AgentFloatingPanel({
     setAttachments([]);
     setPlaybookId('');
     setMenu('');
-  }, [input]);
+  }, [composerMessage]);
 
   const removeQueuedMessage = useCallback((id: string) => {
     const target = queuedMessagesRef.current.find((item) => item.id === id);
@@ -4756,6 +4815,11 @@ export function AgentFloatingPanel({
                     ))}
                   </div>
                 ) : null}
+                {frameBindings.map(({ annotation, context }) => (
+                  <small key={annotation.dataset.mentionId} className="canvas-agent-skill-chip">
+                    {context.timecode} · ≈第{context.sourceFrame}帧
+                  </small>
+                ))}
                 <div ref={fieldRef} className="canvas-agent-field">
                   {dropCaret ? (
                     <span

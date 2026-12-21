@@ -98,6 +98,25 @@ export type VisionPriorityEntry = {
   tier: VisionPriorityTier;
 };
 
+/** 只认本轮正文和随本轮送入的截图，历史引用、工作流阶段均不能替代全片审看指令。 */
+export function shouldAutoExtractVideoFrames(message: string, hasScreenshot: boolean, stage?: string): boolean {
+  const legacy = /视频|成片|画面|帧|问题|检查|看下/.test(message) || stage === 'storyboard_runs' || stage === 'compose';
+  if (!hasScreenshot || !message.includes('[SourceContext]')) return legacy;
+  const request = message.replace(/^\[SourceContext\]\s*\{[^\r\n]*\}\s*$/gm, '');
+  if (request === message) return legacy;
+  const whole = /(?:检查|审看|看(?:一下|下|看)?|审查|核验|抽(?:取|检)?|采样)\s*(?:整[条段部个]的?视频|完整的?视频|全片|整部成片)|(?:整[条段部个]视频|全片|完整视频)\s*(?:抽帧|审看|检查|采样)/;
+  return request.split(/[，。！？,;；\n]/).some(part => {
+    const intent = whole.exec(part);
+    return intent && !/(?:不要|不用|不必|不需要?|不想|无需|禁止|别|跳过|不)\s*(?:再|去|重新)?\s*$/.test(part.slice(0, intent.index));
+  });
+}
+
+function hasTurnScreenshot(prioritized: VisionPriorityEntry[], citedIds: string[], images: unknown): boolean {
+  return prioritized.some(({ id }) => citedIds.includes(id))
+    || (Array.isArray(images) && images.some(url =>
+      typeof url === 'string' && url.trim() && !url.trim().startsWith('blob:')));
+}
+
 export type VisionPriorityInput = {
   autoWakeIds: readonly string[];
   anchorIds: readonly string[];
@@ -1965,7 +1984,8 @@ export function registerCanvasAgentRoutes(
           const resolved = resolveVisionEntry(picked.id, picked.tier);
           if (resolved) pushVisionEntry(resolved.url, resolved.label);
         }
-        if (/视频|成片|画面|帧|问题|检查|看下/.test(turnMessage) || taskForTurn?.current === 'storyboard_runs' || taskForTurn?.current === 'compose') {
+        const hasScreenshot = hasTurnScreenshot(prioritized, currentTurnCitedIds, body.visionImages);
+        if (shouldAutoExtractVideoFrames(turnMessage, hasScreenshot, taskForTurn?.current)) {
           const videoFrames = await extractVideoFramesForVision(visionRoot, nodes);
           for (const frame of videoFrames.frames) {
             if (visionEntries.length >= 8) break;
