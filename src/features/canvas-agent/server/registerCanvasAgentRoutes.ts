@@ -1,11 +1,11 @@
 import type { Express, RequestHandler } from 'express';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
-import { extractNodeImageUrl, extractVideoFramesForVision, formatAnchorLedgerMarkdown, reconcileRealCanvasAnchors, resolveNodeImageForVision, runtimeInspectionTools } from './mediaInspector.js';
+import { extractNodeImageUrl, extractVideoFramesForVision, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, resolveNodeImageForVision, runtimeInspectionTools } from './mediaInspector.js';
 import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 
 import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
-import { runLiveReactEngine } from './liveReactEngine.js';
+import { isLiveStopTool, runLiveReactEngine } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
 import { compositeVideos, extractVideoFrame, postProductionTools } from '../../../services/ffmpegMediaTools.js';
 import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
@@ -229,6 +229,26 @@ function patchAgentCanvas(id: string, ops: CanvasPatchOp[], ctx: Parameters<type
   const latest = getCanvas(id, true, ctx);
   assertAgentCanvasWrite(latest.nodes as Record<string, unknown>[], ops);
   return patchCanvas(id, ops, ctx);
+}
+
+// Live 的写操作只在执行器内落盘。路由只接手明确停在用户决策上的调用。
+export function liveDecisionCalls(calls: ToolCall[], stoppedForDecision: boolean): ToolCall[] {
+  return stoppedForDecision ? calls.filter(call => isLiveStopTool(call.function.name)) : [];
+}
+
+export function filterPersistedRuns(actions: CanvasAction[], nodes: readonly CanvasNodeLike[]): CanvasAction[] {
+  const ids = new Set(nodes.map(node => String(node.id || '')).filter(Boolean));
+  return actions.filter(action => action.type !== 'execute_node_skill' || ids.has(action.nodeId));
+}
+
+export function persistedGenerators(createdIds: readonly string[], nodes: readonly CanvasNodeLike[], aliases: Record<string, string>) {
+  const created = new Set(createdIds);
+  const aliasById = new Map(Object.entries(aliases).map(([alias, id]) => [id, alias]));
+  return nodes.flatMap(params => {
+    const id = String(params.id || '');
+    if (!id || params.type !== 'generator' || !created.has(id)) return [];
+    return [{ id, params: params as Record<string, unknown>, alias: aliasById.get(id) || '' }];
+  });
 }
 
 export function registerCanvasAgentRoutes(
@@ -583,10 +603,12 @@ export function registerCanvasAgentRoutes(
     const cancelMarker = bodyCancelMarker ? { reason: 'user' } : persistedCancelMarker;
     let canvasObservationChangesJson = '';
     let affectedDownstreamText = '';
+    const observedById = new Map<string, Record<string, unknown>>();
     if (conversation) {
       try {
         const observedDoc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
         const observedNodes = Array.isArray(observedDoc.nodes) ? observedDoc.nodes as Array<Record<string, unknown>> : [];
+        for (const node of observedNodes) if (node.id) observedById.set(String(node.id), node);
         const observedConnections = Array.isArray(observedDoc.connections) ? observedDoc.connections as Array<Record<string, unknown>> : [];
         const previousDigest = readDigest(process.cwd(), conversation.id, conversation.canvas_id);
         const currentDigest = buildDigest(observedNodes, observedConnections);
@@ -691,12 +713,11 @@ export function registerCanvasAgentRoutes(
     const runStates = parseRunStates(body.runStates);
     // 生成完成通知里带节点 id/type：按标题把三视图/对手/场景补成锚点，
     // 别因为模型没调 confirm_character_anchor 又把同一张卡问一遍。
-    const anchorRoleFor = (label: string, prompt = ''): 'protagonist' | 'opponent' | 'scene' | '' => {
-      const text = `${label} ${prompt}`;
-      if (/场景|空镜|背景|废墟|神殿|庭院|环境/i.test(text)) return 'scene';
-      if (isCombatBeforeTurn && /对手|反派|敌方|魔尊|邪修|boss/i.test(text)) return 'opponent';
-      if (/三视图|主角|角色/i.test(text)) return 'protagonist';
-      return '';
+    const anchorRoleFor = (nodeId: string, label: string) => {
+      const node = observedById.get(nodeId);
+      if (!node || !['generator', 'image'].includes(String(node.type || node.nodeType))) return '';
+      const role = generatorAnchorRole(node, label, gateFacts, isCombatBeforeTurn);
+      return role === 'character' ? 'protagonist' : role;
     };
     const autoAnchors: { protagonist?: string; opponent?: string; scene?: string } = {};
     const autoAnchorIds = new Set<string>();
@@ -707,7 +728,7 @@ export function registerCanvasAgentRoutes(
           const [, title, nodeId, nodeType] = match;
           if (nodeType !== 'generator' && nodeType !== 'image') continue;
           if (autoAnchorIds.has(nodeId)) continue;
-          const role = anchorRoleFor(title);
+          const role = anchorRoleFor(nodeId, title);
           if (!role) continue;
           autoAnchorIds.add(nodeId);
           autoAnchors[role] ||= `three-view:${nodeId}`;
@@ -720,7 +741,7 @@ export function registerCanvasAgentRoutes(
         if (type !== 'generator' && type !== 'image') continue;
         if (autoAnchorIds.has(node.id)) continue;
         const label = String(node.label || '');
-        const role = anchorRoleFor(label);
+        const role = anchorRoleFor(node.id, label);
         if (!role) continue;
         autoAnchorIds.add(node.id);
         detectedAnchors[role] ||= `three-view:${node.id}`;
@@ -1406,10 +1427,15 @@ export function registerCanvasAgentRoutes(
         );
         if (reconciled.changed) {
           persistFacts(reconciled.patch);
+          const merged = { ...(taskForTurn?.facts || gateFacts), ...reconciled.patch };
           const labels = combatAnchorMode ? ['主角锚点', '对手锚点', '场景锚点'] : ['角色锚点', '场景锚点'];
+          const keys = combatAnchorMode ? ['character_anchor', 'opponent_anchor', 'scene_anchor'] : ['character_anchor', 'scene_anchor'];
           writeTaskArtifact(conversation.id, 'anchors', [
             '# 锚点登记（已映射画布真实节点）',
-            ...reconciled.anchorIds.map((id, idx) => `- ${labels[idx] || '锚点'} 节点：${id}`),
+            ...keys.flatMap((key, idx) => {
+              const id = String(merged[key] || '').split(':').pop() || '';
+              return reconciled.anchorIds.includes(id) ? [`- ${labels[idx]} 节点：${id}`] : [];
+            }),
           ].join('\n'), false);
         }
       } catch { /* 忽略画布读取异常 */ }
@@ -2576,7 +2602,7 @@ export function registerCanvasAgentRoutes(
             const toolName = call.function.name;
             const toolArgs = safeArgs(call as unknown as ToolCall);
             const logId = call.id || `live-tool-${toolName}`;
-            const isError = outcome.content.includes('"status":"error"');
+            const isError = outcome.content.includes('"status":"error"') || outcome.content.includes('"ok":false');
             if (isError && SILENT_RETRY_SAFE_TOOLS.has(toolName)) {
               sendEvent(res, {
                 type: 'tool',
@@ -2607,7 +2633,7 @@ export function registerCanvasAgentRoutes(
         budgetClosingText = liveResult.closingText;
         executedToolThisTurn = liveResult.executedToolThisTurn;
         usedToolCalls = liveResult.usedActionRounds;
-        if (liveResult.stopReason === 'ask' || liveResult.stopReason === 'run') terminalToolSeen = true;
+        terminalToolSeen = liveResult.stopReason === 'ask' || liveResult.stopReason === 'run';
         const liveText = extractTextLlmMessageContent(model, first).trim();
         if (liveText) lastNonEmptyContent = liveText;
         persistedTurnToolMessages = sanitizeTurnToolMessages(liveResult.messages.slice(liveHistoryStart));
@@ -2617,7 +2643,7 @@ export function registerCanvasAgentRoutes(
       const previewText = extractTextLlmMessageContent(model, first).trim();
       const previewJson = /"(ask_user|card|cards)"\s*:/.test(previewText)
         || (/"question"\s*:/.test(previewText) && /"options"\s*:/.test(previewText));
-      if (parseToolCalls(first).length === 0 && previewJson) {
+      if (!liveEngineHandled && parseToolCalls(first).length === 0 && previewJson) {
         try {
           const retried = await callTurnModel(model, [
             ...messages,
@@ -2632,7 +2658,9 @@ export function registerCanvasAgentRoutes(
         }
       }
       let toolArgNotice = '';
-      const parsedCalls = parseToolCalls(first);
+      const parsedCalls = liveEngineHandled
+        ? liveDecisionCalls(parseToolCalls(first), terminalToolSeen)
+        : parseToolCalls(first);
       const knownNodeIds = new Set(effectedNodes.map((node) => node.id));
       try {
         for (const node of readCanvasNodes()) {
@@ -2862,6 +2890,7 @@ export function registerCanvasAgentRoutes(
         .forEach((call) => {
           if (!db || !conversation) return;
           const args = safeArgs(call);
+          if (!args.nodeId || !readCanvasNodes().some(node => node.id === args.nodeId)) return;
           const anchor = `${String(args.kind || 'reference')}:${String(args.nodeId || '')}`;
           const role = String(args.role || 'protagonist');
           const key = role === 'opponent' ? 'opponent_anchor' : role === 'scene' ? 'scene_anchor' : 'character_anchor';
@@ -3551,7 +3580,7 @@ export function registerCanvasAgentRoutes(
           };
       }
       let actions = normalizeCanvasActions(
-        actionCalls.length ? actionCalls.flatMap(actionsForTool) : (interpreted?.actions || []),
+        actionCalls.length ? actionCalls.flatMap(actionsForTool) : (liveEngineHandled ? [] : interpreted?.actions || []),
       );
       if (extractedVideoPrompt) {
         const videoIds = new Set(effectedNodes.filter((n) => n.nodeType === 'video').map((n) => String(n.id)));
@@ -3744,12 +3773,18 @@ export function registerCanvasAgentRoutes(
           params.prompt = `${prompt}\n{{${source}}}用于角色外观、服装与画风对齐参考，不采用其背景。`;
         }
       }
-      const createdGenerators = actions.filter((a): a is Extract<CanvasAction, { type: 'create_node' }> => a.type === 'create_node' && a.nodeType === 'generator');
+      // 账本只接收写入成功且仍在当前画布的节点。临时别名只用于识别角色。
       const combatWriteMode = isCombatPlaybook();
+      const createdGenerators = liveCreatedNodeIds.length
+        ? persistedGenerators(liveCreatedNodeIds, readCanvasNodes(), turnIdMap).flatMap(node => {
+            const role = generatorAnchorRole(node.params, node.alias, gateFacts, combatWriteMode);
+            return role ? [{ ...node, role }] : [];
+          })
+        : [];
       const reworkTitleRe = combatWriteMode
         ? /替换场景锚点|重建场景锚点|重画场景锚点|替换主角锚点|重建主角锚点|重画主角锚点|替换角色锚点|重建角色锚点|重画角色锚点|替换对手锚点|重建对手锚点|重画对手锚点/
         : /替换场景锚点|重建场景锚点|重画场景锚点|替换主角锚点|重建主角锚点|重画主角锚点|替换角色锚点|重建角色锚点|重画角色锚点/;
-      if (conversation && isProductionWorkflow() && allAnchorsGenerated && actions.length === 0 && reworkTitleRe.test(safeFirstText)) {
+      if (!liveEngineHandled && conversation && isProductionWorkflow() && allAnchorsGenerated && actions.length === 0 && reworkTitleRe.test(safeFirstText)) {
         const role = /场景/.test(safeFirstText)
           ? 'scene'
           : (combatWriteMode && /对手|反派|魔尊/.test(safeFirstText)) ? 'opponent' : 'character';
@@ -3768,20 +3803,6 @@ export function registerCanvasAgentRoutes(
         });
         actions.push({ type: 'execute_node_skill', nodeId: tempId });
       }
-      if (createdGenerators && isProductionWorkflow()) {
-        for (const node of createdGenerators) {
-          const params = (node.initialParams || {}) as Record<string, unknown>;
-          if (!String(params.title || '').trim() || /^[A-Za-z]/.test(String(params.title || ''))) {
-            const blob = `${String(params.prompt || '')} ${node.tempId || ''}`;
-            params.title = /场景|空镜|海面|遗迹|废墟|环境|scene|environment/i.test(blob)
-              ? '场景锚点'
-              : (combatWriteMode && /对手|反派|魔尊|魔道|蛟龙|enemy|boss|opponent/i.test(blob))
-                ? '对手锚点'
-                : (combatWriteMode ? '主角锚点' : '角色锚点');
-            node.initialParams = params;
-          }
-        }
-      }
       if (conversation && isProductionWorkflow() && !taskForTurn && createdGenerators.length > 0) {
         taskForTurn = readTaskState(conversation.id) || ensureTask(conversation.id, {
           title: (turnMessage || (combatWriteMode ? '特效打斗任务' : '视频制作任务')).slice(0, 48),
@@ -3797,22 +3818,14 @@ export function registerCanvasAgentRoutes(
         }
         const patch: Record<string, unknown> = {};
         for (const node of createdGenerators) {
-          const params = (node.initialParams || {}) as Record<string, unknown>;
-          const label = `${String(params.title || '')} ${String(params.name || '')} ${String(params.prompt || '')} ${node.tempId}`;
-          const id = String(node.tempId || '');
-          if (!id) continue;
-          if (combatWriteMode && /对手|反派|敌方|骨魔|老祖|魔尊|魔修|魔道|邪修|boss|opp|demonic|enemy|villain|antagonist|rival/i.test(label)) {
+          const { id, role } = node;
+          if (role === 'opponent') {
             patch.opponent_anchor = `three-view:${id}`; patch.opponent_quality = 'good'; patch.opponent_reviewed = '';
-            if (!params.title) params.title = '对手锚点（三视图）';
-          } else if (/场景|背景|空镜|空境|遗迹|废墟|神殿|荒原|戈壁|环境|scene|ruin|landscape|environment|desert/i.test(label)) {
+          } else if (role === 'scene') {
             patch.scene_anchor = `three-view:${id}`; patch.scene_quality = 'good'; patch.scene_reviewed = 'pending_ai'; patch.scene_v2_rebuilt = 'true';
-            if (!params.title) params.title = '场景锚点（空镜）';
           } else {
             patch.character_anchor = `three-view:${id}`; patch.character_quality = 'good'; patch.character_reviewed = '';
-            if (!params.title) params.title = combatWriteMode ? '主角锚点（三视图）' : '角色锚点（三视图）';
           }
-          if (!params.ratio) params.ratio = '16:9';
-          node.initialParams = params;
         }
         if (reviewReworking) {
           if (!patch.character_anchor) patch.character_reviewed = 'ok';
@@ -3825,7 +3838,7 @@ export function registerCanvasAgentRoutes(
           : (['character_anchor', 'scene_anchor'] as const);
         const replacedKeys = new Set<string>();
         for (const node of createdGenerators) {
-          const oldId = String(((node.initialParams || {}) as Record<string, unknown>).replacesNodeId || '').split(':').pop() || '';
+          const oldId = String(node.params.replacesNodeId || '').split(':').pop() || '';
           if (!oldId) continue;
           for (const key of writeAnchorKeys) {
             if (String(gateFacts[key] || '').split(':').pop() === oldId) replacedKeys.add(key);
@@ -4388,11 +4401,14 @@ export function registerCanvasAgentRoutes(
           }
         }
       }
+      const approvalNodes = conversation && actions.some(action => action.type === 'execute_node_skill')
+        ? readCanvasNodes() : [];
+      actions = filterPersistedRuns(actions, approvalNodes);
       const runApprovalIds = [...new Set(actions.flatMap((action) => (
         action.type === 'execute_node_skill' ? [action.nodeId] : []
       )))];
       if (conversation && runApprovalIds.length) {
-        assertAgentActionsUnlocked(actions.filter(action => action.type === 'execute_node_skill'), readCanvasNodes());
+        assertAgentActionsUnlocked(actions.filter(action => action.type === 'execute_node_skill'), approvalNodes);
       }
       let asks = collectAskCards(
         actionCalls.filter((call) => call.function.name === 'ask_user').map((call) => safeArgs(call)),
@@ -4420,7 +4436,7 @@ export function registerCanvasAgentRoutes(
       const finalSceneV2 = actions.find((a) => a.type === 'create_node' && a.nodeType === 'generator' && String((a.initialParams || {}).replacesNodeId || '') === OLD_REALISTIC_SCENE);
       const finalVideo = actions.find((a) => a.type === 'create_node' && a.nodeType === 'video');
       const branchRunId = String((finalSceneV2 as { tempId?: string } | undefined)?.tempId || (finalVideo as { tempId?: string } | undefined)?.tempId || styleInterceptId || '');
-      if (branchApprovalQuestion && branchRunId) {
+      if (branchApprovalQuestion && runApprovalIds.includes(branchRunId)) {
         asks = asks.filter((card) => card.mode !== 'approve_run_node');
         asks.push({
           id: `style-interception-${Date.now()}`,
@@ -4431,12 +4447,12 @@ export function registerCanvasAgentRoutes(
             { type: 'text', label: '拒绝' },
             { type: 'text', label: '先改提示词' },
           ],
-          node_keys: [branchRunId],
+          node_keys: runApprovalIds,
         });
       }
       if (questionOnlyTurn) asks = asks.filter((card) => card.mode !== 'approve_run_node');
       const replacedAnchorPairs = createdGenerators
-        .map((node) => ({ oldId: String((node.initialParams || {}).replacesNodeId || ''), newId: String(node.tempId || '') }))
+        .map((node) => ({ oldId: String(node.params.replacesNodeId || ''), newId: node.id }))
         .filter((pair) => pair.oldId && pair.newId);
       const staleVideoIds = effectedNodes
         .filter((node) => node.nodeType === 'video' && runStates[String(node.id)] === 'generated')

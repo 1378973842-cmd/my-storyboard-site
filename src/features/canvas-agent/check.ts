@@ -32,9 +32,9 @@ import { formatNineGridRefLooksForPhaseA } from '../../services/canvasNineGridBr
 import { checkCanvasContentFidelity } from '../../services/canvasContentFidelity';
 import { sortBatchExecutions } from './core/executionOrder';
 import { buildChronologicalHistory, streamCanvasAgent } from './core/agentService';
-import { advanceExecutionTrace, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
+import { advanceExecutionTrace, approvalOutcomeLabel, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
-import { approveRunCard, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseInlineAskCards, withRunApproval } from './core/askCard';
+import { approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
 import { actionsReleasedForApproval, runScopeDigest, runScopeMatches } from './core/runApproval';
 import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettlement';
@@ -71,7 +71,7 @@ import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessag
 import { computeCanvasAutoLayout, estimateNodeSize, markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
 import { loadCustomAgentPlaybooks, safeSkillSlug, skillAssistant } from './core/skillAssistant';
 import { allCanvasAITools } from './tools/skillRegistry';
-import { runtimeInspectionTools, executeInspectionTool, extractNodeImageUrl, formatAnchorLedgerMarkdown, reconcileRealCanvasAnchors, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
+import { runtimeInspectionTools, executeInspectionTool, extractNodeImageUrl, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
 import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
 import { buildCompositeFilterGraph, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
@@ -93,7 +93,7 @@ import {
 } from './server/turnContextBuilder';
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, runLiveReactEngine } from './server/liveReactEngine';
-import { prioritizeVisionNodeIds, registerCanvasAgentRoutes } from './server/registerCanvasAgentRoutes';
+import { filterPersistedRuns, liveDecisionCalls, persistedGenerators, prioritizeVisionNodeIds, registerCanvasAgentRoutes } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { latestActiveConversationError, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
@@ -6942,6 +6942,110 @@ const liveToolSanitizerContext = {
   normalizeArtifactKind: () => 'draft',
   normalizeTaskStep: () => 'draft',
 } as never;
+async function checkApprovalIntegrity() {
+  const call = (name: string, args = {}) => ({
+    id: name, type: 'function' as const, function: { name, arguments: JSON.stringify(args) },
+  });
+  const read = call('view_image');
+  const create = call('create_canvas_nodes', { nodes: [{ tempId: 'ghost', nodeType: 'generator' }] });
+  const response = (tool: typeof read) => ({ choices: [{ message: { tool_calls: [tool] } }] });
+  const modes: boolean[] = [];
+  const executed: string[] = [];
+  const result = await runLiveReactEngine({
+    first: response(read), messages: [], maxToolRounds: 12, parseToolCalls,
+    callTurnModel: async (_, useTools) => {
+      modes.push(useTools);
+      // 即使供应商无视最后一轮禁用工具的要求，路由也不能重放变更。
+      return response(modes.length === 12 ? create : read);
+    },
+    executeTool: async tool => { executed.push(tool.function.name); return { content: '{}' }; },
+    captureThinking() {}, visibleText: () => '', hadToolExecution: () => true,
+    closingPrompt: '收口', signal: new AbortController().signal,
+  });
+  assert.deepEqual(modes, [...Array(11).fill(true), false]);
+  assert.deepEqual(executed, Array(12).fill('view_image'));
+  assert.equal(result.stopReason, 'budget');
+  assert.deepEqual(liveDecisionCalls(parseToolCalls(result.first), false), []);
+  const run = call('trigger_skill_execution');
+  assert.deepEqual(liveDecisionCalls([create, call('update_node_config'), run], true), [run]);
+  const cards = (ids: string[]) => {
+    const actions = filterPersistedRuns(ids.map(nodeId => ({ type: 'execute_node_skill', nodeId })), [{ id: 'real' }]);
+    return collectAskCards([], '', actions.flatMap(a => a.type === 'execute_node_skill' ? [a.nodeId] : []));
+  };
+  assert.deepEqual(cards(['ghost']), []);
+  assert.deepEqual(cards(['ghost', 'real'])[0].node_keys, ['real']);
+  const ctx = {
+    ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+    liveCreatedNodeIds: [], turnIdMap: {},
+    patchCanvas: () => { throw new Error('模拟落盘失败'); },
+    persistFacts: () => assert.fail('未落盘的节点不得写入阶段事实'),
+  } as unknown as Parameters<typeof executeLiveTool>[1];
+  await assert.rejects(executeLiveTool(create, ctx), /模拟落盘失败/);
+  assert.deepEqual(ctx.turnIdMap, {});
+  assert.deepEqual(ctx.liveCreatedNodeIds, []);
+  await assert.rejects(executeLiveTool(call('confirm_character_anchor', { nodeId: 'ghost' }), ctx), /尚未落盘/);
+  const generator = { id: 'real', type: 'generator', title: '岩甲巨像｜角色三视图 v2', prompt: '纯白背景，白底背景，背景干净' };
+  assert.deepEqual(persistedGenerators(['ghost'], [generator], {}), []);
+  const [saved] = persistedGenerators(['real'], [generator], { opponent_v2: 'real' });
+  assert.equal(generatorAnchorRole(saved.params, saved.alias, {}, true), 'opponent');
+  assert.equal(generatorAnchorRole(generator, '', {}, true), 'character');
+  assert.equal(generatorAnchorRole(generator, 'opp_v2', {}, true), 'opponent');
+  assert.equal(generatorAnchorRole({ title: '道具细节', prompt: '纯白背景' }, '', {}, true), '');
+  const reconciled = reconcileRealCanvasAnchors([
+    { id: 'hero', type: 'generator', title: '主角' }, generator,
+  ], [], { character_anchor: 'three-view:hero', scene_anchor: 'three-view:ghost' }, {});
+  assert.deepEqual(reconciled.anchorIds, ['hero']);
+  assert.equal(reconciled.patch.scene_anchor, undefined);
+  assert.equal(generatorAnchorRole({ ...generator, replacesNodeId: 'old' }, '', { opponent_anchor: 'three-view:old' }, true), 'opponent');
+  assert.equal(generatorAnchorRole({ title: '雨夜场景空镜', prompt: '严禁人物和角色' }, '', {}, true), 'scene');
+  const log = { id: 'ghost', name: 'create_canvas_nodes', state: 'running' as const, label: '正在构建节点' };
+  const trace = advanceExecutionTrace({ content: '' }, { type: 'tool', round: 13, log });
+  const settled = advanceExecutionTrace(trace, { type: 'done' });
+  assert.equal(settled.toolLogs?.[0].state, 'failed');
+  assert.doesNotMatch(settled.toolLogs![0].label, /正在构建/);
+  assert.equal(advanceExecutionTrace({ content: '', toolLogs: [log] }, { type: 'done' }).toolLogs?.[0].state, 'failed');
+  for (const [answer, expected] of Object.entries({ 已过期: '已过期', 拒绝: '已拒绝', 先改提示词: '已退回修改', 批准: '已批准' })) {
+    assert.equal(approvalOutcomeLabel([answer]), expected);
+  }
+  const db = new Database(':memory:');
+  initCanvasAgentConversationSchema(db);
+  initCanvasAgentJobSchema(db);
+  const conversationId = createCanvasAgentConversation(db, 'u', 'board').id;
+  function waiting(id: string) {
+    const job = createAgentJob(db, { userId: 'u', canvasId: 'board', conversationId, request: {} });
+    transitionAgentJob(db, 'u', job.id, 'start');
+    transitionAgentJob(db, 'u', job.id, 'ask', { result: { proposalId: id } });
+    appendCanvasAgentMessage(db, 'u', conversationId, 'assistant', '', {
+      proposal: { id, jobId: job.id, status: 'pending' }, asks: cards(['real']),
+    });
+    return job.id;
+  }
+  const other = waiting('other');
+  for (const status of ['expired', 'discarded'] as const) {
+    const id = waiting(status);
+    const outcome = diskProposalOutcome({ status });
+    assert.equal(updateCanvasAgentProposalOutcome(db, 'wrong', status, outcome), 0);
+    assert.equal(updateCanvasAgentProposalOutcome(db, 'u', status, outcome), 1);
+    const ended = getAgentJob(db, 'u', id)!;
+    assert.equal(ended.status, 'done');
+    assert.ok(ended.finished_at);
+    assert.equal(ended.result.proposalStatus, status);
+    assert.equal(getAgentJob(db, 'u', other)?.status, 'waiting_approval');
+  }
+  const executing = waiting('executing');
+  transitionAgentJob(db, 'u', executing, 'execute');
+  const reused = waiting('old-card');
+  transitionAgentJob(db, 'u', reused, 'continue');
+  transitionAgentJob(db, 'u', reused, 'ask', { result: { proposalId: 'new-card' } });
+  discardPendingRunProposals(db, 'u', conversationId);
+  assert.equal(getAgentJob(db, 'u', reused)?.status, 'waiting_approval');
+  assert.equal(getAgentJob(db, 'u', other)?.status, 'done');
+  assert.equal(getAgentJob(db, 'u', executing)?.status, 'executing');
+  db.close();
+  console.log('[审批一致性] 末轮收口、落盘校验、锚点分类、工具日志、审批标题、作业收口通过');
+}
+await checkApprovalIntegrity();
+
 // Wave 2：同一批中最后一个目标被锁，前面的节点也不能先写入。
 async function checkDirectorNodeLock() {
   const fixed = { id: 'fixed', type: 'video', locked: true, x: 10, y: 10, prompt: '定稿' };

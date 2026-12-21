@@ -241,7 +241,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       throw new Error('模型工具调用参数不完整，本批工具未执行，请重试。');
     }
     if (!calls.length) {
-      if (finishReason === 'length' && !truncatedRetried) {
+      if (finishReason === 'length' && !truncatedRetried && round < maxRounds - 1) {
         truncatedRetried = true;
         const workflowActive = typeof deps.isProductionWorkflow === 'function'
           ? deps.isProductionWorkflow()
@@ -259,6 +259,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       const candidateText = deps.visibleText(first).trim();
       if (
         deps.guardUnexecutedClaims !== false
+        && round < maxRounds - 1
         && !mutatedOrApprovedThisTurn
         && !unexecutedClaimRetried
         && hasUnexecutedCanvasActionClaim(candidateText)
@@ -425,18 +426,25 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         highDetail,
       });
     }
+    // 最后一次工具回填后只收口，不再请求下一批无法执行的调用。
+    if (round === maxRounds - 1) {
+      stopReason = 'budget';
+      break;
+    }
     first = await deps.callTurnModel(deps.messages, true, deps.signal);
     deps.captureThinking(first);
   }
 
   deps.stripTransientVision?.();
   const finalText = deps.visibleText(first).trim();
-  if (executedToolThisTurn && !finalText && stopReason === 'none' && !isReactBreakTool(deps.parseToolCalls(first)[0]?.function.name || '')) {
+  if (stopReason === 'budget' || (executedToolThisTurn && !finalText && stopReason === 'none' && !isReactBreakTool(deps.parseToolCalls(first)[0]?.function.name || ''))) {
     const resolvedClosingPrompt = typeof deps.closingPrompt === 'function'
       ? deps.closingPrompt()
       : deps.closingPrompt;
     const closing = await deps.callTurnModel(
-      [...deps.messages, { role: 'user', content: resolvedClosingPrompt }],
+      [...deps.messages, { role: 'user', content: stopReason === 'budget'
+        ? '本轮工具调用已达上限。仅依据实际工具结果汇报已完成的进度、未完成事项和下一步，不再发起工具调用。'
+        : resolvedClosingPrompt }],
       false,
       deps.signal,
       false,

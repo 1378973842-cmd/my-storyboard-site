@@ -47,7 +47,7 @@ import { deleteAgentMemory, listAgentMemory, upsertAgentMemory } from './agentMe
 
 
 
-import { classifyAnchorRole } from './routeHelpers.js';
+import { generatorAnchorRole } from './mediaInspector.js';
 
 
 import { rollbackCanvasPlan } from '../core/rollbackPlan.js';
@@ -424,13 +424,23 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           const landedCanvasId = landedTask?.canvasId || landedConversation?.canvas_id || '';
           if (cid && isProductionPlaybook(landedTask?.skill)) {
             const landedIsCombat = isCombatPlaybookId(landedTask?.skill);
+            const landedNodes = new Map<string, Record<string, unknown>>();
+            try {
+              const doc = getCanvas(landedCanvasId, true, { userId: req.authUser?.id || '' });
+              for (const node of doc.nodes as Record<string, unknown>[]) {
+                if (node.id && ['generator', 'image'].includes(String(node.type || node.nodeType))) {
+                  landedNodes.set(String(node.id), node);
+                }
+              }
+            } catch { /* 读不到真实画布时跳过锚点登记，保留提案结算。 */ }
             const anchorFactPatch: Record<string, unknown> = {};
             const anchorLines: string[] = [];
             const assignedAnchorIds = new Set<string>();
             for (const item of landedEffected) {
               if (item.nodeType !== 'generator' && item.nodeType !== 'image') continue;
-              const label = String(item.label || '');
-              const role = classifyAnchorRole(label);
+              const node = landedNodes.get(item.id);
+              if (!node) continue;
+              const role = generatorAnchorRole(node, String(item.label || ''), landedTask?.facts || {}, landedIsCombat);
               if (!role || assignedAnchorIds.has(item.id)) continue;
               assignedAnchorIds.add(item.id);
               if (role === 'opponent' && landedIsCombat) {
@@ -473,13 +483,13 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
                 for (const key of anchorFactKeys) {
                   const oldId = String(state.facts?.[key] || '').split(':').pop() || '';
                   const realId = landedIdMap[oldId];
-                  if (realId) patch[key] = `three-view:${realId}`;
+                  if (landedNodes.has(realId)) patch[key] = `three-view:${realId}`;
                 }
                 const history = Array.isArray(state.facts?.anchor_history) ? state.facts.anchor_history as Array<Record<string, unknown>> : [];
                 if (history.length) {
                   patch.anchor_history = history.map((item) => {
                     const oldTo = String(item.to || '').split(':').pop() || '';
-                    return landedIdMap[oldTo] ? { ...item, to: `three-view:${landedIdMap[oldTo]}` } : item;
+                    return landedNodes.has(landedIdMap[oldTo]) ? { ...item, to: `three-view:${landedIdMap[oldTo]}` } : item;
                   });
                 }
                 if (Object.keys(patch).length) {

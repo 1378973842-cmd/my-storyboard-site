@@ -467,6 +467,9 @@ async function completeTaskStepHandler(ctx: LiveToolContext, args: Record<string
 
 async function confirmCharacterAnchorHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const anchorNodeId = ctx.turnIdMap[String(args.nodeId || '')] || String(args.nodeId || '');
+  if (!anchorNodeId || !ctx.readCanvasNodes().some(node => node.id === anchorNodeId)) {
+    throw new Error('锚点节点尚未落盘，不能确认。');
+  }
   const anchor = `${String(args.kind || 'reference')}:${anchorNodeId}`;
   const role = String(args.role || 'protagonist');
   const key = role === 'opponent' ? 'opponent_anchor' : role === 'scene' ? 'scene_anchor' : 'character_anchor';
@@ -636,7 +639,6 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     node.y = pos.y;
     if (raw.tempId) {
       idMap[String(raw.tempId)] = id;
-      ctx.turnIdMap[String(raw.tempId)] = id;
     }
     created.push(node);
     nodes.push(node);
@@ -644,7 +646,6 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
       const deprecated = markReplacedNodeDeprecated(nodes, replacedId, id);
       if (deprecated) updated.push(deprecated);
     }
-    if (type === 'generator' || type === 'video') ctx.liveCreatedNodeIds.push(id);
   }
   const resolvedIdMap = { ...ctx.turnIdMap, ...idMap };
   const autoEdges: Array<Record<string, unknown>> = [];
@@ -669,6 +670,11 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     ops.push({ op: 'add_edges', edges: autoEdges });
   }
   const patched = ctx.patchCanvas(ops);
+  // 只有写入成功的节点才能参与同轮引用、自动运行和锚点登记。
+  Object.assign(ctx.turnIdMap, idMap);
+  for (const node of created) {
+    if (node.type === 'generator' || node.type === 'video') ctx.liveCreatedNodeIds.push(String(node.id));
+  }
   ctx.notifyCanvasMutation([...created, ...updated], patched.connections, patched.updated_at);
   if (created.length) {
     ctx.appendEffectedNodes(created.map((node) => ({

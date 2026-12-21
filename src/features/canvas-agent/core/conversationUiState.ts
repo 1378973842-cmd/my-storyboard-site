@@ -2,6 +2,14 @@ import type { AgentChatMessage, AgentStoredMessage, AgentToolLog, AgentTraceBloc
 import type { AskAnswer } from './askCard';
 import { mediaRunState } from './effectLedger';
 
+export function approvalOutcomeLabel(selected: readonly string[]): string {
+  if (selected.includes('已过期')) return '已过期';
+  if (selected.includes('拒绝')) return '已拒绝';
+  if (selected.includes('先改提示词')) return '已退回修改';
+  if (selected.includes('批准')) return '已批准';
+  return '已结束';
+}
+
 export type ExecutionTrace = Pick<AgentChatMessage, 'content' | 'toolLogs' | 'traceBlocks'>;
 type TraceEvent = Extract<CanvasAgentStreamEvent, { type: 'delta' | 'tool' | 'done' | 'error' | 'ask' }>;
 
@@ -48,7 +56,7 @@ export function advanceExecutionTrace(state: ExecutionTrace, event: TraceEvent):
     }
   } else {
     const settle = (log: AgentToolLog): AgentToolLog => log.state === 'running'
-      ? { ...log, state: event.type === 'error' ? 'failed' : 'done' } : log;
+      ? { ...log, state: 'failed', label: '未收到执行结果' } : log;
     if (event.type === 'done' && event.content != null) content = event.content;
     if (!blocks.length) return { ...state, content, toolLogs: state.toolLogs?.map(settle) };
     traceBlocks = blocks.flatMap<AgentTraceBlock>((b) => b.type === 'text' ? [b]

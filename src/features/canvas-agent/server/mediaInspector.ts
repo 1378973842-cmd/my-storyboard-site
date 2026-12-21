@@ -65,6 +65,33 @@ export function sanitizeErrorForModel(error: unknown): string {
   return text.trim();
 }
 
+export function generatorAnchorRole(
+  params: Record<string, unknown>, tempId: string, facts: Record<string, unknown>, combat: boolean,
+): 'opponent' | 'character' | 'scene' | '' {
+  const oldId = String(params.replacesNodeId || '').split(':').pop();
+  const roles = combat ? ['opponent', 'character', 'scene'] as const : ['character', 'scene'] as const;
+  // 返修沿用被替换节点的身份，例如「岩甲巨像｜角色三视图 v2」仍是对手。
+  if (params.id || oldId) {
+    for (const role of roles) {
+      const known = idOf(facts[`${role}_anchor`]);
+      if (known && (known === params.id || known === oldId)) return role;
+    }
+  }
+  const opponent = /对手|反派|敌方|骨魔|老祖|魔尊|魔修|魔道|邪修|boss|opponent|(?:^|[ _-])opp(?:$|[ _-])|demonic|enemy|villain|antagonist|rival/i;
+  const character = /主角|韩立|角色|三视图|人物|character|hero|protagonist|turnaround|three[-_ ]?view/i;
+  const scene = /场景|背景图|空镜|空境|遗迹|废墟|神殿|荒原|戈壁|环境|scene|ruin|landscape|environment|desert/i;
+  for (const text of [
+    [params.anchorRole, params.role, params.anchor_role].join(' '),
+    [params.title, params.name, params.tempId, tempId].join(' '),
+    String(params.prompt || ''),
+  ]) {
+    if (combat && opponent.test(text)) return 'opponent';
+    if (character.test(text)) return 'character';
+    if (scene.test(text)) return 'scene';
+  }
+  return '';
+}
+
 export function reconcileRealCanvasAnchors(
   canvasNodes: NodeLike[],
   _effectedNodes: unknown,
@@ -75,58 +102,23 @@ export function reconcileRealCanvasAnchors(
   const includeOpponent = options?.includeOpponent !== false;
   const patch: Record<string, unknown> = {};
   const anchorIds: string[] = [];
+  const roles = includeOpponent ? ['character', 'opponent', 'scene'] : ['character', 'scene'];
+  const candidates = canvasNodes.filter(node => node.id && ['generator', 'image'].includes(String(node.type || node.nodeType || '')));
   const usedIds = new Set<string>();
-  const roles = includeOpponent
-    ? [
-      ['character_anchor', /主角|韩立|角色|hero|protagonist/i],
-      ['opponent_anchor', /对手|反派|骨魔|老祖|魔尊|邪修|boss|opp/i],
-      ['scene_anchor', /场景|空镜|空境|背景|遗迹|废墟|神殿|环境|scene/i],
-    ] as const
-    : [
-      ['character_anchor', /主角|韩立|角色|hero|protagonist/i],
-      ['scene_anchor', /场景|空镜|空境|背景|遗迹|废墟|神殿|环境|scene/i],
-    ] as const;
-  const targetCount = roles.length;
-  const existing = new Set(canvasNodes.map((n) => String(n.id || '')));
-  const isAnchorNode = (n: NodeLike) => ['generator', 'image'].includes(String(n.type || n.nodeType || ''));
   let changed = false;
-  for (const [key, re] of roles) {
+  for (const role of roles) {
+    const key = `${role}_anchor`;
     const oldId = idOf(currentFacts[key]);
-    if (oldId && existing.has(oldId) && !usedIds.has(oldId)) {
-      usedIds.add(oldId);
-      anchorIds.push(oldId);
-      continue;
-    }
-    const candidates = canvasNodes.filter(isAnchorNode);
-    const titleHit = candidates.find((n) => !usedIds.has(String(n.id || '')) && re.test(`${String(n.title || '')} ${String(n.name || '')}`));
-    const hit = titleHit || candidates.find((n) => !usedIds.has(String(n.id || '')) && re.test(String(n.prompt || '')));
-    const realId = String(hit?.id || '');
-    if (realId && !usedIds.has(realId)) {
-      usedIds.add(realId);
-      patch[key] = `three-view:${realId}`;
-      anchorIds.push(realId);
-      changed = true;
-    } else if (oldId && !usedIds.has(oldId)) {
-      usedIds.add(oldId);
-      anchorIds.push(oldId);
-    }
-  }
-  if (anchorIds.length < targetCount) {
-    const generators = canvasNodes.filter((n) => isAnchorNode(n) && !usedIds.has(String(n.id || '')));
-    const generated = generators.filter((n) => (
-      n.runStatus === 'done'
-      || (Array.isArray(n.previewRoundUrls) && n.previewRoundUrls.length > 0)
-      || (Array.isArray(n.history) && n.history.length > 0)
-      || (Array.isArray(n.generatedOutputs) && n.generatedOutputs.length > 0)
-    ));
-    const recent = (generated.length >= targetCount ? generated : generators).slice(-targetCount).reverse();
-    const emptyRoles = roles.filter(([key]) => !patch[key]);
-    for (const [key] of emptyRoles) {
-      const node = recent.find((item) => !usedIds.has(String(item.id || '')));
-      const realId = String(node?.id || '');
-      if (!realId) break;
-      usedIds.add(realId);
-      anchorIds.push(realId);
+    const available = candidates.filter(node => !usedIds.has(String(node.id)));
+    // 优先保留已登记的真实节点。缺位时不能拿任意剩余图片凑数。
+    const hit = available.find(node => node.id === oldId)
+      || available.find(node => generatorAnchorRole({ ...node, prompt: '' }, '', currentFacts, includeOpponent) === role)
+      || available.find(node => generatorAnchorRole(node, '', currentFacts, includeOpponent) === role);
+    if (!hit) continue;
+    const realId = String(hit.id);
+    usedIds.add(realId);
+    anchorIds.push(realId);
+    if (oldId !== realId) {
       patch[key] = `three-view:${realId}`;
       changed = true;
     }

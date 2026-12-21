@@ -94,7 +94,7 @@ import type { CanvasNodeSnapshot } from '../types';
 import { AskCardView } from './AskCardView';
 import { buildAutoWakeSuffix, evaluateAutoWake } from '../core/autoWake';
 import { mediaRunState, mergeEffectedNodes } from '../core/effectLedger';
-import { advanceExecutionTrace, executionBlocks, latestActiveConversationError, nodeAlreadyRunForApproval, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
+import { advanceExecutionTrace, approvalOutcomeLabel, executionBlocks, latestActiveConversationError, nodeAlreadyRunForApproval, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
 import { EffectLabels, SparkleGlyph, ThinkingFold } from './TurnLabels';
@@ -1503,7 +1503,11 @@ export function AgentFloatingPanel({
           ...(card.question ? { question: card.question } : {}),
           selected: ['已过期'],
         };
-        if (proposal?.status === 'pending') expiredProposalIds.add(proposal.id);
+        if (proposal?.status === 'pending') {
+          expiredProposalIds.add(proposal.id);
+          void persistProposalOutcome(proposal.id, diskProposalOutcome({ status: 'discarded' }))
+            .catch(() => { /* 重开会话时会再次核对 */ });
+        }
       });
     });
     askHistoryRef.current = restoredHistory;
@@ -4304,16 +4308,19 @@ export function AgentFloatingPanel({
                     const pending = cards.some((card) => !askAnswers[`${message.id}:${card.id}`]);
                     const approval = cards.some((card) => card.mode === 'approve_run_node');
                     const answeredCards = cards.filter((card) => askAnswers[`${message.id}:${card.id}`]);
+                    const outcome = approvalOutcomeLabel(answeredCards
+                      .filter(card => card.mode === 'approve_run_node')
+                      .flatMap(card => askAnswers[`${message.id}:${card.id}`].selected));
                     return (
                       <>
                         <p className={`canvas-agent-turn-kicker${pending ? ' is-asking' : ''}`}>
                           {pending
                             ? `[?] ${approval ? APPROVAL_WAITING_LABEL : '询问中'}`
-                            : `[?] ${approval ? '已确认' : '已询问'}`}
+                            : `[?] ${approval ? outcome : '已询问'}`}
                         </p>
                         {!pending && answeredCards.length ? (
                           <details className="canvas-agent-ask-summary">
-                            <summary>查看已选结果</summary>
+                            <summary>{approval ? '查看审批记录' : '查看已选结果'}</summary>
                             {answeredCards.map((card) => {
                               const answer = askAnswers[`${message.id}:${card.id}`];
                               return (

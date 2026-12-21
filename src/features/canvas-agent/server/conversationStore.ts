@@ -6,6 +6,7 @@ import { mergeEffectedNodes, parseEffectedNodes, type EffectedNode } from "../co
 import { citationsInUserMessage } from "../core/referencePrompt";
 import type { AskCard } from "../core/askCard";
 import type { CanvasAction } from "../types";
+import { getAgentJob, transitionAgentJob } from "./agentJobStore";
 
 export type CanvasAgentConversation = {
   id: string;
@@ -367,13 +368,29 @@ export function hasPendingRunApproval(
   return !answered;
 }
 
+type SettledProposal = { conversationId: string; jobId: string | null; proposalId: string };
+
+// 同一作业可以继续下一步。迟到的旧卡只能结算仍在等待该提案的作业。
+function finishWaitingProposals(
+  db: InstanceType<typeof Database>, userId: string, rows: SettledProposal[], status: string,
+) {
+  for (const { conversationId, jobId, proposalId } of rows) {
+    if (!jobId || !proposalId) continue;
+    const job = getAgentJob(db, userId, jobId);
+    if (job?.status !== 'waiting_approval' || job.conversation_id !== conversationId
+      || job.result.proposalId !== proposalId) continue;
+    transitionAgentJob(db, userId, jobId, 'finish', { result: { proposalStatus: status } });
+  }
+  return rows.length;
+}
+
 /** 新运行审批卡出现前，把同一会话旧的 pending 运行提案统一作废。 */
 export function discardPendingRunProposals(
   db: InstanceType<typeof Database>,
   userId: string,
   conversationId: string,
 ): number {
-  const result = db.prepare(
+  const discard = db.prepare(
     `UPDATE canvas_agent_messages
      SET metadata_json = json_set(metadata_json, '$.proposal.status', 'discarded')
      WHERE conversation_id = ? AND user_id = ? AND role = 'assistant'
@@ -381,9 +398,12 @@ export function discardPendingRunProposals(
        AND EXISTS (
          SELECT 1 FROM json_each(metadata_json, '$.asks')
          WHERE json_extract(value, '$.mode') = 'approve_run_node'
-       )`
-  ).run(conversationId, userId);
-  return Number(result.changes) || 0;
+       )
+     RETURNING conversation_id AS conversationId, json_extract(metadata_json, '$.proposal.jobId') AS jobId,
+       json_extract(metadata_json, '$.proposal.id') AS proposalId`
+  );
+  return db.transaction(() => finishWaitingProposals(db, userId,
+    discard.all(conversationId, userId) as SettledProposal[], 'discarded'))();
 }
 
 /**
@@ -745,7 +765,7 @@ export function updateCanvasAgentProposalOutcome(
   proposalId: string,
   outcome: CanvasAgentProposalOutcome,
 ): number {
-  const result = db.prepare(
+  const update = db.prepare(
     `UPDATE canvas_agent_messages
      SET metadata_json = json_set(
        metadata_json,
@@ -757,8 +777,11 @@ export function updateCanvasAgentProposalOutcome(
        '$.proposal.idMap', json(COALESCE(?, json_extract(metadata_json, '$.proposal.idMap'), '{}'))
      )
      WHERE user_id = ?
-       AND json_extract(metadata_json, '$.proposal.id') = ?`
-  ).run(
+       AND json_extract(metadata_json, '$.proposal.id') = ?
+     RETURNING conversation_id AS conversationId, json_extract(metadata_json, '$.proposal.jobId') AS jobId,
+       json_extract(metadata_json, '$.proposal.id') AS proposalId`
+  );
+  const params = [
     outcome.status,
     outcome.error,
     outcome.partialSkipped,
@@ -767,8 +790,12 @@ export function updateCanvasAgentProposalOutcome(
     outcome.idMap ? JSON.stringify(outcome.idMap) : null,
     userId,
     proposalId,
-  );
-  return Number(result.changes) || 0;
+  ];
+  return db.transaction(() => {
+    const rows = update.all(...params) as SettledProposal[];
+    if (outcome.status !== 'discarded' && outcome.status !== 'expired') return rows.length;
+    return finishWaitingProposals(db, userId, rows, outcome.status);
+  })();
 }
 
 export function resolveCanvasAgentConversation(
