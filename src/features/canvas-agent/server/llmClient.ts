@@ -199,7 +199,7 @@ export function toolEnumsIssue(call: ToolCall): string {
   const args = safeArgs(call);
   const allow = (field: string, value: unknown, values: string[]): string => {
     if (value === undefined || value === null || value === '') return '';
-    return values.includes(String(value))
+    return typeof value === 'string' && values.includes(value)
       ? ''
       : `${call.function.name} 的 ${field} 不合法：${String(value)}。合法值：${values.join('、')}。请改成其中之一。`;
   };

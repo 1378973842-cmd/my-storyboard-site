@@ -13,8 +13,9 @@ import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/asse
 import type { CanvasNodeLike } from '../core/declaredNodes.js';
 import { IMMUTABLE_NODE_MEDIA_FIELDS, UPDATE_PARAM_KEYS, type AgentPlaybook } from '../tools/skillRegistry.js';
 import type { LiveToolCall, LiveToolOutcome } from './liveReactEngine.js';
+import { safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
 import type { AgentToolMedia } from '../types.js';
-import { executeInspectionTool, validateSaveAssetNode } from './mediaInspector.js';
+import { executeInspectionTool, validateImageCrop, validateSaveAssetNode } from './mediaInspector.js';
 import {
   upsertAgentMemory,
   deleteAgentMemory,
@@ -413,8 +414,7 @@ async function recallMemoryHandler(ctx: LiveToolContext, args: Record<string, un
 }
 
 async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
-  const kind = ctx.normalizeArtifactKind(args.kind) as TaskArtifactKind;
-  if (!['draft', 'index', 'anchors', 'storyboard', 'refs'].includes(kind)) throw new Error('未知的产物类型');
+  const kind = args.kind as TaskArtifactKind;
   const expectedVersion = args.expectedVersion !== undefined && args.expectedVersion !== null && args.expectedVersion !== ''
     ? Number(args.expectedVersion)
     : undefined;
@@ -459,19 +459,22 @@ async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<strin
 }
 
 async function completeTaskStepHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
-  const step = ctx.normalizeTaskStep(args.step) as TaskStep;
+  const step = args.step as TaskStep;
   const warning = step === 'anchors' ? ctx.assertAnchorNodesOnCanvas() : '';
   const state = completeTaskStep(ctx.conversationId, step, ctx.canvasId);
   return { content: JSON.stringify({ ok: true, step, current: state.current, ...(warning ? { warning } : {}) }) };
 }
 
 async function confirmCharacterAnchorHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
-  const anchorNodeId = ctx.turnIdMap[String(args.nodeId || '')] || String(args.nodeId || '');
+  const id = typeof args.nodeId === 'string' ? args.nodeId : '';
+  const anchorNodeId = ctx.turnIdMap[id] || id;
   if (!anchorNodeId || !ctx.readCanvasNodes().some(node => node.id === anchorNodeId)) {
-    throw new Error('锚点节点尚未落盘，不能确认。');
+    throw new Error('锚点节点尚未落盘，不能确认。请先用 search_canvas_nodes 核对真实 nodeId，待节点创建成功后再确认。');
   }
-  const anchor = `${String(args.kind || 'reference')}:${anchorNodeId}`;
-  const role = String(args.role || 'protagonist');
+  if (!args.role) throw new Error('请明确指定锚点 role，合法值为 protagonist、opponent、scene。');
+  if (!args.kind) throw new Error('请明确指定锚点 kind：reference 或 three-view。');
+  const anchor = `${args.kind}:${anchorNodeId}`;
+  const role = String(args.role);
   const key = role === 'opponent' ? 'opponent_anchor' : role === 'scene' ? 'scene_anchor' : 'character_anchor';
   const quality = String(args.quality || '');
   const review = String(args.review || '');
@@ -1094,23 +1097,39 @@ function sanitizeToolContent(content: string): string {
   return text;
 }
 
-function parseArgs(call: LiveToolCall): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(call.function.arguments || '{}');
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
-  } catch {
-    return {};
+function normalizeLiveCall(call: LiveToolCall, ctx: LiveToolContext) {
+  const tool: ToolCall = { ...call, type: 'function' };
+  const issue = toolArgsIssue(tool);
+  if (issue) throw new Error(issue);
+  const args = safeArgs(tool);
+  const name = tool.function.name;
+  if (name === 'read_task_artifact' || name === 'write_task_artifact') {
+    const kinds = ['kind', 'path', 'file_path', 'filename']
+      .filter(key => Object.hasOwn(args, key))
+      .map(key => typeof args[key] === 'string' ? args[key].trim().split(/[\\/]/).pop()!.replace(/\.md$/i, '') : '');
+    if (new Set(kinds).size !== 1 || !['draft', 'index', 'anchors', 'storyboard', 'refs'].includes(kinds[0])) {
+      throw new Error(`${name} 请指定唯一的 kind：draft、index、anchors、storyboard、refs。文件名与 kind 必须一致。`);
+    }
+    args.kind = kinds[0];
+  } else if (name === 'view_image' && args.crop != null) {
+    args.crop = validateImageCrop(args.crop);
+  } else if (name === 'complete_task_step') {
+    args.step = ctx.normalizeTaskStep(args.step);
   }
+  const normalized = { ...tool, function: { name, arguments: JSON.stringify(args) } };
+  const enumIssue = toolEnumsIssue(normalized);
+  if (enumIssue) throw new Error(enumIssue);
+  return { args, normalized };
 }
 
 export async function executeLiveTool(call: LiveToolCall, ctx: LiveToolContext): Promise<LiveToolOutcome> {
-  const args = parseArgs(call);
+  const { args, normalized } = normalizeLiveCall(call, ctx);
   const handler = LIVE_INLINE_TOOL_HANDLERS[call.function.name];
   let outcome: LiveToolOutcome;
   if (handler) {
-    outcome = await handler.run(ctx, args, call);
+    outcome = await handler.run(ctx, args, normalized);
   } else if (LIVE_INSPECTION_TOOL_NAMES.has(call.function.name)) {
-    outcome = await inspectionFallback(ctx, args, call);
+    outcome = await inspectionFallback(ctx, args, normalized);
   } else {
     outcome = {
       content: JSON.stringify({

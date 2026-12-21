@@ -22,6 +22,25 @@ export type LiveToolOutcome = {
   highDetail?: boolean;
 };
 
+/** 仅识别工具顶层失败，避免嵌套的节点状态或示例文本误触发。 */
+export function liveToolFailure(content: string): string | null {
+  let result;
+  try { result = JSON.parse(content); } catch { return null; }
+  if (result?.status !== 'error' && result?.ok !== false) return null;
+  const error = result.error;
+  return String(result.code || error?.code || error?.message || error || result.msg || result.message || result.status || 'failed');
+}
+
+function failureCategory(message: string): string {
+  return message.toLowerCase()
+    .replace(/[^\s"'：，。/\\]+[\\/]/g, '/')
+    .replace(/[/]*[\w.\-\u4e00-\u9fff]+\.[a-z]{1,8}\b/g, '<file>')
+    .replace(/\b(?:(?:node|gen|vid|img|image|video|text|audio)[_-][\w-]+|[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12})\b/g, '<id>')
+    .replace(/((?:node_?id|节点不存在|节点 id|文件名)\s*[:：=]?\s*)[\w.-]+/g, '$1<id>')
+    .replace(/\d+(?:\.\d+)?/g, '#')
+    .replace(/\s+/g, ' ').trim();
+}
+
 export type LiveReactDeps = {
   first: Record<string, unknown>;
   messages: Array<Record<string, unknown>>;
@@ -52,6 +71,8 @@ export type LiveReactDeps = {
   onToolStart?: (call: LiveToolCall) => void;
   onToolLog?: (call: LiveToolCall, outcome: LiveToolOutcome) => void;
   maxToolRounds?: number;
+  /** 最新一次真实用量的剩余比例，未上报时不做水位判断。 */
+  contextRemaining?: () => number | undefined;
   /** 同批次连续只读安全工具的最大并发度，默认 4。 */
   maxReadConcurrency?: number;
 };
@@ -211,6 +232,18 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   let truncatedRetried = false;
   let unexecutedClaimRetried = false;
   let unfulfilledNarrationNudgeCount = 0;
+  const failures = new Map<string, { category: string; count: number }>();
+  let budgetReason = '本轮工具调用已达上限。';
+  let warned = false;
+  const requestNext = () => {
+    if (!warned && (deps.contextRemaining?.() ?? 1) <= 0.25) {
+      warned = true;
+      return deps.callTurnModel([...deps.messages, {
+        role: 'system', content: '上下文即将耗尽，请优先保存关键进度、锚点和账本，不再展开非必要读图或新分支。',
+      }], true, deps.signal);
+    }
+    return deps.callTurnModel(deps.messages, true, deps.signal);
+  };
   const maxRounds = Math.max(12, Math.min(20, deps.maxToolRounds ?? 12));
   const readConcurrency = Math.max(1, Math.min(8, Math.floor(deps.maxReadConcurrency ?? DEFAULT_READ_TOOL_CONCURRENCY)));
 
@@ -240,7 +273,16 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     })) {
       throw new Error('模型工具调用参数不完整，本批工具未执行，请重试。');
     }
+    const hardLimit = (deps.contextRemaining?.() ?? 1) <= 0.10;
     if (!calls.length) {
+      if (hardLimit) {
+        // 已有完整正文时直接结束，不再启动纠偏重试或重复输出。
+        if (!deps.visibleText(first).trim() || finishReason === 'length') {
+          budgetReason = '本轮上下文即将耗尽。';
+          stopReason = 'budget';
+        }
+        break;
+      }
       if (finishReason === 'length' && !truncatedRetried && round < maxRounds - 1) {
         truncatedRetried = true;
         const workflowActive = typeof deps.isProductionWorkflow === 'function'
@@ -252,7 +294,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
             ? '上一轮因输出超长被截断，工具调用没有发出。请精简说明文字，直接调用工具完成当前步骤（如先写账本再建节点），不要只输出解释。'
             : '上一轮因输出超长被截断，工具调用没有发出。请精简说明文字，直接调用所需工具完成当前操作，不要只输出解释。',
         });
-        first = await deps.callTurnModel(deps.messages, true, deps.signal);
+        first = await requestNext();
         deps.captureThinking(first);
         continue;
       }
@@ -272,7 +314,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
             content: '【系统纠偏】你刚才在回复中声称已创建/修改节点或请用户在确认卡里批准，但本轮并未实际调用任何建节点、改节点或提交运行审批工具（画布没有任何变更，也没有发出确认卡）。请立即调用实际工具（如 create_canvas_nodes / connect_workflow_edges / update_node_config / trigger_skill_execution）完成你承诺的操作；如果并不打算改动画布，请如实说明仅提供建议，严禁声称已完成操作或存在确认卡。',
           },
         );
-        first = await deps.callTurnModel(deps.messages, true, deps.signal);
+        first = await requestNext();
         deps.captureThinking(first);
         continue;
       }
@@ -296,7 +338,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
             content: '【系统纠偏】你刚才在回复结尾预告了要执行读取、检查或修改动作，但没有发出任何工具调用（tool_calls）。请立刻直接调用对应工具完成该动作后再承接回复，不要重复已说过的内容；如果实际是在等用户确认，请直接给出明确问题或选项。',
           },
         );
-        first = await deps.callTurnModel(deps.messages, true, deps.signal);
+        first = await requestNext();
         deps.captureThinking(first);
         continue;
       }
@@ -367,17 +409,23 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         return { content: JSON.stringify({ status: 'error', error: sanitizeErrorForModel(error) }) };
       }
     };
+    let tripped = false;
     const recordOutcome = (call: LiveToolCall, outcome: LiveToolOutcome) => {
       outcomeByCall.set(call, outcome);
       visionAdded = visionAdded || Boolean(outcome.visionAdded);
       if (outcome.visionStartIndex != null) visionStartIndex = Math.min(visionStartIndex, outcome.visionStartIndex);
       highDetail = highDetail || Boolean(outcome.highDetail);
-      if (
-        CANVAS_MUTATION_TOOL_NAMES.has(call.function.name)
-        && !outcome.content.includes('"status":"error"')
-        && !outcome.content.includes('"ok":false')
-      ) {
-        mutatedOrApprovedThisTurn = true;
+      const name = call.function.name;
+      const failure = liveToolFailure(outcome.content);
+      if (failure === null) {
+        failures.delete(name);
+        if (CANVAS_MUTATION_TOOL_NAMES.has(name)) mutatedOrApprovedThisTurn = true;
+      } else {
+        const category = failureCategory(failure);
+        const prev = failures.get(name);
+        const count = prev?.category === category ? prev.count + 1 : 1;
+        failures.set(name, { category, count });
+        if (count >= 3) tripped = true;
       }
       deps.onToolLog?.(call, outcome);
     };
@@ -414,6 +462,12 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     deps.messages.push(assistantToolMessage, ...results);
     executedToolThisTurn = true;
     if (!allReadOnly) usedActionRounds += 1;
+    // 按原调用顺序回填整批后收口，不再追加临时视觉输入。
+    if (tripped || hardLimit) {
+      budgetReason = tripped ? '同一工具连续三次出现同类错误，已停止重试。' : '本轮上下文即将耗尽。';
+      stopReason = 'budget';
+      break;
+    }
     if (stopCalls.length) {
       stopReason = stopCalls.some((call) => call.function.name === 'ask_user') ? 'ask' : 'run';
       if (stopReason === 'run') mutatedOrApprovedThisTurn = true;
@@ -431,7 +485,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       stopReason = 'budget';
       break;
     }
-    first = await deps.callTurnModel(deps.messages, true, deps.signal);
+    first = await requestNext();
     deps.captureThinking(first);
   }
 
@@ -443,7 +497,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       : deps.closingPrompt;
     const closing = await deps.callTurnModel(
       [...deps.messages, { role: 'user', content: stopReason === 'budget'
-        ? '本轮工具调用已达上限。仅依据实际工具结果汇报已完成的进度、未完成事项和下一步，不再发起工具调用。'
+        ? budgetReason + '仅依据实际工具结果汇报已完成的进度、未完成事项和下一步，不再发起工具调用。'
         : resolvedClosingPrompt }],
       false,
       deps.signal,

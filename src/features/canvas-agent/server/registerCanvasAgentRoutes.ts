@@ -5,7 +5,7 @@ import { extractNodeImageUrl, extractVideoFramesForVision, formatAnchorLedgerMar
 import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 
 import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
-import { isLiveStopTool, runLiveReactEngine } from './liveReactEngine.js';
+import { isLiveStopTool, liveToolFailure, runLiveReactEngine } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
 import { compositeVideos, extractVideoFrame, postProductionTools } from '../../../services/ffmpegMediaTools.js';
 import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
@@ -2201,6 +2201,7 @@ export function registerCanvasAgentRoutes(
       let persistedPromptIndex: PromptIndex | null = null;
     let directWriteSummary = '';
       let persistedContextUsage: Record<string, unknown> | null = null;
+      let contextRemaining: number | undefined;
       const contextLimit = Math.max(1000, Number(process.env.CANVAS_AGENT_CONTEXT_LIMIT) || 200000);
       const recordContextUsage = (result: Record<string, unknown>) => {
         const usage = (result as {
@@ -2215,6 +2216,7 @@ export function registerCanvasAgentRoutes(
             prompt_tokens_details?: { cached_tokens?: number; cache_creation_input_tokens?: number; cache_write_tokens?: number };
           };
         }).usage;
+        contextRemaining = undefined;
         if (!usage) return;
         const inputTokens = Number(usage.input_tokens ?? usage.prompt_tokens ?? 0) || 0;
         const outputTokens = Number(usage.output_tokens ?? usage.completion_tokens ?? 0) || 0;
@@ -2226,6 +2228,10 @@ export function registerCanvasAgentRoutes(
           ? inputTokens + cacheCreation + cacheRead
           : inputTokens;
         const usedTokens = totalInputTokens + outputTokens;
+        // 不使用 UI 舍入后的百分比，缺失/无效用量不沿用上一轮。
+        if (inputTokens > 0 && outputTokens >= 0 && Number.isFinite(usedTokens)) {
+          contextRemaining = (contextLimit - usedTokens) / contextLimit;
+        }
         const remainingPercent = Math.max(0, Math.min(100, Math.round((1 - usedTokens / contextLimit) * 100)));
         persistedContextUsage = { usedTokens, contextLimit, cacheReadTokens: cacheRead, remainingPercent };
         sendEvent(res, { type: 'context_usage', usedTokens, contextLimit, cacheReadTokens: cacheRead, remainingPercent });
@@ -2559,6 +2565,7 @@ export function registerCanvasAgentRoutes(
         const liveResult = await runLiveReactEngine({
           first,
           messages,
+          contextRemaining: () => contextRemaining,
           callTurnModel: (nextMessages, useTools, signal, includeThinking) => callTurnModel(model, nextMessages, useTools, signal, false, includeThinking),
           parseToolCalls,
           visibleText: (result) => extractTextLlmMessageContent(model, result),
@@ -2567,11 +2574,13 @@ export function registerCanvasAgentRoutes(
             const startedAt = Date.now();
             try {
               const outcome = await executeLiveInlineTool(call as unknown as ToolCall);
+              const failure = liveToolFailure(outcome.content);
               appendTrace({
                 kind: 'tool',
                 name: call.function.name,
                 round: Number(context?.round || 0),
-                ok: true,
+                ok: failure === null,
+                ...(failure !== null ? { error: failure } : {}),
                 durationMs: Date.now() - startedAt,
                 argsJson: call.function.arguments,
                 resultSummary: outcome.content,
@@ -2623,7 +2632,7 @@ export function registerCanvasAgentRoutes(
             const toolName = call.function.name;
             const toolArgs = safeArgs(call as unknown as ToolCall);
             const logId = call.id || `live-tool-${toolName}`;
-            const isError = outcome.content.includes('"status":"error"') || outcome.content.includes('"ok":false');
+            const isError = liveToolFailure(outcome.content) !== null;
             if (isError && SILENT_RETRY_SAFE_TOOLS.has(toolName)) {
               sendEvent(res, {
                 type: 'tool',

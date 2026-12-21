@@ -732,8 +732,17 @@ export function formatAnchorLedgerMarkdown(
 
 export function validateImageCrop(value: unknown): [number, number, number, number] | null {
   if (value === undefined || value === null) return null;
-  if (!Array.isArray(value) || value.length !== 4 || value.some((item) => !Number.isFinite(Number(item)))) {
-    throw new Error('view_image 的 crop 必须是四个 0..1 的数字 [x0, y0, x1, y1]。');
+  if (typeof value === 'string') value = value.split(',');
+  if (typeof value === 'object' && value && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    const keys = [['x0', 'y0', 'x1', 'y1'], ['left', 'top', 'right', 'bottom']]
+      .find(fields => Object.keys(obj).length === 4 && fields.every(key => Object.hasOwn(obj, key)));
+    if (keys) value = keys.map(key => obj[key]);
+  }
+  if (!Array.isArray(value) || value.length !== 4 || Array.from(value).some(item =>
+    !(typeof item === 'number' || (typeof item === 'string' && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(item.trim())))
+    || !Number.isFinite(Number(item)))) {
+    throw new Error('view_image 的 crop 必须是四个 0..1 的数字 [x0, y0, x1, y1]，请用归一化坐标，不能用像素。');
   }
   const [x0, y0, x1, y1] = value.map(Number);
   if (x0 < 0 || y0 < 0 || x1 > 1 || y1 > 1 || x0 >= x1 || y0 >= y1) {

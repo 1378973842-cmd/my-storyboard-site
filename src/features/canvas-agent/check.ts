@@ -559,6 +559,11 @@ assert.deepEqual(orphanOnly, []);
 assert.equal(isTurnToolMessagesPaired(orphanOnly), true);
 assert.match(JSON.stringify(runtimeInspectionTools.find((tool) => tool.function.name === 'view_image')), /"crop"/);
 assert.deepEqual(validateImageCrop([0.1, 0.2, 0.9, 0.8]), [0.1, 0.2, 0.9, 0.8]);
+for (const crop of [
+  { x0: 0.1, y0: 0.2, x1: 0.9, y1: 0.8 }, { left: 0.1, top: 0.2, right: 0.9, bottom: 0.8 }, '0.1, .2, 0.9, 0.8',
+]) assert.deepEqual(validateImageCrop(crop), [0.1, 0.2, 0.9, 0.8]);
+for (const bad of ['0,,1,1', '0,0,640,480', [null, 0, 1, 1], { left: 0, top: 1, right: 1, bottom: 1 },
+  { x0: 0, y0: 0, x1: 1, y1: 1, left: 0 }]) assert.throws(() => validateImageCrop(bad), /crop/);
 assert.equal(validateImageCrop(undefined), null);
 assert.throws(() => validateImageCrop([0.9, 0.2, 0.5, 0.8]), /坐标不合法/);
 assert.throws(() => validateImageCrop([0.1, 0.2, 1.2, 0.8]), /坐标不合法/);
@@ -6943,6 +6948,80 @@ const liveToolSanitizerContext = {
   normalizeArtifactKind: () => 'draft',
   normalizeTaskStep: () => 'draft',
 } as never;
+async function checkLiveResilience() {
+  const tool = (name: string, args = {}) => ({
+    id: name, type: 'function' as const, function: { name, arguments: JSON.stringify(args) },
+  });
+  for (const name of ['read_task_artifact', 'write_task_artifact']) {
+    for (const args of [{ kind: 'unknown' }, { path: 'tasks/other.md' }, { kind: 'draft', filename: 'refs.md' }]) {
+      await assert.rejects(executeLiveTool(tool(name, args), liveToolSanitizerContext), /draft、index、anchors、storyboard、refs/);
+    }
+  }
+  const anchor = { kind: 'reference', nodeId: 'real' };
+  const ctx = {
+    ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+    readCanvasNodes: () => [{ id: 'real' }], persistFacts: () => assert.fail('不可猜测角色'),
+  } as unknown as Parameters<typeof executeLiveTool>[1];
+  for (const role of ['stranger', ['scene'], undefined]) {
+    await assert.rejects(executeLiveTool(tool('confirm_character_anchor', { ...anchor, role }), ctx), /protagonist、opponent、scene/);
+  }
+  const badJson = tool('write_task_artifact');
+  badJson.function.arguments = '[]';
+  await assert.rejects(executeLiveTool(badJson, ctx), /允许形状/);
+  await assert.rejects(executeLiveTool(tool('view_image', { crop: '0,0,200,200' }), ctx), /坐标不合法/);
+
+  // 通过有序回填测试抛错、两种结构化错误、跨轮复位和精确水位。
+  async function run(outcomes: unknown[], used: Array<number | undefined> = []) {
+    const modes: boolean[] = [];
+    const requests: string[] = [];
+    let count = 0;
+    const response = () => ({ choices: [{ message: count < outcomes.length
+      ? { tool_calls: [{ ...tool(used.length ? 'write_task_artifact' : 'view_image'), id: String(count) }] }
+      : { content: '完成' } }] });
+    const result = await runLiveReactEngine({
+      first: response(), messages: [], parseToolCalls,
+      contextRemaining: () => used[count] === undefined ? undefined : (1000 - used[count]!) / 1000,
+      async callTurnModel(messages, useTools) {
+        modes.push(useTools);
+        requests.push(JSON.stringify(messages));
+        return useTools ? response() : { choices: [{ message: { content: '已收口' } }] };
+      },
+      async executeTool() {
+        const outcome = outcomes[count++];
+        if (outcome instanceof Error) throw outcome;
+        return { content: JSON.stringify(outcome, null, 2) };
+      },
+      captureThinking() {}, visibleText: value => (value as ReturnType<typeof response>).choices[0].message.content || '',
+      hadToolExecution: () => count > 0, closingPrompt: '收口', signal: new AbortController().signal,
+    });
+    assert.equal(result.messages.filter(m => m.role === 'tool').length, count);
+    return { count, modes, requests, stop: result.stopReason };
+  }
+  const errors = [
+    new Error('缺少 gen_aa 的 a.md 第1行'), { status: 'error', error: '缺少 gen_bb 的 b.md 第2行' },
+    { ok: false, error: '缺少 gen_cc 的 c.md 第3行' },
+  ];
+  const ok = { ok: true };
+  const failed = await run([...errors, ok]);
+  assert.deepEqual(failed.modes, [true, true, false]);
+  assert.equal(failed.stop, 'budget');
+  assert.equal(failed.count, 3);
+  assert.match(failed.requests[2], /gen_cc/);
+  assert.equal((await run([...errors.slice(0, 2), ok, ...errors.slice(0, 2)])).stop, 'none');
+  assert.equal((await run([errors[0], new Error('坐标无效'), errors[1], errors[2]])).stop, 'none');
+  const water = await run([ok, ok, ok, ok], [750, 899, 900, 901]);
+  assert.deepEqual(water.modes, [true, true, false]);
+  assert.equal(water.count, 3);
+  assert.equal(water.stop, 'budget');
+  assert.equal(water.requests.filter(s => s.includes('上下文即将耗尽，请优先')).length, 1);
+  assert.match(water.requests[0], /"role":"system"/);
+  const normal = await run([ok, ok], [749, undefined]);
+  assert.deepEqual(normal.modes, [true, true]);
+  assert.doesNotMatch(normal.requests.join(''), /上下文即将耗尽/);
+  console.log('[Agent 韧性] 参数拒错、同错熔断、成功清零、软提醒与硬收口、缺失用量通过');
+}
+await checkLiveResilience();
+
 async function checkApprovalIntegrity() {
   const call = (name: string, args = {}) => ({
     id: name, type: 'function' as const, function: { name, arguments: JSON.stringify(args) },
@@ -10207,6 +10286,13 @@ async function runBatchM1Regression(): Promise<void> {
     assert.equal(liveRead.status, 'ok');
     assert.equal(liveRead.kind, 'refs');
     assert.match(liveRead.content, /img_2/);
+    const viaAlias = async (name: string, args: Record<string, string>) => JSON.parse((await executeLiveTool({
+      id: 'artifact-alias', function: { name, arguments: JSON.stringify(args) },
+    }, liveCtx)).content);
+    assert.equal((await viaAlias('write_task_artifact', { file_path: 'docs/refs.md', content: 'alias-ok' })).kind, 'refs');
+    for (const args of [{ path: 'docs\\refs.md' }, { filename: 'refs.md' }]) {
+      assert.match((await viaAlias('read_task_artifact', args)).content, /alias-ok/);
+    }
   } finally {
     if (prevTaskDir === undefined) delete process.env.CANVAS_AGENT_TASK_DIR;
     else process.env.CANVAS_AGENT_TASK_DIR = prevTaskDir;
