@@ -24,6 +24,7 @@ import {
   type HomeAgentScriptMention,
 } from '../features/canvas-agent/core/homeAgentHandoff';
 import { HomeCarouselStrip } from './HomeCarouselStrip';
+import { DgSelect } from './DgSelect';
 import { cn } from '../lib/utils';
 
 const spring = { type: 'spring' as const, stiffness: 300, damping: 30 };
@@ -144,6 +145,7 @@ export function CoverHomeWorkspace() {
   useEffect(() => {
     if (!expanded) return;
     const onPointerDown = (event: PointerEvent) => {
+      if ((event.target as Element)?.closest?.('.dg-select-menu')) return;
       if (dockRef.current?.contains(event.target as Node)) return;
       if (menu) {
         setMenu(null);
@@ -510,16 +512,13 @@ export function CoverHomeWorkspace() {
                       <Sparkles className="h-3.5 w-3.5" strokeWidth={1.7} />
                       <span>{selectedSkill?.title || '技能'}</span>
                     </button>
-                    <select
+                    <DgSelect
                       className="cover-home-agent-model"
                       value={agentModel}
-                      onChange={(e) => updateAgentModel(e.target.value)}
+                      options={AGENT_MODEL_OPTIONS}
+                      onChange={updateAgentModel}
                       aria-label="Agent 模型"
-                    >
-                      {AGENT_MODEL_OPTIONS.map((option) => (
-                        <option key={option.id} value={option.id}>{option.label}</option>
-                      ))}
-                    </select>
+                    />
                   </div>
                   <button
                     type="button"

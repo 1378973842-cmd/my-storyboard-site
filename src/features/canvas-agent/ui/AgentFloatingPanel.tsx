@@ -113,6 +113,7 @@ import type { AskAnswer, AskCard } from '../core/askCard';
 import { runScopeDigest, runScopeMatches, actionsReleasedForApproval, type RunScope } from '../core/runApproval';
 import { settleRunCardAnswer } from '../core/runCardSettlement';
 import { AGENT_MODEL_OPTIONS, readStoredAgentModel, writeStoredAgentModel, type AgentModelId } from '../core/agentModelOptions';
+import { DgSelect } from '../../../components/DgSelect';
 import { HOME_AGENT_LAUNCH_EVENT, clearPendingHomeAgentLaunch, consumePendingHomeAgentLaunch, type HomeAgentLaunchPayload, type HomeAgentScriptMention } from '../core/homeAgentHandoff';
 import { syncCanvasBridge, useCanvasBridgeStore } from '../../../stores/useCanvasBridgeStore';
 import './canvas-agent.css';
@@ -1318,6 +1319,7 @@ export function AgentFloatingPanel({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
       const target = event.target as HTMLElement | null;
+      if (target?.closest('.dg-select-trigger[aria-expanded="true"]')) return;
       if (target?.closest?.('.canvas-agent-media-lightbox, .canvas-agent-history-rename-input, .canvas-agent-title-input')) return;
       event.preventDefault();
       event.stopPropagation();
@@ -4985,19 +4987,14 @@ export function AgentFloatingPanel({
                     <BookOpen aria-hidden="true" />
                     <Star className="canvas-agent-skill-star" aria-hidden="true" />
                   </button>
-                  <select
+                  <DgSelect
                     className="canvas-agent-agent-model"
                     aria-label="Agent 模型"
                     title="Agent 模型"
                     value={agentModel}
-                    onChange={(event) => {
-                      setAgentModel(writeStoredAgentModel(event.target.value));
-                    }}
-                  >
-                    {AGENT_MODEL_OPTIONS.map((option) => (
-                      <option key={option.id} value={option.id}>{option.label}</option>
-                    ))}
-                  </select>
+                    options={AGENT_MODEL_OPTIONS}
+                    onChange={(value) => setAgentModel(writeStoredAgentModel(value))}
+                  />
                   <button
                     type="button"
                     aria-label="生成审批模式"

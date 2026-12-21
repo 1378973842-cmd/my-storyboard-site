@@ -61,6 +61,8 @@ export default defineConfig(({ mode }) => {
         output: {
           manualChunks(id) {
             const normId = id.replace(/\\/g, '/');
+            // Keep the home model picker independent of the lazy canvas-engine chunk.
+            if (normId.endsWith('/src/lib/selectMenu.ts')) return 'select-menu';
             if (normId.includes('vite/preload-helper') || normId.includes('commonjsHelpers')) {
               return 'vendor-react';
             }

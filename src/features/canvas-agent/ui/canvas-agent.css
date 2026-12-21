@@ -814,17 +814,16 @@ html.canvas-image-edit-open .canvas-agent-layer {
   height: 16px;
 }
 
-.canvas-agent-agent-model {
+.canvas-agent-composer-bar .canvas-agent-agent-model {
   width: 150px;
   min-width: 0;
   height: 32px;
-  padding: 0 24px 0 10px;
+  padding: 0 10px;
   border-radius: var(--dg-radius-control);
   border: 1px solid var(--dg-border);
   color: var(--dg-text);
   background: var(--dg-panel);
   font: 650 11px/1 Manrope, Inter, sans-serif;
-  appearance: auto;
   cursor: pointer;
 }
 

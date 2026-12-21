@@ -3713,6 +3713,7 @@ function syncGenBatchPickBar(){
         <button type="button" class="gen-batch-pick-confirm" ${count < 1 ? 'disabled' : ''}>${confirmLabel}</button>
     `;
     const targetSelect = genBatchPickBarEl.querySelector('.gen-batch-pick-target');
+    mountCanvasCustomSelects(genBatchPickBarEl);
     if(targetSelect){
         targetSelect.onchange = e => {
             e.stopPropagation();
@@ -20310,6 +20311,7 @@ function renderMxShellRefList(list, node, emptyText=null){
             scheduleSave();
         };
     });
+    mountCanvasCustomSelects(list);
     const row = list.querySelector('.nine-grid-ref-row');
     if(row) row.addEventListener('wheel', e => e.stopPropagation(), {passive:true});
     scheduleFitRhNodeFrame(node);
@@ -28097,6 +28099,8 @@ function bindImageGenDockControls(wrap, node){
             if(showMjQuality) mjQualitySelect.value = String(node.mjQuality || caps.defaultMjQuality || '1');
         }
         if(genMjPanel) genMjPanel.hidden = !caps.showYouchuanPanel;
+        // Changing model can reveal a quality control skipped at initial mount.
+        mountCanvasCustomSelects(wrap, 'select.quality-select, select.mj-quality-select');
         const weirdField = wrap.querySelector('.mj-weird-field');
         const hdField = wrap.querySelector('.mj-hd-field');
         const svField = wrap.querySelector('.mj-sv-field');
@@ -30728,11 +30732,12 @@ function ensureLayerDecomposeOutsideDismiss(){
     layerDecomposeDismissWired = true;
     document.addEventListener('mousedown', e => {
         if(!layerDecomposeMenuEl) return;
-        if(e.target?.closest?.('.image-action-layer-wrap')) return;
+        if(e.target?.closest?.('.image-action-layer-wrap, .canvas-custom-select-menu')) return;
         closeLayerDecomposeMenu();
     }, true);
     document.addEventListener('keydown', e => {
         if(e.key !== 'Escape' || !layerDecomposeMenuEl) return;
+        if(e.target?.closest?.('.canvas-custom-select-trigger[aria-expanded="true"]')) return;
         closeLayerDecomposeMenu();
     }, true);
 }
@@ -30785,6 +30790,7 @@ function refreshImageDecomposeBar(){
     (board || nodeEl).appendChild(host);
     imageDecomposeHostEl = host;
     bindImageDecomposeHost(host, node, state);
+    mountCanvasCustomSelects(host);
     if(state.mode === 'box') mountImageCropBox(nodeEl, node, state);
     refreshIcons(host);
     if(board){
@@ -31023,6 +31029,7 @@ function bindLayerDecomposeEntry(host, target){
         closeLayerDecomposeMenu();
         void runLayerDecompose(node, options, null);
     });
+    mountCanvasCustomSelects(menu);
     refreshIcons(menu);
 }
 
@@ -37837,6 +37844,7 @@ function renderRhParams(container, node, fields, media){
         return renderRhSettingField(node, field, key, kind, label, value, options, wide);
     }).join('');
     bindRhParamControls(container, node);
+    mountCanvasCustomSelects(container);
 }
 function renderRhSettingField(node, field, key, kind, label, value, options, wide=false){
     const titleHtml = rhFieldTitleHtml(field, label);
@@ -48962,6 +48970,7 @@ function closeLayerEditOutside(target){
 }
 on(document, 'pointerdown', e => {
     // document 捕获阶段：无论点在画布内空白、节点标题/底部留白还是画布外，都能即时收起
+    if(e.target.closest?.('.canvas-custom-select-menu')) return;
     closeLayerEditOutside(e.target);
     if(!e.target.closest?.('.layerGroup-node')) closeLayerDecomposeMenu();
     if(imageDecomposeState){

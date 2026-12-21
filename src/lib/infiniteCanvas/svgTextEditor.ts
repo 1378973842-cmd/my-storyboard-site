@@ -7,6 +7,8 @@
  *   - 顶部/底部：清爽尺寸计数副标题 + 撤销/重做（含快捷键）+ 还原原稿 + 保存到画布/下载 SVG/下载高清 PNG
  */
 
+import { mountCanvasCustomSelects } from './canvasCustomSelect.js';
+
 export interface SvgEditorUploadResult {
   url: string;
   name?: string;
@@ -883,6 +885,7 @@ export async function openSvgTextEditorModal(options: OpenSvgTextEditorOptions):
   }
 
   const handleDocumentKeydown = (e: KeyboardEvent) => {
+    if ((e.target as HTMLElement)?.closest?.('.canvas-custom-select-trigger[aria-expanded="true"]')) return;
     if (e.key === 'Escape' && !busy) {
       e.stopPropagation();
       closeModal();
@@ -1234,6 +1237,7 @@ export async function openSvgTextEditorModal(options: OpenSvgTextEditorOptions):
   function bindFormEvents(binding: EditableTextBinding): void {
     pendingTextInputDirty = false;
 
+    mountCanvasCustomSelects(formEl);
     const textArea = formEl.querySelector('[data-field="text"]') as HTMLTextAreaElement | null;
     textArea?.addEventListener('focus', () => {
       pendingTextInputDirty = false;
