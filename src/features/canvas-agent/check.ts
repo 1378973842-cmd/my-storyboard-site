@@ -93,6 +93,7 @@ import {
 } from './server/turnContextBuilder';
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, runLiveReactEngine } from './server/liveReactEngine';
+import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
 import { filterPersistedRuns, liveDecisionCalls, persistedGenerators, prioritizeVisionNodeIds, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -6755,10 +6756,109 @@ for (const name of ['load_skill', 'create_canvas_nodes', 'save_asset', 'grounded
   assert.ok(LIVE_INLINE_HANDLER_NAMES.includes(name), `缺少 live inline handler: ${name}`);
 }
 
+async function checkVisionPreflight(root: string) {
+  const model = 'moonshot:kimi-k3.1-pro';
+  const profile = modelContextProfile(model);
+  assert.ok(profile.workingLimit <= profile.hardLimit);
+  assert.ok(profile.closingOutputTokens <= 4096);
+  assert.equal(realInputTokens(model, { prompt_tokens: 10000, prompt_tokens_details: { cached_tokens: 9900 } }), 10000);
+  assert.equal(realInputTokens('sub2api:gpt-6.2-sol', { input_tokens: 10000, cache_read_input_tokens: 9900 }), 10000);
+  const url = '/uploads/canvas/large.png';
+  const dir = path.join(root, 'public', 'uploads', 'canvas');
+  mkdirSync(dir, { recursive: true });
+  await sharp({ create: { width: 1800, height: 950, channels: 3, background: '#e9a530' } })
+    .png().toFile(path.join(dir, 'large.png'));
+  const inspect = traceInspection(root, [{ id: 'A', type: 'image', url }]);
+  const high = (await inspect('view_image', { nodeId: 'A', detail: 'high' })).images![0];
+  const crop = async (x: number) => (await inspect('view_image', { nodeId: 'A', crop: [x, 0, 1, 1] })).images![0];
+  const normal = await crop(0.1);
+  assert.equal(batchImages([normal, await crop(0.1), await crop(0.2), high]).length, 3);
+  const make = (workingLimit = 200000, maxBytes = 10_000_000) =>
+    new TurnPreflight(root, () => ({ ...profile, hardLimit: 200000, workingLimit, maxBytes }));
+  const sizes = (messages: Record<string, unknown>[]) => Promise.all(messages.flatMap(m =>
+    Array.isArray(m.content) ? m.content.filter(part => part.type === 'image_url').map(async part => {
+      const bytes = Buffer.from(part.image_url.url.split(',')[1], 'base64');
+      return (await sharp(bytes).metadata()).width;
+    }) : []));
+  async function send(limit: number, bytes: number, images = [normal, high]) {
+    const plan = make(limit, bytes);
+    const msg = { role: 'user', content: '检查' };
+    plan.attach(msg, msg.content, images);
+    const body = await plan.prepare(model, [msg], 4096, () => ({ messages: [msg] }));
+    assert.ok(Buffer.byteLength(JSON.stringify(body)) <= bytes);
+    return { widths: await sizes([msg]), text: JSON.stringify(msg) };
+  }
+  assert.deepEqual((await send(200000, 500000)).widths, [1024, 1536]);
+  assert.deepEqual((await send(10000, 500000)).widths, [512, 1536]);
+  const limited = await send(9000, 500000);
+  assert.deepEqual(limited.widths, [1536]);
+  assert.match(limited.text, /未送达.*A 裁剪/);
+  const small = await send(200000, 650);
+  assert.deepEqual(small.widths, []);
+  assert.match(small.text, /未送达.*A/);
+  const plan = make();
+  const messages: Record<string, unknown>[] = [];
+  let temporary: Record<string, unknown> | undefined;
+  const rounds: Array<Array<number | undefined>> = [];
+  const next = (round: number) => ({ choices: [{ message: round === 5 ? { content: '完成' } : {
+    tool_calls: [{ id: String(round), function: { name: [1, 4].includes(round) ? 'view_image' : 'search_canvas_nodes',
+      arguments: '{"nodeId":"A"}' } }],
+  } }] });
+  await runLiveReactEngine({
+    first: next(1), messages, parseToolCalls, signal: new AbortController().signal,
+    executeTool: call => inspect(call.function.name, JSON.parse(call.function.arguments)),
+    async afterToolRound(history, images) {
+      temporary = { role: 'user', content: '看图' };
+      history.push(temporary);
+      plan.attach(temporary, '看图', images);
+    },
+    stripTransientVision() {
+      if (temporary) messages.splice(messages.indexOf(temporary), 1);
+      temporary = undefined;
+    },
+    async callTurnModel(history) {
+      await plan.prepare(model, history, 16384, () => ({ messages: history }));
+      rounds.push(await sizes(history));
+      plan.recordInput(5000);
+      return next(rounds.length + 1);
+    },
+    captureThinking() {}, visibleText: v => (v as ReturnType<typeof next>).choices[0].message.content || '',
+    hadToolExecution: () => true, closingPrompt: '收口',
+  });
+  assert.deepEqual(rounds, [[1024], [], [], [1024]]);
+  const modes: boolean[] = [];
+  const closed = await runLiveReactEngine({
+    first: next(1), messages: [], parseToolCalls, signal: new AbortController().signal,
+    async executeTool() { return { content: '{"ok":true}' }; },
+    async callTurnModel(history, useTools) {
+      modes.push(useTools);
+      if (useTools) throw new PreflightLimit('超出预算');
+      assert.equal(history.filter(m => m.role === 'tool').length, 1);
+      assert.match(String(history.at(-1)?.content), /超出预算/);
+      return next(5);
+    },
+    captureThinking() {}, visibleText: v => (v as ReturnType<typeof next>).choices[0].message.content || '',
+    hadToolExecution: () => true, closingPrompt: '收口',
+  });
+  assert.equal(closed.stopReason, 'budget');
+  assert.deepEqual(modes, [true, false]);
+  const tight = make(20000);
+  const prefix = { role: 'user', content: '保留前缀' };
+  await tight.prepare(model, [prefix], 16384, () => ({ messages: [prefix] }));
+  tight.recordInput(13000);
+  const history = [prefix, { role: 'tool', content: 'x'.repeat(2000) }];
+  await assert.rejects(tight.prepare(model, history, 16384, () => ({ messages: history })), PreflightLimit);
+  await tight.prepare(model, history, 4096, () => ({ messages: history }));
+  tight.recordInput(0);
+  await tight.prepare(model, history, 16384, () => ({ messages: history }));
+  console.log('[视觉预算] R2/R5 像素重送、裁剪去重、分级压缩、Token/字节降级与缓存计数通过');
+}
+
 const viewImageRoot = mkdtempSync(path.join(tmpdir(), 'agent-view-image-'));
 try {
   const viewImageDir = path.join(viewImageRoot, 'uploads', 'canvas');
   mkdirSync(viewImageDir, { recursive: true });
+  await checkVisionPreflight(viewImageRoot);
   await sharp({
     create: { width: 16, height: 9, channels: 3, background: { r: 240, g: 120, b: 40 } },
   }).png().toFile(path.join(viewImageDir, 'test.png'));
@@ -12024,6 +12124,7 @@ async function runSub2ApiRegression(): Promise<void> {
         assert.equal(url, 'https://sub2api.invalid/v1/responses');
         assert.equal(body.model, name);
         assert.equal(body.stream, true);
+        assert.equal(body.max_output_tokens, tools ? modelContextProfile(model).maxOutputTokens : modelContextProfile(model).closingOutputTokens);
         assert.equal('tools' in body, tools);
         assert.equal('tool_choice' in body, tools);
         assert.deepEqual(body.reasoning, { effort: 'high' });
@@ -12082,6 +12183,8 @@ async function runSub2ApiRegression(): Promise<void> {
     await callModel('moonshot:kimi-k3.1-pro', messages, true, signal);
     assert.equal(calls.at(-1)?.url, 'https://kimi.invalid/v1/chat/completions');
     assert.equal(calls.at(-1)?.body.reasoning_effort, 'high');
+    await callModel(defaultModel, messages, false, signal);
+    assert.equal(calls.at(-1)?.body.max_tokens, 4096);
     console.log('[Sub2API] 其他显式配置的 APIMart 模型和 Kimi 原有路由通过');
     for (const target of [model, defaultModel]) {
       let attempts = 0;

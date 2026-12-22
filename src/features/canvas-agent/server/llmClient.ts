@@ -2,6 +2,8 @@
 import { allCanvasAITools } from '../tools/skillRegistry.js';
 import { resolveAgentTextModel } from '../core/agentModelOptions.js';
 import { augmentChatCompletionsBody, isAnthropicTextModel, isApimartTextModel, isMoonshotTextModel, isSub2ApiTextModel, normalizeTextLlmModel, parseTextLlmResponseBody, postApimartResponses, postTextLlm, resolveSub2ApiReasoningEffort, resolveTextLlmEnv, textLlmConfigError } from '../../../services/canvasTextLlmBridge.js';
+import { modelContextProfile, PreflightLimit, type TurnPreflight } from './visionPreflight.js';
+import { toAnthropicRequest } from '../../../services/anthropicMessagesAdapter.js';
 import { normalizeResponsesUsage, readResponsesSseBody } from './providers/openaiResponsesStream.js';
 export type ToolCall = {
   id: string;
@@ -316,6 +318,7 @@ export function shouldStreamResponsesApi(): boolean {
 }
 
 type ResponsesOptions = {
+  preflight?: TurnPreflight;
   reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   maxOutputTokens?: number;
 };
@@ -477,7 +480,10 @@ export async function callModelViaResponses(
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
   const fallbackModel = configuredFallbackModel();
   const hasFallback = Boolean(fallbackModel && model !== fallbackModel);
-  const body = buildResponsesToolRequest(model, messages, tools, forceAsk, options);
+  const build = () => buildResponsesToolRequest(model, messages, tools, forceAsk, options);
+  const body = options.preflight
+    ? await options.preflight.prepare(model, messages, options.maxOutputTokens ?? modelContextProfile(model).maxOutputTokens, build)
+    : build();
   const label = isSub2ApiTextModel(model) ? 'Sub2API' : 'GPT-6.1';
   const streamEnabled = Boolean(body.stream);
   let lastError: unknown = null;
@@ -659,6 +665,8 @@ export async function callModel(
   responsesOptions: ResponsesOptions = {},
 ): Promise<Record<string, unknown>> {
   model = resolveAgentTextModel(model);
+  const profile = modelContextProfile(model);
+  const output = responsesOptions.maxOutputTokens ?? (tools ? profile.maxOutputTokens : profile.closingOutputTokens);
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
   const routedModel = normalizeTextLlmModel(model);
@@ -669,7 +677,7 @@ export async function callModel(
       tools ? allowedTools : [],
       forceAsk,
       signal,
-      responsesOptions,
+      { ...responsesOptions, maxOutputTokens: output },
       stage,
       onUsage,
       onTextDelta,
@@ -679,10 +687,10 @@ export async function callModel(
   }
   const isAnthropic = isAnthropicTextModel(routedModel);
   const isMoonshot = isMoonshotTextModel(model);
-  const outboundMessages = isAnthropic
+  const outboundMessages = () => isAnthropic
     ? messages.map((message) => ({ ...message }))
     : messages.map((message, index) => {
-      if (index !== 0 || !Array.isArray(message.content)) return { ...message };
+      if (index !== 0 || message.role !== 'system' || !Array.isArray(message.content)) return { ...message };
       const text = (message.content as Array<Record<string, unknown>>)
         .map((part) => String(part.text || ''))
         .filter(Boolean)
@@ -690,7 +698,7 @@ export async function callModel(
       return { ...message, content: text };
     });
   const fallbackModel = configuredFallbackModel();
-  const historyHasToolMessages = outboundMessages.some((message) => {
+  const historyHasToolMessages = messages.some((message) => {
     const record = message as Record<string, unknown>;
     return String(record.role || '') === 'tool'
       || (Array.isArray(record.tool_calls) && record.tool_calls.length > 0);
@@ -708,10 +716,10 @@ export async function callModel(
       },
     }))
     : allowedTools;
-  const body = applyChatCompletionsToolReasoning(augmentChatCompletionsBody(routedModel, {
+  const build = () => applyChatCompletionsToolReasoning(augmentChatCompletionsBody(routedModel, {
     model: routedModel,
-    messages: outboundMessages.slice(),
-    max_tokens: Number(process.env.CANVAS_AGENT_MAX_TOKENS || 16384),
+    messages: outboundMessages(),
+    max_tokens: output,
     stream: true,
     ...(isMoonshot ? {
       reasoning_effort: resolveMoonshotReasoningEffort(),
@@ -734,6 +742,10 @@ export async function callModel(
         }
         : {}),
   }), routedModel);
+  const wire = (payload: Record<string, unknown>) => isAnthropic ? toAnthropicRequest(payload, includeThinking) : payload;
+  const body = responsesOptions.preflight
+    ? await responsesOptions.preflight.prepare(model, messages, output, build, wire)
+    : build();
   let response: Awaited<ReturnType<typeof postTextLlm>>;
   let raw = '';
   let data: Record<string, unknown> = {};
@@ -763,6 +775,9 @@ export async function callModel(
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (signal.aborted) throw new Error('请求已中止');
     const attemptCtrl = new AbortController();
+    if (attempt && responsesOptions.preflight && Buffer.byteLength(JSON.stringify(wire(body))) > profile.maxBytes) {
+      throw new PreflightLimit('重试请求超过字节上限，停止调用工具。');
+    }
     const attemptStartedAt = Date.now();
     let timedOut = false;
     let timeoutKind = '';
@@ -808,7 +823,7 @@ export async function callModel(
           throw new Error('模型请求超时（已接收部分输出，已停止重试以避免正文重复）。');
         }
         if (hasFallback) {
-          return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta);
+          return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta, responsesOptions);
         }
         if (attempt < 1 && ['storyboard_runs', 'compose'].includes(String(stage || ''))) {
           delete (body as Record<string, unknown>).tools;
@@ -853,7 +868,7 @@ export async function callModel(
         continue;
       }
       if (failover !== 'none') {
-        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta);
+        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta, responsesOptions);
       }
       throw new Error(formatFetchErrorDetail(error));
     } finally {
@@ -872,11 +887,11 @@ export async function callModel(
       || /temporarily unavailable|overloaded|rate limit/i.test(raw)
     );
     if (!emittedText && !response.ok && fallbackModel && model !== fallbackModel && [502, 503, 504].includes(response.status)) {
-      return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta);
+      return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta, responsesOptions);
     }
     if (refused) {
       if (!emittedText && fallbackModel && model !== fallbackModel) {
-        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta);
+        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta, responsesOptions);
       }
       throw new Error('模型拒绝生成，请调整描述后重试。');
     }

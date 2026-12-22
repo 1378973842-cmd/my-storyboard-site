@@ -5,6 +5,7 @@ import {
   REACT_CONTINUABLE_TOOL_NAMES,
 } from '../core/reactLoopTools.js';
 import { isConcurrencySafeLiveTool } from './liveToolExecutor.js';
+import { PreflightLimit, type VisionInput } from './visionPreflight.js';
 import { sanitizeErrorForModel } from './mediaInspector.js';
 import type { AgentToolMedia } from '../types.js';
 
@@ -17,9 +18,7 @@ export type LiveToolCall = {
 export type LiveToolOutcome = {
   content: string;
   media?: AgentToolMedia[];
-  visionAdded?: boolean;
-  visionStartIndex?: number;
-  highDetail?: boolean;
+  images?: VisionInput[];
 };
 
 /** 仅识别工具顶层失败，避免嵌套的节点状态或示例文本误触发。 */
@@ -61,7 +60,7 @@ export type LiveReactDeps = {
   /** 工具回填后追加当轮视觉消息（下一轮开头会由 stripTransientVision 摘除）。 */
   afterToolRound?: (
     messages: Array<Record<string, unknown>>,
-    context: { visionStartIndex: number; highDetail: boolean },
+    images: VisionInput[],
   ) => Promise<void>;
   closingPrompt: string | (() => string);
   isProductionWorkflow?: boolean | (() => boolean);
@@ -235,14 +234,21 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   const failures = new Map<string, { category: string; count: number }>();
   let budgetReason = '本轮工具调用已达上限。';
   let warned = false;
-  const requestNext = () => {
-    if (!warned && (deps.contextRemaining?.() ?? 1) <= 0.25) {
-      warned = true;
-      return deps.callTurnModel([...deps.messages, {
+  const requestNext = async () => {
+    const warn = !warned && (deps.contextRemaining?.() ?? 1) <= 0.25;
+    if (warn) warned = true;
+    try {
+      first = await deps.callTurnModel(warn ? [...deps.messages, {
         role: 'system', content: '上下文即将耗尽，请优先保存关键进度、锚点和账本，不再展开非必要读图或新分支。',
-      }], true, deps.signal);
+      }] : deps.messages, true, deps.signal);
+      deps.captureThinking(first);
+      return true;
+    } catch (error) {
+      if (!(error instanceof PreflightLimit)) throw error;
+      budgetReason = error.message;
+      stopReason = 'budget';
+      return false;
     }
-    return deps.callTurnModel(deps.messages, true, deps.signal);
   };
   const maxRounds = Math.max(12, Math.min(20, deps.maxToolRounds ?? 12));
   const readConcurrency = Math.max(1, Math.min(8, Math.floor(deps.maxReadConcurrency ?? DEFAULT_READ_TOOL_CONCURRENCY)));
@@ -294,8 +300,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
             ? '上一轮因输出超长被截断，工具调用没有发出。请精简说明文字，直接调用工具完成当前步骤（如先写账本再建节点），不要只输出解释。'
             : '上一轮因输出超长被截断，工具调用没有发出。请精简说明文字，直接调用所需工具完成当前操作，不要只输出解释。',
         });
-        first = await requestNext();
-        deps.captureThinking(first);
+        if (!await requestNext()) break;
         continue;
       }
       const candidateText = deps.visibleText(first).trim();
@@ -314,8 +319,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
             content: '【系统纠偏】你刚才在回复中声称已创建/修改节点或请用户在确认卡里批准，但本轮并未实际调用任何建节点、改节点或提交运行审批工具（画布没有任何变更，也没有发出确认卡）。请立即调用实际工具（如 create_canvas_nodes / connect_workflow_edges / update_node_config / trigger_skill_execution）完成你承诺的操作；如果并不打算改动画布，请如实说明仅提供建议，严禁声称已完成操作或存在确认卡。',
           },
         );
-        first = await requestNext();
-        deps.captureThinking(first);
+        if (!await requestNext()) break;
         continue;
       }
       if (
@@ -338,8 +342,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
             content: '【系统纠偏】你刚才在回复结尾预告了要执行读取、检查或修改动作，但没有发出任何工具调用（tool_calls）。请立刻直接调用对应工具完成该动作后再承接回复，不要重复已说过的内容；如果实际是在等用户确认，请直接给出明确问题或选项。',
           },
         );
-        first = await requestNext();
-        deps.captureThinking(first);
+        if (!await requestNext()) break;
         continue;
       }
       break;
@@ -395,9 +398,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       })),
     };
     const results: Array<Record<string, unknown>> = [];
-    let visionAdded = false;
-    let visionStartIndex = Number.MAX_SAFE_INTEGER;
-    let highDetail = false;
+    const images: VisionInput[] = [];
     const runSingleTool = async (call: LiveToolCall): Promise<LiveToolOutcome> => {
       if (deps.signal.aborted) {
         return { content: JSON.stringify({ status: 'error', error: 'aborted' }) };
@@ -412,9 +413,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     let tripped = false;
     const recordOutcome = (call: LiveToolCall, outcome: LiveToolOutcome) => {
       outcomeByCall.set(call, outcome);
-      visionAdded = visionAdded || Boolean(outcome.visionAdded);
-      if (outcome.visionStartIndex != null) visionStartIndex = Math.min(visionStartIndex, outcome.visionStartIndex);
-      highDetail = highDetail || Boolean(outcome.highDetail);
+      if (outcome.images) images.push(...outcome.images);
       const name = call.function.name;
       const failure = liveToolFailure(outcome.content);
       if (failure === null) {
@@ -463,8 +462,10 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     executedToolThisTurn = true;
     if (!allReadOnly) usedActionRounds += 1;
     // 按原调用顺序回填整批后收口，不再追加临时视觉输入。
+    const unsent = images.length ? '本批图片未送达，不得声称已核验：' + images.map(i => i.label).join('、') + '。' : '';
     if (tripped || hardLimit) {
       budgetReason = tripped ? '同一工具连续三次出现同类错误，已停止重试。' : '本轮上下文即将耗尽。';
+      budgetReason += unsent;
       stopReason = 'budget';
       break;
     }
@@ -473,20 +474,14 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       if (stopReason === 'run') mutatedOrApprovedThisTurn = true;
       break;
     }
-    if (visionAdded) {
-      // 视觉消息由 route 的 executeTool 注入；下一轮开头或收口前摘除。
-      await deps.afterToolRound?.(deps.messages, {
-        visionStartIndex: Number.isFinite(visionStartIndex) ? visionStartIndex : 0,
-        highDetail,
-      });
-    }
     // 最后一次工具回填后只收口，不再请求下一批无法执行的调用。
     if (round === maxRounds - 1) {
+      budgetReason += unsent;
       stopReason = 'budget';
       break;
     }
-    first = await requestNext();
-    deps.captureThinking(first);
+    if (images.length) await deps.afterToolRound?.(deps.messages, images);
+    if (!await requestNext()) break;
   }
 
   deps.stripTransientVision?.();
@@ -502,7 +497,12 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       false,
       deps.signal,
       false,
-    );
+    ).catch(error => {
+      if (!(error instanceof PreflightLimit)) throw error;
+      // 连收口请求也无法安全发送时，不重试、不改写历史或伪造执行结果。
+      return { choices: [{ message: { role: 'assistant', content:
+        '本轮已达到请求预算，已停止继续调用工具。请核对画布和账本后分批继续，未送达的图片未核验。' } }] };
+    });
     deps.captureThinking(closing);
     closingText = deps.visibleText(closing).trim();
     first = closing;

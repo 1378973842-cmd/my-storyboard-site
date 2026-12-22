@@ -13,6 +13,7 @@ import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/asse
 import type { CanvasNodeLike } from '../core/declaredNodes.js';
 import { IMMUTABLE_NODE_MEDIA_FIELDS, UPDATE_PARAM_KEYS, type AgentPlaybook } from '../tools/skillRegistry.js';
 import type { LiveToolCall, LiveToolOutcome } from './liveReactEngine.js';
+import type { VisionInput } from './visionPreflight.js';
 import { safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
 import type { AgentToolMedia } from '../types.js';
 import { executeInspectionTool, validateImageCrop, validateSaveAssetNode } from './mediaInspector.js';
@@ -996,23 +997,30 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
 async function inspectionFallback(ctx: LiveToolContext, args: Record<string, unknown>, call: LiveToolCall): Promise<LiveToolOutcome> {
   const media: AgentToolMedia[] = [];
   const inputs: string[] = [];
+  const images: VisionInput[] = [];
   const content = await executeInspectionTool(
     call as unknown as { function: { name: string; arguments: string } },
     ctx.readCanvasNodes() as unknown as Array<Record<string, unknown>>,
     inputs,
     ctx.visionRoot,
     ctx.memoryItems,
-    { root: process.cwd(), taskSummary: ctx.taskSummary, media },
+    { root: process.cwd(), taskSummary: ctx.taskSummary, media,
+      onImage(url, source, nodeId, crop) {
+        images.push({ url, source, crop, high: args.detail === 'high',
+          label: nodeId + (crop ? ' 裁剪 ' + JSON.stringify(crop) : '') });
+      },
+    },
   );
-  // 并发读取各自收集，完成后同步合并，避免从共享数组反推单次调用的素材。
-  const beforeVision = ctx.visionInputs.length;
+  // 裁剪图的临时文件名每次不同，按原图与实际裁剪区域标识。并发结果由引擎按调用顺序合并。
+  // 整轮记录仅供追踪，不参与判定本批是否送图。
   for (const url of inputs) if (!ctx.visionInputs.includes(url)) ctx.visionInputs.push(url);
+  if (!images.length) inputs.forEach((url, index) => images.push({
+    url, label: `${call.function.name} ${call.id} #${index + 1}`,
+  }));
   return {
     content,
     ...(media.length ? { media } : {}),
-    visionAdded: ctx.visionInputs.length > beforeVision,
-    visionStartIndex: beforeVision,
-    highDetail: call.function.name === 'view_image' && String(args.detail || '') === 'high',
+    images,
   };
 }
 

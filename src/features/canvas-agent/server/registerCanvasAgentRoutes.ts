@@ -5,6 +5,7 @@ import { extractNodeImageUrl, extractVideoFramesForVision, formatAnchorLedgerMar
 import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 
 import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
+import { modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './visionPreflight.js';
 import { isLiveStopTool, liveToolFailure, runLiveReactEngine } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
 import { compositeVideos, extractVideoFrame, postProductionTools } from '../../../services/ffmpegMediaTools.js';
@@ -60,7 +61,7 @@ import {
 } from './turnContextBuilder.js';
 import { buildCleanAnchorPrompts, formatDirectorOverviewMarkdown } from './legacyStageCompat.js';
 import { advanceExecutionTrace, finalTraceContent } from '../core/conversationUiState.js';
-import { actionsForTool, compressedVisionUrls, extractStreamingToolLabel, formatCompletedToolLabel, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent, SILENT_RETRY_SAFE_TOOLS, startTurnTrace, streamText, toolLogLabel, userContentWithImages } from './routeHelpers.js';
+import { actionsForTool, extractStreamingToolLabel, formatCompletedToolLabel, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent, SILENT_RETRY_SAFE_TOOLS, startTurnTrace, streamText, toolLogLabel } from './routeHelpers.js';
 import { splitPromptSections, type PromptIndex } from '../core/promptIndex.js';
 import { extractReasoningText } from '../core/reasoning.js';
 
@@ -1730,7 +1731,7 @@ export function registerCanvasAgentRoutes(
               state: 'running',
             },
           });
-        })
+        }, { preflight })
           .then((result) => {
             // 非流式返回的工具轮也走同一可见文本过滤器。
             if (!receivedTextDelta && parseToolCalls(result).length) {
@@ -1887,18 +1888,11 @@ export function registerCanvasAgentRoutes(
     const autoWakeById = new Map(autoWakeGenerated.map((item) => [item.id, item]));
     const visionEntries: Array<{ url: string; label: string }> = [];
     const seenVisionKeys = new Set<string>();
-    const visionUrlKey = (raw: string): string => {
-      const trimmed = String(raw || '').trim();
-      if (!trimmed) return '';
-      if (/^data:/i.test(trimmed)) return trimmed;
-      return trimmed.replace(/^https?:\/\/[^/]+/i, '').split(/[?#]/)[0].trim();
-    };
     const pushVisionEntry = (rawUrl: string, label: string) => {
       const url = String(rawUrl || '').trim();
       if (!url || url.startsWith('blob:')) return;
-      const key = visionUrlKey(url);
-      if (!key || seenVisionKeys.has(key) || visionEntries.length >= 8) return;
-      seenVisionKeys.add(key);
+      if (seenVisionKeys.has(url)) return;
+      seenVisionKeys.add(url);
       visionEntries.push({ url, label });
     };
     if (
@@ -1988,26 +1982,17 @@ export function registerCanvasAgentRoutes(
         if (shouldAutoExtractVideoFrames(turnMessage, hasScreenshot, taskForTurn?.current)) {
           const videoFrames = await extractVideoFramesForVision(visionRoot, nodes);
           for (const frame of videoFrames.frames) {
-            if (visionEntries.length >= 8) break;
             pushVisionEntry(frame, '视频抽帧画面');
           }
         }
       } catch { /* 读画布失败时保留原有 visionImages */ }
     }
     for (const rawImg of Array.isArray(body.visionImages) ? body.visionImages : []) {
-      if (visionEntries.length >= 8) break;
       pushVisionEntry(String(rawImg || ''), '画布/附件参考图');
     }
     const visionInputs = visionEntries.map((entry) => entry.url);
-    const imageDataUrls: string[] = [];
-    const compressedVisionLabels: string[] = [];
-    for (const entry of visionEntries) {
-      const compressed = await compressedVisionUrls(visionRoot, [entry.url]);
-      if (compressed.length) {
-        imageDataUrls.push(compressed[0]);
-        compressedVisionLabels.push(entry.label);
-      }
-    }
+    const preflight = new TurnPreflight(visionRoot);
+    const visionLabels = visionEntries.map(entry => entry.label);
     const historyForPrompt = isStoryboardRunsStage
       ? history.map((message) => {
         const content = typeof (message as { content?: unknown }).content === 'string'
@@ -2146,14 +2131,13 @@ export function registerCanvasAgentRoutes(
       : [{ role: 'system', content: `${staticSystemPrefix}${dynamicSystemSuffix}` }];
     const autoWakeVisionCaption = !(workflowActiveForPrompt && allAnchorsGenerated)
       && autoWakeGenerated.length > 0
-      && compressedVisionLabels.length > 0
-      ? `[附图顺序说明（请严格按顺序对应查看，切勿将旧参考图误判为新生成图）]\n${compressedVisionLabels.map((label, idx) => `- 附图${idx + 1}：${label}`).join('\n')}`
+      && visionLabels.length > 0
+      ? `[附图顺序说明（请严格按顺序对应查看，切勿将旧参考图误判为新生成图）]\n${visionLabels.map((label, idx) => `- 附图${idx + 1}：${label}`).join('\n')}`
       : '';
     const messages: Array<Record<string, unknown>> = [
       ...systemMessages,
       ...historyForReplay,
-      { role: 'user', content: userContentWithImages(
-        askBatch.length
+      { role: 'user', content: askBatch.length
           ? askBatch.map(formatAskAnswerForLlm).join('\n')
           : askAnswer
             ? formatAskAnswerForLlm(askAnswer)
@@ -2165,21 +2149,23 @@ export function registerCanvasAgentRoutes(
                 : '',
               autoWakeVisionCaption,
               turnMessage,
-            ].filter(Boolean).join('\n'),
-        imageDataUrls,
-      ) },
+            ].filter(Boolean).join('\n') },
     ];
+    const initial = messages[messages.length - 1];
+    if (visionEntries.length) {
+      preflight.attach(initial, String(initial.content), visionEntries.map((item, i) => ({
+        ...item, label: `附图${i + 1} ${item.label}`,
+      })), false);
+    }
     const systemText = String((messages[0] as { content?: unknown }).content || '');
     const historyText = JSON.stringify(history);
     const contextText = String(context || '');
-    const imageDataChars = imageDataUrls.reduce((sum, url) => sum + url.length, 0);
     console.log('[canvas-agent] prompt parts', {
       systemChars: systemText.length,
       historyChars: historyText.length,
       historyMessages: history.length,
       contextChars: contextText.length,
-      imageCount: imageDataUrls.length,
-      imageDataChars,
+      imageCount: visionEntries.length,
       stage: stageBeforeHistory,
     });
     try {
@@ -2202,7 +2188,7 @@ export function registerCanvasAgentRoutes(
     let directWriteSummary = '';
       let persistedContextUsage: Record<string, unknown> | null = null;
       let contextRemaining: number | undefined;
-      const contextLimit = Math.max(1000, Number(process.env.CANVAS_AGENT_CONTEXT_LIMIT) || 200000);
+      const contextLimit = modelContextProfile(model).workingLimit;
       const recordContextUsage = (result: Record<string, unknown>) => {
         const usage = (result as {
           usage?: {
@@ -2217,16 +2203,12 @@ export function registerCanvasAgentRoutes(
           };
         }).usage;
         contextRemaining = undefined;
-        if (!usage) return;
+        if (!usage) return preflight.recordInput(0);
         const inputTokens = Number(usage.input_tokens ?? usage.prompt_tokens ?? 0) || 0;
         const outputTokens = Number(usage.output_tokens ?? usage.completion_tokens ?? 0) || 0;
-        const cacheCreation = Number(usage.cache_creation_input_tokens ?? usage.prompt_tokens_details?.cache_creation_input_tokens ?? usage.prompt_tokens_details?.cache_write_tokens ?? 0) || 0;
         const cacheRead = Number(usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? 0) || 0;
-        const isAnthropicInputAccounting = isAnthropicTextModel(model)
-          || (usage.input_tokens !== undefined && usage.prompt_tokens === undefined);
-        const totalInputTokens = isAnthropicInputAccounting
-          ? inputTokens + cacheCreation + cacheRead
-          : inputTokens;
+        const totalInputTokens = realInputTokens(model, usage);
+        preflight.recordInput(totalInputTokens);
         const usedTokens = totalInputTokens + outputTokens;
         // 不使用 UI 舍入后的百分比，缺失/无效用量不沿用上一轮。
         if (inputTokens > 0 && outputTokens >= 0 && Number.isFinite(usedTokens)) {
@@ -2395,7 +2377,7 @@ export function registerCanvasAgentRoutes(
         && (gateStage === '' || gateStage === 'direction' || gateStage === 'params');
       const shouldStopRetrying = (err: unknown): boolean => Boolean(
         controller.signal.aborted
-        || err instanceof ModelConnectTimeoutError
+        || err instanceof ModelConnectTimeoutError || err instanceof PreflightLimit
         || (err instanceof Error && (err.name === 'AbortError' || err.message === '请求已中止')),
       );
       try {
@@ -2606,12 +2588,10 @@ export function registerCanvasAgentRoutes(
             if (index >= 0) messages.splice(index, 1);
             liveVisionMessage = null;
           },
-          afterToolRound: async (nextMessages, context) => {
-            const freshVision = visionInputs.slice(context.visionStartIndex);
-            if (!freshVision.length) return;
-            const urls = await compressedVisionUrls(visionRoot, freshVision, context.highDetail ? 1536 : 1024);
-            if (!urls.length) return;
-            liveVisionMessage = { role: 'user', content: userContentWithImages('补充画布感知图片，请直接观察像素。', urls) };
+          afterToolRound: async (nextMessages, images) => {
+            const text = '补充画布感知图片，请直接观察像素。';
+            liveVisionMessage = { role: 'user', content: text };
+            preflight.attach(liveVisionMessage, text, images);
             nextMessages.push(liveVisionMessage);
           },
           onToolStart: (call) => {

@@ -776,7 +776,8 @@ export async function executeInspectionTool(
   visionInputs: string[],
   visionRoot: string,
   memoryItems: Array<{ kind: string; key: string; value: string; source?: string; scope?: 'project' | 'user'; updated_at?: number }> = [],
-  context: { root?: string; taskSummary?: string; media?: AgentToolMedia[] } = {},
+  context: { root?: string; taskSummary?: string; media?: AgentToolMedia[];
+    onImage?: (url: string, source: string, nodeId: string, crop: number[] | null) => void } = {},
 ): Promise<string> {
   let args: Record<string, unknown> = {};
   try { args = JSON.parse(call.function.arguments || '{}'); } catch { /* ignore */ }
@@ -849,6 +850,7 @@ export async function executeInspectionTool(
           outUrl = `/uploads/canvas/${filename}`;
         }
         if (!visionInputs.includes(outUrl)) visionInputs.push(outUrl);
+        context.onImage?.(outUrl, url, String(n.id), crop);
         recordMedia(context.media, n, crop ? { kind: 'crop', url: outUrl, crop } : { kind: 'image', url: outUrl });
         imageMeta.push({
           nodeId: n.id,
@@ -862,6 +864,7 @@ export async function executeInspectionTool(
         // 无法读取的图像仍交给后续视觉层处理，不阻断工具循环。
         // 保底：即使 sharp 读取/裁切失败，也把原始 URL 交给视觉层，绝不静默丢图。
         if (!visionInputs.includes(url)) visionInputs.push(url);
+        context.onImage?.(url, url, String(n.id), null);
         imageMeta.push({
           nodeId: n.id,
           url: sanitizeToolUrl(url),
@@ -964,6 +967,7 @@ export async function executeInspectionTool(
         if (nodeKey) seenNodeIds.add(nodeKey);
         seenImageUrls.add(candidateUrl);
         if (!visionInputs.includes(candidateUrl)) visionInputs.push(candidateUrl);
+        context.onImage?.(candidateUrl, candidateUrl, String(n.id), null);
         recordMedia(context.media, n, { kind: 'image', url: candidateUrl });
         visionImagesAttached += 1;
       }

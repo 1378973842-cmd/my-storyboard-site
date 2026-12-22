@@ -1,0 +1,147 @@
+import { isAnthropicTextModel, parseTextLlmModel } from '../../../services/canvasTextLlmBridge.js';
+import { VISION_IMAGE_CAP } from '../core/contextSerializer.js';
+import { compressImageForGeminiVision } from '../../../services/canvasReplicaAgentBridge.js';
+import { compressedVisionUrls, userContentWithImages } from './routeHelpers.js';
+
+type Message = Record<string, unknown>;
+export type VisionInput = {
+  url: string; source?: string; crop?: number[] | null; label: string; high?: boolean;
+};
+export type ModelContextProfile = {
+  hardLimit: number; workingLimit: number; maxOutputTokens: number;
+  closingOutputTokens: number; maxBytes: number;
+};
+
+function positive(value: unknown, fallback: number) {
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+}
+
+export function modelContextProfile(id: string): ModelContextProfile {
+  const { provider, model } = parseTextLlmModel(id);
+  // 代理实际窗口由部署配置决定，不能推断为原厂标称窗口。
+  const directKimi = provider === 'moonshot' && /^kimi-k3\.1-pro(?:-highspeed)?$/i.test(model);
+  const channel = provider.toUpperCase();
+  const hardLimit = positive(process.env[`CANVAS_AGENT_HARD_LIMIT_${channel}`],
+    directKimi ? 1_000_000 : provider === 'sub2api' || isAnthropicTextModel(id) ? 200_000 : 128_000);
+  const workingLimit = Math.min(hardLimit, positive(process.env.CANVAS_AGENT_CONTEXT_LIMIT, 200_000));
+  const maxOutputTokens = positive(process.env.CANVAS_AGENT_MAX_TOKENS, 16_384);
+  return { hardLimit, workingLimit, maxOutputTokens, closingOutputTokens: Math.min(4096, maxOutputTokens),
+    maxBytes: positive(process.env.CANVAS_AGENT_MAX_REQUEST_BYTES, 16 * 1024 * 1024) };
+}
+
+export class PreflightLimit extends Error {}
+
+export function realInputTokens(model: string, usage: Record<string, unknown>) {
+  const input = Number(usage.input_tokens ?? usage.prompt_tokens ?? 0);
+  // Chat 和 Responses 的 input 已含缓存。仅 Anthropic 分项记账。
+  if (!isAnthropicTextModel(model)) return input;
+  const details = usage.prompt_tokens_details as Record<string, number> | undefined;
+  return input + Number(usage.cache_creation_input_tokens ?? details?.cache_creation_input_tokens ?? details?.cache_write_tokens ?? 0)
+    + Number(usage.cache_read_input_tokens ?? details?.cached_tokens ?? usage.cached_tokens ?? 0);
+}
+
+export function batchImages(inputs: VisionInput[]) {
+  const unique = new Map<string, VisionInput>();
+  for (const item of inputs) {
+    const key = JSON.stringify([item.source || item.url, item.crop || null]);
+    const existing = unique.get(key);
+    if (!existing) unique.set(key, { ...item });
+    else existing.high ||= item.high;
+  }
+  return [...unique.values()];
+}
+
+// 仅估算新增文本。Base64 按图片预算计入，传输字节另按完整序列化结果核算。
+function estimateText(value: unknown) {
+  const text = JSON.stringify(value, (key, item) => key === 'image_url' ? undefined : item);
+  return Math.ceil(Buffer.byteLength(text) / 2) + 8;
+}
+
+type Batch = { message: Message; images: VisionInput[]; text: string; temporary: boolean };
+type Snapshot = { model: string; messages: Message[]; temporary?: Message; imageTokens: number };
+
+/** 每个用户 turn 独占。只有尚未送出的批次可变，已发送的前缀绝不重写。 */
+export class TurnPreflight {
+  private batch?: Batch;
+  private sent?: Snapshot;
+  private pending?: Snapshot;
+  private lastInput = 0;
+  constructor(private root: string, private profileFor = modelContextProfile) {}
+
+  attach(message: Message, text: string, images: VisionInput[], temporary = true) {
+    this.batch = { message, text, images: batchImages(images), temporary };
+  }
+
+  recordInput(tokens: number) {
+    this.sent = this.pending;
+    this.pending = undefined;
+    if (this.sent) {
+      this.sent.imageTokens = Math.min(this.sent.imageTokens, Math.max(0, tokens - this.lastInput));
+    }
+    this.lastInput = Number.isFinite(tokens) && tokens > 0 ? tokens : 0;
+    this.batch = undefined;
+  }
+
+  async prepare(model: string, messages: Message[], output: number, build: () => Message,
+    wire: (body: Message) => Message = body => body) {
+    const profile = this.profileFor(model);
+    const batch = this.batch && messages.includes(this.batch.message) ? this.batch : undefined;
+    const previous = this.sent;
+    const anchored = previous?.model === model && this.lastInput > 0;
+    const retained = new Set(anchored ? previous.messages : []);
+    const removed = anchored && previous.temporary && !messages.includes(previous.temporary);
+    const limit = Math.min(profile.workingLimit, profile.hardLimit);
+    const available = limit - output - Math.min(4096, Math.ceil(limit * 0.03));
+    const added = messages.filter(m => !retained.has(m) && m !== batch?.message);
+    // 只回收明确摘除的临时图片，保留前缀的缓存命中量始终计入窗口。
+    const baseline = anchored ? Math.max(0, this.lastInput - (removed ? previous.imageTokens : 0)) : 0;
+    const input = baseline + added.reduce((sum, msg) => sum + estimateText(msg), 0);
+    const candidates = batch?.images || [];
+    const deferred: string[] = [];
+    const chosen: Array<{ image: VisionInput; data: string; edge: number }> = [];
+    const priority = [...candidates].sort((a, b) => Number(!!b.high) - Number(!!a.high));
+    for (const image of priority) {
+      if (chosen.length >= VISION_IMAGE_CAP) { deferred.push(image.label); continue; }
+      const edge = image.high ? 1536 : 1024;
+      const [data] = await compressedVisionUrls(this.root, [image.url], edge);
+      if (data) chosen.push({ image, data, edge });
+      else deferred.push(image.label + '（读取失败）');
+    }
+    chosen.sort((a, b) => candidates.indexOf(a.image) - candidates.indexOf(b.image));
+    const lowerFirst = [...chosen].reverse().sort((a, b) => Number(!!a.image.high) - Number(!!b.image.high));
+    for (;;) {
+      if (batch) {
+        const order = chosen.map(c => c.image.label).join('、') || '无';
+        const notice = deferred.length
+          ? `\n因预算或读取限制未送达：${deferred.join('、')}。不得声称已核验。实际附图顺序以此为准：${order}。`
+          : batch.temporary ? `\n实际附图顺序：${order}。` : '';
+        batch.message.content = userContentWithImages(batch.text + notice, chosen.map(c => c.data));
+      }
+      const body = build();
+      const bytes = Buffer.byteLength(JSON.stringify(wire(body)));
+      // 以最长边对应的正方形保守预留视觉 patch 和消息开销。
+      const pixels = chosen.reduce((sum, item) => sum + Math.ceil(item.edge / 24) ** 2 + 128, 0);
+      const tokens = input + pixels + (batch ? estimateText(batch.message) : 0)
+        + (!anchored && body.tools ? estimateText(body.tools) : 0);
+      if (bytes <= profile.maxBytes && (tokens <= available || (!anchored && !chosen.length))) {
+        // 移除时的抵扣不能超过实际输入增量，避免小图按最大分辨率过度返还。
+        this.pending = { model, messages: messages.slice(), temporary: batch?.temporary ? batch.message : undefined,
+          imageTokens: Math.floor(pixels / 2) };
+        return body;
+      }
+      const normal = lowerFirst.find(c => !c.image.high && c.edge > 512);
+      if (normal) {
+        const small = await compressImageForGeminiVision(Buffer.from(normal.data.split(',')[1], 'base64'), 512);
+        normal.data = 'data:image/jpeg;base64,' + small.toString('base64');
+        normal.edge = 512;
+        continue;
+      }
+      const drop = lowerFirst.shift();
+      if (!drop) throw new PreflightLimit('新增内容超过请求预算，需停止调用工具。'
+        + (deferred.length ? '未送达图片：' + deferred.join('、') + '。' : ''));
+      chosen.splice(chosen.indexOf(drop), 1);
+      deferred.push(drop.image.label);
+    }
+  }
+}
