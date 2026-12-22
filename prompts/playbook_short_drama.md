@@ -50,7 +50,8 @@
 ## 三、4 阶段流水线与 5 道停等门（绝不一口气烧完算力）
 
 > **铁律**：每过一道门必须经用户确认（`ask_user`）或发起运行审批卡（`trigger_skill_execution`）后再推进下一阶段。
-> **批处理提速纪律**：同一阶段内的 `write_task_artifact` 与 `complete_task_step` 必须在同一轮并行合并调用，避免拆成多轮零碎记账；调用 `trigger_skill_execution` 提交运行审批卡时，必须在同一轮同步输出简洁的审批说明正文（不留空正文触发额外收口轮）。
+> **分轮落盘**：同批节点的状态按文件合并回填。每轮用 `write_task_artifact` 写 1～2 份独立的大产物，逐份收到 `ok: true` 后再写下一批。例如首轮写 draft + refs，次轮写 anchors + index，最后单独写 storyboard。当前步骤所需产物均写入成功后再调用 `complete_task_step`。
+> 调用 `trigger_skill_execution` 提交运行审批卡时，必须在同一轮同步输出简洁的审批说明正文（不留空正文触发额外收口轮）。
 
 | 门 | 节点 | 通过前必须满足 |
 |---|---|---|

@@ -386,6 +386,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
     function: {
       name: 'write_task_artifact',
       description:
+        'Limit large writes to 1–2 calls per model round (draft/storyboard/anchors/index/refs). Only write independent files in parallel. Wait for ok:true on each write before starting the next batch. Merge status updates for the same batch of nodes into one write per file. ' +
         'Write a workspace/production artifact file (draft/index/anchors/storyboard/refs). This is the authoritative source, not chat. Use append to stay within the 8192-token output budget; the 200,000-character file cap is unrelated. "refs" (refs.md) is a lightweight canvas-shared 4-section notebook: "## 现行审美与创作约束" (in-place rewrite, single active version only — never keep conflicting old preferences), "## 否决雷区（只追加不删）" (append-only veto log with detail/turn/reason/scope; if lifted, append note instead of deleting), "## 参考图三列索引" (可读别名 | {{nodeId}} | 可核对视觉特征), and "## 已推翻历史" (archived old preferences with turn/reason). "refs" is allowed even in non-Production / Direct Do mode without starting a production task; draft/index/anchors/storyboard remain Production-only. Optionally advance the storyboard cursor with the last 12 characters already registered.',
       parameters: objectSchema(
         {
