@@ -166,7 +166,7 @@ import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, sho
 import { declaredNodeIds, missingDeclaredNodes, missingNodeIds } from './core/declaredNodes';
 import { pruneCanvasSnapshots } from '../../services/infiniteCanvasStore';
 import { memoryHitsPrompt, memoryPromptPrefix, searchMemoryHits } from './core/memory';
-import { compactHistory, compactHistoryWithLlm, computeHistoryHash, resolveCompactTimeoutMs, type CompactCacheEntry } from './core/history';
+import { compactHistory, compactHistoryWithLlm, computeHistoryHash, resolveCompactKeep, resolveCompactTimeoutMs, type CompactCacheEntry } from './core/history';
 import { createStreamTextFilter } from './core/streamFilter';
 import { actionRequiresApproval, toolContract, toolResultContent } from './core/toolContract';
 import {
@@ -3481,6 +3481,24 @@ assert.doesNotMatch(onlyRejectionDigest, /已确认决定/);
 assert.equal((onlyRejectionDigest.match(/不要重画/g) || []).length, 1);
 assert.equal(compactHistory(historyTurns.slice(0, 3), 10).digest, '');
 assert.equal(compactHistory([], 10).kept.length, 0);
+
+// Layer 2B：同一条指令可命中多个标签，高风险条目排在低优先级长文本之前。
+{
+  const mixed = compactHistory([
+    { role: 'user', content: '不要红色披风，保留青衣，确认使用第三版' }, ...historyTurns.slice(-4),
+  ], 4).digest;
+  assert.match(mixed, /口头拒绝与否定约束：\n- 不要红色披风/);
+  assert.match(mixed, /已约定偏好：\n- 保留青衣/);
+  assert.match(mixed, /已确认决定：[\s\S]*- 确认使用第三版/);
+  const crowded = compactHistory([
+    ...Array.from({ length: 10 }, (_, i) => ({ role: 'user' as const, content: `确认偏好因为${i}${'甲'.repeat(130)}` })),
+    { role: 'user', content: '不要改披风' },
+    { role: 'assistant', content: '生成失败：审核未通过' },
+    { role: 'assistant', content: 'vid_keep_123' }, ...historyTurns.slice(-4),
+  ], 4).digest;
+  assert.ok(crowded.length <= 2600 && crowded.endsWith('…（其余条目已省略）'));
+  assert.match(crowded, /不要改披风[\s\S]*历史失败原因：\n- 生成失败：审核未通过[\s\S]*涉及节点：\n- vid_keep_123/);
+}
 const streamedThinking: string[] = [];
 const streamedText: string[] = [];
 const streamFilter = createStreamTextFilter({
@@ -10678,13 +10696,40 @@ async function runBatchM2Regression(): Promise<void> {
   assert.equal(llmCalls, 1);
   assert.equal(secondCompact.digest, firstCompact.digest);
 
+  // 旧版裸 hash 和不同版本前缀都不能命中，含相同历史的滚动种子也必须失效。
+  assert.match(firstCompact.hash, /^v2:/);
+  for (const hash of [firstCompact.hash.slice(3), firstCompact.hash.replace(/^v2:/, 'v1:')]) {
+    const cached = { hash, prefixHash: hash, compactedCount: 4, updatedAt: 1, digest: '旧版摘要' };
+    for (const turns of [longTurns, [...longTurns, ...longTurns.slice(-2)]]) {
+      const rebuilt = await compactHistoryWithLlm(turns, 2, { cached, summarizeWithLlm: async () => llmSummary });
+      assert.equal(rebuilt.mode, 'llm-full');
+      assert.doesNotMatch(rebuilt.digest, /旧版摘要/);
+    }
+  }
+  const normal = historyTurns.slice(0, 10);
+  const shortKeep = resolveCompactKeep(normal, '', 4_000);
+  assert.equal((await compactHistoryWithLlm(normal, shortKeep, { summarizeWithLlm: async () => llmSummary })).mode, 'none');
+  assert.equal(resolveCompactKeep([...normal, ...normal], '', 179_520), 16);
+  assert.equal(resolveCompactKeep(normal, 'storyboard_runs', 180_000), 6);
+  const large = Array.from({ length: 16 }, (_, i) => ({ role: 'user' as const, content: i + '镜'.repeat(5900) }));
+  const softKeep = resolveCompactKeep(large, '', 179_520);
+  const soft = await compactHistoryWithLlm(large, softKeep, { summarizeWithLlm: async () => llmSummary });
+  assert.ok(soft.mode === 'llm-full' && soft.keptCount >= 4 && soft.keptCount < 16);
+  assert.deepEqual(soft.kept, large.slice(-softKeep));
+  assert.equal(resolveCompactKeep(large, '', 20_000), 4);
+  console.log('[Layer 2B] 缓存版本隔离、正则多标签及限长、短对话跳过通过，16 条大消息保留', soft.keptCount);
+
   // LLM 抛错时无缝回退 regex，绝不阻断
+  let fallbackWrites = 0;
   const errorFallback = await compactHistoryWithLlm(longTurns, 2, {
+    cached: { hash: 'old', digest: firstCompact.digest, updatedAt: 1 },
+    onPersistCache: () => { fallbackWrites++; },
     summarizeWithLlm: async () => {
       throw new Error('simulated timeout');
     },
   });
   assert.equal(errorFallback.source, 'regex');
+  assert.equal(fallbackWrites, 0, '正则兜底不得覆盖语义缓存');
   assert.match(errorFallback.digest, /\[history_summary\]/);
 
   // fake provider 下不走外部请求，直接降级 regex
@@ -10891,6 +10936,14 @@ async function runBatchM21Regression(): Promise<void> {
   assert.match(coldInput, /…（更早部分已按字符上限省略）/);
   assert.match(coldInput, /LATEST_KEEP_MARKER_999/);
   assert.doesNotMatch(coldInput, /EARLY_DROP_MARKER_001/);
+  assert.ok(coldInput.length <= 16_000);
+  assert.match(coldRes.digest, /未纳入摘要，请以账本和画布真值为准/);
+  const rolled = await compactHistoryWithLlm([...hugeTurns, ...hugeTurns.slice(-2)], 2, {
+    cached: { hash: coldRes.hash, digest: coldRes.digest, compactedCount: coldRes.olderCount, updatedAt: 1 },
+    summarizeWithLlm: async () => '新一版摘要',
+  });
+  assert.equal(rolled.mode, 'llm-rolling');
+  assert.match(rolled.digest, /未纳入摘要，请以账本和画布真值为准/);
 
   // 4) turnContextBuilder & skillRegistry：四段式 refs.md（否决雷区只追加不删 + R1/R2/R3 + 新会话接力）
   const prefix = buildStaticSystemPrefix({ isSelfCheckRuntime: false, effectivePlaybookId: '', activePlaybookText: '' });

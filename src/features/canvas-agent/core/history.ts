@@ -59,6 +59,21 @@ export type CompactHistoryLlmOptions = {
 const DIGEST_ITEM_MAX = 120;
 const DIGEST_MAX = 2600;
 const DEFAULT_KEEP_LAST = 16;
+const COMPACT_CACHE_VERSION = 'v2';
+
+/** 前台与后台预压缩共用同一边界。只缩短原有保留窗口，至少留下最近 4 条。 */
+export function resolveCompactKeep(turns: readonly HistoryTurn[], stage: string, availableInput: number): number {
+  const countKeep = stage === 'storyboard_runs' ? 6
+    : Math.max(4, Math.floor(Number(process.env.CANVAS_AGENT_COMPACT_THRESHOLD) || DEFAULT_KEEP_LAST));
+  // 沿用 Preflight 的 UTF-8 字节估算，设下限避免小窗口下短对话频繁压缩。
+  const softLimit = Math.max(8_192, availableInput * 0.5);
+  let tokens = 0;
+  for (let kept = 0; kept < Math.min(countKeep, turns.length); kept++) {
+    tokens += Math.ceil(Buffer.byteLength(JSON.stringify(turns[turns.length - 1 - kept])) / 2) + 8;
+    if (tokens > softLimit) return Math.max(4, kept);
+  }
+  return countKeep;
+}
 
 function sanitizeText(text: string): string {
   return String(text || '').replace(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/g, '[inline-image]');
@@ -77,9 +92,12 @@ function pushUnique(list: string[], value: string, limit = 10): void {
 }
 
 const DECISION_CUES = /确认|就用|用.{0,6}档|砍掉|保留|改成|定稿|同意|可以|按这个|没问题|授权|直接重做|采用|选/;
-const PREFERENCE_CUES = /称呼|语言|回答风格|别问|直接说|简短|详细|中文|英文/;
+const PREFERENCE_CUES = /称呼|语言|回答风格|别问|直接说|简短|详细|中文|英文|保留|偏好|喜欢/;
 const TRADEOFF_CUES = /因为|理由|取舍|为了|宁可不|原因|所以砍/;
 const REJECTION_CUES = /不要|别用|拒绝|不行|换掉|重做|重画|删掉|取消|不对|别再/;
+// 仅在下一项有独立指令时切开，保留“不要红色，蓝色也不行”等并列约束的上下文。
+const CUE_BOUNDARY = new RegExp('[，,。；;](?=\\s*(?:' +
+  [REJECTION_CUES, TRADEOFF_CUES, PREFERENCE_CUES, DECISION_CUES].map(cue => cue.source).join('|') + '))');
 const FAILURE_CUES = /失败|报错|超时|审核|未通过|断层|被拦截|已过期/;
 const NODE_ID_PATTERN = /\b(?:gen|vid|img|prompt|ngrid)_[A-Za-z0-9_]+\b/g;
 
@@ -112,14 +130,11 @@ export function compactHistory(
       if (FAILURE_CUES.test(text)) pushUnique(failures, text, 6);
       continue;
     }
-    if (REJECTION_CUES.test(text)) {
-      pushUnique(rejections, text, 8);
-    } else if (TRADEOFF_CUES.test(text)) {
-      pushUnique(tradeoffs, text, 6);
-    } else if (PREFERENCE_CUES.test(text)) {
-      pushUnique(preferences, text, 6);
-    } else if (DECISION_CUES.test(text)) {
-      pushUnique(decisions, text, 10);
+    for (const clause of text.split(CUE_BOUNDARY)) {
+      if (REJECTION_CUES.test(clause)) pushUnique(rejections, clause, 8);
+      if (TRADEOFF_CUES.test(clause)) pushUnique(tradeoffs, clause, 6);
+      if (PREFERENCE_CUES.test(clause)) pushUnique(preferences, clause, 6);
+      if (DECISION_CUES.test(clause)) pushUnique(decisions, clause, 10);
     }
   }
   if (!decisions.length && !preferences.length && !tradeoffs.length && !rejections.length) {
@@ -136,14 +151,15 @@ export function compactHistory(
     '如果它和更晚的消息、工具结果或账本文件冲突，以更晚的为准。',
     '',
   ];
-  if (decisions.length) lines.push('已确认决定：', ...decisions.map((item) => `- ${item}`), '');
-  if (preferences.length) lines.push('已约定偏好：', ...preferences.map((item) => `- ${item}`), '');
-  if (tradeoffs.length) lines.push('关键取舍：', ...tradeoffs.map((item) => `- ${item}`), '');
   if (rejections.length) lines.push('口头拒绝与否定约束：', ...rejections.map((item) => `- ${item}`), '');
   if (failures.length) lines.push('历史失败原因：', ...failures.map((item) => `- ${item}`), '');
   if (nodeIds.length) lines.push('涉及节点：', ...nodeIds.map((item) => `- ${item}`), '');
+  if (decisions.length) lines.push('已确认决定：', ...decisions.map((item) => `- ${item}`), '');
+  if (preferences.length) lines.push('已约定偏好：', ...preferences.map((item) => `- ${item}`), '');
+  if (tradeoffs.length) lines.push('关键取舍：', ...tradeoffs.map((item) => `- ${item}`), '');
   let digest = lines.join('\n').trim();
-  if (digest.length > DIGEST_MAX) digest = `${digest.slice(0, DIGEST_MAX)}…（更早的略）`;
+  const omitted = '\n…（其余条目已省略）';
+  if (digest.length > DIGEST_MAX) digest = digest.slice(0, digest.lastIndexOf('\n', DIGEST_MAX - omitted.length)) + omitted;
   return { kept, digest };
 }
 
@@ -184,20 +200,24 @@ export function computeHistoryHash(turns: readonly HistoryTurn[]): string {
     hash.update(sanitizeText(turn.content));
     hash.update('\n');
   }
-  return hash.digest('hex');
+  // 精确命中与滚动前缀校验共用版本，旧格式不能成为滚动摘要的种子。
+  return `${COMPACT_CACHE_VERSION}:${hash.digest('hex')}`;
 }
 
 const COMPACT_TRANSCRIPT_OMITTED = '…（更早部分已按字符上限省略）';
+const COMPACT_COVERAGE_NOTICE = '部分早期消息或片段因长度限制未纳入摘要，请以账本和画布真值为准。';
 
-function buildCompactTranscript(turns: readonly HistoryTurn[], indexOffset = 0): string {
+function buildCompactTranscript(turns: readonly HistoryTurn[], indexOffset = 0) {
   const maxBodyBudget = COMPACT_LLM_TRANSCRIPT_MAX - COMPACT_TRANSCRIPT_OMITTED.length - 1;
   const collected: string[] = [];
   let total = 0;
   let truncated = false;
+  let clipped = false;
   for (let idx = turns.length - 1; idx >= 0; idx -= 1) {
     const turn = turns[idx];
     const roleLabel = turn.role === 'assistant' ? '助手' : turn.role === 'system' ? '系统' : '用户';
     const body = clip(turn.content, COMPACT_LLM_TURN_MAX);
+    if (body.length > COMPACT_LLM_TURN_MAX) clipped = true;
     if (!body) continue;
     const line = `[#${indexOffset + idx + 1} ${roleLabel}] ${body}`;
     if (total + line.length + (collected.length ? 1 : 0) > maxBodyBudget) {
@@ -210,12 +230,12 @@ function buildCompactTranscript(turns: readonly HistoryTurn[], indexOffset = 0):
     collected.push(line);
     total += line.length + (collected.length > 1 ? 1 : 0);
   }
-  if (!collected.length) return '';
   collected.reverse();
-  return truncated ? `${COMPACT_TRANSCRIPT_OMITTED}\n${collected.join('\n')}` : collected.join('\n');
+  if (truncated) collected.unshift(COMPACT_TRANSCRIPT_OMITTED);
+  return { text: collected.join('\n'), omitted: truncated || clipped };
 }
 
-function formatLlmCompactDigest(rawSummary: string): string {
+function formatLlmCompactDigest(rawSummary: string, omitted: boolean): string {
   const cleaned = String(rawSummary || '')
     .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
     .trim();
@@ -223,6 +243,7 @@ function formatLlmCompactDigest(rawSummary: string): string {
   const now = new Date().toISOString().slice(0, 16).replace('T', ' ');
   const header = [
     `[history_summary] 本块记录截至 ${now} 的结构化语义摘要。`,
+    ...(omitted ? [COMPACT_COVERAGE_NOTICE] : []),
     '本摘要仅作触发器、不作真值源；恢复节点状态或参数前先查参考图索引/账本文件与 get_node_details，以更晚消息、工具结果和画布实态为准。',
     '',
   ].join('\n');
@@ -334,9 +355,9 @@ export async function compactHistoryWithLlm(
   let llmInput = '';
   let systemPrompt = COMPACT_SYSTEM_PROMPT;
   let userPrompt = '';
+  const transcript = canRoll ? buildCompactTranscript(older.slice(prevCount), prevCount) : buildCompactTranscript(older);
   if (canRoll) {
-    const deltaTurns = older.slice(prevCount);
-    const deltaTranscript = buildCompactTranscript(deltaTurns, prevCount);
+    const deltaTranscript = transcript.text;
     if (!deltaTranscript.trim()) {
       const cachedDigest = options.cached!.digest;
       return {
@@ -351,11 +372,11 @@ export async function compactHistoryWithLlm(
         durationMs: elapsed(),
       };
     }
-    llmInput = `【上一版结构化摘要】\n${options.cached!.digest}\n\n【本次新滑入的 ${deltaTurns.length} 轮对话】\n${deltaTranscript}`;
+    llmInput = `【上一版结构化摘要】\n${options.cached!.digest}\n\n【本次新滑入的 ${older.length - prevCount} 轮对话】\n${deltaTranscript}`;
     systemPrompt = COMPACT_ROLLING_SYSTEM_PROMPT;
     userPrompt = `请将上一版结构化摘要与本次新滑入的对话合并为最新摘要：\n\n${llmInput}`;
   } else {
-    llmInput = buildCompactTranscript(older, 0);
+    llmInput = transcript.text;
     if (!llmInput.trim()) return regexFallback('empty_transcript');
     userPrompt = `请压缩以下早期对话：\n\n${llmInput}`;
   }
@@ -401,7 +422,8 @@ export async function compactHistoryWithLlm(
       const parsed = parseTextLlmResponseBody(rawText);
       rawSummary = extractTextLlmMessageContent(routedModel, parsed);
     }
-    const digest = formatLlmCompactDigest(rawSummary);
+    const omitted = transcript.omitted || (canRoll && options.cached!.digest.includes(COMPACT_COVERAGE_NOTICE));
+    const digest = formatLlmCompactDigest(rawSummary, omitted);
     if (!digest) return regexFallback('empty_summary');
     try {
       options.onPersistCache?.({

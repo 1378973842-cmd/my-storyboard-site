@@ -43,7 +43,7 @@ import { initCanvasAgentTraceSchema, recordAgentTrace, type AgentTraceInput } fr
 import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
 import { countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
 import { deleteAgentMemory, initCanvasAgentMemorySchema, listScopedAgentMemory, upsertAgentMemory } from './agentMemoryStore.js';
-import { compactHistoryWithLlm } from '../core/history.js';
+import { compactHistoryWithLlm, resolveCompactKeep } from '../core/history.js';
 import { resolveAgentTextModel } from '../core/agentModelOptions.js';
 import { citationsInUserMessage } from '../core/referencePrompt.js';
 import { COMBAT_ANCHOR_NOTICE, COMBAT_OPPONENT_NOTICE, COMBAT_REVIEW_NOTICE, COMBAT_SCENE_NOTICE, combatStageDecision } from '../core/combatStage.js';
@@ -597,9 +597,9 @@ export function registerCanvasAgentRoutes(
       .filter((item) => item.content.trim());
     // storyboard_runs 已进入成片阶段：历史只留最近 6 条，参数与产物在账本里。
     const stageBeforeHistory = conversation ? String(readTaskState(conversation.id)?.current || '') : '';
-    const compactKeep = stageBeforeHistory === 'storyboard_runs'
-      ? 6
-      : Math.max(4, Number(process.env.CANVAS_AGENT_COMPACT_THRESHOLD) || 16);
+    const profile = modelContextProfile(model);
+    const contextLimit = Math.max(0, availableInputBudget(profile));
+    const compactKeep = resolveCompactKeep(mappedHistory, stageBeforeHistory, contextLimit);
     const compactCached = db && conversation
       ? readConversationCompactCache(db, req.authUser?.id || '', conversation.id)
       : null;
@@ -2234,8 +2234,6 @@ export function registerCanvasAgentRoutes(
       let persistedContextUsage: Record<string, unknown> | null = null;
       let contextRemaining: number | undefined;
       // 显示下一次常规请求的可用输入窗口，收口的较小输出预留不抬高水位。
-      const profile = modelContextProfile(model);
-      const contextLimit = Math.max(0, availableInputBudget(profile));
       const recordContextUsage = (result: Record<string, unknown>) => {
         const usage = (result as {
           usage?: {
@@ -5173,9 +5171,7 @@ export function registerCanvasAgentRoutes(
           ...(assistantEntryContent.trim() ? [{ role: 'assistant' as const, content: assistantEntryContent }] : []),
         ];
         const nextStage = String(readTaskState(conversation.id)?.current || '');
-        const nextCompactKeep = nextStage === 'storyboard_runs'
-          ? 6
-          : Math.max(4, Number(process.env.CANVAS_AGENT_COMPACT_THRESHOLD) || 16);
+        const nextCompactKeep = resolveCompactKeep(nextMappedHistory, nextStage, contextLimit);
         scheduleBackgroundPreCompact({
           db,
           userId: req.authUser?.id || '',
