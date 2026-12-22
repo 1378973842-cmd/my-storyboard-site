@@ -44,6 +44,7 @@ export type CompactHistoryLlmResult = CompactedHistory & {
   digestChars: number;
   durationMs: number;
   fallbackReason?: string;
+  outboundModel?: string;
 };
 
 export type CompactResult = CompactHistoryLlmResult;
@@ -51,6 +52,7 @@ export type CompactResult = CompactHistoryLlmResult;
 export type CompactHistoryLlmOptions = {
   model?: string;
   cached?: CompactCacheEntry | null;
+  pendingCache?: { flight: Promise<void>; read: () => CompactCacheEntry | null };
   timeoutMs?: number;
   onPersistCache?: (entry: CompactCacheEntry) => void;
   summarizeWithLlm?: (transcript: string, model: string, timeoutMs: number) => Promise<string>;
@@ -165,14 +167,14 @@ export function compactHistory(
 
 const COMPACT_LLM_TRANSCRIPT_MAX = 16_000;
 const COMPACT_LLM_TURN_MAX = 1_200;
-const COMPACT_LLM_DEFAULT_TIMEOUT_MS = 25_000;
+const COMPACT_LLM_DEFAULT_TIMEOUT_MS = 35_000;
 const COMPACT_LLM_MIN_TIMEOUT_MS = 5_000;
-const COMPACT_LLM_MAX_TIMEOUT_MS = 45_000;
+const COMPACT_LLM_MAX_TIMEOUT_MS = 60_000;
 
 /**
  * 解析长对话 LLM 语义压缩超时时间：
  * 优先使用显式参数，其次读取 `CANVAS_AGENT_COMPACT_TIMEOUT_MS`，
- * 合法正数夹在 [5_000, 45_000] ms，缺省或非法值回落 25_000 ms。
+ * 合法正数夹在 [5_000, 60_000] ms，缺省或非法值回落 35_000 ms。
  */
 export function resolveCompactTimeoutMs(overrideMs?: unknown): number {
   const clamp = (value: number) => Math.max(COMPACT_LLM_MIN_TIMEOUT_MS, Math.min(COMPACT_LLM_MAX_TIMEOUT_MS, Math.floor(value)));
@@ -302,6 +304,21 @@ export async function compactHistoryWithLlm(
   const older = turns.slice(0, turns.length - keep);
   const kept = turns.slice(turns.length - keep);
   const hash = computeHistoryHash(older);
+  const budgetMs = resolveCompactTimeoutMs(options.timeoutMs);
+  const pending = options.pendingCache;
+  if (pending && !(options.cached?.hash === hash && options.cached.digest.trim())) {
+    // 前台等待和后续补压缩共用一个截止时间，后台只负责落库，不直接复用它的 kept。
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        pending.flight,
+        new Promise<void>(resolve => { timer = setTimeout(resolve, budgetMs); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    options = { ...options, cached: pending.read() };
+  }
   if (options.cached && options.cached.hash === hash && String(options.cached.digest || '').trim()) {
     const cachedDigest = options.cached.digest;
     return {
@@ -316,6 +333,7 @@ export async function compactHistoryWithLlm(
       durationMs: elapsed(),
     };
   }
+  let outboundModel: string | undefined;
   const regexFallback = (fallbackReason: string): CompactHistoryLlmResult => {
     const res = compactHistory(turns, keep);
     return {
@@ -328,6 +346,7 @@ export async function compactHistoryWithLlm(
       digestChars: res.digest.length,
       durationMs: elapsed(),
       fallbackReason,
+      outboundModel,
     };
   };
   const targetModel = String(
@@ -381,7 +400,9 @@ export async function compactHistoryWithLlm(
     userPrompt = `请压缩以下早期对话：\n\n${llmInput}`;
   }
 
-  const timeoutMs = resolveCompactTimeoutMs(options.timeoutMs);
+  const timeoutMs = budgetMs - elapsed();
+  if (timeoutMs <= 0) return regexFallback('compact_deadline');
+  outboundModel = normalizeTextLlmModel(targetModel);
   try {
     let rawSummary = '';
     if (options.summarizeWithLlm) {
@@ -441,6 +462,7 @@ export async function compactHistoryWithLlm(
       digest,
       source: 'llm',
       mode: canRoll ? 'llm-rolling' : 'llm-full',
+      outboundModel,
       hash,
       olderCount: older.length,
       keptCount: kept.length,

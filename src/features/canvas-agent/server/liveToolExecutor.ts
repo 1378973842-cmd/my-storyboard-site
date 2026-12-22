@@ -1,4 +1,5 @@
 import { assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../core/operatingModel.js';
+import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import type Database from 'better-sqlite3';
 import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
@@ -81,7 +82,8 @@ type Handler = {
   run: (ctx: LiveToolContext, args: Record<string, unknown>, call: LiveToolCall) => Promise<LiveToolOutcome>;
 };
 
-const UPDATE_PARAM_KEY_SET = new Set<string>(UPDATE_PARAM_KEYS);
+const REFERENCE_LISTS = ['referenceImageNodeIds', 'imageNodeIds', 'referenceNodeIds'] as const;
+const UPDATE_PARAM_KEY_SET = new Set<string>([...UPDATE_PARAM_KEYS, 'referenceImageNodeIds', 'imageNodeIds']);
 const IMMUTABLE_MEDIA_FIELD_SET = new Set<string>(IMMUTABLE_NODE_MEDIA_FIELDS);
 const SAVE_ASSET_TIMEOUT_MS = 30_000;
 const SAVE_ASSET_MAX_BYTES = 32 * 1024 * 1024;
@@ -571,25 +573,53 @@ function syncVideoRatioFields(target: Record<string, unknown>, incoming?: Record
   else if (aspectRatio && !ratio) target.ratio = aspectRatio;
 }
 
+function missingNode(id: string, nodes: Record<string, unknown>[]): Error {
+  // 仅建议已落盘的候选，不猜测替换目标。长公共前缀优先，同分再比较其余字符。
+  const candidates = nodes.filter(node => node.id).map(node => {
+    const key = String(node.id);
+    let prefix = 0;
+    while (prefix < id.length && id[prefix] === key[prefix]) prefix++;
+    let diff = Math.abs(key.length - id.length);
+    for (let i = prefix; i < Math.min(key.length, id.length); i++) {
+      if (key[i] !== id[i]) diff++;
+    }
+    return { node, prefix, diff };
+  }).sort((a, b) => b.prefix - a.prefix || a.diff - b.diff).slice(0, 3)
+    .map(({ node }) => `${node.id}（${String(node.title || node.name || node.type || '节点').slice(0, 60)}）`);
+  return new Error(`节点不存在：${id}。相似节点：${candidates.join('、') || '无'}。请核对并修正 ID 后重试，不要重建副本节点。`);
+}
+
 function collectReferencedNodeIds(params: Record<string, unknown>, idMap: Record<string, string>): string[] {
   const seen = new Set<string>();
   const ordered: string[] = [];
-  const pushRef = (raw: unknown) => {
-    const key = String(raw || '').trim();
-    if (!key) return;
-    const resolved = idMap[key] || key;
-    if (!resolved || seen.has(resolved)) return;
-    seen.add(resolved);
-    ordered.push(resolved);
+  const resolveRef = (raw: string) => {
+    const key = raw.trim();
+    const resolved = Object.hasOwn(idMap, key) ? idMap[key] : key;
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      ordered.push(resolved);
+    }
+    return resolved;
   };
-  const prompt = String(params.prompt || '');
-  for (const match of prompt.matchAll(PROMPT_REF_TOKEN_RE)) {
-    pushRef(match[1]);
+  // 只展开已分配的临时 ID，保证落盘正文、引用数组和连线使用同一个真实 ID。
+  for (const field of ['prompt', 'text', 'story']) {
+    const text = params[field];
+    if (typeof text !== 'string') continue;
+    params[field] = text.replace(PROMPT_REF_TOKEN_RE, (token, key: string) => {
+      const resolved = resolveRef(key);
+      return resolved === key ? token : `{{${resolved}}}`;
+    });
   }
-  for (const field of ['referenceImageNodeIds', 'imageNodeIds', 'referenceNodeIds'] as const) {
+  for (const field of REFERENCE_LISTS) {
     const list = params[field];
-    if (!Array.isArray(list)) continue;
-    for (const item of list) pushRef(item);
+    if (list === undefined) continue;
+    if (!Array.isArray(list) || list.some(id => typeof id !== 'string' || !id.trim())) {
+      throw new Error(`${field} 必须是节点 ID 字符串数组`);
+    }
+    params[field] = list.map(resolveRef);
+  }
+  for (const field of ['startFrameImageNodeId', 'endFrameImageNodeId']) {
+    if (params[field]) params[field] = resolveRef(String(params[field]));
   }
   return ordered;
 }
@@ -600,12 +630,14 @@ function appendAutoReferenceEdges(
   targetId: string,
   params: Record<string, unknown>,
   idMap: Record<string, string>,
+  persisted = nodes,
 ): Array<Record<string, unknown>> {
   const nodeIds = new Set(nodes.map((node) => String(node.id || '')));
-  if (!nodeIds.has(targetId)) return [];
+  if (!nodeIds.has(targetId)) throw missingNode(targetId, persisted);
   const newEdges: Array<Record<string, unknown>> = [];
   for (const sourceId of collectReferencedNodeIds(params, idMap)) {
-    if (!nodeIds.has(sourceId) || sourceId === targetId) continue;
+    if (!nodeIds.has(sourceId)) throw missingNode(sourceId, persisted);
+    if (sourceId === targetId) continue;
     if (connections.some((edge) => String(edge.from || '') === sourceId && String(edge.to || '') === targetId)) {
       continue;
     }
@@ -617,8 +649,10 @@ function appendAutoReferenceEdges(
 }
 
 async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
-  const { nodes, connections } = readCanvasDoc(ctx);
-  const idMap: Record<string, string> = {};
+  const doc = readCanvasDoc(ctx);
+  const nodes = doc.nodes.map(node => ({ ...node }));
+  const connections = [...doc.connections];
+  const idMap: Record<string, string> = Object.create(null);
   const created: Array<Record<string, unknown>> = [];
   const updated: Array<Record<string, unknown>> = [];
   const modelWarnings = new Map<string, string>();
@@ -626,9 +660,14 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
   const requests = objectArgs(args, 'nodes').map(raw => {
     const params = { ...((raw.initialParams || {}) as Record<string, unknown>) };
     delete params.locked;
+    delete params.agentRunBaseline;
     const key = String(params.replacesNodeId || '').trim().split(':').pop() || '';
     const replacedId = ctx.turnIdMap[key] || key;
-    if (replacedId) assertAgentNodeUnlocked(nodes.find(node => node.id === replacedId), '替换或标废');
+    if (replacedId) {
+      const replaced = nodes.find(node => node.id === replacedId);
+      if (!replaced) throw missingNode(replacedId, nodes);
+      assertAgentNodeUnlocked(replaced, '替换或标废');
+    }
     return { raw, params, replacedId };
   });
   for (const { raw, params, replacedId } of requests) {
@@ -644,7 +683,11 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     node.x = pos.x;
     node.y = pos.y;
     if (raw.tempId) {
-      idMap[String(raw.tempId)] = id;
+      const alias = String(raw.tempId);
+      if (Object.hasOwn(idMap, alias) || doc.nodes.some(existing => existing.id === alias)) {
+        throw new Error(`tempId 与已有节点或本批其他节点冲突：${alias}。请使用唯一临时 ID。`);
+      }
+      idMap[alias] = id;
     }
     created.push(node);
     nodes.push(node);
@@ -656,7 +699,7 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
   const resolvedIdMap = { ...ctx.turnIdMap, ...idMap };
   const autoEdges: Array<Record<string, unknown>> = [];
   for (const node of created) {
-    autoEdges.push(...appendAutoReferenceEdges(nodes, connections, String(node.id || ''), node, resolvedIdMap));
+    autoEdges.push(...appendAutoReferenceEdges(nodes, connections, String(node.id || ''), node, resolvedIdMap, doc.nodes));
   }
   const ops: CanvasPatchOp[] = created.map((node) => ({ op: 'upsert_node', node }));
   for (const node of updated) {
@@ -721,7 +764,8 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
 }
 
 async function connectWorkflowEdgesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
-  const { nodes, connections } = readCanvasDoc(ctx);
+  const { nodes, connections: existing } = readCanvasDoc(ctx);
+  const connections = [...existing];
   const ids = new Set(nodes.map((node) => String(node.id || '')));
   const newEdges: Array<Record<string, unknown>> = [];
   const edges = objectArgs(args, 'edges');
@@ -732,7 +776,8 @@ async function connectWorkflowEdgesHandler(ctx: LiveToolContext, args: Record<st
   for (const raw of edges) {
     const from = ctx.turnIdMap[String(raw.sourceNodeId || '')] || String(raw.sourceNodeId || '');
     const to = ctx.turnIdMap[String(raw.targetNodeId || '')] || String(raw.targetNodeId || '');
-    if (!ids.has(from) || !ids.has(to)) throw new Error(`连线节点不存在：${from} → ${to}`);
+    if (!ids.has(from)) throw missingNode(from, nodes);
+    if (!ids.has(to)) throw missingNode(to, nodes);
     if (!connections.some((edge) => edge.from === from && edge.to === to)) {
       const edge = { id: nextRuntimeId('c'), from, to };
       connections.push(edge);
@@ -766,8 +811,37 @@ function shouldSyncImageNodeName(existingName: unknown, existingTitle?: unknown,
   return false;
 }
 
+// 只保存变更前的参数指纹，不复制提示词或媒体。成功回填新任务或新产物后，旧基线自动失效。
+type RunBaseline = { output: string; params: Record<string, string> };
+function fingerprint(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value) ?? 'undefined').digest('hex');
+}
+
+function outputFingerprint(node: Record<string, unknown>): string {
+  return fingerprint([node.lastCompletedTaskId, node.lastCompletedTaskAt, node.url, node.imageUrl,
+    node.videoUrl, node.audioUrl, node.resultUrl, node.mediaUrl, node.generatedOutputs]);
+}
+
+export function hasChangedRunConfig(node: Record<string, unknown> | undefined): boolean {
+  const baseline = node?.agentRunBaseline as RunBaseline | undefined;
+  return Boolean(node && baseline?.params && baseline.output === outputFingerprint(node)
+    && Object.entries(baseline.params).some(([key, value]) => fingerprint(node[key]) !== value));
+}
+
+function trackRunConfig(target: Record<string, unknown>, patch: Record<string, unknown>) {
+  const keys = Object.keys(patch).filter(key => !['title', 'name', 'reason'].includes(key)
+    && fingerprint(target[key]) !== fingerprint(patch[key]));
+  if (!keys.length) return;
+  const previous = target.agentRunBaseline as RunBaseline | undefined;
+  const output = outputFingerprint(target);
+  const params = previous?.output === output ? { ...previous.params } : {};
+  for (const key of keys) params[key] ??= fingerprint(target[key]);
+  patch.agentRunBaseline = { output, params };
+}
+
 async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
-  const { nodes, connections } = readCanvasDoc(ctx);
+  const { nodes, connections: existing } = readCanvasDoc(ctx);
+  const connections = [...existing];
   const executingNodeIds = new Set<string>();
   if (ctx.db) {
     try {
@@ -783,11 +857,11 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
   for (const raw of objectArgs(args, 'updates')) {
     const resolvedId = ctx.turnIdMap[String(raw.nodeId || '')] || String(raw.nodeId || '');
     const target = nodes.find((node) => String(node.id || '') === resolvedId);
-    if (!target) throw new Error(`节点不存在：${String(raw.nodeId || '')}`);
+    if (!target) throw missingNode(resolvedId, nodes);
     assertAgentNodeUnlocked(target, '原地改参或改名');
     const targetId = String(target.id || '');
     const runStatus = String(target.runStatus || '').toLowerCase();
-    if (['pending', 'running', 'queued'].includes(runStatus) || executingNodeIds.has(targetId)) {
+    if (target.running === true || ['pending', 'running', 'queued'].includes(runStatus) || executingNodeIds.has(targetId)) {
       return {
         content: JSON.stringify({
           ok: false,
@@ -821,12 +895,15 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
     ) {
       patch.name = patch.title.trim();
     }
-    planned.push({ target, targetId, patch });
+    const prior = planned.find(item => item.targetId === targetId);
+    if (prior) Object.assign(prior.patch, patch);
+    else planned.push({ target, targetId, patch });
   }
   if (planned.length) {
     const autoEdges: Array<Record<string, unknown>> = [];
     for (const item of planned) {
       autoEdges.push(...appendAutoReferenceEdges(nodes, connections, item.targetId, item.patch, ctx.turnIdMap));
+      trackRunConfig(item.target, item.patch);
     }
     const ops: CanvasPatchOp[] = planned.map((item) => ({
       op: 'patch_node',

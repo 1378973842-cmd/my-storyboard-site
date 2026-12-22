@@ -134,9 +134,14 @@ export function writeConversationCompactCache(
     ? entry.prefixHash.trim()
     : undefined;
   try {
-    db.prepare(
-      "UPDATE canvas_agent_conversations SET agent_compact_cache = ? WHERE id = ? AND user_id = ?",
-    ).run(
+    // 在同一条 UPDATE 中比较，防止较慢的旧任务覆盖更长的语义摘要。
+    db.prepare(`
+      UPDATE canvas_agent_conversations SET agent_compact_cache = ?
+      WHERE id = ? AND user_id = ?
+        AND CASE WHEN json_valid(agent_compact_cache)
+          THEN coalesce(CAST(json_extract(agent_compact_cache, '$.compactedCount') AS INTEGER), 0)
+          ELSE 0 END <= ?
+    `).run(
       JSON.stringify({
         hash,
         digest,
@@ -146,6 +151,7 @@ export function writeConversationCompactCache(
       }),
       conversationId,
       userId,
+      compactedCount ?? 0,
     );
   } catch {
     /* 兼容老库未建缓存列 */

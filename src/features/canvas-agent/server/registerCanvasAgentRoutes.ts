@@ -38,7 +38,7 @@ import { turnStatePrefix } from '../core/turnState.js';
 import type { ActionProposal, CanvasAction } from '../types.js';
 import { appendCanvasAgentMessage, discardPendingRunProposals, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, type CanvasAgentConversation } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
-import { assertAgentCanvasWrite, executeLiveTool, type LiveToolContext } from './liveToolExecutor.js';
+import { assertAgentCanvasWrite, executeLiveTool, hasChangedRunConfig, type LiveToolContext } from './liveToolExecutor.js';
 import { initCanvasAgentTraceSchema, recordAgentTrace, type AgentTraceInput } from './agentTraceStore.js';
 import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
 import { countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
@@ -192,7 +192,29 @@ export function prioritizeVisionNodeIds(input: VisionPriorityInput): VisionPrior
 
 
 
-const preCompactInFlight = new Set<string>();
+// 审核结论只属于当时绑定的节点。换绑时清除两套旧结论，保留同次显式提交的新审核。
+export function resetReboundReviews(facts: Record<string, unknown>, patch: Record<string, unknown>) {
+  const nodeId = (value: unknown) => String(value || '').replace(/^(three-view|reference):/, '');
+  for (const role of ['character', 'opponent', 'scene']) {
+    const key = `${role}_anchor`;
+    if (key in patch && nodeId(patch[key]) !== nodeId(facts[key])) {
+      patch[`${role}_reviewed`] ??= '';
+      patch[`${key}_reviewed`] ??= '';
+    }
+  }
+}
+
+export function autoAnchorReviews(facts: Record<string, unknown>, combat: boolean) {
+  const patch: Record<string, unknown> = { review_rework: '' };
+  for (const role of combat ? ['character', 'opponent', 'scene'] : ['character', 'scene']) {
+    const legacy = `${role}_reviewed`;
+    const approved = facts[legacy] === 'ok' || facts[`${role}_anchor_reviewed`] === 'ok';
+    patch[legacy] = approved ? 'ok' : 'pending_ai';
+  }
+  return patch;
+}
+
+const preCompactInFlight = new Map<string, Promise<void>>();
 
 type PreCompactHistoryTurn = { role: 'user' | 'assistant' | 'system'; content: string };
 
@@ -215,8 +237,7 @@ function scheduleBackgroundPreCompact(params: {
   if (nextMappedHistory.length <= compactKeep) return;
   if (preCompactInFlight.has(conversationId)) return;
 
-  preCompactInFlight.add(conversationId);
-  void (async () => {
+  const flight = (async () => {
     try {
       const latestCached = readConversationCompactCache(db, userId, conversationId);
       const result = await compactHistoryWithLlm(nextMappedHistory, compactKeep, {
@@ -230,6 +251,7 @@ function scheduleBackgroundPreCompact(params: {
         console.log('[canvas-agent] pre-compact', {
           conversationId,
           mode: result.mode,
+          model: result.outboundModel ?? null,
           olderCount: result.olderCount,
           keptCount: result.keptCount,
           digestChars: result.digestChars,
@@ -239,10 +261,10 @@ function scheduleBackgroundPreCompact(params: {
       }
     } catch (error) {
       console.warn('[canvas-agent] pre-compact skipped:', error instanceof Error ? error.message : String(error));
-    } finally {
-      preCompactInFlight.delete(conversationId);
     }
   })();
+  preCompactInFlight.set(conversationId, flight);
+  void flight.finally(() => preCompactInFlight.delete(conversationId));
 }
 
 // 在实际写回前重读，防止工具计算期间用户已锁定。普通用户保存与任务回填不经过此入口。
@@ -600,12 +622,14 @@ export function registerCanvasAgentRoutes(
     const profile = modelContextProfile(model);
     const contextLimit = Math.max(0, availableInputBudget(profile));
     const compactKeep = resolveCompactKeep(mappedHistory, stageBeforeHistory, contextLimit);
-    const compactCached = db && conversation
+    const readCompact = () => db && conversation
       ? readConversationCompactCache(db, req.authUser?.id || '', conversation.id)
       : null;
+    const flight = conversation && preCompactInFlight.get(conversation.id);
     const compacted = await compactHistoryWithLlm(mappedHistory, compactKeep, {
       model,
-      cached: compactCached,
+      cached: readCompact(),
+      pendingCache: flight ? { flight, read: readCompact } : undefined,
       onPersistCache: (entry) => {
         if (db && conversation) {
           writeConversationCompactCache(db, req.authUser?.id || '', conversation.id, entry);
@@ -616,6 +640,7 @@ export function registerCanvasAgentRoutes(
       console.log('[canvas-agent] compact', {
         conversationId: conversation?.id || '',
         mode: compacted.mode,
+        model: compacted.outboundModel ?? null,
         olderCount: compacted.olderCount,
         keptCount: compacted.keptCount,
         digestChars: compacted.digestChars,
@@ -749,6 +774,7 @@ export function registerCanvasAgentRoutes(
       || (!requestedIsNonProduction && isCombatPlaybookId(storedSkill));
     const persistFacts = (patch: Record<string, unknown>) => {
       if (!db || !conversation) return;
+      resetReboundReviews(gateFacts, patch);
       writeConversationStageData(db, req.authUser?.id || '', conversation.id, { facts: patch });
       // 仅在已有制作账本或显式启用制作技能时同步到文件账本，严禁给无 skill 或非生产技能会话凭空建账本。
       const activeSkill = String(requestedPlaybookId || storedSkill || taskBefore?.skill || '').trim();
@@ -1125,7 +1151,7 @@ export function registerCanvasAgentRoutes(
             ].join('\n'),
             false,
           );
-          updateTaskFacts(conversation.id, {
+          persistFacts({
             character_anchor: keepCharacterReference ? refAnchorId : `three-view:${created[0].id}`,
             character_quality: 'good',
             ...(combatAnchors ? {
@@ -1498,7 +1524,8 @@ export function registerCanvasAgentRoutes(
         }
       } catch { /* 忽略画布读取异常 */ }
     }
-    const syncFacts = taskForTurn?.facts || gateFacts;
+    // 本轮可能刚完成节点换绑，不能沿用轮首的审核快照。
+    const syncFacts = conversation && taskForTurn ? readTaskState(conversation.id)?.facts || gateFacts : gateFacts;
     const anchorIds = (combatAnchorMode
       ? [syncFacts.character_anchor, syncFacts.opponent_anchor, syncFacts.scene_anchor]
       : [syncFacts.character_anchor, syncFacts.scene_anchor]
@@ -1546,14 +1573,10 @@ export function registerCanvasAgentRoutes(
       allAnchorsGenerated && reworkPattern.test(turnMessage),
     );
     if (conversation && isProductionWorkflow() && allAnchorsGenerated && !userRequestedImageRework) {
-      const autoReviewPatch = {
-        character_reviewed: 'pending_ai',
-        ...(combatAnchorMode ? { opponent_reviewed: 'pending_ai' } : {}),
-        scene_reviewed: 'pending_ai',
-        review_rework: '',
-      };
+      const autoReviewPatch = autoAnchorReviews(syncFacts, combatAnchorMode);
       persistFacts(autoReviewPatch);
-      updateTaskFacts(conversation.id, autoReviewPatch);
+      Object.assign(syncFacts, autoReviewPatch);
+      if (taskForTurn) taskForTurn.facts = syncFacts;
       if (taskForTurn) {
         for (const st of ['draft', 'anchors', 'storyboard', 'review', 'anchor_runs'] as const) {
           if (readTaskState(conversation.id)?.current === st) {
@@ -4144,7 +4167,8 @@ export function registerCanvasAgentRoutes(
           if (shouldBlockDuplicateRun({
             runStatus: String(node?.runStatus || ''),
             hasOutputUrl: hasOutputUrl(node),
-            isExecutingJob: executingNodeIds.has(nodeId),
+            configChanged: hasChangedRunConfig(node),
+            isExecutingJob: node?.running === true || executingNodeIds.has(nodeId),
           })) {
             duplicateBlockedIds.add(nodeId);
             return false;

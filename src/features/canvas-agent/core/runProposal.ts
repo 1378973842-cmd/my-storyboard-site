@@ -66,11 +66,12 @@ export function shouldBlockDuplicateRun(input: {
   runStatus?: string;
   hasOutputUrl?: boolean;
   isExecutingJob?: boolean;
+  configChanged?: boolean;
 }): boolean {
   if (input.isExecutingJob) return true;
   const runStatus = String(input.runStatus || '').toLowerCase();
   if (['pending', 'running', 'queued'].includes(runStatus)) return true;
-  return Boolean(input.hasOutputUrl) && runStatus === 'done';
+  return Boolean(input.hasOutputUrl) && runStatus === 'done' && !input.configChanged;
 }
 
 function promptNodeIds(node: Record<string, unknown> | undefined): string[] {

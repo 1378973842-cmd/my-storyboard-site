@@ -76,7 +76,7 @@ import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
 import { buildCompositeFilterGraph, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
-import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, executeLiveTool, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
+import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, executeLiveTool, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
@@ -95,7 +95,7 @@ import {
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
-import { filterPersistedRuns, liveDecisionCalls, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
+import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { latestActiveConversationError, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
@@ -7349,6 +7349,82 @@ async function checkApprovalIntegrity() {
 }
 await checkApprovalIntegrity();
 
+// Batch 1：走真实工具入口，使用内存画布。
+async function checkBatchOneGuards() {
+  const source = { id: 'gen_abc_584', title: '苏烬', type: 'generator' };
+  const target = { id: 'vid_001', type: 'video', runStatus: 'done', prompt: '旧版', url: 'old.mp4', lastCompletedTaskId: 't1' };
+  const nodes = [source, target];
+  const writes: CanvasPatchOp[] = [];
+  const ctx = {
+    ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+    turnIdMap: {}, liveCreatedNodeIds: [],
+    readCanvasDoc: () => ({ nodes, connections: [] }),
+    patchCanvas: (ops: CanvasPatchOp[]) => {
+      writes.push(...ops);
+      return { updated_at: 1, nodes, connections: [] };
+    },
+  };
+  const run = (name: string, args: Record<string, unknown>) => executeLiveTool({
+    id: name, type: 'function', function: { name, arguments: JSON.stringify(args) },
+  }, ctx as unknown as Parameters<typeof executeLiveTool>[1]);
+  const update = (patch: Record<string, unknown>) => run('update_node_config', { updates: [{ nodeId: target.id, patch }] });
+  const bad = /节点不存在.*gen_abc_585.*gen_abc_584.*苏烬.*修正/;
+  await assert.rejects(run('create_canvas_nodes', { nodes: [
+    { nodeType: 'generator', tempId: 'first' },
+    { nodeType: 'video', initialParams: { prompt: '{{gen_abc_585}}' } },
+  ] }), bad);
+  await assert.rejects(update({ prompt: '{{gen_abc_585}}' }), bad);
+  await assert.rejects(update({ referenceImageNodeIds: ['gen_abc_585'] }), bad);
+  await assert.rejects(run('connect_workflow_edges', { edges: [
+    { sourceNodeId: source.id, targetNodeId: target.id },
+    { sourceNodeId: 'gen_abc_585', targetNodeId: target.id },
+  ] }), bad);
+  assert.equal(writes.length, 0);
+  assert.equal(nodes.length, 2);
+  assert.deepEqual(ctx.turnIdMap, {});
+  const created = JSON.parse((await run('create_canvas_nodes', { nodes: [
+    { nodeType: 'video', tempId: 'shot', initialParams: { prompt: '{{hero}}' } },
+    { nodeType: 'generator', tempId: 'hero' },
+  ] })).content);
+  const shot = writes.find(op => op.op === 'upsert_node' && op.node.id === created.idMap.shot);
+  assert.ok(shot?.op === 'upsert_node');
+  assert.equal(shot.node.prompt, `{{${created.idMap.hero}}}`);
+  assert.deepEqual(created.autoConnectedEdges, [{ from: created.idMap.hero, to: created.idMap.shot }]);
+
+  const blocked = (runStatus = 'done', isExecutingJob = false) => shouldBlockDuplicateRun({
+    runStatus, hasOutputUrl: true, isExecutingJob, configChanged: hasChangedRunConfig(target),
+  });
+  await update({ title: '改名', prompt: '旧版' });
+  assert.equal(blocked(), true);
+  await update({ prompt: '新版 {{gen_abc_584}}' });
+  assert.equal(blocked(), false);
+  for (const status of ['pending', 'queued', 'running']) assert.equal(blocked(status), true);
+  assert.equal(blocked('done', true), true);
+  await update({ prompt: '旧版' });
+  assert.equal(blocked(), true, '撤回改参后恢复防重');
+  await update({ imageNodeIds: [source.id] });
+  assert.equal(blocked(), false);
+  target.lastCompletedTaskId = 't2';
+  assert.equal(blocked(), true, '成功回填后即使 URL 复用也恢复防重');
+
+  const facts = {
+    character_anchor: 'three-view:hero', character_anchor_reviewed: 'ok', character_reviewed: 'pending_ai',
+    scene_anchor: 'three-view:old', scene_reviewed: 'ok', scene_anchor_reviewed: 'ok', opponent_reviewed: 'ok',
+  };
+  assert.deepEqual(autoAnchorReviews(facts, true), {
+    character_reviewed: 'ok', scene_reviewed: 'ok', opponent_reviewed: 'ok', review_rework: '',
+  });
+  const same = { scene_anchor: 'three-view:old' };
+  resetReboundReviews(facts, same);
+  assert.deepEqual(same, { scene_anchor: 'three-view:old' });
+  const rebind = { scene_anchor: 'three-view:new' };
+  resetReboundReviews(facts, rebind);
+  assert.deepEqual(autoAnchorReviews({ ...facts, ...rebind }, false), {
+    character_reviewed: 'ok', scene_reviewed: 'pending_ai', review_rework: '',
+  });
+}
+await checkBatchOneGuards();
+
 // Wave 2：同一批中最后一个目标被锁，前面的节点也不能先写入。
 async function checkDirectorNodeLock() {
   const fixed = { id: 'fixed', type: 'video', locked: true, x: 10, y: 10, prompt: '定稿' };
@@ -10684,6 +10760,23 @@ async function runBatchM2Regression(): Promise<void> {
   assert.match(firstCompact.digest, /现行审美偏好与调性/);
   assert.ok(persistedCache);
 
+  // 前台先读到空缓存，等待后台提交后重读。较短的旧结果晚到也不能覆盖。
+  const flightDb = new Database(':memory:');
+  initCanvasAgentConversationSchema(flightDb);
+  const flightConv = createCanvasAgentConversation(flightDb, 'u', 'canvas', 'singleflight');
+  const read = () => readConversationCompactCache(flightDb, 'u', flightConv.id);
+  const write = (entry: CompactCacheEntry) => writeConversationCompactCache(flightDb, 'u', flightConv.id, entry);
+  const flight = Promise.resolve().then(() => write(persistedCache!));
+  const joined = await compactHistoryWithLlm(longTurns, 2, {
+    cached: read(), pendingCache: { flight, read },
+    summarizeWithLlm: async () => { llmCalls++; return llmSummary; },
+  });
+  assert.equal(joined.mode, 'cache');
+  assert.equal(llmCalls, 1);
+  write({ hash: 'late', digest: '旧摘要', updatedAt: Date.now(), compactedCount: 3 });
+  assert.equal(read()?.hash, firstCompact.hash);
+  flightDb.close();
+
   // 相同 older 历史再压缩应直接命中 cache，不再调用 LLM
   const secondCompact = await compactHistoryWithLlm(longTurns, 2, {
     cached: persistedCache,
@@ -11671,25 +11764,25 @@ async function runBatchM55Regression(): Promise<void> {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
-/** 批次 M5.6 回归：验证 resolveCompactTimeoutMs 默认 25_000 与 [5_000, 45_000] 上下限夹紧逻辑 */
+/** 批次 M5.6 回归：验证 resolveCompactTimeoutMs 默认 35_000 与 [5_000, 60_000] 上下限夹紧逻辑 */
 function runBatchM56Regression(): void {
   const prevEnv = process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS;
   try {
     delete process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS;
-    assert.equal(resolveCompactTimeoutMs(), 25_000);
+    assert.equal(resolveCompactTimeoutMs(), 35_000);
     for (const invalid of ['', 'abc', '0', '-500']) {
       process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS = invalid;
-      assert.equal(resolveCompactTimeoutMs(), 25_000, `非法环境变量 "${invalid}" 应回落 25_000`);
+      assert.equal(resolveCompactTimeoutMs(), 35_000, `非法环境变量 "${invalid}" 应回落 35_000`);
     }
     process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS = '1000';
     assert.equal(resolveCompactTimeoutMs(), 5_000, '过小环境变量应夹到 5_000');
     process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS = '120000';
-    assert.equal(resolveCompactTimeoutMs(), 45_000, '过大环境变量应夹到 45_000');
+    assert.equal(resolveCompactTimeoutMs(), 60_000, '过大环境变量应夹到 60_000');
     process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS = '18000';
     assert.equal(resolveCompactTimeoutMs(), 18_000, '合法区间内环境变量应原样生效');
 
     assert.equal(resolveCompactTimeoutMs(1000), 5_000, '显式入参过小应夹到 5_000');
-    assert.equal(resolveCompactTimeoutMs(60_000), 45_000, '显式入参过大应夹到 45_000');
+    assert.equal(resolveCompactTimeoutMs(90_000), 60_000, '显式入参过大应夹到 60_000');
   } finally {
     if (prevEnv === undefined) delete process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS;
     else process.env.CANVAS_AGENT_COMPACT_TIMEOUT_MS = prevEnv;
