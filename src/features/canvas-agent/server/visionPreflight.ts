@@ -121,7 +121,7 @@ export class TurnPreflight {
         const order = chosen.map(c => c.image.label).join('、') || '无';
         const notice = deferred.length
           ? `\n因预算或读取限制未送达：${deferred.join('、')}。不得声称已核验。实际附图顺序以此为准：${order}。`
-          : batch.temporary ? `\n实际附图顺序：${order}。` : '';
+          : `\n实际附图顺序：${order}。`;
         batch.message.content = userContentWithImages(batch.text + notice, chosen.map(c => c.data));
       }
       const body = build();

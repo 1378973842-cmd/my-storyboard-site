@@ -2,6 +2,26 @@ import type { AgentChatMessage, AgentStoredMessage, AgentToolLog, AgentTraceBloc
 import type { AskAnswer } from './askCard';
 import { mediaRunState } from './effectLedger';
 
+const ARTIFACT_TITLES: Record<string, string> = {
+  draft: '创作稿', anchors: '锚点集', storyboard: '分镜表', index: '画布索引', refs: '参考与约束',
+};
+
+export function artifactTitle(kind: string): string {
+  return Object.hasOwn(ARTIFACT_TITLES, kind) ? ARTIFACT_TITLES[kind] : '创作文本';
+}
+
+export function savedArtifactCards(logs: readonly Pick<AgentToolLog, 'state' | 'label'>[]) {
+  const cards = new Map<string, { path: string; label: string; chars: string }>();
+  for (const log of logs) {
+    if (log.state !== 'done') continue;
+    const match = /已写入\s+([a-z]+)\.md(?:（(\d+) 字）)?/.exec(log.label);
+    if (!match) continue;
+    const path = `${match[1]}.md`;
+    cards.set(path, { path, label: artifactTitle(match[1]), chars: match[2] || '' });
+  }
+  return [...cards.values()];
+}
+
 export function approvalOutcomeLabel(selected: readonly string[]): string {
   if (selected.includes('已过期')) return '已过期';
   if (selected.includes('拒绝')) return '已拒绝';

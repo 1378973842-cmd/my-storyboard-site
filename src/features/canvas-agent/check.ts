@@ -32,7 +32,7 @@ import { formatNineGridRefLooksForPhaseA } from '../../services/canvasNineGridBr
 import { checkCanvasContentFidelity } from '../../services/canvasContentFidelity';
 import { sortBatchExecutions } from './core/executionOrder';
 import { buildChronologicalHistory, streamCanvasAgent } from './core/agentService';
-import { advanceExecutionTrace, approvalOutcomeLabel, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
+import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
 import { approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
@@ -264,6 +264,14 @@ assert.deepEqual(
   ['image-1', 'prompt-1'],
 );
 assert.match(serializeCanvasContext(snapshot), /hero\.png/);
+assert.doesNotMatch(serializeCanvasContext(snapshot), /聊天上传/);
+assert.match(serializeCanvasContext({
+  ...snapshot,
+  nodes: snapshot.nodes.map(node => node.id === 'image-1' ? { ...node, chatUpload: true } : node),
+  selectedNodeIds: ['image-1'],
+}), /聊天上传，先辨用途，说明截图仅读取/);
+assert.match(SYSTEM_PROMPT, /聊天附图.*严禁连线.*\{\{nodeId\}\}.*refs\.md.*创作参考/);
+assert.match(SYSTEM_PROMPT, /除非用户主动询问底层文件.*正文.*不露出/);
 assert.deepEqual(
   visionImageUrlsForTurn(snapshot, ''),
   ['/uploads/hero.png'],
@@ -6905,6 +6913,12 @@ async function checkVisionPreflight(root: string) {
     assert.ok(Buffer.byteLength(JSON.stringify(body)) <= bytes);
     return { widths: await sizes([msg]), text: JSON.stringify(msg) };
   }
+  const initial = { role: 'user', content: '按图里的要求调整' };
+  const initialPlan = make();
+  initialPlan.attach(initial, initial.content, [{ ...normal, label: '附图1 聊天上传（先辨用途，说明截图仅读取）' }], false);
+  await initialPlan.prepare(model, [initial], 4096, () => ({ messages: [initial] }));
+  assert.match(JSON.stringify(initial.content), /实际附图顺序：附图1 聊天上传/);
+  assert.deepEqual(await sizes([initial]), [1024]);
   assert.deepEqual((await send(200000, 500000)).widths, [1024, 1536]);
   assert.deepEqual((await send(10000, 500000)).widths, [512, 1536]);
   const limited = await send(9000, 500000);
@@ -11063,7 +11077,8 @@ function runBatchM3Regression(): void {
   assert.match(CHANNEL_RULES, /反问卷/);
   assert.match(CHANNEL_RULES, /情绪词先看像素/);
   assert.match(CHANNEL_RULES, /不等于判废授权/);
-  assert.equal(SYSTEM_PROMPT.length, 9066, 'SYSTEM_PROMPT 体量不应无故膨胀');
+  // Batch 2 新增聊天附图用途与导演回复边界，共 307 字符。
+  assert.equal(SYSTEM_PROMPT.length, 9066 + 307, 'SYSTEM_PROMPT 体量不应无故膨胀');
 
   // 2) routeHelpers.actionsForTool：trigger_skill_execution 支持 15 个且上限放宽至 20
   const ids15 = Array.from({ length: 15 }, (_, i) => `shot_${i + 1}`);
@@ -12096,6 +12111,8 @@ function runShortDramaSkillRegression(): void {
   const loadedVisualAudio = readPlaybookSkillFile(process.cwd(), 'ai-short-drama-production', 'short_drama_visual_audio.md');
   assert.ok(loadedDecomposer.trim().length > 0);
   assert.ok(loadedVisualAudio.trim().length > 0);
+  assert.match(registeredMain, /短剧子规范白名单.*short_drama_decomposer\.md.*short_drama_visual_audio\.md.*禁止跨技能读取/);
+  assert.match(mainDoc, /仅在用户主动询问底层文件时说明文件名/);
 
   const forbiddenTokens = [
     'generate_image_v3',
@@ -12275,6 +12292,18 @@ function runBatchP24Regression(): void {
 
   const writeIndex = formatCompletedToolLabel('write_task_artifact', { kind: 'index' });
   assert.equal(writeIndex, '工作区账本：已写入 index.md');
+  const cards = savedArtifactCards([
+    ...['draft', 'anchors', 'storyboard', 'index', 'refs'].map(kind => ({
+      state: 'done' as const, label: `工作区账本：已写入 ${kind}.md`,
+    })),
+    { state: 'done', label: '文件账本：已写入 refs.md（100 字）' },
+    { state: 'failed', label: '文件账本：已写入 refs.md（200 字）' },
+  ]);
+  assert.deepEqual(cards.map(card => card.label), ['创作稿', '锚点集', '分镜表', '画布索引', '参考与约束']);
+  assert.deepEqual(cards.at(-1), { path: 'refs.md', label: '参考与约束', chars: '100' });
+  const panel = readFileSync('src/features/canvas-agent/ui/AgentFloatingPanel.tsx', 'utf8');
+  assert.match(panel, /<span>\{card\.label\}<\/span>/);
+  assert.doesNotMatch(panel, /\{card\.label\}.*\{card\.path\}/);
   assert.match(writeIndex, /已写入\s+[a-z]+\.md/);
 
   const loadKnownSkill = formatCompletedToolLabel('load_skill', { name: 'ai-short-drama-production' });
@@ -12455,6 +12484,18 @@ async function runSub2ApiRegression(): Promise<void> {
     await callModel('moonshot:kimi-k3.1-pro', messages, true, signal);
     assert.equal(calls.at(-1)?.url, 'https://kimi.invalid/v1/chat/completions');
     assert.equal(calls.at(-1)?.body.reasoning_effort, 'high');
+    process.env.MOONSHOT_REASONING_EFFORT = 'low';
+    await callModel(defaultModel, messages, true, signal);
+    assert.equal(calls.at(-1)?.body.reasoning_effort, 'low');
+    await callModel(defaultModel, messages, true, signal, false, allCanvasAITools, '', undefined,
+      true, undefined, undefined, undefined, { reasoningEffort: 'high' });
+    assert.equal(calls.at(-1)?.body.reasoning_effort, 'high');
+    process.env.MOONSHOT_REASONING_EFFORT = 'high';
+    await compactHistoryWithLlm([{ role: 'user', content: '旧消息' }, { role: 'assistant', content: '收到' }], 1, { model: defaultModel });
+    assert.equal(calls.at(-1)?.body.reasoning_effort, 'low');
+    delete process.env.MOONSHOT_REASONING_EFFORT;
+    console.log('[Batch 2] Kimi 对话默认 high、环境 low、显式 high、压缩 low 通过');
+    await callModel(defaultModel, messages, true, signal);
     await callModel(defaultModel, messages, false, signal);
     assert.equal(calls.at(-1)?.body.max_tokens, 4096);
     assert.equal(calls.at(-1)?.body.tool_choice, 'none');
@@ -12530,7 +12571,7 @@ function runMoonshotIntegrationRegression(): void {
   assert.equal(resolveMoonshotReasoningEffort('max'), 'max');
   assert.equal(resolveMoonshotReasoningEffort('medium'), 'high');
   assert.equal(resolveMoonshotReasoningEffort(''), 'high');
-  assert.equal(resolveMoonshotReasoningEffort(undefined), 'high');
+  assert.equal(resolveMoonshotReasoningEffort(' LOW '), 'low');
 
   const sanitizedBody = augmentChatCompletionsBody('kimi-k3.1-pro-highspeed', {
     model: 'kimi-k3.1-pro-highspeed',

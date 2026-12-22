@@ -40213,6 +40213,7 @@ export async function importMediaFilesForAgent(rawFiles){
                 name: displayName,
                 title: displayName,
                 mediaKind: 'image',
+                chatUpload: true,
             };
         }
         if(!createdNodes.length) pushUndo();

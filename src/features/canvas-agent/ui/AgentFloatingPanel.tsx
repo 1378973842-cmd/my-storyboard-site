@@ -94,7 +94,7 @@ import type { CanvasNodeSnapshot } from '../types';
 import { AskCardView } from './AskCardView';
 import { buildAutoWakeSuffix, evaluateAutoWake } from '../core/autoWake';
 import { mediaRunState, mergeEffectedNodes } from '../core/effectLedger';
-import { advanceExecutionTrace, approvalOutcomeLabel, executionBlocks, latestActiveConversationError, nodeAlreadyRunForApproval, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
+import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, nodeAlreadyRunForApproval, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
 import { EffectLabels, SparkleGlyph, ThinkingFold } from './TurnLabels';
@@ -4299,17 +4299,7 @@ export function AgentFloatingPanel({
                     </details>
                   ) : null}
                   {message.role === 'assistant' && (() => {
-                    const labels: Record<string, string> = { draft: '创作稿', anchors: '锚点集', storyboard: '分镜表', index: '分镜索引' };
-                    const cardsByPath = new Map<string, { path: string; label: string; chars: string }>();
-                    (message.toolLogs || [])
-                      .filter((log) => log.state === 'done' && /已写入\s+[a-z]+\.md/.test(log.label))
-                      .forEach((log) => {
-                        const match = /已写入\s+([a-z]+)\.md(?:（(\d+) 字）)?/.exec(log.label);
-                        const kind = match?.[1] || 'draft';
-                        const path = `${kind}.md`;
-                        cardsByPath.set(path, { path, label: labels[kind] || path, chars: match?.[2] || '' });
-                      });
-                    const cards = [...cardsByPath.values()];
+                    const cards = savedArtifactCards(message.toolLogs || []);
                     if (!cards.length) return null;
                     return (
                       <div className="canvas-agent-inline-artifacts">
@@ -4322,7 +4312,7 @@ export function AgentFloatingPanel({
                             onClick={() => { setArtifactPath(card.path); setArtifactsOpen(true); }}
                           >
                             <FileText aria-hidden="true" />
-                            <span>{card.label} · {card.path}</span>
+                            <span>{card.label}</span>
                             {card.chars ? <small>{card.chars} 字</small> : null}
                           </button>
                         ))}

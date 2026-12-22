@@ -61,7 +61,7 @@ import {
   buildStaticSystemPrefix,
 } from './turnContextBuilder.js';
 import { buildCleanAnchorPrompts, formatDirectorOverviewMarkdown } from './legacyStageCompat.js';
-import { advanceExecutionTrace, finalTraceContent } from '../core/conversationUiState.js';
+import { advanceExecutionTrace, artifactTitle, finalTraceContent } from '../core/conversationUiState.js';
 import { actionsForTool, extractStreamingToolLabel, formatCompletedToolLabel, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent, SILENT_RETRY_SAFE_TOOLS, startTurnTrace, streamText, toolLogLabel } from './routeHelpers.js';
 import { splitPromptSections, type PromptIndex } from '../core/promptIndex.js';
 import { extractReasoningText } from '../core/reasoning.js';
@@ -2019,7 +2019,8 @@ export function registerCanvasAgentRoutes(
           const url = extractNodeImageUrl(node) || resolveNodeImageForVision(node);
           if (!url) return null;
           const title = String(node.title || node.name || id);
-          const prefix = tier === 'selected' ? '当前选中节点' : '参考图节点';
+          const prefix = node.chatUpload === true ? '聊天上传（先辨用途，说明截图仅读取）'
+            : tier === 'selected' ? '当前选中节点' : '画布图片节点';
           return { url, label: `${prefix}「${title}」（id=${id}）` };
         };
         const prioritized = prioritizeVisionNodeIds({
@@ -2049,11 +2050,10 @@ export function registerCanvasAgentRoutes(
       } catch { /* 读画布失败时保留原有 visionImages */ }
     }
     for (const rawImg of Array.isArray(body.visionImages) ? body.visionImages : []) {
-      pushVisionEntry(String(rawImg || ''), '画布/附件参考图');
+      pushVisionEntry(String(rawImg || ''), '画布或聊天附图（先辨用途，说明截图仅读取）');
     }
     const visionInputs = visionEntries.map((entry) => entry.url);
     const preflight = new TurnPreflight(visionRoot);
-    const visionLabels = visionEntries.map(entry => entry.label);
     const historyForPrompt = isStoryboardRunsStage
       ? history.map((message) => {
         const content = typeof (message as { content?: unknown }).content === 'string'
@@ -2197,11 +2197,6 @@ export function registerCanvasAgentRoutes(
         { role: 'system', content: dynamicSystemSuffix },
       ]
       : [{ role: 'system', content: `${staticSystemPrefix}${dynamicSystemSuffix}` }];
-    const autoWakeVisionCaption = !(workflowActiveForPrompt && allAnchorsGenerated)
-      && autoWakeGenerated.length > 0
-      && visionLabels.length > 0
-      ? `[附图顺序说明（请严格按顺序对应查看，切勿将旧参考图误判为新生成图）]\n${visionLabels.map((label, idx) => `- 附图${idx + 1}：${label}`).join('\n')}`
-      : '';
     const messages: Array<Record<string, unknown>> = [
       ...systemMessages,
       ...historyForReplay,
@@ -2209,15 +2204,7 @@ export function registerCanvasAgentRoutes(
           ? askBatch.map(formatAskAnswerForLlm).join('\n')
           : askAnswer
             ? formatAskAnswerForLlm(askAnswer)
-            : [
-              (workflowActiveForPrompt && allAnchorsGenerated)
-                ? (combatAnchorMode
-                  ? `【附图1：主角锚点 {{${String(syncFacts.character_anchor || '').split(':').pop()}}}（主角三视图）】【附图2：对手锚点 {{${String(syncFacts.opponent_anchor || '').split(':').pop()}}}（对手三视图）】【附图3：场景锚点 {{${String(syncFacts.scene_anchor || '').split(':').pop()}}}（场景空镜）】`
-                  : `【附图1：角色锚点 {{${String(syncFacts.character_anchor || '').split(':').pop()}}}（角色三视图）】【附图2：场景锚点 {{${String(syncFacts.scene_anchor || '').split(':').pop()}}}（场景空镜）】`)
-                : '',
-              autoWakeVisionCaption,
-              turnMessage,
-            ].filter(Boolean).join('\n') },
+            : turnMessage },
     ];
     const initial = messages[messages.length - 1];
     if (visionEntries.length) {
@@ -4656,7 +4643,7 @@ export function registerCanvasAgentRoutes(
         persistedText = budgetClosingText
           || previousBody
           || (savedMatch
-            ? `已保存 ${savedMatch[1]}.md。需要继续下一步时，直接回复「继续」。`
+            ? `${artifactTitle(savedMatch[1])}已保存。需要继续时，直接回复「继续」。`
             : '已保存当前进度。需要继续下一步时，直接回复「继续」。');
         if (usedToolCalls < MAX_TURN_TOOL_CALLS && !terminalToolSeen) {
           try {

@@ -752,7 +752,7 @@ export async function callModel(
     max_tokens: output,
     stream: true,
     ...(isMoonshot ? {
-      reasoning_effort: resolveMoonshotReasoningEffort(),
+      reasoning_effort: resolveMoonshotReasoningEffort(responsesOptions.reasoningEffort),
       stream_options: { include_usage: true },
     } : {}),
     ...(!includeThinking && isAnthropic ? { anthropicThinking: false } : {}),
