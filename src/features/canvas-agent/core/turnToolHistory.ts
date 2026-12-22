@@ -18,9 +18,20 @@ function stripImages(text: string): string {
   return text.replace(IMAGE_DATA_RE, '[图片已省略]');
 }
 
+function isSkill(name: string): boolean {
+  return name === 'load_skill' || name === 'read_skill_file';
+}
+
 function sanitizeToolContent(name: string, content: unknown): string {
   const text = stripImages(stringify(content));
-  return name === 'load_skill' || name === 'read_skill_file' ? text : text.slice(0, 4000);
+  if (isSkill(name) || text.length <= 4000) return text;
+  // 即使旧记录本身已截断，仍返回可解析的信封。转义后再核对实际长度。
+  let preview = text.slice(0, 3800);
+  for (;;) {
+    const result = JSON.stringify({ truncated: true, chars: text.length, preview });
+    if (result.length <= 4000) return result;
+    preview = preview.slice(0, Math.floor(preview.length * 0.8));
+  }
 }
 
 function toolCallsOf(message: TurnToolMessage): Array<Record<string, unknown>> {
@@ -115,16 +126,33 @@ export function storedTurnToolGroup(assistantText: string, messages: readonly Tu
     messages: clean,
     hasLoadSkill: clean.some((message) => {
       const calls = toolCallsOf(message);
-      return calls.some((call) => String((call.function as Record<string, unknown> | undefined)?.name || '') === 'load_skill');
+      return calls.some((call) => isSkill(String((call.function as Record<string, unknown> | undefined)?.name || '')));
     }),
-    chars: clean.reduce((sum, message) => sum + JSON.stringify(message).length, 0),
+    chars: JSON.stringify(clean).length,
   };
 }
 
-/**
- * 回放：只插入最近 3 个匹配的 assistant 轮次；总字符超限时优先保留最新与含 load_skill 的组，
- * 但绝不拆散组内的 tool_calls/tool 配对。
- */
+// 原调用保留技能名和文件路径。只缩减回放副本中的 Skill 结果，不拆散配对。
+function compactSkillGroup(group: StoredTurnToolGroup): StoredTurnToolGroup {
+  const skills = new Map<string, string>();
+  const messages = group.messages.map(message => {
+    if (message.role === 'assistant') {
+      skills.clear();
+      for (const call of toolCallsOf(message)) {
+        const name = String((call.function as Record<string, unknown>)?.name || '');
+        if (isSkill(name)) skills.set(String(call.id), name);
+      }
+    }
+    const tool = skills.get(String(message.tool_call_id));
+    if (!tool || message.role !== 'tool') return message;
+    const chars = String(message.content).length;
+    const content = JSON.stringify({ tool, chars, truncated: true, hint: '历史技能正文已省略，按需用原参数重读。' });
+    return content.length < chars ? { ...message, content } : message;
+  });
+  return { ...group, messages, chars: JSON.stringify(messages).length };
+}
+
+/** 最近 3 组共用同一预算，精简后仍放不下的组整组跳过。 */
 export function replayTurnToolHistory(
   history: readonly TurnToolMessage[],
   groups: readonly StoredTurnToolGroup[],
@@ -134,9 +162,9 @@ export function replayTurnToolHistory(
   const selected = new Set<StoredTurnToolGroup>();
   let used = 0;
   for (let index = candidates.length - 1; index >= 0 && selected.size < 3; index -= 1) {
-    const group = candidates[index];
-    const fits = used + group.chars <= maxChars;
-    if (!fits && !group.hasLoadSkill) continue;
+    let group = candidates[index];
+    if (used + group.chars > maxChars && group.hasLoadSkill) group = compactSkillGroup(group);
+    if (used + group.chars > maxChars) continue;
     selected.add(group);
     used += group.chars;
   }

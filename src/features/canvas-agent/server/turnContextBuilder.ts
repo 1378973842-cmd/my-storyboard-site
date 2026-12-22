@@ -1,4 +1,6 @@
 import { operatingPrompt } from '../core/operatingModel.js';
+import type { AgentJob } from './agentJobStore.js';
+import { nextActionForStep, type TaskState } from './taskLedger.js';
 
 export const SYSTEM_PROMPT = `You are DreamGrid's AI Creative Assistant for infinite-canvas image generation, editing, design, and video production.
 You understand cinematic shot design, pacing, character and style consistency, T2V, I2V, upscaling and production workflow graphs.
@@ -82,6 +84,117 @@ export function buildClosingPrompt(isProductionWorkflow: boolean): string {
   return isProductionWorkflow
     ? '请结合本轮已完成的看图、账本写入与节点操作，用中文输出导演级完整汇报：①一句话结论；②节点状态表（节点名 | 状态 | 关键参数 | 引用关系，不粘贴完整长 prompt）；③像素级质检的具体发现，或不超过 8 行的分镜摘要表；④下一步与计费说明（创建/改参免费，运行计费）。若本轮处理了失败节点的重画/替代（如新建 v2），必须说明失败原因、已采取的补救动作，以及已通过节点的审图结论。不要只写一两句敷衍总结，不要调用任何工具。'
     : '请结合本轮已完成的看图或节点操作，用简洁清晰的中文直接汇报结果；不要编造未执行的步骤，不要追加未要求的分镜或视频流程，不要调用任何工具。';
+}
+
+type RecoveryInput = {
+  task: TaskState | null;
+  facts: Record<string, unknown>;
+  nodes: ReadonlyMap<string, Record<string, unknown>>;
+  compact: boolean;
+  jobs?: readonly Pick<AgentJob, 'id' | 'status'>[];
+  watch?: Pick<AgentJob, 'id' | 'watching_node_ids'> | null;
+  media?: readonly { nodeId: string; taskId: string; status: string }[];
+  approvals?: readonly string[];
+};
+
+// 只投影短标签和完整 ID，不展开正文、工具参数或媒体载荷。
+function recoveryLabel(value: unknown): string {
+  if (typeof value !== 'string' || /data:|base64|:\/\/|[A-Za-z0-9+/]{48}/i.test(value)) return '';
+  return value.replace(/\s+/g, ' ').trim().slice(0, 48);
+}
+
+function recoveryId(value: unknown): string {
+  return typeof value === 'string' && /^[\w.:-]{1,160}$/.test(value) ? value : '?';
+}
+
+function recoveryNodeStatus(node: Record<string, unknown> | undefined, watched: boolean): string {
+  const status = String(node?.runStatus || '').toLowerCase();
+  if (node?.running || status === 'running') return 'running';
+  if (/^(pending|queued|submitted)$/.test(status)) return 'pending';
+  if (status === 'unknown') return 'unknown';
+  if (/^(failed|error)$/.test(status) || node?.agentLastError) return 'failed';
+  if (!watched) return '';
+  const hasMedia = ['url', 'imageUrl', 'videoUrl', 'audioUrl', 'resultUrl', 'mediaUrl'].some(key => node?.[key])
+    || (Array.isArray(node?.generatedOutputs) && node.generatedOutputs.length);
+  return hasMedia ? '待核验' : 'unknown';
+}
+
+export function buildPreviousTurnRecovery(input: RecoveryInput): string {
+  const { task, nodes, watch } = input;
+  const facts = task?.facts ?? input.facts;
+  const urgent: string[] = [];
+  const bindings: string[] = [];
+  const other: string[] = [];
+  const busy = new Set<string>();
+  const watched = new Set(watch?.watching_node_ids);
+  const failed = new Set<string>();
+  const watchId = (id: string) => watched.has(id) ? ' jobId=' + recoveryId(watch?.id) : '';
+  for (const { nodeId, taskId, status } of input.media ?? []) {
+    if (status === 'succeeded' && !watched.has(nodeId)) continue;
+    const state = status === 'succeeded' ? '待核验' : status === 'queued' ? 'pending'
+      : ['failed', 'running', 'pending'].includes(status) ? status : 'unknown';
+    const row = `${state} node=${recoveryId(nodeId)} taskId=${recoveryId(taskId)}${watchId(nodeId)}`;
+    (state === 'failed' ? other : urgent).push(row);
+    (state === 'failed' ? failed : busy).add(nodeId);
+  }
+  for (const id of new Set([...watched, ...nodes.keys()])) {
+    const state = recoveryNodeStatus(nodes.get(id), watched.has(id) && !failed.has(id));
+    if (!state || busy.has(id) || (state === 'failed' && failed.has(id))) continue;
+    const row = `${state} node=${recoveryId(id)}${watchId(id)}`;
+    (state === 'failed' ? other : urgent).push(row);
+    if (state !== 'failed') busy.add(id);
+  }
+  for (const job of input.jobs ?? []) {
+    const row = `Agent ${job.status} jobId=${recoveryId(job.id)}`;
+    if (job.status === 'failed') other.push(row);
+    else if (['queued', 'running', 'executing'].includes(job.status)) urgent.push(row);
+  }
+
+  const anchored = new Set<string>();
+  for (const role of ['character', 'opponent', 'scene']) {
+    const id = String(facts[role + '_anchor'] || '').match(/^(?:reference|three-view):(.+)$/)?.[1];
+    if (!id || id === 'user') continue;
+    const node = nodes.get(id);
+    if (!node || node.deprecated || node.supersededBy) continue;
+    const rework = facts[role + '_quality'] === 'low' || facts[role + '_reviewed'] === 'rework';
+    bindings.push(`${role}_anchor=${recoveryId(id)} ${recoveryLabel(node.title || node.name)}${node.locked === true ? ' locked' : ''}${rework ? ' 需返修' : ''}`);
+    anchored.add(id);
+  }
+  for (const [id, node] of nodes) {
+    if (node.locked === true && !anchored.has(id)) bindings.push(`locked=${recoveryId(id)} ${recoveryLabel(node.title || node.name)}`);
+  }
+  const approvals = input.approvals?.filter(id => {
+    const node = nodes.get(id);
+    return node && !node.deprecated && !node.supersededBy && node.locked !== true && !busy.has(id);
+  });
+  if (approvals?.length) other.unshift('待审批（未授权）=' + approvals.map(recoveryId).join(','));
+  if (!task && !input.compact && !urgent.length && !bindings.length && !other.length) return '';
+
+  const progress: string[] = [];
+  if (task) {
+    const plan = task.nextAction?.step === task.current ? task.nextAction : null;
+    const next = task.preparing ? '准备中' : plan?.intent === 'answer' ? 'answer' : nextActionForStep(task.current)?.actionType;
+    progress.push(`任务=${recoveryId(task.id)} ${recoveryLabel(task.title)} 阶段=${task.current} 下一步=${next || '待核实'}（不代表授权）`);
+    if (task.cursor) progress.push(`分镜游标=${task.cursor.registered} ${recoveryLabel(task.cursor.file)} ${recoveryLabel(task.cursor.lastLine)}`);
+    if (plan) {
+      const params = plan.params || {};
+      const detail = recoveryLabel(params.missing || params.title || params.kind || params.todo || params.action);
+      const ids = (plan.nodeIds || []).filter(id => nodes.has(id)).slice(0, 4).map(recoveryId);
+      other.push(`计划=${plan.intent} ${detail} ${ids.join(',')}`.trim());
+    }
+  }
+  const files = (['draft', 'index', 'anchors', 'storyboard', 'refs'] as const)
+    .filter(kind => task?.artifacts?.[kind]).map(kind => kind + '.md');
+  other.push('按需 read_task_artifact 回读 ' + (files.join('/') || 'refs.md（如有）'));
+
+  let block = '\n\n[previous_turn_recovery]';
+  if (urgent.length) block += '\npending/unknown != unsubmitted；严禁自动重提付费生成，先查询画布或作业核实';
+  const omitted = '\n部分记录省略，需查询核实。';
+  for (const row of [...urgent, ...bindings, ...progress, ...other]) {
+    if (block.length + row.length + 1 + omitted.length > 2500) return block + omitted;
+    block += '\n' + row;
+  }
+  return block;
 }
 
 export function buildCompactSummaryReminder(digest: string, isProductionWorkflow: boolean): string {

@@ -89,12 +89,13 @@ import {
   buildChangelogRuleText,
   buildClosingPrompt,
   buildCompactSummaryReminder,
+  buildPreviousTurnRecovery,
   buildStaticSystemPrefix,
 } from './server/turnContextBuilder';
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
-import { filterPersistedRuns, liveDecisionCalls, persistedGenerators, prioritizeVisionNodeIds, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
+import { filterPersistedRuns, liveDecisionCalls, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { latestActiveConversationError, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
@@ -515,6 +516,27 @@ const mixedUses = mixedResult.messages.reduce((count, message) => (
 const mixedResults = mixedResult.messages.filter((message) => message.role === 'tool').length;
 assert.equal(mixedUses, mixedResults);
 assert.match(JSON.stringify(mixedResult.messages), /pending_user_approval/);
+{
+  const group = (name: string, content: string) => storedTurnToolGroup(name, [
+    { role: 'assistant', tool_calls: [{ id: name, function: { name, arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: name, content },
+  ]);
+  const long = group('get_node_details', JSON.stringify({ prompt: '"\\\n'.repeat(5000) }));
+  const result = String(long.messages[1].content);
+  assert.ok(result.length <= 4000 && JSON.parse(result).truncated);
+  const groups = [group('load_skill', 'S'.repeat(65000)), group('read_skill_file', 'F'.repeat(45000)), group('load_skill', 'L'.repeat(40000))];
+  groups[0].assistantText = 'first';
+  const history = groups.map(g => ({ role: 'assistant', content: g.assistantText }));
+  const replay = replayTurnToolHistory(history, groups).filter(m => m.role === 'tool' || m.tool_calls);
+  assert.ok(isTurnToolMessagesPaired(replay) && JSON.stringify(replay).length <= 60000);
+  assert.equal(replay.length, 6);
+  assert.equal(JSON.parse(String(replay[1].content)).tool, 'load_skill');
+  assert.match(JSON.parse(String(replay[3].content)).hint, /重读/);
+  assert.equal(replay[5].content, 'L'.repeat(40000));
+  assert.equal(groups[0].messages[1].content, 'S'.repeat(65000));
+  assert.deepEqual(replayTurnToolHistory(history, groups, 12), history);
+}
+
 const dirtyToolMessages = [
   { role: 'user', content: 'data:image/png;base64,AAAA' },
   { role: 'assistant', content: '', tool_calls: [
@@ -693,6 +715,63 @@ process.env.CANVAS_AGENT_TASK_DIR = mkdtempSync(path.join(tmpdir(), 'canvas-agen
 const taskConversation = 'phase1-task-test';
 const createdTask = ensureTask(taskConversation, { title: '阶段1 账本', goal: '打斗', skill: 'canvas-combat-fx' });
 assert.equal(createdTask.current, 'draft');
+// Layer 2A：真实账本字段、服务端画布和作业联合恢复，不读取摘要正文或自检开关。
+{
+  const db = new Database(':memory:');
+  initCanvasAgentConversationSchema(db);
+  initCanvasAgentJobSchema(db);
+  initCanvasAgentTurnSchema(db);
+  initCanvasTaskLedger(db);
+  const cid = createCanvasAgentConversation(db, 'u', 'canvas', '短剧').id;
+  const current = createAgentJob(db, { userId: 'u', canvasId: 'canvas', conversationId: cid, request: {} });
+  const snapshot = () => readRecoveryJobs(db, 'u', cid, 'canvas', current.id);
+  const nodes = new Map<string, Record<string, unknown>>();
+  const empty = { nodes, task: null, facts: {}, compact: false, ...snapshot() };
+  assert.equal(buildPreviousTurnRecovery(empty), '');
+  assert.match(buildPreviousTurnRecovery({ ...empty, compact: true }), /previous_turn_recovery/);
+  const media = { userId: 'u', canvasId: 'canvas', nodeId: 'shot', taskType: 'canvas-video',
+    payload: {}, result: null, error: '', createdAt: 1, updatedAt: 1, status: 'running' as const };
+  saveCanvasTask(db, { ...media, id: 'paid-1' });
+  saveCanvasTask(db, { ...media, id: 'paid-fail', nodeId: 'broken', status: 'failed' });
+  saveCanvasTask(db, { ...media, id: 'other-owner', userId: 'other' });
+  saveCanvasTask(db, { ...media, id: 'other-canvas', canvasId: 'other' });
+  db.prepare('INSERT INTO canvas_task_bindings VALUES (?, ?, ?, ?, ?)').run('external', 'u', 'canvas', '{"genNodeId":"unverified"}', 2);
+  nodes.set('hero', { title: '主角三视图', locked: true });
+  nodes.set('fixed', { title: '定稿', locked: true });
+  nodes.set('shot', { runStatus: 'running' });
+  nodes.set('unverified', {});
+  nodes.set('old', { deprecated: true });
+  ensureTask(cid, { title: '短剧' });
+  writeTaskArtifact(cid, 'draft', '正文'.repeat(5000));
+  updateTaskFacts(cid, { character_anchor: 'three-view:hero', scene_anchor: 'reference:old', opponent_anchor: 'reference:gone' });
+  setTaskCursor(cid, { registered: 17, lastLine: '切至夜景' });
+  setTaskNextAction(cid, { title: '补齐开篇', prompt: '正文'.repeat(5000) }, ['hero']);
+  const input = { ...empty, ...snapshot(), approvals: ['fixed', 'shot', 'old', 'gone', 'ready'], task: readTaskState(cid) };
+  nodes.set('ready', {});
+  const block = buildPreviousTurnRecovery(input);
+  assert.match(block, /\[previous_turn_recovery\]/);
+  assert.match(block, /character_anchor=hero 主角三视图 locked/);
+  assert.match(block, /locked=fixed 定稿/);
+  assert.match(block, /阶段=draft 下一步=write_task_artifact/);
+  assert.match(block, /计划=advance 补齐开篇 hero/);
+  assert.match(block, /read_task_artifact 回读 draft.md/);
+  assert.match(block, /分镜游标=17 storyboard.md 切至夜景/);
+  assert.match(block, /running node=shot taskId=paid-1/);
+  assert.match(block, /failed node=broken taskId=paid-fail/);
+  assert.match(block, /unknown node=unverified taskId=external/);
+  assert.match(block, /pending\/unknown != unsubmitted；严禁自动重提付费生成，先查询画布或作业核实/);
+  assert.match(block, /待审批（未授权）=ready/);
+  assert.doesNotMatch(block, /other-owner|other-canvas|scene_anchor|opponent_anchor|正文/);
+  for (let i = 0; i < 400; i++) nodes.set('lock-' + i, { locked: true, title: 'data:image/png;base64,AAAA' });
+  const crowded = buildPreviousTurnRecovery(input);
+  assert.equal(crowded, buildPreviousTurnRecovery(input));
+  assert.ok(crowded.length <= 2500 && crowded.includes('部分记录省略'));
+  assert.match(crowded, /严禁自动重提付费生成[\s\S]*taskId=external[\s\S]*character_anchor=hero/);
+  assert.doesNotMatch(crowded, /base64/);
+  assert.match(liveRouteSource, /const recovery = buildPreviousTurnRecovery\([\s\S]*?\$\{earlierText\}\$\{recovery\}/);
+  console.log('[Layer 2A] 真实账本、锚点、作业隔离与禁重提、空场景、JSON 和 Skill 回放通过，拥挤恢复块字符数', crowded.length);
+  db.close();
+}
 assert.equal(writeTaskArtifact(taskConversation, 'draft', '创作稿正文').chars, 5);
 const draftSlice = readTaskArtifactSlice(taskConversation, 'draft', 1, 2);
 assert.equal(draftSlice.content, '作稿');

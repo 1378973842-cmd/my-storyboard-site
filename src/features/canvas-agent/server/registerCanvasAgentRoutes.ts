@@ -57,6 +57,7 @@ import {
   buildChangelogRuleText,
   buildClosingPrompt,
   buildCompactSummaryReminder,
+  buildPreviousTurnRecovery,
   buildStaticSystemPrefix,
 } from './turnContextBuilder.js';
 import { buildCleanAnchorPrompts, formatDirectorOverviewMarkdown } from './legacyStageCompat.js';
@@ -269,6 +270,43 @@ export function persistedGenerators(createdIds: readonly string[], nodes: readon
     if (!id || params.type !== 'generator' || !created.has(id)) return [];
     return [{ id, params: params as Record<string, unknown>, alias: aliasById.get(id) || '' }];
   });
+}
+
+// 与唤醒判定一致：Agent 对话结束不等于媒体已核验。jobId 与媒体 taskId 分开记录。
+export function readRecoveryJobs(db: InstanceType<typeof Database>, userId: string, conversationId: string, canvasId: string, jobId: string) {
+  const jobs = listAgentJobs(db, userId, { conversationId }).filter(job => job.id !== jobId && job.canvas_id === canvasId);
+  const watch = latestWatchingJob(db, userId, conversationId);
+  const reviewed = watch && db.prepare(
+    `SELECT 1 FROM canvas_agent_turns t JOIN canvas_agent_jobs j ON j.id = t.job_id
+     WHERE t.user_id = ? AND t.conversation_id = ? AND t.started_at >= ? AND t.status = 'ok'
+       AND json_extract(j.request_json, '$.reviewOf') = ? LIMIT 1`,
+  ).get(userId, conversationId, watch.watching_started_at || watch.updated_at, watch.id);
+  const approvals = hasPendingRunApproval(db, userId, conversationId)
+    ? latestRunApprovalNodeIds(db, userId, conversationId) : [];
+
+  // 仅绑定而无服务端状态的外部任务按 unknown 处理。保留全部在途任务，终态仅取每节点最新一条。
+  const media: Array<{ nodeId: string; taskId: string; status: string }> = [];
+  if (db.prepare("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('canvas_tasks','canvas_task_bindings')").pluck().get() === 2) {
+    const rows = db.prepare(`
+      WITH bindings AS (
+        SELECT task_id, updated_at, coalesce(nullif(json_extract(metadata_json, '$.genNodeId'), ''),
+          json_extract(metadata_json, '$.hostNodeId'), '') AS node_id
+        FROM canvas_task_bindings WHERE user_id = ? AND canvas_id = ? AND json_valid(metadata_json)
+      ), tasks AS (
+        SELECT task_id, node_id, status, created_at FROM canvas_tasks WHERE user_id = ? AND canvas_id = ?
+      )
+      SELECT task_id AS taskId, coalesce(nullif(b.node_id, ''), t.node_id, '') AS nodeId,
+             coalesce(t.status, 'unknown') AS status
+        FROM tasks t FULL OUTER JOIN bindings b USING(task_id)
+       ORDER BY coalesce(t.created_at, b.updated_at) DESC, taskId
+    `).all(userId, canvasId, userId, canvasId) as typeof media;
+    const seen = new Set<string>();
+    for (const row of rows) {
+      if (!seen.has(row.nodeId) || !['failed', 'succeeded'].includes(row.status)) media.push(row);
+      seen.add(row.nodeId);
+    }
+  }
+  return { jobs, watch: reviewed || watch?.id === jobId ? null : watch, media, approvals };
 }
 
 export function registerCanvasAgentRoutes(
@@ -2115,7 +2153,14 @@ export function registerCanvasAgentRoutes(
     const refsStatsNotice = refsStats?.exists
       ? `\n\n[workspace_refs_available] 当前画布已存在共享参考图索引 refs.md（${refsStats.chars} 字符 / ${refsStats.bytes} 字节）。需要核对参考图别名、{{nodeId}}、现行审美或否决雷区时，请先调用 read_task_artifact(kind="refs")。`
       : '';
-    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}\n\n${contextForPrompt}`;
+    const recovery = buildPreviousTurnRecovery({
+      task: conversation ? readTaskState(conversation.id) : null,
+      facts: gateFacts,
+      nodes: observedById,
+      compact: Boolean(compacted.digest),
+      ...(db && conversation ? readRecoveryJobs(db, req.authUser?.id || '', conversation.id, conversation.canvas_id, jobId) : {}),
+    });
+    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(model);
     const anthropicCacheControl = {
       type: 'ephemeral',
