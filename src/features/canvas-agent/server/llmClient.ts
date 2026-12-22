@@ -268,10 +268,16 @@ function responsesContent(content: unknown): Array<Record<string, unknown>> {
   return out;
 }
 
+// 仅内部临时对象可映射为 developer。同文用户消息、工具结果仍按原角色发送。
+export const CONTEXT_NOTICE = Object.freeze({
+  role: 'user',
+  content: '[Runtime Notice] 上下文即将耗尽，请优先保存关键进度、锚点和账本，不再展开非必要读图或新分支。',
+});
+
 function buildResponsesInput(messages: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
   const input: Array<Record<string, unknown>> = [];
   for (const message of messages) {
-    const role = String(message.role || 'user');
+    const role = message === CONTEXT_NOTICE ? 'developer' : String(message.role || 'user');
     if (role === 'tool') {
       const callId = String(message.tool_call_id || '');
       if (callId) input.push({
@@ -318,6 +324,7 @@ export function shouldStreamResponsesApi(): boolean {
 }
 
 type ResponsesOptions = {
+  disableTools?: boolean;
   preflight?: TurnPreflight;
   reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   maxOutputTokens?: number;
@@ -342,7 +349,7 @@ export function buildResponsesToolRequest(
         description: tool.function.description,
         parameters: tool.function.parameters,
       })),
-      tool_choice: forceAsk ? { type: 'function', name: 'ask_user' } : 'auto',
+      tool_choice: options.disableTools ? 'none' : forceAsk ? { type: 'function', name: 'ask_user' } : 'auto',
     } : {}),
     ...(effort ? { reasoning: { effort } } : {}),
     stream: sub2api || shouldStreamResponsesApi(),
@@ -463,6 +470,27 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+// 保留稳定前缀不代表授权。上游即使忽略 none，也不能暴露可执行调用。
+function textOnlyResult(data: Record<string, unknown>) {
+  if (Array.isArray(data.choices)) {
+    for (const choice of data.choices) {
+      if (choice?.message) {
+        delete choice.message.tool_calls;
+        delete choice.message.function_call;
+      }
+    }
+  }
+  return data;
+}
+
+function retryWithoutTools(body: Record<string, unknown>, status: number, raw: string) {
+  if (body.tool_choice !== 'none' || ![400, 422].includes(status)
+    || !/tool[_ -]?choice|\btools?\b|unsupported[_ ]parameter|parameters are not supported/i.test(raw)) return false;
+  delete body.tools;
+  delete body.tool_choice;
+  return true;
+}
+
 export async function callModelViaResponses(
   model: string,
   messages: Array<Record<string, unknown>>,
@@ -480,6 +508,7 @@ export async function callModelViaResponses(
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
   const fallbackModel = configuredFallbackModel();
   const hasFallback = Boolean(fallbackModel && model !== fallbackModel);
+  const allowTools = tools.length > 0 && !options.disableTools;
   const build = () => buildResponsesToolRequest(model, messages, tools, forceAsk, options);
   const body = options.preflight
     ? await options.preflight.prepare(model, messages, options.maxOutputTokens ?? modelContextProfile(model).maxOutputTokens, build)
@@ -524,7 +553,7 @@ export async function callModelViaResponses(
           continue;
         }
         if (!emittedText && [502, 503, 504].includes(response.status) && hasFallback) {
-          return callModel(fallbackModel, messages, tools.length > 0, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, options);
+          return callModel(fallbackModel, messages, allowTools, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, options);
         }
         throw lastError;
       }
@@ -534,13 +563,14 @@ export async function callModelViaResponses(
           onChunk: resetIdle,
           onTextDelta: attemptOnTextDelta,
           onThinkingDelta: attemptOnThinkingDelta,
-          onToolCallDelta,
+          onToolCallDelta: allowTools ? onToolCallDelta : undefined,
         });
         if (parsedSse.data.usage) onUsage?.(model, parsedSse.data.usage as Record<string, unknown>);
-        return parsedSse.data;
+        return allowTools ? parsedSse.data : textOnlyResult(parsedSse.data);
       }
       const raw = await response.text();
       resetIdle();
+      if (attempt < 2 && retryWithoutTools(body, response.status, raw)) continue;
       let parsed: Record<string, unknown>;
       try {
         parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -556,7 +586,7 @@ export async function callModelViaResponses(
       if (typeof message?.content === 'string' && message.content) attemptOnTextDelta(message.content);
       if (typeof message?.reasoning_content === 'string' && message.reasoning_content) attemptOnThinkingDelta(message.reasoning_content);
       if (data.usage) onUsage?.(model, data.usage as Record<string, unknown>);
-      return data;
+      return allowTools ? data : textOnlyResult(data);
     } catch (error) {
       lastError = error;
       if (signal.aborted || (error instanceof Error && error.message === '请求已中止')) {
@@ -574,7 +604,7 @@ export async function callModelViaResponses(
           throw new Error('模型请求超时（已接收部分输出，已停止重试以避免正文重复）。');
         }
         if (hasFallback) {
-          return callModel(fallbackModel, messages, tools.length > 0, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, options);
+          return callModel(fallbackModel, messages, allowTools, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, options);
         }
         if (attempt < 2) {
           await abortableSleep(attempt === 0 ? 800 : 1800, signal);
@@ -607,7 +637,7 @@ export async function callModelViaResponses(
         continue;
       }
       if (failover !== 'none') {
-        return callModel(fallbackModel, messages, tools.length > 0, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, options);
+        return callModel(fallbackModel, messages, allowTools, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, options);
       }
       throw new Error(`${label} responses 请求失败：${formatFetchErrorDetail(error)}`);
     } finally {
@@ -670,14 +700,15 @@ export async function callModel(
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
   const routedModel = normalizeTextLlmModel(model);
-  if (apiBase !== 'fixture://text-llm' && shouldUseResponsesApiForTools(model, tools)) {
+  const historyHasToolMessages = messages.some(m => m.role === 'tool' || (Array.isArray(m.tool_calls) && m.tool_calls.length > 0));
+  if (apiBase !== 'fixture://text-llm' && shouldUseResponsesApiForTools(model, tools || historyHasToolMessages)) {
     return callModelViaResponses(
       model,
       messages,
-      tools ? allowedTools : [],
+      allowedTools,
       forceAsk,
       signal,
-      { ...responsesOptions, maxOutputTokens: output },
+      { ...responsesOptions, disableTools: !tools, maxOutputTokens: output },
       stage,
       onUsage,
       onTextDelta,
@@ -698,15 +729,7 @@ export async function callModel(
       return { ...message, content: text };
     });
   const fallbackModel = configuredFallbackModel();
-  const historyHasToolMessages = messages.some((message) => {
-    const record = message as Record<string, unknown>;
-    return String(record.role || '') === 'tool'
-      || (Array.isArray(record.tool_calls) && record.tool_calls.length > 0);
-  });
-  const keepAnthropicToolsForNone = !tools
-    && isAnthropic
-    && allowedTools.length > 0
-    && historyHasToolMessages;
+  const keepToolsForNone = allowedTools.length > 0 && (isMoonshot || (isAnthropic && historyHasToolMessages));
   const outboundTools = isMoonshot
     ? allowedTools.map((tool) => ({
       ...tool,
@@ -735,7 +758,7 @@ export async function callModel(
           ? { type: 'function', function: { name: 'ask_user' } }
           : 'auto',
       }
-      : keepAnthropicToolsForNone
+      : keepToolsForNone
         ? {
           tools: outboundTools,
           tool_choice: 'none',
@@ -802,7 +825,7 @@ export async function callModel(
     resetIdle();
     try {
       response = await postTextLlm(routedModel, apiBase, apiKey, body, { signal: attemptCtrl.signal });
-      const parsedResponse = await readLlmResponseBody(response, resetIdle, attemptOnTextDelta, attemptOnThinkingDelta, onToolCallDelta);
+      const parsedResponse = await readLlmResponseBody(response, resetIdle, attemptOnTextDelta, attemptOnThinkingDelta, tools ? onToolCallDelta : undefined);
       raw = parsedResponse.raw;
       data = parsedResponse.data;
     } catch (error) {
@@ -876,6 +899,7 @@ export async function callModel(
       clearTimeout(totalTimer);
       signal.removeEventListener('abort', onAbort);
     }
+    if (isMoonshot && !emittedText && attempt < 2 && retryWithoutTools(body, response.status, raw)) continue;
     const attemptFinish = String((Array.isArray(data.choices) ? (data.choices[0] as { finish_reason?: unknown })?.finish_reason : '') || '');
     const refusalText = `${raw}\n${String((data.error as { message?: unknown } | undefined)?.message || '')}`;
     const refused = attemptFinish === 'refusal'
@@ -895,7 +919,7 @@ export async function callModel(
       }
       throw new Error('模型拒绝生成，请调整描述后重试。');
     }
-    if (!emittedText && (malformed || transient) && attempt < 2) {
+    if (!emittedText && ((malformed && (tools || !isMoonshot)) || transient) && attempt < 2) {
       if (malformed) {
         delete (body as Record<string, unknown>).tools;
         delete (body as Record<string, unknown>).tool_choice;
@@ -949,5 +973,5 @@ export async function callModel(
     const rawDetail = raw.slice(0, 200).trim();
     throw new Error(String(error?.message || `上游接口错误 (${response.status})${rawDetail ? `：${rawDetail}` : ''}`));
   }
-  return data;
+  return tools ? data : textOnlyResult(data);
 }

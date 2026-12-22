@@ -119,7 +119,13 @@ export class TurnPreflight {
         batch.message.content = userContentWithImages(batch.text + notice, chosen.map(c => c.data));
       }
       const body = build();
-      const bytes = Buffer.byteLength(JSON.stringify(wire(body)));
+      let bytes = Buffer.byteLength(JSON.stringify(wire(body)));
+      // 收口保留工具定义仅为复用缓存，不能因此挤掉视觉证据或突破网关上限。
+      if (body.tool_choice === 'none' && bytes > profile.maxBytes && !isAnthropicTextModel(model)) {
+        delete body.tools;
+        delete body.tool_choice;
+        bytes = Buffer.byteLength(JSON.stringify(wire(body)));
+      }
       // 以最长边对应的正方形保守预留视觉 patch 和消息开销。
       const pixels = chosen.reduce((sum, item) => sum + Math.ceil(item.edge / 24) ** 2 + 128, 0);
       const tokens = input + pixels + (batch ? estimateText(batch.message) : 0)

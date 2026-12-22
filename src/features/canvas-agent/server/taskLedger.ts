@@ -75,6 +75,7 @@ export type WriteArtifactResult =
       conflict?: false;
       state: TaskState | null;
       chars: number;
+      lines: number;
       bytes: number;
       bloatWarning?: string;
       version: number;
@@ -466,6 +467,7 @@ export function writeTaskArtifact(
     ok: true,
     state,
     chars: clipped.length,
+    lines: lineStarts(clipped).length,
     bytes,
     ...(bloatWarning ? { bloatWarning } : {}),
     version: nextVersion,
@@ -572,6 +574,15 @@ export function listTaskArtifacts(conversationId: string, canvasId?: string): Ta
   return files.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+function lineStarts(text: string): number[] {
+  const starts = text ? [0] : [];
+  for (const match of text.matchAll(/\r\n?|\n/g)) {
+    const next = match.index + match[0].length;
+    if (next < text.length) starts.push(next);
+  }
+  return starts;
+}
+
 export type TaskArtifactSlice = {
   kind: TaskArtifactKind;
   offset: number;
@@ -579,6 +590,8 @@ export type TaskArtifactSlice = {
   limit: number;
   total: number;
   totalChars: number;
+  totalLines: number;
+  nextRead?: { kind: TaskArtifactKind; offset: number };
   bytes: number;
   bloatWarning?: string;
   content: string;
@@ -596,6 +609,7 @@ export function readTaskArtifactSlice(
   offsetInput: unknown = 0,
   limitInput: unknown = 6000,
   canvasId?: string,
+  range: { startLine?: unknown; endLine?: unknown } = {},
 ): TaskArtifactSlice {
   const kind = String(kindInput || '').trim() as TaskArtifactKind;
   const relName = ARTIFACT_FILES[kind];
@@ -614,7 +628,7 @@ export function readTaskArtifactSlice(
   }
   const verEntry = getFileVersionEntry(loc.dir, relName);
   const raw = readFileSync(loc.file, 'utf8');
-  const offset = Number(offsetInput ?? 0);
+  let offset = Number(offsetInput ?? 0);
   if (!Number.isInteger(offset) || offset < 0) {
     throw new Error(`read_task_artifact 的 offset 必须是 >=0 的整数（收到 ${String(offsetInput)}）。从 0 开始按字符计。`);
   }
@@ -622,7 +636,21 @@ export function readTaskArtifactSlice(
   if (!Number.isInteger(length) || length < 1 || length > 20_000) {
     throw new Error(`read_task_artifact 的 length 必须是 1..20000 的整数（limit 同义，收到 ${String(limitInput)}）。不传时默认 6000。`);
   }
-  const content = raw.slice(offset, offset + length);
+  const starts = lineStarts(raw);
+  let end = raw.length;
+  if (range.startLine !== undefined || range.endLine !== undefined) {
+    const from = range.startLine ?? 1;
+    const to = range.endLine ?? Math.max(1, starts.length);
+    if (offset !== 0 || typeof from !== 'number' || typeof to !== 'number'
+      || !Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 1 || to < from || from > Math.max(1, starts.length)) {
+      throw new Error('read_task_artifact 的 startLine/endLine 从 1 起且含首尾，不能倒序、越过末行开始或与非零 offset 混用。');
+    }
+    offset = starts[from - 1] ?? 0;
+    end = starts[to] ?? raw.length;
+  }
+  // 保留原换行符，续读按实际返回的字符数推进。为 JSON 转义和元信息预留空间。
+  let content = raw.slice(offset, Math.min(end, offset + length));
+  while (JSON.stringify(content).length > 22_000) content = content.slice(0, Math.floor(content.length / 2));
   const nextOffset = offset + content.length;
   const bytes = Buffer.byteLength(raw, 'utf8');
   const bloatWarning = artifactBloatWarning(relName, bytes);
@@ -633,6 +661,8 @@ export function readTaskArtifactSlice(
     limit: length,
     total: raw.length,
     totalChars: raw.length,
+    totalLines: starts.length,
+    ...(nextOffset < raw.length ? { nextRead: { kind, offset: nextOffset } } : {}),
     bytes,
     ...(bloatWarning ? { bloatWarning } : {}),
     content,

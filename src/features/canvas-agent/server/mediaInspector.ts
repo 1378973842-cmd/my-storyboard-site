@@ -46,7 +46,24 @@ const idOf = (value: unknown) => String(value || '').replace(/^(?:three-view|ref
 /** 工具结果只返回可读短地址；inline base64 留在 visionInputs，不进入模型纯文本。 */
 export function sanitizeToolUrl(url: unknown): string {
   const text = String(url || '');
-  return /^data:/i.test(text) ? '[inline-image]' : text;
+  return /^data:/i.test(text.trimStart()) ? '[inline-image]' : text.length > 2048 ? '[long-url]' : text;
+}
+
+function nodeText(value: unknown, limit: number) {
+  if (typeof value !== 'string') return typeof value === 'object' ? undefined : value;
+  const text = value.replace(/data:[^,\s]+;base64,[a-z0-9+/=]+/gi, '[inline-image]');
+  return text.length > limit ? text.slice(0, limit) + '…' : text;
+}
+
+// 只在完整记录之间分页，计入引号、换行等 JSON 转义开销。
+function fitRows<T>(rows: T[], budget: number) {
+  let count = 0;
+  for (const row of rows) {
+    budget -= JSON.stringify(row).length + 1;
+    if (budget < 0) break;
+    count++;
+  }
+  return rows.slice(0, count);
 }
 
 /** 剥离可能夹带的堆栈行与服务端绝对路径，避免向模型暴露服务器目录结构。 */
@@ -683,6 +700,7 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
           query: { type: 'string' },
           nodeType: { type: 'string' },
           lifecycle: { type: 'string' },
+          offset: { type: 'integer', description: '用上页 nextOffset 续查。' },
           includeDeprecated: { type: 'boolean' },
         },
       },
@@ -797,14 +815,19 @@ export async function executeInspectionTool(
     ? args.nodeIds.map((item) => idOf(item)).filter(Boolean).slice(0, 6)
     : selectedKey ? [selectedKey] : [];
   const selected = nodeIds.length ? canvasNodes.filter((n) => nodeIds.includes(String(n.id || ''))) : canvasNodes;
-  const summary = selected.map((n) => {
+  const details = call.function.name === 'get_node_details';
+  const summary = (includePrompt = true) => selected.slice(0, 100).map((n) => {
     const summaryUrl = n.type === 'video'
       ? videoNodeUrl(n)
       : (String(n.url || '') || resolveNodeImageForVision(n));
     return {
-      id: n.id, type: n.type, title: n.title, model: n.model, duration: n.duration,
-      ratio: n.ratio, resolution: n.resolution, prompt: n.prompt, runStatus: n.runStatus,
-      agentLastError: n.agentLastError, url: sanitizeToolUrl(summaryUrl), agentParamClamped: n.agentParamClamped,
+      id: n.id, type: n.type, title: nodeText(n.title, 160), model: nodeText(n.model, 120), duration: n.duration,
+      ratio: n.ratio, resolution: n.resolution, runStatus: n.runStatus,
+      ...(includePrompt ? { prompt: nodeText(n.prompt, details ? 6000 : 240) } : {}),
+      agentLastError: nodeText(n.agentLastError, 400), url: sanitizeToolUrl(summaryUrl),
+      agentParamClamped: Array.isArray(n.agentParamClamped) ? n.agentParamClamped.slice(0, 8).map(item => ({
+        key: nodeText(item?.key, 64), from: nodeText(item?.from, 80), to: nodeText(item?.to, 80), reason: nodeText(item?.reason, 120),
+      })) : undefined,
       ...(n.locked === true ? { locked: true } : {}),
     };
   });
@@ -878,7 +901,7 @@ export async function executeInspectionTool(
         });
       }
     }
-    return JSON.stringify({ nodes: summary, images: imageMeta, ...(crop ? { crop } : {}) });
+    return JSON.stringify({ nodes: summary(), images: imageMeta, ...(crop ? { crop } : {}) });
   }
   if (call.function.name === 'frame_grid' || call.function.name === 'view_video') {
     const rawAtSec = args.atSec ?? args.at_sec;
@@ -896,7 +919,7 @@ export async function executeInspectionTool(
       mode: call.function.name === 'frame_grid' ? 'grid' : undefined,
     });
     for (const f of videoResult.frames) if (!visionInputs.includes(f)) visionInputs.push(f);
-    return JSON.stringify({ nodes: summary, ...videoResult });
+    return JSON.stringify({ nodes: summary(), ...videoResult });
   }
   if (call.function.name === 'search_canvas_nodes') {
     const query = String(args.query || '').toLowerCase();
@@ -913,19 +936,23 @@ export async function executeInspectionTool(
       return { n, deprecated, mediaUrl, state };
     }).filter(({ n, deprecated, state }) => {
       if (deprecated && !includeDeprecated) return false;
-      const blob = `${String(n.id || '')} ${String(n.title || '')} ${String(n.prompt || '')}`.toLowerCase();
-      return (!query || blob.includes(query)) && (!nodeType || String(n.type || '') === nodeType) && (!lifecycle || state === lifecycle);
+      return (!query || `${n.id || ''} ${n.title || ''} ${n.prompt || ''}`.toLowerCase().includes(query))
+        && (!nodeType || String(n.type || '') === nodeType) && (!lifecycle || state === lifecycle);
     }).sort((a, b) => Number(a.deprecated) - Number(b.deprecated))
       .map(({ n, deprecated, mediaUrl, state }) => ({
         id: n.id,
         type: n.type,
-        title: n.title,
+        title: nodeText(n.title, 160),
         lifecycle: state,
         deprecated,
         supersededBy: String(n.supersededBy || ''),
         url: sanitizeToolUrl(mediaUrl),
       }));
-    return JSON.stringify({ results });
+    const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
+    const page = fitRows(results.slice(offset), 23_000);
+    const nextOffset = offset + page.length;
+    return JSON.stringify({ results: page, total: results.length, truncated: nextOffset < results.length,
+      ...(nextOffset < results.length ? { nextOffset } : {}) });
   }
   if (call.function.name === 'recall_memory') {
     const scope = args.scope === 'project' || args.scope === 'user' ? args.scope : 'all';
@@ -976,20 +1003,21 @@ export async function executeInspectionTool(
     const limitRequested = args.limit !== undefined;
     const requestedOffset = Math.max(0, Math.floor(Number(args.offset) || 0));
     const requestedLimit = Math.max(1, Math.min(20_000, Math.floor(Number(args.limit) || 6_000)));
-    const first = summary[0];
-    const text = first ? String(first.prompt || (first as Record<string, unknown>).text || '') : '';
-    if (offsetRequested || limitRequested || text.length > requestedLimit) {
+    const text = String(nodeText(selected[0]?.prompt ?? selected[0]?.text, Infinity) ?? '');
+    if (offsetRequested || limitRequested || text.length > requestedLimit || JSON.stringify(text).length > 20_000) {
       const totalChars = text.length;
       const offset = Math.min(requestedOffset, totalChars);
-      const prompt = text.slice(offset, offset + requestedLimit);
+      let prompt = text.slice(offset, offset + requestedLimit);
+      while (JSON.stringify(prompt).length > 20_000) prompt = prompt.slice(0, Math.floor(prompt.length / 2));
       const nextOffset = Math.min(totalChars, offset + prompt.length);
-      const pagedNodes = summary.map((node, index) => (
-        index === 0
-          ? { ...node, prompt, text: prompt }
-          : { ...node, prompt: '', text: '' }
-      ));
+      const pagedNodes: NodeLike[] = fitRows(summary(false), 23_000 - JSON.stringify(prompt).length);
+      if (!pagedNodes.length && selected.length) {
+        pagedNodes.push({ id: selected[0].id, ...(selected[0].locked === true ? { locked: true } : {}) });
+      }
       return JSON.stringify({
         nodes: pagedNodes,
+        promptNodeId: selected[0]?.id,
+        truncated: nextOffset < totalChars || pagedNodes.length < selected.length,
         prompt,
         totalChars,
         offset,
@@ -999,7 +1027,9 @@ export async function executeInspectionTool(
         visionImagesAttached,
       });
     }
-    return JSON.stringify({ nodes: summary, visionImagesAttached });
+    const nodes = fitRows(summary(), 23_000);
+    return JSON.stringify({ nodes, visionImagesAttached, ...(nodes.length < selected.length
+      ? { truncated: true, totalNodes: selected.length, hint: '请按单个 nodeId 查询余下节点。' } : {}) });
   }
-  return JSON.stringify({ nodes: summary });
+  return JSON.stringify({ nodes: summary() });
 }

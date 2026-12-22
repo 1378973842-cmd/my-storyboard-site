@@ -5,6 +5,7 @@ import {
   REACT_CONTINUABLE_TOOL_NAMES,
 } from '../core/reactLoopTools.js';
 import { isConcurrencySafeLiveTool } from './liveToolExecutor.js';
+import { CONTEXT_NOTICE } from './llmClient.js';
 import { PreflightLimit, type VisionInput } from './visionPreflight.js';
 import { sanitizeErrorForModel } from './mediaInspector.js';
 import type { AgentToolMedia } from '../types.js';
@@ -238,9 +239,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     const warn = !warned && (deps.contextRemaining?.() ?? 1) <= 0.25;
     if (warn) warned = true;
     try {
-      first = await deps.callTurnModel(warn ? [...deps.messages, {
-        role: 'system', content: '上下文即将耗尽，请优先保存关键进度、锚点和账本，不再展开非必要读图或新分支。',
-      }] : deps.messages, true, deps.signal);
+      first = await deps.callTurnModel(warn ? [...deps.messages, CONTEXT_NOTICE] : deps.messages, true, deps.signal);
       deps.captureThinking(first);
       return true;
     } catch (error) {

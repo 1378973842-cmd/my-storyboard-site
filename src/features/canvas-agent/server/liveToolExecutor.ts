@@ -320,7 +320,8 @@ async function readTaskArtifactHandler(ctx: LiveToolContext, args: Record<string
   return {
     content: JSON.stringify({
       status: 'ok',
-      ...readTaskArtifactSlice(ctx.conversationId, String(args.kind || ''), args.offset, args.limit ?? args.length, ctx.canvasId),
+      ...readTaskArtifactSlice(ctx.conversationId, String(args.kind || ''), args.offset, args.limit ?? args.length, ctx.canvasId,
+        { startLine: args.startLine, endLine: args.endLine }),
     }),
   };
 }
@@ -429,7 +430,7 @@ async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<strin
       ...(expectedVersion !== undefined && Number.isFinite(expectedVersion) ? { expectedVersion } : {}),
     },
   );
-  if (written.conflict) {
+  if (written.ok === false) {
     return {
       content: JSON.stringify({
         ok: false,
@@ -451,6 +452,7 @@ async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<strin
       kind,
       path: `${kind}.md`,
       chars: written.chars,
+      lines: written.lines,
       bytes: written.bytes,
       ...(bloatWarning ? { bloatWarning } : {}),
       version: written.version,
@@ -1094,15 +1096,22 @@ export function isConcurrencySafeLiveTool(name: string): boolean {
 }
 
 const TOOL_TEXT_LIMIT = 24_000;
-const TOOL_TRUNCATED = '...[truncated]';
 const INLINE_IMAGE_RE = /data:image\/[^;,\s]+;base64,[A-Za-z0-9+/=\s]+/gi;
 
 function sanitizeToolContent(content: string): string {
-  let text = String(content || '').replace(INLINE_IMAGE_RE, '[inline-image]');
-  if (text.length > TOOL_TEXT_LIMIT) {
-    text = `${text.slice(0, TOOL_TEXT_LIMIT - TOOL_TRUNCATED.length)}${TOOL_TRUNCATED}`;
-  }
-  return text;
+  const text = content.replace(INLINE_IMAGE_RE, '[inline-image]');
+  if (text.length <= TOOL_TEXT_LIMIT) return text;
+  // 账本、节点详情等已在源头分页。其他工具的兜底只收短字段，绝不剪断 JSON。
+  const value = JSON.parse(text);
+  const compact = JSON.stringify({ ...value, truncated: true }, (_key, item) => {
+    if (typeof item === 'string' && item.length > 1000) return item.slice(0, 1000) + '…';
+    return Array.isArray(item) ? item.slice(0, 20) : item;
+  });
+  if (compact.length <= TOOL_TEXT_LIMIT) return compact;
+  return JSON.stringify({
+    ok: value.ok, status: value.status, conflict: value.conflict, truncated: true,
+    error: value.error && String(value.error).slice(0, 500), hint: '结果过大，请缩小查询范围。',
+  });
 }
 
 function normalizeLiveCall(call: LiveToolCall, ctx: LiveToolContext) {

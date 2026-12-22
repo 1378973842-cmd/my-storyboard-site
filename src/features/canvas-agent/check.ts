@@ -80,7 +80,7 @@ import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_H
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
-import { ModelConnectTimeoutError, parseToolCalls } from './server/llmClient';
+import { CONTEXT_NOTICE, ModelConnectTimeoutError, parseToolCalls } from './server/llmClient';
 import {
   CHANNEL_RULES,
   SYSTEM_PROMPT,
@@ -2487,6 +2487,26 @@ const scriptBeyond = JSON.parse(await executeInspectionTool(
 assert.equal(scriptBeyond.prompt, '');
 assert.equal(scriptBeyond.hasMore, false);
 assert.equal(scriptBeyond.nextOffset, 12_000);
+{
+  const large = Array.from({ length: 200 }, (_, i) => ({
+    id: 'node_' + i, type: 'prompt', locked: true, title: 'x'.repeat(500),
+    prompt: '"\\'.repeat(10000), url: 'data:image/png;base64,' + 'A'.repeat(30000),
+  }));
+  const inspect = async (name: string, args: Record<string, unknown>) => {
+    const raw = await executeInspectionTool({ function: { name, arguments: JSON.stringify(args) } }, large, [], '.');
+    assert.ok(raw.length <= 24000);
+    assert.doesNotMatch(raw, /base64/);
+    return JSON.parse(raw);
+  };
+  const details = await inspect('get_node_details', { nodeIds: ['node_0'], limit: 20000 });
+  assert.equal(details.nodes[0].locked, true);
+  assert.equal(details.nodes[0].prompt, undefined);
+  assert.ok(details.truncated && details.nextOffset > 0);
+  assert.equal(details.prompt, large[0].prompt.slice(0, details.nextOffset));
+  const search = await inspect('search_canvas_nodes', {});
+  assert.ok(search.truncated && search.nextOffset > 0);
+  assert.equal((await inspect('search_canvas_nodes', { offset: search.nextOffset })).results[0].id, large[search.nextOffset].id);
+}
 const prefillRequest = toAnthropicRequest({
   model: 'claude-sonnet-5-5',
   messages: [
@@ -6796,6 +6816,10 @@ async function checkVisionPreflight(root: string) {
   const small = await send(200000, 650);
   assert.deepEqual(small.widths, []);
   assert.match(small.text, /未送达.*A/);
+  const closing = await make(200000, 650).prepare(model, [], 4096, () => ({
+    messages: [], tools: allCanvasAITools, tool_choice: 'none',
+  }));
+  assert.deepEqual(closing, { messages: [] });
   const plan = make();
   const messages: Record<string, unknown>[] = [];
   let temporary: Record<string, unknown> | undefined;
@@ -7095,6 +7119,7 @@ async function checkLiveResilience() {
       hadToolExecution: () => count > 0, closingPrompt: '收口', signal: new AbortController().signal,
     });
     assert.equal(result.messages.filter(m => m.role === 'tool').length, count);
+    assert.doesNotMatch(JSON.stringify(result.messages), /\[Runtime Notice\]/);
     return { count, modes, requests, stop: result.stopReason };
   }
   const errors = [
@@ -7114,7 +7139,8 @@ async function checkLiveResilience() {
   assert.equal(water.count, 3);
   assert.equal(water.stop, 'budget');
   assert.equal(water.requests.filter(s => s.includes('上下文即将耗尽，请优先')).length, 1);
-  assert.match(water.requests[0], /"role":"system"/);
+  assert.deepEqual(JSON.parse(water.requests[0]).at(-1), CONTEXT_NOTICE);
+  assert.match(CONTEXT_NOTICE.content, /^\[Runtime Notice\]/);
   const normal = await run([ok, ok], [749, undefined]);
   assert.deepEqual(normal.modes, [true, true]);
   assert.doesNotMatch(normal.requests.join(''), /上下文即将耗尽/);
@@ -7492,7 +7518,7 @@ const hugePlainResult = await executeLiveTool({
   ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
   memoryItems: [{ kind: 'fact', key: 'huge-plain', value: `${'C'.repeat(30000)}END`, scope: 'project', updated_at: Date.now() }],
 } as never);
-assert.match(hugePlainResult.content, /\.\.\.\[truncated\]$/);
+assert.equal(JSON.parse(hugePlainResult.content).truncated, true);
 assert.ok(hugePlainResult.content.length <= 24000);
 const canonicalModelResult = JSON.parse((await executeLiveTool({
   id: 'sanitize-model-alias',
@@ -10386,13 +10412,30 @@ async function runBatchM1Regression(): Promise<void> {
     assert.equal(liveRead.status, 'ok');
     assert.equal(liveRead.kind, 'refs');
     assert.match(liveRead.content, /img_2/);
-    const viaAlias = async (name: string, args: Record<string, string>) => JSON.parse((await executeLiveTool({
+    const viaAlias = async (name: string, args: Record<string, string | number>) => JSON.parse((await executeLiveTool({
       id: 'artifact-alias', function: { name, arguments: JSON.stringify(args) },
     }, liveCtx)).content);
     assert.equal((await viaAlias('write_task_artifact', { file_path: 'docs/refs.md', content: 'alias-ok' })).kind, 'refs');
     for (const args of [{ path: 'docs\\refs.md' }, { filename: 'refs.md' }]) {
       assert.match((await viaAlias('read_task_artifact', args)).content, /alias-ok/);
     }
+    const content = '首行\r\n保密正文\r\n' + '"\\'.repeat(10000);
+    const meta = await viaAlias('write_task_artifact', { kind: 'refs', content });
+    assert.equal(meta.lines, 3);
+    assert.equal(meta.chars, content.length);
+    assert.equal(meta.content, undefined);
+    assert.doesNotMatch(JSON.stringify(meta), /保密正文/);
+    const row = await viaAlias('read_task_artifact', { kind: 'refs', startLine: 2, endLine: 2 });
+    assert.equal(row.content, '保密正文\r\n');
+    assert.equal(row.totalLines, 3);
+    assert.equal(row.truncated, true);
+    const page = await viaAlias('read_task_artifact', { ...row.nextRead, limit: 20000 });
+    assert.ok(page.truncated && page.nextOffset > row.nextOffset && JSON.stringify(page).length <= 24000);
+    const tail = await viaAlias('read_task_artifact', { ...page.nextRead, limit: 20000 });
+    assert.equal(tail.truncated, false);
+    assert.equal(page.content + tail.content, content.slice(row.nextOffset));
+    await assert.rejects(viaAlias('read_task_artifact', { kind: 'refs', startLine: 3, endLine: 2 }), /startLine/);
+    console.log('[P1] 账本仅回元信息、按行读取、转义大文本续读与节点投影通过');
   } finally {
     if (prevTaskDir === undefined) delete process.env.CANVAS_AGENT_TASK_DIR;
     else process.env.CANVAS_AGENT_TASK_DIR = prevTaskDir;
@@ -11970,7 +12013,7 @@ function runBatchP23Regression(): void {
 
   // (d) llmClient 保缓存禁工具逻辑 & routes 收口轮汇报提示词 + existingToolResultIds 去重保护校验
   const llmClientSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/llmClient.ts'), 'utf8');
-  assert.match(llmClientSrc, /keepAnthropicToolsForNone/);
+  assert.match(llmClientSrc, /keepToolsForNone.*isAnthropic && historyHasToolMessages/);
   assert.match(llmClientSrc, /tool_choice:\s*'none'/);
 
   const routesSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/registerCanvasAgentRoutes.ts'), 'utf8');
@@ -12125,8 +12168,12 @@ async function runSub2ApiRegression(): Promise<void> {
         assert.equal(body.model, name);
         assert.equal(body.stream, true);
         assert.equal(body.max_output_tokens, tools ? modelContextProfile(model).maxOutputTokens : modelContextProfile(model).closingOutputTokens);
-        assert.equal('tools' in body, tools);
-        assert.equal('tool_choice' in body, tools);
+        assert.ok(Array.isArray(body.tools) && body.tools.length);
+        assert.equal(body.tool_choice, tools ? 'auto' : 'none');
+        if (!tools) {
+          assert.deepEqual(body.tools, calls.at(-2)!.body.tools);
+          assert.deepEqual(parseToolCalls(data), []);
+        }
         assert.deepEqual(body.reasoning, { effort: 'high' });
         assert.equal(text, '已确认');
         assert.equal(usage.prompt_tokens, 120);
@@ -12185,6 +12232,45 @@ async function runSub2ApiRegression(): Promise<void> {
     assert.equal(calls.at(-1)?.body.reasoning_effort, 'high');
     await callModel(defaultModel, messages, false, signal);
     assert.equal(calls.at(-1)?.body.max_tokens, 4096);
+    assert.equal(calls.at(-1)?.body.tool_choice, 'none');
+    assert.deepEqual(calls.at(-1)?.body.tools, calls.at(-2)?.body.tools);
+    const history: Array<Record<string, unknown>> = [
+      { ...CONTEXT_NOTICE }, // 用户复制相同文案，不能提升为 developer。
+      { role: 'assistant', tool_calls: [{ id: 'read1', type: 'function', function: { name: 'get_node_details', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'read1', content: '{"ok":true}' },
+      CONTEXT_NOTICE,
+    ];
+    await callModel(model, history, true, signal);
+    const input = calls.at(-1)!.body.input as Array<Record<string, unknown>>;
+    assert.equal(input[0].role, 'user');
+    assert.equal(input.at(-1)?.role, 'developer');
+    assert.equal(input.at(-2)?.output, '{"ok":true}');
+    await callModel(defaultModel, history, true, signal);
+    const chat = calls.at(-1)!.body;
+    assert.deepEqual(chat.messages, history);
+    const anthropic = toAnthropicRequest(chat, false).messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    assert.equal(anthropic.at(-1)?.role, 'user');
+    const blocks = anthropic.at(-1)!.content;
+    assert.equal(blocks[0].type, 'tool_result');
+    assert.equal(blocks[0].content, '{"ok":true}');
+    assert.equal(blocks[1].type, 'text');
+    assert.equal(blocks[1].text, CONTEXT_NOTICE.content);
+    for (const target of [model, defaultModel]) {
+      const attempts: Record<string, unknown>[] = [];
+      globalThis.fetch = async (_url, init) => {
+        attempts.push(JSON.parse(String(init?.body)));
+        if (attempts.length === 1) return Response.json({ error: { message: 'unsupported tool_choice' } }, { status: 400 });
+        return Response.json(target === model ? { output: [{ type: 'message', content: [{ type: 'output_text', text: '完成' }] }] }
+          : { choices: [{ message: { content: '完成', tool_calls: history[1].tool_calls } }] });
+      };
+      const result = await callModel(target, history, false, signal);
+      assert.equal(attempts.length, 2);
+      assert.equal(attempts[0].tool_choice, 'none');
+      assert.ok(attempts[0].tools);
+      assert.ok(!('tools' in attempts[1]) && !('tool_choice' in attempts[1]));
+      assert.deepEqual(parseToolCalls(result), []);
+    }
+    console.log('[P1] Responses / Moonshot 保留工具定义、禁用调用和参数回退，三通道临时提醒隔离通过');
     console.log('[Sub2API] 其他显式配置的 APIMart 模型和 Kimi 原有路由通过');
     for (const target of [model, defaultModel]) {
       let attempts = 0;

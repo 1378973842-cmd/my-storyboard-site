@@ -455,6 +455,8 @@ export const coreCanvasTools: AIToolDefinition[] = [
       parameters: objectSchema(
         {
           kind: { type: 'string', enum: ['draft', 'index', 'anchors', 'storyboard', 'refs'] },
+          startLine: { type: 'integer', description: 'First line (1-based inclusive). Use instead of offset.' },
+          endLine: { type: 'integer', description: 'Last line inclusive. Character limit still applies. Use nextRead to continue.' },
           offset: { type: 'number' },
           limit: { type: 'number' },
           length: { type: 'number' },
