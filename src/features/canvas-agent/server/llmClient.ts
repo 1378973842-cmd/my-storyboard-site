@@ -483,11 +483,12 @@ function textOnlyResult(data: Record<string, unknown>) {
   return data;
 }
 
-function retryWithoutTools(body: Record<string, unknown>, status: number, raw: string) {
+function retryWithoutTools(body: Record<string, unknown>, status: number, raw: string, channel: string) {
   if (body.tool_choice !== 'none' || ![400, 422].includes(status)
     || !/tool[_ -]?choice|\btools?\b|unsupported[_ ]parameter|parameters are not supported/i.test(raw)) return false;
   delete body.tools;
   delete body.tool_choice;
+  console.warn('[canvas-agent] retryWithoutTools', JSON.stringify({ channel, status }));
   return true;
 }
 
@@ -541,6 +542,12 @@ export async function callModelViaResponses(
     const totalTimer = setTimeout(() => { timedOut = true; timeoutKind = 'total'; attemptCtrl.abort(); }, 240_000);
     resetIdle();
     try {
+      let imageCount = 0;
+      for (const item of Array.isArray(body.input) ? body.input : []) {
+        if (!Array.isArray(item.content)) continue;
+        for (const part of item.content) if (part.type === 'input_image') imageCount++;
+      }
+      console.log('[canvas-agent] responses request', JSON.stringify({ channel: label, attempt: attempt + 1, imageCount }));
       const response = await postApimartResponses(apiBase, apiKey, body, {
         signal: attemptCtrl.signal,
         ...(streamEnabled ? { headers: { Accept: 'text/event-stream, application/json' } } : {}),
@@ -570,7 +577,7 @@ export async function callModelViaResponses(
       }
       const raw = await response.text();
       resetIdle();
-      if (attempt < 2 && retryWithoutTools(body, response.status, raw)) continue;
+      if (attempt < 2 && retryWithoutTools(body, response.status, raw, label + '/responses')) continue;
       let parsed: Record<string, unknown>;
       try {
         parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -899,7 +906,7 @@ export async function callModel(
       clearTimeout(totalTimer);
       signal.removeEventListener('abort', onAbort);
     }
-    if (isMoonshot && !emittedText && attempt < 2 && retryWithoutTools(body, response.status, raw)) continue;
+    if (isMoonshot && !emittedText && attempt < 2 && retryWithoutTools(body, response.status, raw, 'Moonshot/chat')) continue;
     const attemptFinish = String((Array.isArray(data.choices) ? (data.choices[0] as { finish_reason?: unknown })?.finish_reason : '') || '');
     const refusalText = `${raw}\n${String((data.error as { message?: unknown } | undefined)?.message || '')}`;
     const refused = attemptFinish === 'refusal'

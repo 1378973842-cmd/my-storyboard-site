@@ -30,6 +30,11 @@ export function modelContextProfile(id: string): ModelContextProfile {
     maxBytes: positive(process.env.CANVAS_AGENT_MAX_REQUEST_BYTES, 16 * 1024 * 1024) };
 }
 
+export function availableInputBudget(profile: ModelContextProfile, output = profile.maxOutputTokens) {
+  const limit = Math.min(profile.workingLimit, profile.hardLimit);
+  return limit - output - Math.min(4096, Math.ceil(limit * 0.03));
+}
+
 export class PreflightLimit extends Error {}
 
 export function realInputTokens(model: string, usage: Record<string, unknown>) {
@@ -91,22 +96,23 @@ export class TurnPreflight {
     const anchored = previous?.model === model && this.lastInput > 0;
     const retained = new Set(anchored ? previous.messages : []);
     const removed = anchored && previous.temporary && !messages.includes(previous.temporary);
-    const limit = Math.min(profile.workingLimit, profile.hardLimit);
-    const available = limit - output - Math.min(4096, Math.ceil(limit * 0.03));
+    const available = availableInputBudget(profile, output);
     const added = messages.filter(m => !retained.has(m) && m !== batch?.message);
     // 只回收明确摘除的临时图片，保留前缀的缓存命中量始终计入窗口。
     const baseline = anchored ? Math.max(0, this.lastInput - (removed ? previous.imageTokens : 0)) : 0;
     const input = baseline + added.reduce((sum, msg) => sum + estimateText(msg), 0);
     const candidates = batch?.images || [];
     const deferred: string[] = [];
+    const stages = new Set<string>();
+    const reasons = new Set<string>();
     const chosen: Array<{ image: VisionInput; data: string; edge: number }> = [];
     const priority = [...candidates].sort((a, b) => Number(!!b.high) - Number(!!a.high));
     for (const image of priority) {
-      if (chosen.length >= VISION_IMAGE_CAP) { deferred.push(image.label); continue; }
+      if (chosen.length >= VISION_IMAGE_CAP) { reasons.add('image_cap'); deferred.push(image.label); continue; }
       const edge = image.high ? 1536 : 1024;
       const [data] = await compressedVisionUrls(this.root, [image.url], edge);
       if (data) chosen.push({ image, data, edge });
-      else deferred.push(image.label + '（读取失败）');
+      else { reasons.add('read_failed'); deferred.push(image.label + '（读取失败）'); }
     }
     chosen.sort((a, b) => candidates.indexOf(a.image) - candidates.indexOf(b.image));
     const lowerFirst = [...chosen].reverse().sort((a, b) => Number(!!a.image.high) - Number(!!b.image.high));
@@ -122,6 +128,8 @@ export class TurnPreflight {
       let bytes = Buffer.byteLength(JSON.stringify(wire(body)));
       // 收口保留工具定义仅为复用缓存，不能因此挤掉视觉证据或突破网关上限。
       if (body.tool_choice === 'none' && bytes > profile.maxBytes && !isAnthropicTextModel(model)) {
+        stages.add('omit_tools');
+        reasons.add('bytes');
         delete body.tools;
         delete body.tool_choice;
         bytes = Buffer.byteLength(JSON.stringify(wire(body)));
@@ -130,7 +138,18 @@ export class TurnPreflight {
       const pixels = chosen.reduce((sum, item) => sum + Math.ceil(item.edge / 24) ** 2 + 128, 0);
       const tokens = input + pixels + (batch ? estimateText(batch.message) : 0)
         + (!anchored && body.tools ? estimateText(body.tools) : 0);
-      if (bytes <= profile.maxBytes && (tokens <= available || (!anchored && !chosen.length))) {
+      const fits = bytes <= profile.maxBytes && (tokens <= available || (!anchored && !chosen.length));
+      if (bytes > profile.maxBytes) reasons.add('bytes');
+      if (tokens > available && (anchored || chosen.length)) reasons.add('tokens');
+      if (fits || !chosen.length) {
+        if (deferred.length) stages.add('defer_image');
+        if (!fits) stages.add('blocked');
+        console.log('[canvas-agent] preflight', JSON.stringify({
+          requestBytes: bytes, estimatedTokens: tokens, availableInput: available, maxBytes: profile.maxBytes,
+          degradeStage: [...stages].join('+') || 'none', limitReason: [...reasons].join('+') || 'none',
+        }));
+      }
+      if (fits) {
         // 移除时的抵扣不能超过实际输入增量，避免小图按最大分辨率过度返还。
         this.pending = { model, messages: messages.slice(), temporary: batch?.temporary ? batch.message : undefined,
           imageTokens: Math.floor(pixels / 2) };
@@ -138,6 +157,7 @@ export class TurnPreflight {
       }
       const normal = lowerFirst.find(c => !c.image.high && c.edge > 512);
       if (normal) {
+        stages.add('resize_512');
         const small = await compressImageForGeminiVision(Buffer.from(normal.data.split(',')[1], 'base64'), 512);
         normal.data = 'data:image/jpeg;base64,' + small.toString('base64');
         normal.edge = 512;

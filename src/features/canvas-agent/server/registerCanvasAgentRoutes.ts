@@ -5,7 +5,7 @@ import { extractNodeImageUrl, extractVideoFramesForVision, formatAnchorLedgerMar
 import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 
 import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
-import { modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './visionPreflight.js';
+import { availableInputBudget, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './visionPreflight.js';
 import { isLiveStopTool, liveToolFailure, runLiveReactEngine } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
 import { compositeVideos, extractVideoFrame, postProductionTools } from '../../../services/ffmpegMediaTools.js';
@@ -2188,7 +2188,9 @@ export function registerCanvasAgentRoutes(
     let directWriteSummary = '';
       let persistedContextUsage: Record<string, unknown> | null = null;
       let contextRemaining: number | undefined;
-      const contextLimit = modelContextProfile(model).workingLimit;
+      // 显示下一次常规请求的可用输入窗口，收口的较小输出预留不抬高水位。
+      const profile = modelContextProfile(model);
+      const contextLimit = Math.max(0, availableInputBudget(profile));
       const recordContextUsage = (result: Record<string, unknown>) => {
         const usage = (result as {
           usage?: {
@@ -2210,11 +2212,11 @@ export function registerCanvasAgentRoutes(
         const totalInputTokens = realInputTokens(model, usage);
         preflight.recordInput(totalInputTokens);
         const usedTokens = totalInputTokens + outputTokens;
-        // 不使用 UI 舍入后的百分比，缺失/无效用量不沿用上一轮。
-        if (inputTokens > 0 && outputTokens >= 0 && Number.isFinite(usedTokens)) {
-          contextRemaining = (contextLimit - usedTokens) / contextLimit;
-        }
-        const remainingPercent = Math.max(0, Math.min(100, Math.round((1 - usedTokens / contextLimit) * 100)));
+        // 保留 ReAct 既有提醒和收口判定，仅调整展示与持久化水位。
+        if (!(inputTokens > 0 && outputTokens >= 0 && Number.isFinite(usedTokens))) return;
+        contextRemaining = (profile.workingLimit - usedTokens) / profile.workingLimit;
+        const remainingPercent = contextLimit > 0
+          ? Math.max(0, Math.min(100, Math.round((1 - usedTokens / contextLimit) * 100))) : 0;
         persistedContextUsage = { usedTokens, contextLimit, cacheReadTokens: cacheRead, remainingPercent };
         sendEvent(res, { type: 'context_usage', usedTokens, contextLimit, cacheReadTokens: cacheRead, remainingPercent });
       };
