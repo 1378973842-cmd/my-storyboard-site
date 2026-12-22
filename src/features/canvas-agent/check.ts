@@ -4,6 +4,7 @@ import { transformSync as esbuildTransformSync } from 'esbuild';
 import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { nextCanvasSaveState, canvasSaveKind } from '../../lib/infiniteCanvas/canvasSaveState';
 import { mergeCanvasThreeWay, normalizeNodeStacks } from '../../lib/infiniteCanvas/canvasConflictMerge.js';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -43,7 +44,7 @@ import { checkStoryboardAgainstDraft } from './core/planCheck';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from './core/knowledgeContext';
 import { completeTaskStep, ensureTask, listTaskArtifacts, readRefsArtifactStats, readTaskArtifact, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
 import { validateLibraryAssetId, validateLibraryAssetSource } from './core/assetImport';
-import { buildAutoWakeSuffix, evaluateAutoWake } from './core/autoWake';
+import { buildAutoWakeSuffix, evaluateAutoWake, watchManualApprovalTarget } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
 import { countAnthropicCacheBreakpoints, postAnthropicMessages, toAnthropicRequest } from '../../services/anthropicMessagesAdapter';
 import { calculateMediaCost, isIntegratedMediaModel } from './core/mediaPricing';
@@ -2406,6 +2407,22 @@ const wakeInput = {
   alreadyWoken: false,
 };
 assert.equal(evaluateAutoWake(wakeInput).action, 'wait');
+function checkManualWake() {
+  const watched = new Set<string>();
+  const signatures = new Set(['a', 'other']);
+  assert.equal(watchManualApprovalTarget(watched, signatures, [], 'a'), false);
+  assert.equal(watchManualApprovalTarget(watched, signatures, ['a', 'b'], 'other'), false);
+  assert.equal(watchManualApprovalTarget(watched, signatures, ['a', 'b'], 'a'), true);
+  assert.equal(watchManualApprovalTarget(watched, signatures, ['a', 'b'], 'a'), false);
+  assert.deepEqual([...watched], ['a']);
+  assert.deepEqual([...signatures], ['other']);
+  const manual = { ...wakeInput, watchedIds: [...watched], hasPendingApproval: true };
+  assert.equal(evaluateAutoWake(manual).action, 'wait');
+  const finished = { ...manual, nodes: [{ id: 'a', type: 'generator', runStatus: 'done' }] };
+  assert.equal(evaluateAutoWake(finished).action, 'wake');
+  assert.equal(evaluateAutoWake({ ...finished, alreadyWoken: true }).action, 'wait');
+}
+checkManualWake();
 for (const node of wakeNodes as Array<{ runStatus: string }>) node.runStatus = 'done';
 const wakeReady = evaluateAutoWake(wakeInput);
 assert.equal(wakeReady.action, 'wake');
@@ -3573,11 +3590,6 @@ function checkApprovalComposer() {
   const question = pendingAskDock([...followup, { id: 'ask', asks: [asked[0]] }], {});
   assert.equal(question.showComposer, false);
   assert.equal(question.approvalId, batch.id);
-  assert.equal(runApprovalBusy(true, 0, 'saved'), true);
-  for (const count of [2, 1]) assert.equal(runApprovalBusy(false, count, 'saved'), true);
-  assert.equal(runApprovalBusy(false, 0, 'saving'), true);
-  assert.equal(runApprovalBusy(false, 0, 'error'), true);
-  assert.equal(runApprovalBusy(false, 0, 'saved'), false);
   const targets = pending.approvals[0].node_keys!;
   const remaining = [{ id: 'a', type: 'generator', running: true }];
   assert.equal(shouldAutoExpireRunApproval(remaining, targets, 'pending', 'live'), false);
@@ -4218,14 +4230,171 @@ assert.ok(longPacked.length > fixturePacked.length);
 assert.ok(longPacked.length < 14_000);
 
 const engineSource = readFileSync('src/lib/infiniteCanvas/canvasEngine.js', 'utf8');
-assert.match(engineSource, /syncCanvasTaskUpdatedAt\(data\.canvasUpdatedAt/);
-const mutationStart = engineSource.indexOf('export function applyServerCanvasMutation');
-const mutationEnd = engineSource.indexOf('export function applyCanvasAgentActions', mutationStart);
-const mutationSource = mutationStart >= 0
-  ? engineSource.slice(mutationStart, mutationEnd > mutationStart ? mutationEnd : mutationStart + 4000)
-  : '';
-assert.match(mutationSource, /lastCanvasUpdatedAt = updatedAt/);
-assert.doesNotMatch(mutationSource, /scheduleSave\(\)/);
+async function checkCanvasSaveRecovery() {
+  assert.equal(runApprovalBusy(true, 0, 'clean'), true);
+  for (const count of [2, 1]) assert.equal(runApprovalBusy(false, count, 'clean'), true);
+  for (const state of ['dirty', 'saving', 'retrying', 'conflict', 'error', '']) {
+    assert.equal(runApprovalBusy(false, 0, state), true);
+  }
+  assert.equal(runApprovalBusy(false, 0, 'clean'), false);
+  assert.equal(engineSource.match(/observeRemoteVersion\(data\.canvasUpdatedAt/g)?.length, 4);
+  const generator = engineSlice(engineSource, 'async function runGenerator(', 'async function runGeneratorLegacy(');
+  assert.match(generator, /onSubmitted:opts\.onSubmitted/);
+  assert.match(generator, /runGeneratorBatchParallel\(gen, prompt, batchPlan\.jobRefs, opts\)/);
+  for (const path of ['runGeneratorSingle', 'runGeneratorBatchParallel', 'runVideoNode']) {
+    const body = engineSlice(engineSource, 'async function ' + path + '(', 'await saveCanvas();');
+    assert.match(body, /\.every\(.*task_id\)\) opts\.onSubmitted\?\.\(\)/);
+  }
+  const mutation = engineSlice(engineSource, 'export function applyServerCanvasMutation', 'export function applyCanvasAgentActions');
+  assert.match(mutation, /applyConfirmedServerMutation\(updatedAt/);
+  assert.doesNotMatch(mutation, /scheduleSave\(\)/);
+  // 运行实际引擎函数，只替换 DOM、网络、定时器。请求由测试显式放行，覆盖回包乱序。
+  const create = new Function('nextCanvasSaveState', 'canvasSaveKind', 'syncCanvasBridge', 'mergeCanvasThreeWay', `
+    let canvas, nodes, connections, canvasMediaEpoch = 0, lastKnownSavedNodeCount;
+    let selected = new Set(), deletedCanvasNodeIds = new Set(), saveCarriesIntentionalDelete = false;
+    let dragNode, pendingNodeDrag, resizeNode, saveTimer, remoteSyncTimer, gateStatus, currentCanvasTitle, emojiPickerCanvasId;
+    let localCanvasDirty, saveCanvasAgain, savingCanvasNow, canvasSaveInFlight, structureRevisionAtLastSuccessfulSave;
+    const localStructureRevision = 0, viewport = {}, CLIENT_ID = 'test', canvases = [];
+    const applyingRemoteCanvas = false, openingCanvas = false, isCanvasInteracting = () => false;
+    const isCanvasTextEditing = () => false, isGenConsoleNode = () => false;
+    const saveEl = {dataset:{}, classList:{toggle(){}}}, domGet = () => saveEl, langIsEn = () => false;
+    const noop = () => {}, render = noop, safeRender = noop, syncCanvasEmptyGuide = noop, bumpCanvasMutation = noop;
+    const sanitizeConnections = noop, setGateFeedback = noop, stashLiveCanvasDraft = noop, softAlert = noop;
+    const loadCanvasList = noop, renderCanvasList = noop, clearLiveCanvasDraft = noop, syncCurrentCanvasTimeLabel = noop;
+    const dismissCurrentEmptyGuide = noop, scheduleStashLiveCanvasDraft = noop;
+    const serializableCanvasNodes = () => nodes, console = {error:noop}, setTimeout = fn => fn, clearTimeout = noop;
+    let sent, finish, fail, canvasEventSource, canvasEventSourceCanvasId, receiveOps;
+    const setCanvasAgentActivity = noop;
+    class EventSource {
+      addEventListener(name, fn){ if(name === 'canvas.ops') receiveOps = fn; }
+    }
+    const apiFetch = (_, opts) => new Promise((resolve, reject) => {
+      sent = {body:JSON.parse(opts.body), signal:opts.signal};
+      finish = (doc, status=200) => resolve({status, ok:status === 200, json:async () => ({canvas:doc})});
+      fail = reject;
+    });
+    ${engineSlice(engineSource, 'let observedVersion = 0;', 'let models = {gpt:')}
+    ${engineSlice(engineSource, 'function setSaveSubtitle(', 'function setGateFeedback(')}
+    ${engineSlice(engineSource, 'function scheduleSave(){', 'function scheduleSaveNow(')}
+    ${engineSlice(engineSource, 'function canvasConflictMessage(', 'async function loadConfig(')}
+    ${engineSlice(engineSource, 'function acceptCanvasMetadata(', 'function startTitleEdit(')}
+    ${engineSlice(engineSource, 'async function setCanvasTitle(', 'function abortCanvasMediaLoads(')}
+    ${engineSlice(engineSource, 'function applyConfirmedServerMutation(', 'export function applyCanvasAgentActions(')}
+    ${engineSlice(engineSource, 'function closeCanvasEventSource(', 'function startCanvasRemotePolling(')}
+    function open(id){
+      canvasMediaEpoch++;
+      nodes = [{id:'old', x:1}];
+      connections = [];
+      canvas = {id, updated_at:1, nodes, connections, settings:{}};
+      acknowledgeServerSnapshot(canvas,'open');
+      openCanvasEventSource(id);
+    }
+    open('board');
+    return {open, ops:delta => receiveOps({data:JSON.stringify({canvasId:canvas.id,...delta})}),
+      applyServerCanvasMutation, saveCanvas, scheduleSave, setStatus, setCanvasTitle, setCanvasIcon,
+      observeRemoteVersion, syncSaveSubtitleTime, finish:(...args) => finish(...args), fail:e => fail(e),
+      state:() => ({finish, base:lastAcknowledgedSnapshot, observedVersion, sent, busy:savingCanvasNow || canvasSaveInFlight,
+        nodes, dirty:localCanvasDirty, state:canvasSaveState, kind:saveEl.dataset.kind})};
+  `);
+  const make = () => create(nextCanvasSaveState, canvasSaveKind, syncCanvasBridge, mergeCanvasThreeWay);
+  const version = (updated_at: number) => ({id:'board', updated_at, nodes:[{id:'old', x:1}], connections:[], settings:{}});
+  const delta = {updatedAt:2, nodes:[{id:'new', prompt:'原稿'}]};
+  for (const pollFirst of [true, false]) {
+    const h = make();
+    if (pollFirst) {
+      h.observeRemoteVersion(2, 'board');
+      assert.equal(h.state().base.updated_at, 1);
+      assert.equal(h.state().observedVersion, 2);
+    }
+    h.state().nodes[0].x = 9;
+    h.ops(delta);
+    h.state().nodes[1].prompt = '本地编辑';
+    h.observeRemoteVersion(2, 'board');
+    h.applyServerCanvasMutation(delta); // 同版本重放不能覆盖后续编辑
+    h.scheduleSave();
+    h.setStatus('Saved');
+    assert.equal(useCanvasBridgeStore.getState().saveState, 'dirty');
+    const saving = h.saveCanvas();
+    const {base, sent} = h.state();
+    assert.equal(sent.body.base_updated_at, 2);
+    assert.equal(sent.body.nodes[1].prompt, '本地编辑');
+    assert.deepEqual(base.nodes, [{id:'old', x:1}, {id:'new', prompt:'原稿'}]);
+    assert.ok(sent.signal instanceof AbortSignal);
+    h.fail(new DOMException('timeout', 'TimeoutError'));
+    await saving;
+    h.syncSaveSubtitleTime();
+    assert.equal(h.state().busy, false);
+    assert.equal(h.state().dirty, true);
+    assert.equal(h.state().kind, 'error');
+    assert.equal(useCanvasBridgeStore.getState().saveState, 'error');
+  }
+  for (const rename of [true, false]) {
+    const h = make();
+    const metadata = rename ? h.setCanvasTitle('board', '新标题') : h.setCanvasIcon('board', 'star');
+    h.finish({...version(2), title:'新标题', icon:'star'});
+    await metadata;
+    h.state().nodes[0].x = 9;
+    const saving = h.saveCanvas();
+    assert.equal(h.state().sent.body.base_updated_at, 2);
+    assert.equal(h.state().base.nodes[0].x, 1);
+    h.finish({...version(3), nodes:[{id:'old', x:9}]});
+    await saving;
+    assert.equal(h.state().state, 'clean');
+  }
+  const h = make();
+  const first = h.saveCanvas();
+  h.applyServerCanvasMutation({...delta, updatedAt:3});
+  h.finish(version(2));
+  await first;
+  assert.equal(h.state().base.updated_at, 3);
+  assert.equal(h.state().state, 'retrying');
+  const second = h.saveCanvas();
+  assert.equal(h.state().sent.body.base_updated_at, 3);
+  const transitions: string[] = [];
+  const stop = useCanvasBridgeStore.subscribe(s => transitions.push(s.saveState));
+  h.scheduleSave();
+  h.finish({...h.state().base, updated_at:4});
+  await second;
+  stop();
+  assert.equal(transitions.includes('clean'), false);
+  assert.equal(runApprovalBusy(false, 0, useCanvasBridgeStore.getState().saveState), true);
+  const conflict = h.saveCanvas();
+  h.state().nodes[0].x = 10;
+  h.finish({...version(5), nodes:[]}, 409); // 远端删除、本地修改
+  await conflict;
+  h.setStatus('Saved');
+  h.syncSaveSubtitleTime();
+  assert.equal(h.state().state, 'conflict');
+  assert.equal(h.state().kind, 'error');
+  assert.equal(h.state().dirty, true);
+  assert.equal(useCanvasBridgeStore.getState().saveState, 'conflict');
+  const retry = make();
+  const attempt = retry.saveCanvas();
+  retry.finish(version(2), 409);
+  await attempt;
+  assert.equal(retry.state().state, 'retrying');
+  const afterMerge = retry.saveCanvas();
+  assert.equal(retry.state().sent.body.base_updated_at, 2);
+  retry.finish(version(3));
+  await afterMerge;
+  assert.equal(retry.state().state, 'clean');
+  const switched = make();
+  const old = switched.saveCanvas();
+  const finishOld = switched.state().finish;
+  switched.open('other');
+  const active = switched.saveCanvas();
+  // 在新旧 PUT 都在途时放行旧请求。
+  finishOld(version(9));
+  await old;
+  assert.equal(switched.state().busy, true);
+  assert.equal(switched.state().base.updated_at, 1);
+  switched.finish({...version(2), id:'other'});
+  await active;
+  assert.equal(switched.state().base.id, 'other');
+  resetCanvasBridge();
+  console.log('[画布保存] 双向事件顺序、增量基准、元数据、在途编辑、409、超时、切板与审批保护通过');
+}
+await checkCanvasSaveRecovery();
 assert.match(engineSource, /data-prompt-capsules="1"/);
 assert.match(engineSource, /referenceCapsuleLabel\(source, order\)/);
 assert.match(engineSource, /mountPromptCapsules\(localPrompt, node\)/);

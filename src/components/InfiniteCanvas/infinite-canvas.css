@@ -5516,6 +5516,11 @@ html.canvas-text-expand-open { overflow:hidden; }
 }
 .node > .node-pin-tools { display:none; }
 .node.selected > .node-pin-tools { display:flex; }
+/* 生成台选中框在 node-body 内，胶囊则相对外层节点定位。 */
+:is(.generator-node, .msgen-node, .video-node) > .node-pin-tools { top:20px; right:22px; }
+.infinite-canvas-root.is-zoom-far :is(.generator-node, .msgen-node, .video-node) > .node-pin-tools {
+  top:14px; right:16px;
+}
 .node > .node-stack-badge {
   left:10px; right:auto; padding:6px 13px; border:1px solid #ffffff45;
   font:600 16px/1.2 system-ui; cursor:pointer;

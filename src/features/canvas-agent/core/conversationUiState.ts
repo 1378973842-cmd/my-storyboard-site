@@ -126,8 +126,8 @@ export function finalTraceContent(text: string, blocks: AgentTraceBlock[] = []) 
   return result;
 }
 
-export function runApprovalBusy(streaming: boolean, applying: number, saveKind: string): boolean {
-  return streaming || applying > 0 || saveKind === 'saving' || saveKind === 'error';
+export function runApprovalBusy(streaming: boolean, applying: number, saveState: string): boolean {
+  return streaming || applying > 0 || saveState !== 'clean';
 }
 
 /** 追问不替换运行审批。新批次答完后也不能重新显示旧批次。 */

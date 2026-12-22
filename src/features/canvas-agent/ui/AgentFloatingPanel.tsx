@@ -92,7 +92,7 @@ import { agentPlaybooks, canvasSkillRegistry } from '../tools/skillRegistry';
 import { AGENT_CREATABLE_NODE_TYPES } from '../types';
 import type { CanvasNodeSnapshot } from '../types';
 import { AskCardView } from './AskCardView';
-import { buildAutoWakeSuffix, evaluateAutoWake } from '../core/autoWake';
+import { buildAutoWakeSuffix, evaluateAutoWake, watchManualApprovalTarget } from '../core/autoWake';
 import { mediaRunState, mergeEffectedNodes } from '../core/effectLedger';
 import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, nodeAlreadyRunForApproval, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
@@ -120,10 +120,6 @@ import './canvas-agent.css';
 
 const spring = { type: 'spring' as const, stiffness: 300, damping: 30 };
 const APPROVAL_WAITING_LABEL = ['等待', '确认'].join('');
-
-function canvasSaveKind() {
-  return document.getElementById('saveState')?.dataset.kind || '';
-}
 
 function allNodesAlreadyRunForApproval(
   nodes: readonly CanvasNodeSnapshot[],
@@ -961,6 +957,7 @@ export function AgentFloatingPanel({
   const askedRef = useRef(new Set<string>());
   // 批准后正在生成的节点：全部出结果后自动发一条系统通知，让模型接着往下走。
   const autoWatchRef = useRef(new Set<string>());
+  const manualWatchRef = useRef(false);
   const autoWakeupRef = useRef(false);
   const wokenBatchSignaturesRef = useRef(new Set<string>());
   const pendingWakeupRef = useRef(new Set<string>());
@@ -1412,6 +1409,7 @@ export function AgentFloatingPanel({
     askHistoryRef.current = [];
     askedRef.current = new Set();
     autoWatchRef.current.clear();
+    manualWatchRef.current = false;
     anchorWatchRef.current = false;
     anchorWatchBaselineRef.current.clear();
     autoWakeupRef.current = false;
@@ -1460,6 +1458,7 @@ export function AgentFloatingPanel({
     checkedWakeupConversationRef.current = '';
     pendingFeedbackIdRef.current = '';
     autoWatchRef.current.clear();
+    manualWatchRef.current = false;
     anchorWatchRef.current = false;
     anchorWatchBaselineRef.current.clear();
     autoWakeupRef.current = false;
@@ -1796,6 +1795,7 @@ export function AgentFloatingPanel({
       if (!actions.length) return;
       const runNodeIds = runNodeIdsOf(actions);
       if (runNodeIds.length) {
+        manualWatchRef.current = false;
         autoWatchRef.current.clear();
         runNodeIds.forEach((nodeId) => autoWatchRef.current.add(nodeId));
         wokenBatchSignaturesRef.current.delete([...runNodeIds].sort().join(','));
@@ -2057,22 +2057,12 @@ export function AgentFloatingPanel({
   const approvals = localId ? [localRunCards[localId]] : dock.approvals;
   const nodeCount = localId ? localRunCards[localId].node_keys?.length : dock.nodeCount;
   const hasRunApproval = approvals.length > 0;
-  const [saveKind, setSaveKind] = useState('');
-  useLayoutEffect(() => {
-    if (!visible || !hasRunApproval) return;
-    // 与顶栏共用保存状态，覆盖工具完成后画布仍在防抖保存的窗口。
-    const el = document.getElementById('saveState');
-    setSaveKind(canvasSaveKind());
-    if (!el) return;
-    const observer = new MutationObserver(() => setSaveKind(canvasSaveKind()));
-    observer.observe(el, { attributes: true, attributeFilter: ['data-kind'] });
-    return () => observer.disconnect();
-  }, [activeCanvasId, hasRunApproval, visible]);
+  const saveState = useCanvasBridgeStore((state) => state.saveState);
   const agentRunning = !activityExpired && agentActivity?.status === 'running'
     && agentActivity.canvasId === activeCanvasId && agentActivity.conversationId === conversationId;
-  const approvalBusy = runApprovalBusy(streaming || agentRunning, applyingCount, saveKind);
+  const approvalBusy = runApprovalBusy(streaming || agentRunning, applyingCount, saveState);
   const approvalBlocked = useCallback(() => approvalBusy
-    || runApprovalBusy(streamingRef.current, applyingRef.current, canvasSaveKind()), [approvalBusy]);
+    || runApprovalBusy(streamingRef.current, applyingRef.current, useCanvasBridgeStore.getState().saveState), [approvalBusy]);
 
   /**
    * 本地重做提案自己的审批卡。批准后显式传入本次放行的节点集：
@@ -2417,6 +2407,31 @@ export function AgentFloatingPanel({
     ],
   );
 
+  useEffect(() => {
+    if (!hasRunApproval || !conversationId || !activeCanvasId) return;
+    const submitted = (event: Event) => {
+      const detail = (event as CustomEvent<{ canvasId: string; nodeId: string }>).detail;
+      if (detail?.canvasId !== activeCanvasId || activeCanvasId !== loadedCanvasIdRef.current
+        || conversationId !== conversationIdRef.current) return;
+      const pending = pendingAskDock(messagesRef.current, askAnswersRef.current);
+      const messageId = localId || pending.approvalId;
+      const cards = localId ? [localRunCards[localId]] : pending.approvals;
+      const proposal = proposalsRef.current.find(item => localId ? item.id === localId
+        : item.messageId === messageId && item.actions.some(action => action.type === 'execute_node_skill'));
+      if (proposal && proposal.status !== 'pending') return;
+      const targets = cards.flatMap(card => {
+        if (askedRef.current.has(`${messageId}:${card.id}`)) return [];
+        // 卡片有明确范围时不能扩大到同一提案内的其他节点。
+        return approvalTargetIds(card, card.node_keys?.length ? undefined : proposal, id => lastIdMapRef.current[id] || id);
+      });
+      if (watchManualApprovalTarget(autoWatchRef.current, wokenBatchSignaturesRef.current, targets, detail.nodeId)) {
+        manualWatchRef.current = true;
+      }
+    };
+    window.addEventListener('canvas-agent:manual-submitted', submitted);
+    return () => window.removeEventListener('canvas-agent:manual-submitted', submitted);
+  }, [activeCanvasId, conversationId, hasRunApproval, localId, localRunCards]);
+
   // 批准后盯着运行结果：全部生成完/失败后自动给模型发一条系统通知，
   // 避免模型在图片还没出来时就问「是否满意」。
   const runAutoWakeCheck = useCallback(() => {
@@ -2463,7 +2478,9 @@ export function AgentFloatingPanel({
       alreadyWoken: wokenBatchSignaturesRef.current.has([...wakeCandidates].sort().join(',')),
     });
     if (decision.action !== 'wake') return;
+    const manuallySubmitted = manualWatchRef.current;
     autoWatchRef.current.clear();
+    manualWatchRef.current = false;
     anchorWatchRef.current = false;
     anchorWatchBaselineRef.current.clear();
     const labelOf = (nodeId: string) => nodes.find((node) => node.id === nodeId)?.title || nodeId;
@@ -2479,7 +2496,7 @@ export function AgentFloatingPanel({
     const batchSignature = decision.signature;
     autoWakeupRef.current = true;
     if (batchSignature) wokenBatchSignaturesRef.current.add(batchSignature);
-    const suffix = buildAutoWakeSuffix({
+    const suffix = manuallySubmitted ? '。用户手动运行了上述节点，请核验并汇报结果，未运行的节点仍需单独审批。' : buildAutoWakeSuffix({
       hasFailed: decision.failed.length > 0,
       isWorkflowWakeup,
     });
@@ -2667,6 +2684,7 @@ export function AgentFloatingPanel({
         runNodes = [];
       } else {
         setNotice('已批准，开始生成…');
+        manualWatchRef.current = false;
         autoWatchRef.current.clear();
         runNodes.forEach((nodeId) => autoWatchRef.current.add(nodeId));
         wokenBatchSignaturesRef.current.delete([...runNodes].sort().join(','));
@@ -2736,6 +2754,7 @@ export function AgentFloatingPanel({
           void execution.then(() => submitted([]), reject);
         });
         if (activeStreamIdRef.current !== streamId) return;
+        manualWatchRef.current = false;
         autoWatchRef.current = new Set(watchingNodeIds);
         anchorWatchRef.current = false;
         wokenBatchSignaturesRef.current.delete([...watchingNodeIds].sort().join(','));
@@ -4742,7 +4761,7 @@ export function AgentFloatingPanel({
                     aria-expanded={!approvalCollapsed}
                     onClick={() => setCollapsedApprovalId(approvalCollapsed ? '' : approvalId)}
                   >
-                    <span>运行审批待确认 · {nodeCount} 个节点{saveKind === 'error' ? ' · 请先保存画布' : ''}</span>
+                    <span>运行审批待确认 · {nodeCount} 个节点{saveState === 'conflict' ? ' · 请先解决画布冲突' : saveState === 'error' ? ' · 请先保存画布' : ''}</span>
                     <small>{approvalCollapsed ? <>展开 <ChevronDown /></> : <>收起 <ChevronUp /></>}</small>
                   </button>
                   {!approvalCollapsed ? (

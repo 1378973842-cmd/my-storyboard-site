@@ -1,6 +1,8 @@
 import { create } from 'zustand';
+import type { CanvasSaveState } from '../lib/infiniteCanvas/canvasSaveState';
 
 export type CanvasBridgePatch = {
+  saveState?: CanvasSaveState;
   canvasId?: string;
   editorVisible?: boolean;
   selectedNodeIds?: readonly string[];
@@ -16,6 +18,7 @@ export type CanvasAgentActivityState = {
 };
 
 export type CanvasBridgeState = {
+  saveState: CanvasSaveState;
   canvasId: string;
   editorVisible: boolean;
   selectedNodeIds: string[];
@@ -51,6 +54,7 @@ function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
 
 export const useCanvasBridgeStore = create<CanvasBridgeState>((set) => ({
   canvasId: '',
+  saveState: 'clean',
   editorVisible: false,
   selectedNodeIds: [],
   mutationRevision: 0,
@@ -73,6 +77,7 @@ export const useCanvasBridgeStore = create<CanvasBridgeState>((set) => ({
         patch.selectedNodeIds === undefined || sameStringArray(state.selectedNodeIds, nextSelectedNodeIds);
       if (
         nextCanvasId === state.canvasId
+        && (patch.saveState === undefined || patch.saveState === state.saveState)
         && nextEditorVisible === state.editorVisible
         && selectedUnchanged
         && !clearStaleActivity
@@ -82,6 +87,7 @@ export const useCanvasBridgeStore = create<CanvasBridgeState>((set) => ({
 
       return {
         canvasId: nextCanvasId,
+        saveState: patch.saveState ?? state.saveState,
         editorVisible: nextEditorVisible,
         selectedNodeIds: selectedUnchanged ? state.selectedNodeIds : nextSelectedNodeIds,
         ...(clearStaleActivity ? { agentActivity: null } : {}),
@@ -98,6 +104,7 @@ export const useCanvasBridgeStore = create<CanvasBridgeState>((set) => ({
     set((state) => {
       if (
         state.canvasId === ''
+        && state.saveState === 'clean'
         && state.editorVisible === false
         && state.selectedNodeIds.length === 0
         && state.mutationRevision === 0
@@ -107,6 +114,7 @@ export const useCanvasBridgeStore = create<CanvasBridgeState>((set) => ({
       }
       return {
         canvasId: '',
+        saveState: 'clean',
         editorVisible: false,
         selectedNodeIds: [],
         mutationRevision: 0,

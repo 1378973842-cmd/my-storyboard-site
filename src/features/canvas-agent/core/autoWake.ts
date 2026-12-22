@@ -21,6 +21,16 @@ export type AutoWakeInput = {
   alreadyWoken: boolean;
 };
 
+/** 仅登记实际手动提交的审批目标，不代替用户批准整批。 */
+export function watchManualApprovalTarget(
+  watched: Set<string>, woken: Set<string>, targetIds: readonly string[], nodeId: string,
+): boolean {
+  if (!nodeId || !targetIds.includes(nodeId) || watched.has(nodeId)) return false;
+  watched.add(nodeId);
+  woken.delete([...watched].sort().join(','));
+  return true;
+}
+
 function mediaState(node: CanvasNodeSnapshot | undefined): 'created' | 'generated' | 'failed' {
   if (!node) return 'created';
   const record = node as unknown as Record<string, unknown>;
