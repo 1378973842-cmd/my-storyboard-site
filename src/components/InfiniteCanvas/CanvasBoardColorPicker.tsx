@@ -1,9 +1,12 @@
-import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Check, LayoutGrid, LayoutTemplate, MapPinned, Maximize2, X } from 'lucide-react';
+import { Check, Eye, EyeOff, LayoutGrid, LayoutTemplate, MapPinned, Maximize2, X } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import {
   fitCanvasViewportAll,
+  getDeprecatedView,
+  setHideDeprecatedNodes,
+  subscribeDeprecatedView,
   getCanvasGridStyle,
   getCanvasThemeMode,
   isCanvasMinimapVisible,
@@ -112,6 +115,7 @@ export const CanvasLeftDock = memo(function CanvasLeftDock({
   const rootRef = useRef<HTMLDivElement>(null);
   const [themeMode, setThemeMode] = useState<'dark' | 'light'>(() => getCanvasThemeMode());
   const [zoomPct, setZoomPct] = useState(100);
+  const { hideDeprecated, deprecatedCount } = useSyncExternalStore(subscribeDeprecatedView, getDeprecatedView);
   const [minimapOn, setMinimapOn] = useState(() => isCanvasMinimapVisible());
   const [gridStyle, setGridStyle] = useState(() => getCanvasGridStyle());
   const boardDark = themeMode === 'dark';
@@ -297,6 +301,16 @@ export const CanvasLeftDock = memo(function CanvasLeftDock({
         <DockIconButton label="适配全部节点" onClick={() => fitCanvasViewportAll()}>
           <Maximize2 className={DOCK_ICON} strokeWidth={1.25} />
         </DockIconButton>
+
+        {deprecatedCount > 0 && (
+          <DockIconButton
+            label={`${hideDeprecated ? '显示' : '隐藏'}已废弃节点（${deprecatedCount}）`}
+            pressed={!hideDeprecated}
+            onClick={() => setHideDeprecatedNodes(!hideDeprecated)}
+          >
+            {hideDeprecated ? <Eye className={DOCK_ICON} strokeWidth={1.25} /> : <EyeOff className={DOCK_ICON} strokeWidth={1.25} />}
+          </DockIconButton>
+        )}
 
         <DockIconButton
           label={minimapOn ? '隐藏小地图' : '显示小地图'}

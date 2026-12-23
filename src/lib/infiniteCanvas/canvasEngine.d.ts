@@ -93,6 +93,8 @@ export function applyCanvasAgentActions(
   createdNodeIds: string[];
   idMap: Record<string, string>;
 };
+export function getDeprecatedView(): Readonly<{ hideDeprecated: boolean; deprecatedCount: number }>;
+export function subscribeDeprecatedView(listener: () => void): () => void;
 export function setHideDeprecatedNodes(hidden: boolean): number;
 type ConfirmedCanvas = {
   updated_at: number;

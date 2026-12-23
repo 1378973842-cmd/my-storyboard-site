@@ -70,7 +70,7 @@ import {
 import { sanitizeSvgMarkup } from '../../lib/infiniteCanvas/svgTextEditor';
 import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES } from './core/reactLoopTools';
 import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup } from './core/turnToolHistory';
-import { computeCanvasAutoLayout, estimateNodeSize, markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
+import { isNodeExplicitlyDeprecated, computeCanvasAutoLayout, estimateNodeSize, markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
 import { loadCustomAgentPlaybooks, safeSkillSlug, skillAssistant } from './core/skillAssistant';
 import { allCanvasAITools } from './tools/skillRegistry';
 import { runtimeInspectionTools, executeInspectionTool, extractNodeImageUrl, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
@@ -913,6 +913,9 @@ assert.throws(
   ),
   /不能在原节点重试/,
 );
+const completedVideoSnapshot = {
+  ...snapshot, nodes: snapshot.nodes.map(node => node.id === 'video-1' ? { ...node, runStatus:'done' } : node),
+};
 const replaced = applyRebuildGuards(
   [{
     type: 'create_node',
@@ -920,7 +923,7 @@ const replaced = applyRebuildGuards(
     nodeType: 'video',
     initialParams: { replacesNodeId: 'video-1', prompt: 'slow dolly in' },
   }],
-  snapshot,
+  completedVideoSnapshot,
 );
 assert.equal(replaced.find((action) => action.type === 'create_node' && action.initialParams?.agentRebuildCount === 1)?.type, 'create_node');
 assert.equal(
@@ -4236,6 +4239,109 @@ assert.ok(longPacked.length > fixturePacked.length);
 assert.ok(longPacked.length < 14_000);
 
 const engineSource = readFileSync('src/lib/infiniteCanvas/canvasEngine.js', 'utf8');
+function checkDeprecatedView() {
+  const dock = readFileSync('src/components/InfiniteCanvas/CanvasBoardColorPicker.tsx', 'utf8');
+  for (const source of [dock, approvalPanelSource]) {
+    assert.match(source, /useSyncExternalStore\(subscribeDeprecatedView, getDeprecatedView\)/);
+    assert.match(source, /deprecatedCount > 0 &&/);
+  }
+  assert.match(dock, /'显示' : '隐藏'.*已废弃节点/);
+  const view = engineSlice(engineSource, 'const deprecatedViewListeners', 'function reconcileMergedGenerator(');
+  assert.doesNotMatch(view, /scheduleSave|saveCanvas|replacesNodeId|replacedNodeId|agentReplaces/);
+  assert.match(engineSlice(engineSource, 'function render(options', 'function renderOffViewportNodes'), /refreshDeprecatedView\(\)/);
+  assert.match(engineSlice(engineSource, 'function renderNode(node)', 'const promptGroupHeadToggle'), /syncDeprecatedVisibility.*[\s\S]*deprecatedHint/);
+  assert.match(engineSlice(engineSource, 'function ensureConnectionLinkDom(', 'function syncLinkDomToConnections'), /!visibleCanvasLink/);
+  for (const name of ['fitCanvasViewportAll', 'minimapBounds', 'updateMinimapNodePositions', 'renderMinimap']) {
+    assert.match(engineSlice(engineSource, 'function '+name+'(', '\n}'), /visibleCanvasNodes/);
+  }
+  // 运行实际过滤器和连线渲染循环，仅替换浏览器存储、绘图 API 与几何计算。
+  const make = new Function('isNodeExplicitlyDeprecated', `
+    let canvas, nodes, connections, flowLinkEnergyPaths, flowLinkEnergyCount, flowLinkLastDashOffset;
+    const storage = new Map(), selected = new Set(), elements = [], effects = [];
+    const localStorage = {getItem:k=>storage.get(k), setItem:(k,v)=>storage.set(k,v)};
+    const nodesEl = {querySelectorAll:()=>elements};
+    const noop=()=>{}, clearConnectionHoverState=noop, refreshSelectionVisuals=noop, scheduleMinimapRender=noop,
+      ensureLiveCanvasDom=noop, stopFlowLinkEnergyLoop=noop, pruneOrphanLinkDom=noop, syncNodeStacks=noop,
+      syncWiredPortVisibility=noop, tempLink=null, setTempLinkLayerActive=noop, renderKnifeTrail=noop;
+    const linksEl = {set innerHTML(v){effects.length=0},appendChild:el=>effects.push(el.kind+el.id)};
+    const linkControlsEl = {appendChild:linksEl.appendChild};
+    const portPointForConnection=()=>({x:0,y:0}), isNodeLinkFlowing=()=>true,
+      linkClassForConnection=()=>'link-flowing', linkPathD=()=>'d',
+      pathEl=(a,b,c,d,cls,id)=>({kind:'line',id,getAttribute:()=>'d'}),
+      linkHitEl=(a,b,c,d,id)=>({kind:'hit',id}), linkDeleteButton=c=>({kind:'delete',id:c.id}),
+      syncLinkEnergyOverlay=id=>effects.push('flow'+id),syncLinkSemanticLabelDom=c=>effects.push('label'+c.id);
+    ${view}
+    ${engineSlice(engineSource,'function renderLinks(','function renderKnifeTrail(')}
+    return {storage, effects, elements, deprecatedNodeTooltip, getDeprecatedView, setHideDeprecatedNodes,
+      subscribeDeprecatedView, visibleCanvasNodes, draw(doc) {
+        canvas=doc; nodes=doc.nodes; connections=doc.connections; elements.length=0;
+        refreshDeprecatedView();
+        for(const node of nodes){
+          const el={dataset:{id:node.id},style:{setProperty(k,v){this[k]=v}, removeProperty(k){delete this[k]}}};
+          syncDeprecatedVisibility(el,node.id);
+          elements.push(el);
+        }
+        renderLinks();
+      }};
+  `);
+  const ui = make(isNodeExplicitlyDeprecated);
+  const tooltip = (target?: Record<string,unknown>) => ui.deprecatedNodeTooltip({supersededBy:'next'},new Map(target ? [['next',target]] : []));
+  assert.equal(tooltip({floatTitle:'浮标',title:'标题',name:'名称'}),'已废弃，已由「浮标」替代');
+  assert.equal(tooltip({floatTitle:' ',title:'标题',name:'名称'}),'已废弃，已由「标题」替代');
+  assert.equal(tooltip({name:'名称'}),'已废弃，已由「名称」替代');
+  assert.equal(tooltip({}),'已废弃，已由新版本替代');
+  assert.equal(tooltip(),'已废弃，替代节点已不存在');
+  assert.equal(ui.deprecatedNodeTooltip({},new Map()),'已废弃');
+  const old = {id:'old',type:'generator'};
+  const doc = {id:'a',updated_at:1, nodes:[old,{id:'next',replacesNodeId:'old',agentReplaces:'old',replacedNodeId:'old'}, {id:'leaf'}],
+    connections:[{id:'1',from:'old',to:'next'}, {id:'2',from:'leaf',to:'old'}, {id:'3',from:'next',to:'leaf'}]};
+  let updates = 0;
+  const off = ui.subscribeDeprecatedView(()=>updates++);
+  ui.draw(doc);
+  assert.deepEqual(ui.getDeprecatedView(),{hideDeprecated:true,deprecatedCount:0});
+  assert.equal(ui.visibleCanvasNodes().length,3);
+  const remote = remoteMutationCandidate(doc,{canvasId:'a',baseUpdatedAt:1,updatedAt:2,
+    nodes:[{...old,deprecated:true,supersededBy:'next'}],connections:[],connectionsChanged:false});
+  assert.ok(typeof remote === 'object');
+  const merged = {...doc,...mergeCanvasThreeWay(doc,doc,remote)};
+  const original = JSON.stringify(merged);
+  ui.draw(merged);
+  ui.draw(merged);
+  assert.equal(updates,1);
+  assert.equal(ui.elements[0].style.display,'none');
+  assert.deepEqual(ui.effects,['line3','flow3','delete3','label3','hit3']);
+  assert.equal(ui.visibleCanvasNodes().length,2);
+  ui.setHideDeprecatedNodes(false);
+  assert.equal(ui.elements[0].style.display,undefined);
+  assert.equal(ui.effects.length,15);
+  assert.equal(ui.storage.get('dreamgrid:canvas:hideDeprecated:a'),'false');
+  ui.draw({...merged,id:'b'});
+  assert.equal(ui.elements[0].style.display,'none');
+  ui.draw(merged);
+  assert.equal(ui.getDeprecatedView().hideDeprecated,false);
+  off();
+  ui.setHideDeprecatedNodes(true);
+  assert.equal(updates,4);
+  assert.equal(JSON.stringify(merged),original);
+  for (const mark of [{deprecated:true},{agentDeprecated:true},{agentLifecycle:'discarded'}]) {
+    assert.ok(isNodeExplicitlyDeprecated({...old,...mark}));
+    assert.equal(nodeLifecycle({...old,...mark}), 'discarded');
+    assert.equal(shouldDeprecateReplacedNode({...old,...mark,runStatus:'done'}),false);
+  }
+  const replace = [{type:'create_node' as const,nodeType:'video' as const,initialParams:{replacesNodeId:'video-1'}}];
+  assert.ok(!applyRebuildGuards(replace,snapshot).some(a=>a.type==='update_node_params'));
+  assert.throws(()=>applyRebuildGuards(replace,{...snapshot,nodes:[{id:'video-1',type:'video',locked:true}]}), /锁定/);
+  for(const rule of [CHANNEL_RULES,describeCreateCanvasNodes(CREATE_PARAM_KEYS),describeUpdateNodeConfig(UPDATE_PARAM_KEYS)]) {
+    assert.match(rule,/已生成成功.*无下游引用.*优先原地 update_node_config.*重跑另提审批/);
+    assert.match(rule,/已生效下游.*用户选择.*保留对照.*独立版本.*参考图或首尾帧.*新建并重连/);
+  }
+  const spec = readFileSync('prompts/short_drama_visual_audio.md','utf8');
+  assert.match(spec,/update_node_config.*原地微调/);
+  assert.match(spec,/更换参考图或首尾帧必须新建替代节点/);
+  console.log('[deprecated-view] 显式标废、标题、视图切板、增量重绘、双向边与原地改参规则通过');
+}
+checkDeprecatedView();
+
 function checkCanvasEventVersions() {
   const patchBusRoot = mkdtempSync(path.join(tmpdir(), 'canvas-event-bus-patch-'));
   let unsubPatch: (() => void) | null = null;
@@ -4907,7 +5013,7 @@ const rebuildInput = [{
   initialParams: { prompt: 'keep', replacesNodeId: 'video-1' },
 }];
 assert.doesNotThrow(() => rejectUnknownCanvasParamKeys(rebuildInput));
-const rebuilt = applyRebuildGuards(rebuildInput, snapshot);
+const rebuilt = applyRebuildGuards(rebuildInput, completedVideoSnapshot);
 const discarded = rebuilt.find((item) => item.type === 'update_node_params' && item.patch.agentLifecycle === 'discarded');
 assert.equal(discarded?.type === 'update_node_params' ? discarded.patch.agentLifecycle : '', 'discarded');
 assert.throws(() => rejectUnknownCanvasParamKeys(rebuilt.filter((item) => item.type === 'update_node_params')), /agentLifecycle/);
@@ -7831,6 +7937,9 @@ async function checkBatchOneGuards() {
   ] }), bad);
   await assert.rejects(update({ prompt: '{{gen_abc_585}}' }), bad);
   await assert.rejects(update({ referenceImageNodeIds: ['gen_abc_585'] }), bad);
+  for (const key of ['referenceNodeIds', 'startFrameImageNodeId', 'endFrameImageNodeId']) {
+    await assert.rejects(update({[key]: key === 'referenceNodeIds' ? [source.id] : source.id}), /不可变媒体引用/);
+  }
   await assert.rejects(run('connect_workflow_edges', { edges: [
     { sourceNodeId: source.id, targetNodeId: target.id },
     { sourceNodeId: 'gen_abc_585', targetNodeId: target.id },

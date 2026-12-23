@@ -35,6 +35,7 @@ import { coerceReferenceImageModel, referenceCapsuleLabel, referenceConnectionOr
 import { canvasSaveKind, nextCanvasSaveState } from './canvasSaveState.ts';
 import { bumpCanvasMutation, resetCanvasBridge, setCanvasAgentActivity, syncCanvasBridge } from '../../stores/useCanvasBridgeStore.ts';
 import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../../features/canvas-agent/core/operatingModel.ts';
+import { isNodeExplicitlyDeprecated } from '../../features/canvas-agent/core/canvasLayout.ts';
 import { remoteMutationCandidate } from './canvasMutationMerge.ts';
 import { mergeCanvasThreeWay, normalizeNodeStacks } from './canvasConflictMerge.js';
 import {
@@ -781,6 +782,7 @@ function commitStructureDomPatch({ addedIds = [], removedIds = [], refreshIds = 
     if((!nodesEl || !world) && canvasRoot) bindDomElements(canvasRoot);
     syncCanvasModelFromState();
     try {
+        refreshDeprecatedView();
         const removed = [...new Set((removedIds || []).filter(Boolean))];
         const added = [...new Set((addedIds || []).filter(Boolean))];
         const refresh = [...new Set((refreshIds || []).filter(Boolean))]
@@ -888,7 +890,10 @@ function wireCustomTooltips(root){
   on(root, 'pointerover', e => {
     const target = e.target?.closest?.('[title]');
     if(!target || !root.contains(target) || target === tooltipTarget) return;
-    const text = target.getAttribute('title');
+    const deprecatedEl = target.closest('.node.is-deprecated');
+    const source = deprecatedEl && (target === deprecatedEl || target.hasAttribute('data-deprecated-badge'))
+        ? deprecatedNodeMap.get(deprecatedEl.dataset.id) : null;
+    const text = source ? deprecatedNodeTooltip(source, deprecatedNodeMap) : target.getAttribute('title');
     if(!text) return;
     hideCustomTooltip();
     tooltipTarget = target;
@@ -1451,7 +1456,7 @@ function patchNodeDisabledVisual(id){
     }
     const headRight = el.querySelector('.node-head > div:last-child');
     if(headRight){
-        let badge = headRight.querySelector('.node-disabled-badge');
+        let badge = headRight.querySelector('.node-disabled-badge:not([data-deprecated-badge])');
         if(disabled && node.type !== 'image' && !badge){
             const deleteBtn = headRight.querySelector('.node-delete-btn');
             const html = `<span class="node-disabled-badge" title="${escapeAttr(tr('canvas.nodeDisableHint'))}">${escapeHtml(tr('canvas.nodeDisabled'))}</span>`;
@@ -2516,7 +2521,7 @@ function zoomViewportAtClient(clientX, clientY, deltaY){
 }
 export function fitCanvasViewportAll(){
     if(!canvas || !board || isImageEditOpen()) return;
-    const rects = (nodes || []).map(estimatedNodeRect);
+    const rects = visibleCanvasNodes().map(estimatedNodeRect);
     if(!rects.length) return resetCanvasViewportZoom();
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     rects.forEach(r => {
@@ -4637,6 +4642,7 @@ function setCanvasMode(open, { clearEditor = false, force = false } = {}){
     if(!liveShell) return;
     if(!open && canvas && !force) return;
     if(!open){
+        if(!canvas) refreshDeprecatedView();
         if(!force && !gateViewRequested) return;
         if(!force && shouldBlockCanvasGateTransition()) return;
         if(!force && clearEditor && canvas) return;
@@ -5233,7 +5239,7 @@ function currentWorldViewRect(){
     };
 }
 function minimapBounds(){
-    const rects = (nodes || []).map(estimatedNodeRect);
+    const rects = visibleCanvasNodes().map(estimatedNodeRect);
     rects.push(currentWorldViewRect());
     if(!rects.length) return {x:0, y:0, w:1000, h:700};
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -5269,7 +5275,7 @@ function scheduleMinimapRender({ positionsOnly = false } = {}){
 }
 function updateMinimapNodePositions(){
     if(!minimapVisible || !minimapContent || !minimapState) return;
-    const live = nodes || [];
+    const live = visibleCanvasNodes();
     const existing = minimapContent.querySelectorAll('.minimap-node[data-node-id]');
     // 增删节点后若只改 left/top，新点不会出现、旧点残留 → 回退全量
     if(existing.length !== live.length){
@@ -5306,11 +5312,11 @@ function renderMinimap(){
     const ox = (cw - mapW) / 2;
     const oy = (ch - mapH) / 2;
     minimapState = {bounds, scale, ox, oy, cw, ch};
-    const nodeHtml = (nodes || []).map(n => {
+    const nodeHtml = visibleCanvasNodes().map(n => {
         const r = estimatedNodeRect(n);
         return `<div class="minimap-node ${selected.has(n.id) ? 'selected' : ''}" data-node-id="${escapeAttr(n.id)}" style="left:${ox + (r.x - bounds.x) * scale}px;top:${oy + (r.y - bounds.y) * scale}px;width:${Math.max(3, r.w * scale)}px;height:${Math.max(3, r.h * scale)}px"></div>`;
     }).join('');
-    minimapContent.innerHTML = `${nodeHtml}${nodes?.length ? '' : '<div class="minimap-empty">EMPTY</div>'}<div id="minimapViewport" class="minimap-viewport"></div>`;
+    minimapContent.innerHTML = `${nodeHtml}${nodeHtml ? '' : '<div class="minimap-empty">EMPTY</div>'}<div id="minimapViewport" class="minimap-viewport"></div>`;
     minimapViewport = domGet('minimapViewport');
     updateMinimapViewport();
 }
@@ -17750,6 +17756,7 @@ function safeRender(options = {}){
     }
 }
 function render(options = {}){
+    const nodeMap = refreshDeprecatedView();
     syncCanvasEmptyGuide();
     if(!options.force && (isCanvasInteracting() || isCanvasTextEditing())) return;
     if(!nodesEl || !world) return;
@@ -17761,7 +17768,7 @@ function render(options = {}){
     const keepWholeNodeIds = new Set();
     const editing = editingFocusContext();
     nodesEl.querySelectorAll('.node').forEach(el => {
-        const node = nodes.find(n => n.id === el.dataset.id);
+        const node = nodeMap.get(el.dataset.id);
         if(nodeHasLiveMedia(node)) reusableMediaNodes.set(node.id, el);
         // 正在编辑的节点整颗保留，避免 textarea/input 被拆掉丢字与焦点
         if(editing?.nodeId && el.dataset.id === editing.nodeId && !editing.inDock){
@@ -17792,6 +17799,7 @@ function render(options = {}){
     nodes.forEach(node => {
         const old = reusableMediaNodes.get(node.id);
         if(old && keepWholeNodeIds.has(node.id)){
+            syncDeprecatedVisibility(old, node.id);
             nodesEl.appendChild(old);
             try { patchNodeHeadStatus(old, node); } catch(_){ /* ignore */ }
             syncCanvasNodeLock(old, node);
@@ -17858,6 +17866,7 @@ function renderOffViewportNodes(nodesList){
     requestAnimationFrame(step);
 }
 function refreshNodes(ids=[]){
+    const nodeMap = refreshDeprecatedView();
     const uniqueIds = [...new Set((ids || []).filter(Boolean))];
     if(!uniqueIds.length) return;
     const outputScrolls = captureOutputScrolls();
@@ -17866,7 +17875,7 @@ function refreshNodes(ids=[]){
     const touchedNodes = [];
     const touchedExtraScopes = [];
     for(const id of uniqueIds){
-        const node = nodes.find(n => n.id === id);
+        const node = nodeMap.get(id);
         if(!node) continue;
         // 原地裁剪/画笔中：禁止刷新该节点内容，避免拆掉编辑层
         if(cropState && imageEditFocusNodeId && id === imageEditFocusNodeId){
@@ -18121,18 +18130,21 @@ function renderNode(node){
     const el = document.createElement('div');
     const size = defaultNodeSize(node.type);
     const hasFixedSize = Boolean(node.h || size.h);
+    const deprecated = isNodeExplicitlyDeprecated(node);
+    const deprecatedHint = deprecated ? deprecatedNodeTooltip(node, deprecatedNodeMap) : '';
     const inGroup = nodes.some(g => (g.type === 'group' || g.type === 'promptGroup' || g.type === 'imageBatch') && (g.items || []).includes(node.id));
     // 视频反推挂 rh-node：复用 RH sized/scroll 壳，避免底栏被井区 min-height 裁掉
     const isTransparentMedia = Boolean(node.transparentBg || node.editOrigin === 'cutout');
-    el.className = `node ${node.type}-node ${node.type === 'videoReverse' ? 'rh-node ' : ''}${node.type === 'frameStack' ? 'output-node ' : ''}${node.type === 'textOutput' && node.kind === 'mxShell' ? 'is-mxShell ' : ''}${node.type === 'textOutput' && node.kind === 'deepWhite' ? 'is-deepWhite ' : ''}${inGroup ? 'group-member ' : ''}${node.url ? 'has-image' : ''} ${hasFixedSize ? 'sized' : ''} ${selected.has(node.id) ? 'selected' : ''} ${isNodeDisabled(node) ? 'is-disabled' : ''}${node.deprecated ? ' is-deprecated' : ''}${isTransparentMedia ? ' is-transparent-media' : ''}`;
+    el.className = `node ${node.type}-node ${node.type === 'videoReverse' ? 'rh-node ' : ''}${node.type === 'frameStack' ? 'output-node ' : ''}${node.type === 'textOutput' && node.kind === 'mxShell' ? 'is-mxShell ' : ''}${node.type === 'textOutput' && node.kind === 'deepWhite' ? 'is-deepWhite ' : ''}${inGroup ? 'group-member ' : ''}${node.url ? 'has-image' : ''} ${hasFixedSize ? 'sized' : ''} ${selected.has(node.id) ? 'selected' : ''} ${isNodeDisabled(node) ? 'is-disabled' : ''}${deprecated ? ' is-deprecated' : ''}${isTransparentMedia ? ' is-transparent-media' : ''}`;
     el.style.left = `${node.x}px`;
     el.style.top = `${node.y}px`;
     el.style.width = `${node.w || size.w}px`;
-    if(node.deprecated){
+    syncDeprecatedVisibility(el, node.id);
+    if(deprecated){
         el.style.opacity = '0.45';
         el.style.filter = 'grayscale(0.65)';
         el.style.outline = '1px dashed rgba(229,226,225,.28)';
-        el.title = node.supersededBy ? `已废弃，已被 ${node.supersededBy} 替代` : '已废弃';
+        el.title = deprecatedHint;
     }
     if(node.h || size.h) el.style.height = `${node.h || size.h}px`;
     if(node.type === 'output' || node.type === 'frameStack') syncOutputNodeThumbVars(el, node);
@@ -18173,8 +18185,8 @@ function renderNode(node){
     const disabledBadge = isNodeDisabled(node)
         ? `<span class="node-disabled-badge" title="${escapeAttr(tr('canvas.nodeDisableHint'))}">${escapeHtml(tr('canvas.nodeDisabled'))}</span>`
         : '';
-    const deprecatedBadge = node.deprecated
-        ? `<span class="node-disabled-badge" title="${escapeAttr(node.supersededBy ? `已被 ${node.supersededBy} 替代` : '已废弃')}">已废弃</span>`
+    const deprecatedBadge = deprecated
+        ? `<span class="node-disabled-badge" data-deprecated-badge title="${escapeAttr(deprecatedHint)}">已废弃</span>`
         : '';
     const promptGroupHeadToggle = node.type === 'promptGroup' ? promptGroupHeadToggleHtml(node) : '';
     const sendAgentHeadBtn = ['nineGridAgent','batchPosterAgent','imageRepairAgent','replicaAgent','prompt'].includes(node.type)
@@ -39929,29 +39941,84 @@ if (typeof window !== 'undefined') bindCanvasAgentAssetCache();
  * Canvas Agent 写桥：一个 proposal 只留一个 undo 快照，失败则整批回滚。
  * feature 层不得越过 canvasFacade 直接调用。
  */
-export function setHideDeprecatedNodes(hidden){
-    const replaced = new Set();
-    for(const node of nodes){
-        for(const key of ['replacesNodeId', 'agentReplaces', 'replacedNodeId']){
-            const value = String(node?.[key] || '').trim();
-            if(value) replaced.add(value);
-        }
+// 纯视图偏好。按画布读写，不进入画布文档、撤销栈或保存队列。
+const deprecatedViewListeners = new Set();
+let deprecatedView = { hideDeprecated:true, deprecatedCount:0 };
+let deprecatedCanvasId = '';
+let deprecatedNodeMap = new Map();
+let hiddenDeprecatedIds = new Set();
+function deprecatedNodeTooltip(node, nodeMap){
+    const id = String(node.supersededBy || '').trim();
+    if(!id) return '已废弃';
+    const replacement = nodeMap.get(id);
+    if(!replacement) return '已废弃，替代节点已不存在';
+    const title = [replacement.floatTitle, replacement.title, replacement.name]
+        .map(value => String(value || '').trim()).find(value => value && value !== id);
+    return title ? `已废弃，已由「${title}」替代` : '已废弃，已由新版本替代';
+}
+export function getDeprecatedView(){
+    return deprecatedView;
+}
+export function subscribeDeprecatedView(listener){
+    deprecatedViewListeners.add(listener);
+    return () => deprecatedViewListeners.delete(listener);
+}
+function refreshDeprecatedView(preference){
+    const id = canvas?.id || '';
+    let hideDeprecated = deprecatedView.hideDeprecated;
+    if(id !== deprecatedCanvasId){
+        deprecatedCanvasId = id;
+        hideDeprecated = true;
+        try {
+            if(id) hideDeprecated = localStorage.getItem('dreamgrid:canvas:hideDeprecated:' + id) !== 'false';
+        } catch(_) { /* 存储受限时仍可在当前画布切换 */ }
     }
-    const deprecated = new Set(nodes.filter(node => (
-        node.agentDeprecated === true
-        || node.agentLifecycle === 'discarded'
-        || node.deprecated === true
-        || replaced.has(node.id)
-    )).map(node => String(node.id)));
-    nodesEl?.querySelectorAll('.node[data-id]').forEach(el => {
-        el.style.display = hidden && deprecated.has(el.dataset.id) ? 'none' : '';
-    });
-    linksEl?.querySelectorAll('path[data-connection-id]').forEach(path => {
-        const connection = connections.find(item => item.id === path.dataset.connectionId);
-        const shouldHide = hidden && connection && (deprecated.has(String(connection.from)) || deprecated.has(String(connection.to)));
-        path.style.display = shouldHide ? 'none' : '';
-    });
-    return deprecated.size;
+    if(typeof preference === 'boolean' && id){
+        hideDeprecated = preference;
+        try { localStorage.setItem('dreamgrid:canvas:hideDeprecated:' + id, String(preference)); } catch(_) {}
+    }
+    const index = new Map(), deprecated = new Set();
+    if(id) for(const node of nodes){
+        index.set(node.id, node);
+        if(isNodeExplicitlyDeprecated(node)) deprecated.add(node.id);
+    }
+    deprecatedNodeMap = index;
+    const previous = hiddenDeprecatedIds;
+    hiddenDeprecatedIds = hideDeprecated ? deprecated : new Set();
+    if(previous.size !== hiddenDeprecatedIds.size || [...previous].some(key => !hiddenDeprecatedIds.has(key))){
+        nodesEl?.querySelectorAll('.node[data-id]').forEach(el => syncDeprecatedVisibility(el, el.dataset.id));
+        for(const key of hiddenDeprecatedIds) selected.delete(key);
+        pruneOrphanLinkDom();
+        scheduleMinimapRender();
+    }
+    if(hideDeprecated !== deprecatedView.hideDeprecated || deprecated.size !== deprecatedView.deprecatedCount){
+        deprecatedView = { hideDeprecated, deprecatedCount:deprecated.size };
+        deprecatedViewListeners.forEach(listener => listener());
+    }
+    return index;
+}
+function visibleCanvasNodes(){
+    return hiddenDeprecatedIds.size ? nodes.filter(n => !hiddenDeprecatedIds.has(n.id)) : nodes;
+}
+function visibleCanvasLink(c){
+    return !hiddenDeprecatedIds.has(c.from) && !hiddenDeprecatedIds.has(c.to);
+}
+function syncDeprecatedVisibility(el, id){
+    if(hiddenDeprecatedIds.has(id)){
+        el.style.setProperty('display', 'none', 'important');
+        el.dataset.deprecatedHidden = '1';
+    } else if(el.dataset.deprecatedHidden){
+        el.style.removeProperty('display');
+        delete el.dataset.deprecatedHidden;
+    }
+}
+export function setHideDeprecatedNodes(hidden){
+    refreshDeprecatedView(hidden);
+    clearConnectionHoverState();
+    renderLinks({ viewOnly:true });
+    refreshSelectionVisuals();
+    scheduleMinimapRender();
+    return deprecatedView.deprecatedCount;
 }
 
 function reconcileMergedGenerator(existing, incoming, prevUrls, hasActivePending){
@@ -40258,7 +40325,7 @@ function findSafeAgentMediaPoint(index = 0){
     const w = 280;
     const h = 220;
     const overlaps = (px, py) => nodes.some(node => {
-        if(!node || node.deprecated) return false;
+        if(!node || isNodeExplicitlyDeprecated(node)) return false;
         const nx = Number(node.x) || 0;
         const ny = Number(node.y) || 0;
         const nw = Number(node.w) || 300;
@@ -45124,7 +45191,7 @@ export function organizeAllCanvasNodes(){
 
     pushUndo();
 
-    const isDiscardedNode = (n) => n?.deprecated === true || n?.agentLifecycle === 'discarded';
+    const isDiscardedNode = isNodeExplicitlyDeprecated;
     const deprecatedNodes = topNodes.filter(isDiscardedNode);
     const activeNodes = topNodes.filter(n => !isDiscardedNode(n));
     const anchorPool = activeNodes.length ? activeNodes : topNodes;
@@ -45262,12 +45329,12 @@ function syncNodeStackBadge(el, id){
     badge.textContent = '×' + stack.memberIds.length;
     badge.setAttribute('aria-expanded', String(!stack.collapsed));
 }
-function syncNodeStacks(){
+function syncNodeStacks(viewOnly = false){
     if(!stackByMember.size && !canvasStacks().length) return;
     stackByMember.clear();
     if(canvasStacks().length){
         const stacks = normalizeNodeStacks(canvasStacks(), new Set(nodes.map(n => n.id)));
-        canvas.settings.stacks = stacks;
+        if(!viewOnly) canvas.settings.stacks = stacks;
         for(const stack of stacks){
             for(const id of stack.memberIds) stackByMember.set(id, stack);
         }
@@ -46039,7 +46106,7 @@ function finishSelection(e){
     }
     selected.clear();
     nodesEl.querySelectorAll('.node').forEach(el => {
-        if(stackMemberHidden(el.dataset.id)) return;
+        if(stackMemberHidden(el.dataset.id) || hiddenDeprecatedIds.has(el.dataset.id)) return;
         const r = el.getBoundingClientRect();
         const overlaps = r.left < rect.right && r.right > rect.left && r.top < rect.bottom && r.bottom > rect.top;
         if(overlaps) selected.add(el.dataset.id);
@@ -46689,7 +46756,7 @@ function prepareDragSnapCache(state){
         });
     });
     const otherRects = nodes
-        .filter(other => !movingIds.has(other.id) && !isNodeDisabled(other) && !other.deprecated)
+        .filter(other => !movingIds.has(other.id) && !isNodeDisabled(other) && !isNodeExplicitlyDeprecated(other))
         .map(other => ({id: other.id, ...visualSnapRect(other)}))
         .filter(rect => rect.w > 0 && rect.h > 0);
     dragSnapCache = {movingNodes, movingIds, movingRects, otherRects};
@@ -46723,7 +46790,7 @@ function dragMovingBounds(movingIds){
 function dragSnapOtherRects(){
     if(dragSnapCache) return dragSnapCache.otherRects;
     return nodes
-        .filter(other => !isNodeDisabled(other) && !other.deprecated)
+        .filter(other => !isNodeDisabled(other) && !isNodeExplicitlyDeprecated(other))
         .map(other => ({id: other.id, ...visualSnapRect(other)}))
         .filter(rect => rect.w > 0 && rect.h > 0);
 }
@@ -47887,11 +47954,12 @@ function portPointForConnection(id, kind, _flowing){
 }
 function linksGeometryStale(){
     if(!linksEl) return true;
-    return linksEl.querySelectorAll('path.link-hit[data-connection-id]').length !== connections.length;
+    const count = hiddenDeprecatedIds.size ? connections.filter(visibleCanvasLink).length : connections.length;
+    return linksEl.querySelectorAll('path.link-hit[data-connection-id]').length !== count;
 }
 function pruneOrphanLinkDom(){
     if(!linksEl || !linkControlsEl) return;
-    const ids = new Set(connections.map(c => c.id));
+    const ids = new Set(connections.filter(visibleCanvasLink).map(c => c.id));
     linksEl.querySelectorAll('path[data-connection-id], text.link-semantic-label[data-connection-id]').forEach(node => {
         if(!ids.has(node.dataset.connectionId)) node.remove();
     });
@@ -47972,7 +48040,7 @@ function syncLinkFlowForNodes(nodeIds){
     if(!linksEl || !nodeIds?.length) return;
     const touch = new Set(nodeIds);
     connections.forEach(c => {
-        if(!touch.has(c.from) && !touch.has(c.to)) return;
+        if(!visibleCanvasLink(c) || (!touch.has(c.from) && !touch.has(c.to))) return;
         const visible = linksEl.querySelector(`path.link[data-connection-id="${CSS.escape(c.id)}"]:not(.link-hit)`);
         if(!visible) return;
         const fromNode = nodes.find(n => n.id === c.from);
@@ -47983,7 +48051,7 @@ function syncLinkFlowForNodes(nodeIds){
     });
 }
 function ensureConnectionLinkDom(c){
-    if(!linksEl || !linkControlsEl || !c) return;
+    if(!linksEl || !linkControlsEl || !c || !visibleCanvasLink(c)) return;
     const fromNode = nodes.find(n => n.id === c.from);
     const toNode = nodes.find(n => n.id === c.to);
     const flowing = isNodeLinkFlowing(toNode);
@@ -48028,6 +48096,7 @@ function syncWiredPortVisibility(){
     if(!nodesEl) return;
     const wired = new Set();
     connections.forEach(c => {
+        if(!visibleCanvasLink(c)) return;
         if(c?.from) wired.add(c.from);
         if(c?.to) wired.add(c.to);
     });
@@ -48119,7 +48188,7 @@ function syncLinkSemanticLabelDom(connection, fromNode, toNode, a, b){
     else if(existing && next) existing.replaceWith(next);
     else if(next) linksEl.appendChild(next);
 }
-function renderLinks(){
+function renderLinks({ viewOnly = false } = {}){
     ensureLiveCanvasDom();
     if(!linksEl || !linkControlsEl) return;
     stopFlowLinkEnergyLoop();
@@ -48129,6 +48198,7 @@ function renderLinks(){
     linksEl.innerHTML = '';
     linkControlsEl.innerHTML = '';
     connections.forEach(c => {
+        if(!visibleCanvasLink(c)) return;
         const fromNode = nodes.find(n => n.id === c.from);
         const toNode = nodes.find(n => n.id === c.to);
         const flowing = isNodeLinkFlowing(toNode);
@@ -48145,7 +48215,7 @@ function renderLinks(){
         syncLinkSemanticLabelDom(c, fromNode, toNode, a, b);
         linksEl.appendChild(linkHitEl(a.x, a.y, b.x, b.y, c.id));
     });
-    syncNodeStacks();
+    syncNodeStacks(viewOnly);
     syncWiredPortVisibility();
     if(tempLink) syncTempLinkDom();
     else setTempLinkLayerActive(false);
@@ -48411,7 +48481,7 @@ function updateConnectionHoverFromMouse(e){
     }
     // 已悬停：沿曲线跟手；移到图片等媒体上则收起（线常画在节点之上，几何命中会穿透）
     if(hoveredConnectionId){
-        const cur = connections.find(c => c.id === hoveredConnectionId);
+        const cur = connections.find(c => c.id === hoveredConnectionId && visibleCanvasLink(c));
         if(cur){
             const from = portPointForConnection(cur.from, 'out');
             const to = portPointForConnection(cur.to, 'in');
@@ -48437,6 +48507,7 @@ function updateConnectionHoverFromMouse(e){
     let bestId = '';
     let bestHit = null;
     connections.forEach(c => {
+        if(!visibleCanvasLink(c)) return;
         const from = portPointForConnection(c.from, 'out');
         const to = portPointForConnection(c.to, 'in');
         const pad = enter;
@@ -48598,7 +48669,7 @@ function applyKnifeCut(from, to){
         const r = nodeRect(n);
         if(segmentIntersectsRect(from, to, r)) nodeHits.add(n.id);
     });
-    const next = connections.filter(c => !nodeHits.has(c.from) && !nodeHits.has(c.to) && !knifeHitsConnection(from, to, c));
+    const next = connections.filter(c => !visibleCanvasLink(c) || (!nodeHits.has(c.from) && !nodeHits.has(c.to) && !knifeHitsConnection(from, to, c)));
     if(next.length === connections.length) return;
     if(!knifeChanged) pushUndo();
     knifeChanged = true;
@@ -49466,7 +49537,7 @@ on(window, 'keydown', e => {
         if(isEditableTarget(document.activeElement)) return;
         e.preventDefault();
         selected.clear();
-        nodes.forEach(node => selected.add(node.id));
+        visibleCanvasNodes().forEach(node => selected.add(node.id));
         refreshSelectionVisuals();
     }
     if((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'd') {
@@ -49712,6 +49783,7 @@ function restoreEditorSurface(){
 }
 
 function ensureEditorDomFromModel(){
+    refreshDeprecatedView();
     if(!nodesEl || !linksEl || !canvas) return;
     applyViewport();
     const live = new Map();
@@ -49721,6 +49793,7 @@ function ensureEditorDomFromModel(){
     nodes.forEach(node => {
         const size = defaultNodeSize(node.type);
         let el = live.get(node.id);
+        if(el) syncDeprecatedVisibility(el, node.id);
         if(!el){
             el = renderNode(node);
             nodesEl.appendChild(el);

@@ -15,8 +15,9 @@ export function estimateNodeSize(node: LayoutNode): { w: number; h: number } {
   return { w: 882, h: 496 };
 }
 
-function isDeprecated(node: LayoutNode): boolean {
-  return node.deprecated === true || node.agentLifecycle === 'discarded';
+// 替代关系只记录版本来源，未运行的原节点可能仍然可用。
+export function isNodeExplicitlyDeprecated(node: LayoutNode): boolean {
+  return node.deprecated === true || node.agentDeprecated === true || node.agentLifecycle === 'discarded';
 }
 
 function hasRunEvidence(node: LayoutNode): boolean {
@@ -28,7 +29,7 @@ function hasRunEvidence(node: LayoutNode): boolean {
 
 /** 手册 XV：只有真正运行过（有产物/失败）的旧节点才允许自动标废。 */
 export function shouldDeprecateReplacedNode(oldNode: LayoutNode | undefined): boolean {
-  return Boolean(oldNode && !isDeprecated(oldNode) && hasRunEvidence(oldNode));
+  return Boolean(oldNode && !isNodeExplicitlyDeprecated(oldNode) && hasRunEvidence(oldNode));
 }
 
 function overlaps(
@@ -64,7 +65,7 @@ function avoidOverlap(
 }
 
 function activeBottom(nodes: readonly LayoutNode[]): number {
-  const active = nodes.filter((node) => !isDeprecated(node));
+  const active = nodes.filter((node) => !isNodeExplicitlyDeprecated(node));
   if (!active.length) return LAYOUT_TOP;
   return Math.max(...active.map((node) => (Number(node.y) || LAYOUT_TOP) + estimateNodeSize(node).h));
 }
@@ -75,7 +76,7 @@ export function deprecatedRowPosition(
   connections: readonly LayoutNode[] = [],
 ): { x: number; y: number } {
   const size = estimateNodeSize(node);
-  const row = nodes.filter((item) => isDeprecated(item) && String(item.id || '') !== String(node.id || ''));
+  const row = nodes.filter((item) => isNodeExplicitlyDeprecated(item) && String(item.id || '') !== String(node.id || ''));
   const x = LAYOUT_COL_ANCHOR + row.length * (size.w + LAYOUT_GAP_X);
   return { x, y: avoidOverlap(x, activeBottom(nodes) + LAYOUT_GAP_Y * 3, size, nodes) };
 }
@@ -90,7 +91,7 @@ export function resolveLanePosition(
   connections: readonly LayoutNode[] = [],
 ): { x: number; y: number } {
   const size = estimateNodeSize(node);
-  if (isDeprecated(node)) return deprecatedRowPosition(node, nodes);
+  if (isNodeExplicitlyDeprecated(node)) return deprecatedRowPosition(node, nodes);
   const type = String(node.type || node.nodeType || 'image');
   const findNode = (id: string) => nodes.find((item) => String(item.id || '') === id);
   const tempId = String(node.tempId || node.id || '');
@@ -114,14 +115,14 @@ export function resolveLanePosition(
       const centers = upstream.map((item) => (Number(item.y) || LAYOUT_TOP) + estimateNodeSize(item).h / 2);
       y = centers.reduce((sum, value) => sum + value, 0) / centers.length - size.h / 2;
     } else {
-      const sameColumn = nodes.filter((item) => String(item.type || '') === 'video' && Number(item.x) === LAYOUT_COL_VIDEO && !isDeprecated(item));
+      const sameColumn = nodes.filter((item) => String(item.type || '') === 'video' && Number(item.x) === LAYOUT_COL_VIDEO && !isNodeExplicitlyDeprecated(item));
       y = sameColumn.length
         ? Math.max(...sameColumn.map((item) => (Number(item.y) || LAYOUT_TOP) + estimateNodeSize(item).h)) + LAYOUT_GAP_Y
         : LAYOUT_TOP + 300;
     }
   } else if (['generator', 'image', 'prompt'].includes(type)) {
     x = LAYOUT_COL_ANCHOR;
-    const sameColumn = nodes.filter((item) => ['generator', 'image', 'prompt'].includes(String(item.type || '')) && Number(item.x) === LAYOUT_COL_ANCHOR && !isDeprecated(item));
+    const sameColumn = nodes.filter((item) => ['generator', 'image', 'prompt'].includes(String(item.type || '')) && Number(item.x) === LAYOUT_COL_ANCHOR && !isNodeExplicitlyDeprecated(item));
     y = sameColumn.length
       ? Math.max(...sameColumn.map((item) => (Number(item.y) || LAYOUT_TOP) + estimateNodeSize(item).h)) + LAYOUT_GAP_Y
       : LAYOUT_TOP;
@@ -352,8 +353,8 @@ export function computeCanvasAutoLayout(
     };
   }
 
-  const deprecatedNodes = targetNodes.filter(isDeprecated);
-  const activeNodes = targetNodes.filter((n) => !isDeprecated(n));
+  const deprecatedNodes = targetNodes.filter(isNodeExplicitlyDeprecated);
+  const activeNodes = targetNodes.filter((n) => !isNodeExplicitlyDeprecated(n));
   const anchorPool = activeNodes.length ? activeNodes : targetNodes;
   const anchorXs = anchorPool.map((n) => Number(n.x)).filter(Number.isFinite);
   const anchorYs = anchorPool.map((n) => Number(n.y)).filter(Number.isFinite);

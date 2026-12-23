@@ -1,5 +1,6 @@
 import {
   Fragment,
+  useSyncExternalStore,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -48,7 +49,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { isInfiniteCanvasEditorOpen, applyServerCanvasMutation, observeCanvasMutation, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
+import { isInfiniteCanvasEditorOpen, applyServerCanvasMutation, observeCanvasMutation, getDeprecatedView, subscribeDeprecatedView, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
 import { CANVAS_GENERATOR_TYPES, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
 import { referenceClampLabels } from '../core/referencePrompt';
@@ -994,8 +995,7 @@ export function AgentFloatingPanel({
   }>>([]);
   const [artifactsOpen, setArtifactsOpen] = useState(false);
   const [artifactPath, setArtifactPath] = useState('');
-  const [hideDeprecated, setHideDeprecated] = useState(false);
-  const [deprecatedCount, setDeprecatedCount] = useState(0);
+  const { hideDeprecated, deprecatedCount } = useSyncExternalStore(subscribeDeprecatedView, getDeprecatedView);
   const [contextUsage, setContextUsage] = useState<{
     usedTokens: number;
     contextLimit: number;
@@ -4195,19 +4195,21 @@ export function AgentFloatingPanel({
                     <Maximize2 strokeWidth={1.65} aria-hidden="true" />
                   )}
                 </button>
-                <button
-                  type="button"
-                  className={menu === 'more' ? 'is-active' : undefined}
-                  data-agent-menu-trigger="more"
-                  aria-label="更多"
-                  title="更多"
-                  onClick={() => {
-                    setArtifactsOpen(false);
-                    setMenu((value) => (value === 'more' ? '' : 'more'));
-                  }}
-                >
-                  <MoreHorizontal strokeWidth={1.65} aria-hidden="true" />
-                </button>
+                {deprecatedCount > 0 && (
+                  <button
+                    type="button"
+                    className={menu === 'more' ? 'is-active' : undefined}
+                    data-agent-menu-trigger="more"
+                    aria-label="更多"
+                    title="更多"
+                    onClick={() => {
+                      setArtifactsOpen(false);
+                      setMenu((value) => (value === 'more' ? '' : 'more'));
+                    }}
+                  >
+                    <MoreHorizontal strokeWidth={1.65} aria-hidden="true" />
+                  </button>
+                )}
                 <button
                   type="button"
                   aria-label="收起面板"
@@ -4217,20 +4219,15 @@ export function AgentFloatingPanel({
                   <PanelRightClose strokeWidth={1.65} aria-hidden="true" />
                 </button>
               </div>
-              {menu === 'more' ? (
+              {deprecatedCount > 0 && menu === 'more' ? (
                 <div className="canvas-agent-menu canvas-agent-menu-more">
                   <button
                     type="button"
                     className={hideDeprecated ? 'is-checked' : ''}
-                    onClick={() => {
-                      const next = !hideDeprecated;
-                      const count = setHideDeprecatedNodes(next);
-                      setHideDeprecated(next);
-                      setDeprecatedCount(count);
-                    }}
+                    onClick={() => setHideDeprecatedNodes(!hideDeprecated)}
                   >
                     <span className="canvas-agent-menu-check">{hideDeprecated ? <Check aria-hidden="true" /> : null}</span>
-                    隐藏已废弃节点{deprecatedCount ? ` (${deprecatedCount})` : ''}
+                    隐藏已废弃节点（{deprecatedCount}）
                   </button>
                 </div>
               ) : null}

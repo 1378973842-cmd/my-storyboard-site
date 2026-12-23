@@ -167,14 +167,15 @@ export const IMMUTABLE_NODE_MEDIA_FIELDS = Object.freeze([
 ] as const);
 
 const CREATE_NODES_LEAD = 'Propose one or more workflow nodes. Use stable tempId values. Reference edges from {{nodeId}} tokens in prompt and referenceImageNodeIds / referenceNodeIds are automatically created and confirmed in autoConnectedEdges, so do not make an extra connect_workflow_edges call for those reference links. Video nodes sourced from dialogue must carry strict fidelity metadata; never invent measured speech duration. Node type selection: use "generator" for text-to-image, "video" for text-to-video, "prompt" for text content. "image" is a static display node for existing images — it cannot be executed. Do not propose execution for image nodes. For video nodes, put the complete final video prompt directly in initialParams.prompt; never use the literal __FROM_VIDEO_PROMPT_TAG__. Write initialParams.prompt / text / story in the user\'s conversation language (or the script\'s language) — for Chinese chats, use natural, vivid, cinematic/photographic Chinese instead of translating to English unless explicitly requested or rendering literal English on-screen text/logos, while preserving {原文} dialogue and {{node_key}} tokens.';
+const EDIT_POLICY = '未锁节点已生成成功、无下游引用且仅修改 prompt、模型、比例或分辨率时，优先原地 update_node_config，重跑另提审批。有已生效下游先列影响请用户选择；保留对照建独立版本，不标废；更换参考图或首尾帧须新建并重连。';
 const CREATE_NODES_TAIL = '不填 model 时使用该 provider 的默认模型。同一批新建的节点如果不指定 model，会全部落到同一个默认值。可选值见上下文的 availableModels。';
 
 export function describeCreateCanvasNodes(keys: readonly string[]): string {
-  return `${CREATE_NODES_LEAD} Accepted initialParams keys: ${keys.join(', ')}. ${CREATE_NODES_TAIL}`;
+  return `${CREATE_NODES_LEAD} Accepted initialParams keys: ${keys.join(', ')}. ${CREATE_NODES_TAIL} ${EDIT_POLICY}`;
 }
 
 export function describeUpdateNodeConfig(keys: readonly string[]): string {
-  return `Propose safe configuration changes such as prompts, models, ratios, camera movement, or readable title/name for unnamed uploaded reference image nodes (e.g. IMG_0431). Write updated prompt/text/story in the user's conversation language (or script language) — use vivid cinematic/photographic Chinese for Chinese chats rather than translating to English unless requested or for literal English on-screen text/logos, while preserving {原文} dialogue and {{node_key}} tokens. Accepted patch keys: ${keys.join(', ')}.`;
+  return `Propose safe configuration changes such as prompts, models, ratios, camera movement, or readable title/name for unnamed uploaded reference image nodes (e.g. IMG_0431). Write updated prompt/text/story in the user's conversation language (or script language) — use vivid cinematic/photographic Chinese for Chinese chats rather than translating to English unless requested or for literal English on-screen text/logos, while preserving {原文} dialogue and {{node_key}} tokens. ${EDIT_POLICY} Accepted patch keys: ${keys.join(', ')}.`;
 }
 
 export function rejectUnknownCanvasParamKeys(actions: CanvasAction[]): void {

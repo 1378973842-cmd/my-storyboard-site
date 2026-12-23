@@ -1,5 +1,6 @@
 import type { CanvasAction, CanvasNodeSnapshot, CanvasSnapshot } from '../types';
 import { downstreamImpactPaths, nodeHasGeneratedOutput } from './invalidation';
+import { isNodeExplicitlyDeprecated, shouldDeprecateReplacedNode } from './canvasLayout';
 import { referenceCapsuleLabel } from './referencePrompt';
 
 export const MAX_REBUILDS = 3;
@@ -94,7 +95,7 @@ export function settleAgentStaleAfterExecution(
 export function nodeLifecycle(node: CanvasNodeSnapshot | undefined): NodeLifecycle {
   if (!node) return 'created';
   if (String(node.runStatus || '') === 'failed' || String(node.runError || '').trim()) return 'discarded';
-  if (node.agentLifecycle === 'discarded') return 'discarded';
+  if (isNodeExplicitlyDeprecated(node)) return 'discarded';
   if (nodeHasGeneratedOutput(node) && !node.agentStale) return 'effective';
   return 'created';
 }
@@ -364,7 +365,7 @@ export function applyRebuildGuards(actions: CanvasAction[], snapshot: CanvasSnap
     if (count > MAX_REBUILDS) {
       throw new Error(`「${nodeLabel(source)}」已重建 ${MAX_REBUILDS} 次，停止继续替换。`);
     }
-    discards.push({
+    if (shouldDeprecateReplacedNode(source)) discards.push({
       type: 'update_node_params',
       nodeId: replaces,
       patch: {
