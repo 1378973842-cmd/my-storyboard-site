@@ -3,6 +3,7 @@ export interface VideoCapability {
   id: string;
   label: string;
   family: 'hailuo' | 'spark' | 'seedance' | 'happywan' | 'kling';
+  mentionSyntax?: 'seedance' | 'happywan';
   aliases: string[];
   min: number;
   max: number;
@@ -30,12 +31,12 @@ const legacy = {
   ratios, max: 15, maxImages: 9, maxVideos: 3, maxAudios: 3, returnLastFrame: false,
 };
 const globalSeed = {
-  family: 'seedance', min: 4, max: 30, smart: '-1', ratios, defaultResolution: '720p',
+  family: 'seedance', mentionSyntax: 'seedance', min: 4, max: 30, smart: '-1', ratios, defaultResolution: '720p',
   maxImages: 30, maxVideos: 10, maxAudios: 10, minClipSeconds: 2, maxTotalSeconds: 30,
   modes: ['auto', 'reference', 'edit', 'extend'], audio: true, returnLastFrame: true,
 } as const;
 const wan = {
-  family: 'happywan', min: 2, max: 45, smart: 'auto', ratios, defaultResolution: '720p',
+  family: 'happywan', mentionSyntax: 'happywan', min: 2, max: 45, smart: 'auto', ratios, defaultResolution: '720p',
   maxImages: 50, maxVideos: 10, maxAudios: 10, minClipSeconds: 2, maxTotalSeconds: 45,
   modes: ['reference', 'edit', 'extend', 'auto'], audio: true, returnLastFrame: true,
   inputVideoBilledPerSecond: true,
@@ -45,7 +46,7 @@ export const VIDEO_MODELS: VideoCapability[] = [
   { ...legacy, id: 'hailuo-h3', family: 'hailuo', label: '海螺 H3',
     aliases: ['minimax-hailuo-h3', 'hailuo-h3-multimodal'], min: 5, audio: false,
     resolutions: ['768P', '2K'], defaultResolution: '768P' },
-  { ...legacy, id: 'seedance-2.0', family: 'spark', label: 'Seedance 2.0',
+  { ...legacy, id: 'seedance-2.0', family: 'spark', mentionSyntax: 'seedance', label: 'Seedance 2.0',
     aliases: ['seedance-2', 'seedance2.0', 'sparkvideo-2.0', 'spark-video-2.0'], min: 4,
     resolutions: sparkSizes, defaultResolution: '720p', audio: true },
   { ...globalSeed, id: 'seedance-2.5-global', label: 'Seedance 2.5 Global', aliases: ['seedance-2.5'],

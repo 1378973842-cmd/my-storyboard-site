@@ -1,3 +1,4 @@
+import { buildVideoReferenceIndex, bindLegacyVideoPrompt, videoPromptParts, compileVideoPrompt } from '../videoPromptReferences.ts';
 import { VIDEO_MODELS, videoCapability, videoRatios, videoIssue, clipDurationIssue } from '../videoModelCapabilities.ts';
 /* eslint-disable */
 /** Infinite canvas engine — scoped to canvasRoot. */
@@ -2247,6 +2248,9 @@ function isSparkVideo20Model(model){
     return videoCapability(model)?.id === 'seedance-2.0';
 }
 function supportsVideoMentions(model){
+    return Boolean(modelProfile(model)?.mentionSyntax);
+}
+function hasSeedanceControls(model){
     return ['spark','seedance'].includes(modelProfile(model)?.family);
 }
 function videoTaskMode(c, node){
@@ -2268,7 +2272,7 @@ function applyVideoModelDefaults(node){
         || (isSparkVideo20Model(c.id) && ['2kp','1440p'].includes(raw) ? '2k' : c.defaultResolution);
     const ratio = String(node.aspectRatio || node.ratio || '').trim();
     node.aspectRatio = videoRatios(c, node.resolution, mode).includes(ratio) ? ratio : 'adaptive';
-    if(supportsVideoMentions(c.id)) node.realPersonMode ??= true;
+    if(hasSeedanceControls(c.id)) node.realPersonMode ??= true;
     if(c.audio) node.generateAudio ??= true;
 }
 function videoDurationBounds(model){
@@ -6230,7 +6234,7 @@ function pullFocusedEditableIntoModel(){
         const node = nodes.find(n => n.id === imageGenDockNodeId);
         if(!node) return;
         if(el.classList?.contains('gen-dock-prompt') || el.classList?.contains('ms-local-prompt') || el.classList?.contains('video-local-prompt')){
-            node.prompt = value;
+            if(value !== el.paintedVideoValue) node.prompt = value;
         } else if(el.classList?.contains('gen-dock-count-input')){
             node.count = Math.max(1, Math.min(8, Math.round(Number(value) || 1)));
         }
@@ -28490,7 +28494,8 @@ function remountImageGenDock(node){
         if(!ta || document.activeElement !== ta) return null;
         if(ta.dataset?.promptCapsules){
             const caret = promptEditorCaret(ta);
-            return { value: promptEditorValue(ta), start: caret, end: caret, capsules: true };
+            const value = promptEditorValue(ta);
+            return { value: value === ta.paintedVideoValue ? node.prompt : value, start: caret, end: caret, capsules: true };
         }
         return {
             value: ta.value,
@@ -28547,7 +28552,7 @@ function remountImageGenDock(node){
             if(ta.dataset?.promptCapsules){
                 const next = typeof keepPrompt.value === 'string' ? keepPrompt.value : (node.prompt || '');
                 paintVideoPrompt(ta, next, node);
-                node.prompt = next;
+                if(next !== node.prompt) node.prompt = next;
                 try {
                     ta.focus({ preventScroll: true });
                     placePromptCaret(ta, Number(keepPrompt.start) || 0);
@@ -35753,7 +35758,7 @@ function videoDockSizePanelHtml(node){
     const aspectOpts = videoRatios(c, resolution, mode)
         .map(v => `<option value="${v}" ${v === aspect ? 'selected' : ''}>${v === 'adaptive' ? 'adapt' : v}</option>`).join('');
     const labels = {native1080p:'原生1080p', native4k:'原生4K'};
-    if(supportsVideoMentions(node.model)) Object.assign(labels, {'1080p':'1080p超分','2k':'2K超分','4k':'4K超分'});
+    if(hasSeedanceControls(node.model)) Object.assign(labels, {'1080p':'1080p超分','2k':'2K超分','4k':'4K超分'});
     if(c.frameRoles) labels['480p'] = '480p 样片';
     const resPairs = c.resolutions.map(v => [v, labels[v] || v]);
     const resOpts = resPairs
@@ -35783,7 +35788,7 @@ function videoDockAdvancedHtml(node){
     const toggles = [];
     const fields = [];
     if(c?.audio) toggles.push(['generateAudio',tr('canvas.videoGenerateAudio')]);
-    if(supportsVideoMentions(node.model)) toggles.push(['realPersonMode',tr('canvas.videoRealPersonMode')]);
+    if(hasSeedanceControls(node.model)) toggles.push(['realPersonMode',tr('canvas.videoRealPersonMode')]);
     if(c && c.family !== 'hailuo') toggles.push(['watermark',tr('canvas.videoWatermark')]);
     if(c?.returnLastFrame){
         toggles.push(['returnLastFrame','返回尾帧']);
@@ -35867,37 +35872,48 @@ function videoDockShellHtml(node){
         </div>
     `;
 }
-/** Seedance @ 引用：编号与 runVideoNode 的 imageUrls / videoUrls / audioUrls 一致 */
+// Keep historical ordinals bound to their original material across live reorders.
+const legacyVideoBindings = new Map();
+let bindingCanvasId;
+function boundVideoText(node, sourceId, raw, index){
+    if(bindingCanvasId !== canvas?.id){
+        legacyVideoBindings.clear();
+        bindingCanvasId = canvas?.id;
+    }
+    const key = JSON.stringify([node.id, sourceId]);
+    const text = String(raw || '');
+    if(!/@(?:Image|Video|Audio)[ \t]*\d/i.test(text)){
+        legacyVideoBindings.delete(key);
+        return text;
+    }
+    const saved = legacyVideoBindings.get(key);
+    if(saved?.text === text) return saved.bound;
+    const bound = bindLegacyVideoPrompt(text, index);
+    legacyVideoBindings.set(key, {text, bound});
+    return bound;
+}
+function videoReferenceIndex(sources){
+    return buildVideoReferenceIndex(sources, ref => {
+        if(isMissingAssetUrl(ref.url)) return '';
+        if(isAudioUrl(ref.url)) return 'audio';
+        if(isVideoUrl(ref.url)) return 'video';
+        return mediaKindForRef(ref);
+    });
+}
+function videoEditorIndex(node){
+    // orderedSources normally reconciles node.inputs. Painting alone must not mutate it.
+    return videoReferenceIndex(orderedSources({...node}, generatorSources(node)));
+}
+function videoSubmission(node, sources, syntax){
+    const index = videoReferenceIndex(sources);
+    const compile = (id, text) => compileVideoPrompt(boundVideoText(node, id, text, index), index, syntax);
+    const parts = sources.map(s => compile(s.id, s.prompt));
+    parts.push(compile(node.id, node.prompt));
+    return { prompt:parts.filter(Boolean).join('\n\n'), refs:index.entries.map(({ref,kind}) => ({...ref,kind})),
+        signature:JSON.stringify(index.entries.map(item => [item.nodeId, item.kind, item.ref.url])) };
+}
 function sparkVideoMentionItems(node){
-    const sources = orderedSources(node, generatorSources(node));
-    const packed = sources.flatMap(src => (src.refs || []).map(ref => ({
-        url: ref.url,
-        kind: mediaKindForRef(ref),
-        preview: src.preview || ref.url,
-        sourceId: src.id,
-    }))).filter(item => item.url);
-    const byKind = {image: [], video: [], audio: []};
-    packed.forEach(item => {
-        if(byKind[item.kind]) byKind[item.kind].push(item);
-    });
-    const labelKey = {image: 'canvas.videoAtImage', video: 'canvas.videoAtVideo', audio: 'canvas.videoAtAudio'};
-    const tokenHead = {image: '@Image', video: '@Video', audio: '@Audio'};
-    const out = [];
-    ['image', 'video', 'audio'].forEach(kind => {
-        byKind[kind].forEach((item, i) => {
-            const n = i + 1;
-            out.push({
-                kind,
-                index: n,
-                token: `${tokenHead[kind]} ${n}`,
-                label: trf(labelKey[kind], {n}),
-                url: item.url,
-                preview: item.preview,
-                sourceId: item.sourceId,
-            });
-        });
-    });
-    return out;
+    return videoEditorIndex(node).entries;
 }
 function promptEditorMeasure(el, stop){
     let out = '';
@@ -35916,13 +35932,15 @@ function promptEditorMeasure(el, stop){
         }
         if(node.nodeType === Node.TEXT_NODE){ out += node.textContent || ''; return; }
         if(node.nodeType !== Node.ELEMENT_NODE) return;
+        if(node.dataset?.invalidMention){ out += node.dataset.invalidMention; return; }
         const id = node.dataset?.mentionId;
         if(id){ out += `{{${id}}}`; return; }
         if(node.tagName === 'BR'){ out += '\n'; return; }
         if((node.tagName === 'DIV' || node.tagName === 'P') && out && !out.endsWith('\n')) out += '\n';
         node.childNodes.forEach(walk);
     };
-    el.childNodes.forEach(walk);
+    if(stop?.node === el) walk(el);
+    else el.childNodes.forEach(walk);
     return out;
 }
 function promptEditorValue(el){
@@ -35961,8 +35979,8 @@ function placePromptCaret(el, offset){
         }
         if(node.nodeType !== Node.ELEMENT_NODE) return;
         const id = node.dataset?.mentionId;
-        if(id){
-            const len = id.length + 4;
+        if(id || node.dataset?.invalidMention){
+            const len = node.dataset.invalidMention?.length || id.length + 4;
             if(target <= seen){ place(node.parentNode, [...node.parentNode.childNodes].indexOf(node)); return; }
             seen += len;
             return;
@@ -35977,16 +35995,35 @@ function placePromptCaret(el, offset){
         sel.addRange(range);
     }
 }
-function videoPromptCapsule(id, host){
-    const source = nodes.find(item => item.id === id);
-    const order = referenceConnectionOrder(host?.id || '', id, connections, nodes);
-    const label = referenceCapsuleLabel(source, order);
+function videoPromptCapsule(id, host, part, source){
+    const entry = part?.entry;
     const span = document.createElement('span');
     span.className = 'canvas-agent-skill-chip canvas-agent-mention-pill';
     span.contentEditable = 'false';
-    span.dataset.mentionId = id;
-    const url = String(source?.url || source?.imageUrl || source?.coverUrl || '').trim();
-    if(url && source?.type !== 'video' && source?.type !== 'audio' && !isVideoUrl(url)){
+    if(id) span.dataset.mentionId = id;
+    else span.dataset.invalidMention = part.text;
+    if(part?.error){
+        span.classList.add('is-invalid-reference');
+        span.title = part.error + ' ' + part.text;
+        span.textContent = entry?.ambiguous ? '引用不明确' : '引用失效';
+        return span;
+    }
+    if(!part) source = nodes.find(item => item.id === id);
+    const url = String(entry?.ref.url || source?.url || source?.imageUrl || source?.coverUrl || '').trim();
+    const kind = entry?.kind || source?.mediaKind || source?.type;
+    const icon = kind === 'audio' || isAudioUrl(url) ? '♫' : kind === 'video' || isVideoUrl(url) ? '▶' : '';
+    const order = part ? 0 : referenceConnectionOrder(host?.id || '', id, connections, nodes);
+    const label = entry
+        ? [source?.title, source?.floatTitle, source?.name].map(s => String(s || '').trim())
+            .find(s => s && !/\.(?:jpe?g|png|webp|gif|bmp|mp4|webm|mov|m4v|mkv|mp3|wav|ogg|aac|flac|m4a)$/i.test(s)) || entry.label
+        : referenceCapsuleLabel(source, order);
+    if(entry) span.title = entry.label;
+    if(icon){
+        const badge = document.createElement('span');
+        badge.className = 'video-mention-icon';
+        badge.textContent = icon;
+        span.append(badge);
+    } else if(url){
         const img = document.createElement('img');
         img.className = 'canvas-agent-mention-pill-thumb';
         img.alt = '';
@@ -36012,6 +36049,27 @@ function videoPromptCapsule(id, host){
 }
 function paintVideoPrompt(el, prompt, host){
     const text = String(prompt || '');
+    const syntax = host?.type === 'video' && modelProfile(host.model)?.mentionSyntax;
+    if(syntax){
+        const index = videoEditorIndex(host);
+        const bound = boundVideoText(host, host.id, text, index);
+        const parts = videoPromptParts(bound, index);
+        const byId = new Map();
+        for(const part of parts) if(part.entry) byId.set(part.id, null);
+        if(byId.size) for(const n of nodes) if(byId.has(n.id)) byId.set(n.id, n);
+        const stamp = JSON.stringify([bound, parts.map(p => {
+            const n = byId.get(p.id);
+            return [p.error, p.entry?.label, p.entry?.ref.url, n?.title, n?.floatTitle, n?.name];
+        })]);
+        if(el.videoPromptStamp === stamp && promptEditorValue(el) === bound) return;
+        el.videoPromptStamp = stamp;
+        el.replaceChildren();
+        for(const part of parts){
+            el.append(part.entry || part.error ? videoPromptCapsule(part.id, host, part, byId.get(part.id)) : document.createTextNode(part.text));
+        }
+        el.paintedVideoValue = promptEditorValue(el);
+        return;
+    }
     el.replaceChildren();
     const re = /\{\{\s*([^{}]+?)\s*\}\}/g;
     let last = 0;
@@ -36056,7 +36114,12 @@ function insertSparkAtToken(ta, node, item, range){
     const end = promptEditorCaret(ta);
     const before = value.slice(0, start);
     const after = value.slice(end);
-    const token = `${item.token} `;
+    if(item.ambiguous || !item.nodeId){
+        closeSparkAtPicker();
+        softAlert('无法无歧义绑定，请将所需素材作为独立节点连接');
+        return;
+    }
+    const token = `{{${item.nodeId}}} `;
     const next = `${before}${token}${after}`;
     if(ta.dataset?.promptCapsules){
         paintVideoPrompt(ta, next, node);
@@ -36089,12 +36152,12 @@ function renderSparkAtPicker(wrap, ta, node, range){
         body = `<div class="spark-at-picker-empty">${escapeHtml(tr('canvas.videoAtNoMatch'))}</div>`;
     } else {
         body = items.map((item, i) => {
-            const thumb = item.kind === 'video'
-                ? `<video src="${escapeAttr(item.url)}" muted playsinline preload="metadata"></video>`
-                : `<img src="${escapeAttr(canvasThumbUrl(item.preview || item.url))}" data-full-src="${escapeAttr(item.url)}" alt="">`;
+            const thumb = item.kind === 'image'
+                ? `<img src="${escapeAttr(canvasThumbUrl(item.ref.url))}" data-full-src="${escapeAttr(item.ref.url)}" alt="">`
+                : `<span class="video-mention-icon">${item.kind === 'audio' ? '♫' : '▶'}</span>`;
             return `<button type="button" class="spark-at-option${i === 0 ? ' is-active' : ''}" data-spark-at-index="${i}" role="option">
                 <span class="spark-at-option-thumb">${thumb}</span>
-                <span class="spark-at-option-label">${escapeHtml(item.label)}</span>
+                <span class="spark-at-option-label">${escapeHtml(item.label)}${item.ambiguous ? "（请连接独立素材）" : ""}</span>
             </button>`;
         }).join('');
     }
@@ -36164,6 +36227,10 @@ function bindSparkVideoAtMentions(wrap, node, ta){
         }
     });
 }
+function refreshVideoCapsules(el, node){
+    if(!el || document.activeElement === el || !supportsVideoMentions(node.model)) return;
+    paintVideoPrompt(el, node.prompt || '', node);
+}
 function mountPromptCapsules(el, node){
     if(!el?.dataset?.promptCapsules) return;
     paintVideoPrompt(el, node.prompt || '', node);
@@ -36175,7 +36242,7 @@ function mountPromptCapsules(el, node){
         const next = `${value.slice(0, start)}${text}${value.slice(start)}`;
         paintVideoPrompt(el, next, node);
         placePromptCaret(el, start + text.length);
-        node.prompt = next;
+        node.prompt = promptEditorValue(el);
         touchBoardInteraction();
         scheduleSave();
     };
@@ -36203,6 +36270,7 @@ function bindVideoDockControls(wrap, node){
             if(supportsVideoMentions(node.model) && !event.isComposing) syncSparkAtPicker(wrap, localPrompt, node);
         };
         localPrompt.onfocus = () => touchBoardInteraction();
+        localPrompt.onblur = () => refreshVideoCapsules(localPrompt, node);
         bindSparkVideoAtMentions(wrap, node, localPrompt);
     }
 
@@ -38785,6 +38853,7 @@ function softRefreshGeneratorInputLists(gen){
     };
     if(imageGenDockNodeId === gen.id && imageGenDockEl){
         if(gen.type === 'video'){
+            refreshVideoCapsules(imageGenDockEl.querySelector('.gen-dock-prompt'), gen);
             fill(imageGenDockEl.querySelector('.gen-dock-refs'), 'dock');
             annotateVideoDockFrameRoles(imageGenDockEl.querySelector('.gen-dock-refs'), gen);
         } else if(gen.type === 'msgen') fill(imageGenDockEl.querySelector('.ms-img-list') || imageGenDockEl.querySelector('.input-list'));
@@ -39006,6 +39075,7 @@ function refreshGeneratorInputViews(){
                 const refs = dock?.querySelector?.('.gen-dock-refs');
                 const promptInputs = sources.filter(src => src.prompt && !src.refs?.length);
                 if(refs){
+                    if(gen.type === 'video') refreshVideoCapsules(dock.querySelector('.gen-dock-prompt'), gen);
                     renderGenDockImageInputs(refs, gen, gen.type === 'video' ? sources.filter(s => s.refs?.length) : imageInputs, promptInputs);
                     annotateVideoDockFrameRoles(refs, gen);
                 } else if(!editingDock && !isCanvasTextEditing()) remountImageGenDock(gen);
@@ -39322,7 +39392,10 @@ function syncGeneratorDockFieldsIntoNode(gen){
     const modelSelect = imageGenDockEl.querySelector('.model-select, .video-model');
     const providerSelect = imageGenDockEl.querySelector('.provider-select, .video-provider');
     const countInput = imageGenDockEl.querySelector('.gen-dock-count-input');
-    if(promptEl?.dataset?.promptCapsules) gen.prompt = promptEditorValue(promptEl);
+    if(promptEl?.dataset?.promptCapsules){
+        const value = promptEditorValue(promptEl);
+        if(value !== promptEl.paintedVideoValue) gen.prompt = value;
+    }
     else if(promptEl && typeof promptEl.value === 'string') gen.prompt = promptEl.value;
     if(modelSelect?.value) gen.model = modelSelect.value;
     if(providerSelect?.value) gen.apiProvider = providerSelect.value;
@@ -39554,13 +39627,18 @@ async function runVideoNode(nodeId, opts={}){
     }
     const loopCtx = opts.loopContext !== undefined ? opts.loopContext : loopContext;
     const sources = orderedSources(node, generatorSources(node, loopCtx));
-    const prompt = composeGeneratorPrompt(node, sources);
-    const allRefs = sources.flatMap(s => s.refs || []);
+    const cap = modelProfile(node.model);
+    if(!cap){ rejectCanvasAgentPrecondition(node, '不支持的视频模型，请重新选择', opts); return; }
+    let submission;
+    if(cap.mentionSyntax){
+        try { submission = videoSubmission(node, sources, cap.mentionSyntax); }
+        catch(error){ rejectCanvasAgentPrecondition(node, error.message, opts); return; }
+    }
+    const prompt = submission?.prompt ?? composeGeneratorPrompt(node, sources);
+    const allRefs = submission?.refs ?? sources.flatMap(s => s.refs || []);
     const refs = imageRefsOnly(allRefs);
     const videoRefs = videoRefsOnly(allRefs);
     const audioRefs = audioRefsOnly(allRefs);
-    const cap = modelProfile(node.model);
-    if(!cap){ rejectCanvasAgentPrecondition(node, '不支持的视频模型，请重新选择', opts); return; }
     if(allRefs.some(ref => ref.url?.startsWith('blob:'))){
         rejectCanvasAgentPrecondition(node, '参考素材仍在上传，请稍后再运行', opts);
         return;
@@ -39599,7 +39677,7 @@ async function runVideoNode(nodeId, opts={}){
         watermark:Boolean(node.watermark),
         camerafixed:Boolean(node.cameraFixed),
         generate_audio:node.generateAudio ?? cap.audio,
-        real_person_mode:node.realPersonMode !== false,
+        real_person_mode:cap.mentionSyntax === 'seedance' ? node.realPersonMode !== false : undefined,
         canvas_id: canvas?.id || '',
         node_id: node.id || '',
         ...(node.fidelity && typeof node.fidelity === 'object'
@@ -39622,9 +39700,15 @@ async function runVideoNode(nodeId, opts={}){
         } finally { checkingVideoInputs.delete(node); }
         if(owner !== canvas?.id || !nodes.includes(node) || isNodeDisabled(node)) return;
         const current = orderedSources(node, generatorSources(node, loopCtx));
-        if(node.model !== videoBody.model && modelProfile(node.model)?.id !== cap.id ||
-            composeGeneratorPrompt(node, current) !== prompt ||
-            JSON.stringify(current.flatMap(s => s.refs || []).map(r => r.url)) !== JSON.stringify(allRefs.map(r => r.url))){
+        let checked;
+        if(cap.mentionSyntax){
+            try { checked = videoSubmission(node, current, cap.mentionSyntax); }
+            catch(error){ rejectCanvasAgentPrecondition(node, error.message, opts); return; }
+        }
+        if(modelProfile(node.model)?.id !== cap.id ||
+            (checked?.prompt ?? composeGeneratorPrompt(node, current)) !== prompt ||
+            (checked ? checked.signature !== submission.signature :
+                JSON.stringify(current.flatMap(s => s.refs || []).map(r => r.url)) !== JSON.stringify(allRefs.map(r => r.url)))){
             rejectCanvasAgentPrecondition(node, '核验期间输入已变更，请重新运行', opts);
             return;
         }

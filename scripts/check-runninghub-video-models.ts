@@ -1,3 +1,4 @@
+import * as references from '../src/lib/videoPromptReferences';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -132,15 +133,18 @@ try {
   const from = engine.indexOf('async function runVideoNode(');
   const source = engine.slice(from, engine.indexOf('    const pendingIds =', from));
   assert(from > 0 && source.includes('const videoBody'));
-  async function fromDock(model: string, duration: number, refs: any[]) {
-    const node = { id: 'v', model, duration };
+  async function fromDock(model: string, duration: number, refs: any[], prompt = 'test', mutate?: () => void) {
+    const node = { id: 'v', type: 'video', model, duration, prompt };
     const ctx = { nodes: [node], canvas: { id: 'test' }, isNodeDisabled: () => false, agentPendingCount: () => 0,
-      loopContext: null, generatorSources: () => [{ refs }], orderedSources: (_: unknown, s: unknown) => s,
+      loopContext: null, generatorSources: () => refs.map((r, i) => ({ id: r.id || 'ref' + i, refs: [r] })),
+      ...references, isMissingAssetUrl: () => false, isVideoUrl: (u: string) => u.endsWith('.mp4'),
+      isAudioUrl: (u: string) => u.endsWith('.wav'), orderedSources: (_: unknown, s: unknown) => s,
       composeGeneratorPrompt: () => 'test', resolveVideoProviderId: () => "runninghub", modelProfile: videoCapability, videoIssue, clipDurationIssue,
-      checkingVideoInputs: new WeakSet(), referenceSeconds: async () => 3, runSnapshot: () => ({}),
+      checkingVideoInputs: new WeakSet(), referenceSeconds: async () => { mutate?.(); return 3; }, runSnapshot: () => ({}),
       rejectCanvasAgentPrecondition: (_: unknown, reason: string) => { throw Error(reason); },
     };
-    const helpers = engine.slice(engine.indexOf('function mediaKindForRef('), engine.indexOf('function mediaKindForNode('));
+    const helpers = engine.slice(engine.indexOf('const legacyVideoBindings'), engine.indexOf('function sparkVideoMentionItems('))
+      + engine.slice(engine.indexOf('function mediaKindForRef('), engine.indexOf('function mediaKindForNode('));
     return new Function(...Object.keys(ctx), helpers + source + 'return videoBody; } return runVideoNode("v",{agent:true})')(...Object.values(ctx));
   }
   const audio = { kind: 'audio', url: host + '/sample.wav' };
@@ -181,6 +185,36 @@ try {
   assert(db.prepare('SELECT 1 FROM canvas_media_usage WHERE cost_usd=0.29 AND unpriced=0').get());
   assert(db.prepare('SELECT 1 FROM canvas_media_usage WHERE model=? AND unpriced=1').get(kling.id));
   console.log('PASS Kling ordered roles, automatic duration, upstream fees and unpriced usage records');
+
+  const mixed = [
+    { id: 'a', kind: 'image', url: img }, { id: 'motion:preview', ...video },
+    { id: 'b', kind: 'image', url: img }, { id: 'song', ...audio },
+  ];
+  const prompt = '{{b}} {{motion}} {{a}} {{song}} {{b}}';
+  for (const c of VIDEO_MODELS.filter(m => m.mentionSyntax)) {
+    const body = await fromDock(c.id, 10, mixed, prompt);
+    assert.equal(body.real_person_mode, c.mentionSyntax === 'seedance' ? true : undefined);
+    await post(c.id, body);
+    const sent = calls.at(-1)!.body;
+    assert.equal(sent.prompt, c.mentionSyntax === 'seedance'
+      ? '@Image2 @Video1 @Image1 @Audio1 @Image2' : '图2 视频1 图1 音频1 图2');
+    assert.deepEqual(sent.imageUrls, [host + '/asset' + (uploads - 1), host + '/asset' + uploads]);
+    assert.deepEqual(sent.videoUrls, [video.url]);
+    assert.deepEqual(sent.audioUrls, [audio.url]);
+  }
+  const unique = await fromDock(seed.id, 10, [mixed[0], mixed[0], { ...mixed[2], id: 'local:b' }], '{{local:b}} {{a}} {{a}}');
+  assert.equal(unique.prompt, '@Image2 @Image1 @Image1');
+  assert.equal(unique.images.length, 2);
+  const old = await fromDock(wan.id, 10, mixed, '@Image 2 @Video1 @Image1 @Audio 1');
+  assert.equal(old.prompt, '图2 视频1 图1 音频1');
+  const reordered = await fromDock(seed.id, 10, [...mixed].reverse(), prompt);
+  assert.equal(reordered.prompt, '@Image1 @Video1 @Image2 @Audio1 @Image1');
+  for (const bad of ['{{missing}}', '{{motion:preview}}', '@Video 2', '@Image0', '@Audio8']) {
+    await assert.rejects(fromDock(seed.id, 10, mixed, bad), /引用失效/);
+  }
+  const removed = [...mixed];
+  await assert.rejects(fromDock(seed.id, 10, removed, prompt, () => { removed.length = 0; }), /引用失效/);
+  console.log('PASS six models, ordered multi-media references, legacy ordinals and stale references during duration checks');
 
   immediate = false;
   const task = await post(seed.id, { duration: 30 }, 200, true);

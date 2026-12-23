@@ -1,81 +1,183 @@
-/**
- * Seedance 2.0 提示词 @ 引用选择器
- */
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+// Run the actual editor functions in a temporary, offline Chromium document.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { buildSync } from 'esbuild';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const eng = fs.readFileSync(path.join(root, "src/lib/infiniteCanvas/canvasEngine.js"), "utf8");
-const css = fs.readFileSync(path.join(root, "src/components/InfiniteCanvas/infinite-canvas.css"), "utf8");
-const i18n = fs.readFileSync(path.join(root, "public/canvas/i18n-canvas.js"), "utf8");
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const read = f => fs.readFileSync(path.join(root, f), 'utf8');
+const engine = read('src/lib/infiniteCanvas/canvasEngine.js');
+const css = read('src/components/InfiniteCanvas/infinite-canvas.css');
+const i18n = read('public/canvas/i18n-canvas.js');
+for (const name of ['.spark-at-picker', '.video-mention-icon', '.is-invalid-reference']) assert(css.includes(name));
+for (const key of ['canvas.videoAtPickerTitle', 'canvas.videoPromptAtHint']) assert(i18n.includes(key));
 
-function sparkAtQueryAtCursor(value, pos) {
-  const before = String(value || "").slice(0, pos);
-  const at = before.lastIndexOf("@");
-  if (at < 0) return null;
-  const query = before.slice(at + 1);
-  if (/[\s\n]/.test(query)) return null;
-  return { start: at, query };
+function section(start, end) {
+  const i = engine.indexOf(start), j = engine.indexOf(end, i + 1);
+  assert(i >= 0 && j > i, start);
+  return engine.slice(i, j);
 }
 
-function filterSparkAtMentions(items, query) {
-  const q = String(query || "")
-    .trim()
-    .toLowerCase()
-    .replace(/^@/, "")
-    .replace(/\s+/g, "");
-  if (!q) return items;
-  return items.filter((item) => {
-    const hay = `${item.token} ${item.label} ${item.kind} ${item.index}`.toLowerCase().replace(/\s+/g, "");
-    return hay.includes(q) || String(item.index) === q;
-  });
+function exerciseEditor() {
+  let checks = 0;
+  function check(value, label) {
+    if (!value) throw Error(label);
+    checks++;
+  }
+  const wrap = document.createElement('div');
+  const el = document.createElement('div');
+  el.className = 'gen-dock-prompt';
+  el.contentEditable = 'true';
+  el.dataset.promptCapsules = '1';
+  wrap.append(el);
+  document.body.append(wrap);
+  const node = { type: 'video', id: 'host', model: 'seedance-2.5-global', prompt: '' };
+  const photo = { type: 'image', id: 'p', url: 'p.png' };
+  const movie = { type: 'video', id: 'v', previews: ['v.mp4'] };
+  const audio = { type: 'image', id: 'a', url: 'music.wav', mediaKind: 'image' };
+  const child = { type: 'image', id: 'child', url: 'child.png' };
+  const batch = { type: 'imageBatch', id: 'batch', items: ['child'] };
+  nodes.push(node, photo, movie, audio, child, batch);
+  const connect = n => connections.push({ from: n.id, to: node.id });
+  [photo, movie, audio, batch].forEach(connect);
+  const submit = () => videoSubmission(node, orderedSources({...node}, generatorSources(node)), modelProfile(node.model).mentionSyntax);
+  const key = key => el.dispatchEvent(new KeyboardEvent('keydown', {key, cancelable:true}));
+  const paint = () => refreshVideoCapsules(el, node);
+  bindVideoDockControls(wrap, node);
+  check(VIDEO_MODELS.filter(c => supportsVideoMentions(c.id)).length === 6, 'model count');
+  check(!hasSeedanceControls('happywan-prime') && hasSeedanceControls('seedance-2.0'), 'separate controls');
+  const ids = ['p','v','a','child'];
+  for (const mode of ['click','Enter','Tab']) {
+    node.model = mode === 'Tab' ? 'happywan-prime' : 'seedance-2.0';
+    for (const [i, id] of ids.entries()) {
+      el.focus();
+      el.textContent = '前@后';
+      placePromptCaret(el, 2);
+      el.dispatchEvent(new InputEvent('input'));
+      const buttons = wrap.querySelectorAll('[data-spark-at-index]');
+      check(buttons.length === 4 && buttons[2].textContent.includes('参考音频1'), 'picker labels');
+      check(!buttons[1].querySelector('img') && !buttons[2].querySelector('img'), 'media in picker');
+      if (mode === 'click') buttons[i].click();
+      else {
+        for (let k = 0; k < i; k++) key('ArrowDown');
+        key(mode);
+      }
+      const expected = '前{{' + id + '}} 后';
+      const chip = el.querySelector('[data-mention-id]');
+      check(node.prompt === expected && promptEditorValue(el) === expected, mode + ' ' + id);
+      check(chip?.contentEditable === 'false' && chip.dataset.mentionId === id, 'noneditable ' + id);
+      check(!!chip.querySelector('img') === (i === 0 || i === 3), 'image only thumbnail');
+      check(promptEditorCaret(el) === expected.length - 1, 'caret');
+      const agent = el.cloneNode(false);
+      paintVideoPrompt(agent, expected, node);
+      check(agent.innerHTML === el.innerHTML, 'Agent parity');
+    }
+  }
+  el.blur();
+  const count = saves;
+  const legacy = '@Image 1 @Video1 @Audio 1 @Image2 @Image1';
+  node.prompt = legacy;
+  paint();
+  el.focus();
+  el.blur();
+  check(promptEditorValue(el) === '{{p}} {{v}} {{a}} {{child}} {{p}}', 'legacy binding');
+  check(submit().prompt === '图1 视频1 音频1 图2 图1', 'wan');
+  node.inputs = ['batch:child','a','p','v:preview'];
+  node.model = 'seedance-2.6-global';
+  paint();
+  check(submit().prompt === '@Image2 @Video1 @Audio1 @Image1 @Image2', 'reordered');
+  check(submit().refs.length === 4 && node.prompt === legacy && saves === count, 'no write on paint or run');
+  el.focus();
+  el.append('!');
+  el.dispatchEvent(new InputEvent('input'));
+  check(node.prompt === '{{p}} {{v}} {{a}} {{child}} {{p}}!', 'lazy migration');
+  node.prompt = '{{child}}';
+  paint();
+  check(el.textContent.endsWith('!'), 'remote refresh respects focus');
+  el.blur();
+  el.dispatchEvent(new FocusEvent('blur')); // --dump-dom may lack OS window focus.
+  check(promptEditorValue(el) === node.prompt, 'refresh after blur');
+  function invalid(label) {
+    paint();
+    check(el.querySelector('.is-invalid-reference'), label + ' UI');
+    let error;
+    try { submit(); } catch(e) { error = e.message; }
+    check(/引用失效|无法无歧义绑定/.test(error), label + ' blocked');
+  }
+  node.prompt = '{{p}}';
+  photo.disabled = true;
+  invalid('disabled');
+  photo.disabled = false;
+  missingAssetUrls.add(photo.url);
+  invalid('missing URL');
+  missingAssetUrls.clear();
+  connections.shift();
+  invalid('disconnected');
+  connect(photo);
+  nodes.splice(nodes.indexOf(photo), 1);
+  invalid('deleted');
+  nodes.push(photo);
+  node.prompt = '{{v}}';
+  movie.previews = [];
+  invalid('no output');
+  node.prompt = '@Audio 9';
+  invalid('legacy out of range');
+  const stack = { type:'stack', id:'frames', images:['f1.png','f2.png'] };
+  nodes.push(stack);
+  connect(stack);
+  node.prompt = '{{frames}}';
+  invalid('ambiguous stack');
+  paintVideoPrompt(el, '图{{p}}', {id:'image-generator', type:'generator'});
+  check(promptEditorValue(el) === '图{{p}}' && el.querySelector('[data-mention-id="p"] img'), 'image prompt');
+  return checks;
 }
 
-const items = [
-  { token: "@Image 1", label: "图片1", kind: "image", index: 1 },
-  { token: "@Video 1", label: "视频1", kind: "video", index: 1 },
-];
-
-let failed = 0;
-const qCases = [
-  ["@Image 1 场景是@", null, ""],
-  ["hello @Im", null, "Im"],
-  ["a@b", 3, "b"],
-  ["@图", null, "图"],
-];
-for (const [value, posArg, expect] of qCases) {
-  const pos = posArg == null ? value.length : posArg;
-  const got = sparkAtQueryAtCursor(value, pos);
-  const q = got ? got.query : null;
-  if (q !== expect) {
-    console.error("FAIL query", { value, pos, expect, q });
-    failed += 1;
-  } else console.log("ok query", { value, q });
+const contents = `
+import { VIDEO_MODELS, videoCapability } from './src/lib/videoModelCapabilities.ts';
+import { buildVideoReferenceIndex, bindLegacyVideoPrompt, videoPromptParts, compileVideoPrompt } from './src/lib/videoPromptReferences.ts';
+import { referenceCapsuleLabel, referenceConnectionOrder } from './src/features/canvas-agent/core/referencePrompt.ts';
+const nodes=[], connections=[], canvas={id:'sample'}, loopContext=null, missingAssetUrls=new Set();
+let saves=0, sparkAtPickerState=null;
+const scheduleSave=()=>saves++, touchBoardInteraction=()=>{}, bindScrollableText=()=>{};
+const langIsEn=()=>false, tr=s=>s, escapeHtml=s=>s, escapeAttr=s=>s;
+const canvasThumbUrl=()=> 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=';
+const resolveVideoProviderId=s=>s, applyVideoModelDefaults=()=>{};
+const CANVAS_MEDIA_OUTPUT_TYPES=['video'], isGenConsoleNode=()=>true, generatorPreviewUrls=n=>n.previews;
+const outputImageName=s=>s, outputUrlValue=s=>s, isImageStackNode=n=>n.type==='stack', isMxShellFamilyAgent=()=>false;
+${section('const DEFAULT_VIDEO_MODELS', 'function videoTaskMode(')}
+${section('function isNodeDisabled(', 'function toggleSelectedNodesDisabled(')}
+${section('function isMissingAssetUrl(', '/**')}
+${section('function isAudioUrl(', 'function nodeTitleForMedia(')}
+${section('function isVideoUrl(', '/**')}
+${section('function imageStackGeneratorSources(', '/**')}
+${section('function mediaRefsFromNode(', 'function imageSourceIdsFor(')}
+${section('const legacyVideoBindings', 'const gearBtn = wrap.querySelector(\'.gen-dock-gear\')')}
 }
-
-const filtered = filterSparkAtMentions(items, "图");
-if (filtered.length !== 1 || filtered[0].kind !== "image") {
-  console.error("FAIL filter 图", filtered);
-  failed += 1;
-} else console.log("ok filter 图");
-
-const fileChecks = [
-  [eng.includes("function sparkVideoMentionItems"), "mention items helper"],
-  [eng.includes("tokenHead") && eng.includes("'@Image'") && eng.includes("'@Video'"), "RH @Image / @Video tokens"],
-  [eng.includes("bindSparkVideoAtMentions"), "bind spark at mentions"],
-  [eng.includes("syncSparkAtPicker"), "sync picker on input"],
-  [eng.includes("closeSparkAtPicker()"), "close on dock remove"],
-  [css.includes(".spark-at-picker"), "picker css"],
-  [i18n.includes("canvas.videoAtPickerTitle"), "i18n picker title"],
-  [i18n.includes("canvas.videoPromptAtHint"), "i18n prompt hint"],
-];
-for (const [ok, label] of fileChecks) {
-  if (!ok) {
-    console.error("FAIL:", label);
-    failed += 1;
-  } else console.log("ok file", label);
+try { document.body.textContent = 'PASS ' + (${exerciseEditor.toString()})(); }
+catch(e) { document.body.textContent = 'FAIL ' + e.stack; }
+`;
+const js = buildSync({ stdin:{contents, resolveDir:root}, bundle:true, platform:'browser', write:false }).outputFiles[0].text;
+const browser = [
+  process.env.CHROME_PATH,
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  '/usr/bin/chromium', '/usr/bin/google-chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+].find(p => p && fs.existsSync(p));
+assert(browser, 'Set CHROME_PATH to a Chromium executable');
+const dir = fs.mkdtempSync(path.join(tmpdir(), 'video-mentions-'));
+try {
+  const page = path.join(dir, 'test.html');
+  fs.writeFileSync(page, '<!doctype html><meta charset="utf-8"><body><script>' + js.replace(/<\/script/gi, '<\\/script') + '</script>');
+  const result = spawnSync(browser, ['--headless','--disable-gpu','--disable-background-networking',
+    '--no-first-run','--no-default-browser-check','--user-data-dir=' + path.join(dir,'profile'),
+    '--dump-dom', pathToFileURL(page).href], {encoding:'utf8', windowsHide:true, timeout:30000});
+  assert.equal(result.status, 0, result.error?.message);
+  const output = result.stdout.match(/<body>([^<]*)<\/body>/)?.[1];
+  assert.match(output || '', /^PASS \d+$/, output || 'Browser harness did not finish');
+  console.log('check-seedance-at-mention:', output, 'DOM checks (picker, capsules, reorder, lazy migration, stale inputs)');
+} finally {
+  fs.rmSync(dir, { recursive:true, force:true, maxRetries:4 });
 }
-
-if (failed) process.exit(1);
-console.log("check-seedance-at-mention: pass");
