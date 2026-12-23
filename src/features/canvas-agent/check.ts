@@ -4288,6 +4288,8 @@ function checkAgentVideoCapabilities() {
   ]), '');
   const rules = videoStrategyRules('HappyWan 参考视频', false);
   assert.match(rules, /单条长视频.*固定角色.*≥3 个空间.*画布无参考图.*不立项不强拆.*先出角色图.*纯文生直出.*不擅自建图/);
+  assert.match(rules, /情绪\/类型词.*≥30s.*1 轮 ask_user.*故事方向与画风.*自由输入.*具体画面或短片\/单图直接推进/);
+  assert.match(rules, /HappyWan 用 Standard.*默认 720p.*横屏 16:9.*Prime\/1080p\/4K\/HDR 仅在用户明确要求时启用/);
   assert.match(rules, /HappyWan.*输入参考视频按秒计费/);
   assert.match(rules, /升级正片.*单独获得用户确认/);
   assert.match(sd25Main, /纯文本提示词.*不发起付费生成/);
