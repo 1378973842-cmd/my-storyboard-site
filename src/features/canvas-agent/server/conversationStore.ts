@@ -756,6 +756,7 @@ export function appendCanvasAgentMessage(
 }
 
 export type CanvasAgentProposalOutcome = {
+  manualNodeIds?: string[];
   status: string;
   idMap?: Record<string, string>;
   error: string | null;
@@ -771,6 +772,27 @@ export function updateCanvasAgentProposalOutcome(
   proposalId: string,
   outcome: CanvasAgentProposalOutcome,
 ): number {
+  // 手动完成部分目标时只允许缩小原审批范围，迟到的结果不能重新打开已结算卡。
+  if (outcome.manualNodeIds) {
+    const done = new Set(outcome.manualNodeIds);
+    return db.transaction(() => {
+      const row = db.prepare(`SELECT id, metadata_json FROM canvas_agent_messages WHERE user_id = ?
+        AND json_extract(metadata_json, '$.proposal.id') = ?
+        AND json_extract(metadata_json, '$.proposal.status') = 'pending'`).get(userId, proposalId) as
+        { id: string; metadata_json: string } | undefined;
+      if (!row) return 0;
+      const data = JSON.parse(row.metadata_json);
+      const card = data.asks?.find((item: AskCard) => item.mode === 'approve_run_node') as AskCard | undefined;
+      if (!card?.node_keys?.length || !Array.isArray(data.proposal.actions)) return 0;
+      const keep = card.node_keys.filter(id => !done.has(data.proposal.idMap?.[id] || id));
+      if (!keep.length || keep.length === card.node_keys.length) return 0;
+      card.node_keys = keep;
+      data.proposal.actions = data.proposal.actions.filter((a: CanvasAction) =>
+        a.type !== 'execute_node_skill' || !done.has(data.proposal.idMap?.[a.nodeId] || a.nodeId));
+      return db.prepare('UPDATE canvas_agent_messages SET metadata_json = ? WHERE id = ? AND user_id = ?')
+        .run(JSON.stringify(data), row.id, userId).changes;
+    })();
+  }
   const update = db.prepare(
     `UPDATE canvas_agent_messages
      SET metadata_json = json_set(
@@ -784,6 +806,7 @@ export function updateCanvasAgentProposalOutcome(
      )
      WHERE user_id = ?
        AND json_extract(metadata_json, '$.proposal.id') = ?
+       AND (? = 0 OR json_extract(metadata_json, '$.proposal.status') = 'pending')
      RETURNING conversation_id AS conversationId, json_extract(metadata_json, '$.proposal.jobId') AS jobId,
        json_extract(metadata_json, '$.proposal.id') AS proposalId`
   );
@@ -796,6 +819,7 @@ export function updateCanvasAgentProposalOutcome(
     outcome.idMap ? JSON.stringify(outcome.idMap) : null,
     userId,
     proposalId,
+    outcome.reason === '已手动运行' ? 1 : 0,
   ];
   return db.transaction(() => {
     const rows = update.all(...params) as SettledProposal[];

@@ -359,6 +359,8 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           proposalId,
           {
             status,
+            ...(status === 'pending' && Array.isArray(req.body?.manualNodeIds)
+              ? { manualNodeIds: req.body.manualNodeIds.filter((id: unknown) => typeof id === 'string') } : {}),
             ...(status === 'applied' && req.body?.idMap && typeof req.body.idMap === 'object' && !Array.isArray(req.body.idMap)
               ? { idMap: req.body.idMap as Record<string, string> } : {}),
             error: typeof rawError === 'string' && rawError ? rawError : null,

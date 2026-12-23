@@ -2512,6 +2512,19 @@ export function registerCanvasAgentRoutes(
       let lastNonEmptyContent = extractTextLlmMessageContent(model, first).trim();
       const turnIdMap: Record<string, string> = {};
       const liveCreatedNodeIds: string[] = [];
+      // 收口预告与实际补卡共用筛选条件。发卡前重新读取，避免期间节点被删除。
+      const pendingLiveRuns = () => {
+        if (!conversation || !liveCreatedNodeIds.length) return [];
+        try {
+          const doc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+          const nodes = doc.nodes as Array<Record<string, unknown>>;
+          const edges = doc.connections as Array<Record<string, unknown>>;
+          return [...new Set(liveCreatedNodeIds)].filter(id => {
+            const node = nodes.find(n => n.id === id);
+            return node && (String(node.type || node.nodeType) !== 'video' || shouldAutoApproveVideoRun(id, nodes, edges));
+          });
+        } catch { return []; }
+      };
       const liveToolMemory = db && conversation
         ? listScopedAgentMemory(db, req.authUser?.id || '', conversation.canvas_id, 60).map((memory) => ({
           kind: String(memory.kind || ''),
@@ -2692,6 +2705,7 @@ export function registerCanvasAgentRoutes(
           },
           isProductionWorkflow: () => isProductionWorkflow(),
           closingPrompt: () => buildClosingPrompt(isProductionWorkflow()),
+          pendingRunCount: () => pendingLiveRuns().length,
           signal: controller.signal,
         });
         first = liveResult.first;
@@ -4443,24 +4457,7 @@ export function registerCanvasAgentRoutes(
             : action);
         const hasAsk = actionCalls.some((call) => call.function.name === 'ask_user');
         if (!hasAsk) {
-          let liveRunCanvas: ReturnType<typeof getCanvas> | null = null;
-          if (conversation) {
-            try {
-              liveRunCanvas = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
-            } catch { /* 画布读不到时不自动补视频运行，避免混批审批 */ }
-          }
-          const liveRunNodes = liveRunCanvas && Array.isArray(liveRunCanvas.nodes)
-            ? liveRunCanvas.nodes as Array<Record<string, unknown>>
-            : [];
-          const liveRunEdges = liveRunCanvas && Array.isArray(liveRunCanvas.connections)
-            ? liveRunCanvas.connections as Array<Record<string, unknown>>
-            : [];
-          for (const nodeId of liveCreatedNodeIds) {
-            const liveNode = liveRunNodes.find((node) => String(node.id || '') === nodeId);
-            const nodeType = String(liveNode?.type || liveNode?.nodeType || effectedNodes.find((node) => node.id === nodeId)?.nodeType || '');
-            if (nodeType === 'video' && (!liveRunCanvas || !liveNode || !shouldAutoApproveVideoRun(nodeId, liveRunNodes, liveRunEdges))) {
-              continue;
-            }
+          for (const nodeId of pendingLiveRuns()) {
             if (!actions.some((action) => action.type === 'execute_node_skill' && action.nodeId === nodeId)) {
               actions.push({ type: 'execute_node_skill', nodeId });
             }

@@ -35,7 +35,7 @@ import { sortBatchExecutions } from './core/executionOrder';
 import { buildChronologicalHistory, streamCanvasAgent } from './core/agentService';
 import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
-import { approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseInlineAskCards, withRunApproval } from './core/askCard';
+import { type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
 import { actionsReleasedForApproval, runScopeDigest, runScopeMatches } from './core/runApproval';
 import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettlement';
@@ -1352,9 +1352,13 @@ async function checkInterleavedTrace() {
   const original = globalThis.fetch;
   let ui: ExecutionTrace = { content: '' };
   try {
+    let canceled = false;
     globalThis.fetch = async (_, init) => {
       assert.deepEqual(JSON.parse(String(init?.body)).messages, [{ role: 'assistant', content: '最终答复。' }]);
-      return new Response(frames.join(''), { headers: { 'Content-Type': 'text/event-stream' } });
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode(frames.join(''))); },
+        cancel() { canceled = true; }, // 故意不发 EOF，done 必须立刻释放 reader
+      }), { headers: { 'Content-Type': 'text/event-stream' } });
     };
     await streamCanvasAgent({
       message: '继续', snapshot: blankSnapshot,
@@ -1371,6 +1375,7 @@ async function checkInterleavedTrace() {
         }
       },
     });
+    assert.equal(canceled, true);
   } finally {
     globalThis.fetch = original;
   }
@@ -3622,7 +3627,7 @@ assert.match(approvalPanelSource, /const pendingProposal = proposals\.some/);
 assert.match(approvalPanelSource, /jobWaiting && !pendingProposal/);
 assert.match(approvalPanelSource, /approveRunCard\(nodeIds\)/);
 assert.match(approvalPanelSource, /allNodesAlreadyRunForApproval/);
-assert.match(approvalPanelSource, /'已在画布手动运行'/);
+assert.match(approvalPanelSource, /settleManualRunApproval\(approvalId, card, proposal\)/);
 assert.match(approvalPanelSource, /检测到节点已在画布手动运行，旧审批卡已自动关闭。/);
 assert.match(approvalPanelSource, /runScopeMatches\(/);
 assert.match(approvalPanelSource, /cancelAgentTurn\(/);
@@ -7433,14 +7438,36 @@ async function checkApprovalIntegrity() {
     id: name, type: 'function' as const, function: { name, arguments: JSON.stringify(args) },
   });
   const read = call('view_image');
+  for (const model of ['moonshot:kimi-k3.1-pro', 'kimi-k3.1-pro', 'moonshotai/Kimi-K3.1-Pro']) {
+    assert.equal(calculateLlmCost(model, {inputTokens:1_000_000, cacheReadTokens:1_000_000,
+      cacheCreationTokens:1_000_000, outputTokens:1_000_000}, {cacheTtl:'5m'}).costUsd, 14.2);
+  }
+  const doneHandler = engineSlice(approvalPanelSource, "} else if (event.type === 'done') {", 'deliverProposalDone(');
+  const finish = new Function('useCanvasBridgeStore', 'conversationIdRef', `
+    const loadedCanvasIdRef = {current:'board'}, streamingRef = {current:true};
+    let busy = true;
+    const setStreaming = value => { busy = value; };
+    ${doneHandler.slice(doneHandler.indexOf('streamingRef.current = false;'))}
+    return busy || streamingRef.current;
+  `);
+  const bridge = useCanvasBridgeStore.getState();
+  bridge.setAgentActivity({ canvasId:'board', conversationId:'here', status:'running', updatedAt:1 });
+  assert.equal(finish(useCanvasBridgeStore, {current:'other'}), false);
+  assert.equal(useCanvasBridgeStore.getState().agentActivity?.status, 'running');
+  assert.equal(finish(useCanvasBridgeStore, {current:'here'}), false);
+  assert.equal(useCanvasBridgeStore.getState().agentActivity, null);
+  assert.equal(runApprovalBusy(false, 1, 'clean'), true);
+  assert.equal(runApprovalBusy(false, 0, 'dirty'), true);
   const create = call('create_canvas_nodes', { nodes: [{ tempId: 'ghost', nodeType: 'generator' }] });
   const response = (tool: typeof read) => ({ choices: [{ message: { tool_calls: [tool] } }] });
   const modes: boolean[] = [];
   const executed: string[] = [];
   const result = await runLiveReactEngine({
     first: response(read), messages: [], maxToolRounds: 12, parseToolCalls,
-    callTurnModel: async (_, useTools) => {
+    pendingRunCount: () => 4,
+    callTurnModel: async (messages, useTools) => {
       modes.push(useTools);
+      if (!useTools) assert.match(String(messages.at(-1)?.content), /自动为这 4 个新建节点弹出运行审批卡/);
       // 即使供应商无视最后一轮禁用工具的要求，路由也不能重放变更。
       return response(modes.length === 12 ? create : read);
     },
@@ -7506,6 +7533,25 @@ async function checkApprovalIntegrity() {
     });
     return job.id;
   }
+  const manualJob = createAgentJob(db, { userId: 'u', canvasId: 'board', conversationId, request: {} });
+  transitionAgentJob(db, 'u', manualJob.id, 'start');
+  transitionAgentJob(db, 'u', manualJob.id, 'ask', { result: { proposalId: 'manual' } });
+  appendCanvasAgentMessage(db, 'u', conversationId, 'assistant', '', {
+    proposal: { id: 'manual', jobId: manualJob.id, status: 'pending',
+      actions: ['a','b'].map(nodeId => ({type:'execute_node_skill', nodeId})) },
+    asks: collectAskCards([], '', ['a','b']),
+  });
+  const partial = { ...diskProposalOutcome({status:'pending'}), manualNodeIds: ['a'] };
+  assert.equal(updateCanvasAgentProposalOutcome(db, 'u', 'manual', partial), 1);
+  const stored = listCanvasAgentMessages(db, 'u', conversationId)[0].metadata;
+  assert.deepEqual((stored.asks as AskCard[])[0].node_keys, ['b']);
+  assert.deepEqual((stored.proposal as ActionProposal).actions, [{type:'execute_node_skill',nodeId:'b'}]);
+  assert.equal(getAgentJob(db, 'u', manualJob.id)?.status, 'waiting_approval');
+  const settledManual = diskProposalOutcome({status:'discarded',reason:'已手动运行'});
+  assert.equal(updateCanvasAgentProposalOutcome(db, 'u', 'manual', settledManual), 1);
+  assert.equal(getAgentJob(db, 'u', manualJob.id)?.status, 'done');
+  assert.equal(updateCanvasAgentProposalOutcome(db, 'u', 'manual', partial), 0);
+  assert.equal(approvalOutcomeLabel(['已手动运行']), '已手动运行');
   const other = waiting('other');
   for (const status of ['expired', 'discarded'] as const) {
     const id = waiting(status);

@@ -25,6 +25,9 @@ const DEFAULT_PRICING: Record<string, LlmPricing> = {
   'anthropic/claude': { input: 1.6, cacheWrite: 2.0, cacheRead: 0.08, output: 8.0 },
   'claude-sonnet-5-5': { input: 1.6, cacheWrite: 2.0, cacheWrite1h: 3.2, cacheRead: 0.08, output: 8.0 },
   'claude-opus-5-5': { input: 3.2, cacheWrite: 4.0, cacheWrite1h: 6.4, cacheRead: 0.16, output: 16.0 },
+  // https://platform.kimi.ai/docs/pricing/chat · USD / 百万 tokens，默认 5 分钟缓存。
+  'kimi-k3.1-pro': { input: 2, cacheWrite: 2, cacheWrite1h: 4, cacheRead: 0.2, output: 10 },
+  'kimi-k3.1-pro-highspeed': { input: 4, cacheWrite: 4, cacheWrite1h: 8, cacheRead: 0.2, output: 20 },
   'gpt-6.1-sol': { input: 1.6, cacheWrite: 0, cacheRead: 0, output: 8.0 },
   'gpt-6.2-sol': { input: 2, cacheWrite: 0, cacheRead: 0.10, output: 10 },
   'gpt-6.3-astra': { input: 8, cacheWrite: 0, cacheRead: 0.40, output: 40 },
@@ -71,6 +74,8 @@ export function pricingForModel(model: string, totalInputTokens = 0): LlmPricing
     if (name.startsWith(key)) return value;
   }
   if (DEFAULT_PRICING[name]) return DEFAULT_PRICING[name];
+  const kimi = /^(?:(?:moonshot(?:ai)?|kimi)\/)?(?:kimi[-_ ])?k3[.-]1[-_ ]pro([-_ ]highspeed)?$/i.exec(name);
+  if (kimi) return DEFAULT_PRICING[kimi[1] ? 'kimi-k3.1-pro-highspeed' : 'kimi-k3.1-pro'];
   if (/^anthropic\/claude/i.test(name)) return DEFAULT_PRICING['anthropic/claude'];
   if (/^qwen\//i.test(name)) {
     return totalInputTokens > 256_000 ? DEFAULT_PRICING['qwen/#high'] : DEFAULT_PRICING['qwen/'];

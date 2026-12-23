@@ -23,6 +23,7 @@ export function savedArtifactCards(logs: readonly Pick<AgentToolLog, 'state' | '
 }
 
 export function approvalOutcomeLabel(selected: readonly string[]): string {
+  if (selected.includes('已手动运行') || selected.includes('已在画布手动运行')) return '已手动运行';
   if (selected.includes('已过期')) return '已过期';
   if (selected.includes('拒绝')) return '已拒绝';
   if (selected.includes('先改提示词')) return '已退回修改';

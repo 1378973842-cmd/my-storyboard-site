@@ -957,7 +957,7 @@ export function AgentFloatingPanel({
   const askedRef = useRef(new Set<string>());
   // 批准后正在生成的节点：全部出结果后自动发一条系统通知，让模型接着往下走。
   const autoWatchRef = useRef(new Set<string>());
-  const manualWatchRef = useRef(false);
+  const manualWatchRef = useRef(new Map<string, string>()); // 手动提交的节点 → 原审批消息
   const autoWakeupRef = useRef(false);
   const wokenBatchSignaturesRef = useRef(new Set<string>());
   const pendingWakeupRef = useRef(new Set<string>());
@@ -1409,7 +1409,7 @@ export function AgentFloatingPanel({
     askHistoryRef.current = [];
     askedRef.current = new Set();
     autoWatchRef.current.clear();
-    manualWatchRef.current = false;
+    manualWatchRef.current.clear();
     anchorWatchRef.current = false;
     anchorWatchBaselineRef.current.clear();
     autoWakeupRef.current = false;
@@ -1458,7 +1458,7 @@ export function AgentFloatingPanel({
     checkedWakeupConversationRef.current = '';
     pendingFeedbackIdRef.current = '';
     autoWatchRef.current.clear();
-    manualWatchRef.current = false;
+    manualWatchRef.current.clear();
     anchorWatchRef.current = false;
     anchorWatchBaselineRef.current.clear();
     autoWakeupRef.current = false;
@@ -1532,7 +1532,7 @@ export function AgentFloatingPanel({
           cardId: card.id,
           mode: 'approve_run_node',
           ...(card.question ? { question: card.question } : {}),
-          selected: ['已过期'],
+          selected: [proposal?.reason === '已手动运行' ? '已手动运行' : '已过期'],
         };
         if (proposal?.status === 'pending') {
           expiredProposalIds.add(proposal.id);
@@ -1795,7 +1795,7 @@ export function AgentFloatingPanel({
       if (!actions.length) return;
       const runNodeIds = runNodeIdsOf(actions);
       if (runNodeIds.length) {
-        manualWatchRef.current = false;
+        manualWatchRef.current.clear();
         autoWatchRef.current.clear();
         runNodeIds.forEach((nodeId) => autoWatchRef.current.add(nodeId));
         wokenBatchSignaturesRef.current.delete([...runNodeIds].sort().join(','));
@@ -1965,20 +1965,21 @@ export function AgentFloatingPanel({
         cardId: card.id,
         mode: 'approve_run_node',
         ...(card.question ? { question: card.question } : {}),
-        selected: ['已在画布手动运行'],
+        selected: ['已手动运行'],
       },
     }));
     if (proposal) {
-      discardProposal(proposal);
-      void persistProposalOutcome(proposal.id, {
-        ...diskProposalOutcome(proposal),
-        status: 'discarded',
-      }).catch(() => { /* 持久化失败不阻塞本地收口 */ });
+      const outcome = { status: 'discarded' as const, reason: '已手动运行' };
+      updateProposal(proposal.id, outcome);
+      const jobId = jobIdOfProposal(proposal);
+      if (jobId && jobIdRef.current === jobId) jobIdRef.current = '';
+      setActiveJob(current => jobId && current?.id === jobId ? null : current);
+      // 现有 PATCH 在同一事务内只结束仍等待这张提案的作业。
+      void persistProposalOutcome(proposal.id, diskProposalOutcome(outcome))
+        .catch(() => setError('手动运行已完成，但审批记录同步失败。'));
     }
-    setActiveJob((current) => (current && current.status === 'waiting_approval' ? null : current));
-    setJobNoticeHidden(true);
     setNotice('检测到节点已在画布手动运行，旧审批卡已自动关闭。');
-  }, [discardProposal]);
+  }, [jobIdOfProposal, updateProposal]);
 
   const expireRunApproval = useCallback((messageId: string, card: AskCard, proposal?: ActionProposal) => {
     const key = `${messageId}:${card.id}`;
@@ -2223,6 +2224,12 @@ export function AgentFloatingPanel({
         setStreaming(false);
         finishTurn(assistantId);
       } else if (event.type === 'done') {
+        streamingRef.current = false;
+        setStreaming(false);
+        const bridge = useCanvasBridgeStore.getState();
+        const activity = bridge.agentActivity;
+        if (activity?.status === 'running' && activity.canvasId === loadedCanvasIdRef.current
+          && activity.conversationId === conversationIdRef.current) bridge.setAgentActivity(null);
         deliverProposalDone(assistantId, finishTurn, () => {
           flushProposalWriteQueue(
             writeQueueRef.current,
@@ -2425,7 +2432,7 @@ export function AgentFloatingPanel({
         return approvalTargetIds(card, card.node_keys?.length ? undefined : proposal, id => lastIdMapRef.current[id] || id);
       });
       if (watchManualApprovalTarget(autoWatchRef.current, wokenBatchSignaturesRef.current, targets, detail.nodeId)) {
-        manualWatchRef.current = true;
+        manualWatchRef.current.set(detail.nodeId, messageId);
       }
     };
     window.addEventListener('canvas-agent:manual-submitted', submitted);
@@ -2478,9 +2485,39 @@ export function AgentFloatingPanel({
       alreadyWoken: wokenBatchSignaturesRef.current.has([...wakeCandidates].sort().join(',')),
     });
     if (decision.action !== 'wake') return;
-    const manuallySubmitted = manualWatchRef.current;
+    const manual = manualWatchRef.current;
+    const manuallySubmitted = manual.size > 0;
+    if (manuallySubmitted && applyingRef.current) return;
+    if (manuallySubmitted && approvalId) {
+      const done = decision.done.filter(id => manual.get(id) === approvalId);
+      const card = approvals[0];
+      const proposal = proposalsRef.current.find(p => localId ? p.id === localId
+        : p.messageId === approvalId && p.actions.some(a => a.type === 'execute_node_skill'));
+      const resolve = (id: string) => lastIdMapRef.current[id] || id;
+      if (done.length && card && !askedRef.current.has(`${approvalId}:${card.id}`) && proposal?.status === 'pending') {
+        const targets = approvalTargetIds(card, card.node_keys?.length ? undefined : proposal, resolve);
+        const remaining = targets.filter(id => !done.includes(id));
+        if (targets.length && !remaining.length) {
+          settleManualRunApproval(approvalId, card, proposal);
+          if (localId) setLocalRunCards({});
+        } else if (remaining.length < targets.length) {
+          const next = { ...card, node_keys: remaining };
+          const scope = runScopeRef.current.get(`${approvalId}:${card.id}`);
+          // 缩小范围时不能把用户后来改过的参数重新认作原审批内容。
+          if (runScopeMatches(scope, nodes, targets, getCanvasSnapshot().connections)) rememberRunScope(approvalId, next);
+          if (localId) setLocalRunCards({ [localId]: next });
+          else setMessages(items => items.map(m => m.id !== approvalId ? m : {
+            ...m, asks: m.asks?.map(a => a.id === card.id ? next : a),
+          }));
+          updateProposal(proposal.id, { actions: proposal.actions.filter(a =>
+            a.type !== 'execute_node_skill' || !done.includes(resolve(a.nodeId))) });
+          if (!localId) void persistProposalOutcome(proposal.id, { ...diskProposalOutcome(proposal), manualNodeIds: done })
+            .catch(() => setError('剩余审批范围同步失败。'));
+        }
+      }
+    }
     autoWatchRef.current.clear();
-    manualWatchRef.current = false;
+    manualWatchRef.current.clear();
     anchorWatchRef.current = false;
     anchorWatchBaselineRef.current.clear();
     const labelOf = (nodeId: string) => nodes.find((node) => node.id === nodeId)?.title || nodeId;
@@ -2504,7 +2541,7 @@ export function AgentFloatingPanel({
       `[[自动]] ${parts.join('；')}${suffix}`,
       currentMessages,
     ).finally(() => { autoWakeupRef.current = false; });
-  }, [sendText, streaming]);
+  }, [sendText, streaming, approvalId, approvals, localId, rememberRunScope, settleManualRunApproval, updateProposal]);
 
   useEffect(() => {
     if (!visible) return;
@@ -2684,7 +2721,7 @@ export function AgentFloatingPanel({
         runNodes = [];
       } else {
         setNotice('已批准，开始生成…');
-        manualWatchRef.current = false;
+        manualWatchRef.current.clear();
         autoWatchRef.current.clear();
         runNodes.forEach((nodeId) => autoWatchRef.current.add(nodeId));
         wokenBatchSignaturesRef.current.delete([...runNodes].sort().join(','));
@@ -2754,7 +2791,7 @@ export function AgentFloatingPanel({
           void execution.then(() => submitted([]), reject);
         });
         if (activeStreamIdRef.current !== streamId) return;
-        manualWatchRef.current = false;
+        manualWatchRef.current.clear();
         autoWatchRef.current = new Set(watchingNodeIds);
         anchorWatchRef.current = false;
         wokenBatchSignaturesRef.current.delete([...watchingNodeIds].sort().join(','));
@@ -4539,7 +4576,8 @@ export function AgentFloatingPanel({
                               <span className="canvas-agent-proposal-history-status">
                                 {proposal.status === 'applied' ? '已应用'
                                   : proposal.status === 'expired' ? '已过期'
-                                    : proposal.status === 'discarded' ? '已丢弃' : '失败'}
+                                    : proposal.reason === '已手动运行' ? proposal.reason
+                                      : proposal.status === 'discarded' ? '已丢弃' : '失败'}
                               </span>
                               <span className="canvas-agent-proposal-history-summary">
                                 {proposal.summary || proposal.title}

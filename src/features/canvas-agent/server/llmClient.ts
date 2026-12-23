@@ -964,6 +964,8 @@ export async function callModel(
     console.log('[canvas-agent] usage', model, {
       prompt: usage.prompt_tokens,
       completion: usage.completion_tokens,
+      reasoning_tokens: (usage as { completion_tokens_details?: { reasoning_tokens?: number } })
+        .completion_tokens_details?.reasoning_tokens ?? null,
       total: usage.total_tokens,
       cache_creation_input_tokens: cache.cache_creation_input_tokens ?? cache.prompt_tokens_details?.cache_creation_input_tokens ?? cache.prompt_tokens_details?.cache_write_tokens ?? 0,
       cache_read_input_tokens: cache.cache_read_input_tokens ?? cache.prompt_tokens_details?.cached_tokens ?? cache.cached_tokens ?? 0,

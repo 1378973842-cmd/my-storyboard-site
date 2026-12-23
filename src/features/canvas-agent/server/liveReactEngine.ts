@@ -64,6 +64,7 @@ export type LiveReactDeps = {
     images: VisionInput[],
   ) => Promise<void>;
   closingPrompt: string | (() => string);
+  pendingRunCount?: () => number;
   isProductionWorkflow?: boolean | (() => boolean);
   guardUnexecutedClaims?: boolean;
   guardUnfulfilledNarration?: boolean;
@@ -489,10 +490,15 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     const resolvedClosingPrompt = typeof deps.closingPrompt === 'function'
       ? deps.closingPrompt()
       : deps.closingPrompt;
+    const hasAsk = deps.parseToolCalls(first).some(call => call.function.name === 'ask_user');
+    const count = hasAsk ? 0 : deps.pendingRunCount?.() || 0;
+    const notice = count > 0
+      ? `\n系统将在本轮结束后自动为这 ${count} 个新建节点弹出运行审批卡，请引导用户在下方审批卡确认，不要声称审批卡未发出，也不要声称已批准或已运行。` : '';
+    const prompt = stopReason === 'budget'
+      ? budgetReason + '仅依据实际工具结果汇报已完成的进度、未完成事项和下一步，不再发起工具调用。'
+      : resolvedClosingPrompt;
     const closing = await deps.callTurnModel(
-      [...deps.messages, { role: 'user', content: stopReason === 'budget'
-        ? budgetReason + '仅依据实际工具结果汇报已完成的进度、未完成事项和下一步，不再发起工具调用。'
-        : resolvedClosingPrompt }],
+      [...deps.messages, { role: 'user', content: prompt + notice }],
       false,
       deps.signal,
       false,

@@ -57,6 +57,7 @@ export async function renameAgentConversation(
 export async function persistProposalOutcome(
   proposalId: string,
   outcome: ProposalDiskOutcome & {
+    manualNodeIds?: string[];
     playbookId?: string;
     stage?: number;
     effectedNodes?: EffectedNode[];

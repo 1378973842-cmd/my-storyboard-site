@@ -122,6 +122,11 @@ export async function streamCanvasAgent(request: AgentStreamRequest): Promise<vo
         .join('\n');
       const event = parseEvent(data);
       if (event) request.onEvent(event);
+      if (event?.type === 'done') {
+        // done 已是终帧，底层连接可能仍未收到 EOF。
+        void reader.cancel().catch(() => {});
+        return;
+      }
     }
     if (done) break;
   }
