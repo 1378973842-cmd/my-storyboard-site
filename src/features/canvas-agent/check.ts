@@ -4277,7 +4277,17 @@ function checkAgentVideoCapabilities() {
   assert.equal(storyboardVideoPlan('', '模型：seedance-2.6-global').duration, 30);
   assert.match(storyboardVideoPlan(text, '', '45秒').issue, /30s.*换长时长模型或拆段尾帧接力/);
   assert.equal(videoStrategyRules('你好', false), '');
+  const answers = [{ cardId: 'ask-0', mode: 'single' as const, selected: ['治愈森林冒险'] }];
+  assert.match(videoStrategyRules('', false, answers, [
+    { role: 'user', content: '用 HappyWan 做一条 45 秒的视频' },
+    { role: 'assistant', content: '想做什么题材？' },
+    { role: 'user', content: '森林故事' },
+  ]), /\[video_strategy\]/);
+  assert.equal(videoStrategyRules('', false, answers, [
+    { role: 'user', content: '写一篇童话' }, { role: 'assistant', content: '需要视频吗？' },
+  ]), '');
   const rules = videoStrategyRules('HappyWan 参考视频', false);
+  assert.match(rules, /单条长视频.*固定角色.*≥3 个空间.*画布无参考图.*不立项不强拆.*先出角色图.*纯文生直出.*不擅自建图/);
   assert.match(rules, /HappyWan.*输入参考视频按秒计费/);
   assert.match(rules, /升级正片.*单独获得用户确认/);
   assert.match(sd25Main, /纯文本提示词.*不发起付费生成/);
@@ -7897,9 +7907,15 @@ async function checkApprovalIntegrity() {
   assert.equal(generatorAnchorRole({ title: '雨夜场景空镜', prompt: '严禁人物和角色' }, '', {}, true), 'scene');
   const log = { id: 'ghost', name: 'create_canvas_nodes', state: 'running' as const, label: '正在构建节点' };
   const trace = advanceExecutionTrace({ content: '' }, { type: 'tool', round: 13, log });
-  const settled = advanceExecutionTrace(trace, { type: 'done' });
-  assert.equal(settled.toolLogs?.[0].state, 'failed');
-  assert.doesNotMatch(settled.toolLogs![0].label, /正在构建/);
+  const ask = { type: 'ask' as const, asks: [] };
+  const askLog = { ...log, name: 'ask_user', label: '正在询问' };
+  const asking = advanceExecutionTrace({ content: '' }, { type: 'tool', round: 1, log: askLog });
+  const asked = advanceExecutionTrace(asking, ask);
+  assert.deepEqual(asked.toolLogs?.[0], { ...askLog, state: 'done', label: '已发起询问' });
+  assert.deepEqual(advanceExecutionTrace(asked, { type: 'done' }).toolLogs, asked.toolLogs);
+  for (const event of [ask, { type: 'done' as const }]) {
+    assert.deepEqual(advanceExecutionTrace(trace, event).toolLogs?.[0], { ...log, state: 'failed', label: '未收到执行结果' });
+  }
   assert.equal(advanceExecutionTrace({ content: '', toolLogs: [log] }, { type: 'done' }).toolLogs?.[0].state, 'failed');
   for (const [answer, expected] of Object.entries({ 已过期: '已过期', 拒绝: '已拒绝', 先改提示词: '已退回修改', 批准: '已批准' })) {
     assert.equal(approvalOutcomeLabel([answer]), expected);
@@ -12659,8 +12675,8 @@ async function runBatchP2Regression(): Promise<void> {
   assert.match(panelSrc, /正在分析上下文…/);
 
   const cssSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/canvas-agent.css'), 'utf8');
-  assert.match(cssSrc, /turn-label > summary, \.canvas-agent-step-media > summary, \.canvas-agent-step-strip button\):focus\s*\{\s*outline: none/);
-  assert.match(cssSrc, /turn-label > summary, \.canvas-agent-step-media > summary, \.canvas-agent-step-strip button\):focus-visible\s*\{\s*outline: 1px solid/);
+  assert.match(cssSrc, /turn-label > summary, \.canvas-agent-trace-thinking > summary, \.canvas-agent-step-media > summary, \.canvas-agent-step-strip button\):focus\s*\{\s*outline: none/);
+  assert.match(cssSrc, /turn-label > summary, \.canvas-agent-trace-thinking > summary, \.canvas-agent-step-media > summary, \.canvas-agent-step-strip button\):focus-visible\s*\{\s*outline: 1px solid/);
   assert.doesNotMatch(cssSrc, /overflow-x:\s*auto/);
   assert.match(cssSrc, /@keyframes canvas-agent-shimmer/);
   assert.match(cssSrc, /@keyframes canvas-agent-sparkle-breathe/);

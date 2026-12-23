@@ -1,3 +1,5 @@
+import type { AskAnswer } from '../core/askCard.js';
+import type { HistoryTurn } from '../core/history.js';
 import { operatingPrompt } from '../core/operatingModel.js';
 import type { AgentJob } from './agentJobStore.js';
 import { nextActionForStep, type TaskState } from './taskLedger.js';
@@ -69,12 +71,20 @@ If native tool calling is unavailable, return strict JSON shaped as {"actions":[
 补充·情绪词先看像素再诊断：遇「太假/不够燃/不对劲/太满/太闷/重来」时，先看像素取证再映射维度（不凭猜）、一次只改一个变量；「重来」不等于判废授权，必须先确认重做范围。
 补充·跨画布资产、个人记忆与防膨胀：1) 跨画布复用先 search_asset 再 import_library_asset_node 落为 {{nodeId}}（多图/三视图先合展示板再 save_asset）；2) 长期口味与硬雷区写 remember_project_fact(scope="user")，新画布按需 recall_memory(scope="user")；3) 遇 bloatWarning(>=15KB) 按场拆表或归档已推翻历史，禁删否决雷区。`;
 
-export function videoStrategyRules(message: string, videoTask: boolean) {
+export function videoStrategyRules(message: string, videoTask: boolean, answers: AskAnswer[] = [], history: HistoryTurn[] = []) {
+  // 卡片回答没有本轮正文，仅用回答和最近两轮用户消息判断是否延续视频任务。
+  if (!videoTask && !message && answers.length) {
+    message = [
+      ...answers.flatMap(a => [...a.selected, a.input || '']),
+      ...history.filter(h => h.role === 'user').slice(-2).map(h => h.content),
+    ].join('\n');
+  }
   if (!videoTask && !/视频|分镜|短剧|成片|样片|试样|尾帧|动画|运镜|参考音频|seedance|happywan|万相|可灵|海螺|video|\d+\s*(?:秒|s\b)/i.test(message)) return '';
   return `\n\n[video_strategy] 按 availableModels.videoCapabilities 选择可用 model 并显式填写。
 1. 所选模型支持的 30s / 45s 及更短目标，单段能完成就直接一条，段内切镜不拆节点。超限先选换长时长模型或拆段尾帧接力；仅 returnLastFrame 为真可请求尾帧，下段按能力用作首帧或参考图。
 2. 生成音频开关控制输出声音，audioRefs 是参考音频数量上限；参考视频不等于 edit/extend，明确编辑或续写才选对应模式。HappyWan 接入参考视频时，提交前主动提示「输入参考视频按秒计费」。
-3. 试样或低成本预览优先推荐 previewUpgrade 为真的 480p 样片（Seedance 2.5 Global / 可灵 4.5 Preview）。仅限 upgradeTargets，升级正片是独立付费操作，须单独获得用户确认，指引用户在样片历史卡操作。`;
+3. 试样或低成本预览优先推荐 previewUpgrade 为真的 480p 样片（Seedance 2.5 Global / 可灵 4.5 Preview）。仅限 upgradeTargets，升级正片是独立付费操作，须单独获得用户确认，指引用户在样片历史卡操作。
+4. 单条长视频若含固定角色且跨多场景（≥3 个空间）、画布无参考图时：保持直接做（不立项不强拆，45s 支持单段就不拆），但在询问卡里把「先出角色图再挂到视频节点（推荐，防长相漂移，多 1 次出图）」与「纯文生直出（最省，有漂移风险）」给用户选；不擅自建图。`;
 }
 
 export function buildStaticSystemPrefix(input: {

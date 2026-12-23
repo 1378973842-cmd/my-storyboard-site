@@ -2197,7 +2197,10 @@ export function registerCanvasAgentRoutes(
       compact: Boolean(compacted.digest),
       ...(db && conversation ? readRecoveryJobs(db, req.authUser?.id || '', conversation.id, conversation.canvas_id, jobId) : {}),
     });
-    const videoRules = videoStrategyRules(turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected));
+    const videoRules = videoStrategyRules(
+      turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected),
+      askAnswer ? [askAnswer] : askBatch, history,
+    );
     const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(model);
     const anthropicCacheControl = {

@@ -3780,10 +3780,10 @@ details.canvas-agent-turn-label > .canvas-agent-md {
 .canvas-agent-step-media > summary::-webkit-details-marker { display: none; }
 .canvas-agent-step-media[open] > summary svg { transform: rotate(90deg); }
 
-.canvas-agent-message :is(details.canvas-agent-turn-label > summary, .canvas-agent-step-media > summary, .canvas-agent-step-strip button):focus {
+.canvas-agent-message :is(details.canvas-agent-turn-label > summary, .canvas-agent-trace-thinking > summary, .canvas-agent-step-media > summary, .canvas-agent-step-strip button):focus {
   outline: none;
 }
-.canvas-agent-message :is(details.canvas-agent-turn-label > summary, .canvas-agent-step-media > summary, .canvas-agent-step-strip button):focus-visible {
+.canvas-agent-message :is(details.canvas-agent-turn-label > summary, .canvas-agent-trace-thinking > summary, .canvas-agent-step-media > summary, .canvas-agent-step-strip button):focus-visible {
   outline: 1px solid color-mix(in srgb, var(--dg-accent, currentColor) 65%, transparent);
   outline-offset: 2px;
 }

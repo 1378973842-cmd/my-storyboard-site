@@ -76,8 +76,13 @@ export function advanceExecutionTrace(state: ExecutionTrace, event: TraceEvent):
         ? { ...b, toolLogs: updateStep(b.toolLogs, event.log) } : b);
     }
   } else {
-    const settle = (log: AgentToolLog): AgentToolLog => log.state === 'running'
-      ? { ...log, state: 'failed', label: '未收到执行结果' } : log;
+    const settle = (log: AgentToolLog): AgentToolLog => {
+      if (log.state !== 'running') return log;
+      if (event.type === 'ask' && log.name === 'ask_user') {
+        return { ...log, state: 'done', label: '已发起询问' };
+      }
+      return { ...log, state: 'failed', label: '未收到执行结果' };
+    };
     if (event.type === 'done' && event.content != null) content = event.content;
     if (!blocks.length) return { ...state, content, toolLogs: state.toolLogs?.map(settle) };
     traceBlocks = blocks.flatMap<AgentTraceBlock>((b) => b.type === 'text' ? [b]
