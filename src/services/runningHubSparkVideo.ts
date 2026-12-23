@@ -1,3 +1,4 @@
+import { videoCapability } from '../lib/videoModelCapabilities.js';
 /**
  * RunningHub Seedance 2.0（路径 sparkvideo-2.0）：multimodal-video
  * POST /openapi/v2/rhart-video/sparkvideo-2.0/multimodal-video
@@ -35,19 +36,7 @@ export const SPARK_VIDEO_RATIOS = [
 ] as const;
 
 export function isSparkVideo20Model(model?: string): boolean {
-  const m = String(model || "")
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_]+/g, "-");
-  return (
-    m === "seedance-2.0" ||
-    m === "seedance-2" ||
-    m === "seedance2.0" ||
-    m === "sparkvideo-2.0" ||
-    m === "spark-video-2.0" ||
-    m.includes("sparkvideo-2") ||
-    m.includes("seedance-2")
-  );
+  return videoCapability(model)?.id === SEEDANCE_2_MODEL_ID;
 }
 
 export function getSparkVideo20SubmitPath(): string {

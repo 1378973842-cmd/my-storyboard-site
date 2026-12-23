@@ -17,9 +17,7 @@ function isSparkVideo20Model(model) {
   return (
     m === "seedance-2.0" ||
     m === "seedance-2" ||
-    m === "sparkvideo-2.0" ||
-    m.includes("sparkvideo-2") ||
-    m.includes("seedance-2")
+    m === "sparkvideo-2.0"
   );
 }
 
@@ -58,6 +56,8 @@ const cases = [
   ["seedance-2.0", true],
   ["sparkvideo-2.0", true],
   ["hailuo-h3", false],
+  ["seedance-2.5-global", false],
+  ["seedance-2.6-global", false],
 ];
 let failed = 0;
 for (const [model, expect] of cases) {
@@ -106,7 +106,7 @@ const fileChecks = [
   [eng.includes("real_person_mode"), "run payload real_person_mode"],
   [eng.includes("native1080p"), "engine native1080p option"],
   [bridge.includes("isSparkVideo20Model") && bridge.includes("runSparkVideo20Job"), "bridge dispatches spark"],
-  [routes.includes("SEEDANCE_2_MODEL_ID"), "config exposes seedance"],
+  [routes.includes("VIDEO_MODELS.map"), "config exposes seedance"],
   [i18n.includes("canvas.videoRealPersonMode"), "i18n real person mode"],
 ];
 for (const [ok, label] of fileChecks) {

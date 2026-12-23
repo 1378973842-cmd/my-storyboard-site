@@ -8,6 +8,7 @@ export type CanvasTaskWritebackInput = {
   kind: 'image' | 'video' | 'failure';
   urls?: string[];
   svgUrl?: string;
+  lastFrameUrl?: string;
   prompt?: string;
   model?: string;
   error?: string;
@@ -121,6 +122,7 @@ export function writeCanvasTaskResult(input: CanvasTaskWritebackInput, db?: Inst
       seenHistory.add(url);
       history.push({
         url,
+        ...(input.lastFrameUrl ? { lastFrameUrl: input.lastFrameUrl } : {}),
         prompt: String(input.prompt || node.prompt || '').trim(),
         model: String(input.model || node.model || '').trim(),
         runMs: 0,
@@ -141,7 +143,7 @@ export function writeCanvasTaskResult(input: CanvasTaskWritebackInput, db?: Inst
     patch = {
       url: firstUrl,
       mediaUrl: firstUrl,
-      ...(input.kind === 'image' ? { imageUrl: firstUrl } : { videoUrl: firstUrl }),
+      ...(input.kind === 'image' ? { imageUrl: firstUrl } : { videoUrl: firstUrl, lastFrameUrl: input.lastFrameUrl || '' }),
       ...(svgUrl ? { svgUrl } : {}),
       generatedOutputs: generated,
       history,

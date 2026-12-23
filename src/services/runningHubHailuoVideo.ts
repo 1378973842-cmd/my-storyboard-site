@@ -1,3 +1,4 @@
+import { videoCapability } from '../lib/videoModelCapabilities.js';
 /**
  * RunningHub MiniMax 海螺 H3：multimodal-to-video
  * POST /openapi/v2/minimax/hailuo-h3/multimodal-to-video
@@ -28,16 +29,7 @@ export const HAILUO_H3_RATIOS = [
 ] as const;
 
 export function isHailuoH3Model(model?: string): boolean {
-  const m = String(model || "")
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_]+/g, "-");
-  return (
-    m === "hailuo-h3" ||
-    m === "minimax-hailuo-h3" ||
-    m === "hailuo-h3-multimodal" ||
-    m.includes("hailuo-h3")
-  );
+  return videoCapability(model)?.id === HAILUO_H3_MODEL_ID;
 }
 
 export function getHailuoH3SubmitPath(): string {

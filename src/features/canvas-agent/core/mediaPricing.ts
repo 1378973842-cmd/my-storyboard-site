@@ -1,3 +1,4 @@
+import { videoCapability } from '../../../lib/videoModelCapabilities.js';
 export type MediaKind = 'image' | 'video';
 
 export type MediaPrice = {
@@ -68,11 +69,11 @@ export function isIntegratedMediaModel(model: string, kind?: MediaKind): boolean
   const overrides = envPrices();
   if (overrides[key]) return true;
   if (kind === 'image') return Boolean(IMAGE_DEFAULTS[key]?.image || IMAGE_DEFAULTS[key]?.textToImage);
-  if (kind === 'video') return Boolean(VIDEO_DEFAULTS[key]?.videoPerSecond);
+  if (kind === 'video') return Boolean(videoCapability(model));
   return Boolean(
     IMAGE_DEFAULTS[key]?.image
     || IMAGE_DEFAULTS[key]?.textToImage
-    || VIDEO_DEFAULTS[key]?.videoPerSecond
+    || videoCapability(model)
   );
 }
 
@@ -85,7 +86,7 @@ export function calculateMediaCost(input: {
   channel?: 'edit' | 'text-to-image';
   referenceImages?: number;
   upstreamCostUsd?: number;
-}): { costUsd: number; isEstimated: boolean; unitPrice: number } {
+}): { costUsd: number; isEstimated: boolean; unitPrice: number; unpriced?: boolean } {
   const upstream = Number(input.upstreamCostUsd);
   if (Number.isFinite(upstream) && upstream > 0) {
     return { costUsd: Math.round(upstream * 1e6) / 1e6, isEstimated: false, unitPrice: upstream };
@@ -96,6 +97,7 @@ export function calculateMediaCost(input: {
   const source = override || defaults;
   const count = input.kind === 'image' ? Math.max(1, Math.floor(Number(input.count) || 1)) : 1;
   const duration = input.kind === 'video' ? Math.max(0, Number(input.durationSec) || 0) : 1;
+  if (input.kind === 'video' && (!source?.videoPerSecond || !duration)) return { costUsd: 0, isEstimated: false, unpriced: true, unitPrice: 0 };
   if (!source) return { costUsd: 0, isEstimated: true, unitPrice: 0 };
   if (input.kind === 'image') {
     if (input.channel === 'text-to-image') {
@@ -116,6 +118,7 @@ export function calculateMediaCost(input: {
   if (!table) return { costUsd: 0, isEstimated: true, unitPrice: 0 };
   const resolution = normalizedResolution(input.resolution);
   const unit = Number(table[resolution] ?? table['768p'] ?? table.default ?? 0) || 0;
+  if (!unit) return { costUsd: 0, isEstimated: false, unpriced: true, unitPrice: 0 };
   const extras = Math.max(0, (Number(input.referenceImages) || 0) - (Number(source.extraReferenceThreshold) || 0));
   const extraCost = extras * (Number(source.extraReferenceImageUsd) || 0);
   return {

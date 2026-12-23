@@ -6,8 +6,7 @@ import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../
 import type { CanvasPatchOp } from '../../../services/infiniteCanvasStore.js';
 import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
 import { extractVideoFrame, compositeVideos } from '../../../services/ffmpegMediaTools.js';
-import { isHailuoH3Model } from '../../../services/runningHubHailuoVideo.js';
-import { isSparkVideo20Model } from '../../../services/runningHubSparkVideo.js';
+import { videoCapability, videoIssue } from '../../../lib/videoModelCapabilities.js';
 import { groundedSearch } from '../core/groundedSearch.js';
 import { computeCanvasAutoLayout, markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/assetImport.js';
@@ -529,22 +528,22 @@ async function importLibraryAssetNodeHandler(ctx: LiveToolContext, args: Record<
   return { content: JSON.stringify({ ok: true, nodeId: node.id, title: node.title, type: 'image', runStatus: 'done' }) };
 }
 
-const CANONICAL_VIDEO_MODELS = new Set(['hailuo-h3', 'seedance-2.0']);
-
-function canonicalVideoModel(requested: string): string {
-  if (isSparkVideo20Model(requested)) return 'seedance-2.0';
-  if (isHailuoH3Model(requested)) return 'hailuo-h3';
-  return '';
+function validateAgentVideo(params: Record<string, unknown>) {
+  const cap = videoCapability(params.model);
+  if (!cap) throw new Error('不支持的视频模型 ' + String(params.model));
+  // Older nodes keep the editor's existing clamp and disclosure behavior.
+  if (cap.smart) {
+    const issue = videoIssue(cap, params);
+    if (issue) throw new Error(issue);
+  }
 }
 
 function normalizeCreatedNodeModel(type: string, rawModel: unknown): { model: string; warning: string } {
   const requested = String(rawModel || '').trim();
   if (type === 'video') {
     if (!requested) return { model: 'hailuo-h3', warning: '未指定视频 model，实际落盘 hailuo-h3' };
-    const canonical = canonicalVideoModel(requested);
-    if (!canonical || !CANONICAL_VIDEO_MODELS.has(canonical)) {
-      return { model: 'hailuo-h3', warning: `视频 model "${requested}" 平台不支持，实际落盘 hailuo-h3` };
-    }
+    const canonical = videoCapability(requested)?.id;
+    if (!canonical) throw new Error('不支持的视频模型 ' + requested);
     return {
       model: canonical,
       ...(canonical !== requested ? { warning: `视频 model 已从 "${requested}" 规范为 "${canonical}"` } : { warning: '' }),
@@ -678,6 +677,7 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     if (type === 'video') syncVideoRatioFields(node);
     const normalizedModel = normalizeCreatedNodeModel(type, params.model);
     node.model = normalizedModel.model;
+    if (type === 'video') validateAgentVideo(node);
     if (normalizedModel.warning) modelWarnings.set(id, normalizedModel.warning);
     const pos = ctx.resolveCleanNodePosition(node, nodes, connections);
     node.x = pos.x;
@@ -885,6 +885,13 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
     }
     if (String(target.type || '') === 'video') {
       syncVideoRatioFields(target, patch);
+      if ('model' in patch) {
+        const cap = videoCapability(patch.model);
+        if (!cap) throw new Error('不支持的视频模型 ' + String(patch.model));
+        patch.model = cap.id;
+        if (cap.id !== target.model && !('resolution' in patch)) patch.resolution = cap.defaultResolution;
+      }
+      validateAgentVideo({ ...target, ...patch, model: patch.model ?? target.model ?? 'hailuo-h3' });
     }
     if (
       String(target.type || '') === 'image'

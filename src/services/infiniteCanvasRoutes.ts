@@ -36,8 +36,7 @@ import { registerCanvasReplicaAgentRoutes } from "./canvasReplicaAgentBridge.js"
 import { registerCanvasImageRepairAgentRoutes } from "./canvasImageRepairAgentBridge.js";
 import { registerCanvasVideoRoutes } from "./canvasVideoBridge.js";
 import { decodeUploadFilename } from "../lib/decodeUploadFilename.js";
-import { HAILUO_H3_MODEL_ID } from "./runningHubHailuoVideo.js";
-import { SEEDANCE_2_MODEL_ID } from "./runningHubSparkVideo.js";
+import { VIDEO_MODELS } from "../lib/videoModelCapabilities.js";
 import {
   deleteUserWorkflowTemplate,
   getWorkflowTemplate,
@@ -617,6 +616,7 @@ export function registerInfiniteCanvasRoutes(
     projectRoot,
     requireGate: gate,
     db: deps?.db,
+    onFramePersisted: (url, owner) => { if (owner && deps?.db) recordFileOwnership(deps.db, url, owner); },
     onPersisted: (localUrl, userId, meta) => {
       if (!userId || !deps?.db) return;
       recordFileOwnership(deps.db, localUrl, userId);
@@ -696,7 +696,7 @@ export function registerInfiniteCanvasRoutes(
         ].filter(Boolean)
       )
     );
-    const videoModels = [HAILUO_H3_MODEL_ID, SEEDANCE_2_MODEL_ID];
+    const videoModels = VIDEO_MODELS.map(m => m.id);
     res.json({
       base_url: process.env.THIRD_PARTY_API_BASE || "",
       chat_model: chatModels[0],
@@ -704,6 +704,7 @@ export function registerInfiniteCanvasRoutes(
       chat_models: chatModels,
       image_models: imageModels,
       video_models: videoModels,
+      video_capabilities: VIDEO_MODELS,
       api_providers: [
         {
           id: "runninghub",

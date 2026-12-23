@@ -1,0 +1,213 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import express from 'express';
+import { once } from 'node:events';
+import { VIDEO_MODELS, videoCapability, videoIssue, videoRatios, clipDurationIssue } from '../src/lib/videoModelCapabilities';
+import { registerCanvasVideoRoutes } from '../src/services/canvasVideoBridge';
+import { isSparkVideo20Model } from '../src/services/runningHubSparkVideo';
+import { initCanvasMediaUsageSchema } from '../src/features/canvas-agent/server/llmUsageStore';
+import { readCanvasTask, saveCanvasTask, saveCanvasTaskUpstreamId } from '../src/services/canvasTaskLedger';
+import { persistVideoOutputs } from '../src/services/runningHubVideoResults';
+
+const root = mkdtempSync(path.join(tmpdir(), 'dg-rh-video-'));
+const db = new Database(':memory:');
+initCanvasMediaUsageSchema(db);
+const original = globalThis.fetch;
+const originalEnv = process.env;
+const host = 'https://mock.invalid';
+const mp4 = host + '/video.mp4';
+const png = host + '/frame.png';
+const results = [{ url: png, fileType: 'png' }, { url: mp4, fileType: 'mp4' }];
+const app = express();
+app.use(express.json(), (req, _res, next) => { Object.assign(req, { authUser: { id: 'tester' } }); next(); });
+const recover = registerCanvasVideoRoutes(app, { projectRoot: root, db });
+const server = app.listen(0, '127.0.0.1');
+await once(server, 'listening');
+const address = server.address();
+assert(address && typeof address !== 'string');
+const base = 'http://127.0.0.1:' + address.port;
+const calls: Array<{ path: string; body: any }> = [];
+let uploads = 0;
+let immediate = true;
+let charged = true;
+process.env = { STORYBOARD_IMAGE_API_KEY: 'mock-only', STORYBOARD_IMAGE_API_BASE: host, STORYBOARD_IMAGE_POLL_MS: '1' };
+globalThis.fetch = async (url, init) => {
+  const dest = String(url);
+  assert(dest.startsWith(host + '/'));
+  if (dest === png) return new Response('frame', { headers: { 'Content-Type': 'image/png' } });
+  if (dest === mp4) return new Response('movie', { headers: { 'Content-Type': 'video/mp4' } });
+  if (dest.endsWith('/media/upload/binary')) return Response.json({ url: host + '/asset' + ++uploads });
+  const body = JSON.parse(String(init?.body));
+  const success = { taskId: 'external-1', status: 'SUCCESS', results, ...(charged ? { consumeMoney: 0.29 } : {}) };
+  if (dest.endsWith('/openapi/v2/query')) {
+    assert.equal(body.taskId, 'external-1');
+    return Response.json(success);
+  }
+  calls.push({ path: dest.slice(host.length), body });
+  return Response.json(immediate ? success : { taskId: 'external-1', status: 'RUNNING' });
+};
+
+async function post(model: string, options: Record<string, unknown>, status = 200, asyncTask = false) {
+  const response = await original(base + '/api/canvas-video' + (asyncTask ? '-tasks' : ''), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt: 'test', model, canvas_id: 'test', ...options }),
+  });
+  const out = await response.json();
+  assert.equal(response.status, status, JSON.stringify(out));
+  return out;
+}
+function verify(result: any) {
+  assert.equal(result.upstreamTaskId, 'external-1');
+  assert.equal(result.url, result.videos[0].url);
+  assert.equal(readFileSync(path.join(root, 'public', result.url), 'utf8'), 'movie');
+  assert.equal(readFileSync(path.join(root, 'public', result.lastFrameUrl), 'utf8'), 'frame');
+}
+try {
+  const [, , seed, next, flash, wan, prime, kling] = VIDEO_MODELS;
+  assert.equal(VIDEO_MODELS.length, 8);
+  for (const c of [seed, next, flash]) assert.equal(isSparkVideo20Model(c.id), false);
+  assert.equal(videoCapability('seedance-2.9'), undefined);
+  assert.equal(videoCapability('Seedance 2.6 Flash'), flash);
+  assert.equal(clipDurationIssue(seed, [2, 28], '视频'), '');
+  assert(clipDurationIssue(seed, [1], '音频'));
+  assert(clipDurationIssue(seed, [20, 11], '视频'));
+  for (const c of [wan, prime]) {
+    for (const kind of ['视频', '音频']) {
+      assert.match(clipDurationIssue(c, [1], kind), /至少 2 秒/);
+      assert.equal(clipDurationIssue(c, [2, 43], kind), '');
+    }
+  }
+  assert(clipDurationIssue(wan, [20, 26], '音频'));
+  for (const c of [seed, next, flash]) {
+    for (const mode of ['edit', 'extend']) {
+      assert.deepEqual(videoRatios(c, '720p', mode), ['adaptive']);
+      const params = { omniReferenceTaskType: mode, duration: mode === 'edit' ? '-1' : 15 };
+      const videos = [host + '/sample.mp4'];
+      assert.match((await post(c.id, params, 400)).error, /参考视频/);
+      assert.match((await post(c.id, { ...params, videos, aspect_ratio: '16:9' }, 400)).error, /画幅/);
+      assert.equal(videoIssue(c, params, { images: 0, videos: 1, audios: 0 }), '');
+      if (mode === 'edit') assert.match((await post(c.id, { ...params, videos, duration: 15 }, 400)).error, /智能时长/);
+    }
+  }
+  console.log('PASS HappyWan 2s minimum and Seedance edit/extend constraints before submission');
+  assert(videoRatios(prime, '4k').includes('DCI'));
+  assert(!videoRatios(prime, '4k', 'extend').includes('DCI'));
+  for (const [model, opts] of [
+    ['seedance-2.9', {}], [seed.id, { duration: 31 }], [seed.id, { draft: true, resolution: '720p' }],
+    [next.id, { resolution: '480p' }], [flash.id, { audios: Array(6).fill('a') }],
+    [wan.id, { referenceTaskType: 'edit', duration: 45 }], [prime.id, { resolution: '4k', outputFormat: 'mov' }],
+    [prime.id, { resolution: '720p', dynamicRange: 'hdr' }], [kling.id, { videos: ['v'] }],
+  ] as const) await post(model, opts, 400);
+  assert.equal(calls.length, 0);
+  console.log('PASS exact model IDs, clip lengths, input limits, incompatible settings and unknown model');
+
+  // Execute the actual browser payload builder through its first submit boundary.
+  const engine = readFileSync('src/lib/infiniteCanvas/canvasEngine.js', 'utf8');
+  const ui = new Function('VIDEO_MODELS', 'videoCapability', 'videoRatios', `
+    const escapeHtml = String, escapeAttr = String, tr = String;
+    const providerVideoModels = () => VIDEO_MODELS.map(c => c.id);
+    const uniqueModels = ids => [...new Set(ids)];
+    ${engine.slice(engine.indexOf('const DEFAULT_VIDEO_MODELS'), engine.indexOf('const AGENT_VIDEO_PARAM_CLAMP_REASONS'))}
+    ${engine.slice(engine.indexOf('function videoModelOptions('), engine.indexOf('function allImageModels('))}
+    ${engine.slice(engine.indexOf('function videoDockSizePanelHtml('), engine.indexOf('function videoDockAdvancedHtml('))}
+    return { videoModelOptions, videoDockSizePanelHtml };
+  `)(VIDEO_MODELS, videoCapability, videoRatios);
+  for (const c of VIDEO_MODELS) {
+    assert(ui.videoModelOptions(c.id).includes(`<option value="${c.id}" selected>${c.label}</option>`));
+  }
+  for (const c of [seed, next, flash, wan, prime]) {
+    const modeKey = c.family === 'seedance' ? 'omniReferenceTaskType' : 'referenceTaskType';
+    const node = { model: c.id, [modeKey]: 'edit', duration: '15', aspectRatio: '16:9' };
+    const panel = ui.videoDockSizePanelHtml(node);
+    assert.equal(node.duration, c.smart);
+    assert.equal(node.aspectRatio, 'adaptive');
+    assert.match(panel, /<select[^>]*video-duration[^>]*disabled/);
+    assert(panel.includes(`<option value="${c.smart}" selected>智能</option>`));
+    assert(!panel.includes('value="16:9"'));
+  }
+  console.log('PASS model option IDs and labels, adaptive edit ratio and locked smart duration');
+  const from = engine.indexOf('async function runVideoNode(');
+  const source = engine.slice(from, engine.indexOf('    const pendingIds =', from));
+  assert(from > 0 && source.includes('const videoBody'));
+  async function fromDock(model: string, duration: number, refs: any[]) {
+    const node = { id: 'v', model, duration };
+    const ctx = { nodes: [node], canvas: { id: 'test' }, isNodeDisabled: () => false, agentPendingCount: () => 0,
+      loopContext: null, generatorSources: () => [{ refs }], orderedSources: (_: unknown, s: unknown) => s,
+      composeGeneratorPrompt: () => 'test', resolveVideoProviderId: () => "runninghub", modelProfile: videoCapability, videoIssue, clipDurationIssue,
+      checkingVideoInputs: new WeakSet(), referenceSeconds: async () => 3, runSnapshot: () => ({}),
+      rejectCanvasAgentPrecondition: (_: unknown, reason: string) => { throw Error(reason); },
+    };
+    const helpers = engine.slice(engine.indexOf('function mediaKindForRef('), engine.indexOf('function mediaKindForNode('));
+    return new Function(...Object.keys(ctx), helpers + source + 'return videoBody; } return runVideoNode("v",{agent:true})')(...Object.values(ctx));
+  }
+  const audio = { kind: 'audio', url: host + '/sample.wav' };
+  const video = { kind: 'video', url: host + '/sample.mp4' };
+  await assert.rejects(fromDock(flash.id, 30, Array(6).fill(audio)), /最多支持/);
+  verify(await post(seed.id, { ...await fromDock(seed.id, 30, [audio, video]), returnLastFrame: true }));
+  assert.equal(calls[0].path, '/openapi/v2/bytedance/seedance-2.5-global-token/multimodal-video');
+  assert.equal(calls[0].body.duration, '30');
+  assert.deepEqual(calls[0].body.audioUrls, [audio.url]);
+  assert.deepEqual(calls[0].body.videoUrls, [video.url]);
+  assert.equal(calls[0].body.returnLastFrame, true);
+  await post(next.id, { duration: '-1' });
+  assert(!('draft' in calls.at(-1)!.body));
+  assert.equal(calls.at(-1)!.body.duration, '-1');
+  await post(flash.id, await fromDock(flash.id, 30, [audio]));
+  assert.deepEqual(calls.at(-1)!.body.audioUrls, [audio.url]);
+  assert.match(calls.at(-1)!.path, /2\.6-flash-global-token/);
+  await post(wan.id, await fromDock(wan.id, 45, [video]));
+  assert.match(calls.at(-1)!.path, /happywan-standard\/reference-to-video$/);
+  assert.equal(calls.at(-1)!.body.duration, '45');
+  assert.equal(calls.at(-1)!.body.audio, true);
+  await post(prime.id, { duration: 45, resolution: '4k', dynamicRange: 'hdr', aspect_ratio: 'UHD' });
+  assert.match(calls.at(-1)!.path, /happywan-prime\/text-to-video$/);
+  assert.equal(calls.at(-1)!.body.aspectRatio, 'UHD');
+  console.log('PASS real dock -> HTTP -> adapters, 30/45s, audio-only Flash, HappyWan text/reference and Prime HDR');
+  charged = false;
+  await post(kling.id, { duration: 'auto', aspect_ratio: '9:16' });
+  assert(!('duration' in calls.at(-1)!.body));
+  assert.equal(calls.at(-1)!.body.aspectRatio, '9:16');
+  const bytes = await (await import('sharp')).default({ create: { width: 8, height: 8, channels: 3, background: 'white' } }).png().toBuffer();
+  const img = 'data:image/png;base64,' + bytes.toString('base64');
+  await post(kling.id, { duration: 45, images: [{ url: img, role: 'last_frame' }, { url: img, role: 'first_frame' }] });
+  const last = calls.at(-1)!;
+  assert.equal(last.path, '/openapi/v2/kling-v4.5-preview/image-to-video');
+  assert.equal(last.body.firstImageUrl, host + '/asset2');
+  assert.equal(last.body.lastImageUrl, host + '/asset1');
+  assert(!('aspectRatio' in last.body));
+  assert(db.prepare('SELECT 1 FROM canvas_media_usage WHERE cost_usd=0.29 AND unpriced=0').get());
+  assert(db.prepare('SELECT 1 FROM canvas_media_usage WHERE model=? AND unpriced=1').get(kling.id));
+  console.log('PASS Kling ordered roles, automatic duration, upstream fees and unpriced usage records');
+
+  immediate = false;
+  const task = await post(seed.id, { duration: 30 }, 200, true);
+  let result;
+  for (let i = 0; i < 100; i++) {
+    const state = await (await original(base + '/api/canvas-video-tasks/' + task.task_id)).json();
+    if (state.status === 'succeeded') { result = state.result; break; }
+    await new Promise(r => setTimeout(r, 20));
+  }
+  verify(result);
+  const now = Date.now();
+  saveCanvasTask(db, { id: 'resume', userId: 'tester', nodeId: '', canvasId: 'test', taskType: 'canvas-video',
+    payload: { model: seed.id, prompt: 'test' }, status: 'running', error: '', result: null, createdAt: now, updatedAt: now });
+  saveCanvasTaskUpstreamId(db, 'resume', 'external-1', '/openapi/v2/query');
+  const before = calls.length;
+  await recover();
+  assert.equal(calls.length, before);
+  verify(readCanvasTask(db, 'resume', 'tester')?.result);
+  await assert.rejects(persistVideoOutputs({ results: [{ url: png, fileType: 'mp4' }] }, png, root), /不一致/);
+  await assert.rejects(persistVideoOutputs({}, png, root), /未返回可识别的视频/);
+  process.env.UPSTREAM_VIDEO_PROXY_MAX_BYTES = '2';
+  await assert.rejects(persistVideoOutputs({}, mp4, root), /大小限制/);
+  console.log('PASS reversed PNG/MP4, stream limit, synchronous, polling and recovery without resubmission');
+} finally {
+  globalThis.fetch = original;
+  process.env = originalEnv;
+  server.close();
+  db.close();
+  rmSync(root, { recursive: true, force: true });
+}

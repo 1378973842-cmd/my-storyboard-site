@@ -11,6 +11,7 @@ type PricingRow = {
   units: number;
   costUsd: number;
   estimatedCalls: number;
+  unpricedCalls?: number;
 };
 
 type BillingPayload = {
@@ -205,7 +206,7 @@ export function BillingStatsDialog({ open, onClose }: { open: boolean; onClose: 
                         <td className="px-3 py-2.5"><span className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[9px] text-[#e5e2e1]/55">{CATEGORY_LABEL[row.category]}</span></td>
                         <td className="px-3 py-2.5">{row.category === 'llm' ? `${row.units.toLocaleString()} tok` : row.category === 'image' ? `${row.units} 张` : `${row.units.toFixed(1)} 秒`}</td>
                         <td className="px-3 py-2.5">{row.calls}</td>
-                        <td className="px-4 py-2.5 text-right text-[#ffb866]">{money(row.costUsd)}</td>
+                        <td className="px-4 py-2.5 text-right text-[#ffb866]">{row.unpricedCalls === row.calls ? '待核价' : money(row.costUsd)}{row.unpricedCalls && row.unpricedCalls < row.calls ? `（另有 ${row.unpricedCalls} 次待核价）` : ''}</td>
                       </tr>
                     )) : <tr><td colSpan={5} className="px-4 py-6 text-center text-[#e5e2e1]/30">暂无记录</td></tr>}
                   </tbody>

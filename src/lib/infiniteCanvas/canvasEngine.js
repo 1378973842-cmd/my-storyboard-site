@@ -1,3 +1,4 @@
+import { VIDEO_MODELS, videoCapability, videoRatios, videoIssue, clipDurationIssue } from '../videoModelCapabilities.ts';
 /* eslint-disable */
 /** Infinite canvas engine — scoped to canvasRoot. */
 import {
@@ -2236,57 +2237,43 @@ const MANAGED_IMAGE_MODELS_KEY = 'canvas_image_models_ordered';
 const MANAGED_CHAT_MODELS_KEY = 'canvas_chat_models_ordered';
 const CANVAS_THEME_KEY = 'canvas_theme';
 const QUICK_TOOLBAR_COLLAPSED_KEY = 'canvas_quick_toolbar_collapsed';
-const DEFAULT_VIDEO_MODELS = [
-    // RunningHub 标准模型（本站已接入）
-    // config 未到时的回落。Agent 的 availableModels 在 config 到达前会拿到这份，而不是服务端配置。
-    'hailuo-h3',
-    'seedance-2.0',
-];
-const VIDEO_ASPECT_LIST = ['adaptive','21:9','16:9','4:3','1:1','3:4','9:16'];
-function isHailuoH3VideoModel(model){
-    const m = String(model || '').trim().toLowerCase().replace(/[\s_]+/g, '-');
-    return m === 'hailuo-h3' || m === 'minimax-hailuo-h3' || m.includes('hailuo-h3');
+const DEFAULT_VIDEO_MODELS = VIDEO_MODELS.map(c => c.id);
+let configuredVideoModels = VIDEO_MODELS;
+function modelProfile(model){
+    const cap = videoCapability(model);
+    return configuredVideoModels.find(m => m.id === cap?.id) || cap;
 }
 function isSparkVideo20Model(model){
-    const m = String(model || '').trim().toLowerCase().replace(/[\s_]+/g, '-');
-    return m === 'seedance-2.0' || m === 'seedance-2' || m === 'seedance2.0' || m === 'sparkvideo-2.0' || m === 'spark-video-2.0' || m.includes('sparkvideo-2') || m.includes('seedance-2');
+    return videoCapability(model)?.id === 'seedance-2.0';
 }
-// 人类路径 bindVideoDockControls 的时长输入用 videoDurationBounds() 拿范围，
-// 这里硬编码 Math.max(5, Math.min(15, …))。
-// 同一条海螺时长规则两份实现，今天数值一致。
-// 改 videoDurationBounds 时要同步这里。
-function applyHailuoVideoDefaults(node){
-    if(!node || !isHailuoH3VideoModel(node.model)) return;
-    const dur = Math.round(Number(node.duration || 5));
-    node.duration = Number.isFinite(dur) ? Math.max(5, Math.min(15, dur)) : 5;
-    const res = String(node.resolution || '').trim().toUpperCase();
-    if(res !== '2K' && res !== '768P') node.resolution = '768P';
-    const ratio = String(node.aspectRatio || node.ratio || '').trim();
-    node.aspectRatio = VIDEO_ASPECT_LIST.includes(ratio) ? ratio : 'adaptive';
+function supportsVideoMentions(model){
+    return ['spark','seedance'].includes(modelProfile(model)?.family);
 }
-function applySparkVideoDefaults(node){
-    if(!node || !isSparkVideo20Model(node.model)) return;
-    const dur = Math.round(Number(node.duration || 5));
-    node.duration = Number.isFinite(dur) ? Math.max(4, Math.min(15, dur)) : 5;
-    const res = String(node.resolution || '').trim().toLowerCase().replace(/\s+/g, '');
-    const allowedRes = new Set(['480p','720p','native1080p','native4k','1080p','2k','4k']);
-    if(res === '768p' || res === '768') node.resolution = '720p';
-    else if(res === '2kp' || res === '1440p') node.resolution = '2k';
-    else if(allowedRes.has(res)) node.resolution = res;
-    else node.resolution = '720p';
-    const ratio = String(node.aspectRatio || node.ratio || '').trim();
-    node.aspectRatio = VIDEO_ASPECT_LIST.includes(ratio) ? ratio : 'adaptive';
-    if(node.realPersonMode == null) node.realPersonMode = true;
+function videoTaskMode(c, node){
+    if(c.family === 'seedance') return node.omniReferenceTaskType;
+    if(c.family === 'happywan') return node.referenceTaskType;
 }
 function applyVideoModelDefaults(node){
-    if(!node) return;
-    if(isSparkVideo20Model(node.model)) applySparkVideoDefaults(node);
-    else applyHailuoVideoDefaults(node);
+    const c = modelProfile(node.model);
+    if(!c) return;
+    node.model = c.id;
+    const mode = videoTaskMode(c, node);
+    if(mode === 'edit') node.duration = c.smart;
+    const dur = Math.round(Number(node.duration ?? 5));
+    if(!c.smart || String(node.duration) !== c.smart){
+        node.duration = Number.isFinite(dur) ? Math.max(c.min, Math.min(c.max, dur)) : 5;
+    }
+    const raw = String(node.resolution || '').trim().toLowerCase();
+    node.resolution = c.resolutions.find(r => r.toLowerCase() === raw)
+        || (isSparkVideo20Model(c.id) && ['2kp','1440p'].includes(raw) ? '2k' : c.defaultResolution);
+    const ratio = String(node.aspectRatio || node.ratio || '').trim();
+    node.aspectRatio = videoRatios(c, node.resolution, mode).includes(ratio) ? ratio : 'adaptive';
+    if(supportsVideoMentions(c.id)) node.realPersonMode ??= true;
+    if(c.audio) node.generateAudio ??= true;
 }
 function videoDurationBounds(model){
-    if(isSparkVideo20Model(model)) return {min:4, max:15};
-    if(isHailuoH3VideoModel(model)) return {min:5, max:15};
-    return {min:1, max:60};
+    const c = modelProfile(model);
+    return { min:c?.min ?? 1, max:c?.max ?? 60 };
 }
 const AGENT_VIDEO_PARAM_CLAMP_REASONS = {
     duration:'该模型的时长范围',
@@ -2775,7 +2762,7 @@ function videoModelOptions(selectedModel, providerId){
         return `<option value="" disabled selected>${tr('canvas.noModelsHint') || '暂无模型，请到 API 设置添加'}</option>`;
     }
     const selected = selectedModel || models[0];
-    return uniqueModels([selected, ...models]).filter(Boolean).map(model => `<option value="${escapeHtml(model)}" ${model === selected ? 'selected' : ''}>${escapeHtml(model)}</option>`).join('');
+    return uniqueModels([selected, ...models]).filter(Boolean).map(model => `<option value="${escapeHtml(model)}" ${model === selected ? 'selected' : ''}>${escapeHtml(modelProfile(model)?.label || model)}</option>`).join('');
 }
 function allImageModels(providerId){
     const providerModels = providerImageModels(providerId || managedProviderId);
@@ -6746,6 +6733,7 @@ async function loadConfig(){
         const cfg = await apiFetch('/api/config').then(r=>r.json());
         imageModels = cfg.image_models?.length ? cfg.image_models : imageModels;
         chatModels = cfg.chat_models?.length ? cfg.chat_models : chatModels;
+        configuredVideoModels = cfg.video_capabilities || VIDEO_MODELS;
         videoModels = cfg.video_models?.length ? cfg.video_models : DEFAULT_VIDEO_MODELS;
         canvasAgentModelsFromConfig = true;
         msChatModels = cfg.ms_chat_models?.length ? cfg.ms_chat_models : msChatModels;
@@ -35757,23 +35745,17 @@ function renderVideoBody(node){
 /** 视频控制台：比例 / 分辨率 / 时长（对齐图片 dock 芯片条） */
 function videoDockSizePanelHtml(node){
     applyVideoModelDefaults(node);
-    const spark = isSparkVideo20Model(node.model);
-    const hailuo = isHailuoH3VideoModel(node.model);
+    const c = modelProfile(node.model);
+    if(!c) return '<span>不支持的视频模型，请重新选择</span>';
     const b = videoDurationBounds(node.model);
-    const duration = Math.max(b.min, Math.min(b.max, Number(node.duration || 5)));
-    const aspect = node.aspectRatio || ((spark || hailuo) ? 'adaptive' : '16:9');
-    const resolution = node.resolution || (spark ? '720p' : hailuo ? '768P' : '');
-    const aspectList = (spark || hailuo)
-        ? VIDEO_ASPECT_LIST
-        : ['16:9','9:16','1:1','4:3','3:4','21:9','9:21','keep_ratio','adaptive'];
-    const aspectOpts = aspectList
-        .map(v => `<option value="${v}" ${v === aspect ? 'selected' : ''}>${v === 'keep_ratio' ? 'keep' : v === 'adaptive' ? 'adapt' : v}</option>`)
-        .join('');
-    const resPairs = spark
-        ? [['480p','480p'],['720p','720p'],['native1080p','原生1080p'],['native4k','原生4K'],['1080p','1080p超分'],['2k','2K超分'],['4k','4K超分']]
-        : hailuo
-            ? [['768P','768P'],['2K','2K']]
-            : [['','Auto'],['480p','480p'],['720p','720p'],['1080p','1080p'],['780P','780P']];
+    const { duration, resolution, aspectRatio:aspect } = node;
+    const mode = videoTaskMode(c, node);
+    const aspectOpts = videoRatios(c, resolution, mode)
+        .map(v => `<option value="${v}" ${v === aspect ? 'selected' : ''}>${v === 'adaptive' ? 'adapt' : v}</option>`).join('');
+    const labels = {native1080p:'原生1080p', native4k:'原生4K'};
+    if(supportsVideoMentions(node.model)) Object.assign(labels, {'1080p':'1080p超分','2k':'2K超分','4k':'4K超分'});
+    if(c.frameRoles) labels['480p'] = '480p 样片';
+    const resPairs = c.resolutions.map(v => [v, labels[v] || v]);
     const resOpts = resPairs
         .map(([v, label]) => `<option value="${escapeAttr(v)}" ${v === resolution ? 'selected' : ''}>${escapeHtml(label)}</option>`)
         .join('');
@@ -35787,32 +35769,42 @@ function videoDockSizePanelHtml(node){
                 <select class="select-lite video-resolution compact-select gen-dock-select">${resOpts}</select>
             </label>
             <label class="gen-dock-chip gen-dock-chip-duration" title="${escapeAttr(tr('canvas.videoDuration'))}">
-                <input class="gen-dock-duration-input video-duration" type="number" min="${b.min}" max="${b.max}" step="1" value="${duration}" size="2" inputmode="numeric" aria-label="${escapeAttr(tr('canvas.videoDuration'))}">
-                <span class="gen-dock-count-suffix">s</span>
+                ${c.smart ? `<select class="select-lite video-duration gen-dock-select" ${mode === 'edit' ? 'disabled' : ''}>
+                    ${[c.smart, ...Array.from({length:b.max-b.min+1}, (_,i) => String(b.min+i))].map(d =>
+                        `<option value="${d}" ${d === String(duration) ? 'selected' : ''}>${d === c.smart ? '智能' : d+'s'}</option>`).join('')}
+                </select>` : `<input class="gen-dock-duration-input video-duration" type="number" min="${b.min}" max="${b.max}" step="1" value="${duration}" size="2" inputmode="numeric" aria-label="${escapeAttr(tr('canvas.videoDuration'))}">
+                <span class="gen-dock-count-suffix">s</span>`}
             </label>
         </div>
     `;
 }
 function videoDockAdvancedHtml(node){
-    const spark = isSparkVideo20Model(node.model);
-    const toggles = spark
-        ? [
-            ['generateAudio', tr('canvas.videoGenerateAudio')],
-            ['realPersonMode', tr('canvas.videoRealPersonMode')],
-            ['watermark', tr('canvas.videoWatermark')],
-        ]
-        : [
-            ['enhancePrompt', tr('canvas.videoEnhancePrompt')],
-            ['enableUpsample', tr('canvas.videoUpsample')],
-            ['watermark', tr('canvas.videoWatermark')],
-            ['cameraFixed', tr('canvas.videoCameraFixed')],
-            ['generateAudio', tr('canvas.videoGenerateAudio')],
-            ['useFrameRoles', tr('canvas.videoFirstLastFrames')],
-        ];
+    const c = modelProfile(node.model);
+    const toggles = [];
+    const fields = [];
+    if(c?.audio) toggles.push(['generateAudio',tr('canvas.videoGenerateAudio')]);
+    if(supportsVideoMentions(node.model)) toggles.push(['realPersonMode',tr('canvas.videoRealPersonMode')]);
+    if(c && c.family !== 'hailuo') toggles.push(['watermark',tr('canvas.videoWatermark')]);
+    if(c?.returnLastFrame){
+        toggles.push(['returnLastFrame','返回尾帧']);
+        fields.push([c.family === 'happywan' ? 'referenceTaskType' : 'omniReferenceTaskType','任务模式',c.modes]);
+        if(!(c.hdr && node.resolution === '4k')) fields.push(['outputFormat','格式',['mp4','mov']]);
+    }
+    if(c?.family === 'seedance'){
+        fields.push(['bitrateMode','码率',['standard','high']]);
+        if(c.previewUpgrade && node.resolution === '480p') toggles.push(['draft','样片']);
+    }
+    if(c?.hdr && node.resolution === '4k') fields.push(['dynamicRange','动态范围',['sdr','hdr']]);
+    if(c?.frameRoles) fields.push(['singleFrameRole','单图角色',['first_frame','last_frame']]);
+    const labels = {auto:'智能',reference:'参考',edit:'编辑',extend:'续写',standard:'标准',high:'高',first_frame:'首帧',last_frame:'尾帧'};
     return `
         <div class="gen-settings gen-dock-advanced" hidden>
             <div class="gen-dock-advanced-title">${langIsEn() ? 'More settings' : '更多设置'}</div>
             <div class="gen-settings-row gen-dock-video-toggles" style="flex-wrap:wrap">
+                ${fields.map(([field,label,values]) => `<label class="gen-dock-chip">${label}
+                    <select class="select-lite gen-dock-select" data-video-field="${field}">
+                    ${values.map(v => `<option value="${v}" ${v === node[field] ? 'selected' : ''}>${labels[v] || v.toUpperCase()}</option>`).join('')}
+                    </select></label>`).join('')}
                 ${toggles.map(([field, label]) => (
                     `<button type="button" class="setting-check ${node[field] ? 'active' : ''}" data-video-toggle="${field}"><span class="check-dot"></span>${escapeHtml(label)}</button>`
                 )).join('')}
@@ -35837,7 +35829,7 @@ function videoDockShellHtml(node){
     return `
         <div class="gen-dock is-floating video-dock">
             <div class="gen-dock-refs"></div>
-            <div class="gen-dock-prompt" contenteditable="true" role="textbox" data-prompt-capsules="1" data-placeholder="${escapeAttr(isSparkVideo20Model(node.model) ? tr('canvas.videoPromptAtHint') : (langIsEn() ? 'Describe the video you want…' : '描述你想生成的视频…'))}"></div>
+            <div class="gen-dock-prompt" contenteditable="true" role="textbox" data-prompt-capsules="1" data-placeholder="${escapeAttr(supportsVideoMentions(node.model) ? tr('canvas.videoPromptAtHint') : (langIsEn() ? 'Describe the video you want…' : '描述你想生成的视频…'))}"></div>
             <div class="gen-dock-bar">
                 <div class="gen-dock-group gen-dock-group-source">
                     <label class="gen-dock-chip gen-dock-chip-provider">
@@ -35869,6 +35861,7 @@ function videoDockShellHtml(node){
                     </div>
                 </div>
             </div>
+            <div data-video-price-note hidden style="font-size:12px;padding:4px 12px">输入参考视频按秒计费</div>
             ${videoDockAdvancedHtml(node)}
             ${retryBarHtml(node)}
         </div>
@@ -36129,7 +36122,7 @@ function renderSparkAtPicker(wrap, ta, node, range){
     });
 }
 function syncSparkAtPicker(wrap, ta, node){
-    if(!isSparkVideo20Model(node?.model)){
+    if(!supportsVideoMentions(node?.model)){
         closeSparkAtPicker();
         return;
     }
@@ -36141,7 +36134,7 @@ function syncSparkAtPicker(wrap, ta, node){
     renderSparkAtPicker(wrap, ta, node, range);
 }
 function bindSparkVideoAtMentions(wrap, node, ta){
-    if(!ta || !isSparkVideo20Model(node.model)) return;
+    if(!ta || !supportsVideoMentions(node.model)) return;
     let composing = false;
     ta.addEventListener('compositionstart', () => { composing = true; });
     ta.addEventListener('compositionend', () => {
@@ -36207,7 +36200,7 @@ function bindVideoDockControls(wrap, node){
             node.prompt = promptEditorValue(localPrompt);
             touchBoardInteraction();
             scheduleSave();
-            if(isSparkVideo20Model(node.model) && !event.isComposing) syncSparkAtPicker(wrap, localPrompt, node);
+            if(supportsVideoMentions(node.model) && !event.isComposing) syncSparkAtPicker(wrap, localPrompt, node);
         };
         localPrompt.onfocus = () => touchBoardInteraction();
         bindSparkVideoAtMentions(wrap, node, localPrompt);
@@ -36229,12 +36222,22 @@ function bindVideoDockControls(wrap, node){
     const aspectSelect = wrap.querySelector('.video-aspect');
     const resolutionSelect = wrap.querySelector('.video-resolution');
     if(providerSelect) providerSelect.value = node.apiProvider;
-    {
-        const b = durationBounds();
-        if(durationInput) durationInput.value = String(Math.max(b.min, Math.min(b.max, Number(node.duration || 5))));
+    if(durationInput) durationInput.value = String(node.duration);
+    if(aspectSelect) aspectSelect.value = node.aspectRatio;
+    if(resolutionSelect) resolutionSelect.value = node.resolution;
+    function changeVideoOptions(){
+        const c = modelProfile(node.model);
+        if(!c?.hdr || node.resolution !== '4k') delete node.dynamicRange;
+        else node.outputFormat = 'mp4';
+        if(node.resolution !== '480p') delete node.draft;
+        applyVideoModelDefaults(node);
+        scheduleSave();
+        if(imageGenDockNodeId === node.id) remountImageGenDock(node);
+        else refreshNodes([node.id]);
     }
-    if(aspectSelect) aspectSelect.value = node.aspectRatio || ((isSparkVideo20Model(node.model) || isHailuoH3VideoModel(node.model)) ? 'adaptive' : '16:9');
-    if(resolutionSelect) resolutionSelect.value = node.resolution || (isSparkVideo20Model(node.model) ? '720p' : isHailuoH3VideoModel(node.model) ? '768P' : '');
+    wrap.querySelectorAll('[data-video-field]').forEach(el => {
+        el.onchange = () => { node[el.dataset.videoField] = el.value; changeVideoOptions(); };
+    });
     [providerSelect, modelSelect, durationInput, aspectSelect, resolutionSelect].forEach(input => {
         if(!input) return;
         input.onmousedown = e => e.stopPropagation();
@@ -36258,16 +36261,22 @@ function bindVideoDockControls(wrap, node){
             e.stopPropagation();
             const prev = node.model;
             node.model = e.target.value;
-            if(isSparkVideo20Model(node.model) && !isSparkVideo20Model(prev)){
-                node.generateAudio = true;
-                if(node.realPersonMode == null) node.realPersonMode = true;
+            if(prev !== node.model){
+                const c = modelProfile(node.model);
+                for(const key of ['draft','referenceTaskType','omniReferenceTaskType','dynamicRange','bitrateMode','returnLastFrame','conversionSlots','singleFrameRole']) delete node[key];
+                node.generateAudio = Boolean(c?.audio);
+                node.resolution = c?.defaultResolution;
+                node.useFrameRoles = Boolean(c?.frameRoles);
             }
-            applyVideoModelDefaults(node);
-            scheduleSave();
-            if(imageGenDockNodeId === node.id) remountImageGenDock(node);
+            changeVideoOptions();
         };
     }
-    if(durationInput){
+    if(durationInput?.tagName === 'SELECT'){
+        durationInput.onchange = () => {
+            node.duration = durationInput.value === modelProfile(node.model)?.smart ? durationInput.value : Number(durationInput.value);
+            scheduleSave();
+        };
+    } else if(durationInput){
         durationInput.oninput = e => {
             e.stopPropagation();
             const b = durationBounds();
@@ -36288,7 +36297,7 @@ function bindVideoDockControls(wrap, node){
         };
     }
     if(resolutionSelect){
-        resolutionSelect.onchange = e => { e.stopPropagation(); node.resolution = e.target.value; scheduleSave(); };
+        resolutionSelect.onchange = e => { e.stopPropagation(); node.resolution = e.target.value; changeVideoOptions(); };
     }
     wrap.querySelectorAll('[data-video-toggle]').forEach(btn => {
         btn.onmousedown = e => e.stopPropagation();
@@ -36367,12 +36376,23 @@ function buildVideoDockContent(node){
 }
 /** 首尾帧模式下给前两张参考加角标（跳过上游文本芯片） */
 function annotateVideoDockFrameRoles(container, node){
-    if(!container || !node?.useFrameRoles) return;
-    const items = [...container.querySelectorAll('.input-item')].filter(el => !el.classList.contains('is-prompt-ref'));
+    if(!container || node?.type !== 'video') return;
+    const c = modelProfile(node.model);
+    const sources = orderedSources(node, generatorSources(node));
+    const all = sources.flatMap(s => s.refs || []);
+    const note = container.parentElement?.querySelector('[data-video-price-note]');
+    if(note) note.hidden = !(c?.inputVideoBilledPerSecond && videoRefsOnly(all).length);
+    const single = container.parentElement?.querySelector('[data-video-field="singleFrameRole"]')?.closest('label');
+    if(single) single.style.display = imageRefsOnly(all).length === 1 ? '' : 'none';
+    const ratio = container.parentElement?.querySelector('.gen-dock-chip-ratio');
+    if(ratio) ratio.style.display = c?.frameRoles && imageRefsOnly(all).length ? 'none' : '';
+    if(!c?.frameRoles) return;
+    const ids = new Set(sources.filter(s => imageRefsOnly(s.refs).length).map(s => s.id));
+    const items = [...container.querySelectorAll('.input-item[data-source-id]')].filter(el => ids.has(el.dataset.sourceId));
     items.forEach((item, i) => {
         if(i > 1) return;
         if(item.querySelector('.video-frame-label')) return;
-        const label = i === 0 ? tr('canvas.videoRoleFirstFrame') : tr('canvas.videoRoleLastFrame');
+        const label = i === 0 && !(items.length === 1 && node.singleFrameRole === 'last_frame') ? tr('canvas.videoRoleFirstFrame') : tr('canvas.videoRoleLastFrame');
         item.insertAdjacentHTML('beforeend', `<div class="video-frame-label">${escapeHtml(label)}</div>`);
     });
 }
@@ -38601,9 +38621,7 @@ function mediaRefsFromNode(node){
         if(!urls.length) return [];
         const idx = Math.max(0, Math.min(urls.length - 1, Number(node.previewIndex ?? urls.length - 1)));
         const url = urls[idx];
-        const kind = ['rh','video'].includes(node.type) && isVideoUrl(url)
-            ? 'video'
-            : (isVideoUrl(url) ? 'video' : 'image');
+        const kind = mediaKindForRef({url});
         return [{url, name:outputImageName(url) || 'generated-1', kind}];
     }
     return [];
@@ -38762,7 +38780,7 @@ function softRefreshGeneratorInputLists(gen){
     const fill = (list, mode='image') => {
         if(!list) return;
         if(mode === 'video') renderVideoImageInputs(list, gen, imageInputs);
-        else if(mode === 'dock') renderGenDockImageInputs(list, gen, imageInputs, promptInputs);
+        else if(mode === 'dock') renderGenDockImageInputs(list, gen, gen.type === 'video' ? mediaInputs : imageInputs, promptInputs);
         else renderImageInputList(list, gen, imageInputs);
     };
     if(imageGenDockNodeId === gen.id && imageGenDockEl){
@@ -38988,7 +39006,7 @@ function refreshGeneratorInputViews(){
                 const refs = dock?.querySelector?.('.gen-dock-refs');
                 const promptInputs = sources.filter(src => src.prompt && !src.refs?.length);
                 if(refs){
-                    renderGenDockImageInputs(refs, gen, imageInputs, promptInputs);
+                    renderGenDockImageInputs(refs, gen, gen.type === 'video' ? sources.filter(s => s.refs?.length) : imageInputs, promptInputs);
                     annotateVideoDockFrameRoles(refs, gen);
                 } else if(!editingDock && !isCanvasTextEditing()) remountImageGenDock(gen);
             }
@@ -39506,6 +39524,25 @@ async function runGeneratorLegacy(genId, opts={}){
     if(opts.cascade) await execute();
     else void execute();
 }
+function referenceSeconds(ref, kind){
+    return new Promise((resolve, reject) => {
+        const el = document.createElement(kind);
+        const finish = () => {
+            clearTimeout(timer);
+            const seconds = el.duration;
+            el.onloadedmetadata = el.onerror = null;
+            el.removeAttribute('src');
+            el.load();
+            if(Number.isFinite(seconds) && seconds > 0) resolve(seconds);
+            else reject(new Error('无法核验参考素材时长，请检查素材是否已上传'));
+        };
+        const timer = setTimeout(finish, 15000);
+        el.preload = 'metadata';
+        el.onloadedmetadata = el.onerror = finish;
+        el.src = ref.url;
+    });
+}
+const checkingVideoInputs = new WeakSet();
 async function runVideoNode(nodeId, opts={}){
     const node = nodes.find(n => n.id === nodeId);
     if(!node || isNodeDisabled(node)) return;
@@ -39521,8 +39558,19 @@ async function runVideoNode(nodeId, opts={}){
     const allRefs = sources.flatMap(s => s.refs || []);
     const refs = imageRefsOnly(allRefs);
     const videoRefs = videoRefsOnly(allRefs);
-    if(node.useFrameRoles && refs[0]) refs[0] = {...refs[0], role:'first_frame'};
-    if(node.useFrameRoles && refs[1]) refs[1] = {...refs[1], role:'last_frame'};
+    const audioRefs = audioRefsOnly(allRefs);
+    const cap = modelProfile(node.model);
+    if(!cap){ rejectCanvasAgentPrecondition(node, '不支持的视频模型，请重新选择', opts); return; }
+    if(allRefs.some(ref => ref.url?.startsWith('blob:'))){
+        rejectCanvasAgentPrecondition(node, '参考素材仍在上传，请稍后再运行', opts);
+        return;
+    }
+    const issue = videoIssue(cap, node, {images:refs.length, videos:videoRefs.length, audios:audioRefs.length});
+    if(issue){ rejectCanvasAgentPrecondition(node, issue, opts); return; }
+    if(cap.frameRoles){
+        if(refs[0]) refs[0] = {...refs[0], role:refs.length === 1 && node.singleFrameRole === 'last_frame' ? 'last_frame' : 'first_frame'};
+        if(refs[1]) refs[1] = {...refs[1], role:'last_frame'};
+    }
     if(!prompt){ rejectCanvasAgentPrecondition(node, tr('canvas.videoNeedsPrompt'), opts); return; }
     const count = Math.max(1, Math.min(8, Number(node.count || 1)));
     console.log('[video/run]', { nodeId, count, model: node.model || '' });
@@ -39530,17 +39578,27 @@ async function runVideoNode(nodeId, opts={}){
     const videoBody = {
         prompt,
         provider_id:resolveVideoProviderId(node.apiProvider || 'comfly'),
-        model:node.model || 'hailuo-h3',
-        duration:Number(node.duration || 5),
-        aspect_ratio:node.aspectRatio || ((isSparkVideo20Model(node.model) || isHailuoH3VideoModel(node.model)) ? 'adaptive' : '16:9'),
-        resolution:node.resolution || (isSparkVideo20Model(node.model) ? '720p' : isHailuoH3VideoModel(node.model) ? '768P' : ''),
+        model:cap.id,
+        duration:node.duration ?? 5,
+        aspect_ratio:node.aspectRatio || 'adaptive',
+        resolution:node.resolution || cap.defaultResolution,
         images:refs,
         videos:videoRefs.map(ref => ref.url),
+        audios:audioRefs.map(ref => ref.url),
+        returnLastFrame:node.returnLastFrame,
+        referenceTaskType:node.referenceTaskType,
+        omniReferenceTaskType:node.omniReferenceTaskType,
+        bitrateMode:node.bitrateMode,
+        seed:node.seed,
+        conversionSlots:node.conversionSlots,
+        outputFormat:node.outputFormat,
+        draft:node.draft,
+        dynamicRange:node.dynamicRange,
         enhance_prompt:Boolean(node.enhancePrompt),
         enable_upsample:Boolean(node.enableUpsample),
         watermark:Boolean(node.watermark),
         camerafixed:Boolean(node.cameraFixed),
-        generate_audio:Boolean(node.generateAudio),
+        generate_audio:node.generateAudio ?? cap.audio,
         real_person_mode:node.realPersonMode !== false,
         canvas_id: canvas?.id || '',
         node_id: node.id || '',
@@ -39548,7 +39606,29 @@ async function runVideoNode(nodeId, opts={}){
             ? {fidelity:node.fidelity}
             : {}),
     };
-    // 先占位再提交。taskId 回来后写入 ledger，刷新可续查
+    if(cap.maxTotalSeconds && (videoRefs.length || audioRefs.length)){
+        if(checkingVideoInputs.has(node)) return;
+        checkingVideoInputs.add(node);
+        const owner = canvas?.id;
+        try {
+            for(const [kind, inputs] of [['video',videoRefs], ['audio',audioRefs]]){
+                const seconds = await Promise.all(inputs.map(ref => referenceSeconds(ref, kind)));
+                const problem = clipDurationIssue(cap, seconds, kind === 'video' ? '视频' : '音频');
+                if(problem) throw new Error(problem);
+            }
+        } catch(error) {
+            rejectCanvasAgentPrecondition(node, error.message, opts);
+            return;
+        } finally { checkingVideoInputs.delete(node); }
+        if(owner !== canvas?.id || !nodes.includes(node) || isNodeDisabled(node)) return;
+        const current = orderedSources(node, generatorSources(node, loopCtx));
+        if(node.model !== videoBody.model && modelProfile(node.model)?.id !== cap.id ||
+            composeGeneratorPrompt(node, current) !== prompt ||
+            JSON.stringify(current.flatMap(s => s.refs || []).map(r => r.url)) !== JSON.stringify(allRefs.map(r => r.url))){
+            rejectCanvasAgentPrecondition(node, '核验期间输入已变更，请重新运行', opts);
+            return;
+        }
+    }
     const pendingIds = Array.from({length:count}, () => uid('p'));
     const batchStartedAt = nowMs();
     const appendGenerated = count > 1 || Boolean(opts.cascade);
@@ -42174,6 +42254,11 @@ function applyCompletedCanvasVideos(ctx, outputUrls, meta, taskId){
             kind:'video',
             pendingId: pending.id,
         });
+        gen.lastFrameUrl = meta.lastFrameUrl || '';
+        if(meta.lastFrameUrl){
+            const item = gen.history?.find(h => h.url === outputUrls[0]?.url);
+            if(item) item.lastFrameUrl = meta.lastFrameUrl;
+        }
         const stillPending = agentPendingCount(gen.id);
         gen.running = stillPending > 0;
         if(stillPending > 0) gen.runStatus = 'running';
@@ -42207,6 +42292,7 @@ function completeCanvasVideoTask(taskId, result){
         if(raw?.canvasId){
             parkCanvasTaskResult(id, outputUrls.map(o => o.url), {
                 canvasId: raw.canvasId,
+                lastFrameUrl: result.lastFrameUrl,
                 run: raw?.run || { prompt: langIsEn() ? 'Recovered video' : '找回视频结果' },
             });
         }
@@ -42215,6 +42301,7 @@ function completeCanvasVideoTask(taskId, result){
     const pending = ctx.pending;
     const runMs = Math.max(0, nowMs() - Number(pending.startedAt || nowMs()));
     const meta = {
+        lastFrameUrl: result.lastFrameUrl,
         run: pending.run || raw?.run || {},
         runMs,
         model: result?.model || pending.run?.node?.model || '',

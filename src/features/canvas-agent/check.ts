@@ -1,3 +1,4 @@
+import { VIDEO_MODELS, videoCapability, videoRatios } from '../../lib/videoModelCapabilities.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { transformSync as esbuildTransformSync } from 'esbuild';
@@ -4775,15 +4776,20 @@ const clipAgentSourcePrompt = new Function(
 assert.equal(clipAgentSourcePrompt('A'.repeat(3000)).length, 3000);
 assert.equal(clipAgentSourcePrompt('A'.repeat(13000)).length, 12288);
 
-const clampStart = engineSource.indexOf('const VIDEO_ASPECT_LIST');
+const clampStart = engineSource.indexOf('const DEFAULT_VIDEO_MODELS');
 const clampEnd = engineSource.indexOf('function uid(', clampStart);
 assert.ok(clampStart > 0 && clampEnd > clampStart);
 const flatStart = engineSource.indexOf('const CANVAS_AGENT_PROTECTED_NODE_KEYS');
 const flatEnd = engineSource.indexOf('// 单条来源正文上限', flatStart);
 assert.ok(flatStart > 0 && flatEnd > flatStart);
-const videoClamp = new Function(
+const clampHelpers = engineSource.slice(clampStart, clampEnd);
+function compileClamp(...args: string[]) {
+  const factory = new Function('VIDEO_MODELS', 'videoCapability', 'videoRatios', ...args);
+  return factory.bind(null, VIDEO_MODELS, videoCapability, videoRatios);
+}
+const videoClamp = compileClamp(
   'saved',
-  `${engineSource.slice(clampStart, clampEnd)}
+  `${clampHelpers}
    ${engineSource.slice(flatStart, flatEnd)}
    function flushCanvasAgentSave(){ saved.push(JSON.parse(JSON.stringify(arguments[0] || null))); }
    return { commitAgentVideoParamClamp, applyVideoModelDefaults, videoDurationBounds, flattenCanvasAgentParameters, canvasAgentSafePatch };`,
@@ -4815,10 +4821,10 @@ function rememberClamp(node: Record<string, unknown>){
   const saved = clampSaves;
   const original = videoClamp;
   void original;
-  const wrapped = new Function(
+  const wrapped = compileClamp(
     'saved',
     'node',
-    `${engineSource.slice(clampStart, clampEnd)}
+    `${clampHelpers}
      function flushCanvasAgentSave(){ saved.push(JSON.parse(JSON.stringify(node))); }
      return commitAgentVideoParamClamp(node);`,
   ) as (saved: unknown[], node: Record<string, unknown>) => boolean;
@@ -5878,10 +5884,10 @@ const batch = [0, 1, 2].map(() => ({
 const batchSaves: unknown[] = [];
 for (const node of batch) {
   if (node.type === 'video') {
-    new Function(
+    compileClamp(
       'saved',
       'node',
-      `${engineSource.slice(clampStart, clampEnd)}
+      `${clampHelpers}
        function flushCanvasAgentSave(){ saved.push(JSON.parse(JSON.stringify(node))); }
        return commitAgentVideoParamClamp(node);`,
     )(batchSaves, node);
@@ -5913,8 +5919,8 @@ assert.equal(engineSource.slice(
   engineSource.indexOf('function buildVideoDockContent'),
 ).includes('agentParamClamped'), false);
 assert.equal(engineSource.slice(
-  engineSource.indexOf('function applyHailuoVideoDefaults'),
-  engineSource.indexOf('function applySparkVideoDefaults'),
+  engineSource.indexOf('function applyVideoModelDefaults'),
+  engineSource.indexOf('function videoDurationBounds'),
 ).includes('agentParamClamped'), false);
 
 function contextPayload(serialized: string): {
@@ -6571,7 +6577,7 @@ ${engineSlice(engineSource, 'function agentResultPreviewUrls(node){', 'function 
 ${engineSlice(engineSource, 'function mediaRefsFromNode(node){', 'function generatorSources')}
 ${engineSlice(engineSource, 'function generatorSources(gen, ctx=loopContext){', 'function orderedSources')}
 ${engineSlice(engineSource, 'function isVideoUrl(url){', 'function canvasThumbUrl')}
-${engineSlice(engineSource, 'function isAudioUrl(url){', 'function mediaKindForRef')}
+${engineSlice(engineSource, 'function isAudioUrl(url){', 'function imageRefsOnly')}
 ${engineSlice(engineSource, 'function mediaKindForOutputItem(item){', 'function formatRunDuration')}
 ${engineSlice(engineSource, 'function nowMs(){ return Date.now(); }', 'function isMissingAssetUrl')}
 ${engineSlice(engineSource, 'function commitMediaOutputs(host, sourceNode, urls, compareRef, metas, opts={}){', 'function revealGeneratorResultsWhileRunning')}
@@ -8277,6 +8283,21 @@ assert.match(String(canonicalModelResult.createdNodes[0].warning || ''), /规范
 assert.equal(canonicalModelResult.createdNodes[0].resolution, '720p');
 assert.equal(canonicalModelResult.createdNodes[0].ratio, '16:9');
 assert.equal(canonicalModelResult.createdNodes[0].duration, 15);
+
+for (const [model, duration] of [['seedance-2.5-global', 30], ['happywan-prime', 45], ['seedance-2.9', 10]] as const) {
+  const call = executeLiveTool({
+    id: 'video-' + model, type: 'function',
+    function: { name: 'create_canvas_nodes', arguments: JSON.stringify({
+      nodes: [{ tempId: model, nodeType: 'video', initialParams: { model, duration, prompt: 'test' } }],
+    }) },
+  }, liveToolSanitizerContext);
+  if (model === 'seedance-2.9') await assert.rejects(call, /不支持的视频模型/);
+  else {
+    const created = JSON.parse((await call).content).createdNodes[0];
+    assert.equal(created.model, model);
+    assert.equal(created.duration, duration);
+  }
+}
 
 // ---- 运行态硬锁：生成中的节点禁止 update_node_config ----
 const runningNode = { id: 'running-node', type: 'generator', runStatus: 'running', prompt: '原始提示词' };

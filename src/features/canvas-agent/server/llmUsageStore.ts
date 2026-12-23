@@ -215,6 +215,9 @@ export function initCanvasMediaUsageSchema(db: InstanceType<typeof Database>): v
     CREATE INDEX IF NOT EXISTS idx_canvas_media_usage_user_created
       ON canvas_media_usage(user_id, created_at DESC);
   `);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('canvas_media_usage') WHERE name='unpriced'").get()) {
+    db.exec("ALTER TABLE canvas_media_usage ADD COLUMN unpriced INTEGER NOT NULL DEFAULT 0");
+  }
 }
 
 export function recordMediaUsage(
@@ -238,8 +241,8 @@ export function recordMediaUsage(
   db.prepare(
     `INSERT INTO canvas_media_usage
       (id, user_id, canvas_id, node_id, kind, provider, model, resolution,
-       duration_sec, count, cost_usd, is_estimated, task_id, created_at)
-     VALUES (?, ?, ?, ?, ?, 'runninghub', ?, ?, ?, ?, ?, ?, ?, ?)`,
+       duration_sec, count, cost_usd, is_estimated, task_id, created_at, unpriced)
+     VALUES (?, ?, ?, ?, ?, 'runninghub', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     uuidv4(),
     input.userId,
@@ -254,6 +257,7 @@ export function recordMediaUsage(
     cost.isEstimated ? 1 : 0,
     input.taskId || '',
     Date.now(),
+    cost.unpriced ? 1 : 0,
   );
 }
 
@@ -289,6 +293,7 @@ export type BillingSummary = {
     calls: number;
     units: number;
     costUsd: number;
+    unpricedCalls?: number;
     estimatedCalls: number;
   }>;
   byDate: Array<{
@@ -304,6 +309,7 @@ export type BillingSummary = {
 };
 
 type MediaUsageRow = {
+  unpriced: number;
   kind: 'image' | 'video';
   model: string;
   duration_sec: number;
@@ -327,7 +333,7 @@ export function queryBillingSummary(
       ORDER BY created_at DESC`,
   ).all(userId, startAt, endAt) as LlmUsageRow[];
   const mediaRows = db.prepare(
-    `SELECT kind, model, duration_sec, count, cost_usd, is_estimated, created_at
+    `SELECT kind, model, unpriced, duration_sec, count, cost_usd, is_estimated, created_at
        FROM canvas_media_usage
       WHERE user_id = ? AND created_at >= ? AND created_at < ?
       ORDER BY created_at DESC`,
@@ -394,6 +400,7 @@ export function queryBillingSummary(
     const model = models.get(key) || {
       model: row.model, category: row.kind, calls: 0, units: 0, costUsd: 0, estimatedCalls: 0,
     };
+    if (row.unpriced) model.unpricedCalls = (model.unpricedCalls || 0) + 1;
     model.calls += count;
     model.units += row.kind === 'image' ? count : duration;
     model.costUsd += cost;
@@ -435,6 +442,6 @@ export function queryBillingSummary(
       videoCostUsd: round(day.videoCostUsd),
       totalCostUsd: round(day.totalCostUsd),
     })),
-    pricingNote: `${pricingNote()} ${mediaPricingNote()}`,
+    pricingNote: `${pricingNote()} ${mediaPricingNote()}${mediaRows.some(r => r.unpriced) ? ' 未定价的调用不计入费用合计。' : ''}`,
   };
 }

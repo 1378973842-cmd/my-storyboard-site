@@ -1,16 +1,16 @@
 import type { Express, Request, RequestHandler, Response } from "express";
 import type Database from "better-sqlite3";
-import { mkdirSync, writeFileSync } from "fs";
-import path from "path";
+import { videoCapability, videoIssue, type VideoOptions } from "../lib/videoModelCapabilities.js";
+import { runVideoAdapter } from "./runningHubVideoAdapter.js";
+import { persistVideoOutputs } from "./runningHubVideoResults.js";
 import { v4 as uuidv4 } from "uuid";
 import { extractUpstreamCost, isIntegratedMediaModel } from "../features/canvas-agent/core/mediaPricing.js";
 import { recordMediaUsage } from "../features/canvas-agent/server/llmUsageStore.js";
 import {
-  SEEDANCE_2_MODEL_ID,
   isSparkVideo20Model,
   runSparkVideo20Job,
 } from "./runningHubSparkVideo.js";
-import { getRunningHubEnv, HAILUO_H3_MODEL_ID, isHailuoH3Model, runHailuoH3VideoJob } from "./runningHubHailuoVideo.js";
+import { getRunningHubEnv, runHailuoH3VideoJob } from "./runningHubHailuoVideo.js";
 import { pollRunningHubTask } from "./runningHubStoryboardImage.js";
 import {
   initCanvasTaskLedger,
@@ -25,13 +25,11 @@ import {
   type FidelityIssue,
 } from "./canvasContentFidelity.js";
 
-export type CanvasVideoPayload = {
+export type CanvasVideoPayload = VideoOptions & {
   prompt?: string;
   provider_id?: string;
   model?: string;
-  duration?: number | string;
   aspect_ratio?: string;
-  resolution?: string;
   images?: Array<{ url?: string; role?: string } | string>;
   videos?: string[];
   audios?: string[];
@@ -41,7 +39,6 @@ export type CanvasVideoPayload = {
   camerafixed?: boolean;
   generate_audio?: boolean;
   real_person_mode?: boolean;
-  seed?: number;
   canvas_id?: string;
   node_id?: string;
   fidelity?: CanvasFidelityInput;
@@ -60,6 +57,7 @@ type CanvasVideoBridgeDeps = {
   db?: InstanceType<typeof Database>;
   requireGate?: RequestHandler;
   /** 可选：登记文件归属 / 写入生成历史 */
+  onFramePersisted?: (localUrl: string, userId: string) => void;
   onPersisted?: (localUrl: string, userId: string, meta?: CanvasVideoPersistMeta) => void;
 };
 
@@ -68,6 +66,8 @@ type CanvasVideoResult = {
   url: string;
   model: string;
   upstream_url?: string;
+  upstreamTaskId?: string;
+  lastFrameUrl?: string;
 };
 
 type CanvasVideoTask = {
@@ -132,92 +132,6 @@ function collectUrls(list: CanvasVideoPayload["images"]): string[] {
   return out;
 }
 
-async function fetchVideoWithRetry(
-  input: string,
-  timeoutMs: number,
-): Promise<{ buffer: Buffer; contentType: string }> {
-  const maxAttempts = 3;
-  const retryDelays = [800, 2000, 4000];
-  let lastErr: Error | null = null;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(new Error("VIDEO_PERSIST_FETCH_TIMEOUT")), timeoutMs);
-    try {
-      const res = await fetch(input, { signal: ctrl.signal });
-      if (!res.ok) throw new Error(`下载视频失败 (${res.status})`);
-      const contentType = (res.headers.get("content-type") || "").toLowerCase();
-      const arr = await res.arrayBuffer();
-      if (arr.byteLength <= 0) throw new Error("上游视频为空");
-      return { buffer: Buffer.from(arr), contentType };
-    } catch (e) {
-      lastErr = e instanceof Error ? e : new Error(String(e));
-      if (attempt < maxAttempts) {
-        const delay = retryDelays[attempt - 1] || 4000;
-        console.warn("[canvas-video] upstream download failed, retrying", {
-          attempt,
-          maxAttempts,
-          delay,
-          error: lastErr.message,
-          url: input.slice(0, 160),
-        });
-        await new Promise((resolve) => setTimeout(resolve, delay));
-        continue;
-      }
-      throw lastErr;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  throw lastErr || new Error("下载视频失败");
-}
-
-async function persistRemoteVideo(url: string, projectRoot: string): Promise<string> {
-  const input = String(url || "").trim();
-  if (!input) throw new Error("空视频 URL");
-  if (input.startsWith("/uploads/")) return input;
-
-  const uploadsDir = path.join(projectRoot, "public", "uploads", "canvas");
-  mkdirSync(uploadsDir, { recursive: true });
-
-  const maxBytes = Number(process.env.UPSTREAM_VIDEO_PROXY_MAX_BYTES || 200 * 1024 * 1024);
-  const timeoutMs = Number(process.env.UPSTREAM_VIDEO_PROXY_TIMEOUT_MS || 30000);
-  const { buffer, contentType: ct } = await fetchVideoWithRetry(input, timeoutMs);
-  if (buffer.byteLength > maxBytes) {
-    throw new Error(`视频过大（上限 ${(maxBytes / (1024 * 1024)).toFixed(0)} MB）`);
-  }
-  let ext = ".mp4";
-  try {
-    const pathname = new URL(input).pathname.toLowerCase();
-    if (pathname.endsWith(".webm")) ext = ".webm";
-    else if (pathname.endsWith(".mov")) ext = ".mov";
-    else if (pathname.endsWith(".mp4")) ext = ".mp4";
-  } catch {
-    /* ignore */
-  }
-  if (ct.includes("webm")) ext = ".webm";
-  else if (ct.includes("quicktime") || ct.includes("mov")) ext = ".mov";
-
-  const filename = `video_${uuidv4().replace(/-/g, "").slice(0, 16)}${ext}`;
-  const webPath = `/uploads/canvas/${filename}`;
-  const abs = path.join(uploadsDir, filename);
-  // OSS 私有读：启用时优先写入 OSS，本地仍写一份兜底
-  try {
-    const oss = await import("./ossStore.js");
-    if (oss.isOssEnabled()) {
-      await oss.uploadBufferToOss({
-        key: oss.mapUploadsPathToKey(webPath),
-        buffer,
-        mime: ct || "video/mp4",
-        meta: { kind: "canvas-video" },
-      });
-    }
-  } catch (e) {
-    console.warn("[canvas-video] OSS 上传失败，保留本地", (e as Error)?.message);
-  }
-  writeFileSync(abs, buffer);
-  return webPath;
-}
-
 function validateVideoPayload(payload: CanvasVideoPayload): { prompt: string; model: string } {
   const prompt = String(payload.prompt || "").trim();
   const model = String(payload.model || "").trim();
@@ -228,14 +142,22 @@ function validateVideoPayload(payload: CanvasVideoPayload): { prompt: string; mo
       { status: 400 },
     );
   }
-  if (!isHailuoH3Model(model) && !isSparkVideo20Model(model)) {
-    throw Object.assign(
-      new Error(
-        `视频模型「${model || "(空)"}」尚未接入本站。当前已支持：hailuo-h3（海螺 H3）、seedance-2.0（Seedance 2.0）。`
-      ),
-      { status: 501 }
-    );
+  const capability = videoCapability(model);
+  if (!capability) throw Object.assign(new Error('不支持的视频模型 ' + model), { status: 400 });
+  const { images = [], videos = [], audios = [] } = payload;
+  if (![images, videos, audios].every(Array.isArray) || collectUrls(images).length !== images.length ||
+      [...videos, ...audios].some(url => typeof url !== 'string' || !url.trim())) {
+    throw Object.assign(new Error('无效的参考素材'), { status: 400 });
   }
+  if (capability.frameRoles) {
+    const roles = images.map(i => typeof i === 'string' ? '' : i.role).filter(role => role && role !== 'reference');
+    if (roles.some(role => !['first_frame','last_frame'].includes(role)) || new Set(roles).size !== roles.length)
+      throw Object.assign(new Error('可灵首尾帧角色重复或无效'), { status: 400 });
+  }
+  const issue = videoIssue(capability, { ...payload, aspectRatio: payload.aspect_ratio }, {
+    images: images.length, videos: videos.length, audios: audios.length,
+  });
+  if (issue) throw Object.assign(new Error(issue), { status: 400 });
   if (payload.fidelity && payload.fidelity.strict !== false) {
     const fidelityIssues = checkCanvasContentFidelity({
       prompt,
@@ -265,70 +187,38 @@ async function executeCanvasVideoJob(
   const audios = Array.isArray(payload.audios)
     ? payload.audios.map((v) => String(v || "").trim()).filter(Boolean)
     : [];
-  const spark = isSparkVideo20Model(model);
-  const logTag = spark ? "canvas-video/seedance-2.0" : "canvas-video/hailuo-h3";
-  let upstreamCostUsd: number | undefined;
-
-  console.log(`[${logTag}]`, {
-    images: images.length,
-    videos: videos.length,
-    audios: audios.length,
-    resolution: payload.resolution,
-    duration: payload.duration,
-    ratio: payload.aspect_ratio,
-    generateAudio: payload.generate_audio,
-    promptChars: prompt.length,
-    promptPreview: prompt.slice(0, 40),
-  });
-
-  const upstreamUrl = spark
-    ? await runSparkVideo20Job({
-        prompt,
-        images,
-        videos,
-        audios,
-        resolution: payload.resolution,
-        duration: payload.duration,
-        ratio: payload.aspect_ratio,
-        generateAudio: payload.generate_audio,
-        realPersonMode: payload.real_person_mode,
-        watermark: payload.watermark,
-        seed: payload.seed,
-        projectRoot: deps.projectRoot,
-        onUpstreamTaskId: hooks?.onUpstreamTaskId,
-        onSuccessPayload: (response) => {
-          const cost = extractUpstreamCost(response);
-          if (cost != null) upstreamCostUsd = cost;
-        },
-      })
-    : await runHailuoH3VideoJob({
-        prompt,
-        images,
-        videos,
-        audios,
-        resolution: payload.resolution,
-        duration: payload.duration,
-        ratio: payload.aspect_ratio,
-        projectRoot: deps.projectRoot,
-        onUpstreamTaskId: hooks?.onUpstreamTaskId,
-        onSuccessPayload: (response) => {
-          const cost = extractUpstreamCost(response);
-          if (cost != null) upstreamCostUsd = cost;
-        },
-      });
-
-  return persistVideoResult(userId, payload, deps, upstreamUrl, upstreamCostUsd);
+  const capability = videoCapability(model)!;
+  let upstreamTaskId: string | undefined;
+  let response: unknown;
+  const callbacks = {
+    onUpstreamTaskId(id: string) {
+      upstreamTaskId = id;
+      hooks?.onUpstreamTaskId?.(id);
+    },
+    onSuccessPayload(raw: unknown) { response = raw; },
+  };
+  const legacy = {
+    prompt, images, videos, audios, resolution: payload.resolution, duration: payload.duration,
+    ratio: payload.aspect_ratio, projectRoot: deps.projectRoot, ...callbacks,
+  };
+  const upstreamUrl = isSparkVideo20Model(model)
+    ? await runSparkVideo20Job({ ...legacy, generateAudio: payload.generate_audio,
+        realPersonMode: payload.real_person_mode, watermark: payload.watermark, seed: payload.seed })
+    : capability.family === 'hailuo'
+      ? await runHailuoH3VideoJob(legacy)
+      : await runVideoAdapter(capability, payload, deps.projectRoot, callbacks);
+  return persistVideoResult(userId, payload, deps, upstreamUrl, response, upstreamTaskId);
 }
 
 async function persistVideoResult(
   userId: string, payload: CanvasVideoPayload, deps: CanvasVideoBridgeDeps,
-  upstreamUrl: string, upstreamCostUsd?: number,
+  upstreamUrl: string, response: unknown, upstreamTaskId?: string,
 ): Promise<CanvasVideoResult> {
-  const resolvedModel = isSparkVideo20Model(String(payload.model || "")) ? SEEDANCE_2_MODEL_ID : HAILUO_H3_MODEL_ID;
-  const localUrl = await persistRemoteVideo(upstreamUrl, deps.projectRoot);
+  const resolvedModel = videoCapability(payload.model)!.id;
+  const upstreamCostUsd = extractUpstreamCost(response) ?? undefined;
   try {
-    if (deps.db && payload.canvas_id && isIntegratedMediaModel(resolvedModel, 'video')) {
-      const duration = Number(payload.duration) > 0 ? Number(payload.duration) : 5;
+    if (deps.db && isIntegratedMediaModel(resolvedModel, 'video')) {
+      const duration = payload.duration == null ? 5 : Math.max(0, Number(payload.duration) || 0);
       recordMediaUsage(deps.db, {
         userId,
         canvasId: payload.canvas_id,
@@ -345,6 +235,9 @@ async function persistVideoResult(
   } catch (error) {
     console.warn('[billing] media video record failed:', error instanceof Error ? error.message : String(error));
   }
+  // A successful paid job stays billable even when a later transfer fails.
+  const { video: localUrl, lastFrameUrl, upstream } = await persistVideoOutputs(response, upstreamUrl, deps.projectRoot);
+  if (lastFrameUrl) deps.onFramePersisted?.(lastFrameUrl, userId);
   deps.onPersisted?.(localUrl, userId, {
     prompt: String(payload.prompt || "").trim(),
     model: resolvedModel,
@@ -353,16 +246,11 @@ async function persistVideoResult(
     resolution: payload.resolution,
   });
 
-  console.log(`[canvas-video/${resolvedModel}] done`, {
-    localUrl,
-    upstream: String(upstreamUrl || "").slice(0, 120),
-  });
-
   return {
     videos: [{ url: localUrl, kind: "video" }],
     url: localUrl,
     model: resolvedModel,
-    upstream_url: upstreamUrl,
+    upstream_url: upstream, lastFrameUrl, upstreamTaskId,
   };
 }
 
@@ -389,6 +277,7 @@ async function runCanvasVideoTask(
       urls: [result.url, ...result.videos.map((item) => item.url)],
       prompt: String(payload.prompt || ""),
       model: result.model,
+      lastFrameUrl: result.lastFrameUrl,
       taskId: task.id,
       taskStartedAt: task.created_at,
     }, deps.db);
@@ -435,11 +324,9 @@ export async function recoverInterruptedCanvasTasks(deps: CanvasVideoBridgeDeps)
         // 两种视频模型共用 RunningHub 查询接口。旧记录没有路径时沿用服务端配置。
         const env = getRunningHubEnv();
         if (row.upstream_query_path) env.queryPath = row.upstream_query_path;
-        let cost: number | undefined;
-        const url = await pollRunningHubTask(env, upstreamId, "canvas-video/recover", (response) => {
-          cost = extractUpstreamCost(response) ?? undefined;
-        });
-        return persistVideoResult(task.userId, task.payload, deps, url, cost);
+        let response: unknown;
+        const url = await pollRunningHubTask(env, upstreamId, "canvas-video/recover", raw => { response = raw; });
+        return persistVideoResult(task.userId, task.payload, deps, url, response, upstreamId);
       });
     } catch {
       console.error("[canvas-video] recovery failed", row.task_id);

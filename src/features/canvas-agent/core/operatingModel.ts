@@ -1,3 +1,4 @@
+import { VIDEO_MODELS } from '../../../lib/videoModelCapabilities.js';
 import type { CanvasAction, CanvasNodeSnapshot, CanvasSnapshot } from '../types';
 import { downstreamImpactPaths, nodeHasGeneratedOutput } from './invalidation';
 import { isNodeExplicitlyDeprecated, shouldDeprecateReplacedNode } from './canvasLayout';
@@ -20,10 +21,7 @@ export type MentionCandidate = {
   group?: string;
 };
 
-const MODEL_LABELS: Record<string, string> = {
-  'hailuo-h3': '海螺 H3',
-  'seedance-2.0': 'Seedance 2.0',
-};
+const MODEL_LABELS: Record<string, string> = Object.fromEntries(VIDEO_MODELS.map(m => [m.id, m.label]));
 
 const COPY_KEYS = [
   'name', 'title', 'prompt', 'text', 'story', 'scene', 'intent', 'model', 'ratio',

@@ -127,6 +127,8 @@ const LISTED_PARAM_KEYS = [
   'nb3Mode', 'nb3ThinkingLevel', 'nb3Background', 'nb3OutputFormat', 'nb3SystemPrompt', 'nb3WebSearch', 'nb3ImageSearch',
   'duration', 'aspectRatio', 'enhancePrompt', 'enableUpsample', 'watermark', 'cameraFixed',
   'generateAudio', 'realPersonMode', 'useFrameRoles', 'fidelity',
+  'returnLastFrame', 'referenceTaskType', 'omniReferenceTaskType', 'draft', 'outputFormat',
+  'bitrateMode', 'dynamicRange', 'conversionSlots', 'seed',
   'llmProvider', 'systemPrompt', 'chatInput',
   // 专精工作流高频参数：create/update 共用，保持 create - update === ['replacesNodeId']
   'style_prompt', 'textModel', 'imageModel',

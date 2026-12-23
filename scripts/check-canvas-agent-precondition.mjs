@@ -2,6 +2,7 @@
  * 前置早退 stub。不打真实生成接口。
  * 跑法：node --import tsx scripts/check-canvas-agent-precondition.mjs
  */
+import { videoCapability, videoIssue } from '../src/lib/videoModelCapabilities.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { settleAgentStaleAfterExecution, nodeLifecycle, assertAgentCanExecute } from '../src/features/canvas-agent/core/operatingModel.ts';
@@ -86,7 +87,7 @@ const gate = {
     fields: [],
 };
 
-const harness = new Function('nodes', 'connections', 'alerts', 'reached', 'diskBox', 'gate', `
+const harness = new Function('modelProfile', 'videoIssue', 'nodes', 'connections', 'alerts', 'reached', 'diskBox', 'gate', `
 var loopContext = null;
 var MS_GEN_MODELS = { zimage: { supportsImage: false }, img: { supportsImage: true } };
 var NINE_GRID_SHOT_PROMPT_MIN_CHARS = 150;
@@ -137,6 +138,7 @@ function generatorSources(){ return gate.sources; }
 function orderedSources(_node, sources){ return sources || []; }
 function imageRefsOnly(list){ return (list || []).filter((item) => item && item.url); }
 function videoRefsOnly(){ return []; }
+function audioRefsOnly(){ return []; }
 function currentMsModelId(){ return 'x'; }
 function modelscopeLorasForModel(){ return []; }
 function viewpointAgentFields(node){ return { intent: String(node.intent || '') }; }
@@ -344,7 +346,7 @@ ${engineFns}
 return { executeCanvasAgentNodeSkill, flushCanvasAgentSave, runViewpointAgent, runMsGenNode, runSlotsLoopVideoAgent, runMxShellPromptAgent, runDeepWhiteShotAgent, runScreenwritingAgent, runPixarAdScriptAgent, runBatchPosterAgent, runNineGridPhaseA, runNineGridPhaseB, runNineGridFull, runNineGridCrop, runNineGridCellEdit, runReplicaAgent, runImageRepairAgent, runVideoReverseNode, runRhNode, runGenerator, runVideoNode, runLLMNode, runNodeCascade, runOneCascadePass, rerunFailedNode, runCanvasGenerate };
 `);
 
-const api = harness(nodes, connections, alerts, reached, diskBox, gate);
+const api = harness(videoCapability, videoIssue, nodes, connections, alerts, reached, diskBox, gate);
 const runners = {
     runViewpointAgent: api.runViewpointAgent,
     runMsGenNode: api.runMsGenNode,
@@ -369,6 +371,7 @@ function blank(type, extra){
     return {
         id: 'n1',
         type,
+        ...(type === 'video' ? { model: 'hailuo-h3' } : {}),
         runStatus: 'idle',
         running: false,
         agentStale: true,

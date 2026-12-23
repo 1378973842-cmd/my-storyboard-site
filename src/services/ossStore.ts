@@ -303,6 +303,10 @@ export async function streamUploadsObject(
   }
 }
 
+export async function uploadCanvasFile(webPath: string, file: string, mime: string) {
+  await getClient().put(mapUploadsPathToKey(webPath), file, { mime });
+}
+
 /** 上传 Buffer 到 OSS（私有对象）。返回内部站内路径 `/uploads/...`。 */
 export async function uploadBufferToOss(input: UploadInput): Promise<string> {
   const c = getClient();
