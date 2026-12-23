@@ -21,6 +21,7 @@ import type {
   ExecuteNodeSkillAction,
 } from '../types';
 import { AGENT_CREATABLE_NODE_TYPES } from '../types';
+import { videoCapability } from '../../../lib/videoModelCapabilities';
 import { changelogFromActions, effectedFromApply } from './effectLedger';
 import { citationsForApply, droppedConnectCount, settleReferenceActions } from './referencePrompt';
 import { rejectUnknownCanvasParamKeys } from '../tools/skillRegistry';
@@ -116,6 +117,50 @@ export function nodeLabelsFor(ids: readonly string[]): Record<string, string> {
     labels[node.id] = title || (prompt ? prompt.slice(0, 14) : '') || String(node.type || node.id);
   }
   return labels;
+}
+
+export type ApprovalNodePreview = Readonly<{
+  title: string;
+  type: string;
+  prompt: string;
+  model: string;
+  aspectRatio: string;
+  resolution: string;
+  duration?: string;
+  generateAudio?: boolean;
+}>;
+
+/** 整批只读一次，引用名和待运行参数来自同一版画布。 */
+export function approvalNodePreviews(ids: readonly string[], nodes = getCanvasSnapshot().nodes) {
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  const previews = new Map<string, ApprovalNodePreview>();
+  const name = (node: CanvasSnapshot['nodes'][number]) =>
+    [node.floatTitle, node.title, node.name].map(v => String(v || '').trim())
+      .find(v => v && v !== node.id && !v.includes('{{'));
+  for (const id of new Set(ids)) {
+    const node = byId.get(id);
+    if (!node) continue;
+    const video = node.type === 'video';
+    const cap = video ? videoCapability(node.model) : undefined;
+    const prompt = String(node.prompt || node.text || '').trim().replace(/\{\{([^{}]+)\}\}/g, (_, key: string) => {
+      const ref = byId.get(key.trim());
+      return ref ? `「${name(ref) || '参考素材'}」` : '「引用已失效」';
+    });
+    const duration = String(node.duration ?? '').trim() || '5';
+    const ratio = String(node.aspectRatio || (video ? 'adaptive' : ''));
+    previews.set(id, {
+      title: name(node) || prompt.slice(0, 14) || (video ? '视频节点' : '生成节点'),
+      type: node.type,
+      prompt,
+      model: cap?.label || String(node.model || ''),
+      aspectRatio: ratio === 'adaptive' ? '自适应' : ratio,
+      resolution: String(node.resolution || cap?.defaultResolution || '').replace(/^native/i, '原生 '),
+      duration: video ? (duration === '-1' || duration === 'auto' ? '智能时长' : `${duration} 秒`) : undefined,
+      generateAudio: video && cap?.audio !== false
+        ? (typeof node.generateAudio === 'boolean' ? node.generateAudio : cap?.audio) : undefined,
+    });
+  }
+  return previews;
 }
 
 export function createNode(

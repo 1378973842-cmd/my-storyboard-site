@@ -1,16 +1,45 @@
 import { useState } from 'react';
 import { ASK_DEFAULT, type AskAnswer, type AskCard } from '../core/askCard';
+import type { ApprovalNodePreview } from '../core/canvasFacade';
+
+function ApprovalPreview({ node, onLocate }: { node: ApprovalNodePreview; onLocate: () => void }) {
+  const [expanded, setExpanded] = useState(false);
+  const params = [
+    node.model, node.aspectRatio, node.resolution, node.duration,
+    node.generateAudio === undefined ? '' : node.generateAudio ? '声音开' : '声音关',
+  ].filter(Boolean);
+  return (
+    <article className="canvas-agent-run-preview">
+      <div className="canvas-agent-run-preview-head">
+        <button type="button" title={`定位到「${node.title}」`} onClick={onLocate}>{node.title}</button>
+        {node.prompt && (
+          <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
+            {expanded ? '收起提示词' : '查看提示词'}
+          </button>
+        )}
+      </div>
+      {node.prompt && <p className={expanded ? 'is-expanded' : ''}>{node.prompt}</p>}
+      {params.length > 0 && (
+        <div className="canvas-agent-run-params">
+          {params.map((label, i) => <span key={i}>{label}</span>)}
+        </div>
+      )}
+    </article>
+  );
+}
 
 export function AskCardView({
   card,
   answer,
   nodeLabels,
+  previews,
   onSubmit,
   onLocateNode,
 }: {
   card: AskCard;
   answer?: AskAnswer;
   nodeLabels?: Record<string, string>;
+  previews?: ReadonlyMap<string, ApprovalNodePreview>;
   onSubmit: (answer: AskAnswer) => void;
   onLocateNode?: (nodeId: string) => void;
 }) {
@@ -33,7 +62,16 @@ export function AskCardView({
     <section className={`canvas-agent-ask is-${card.mode}`} aria-label={card.question}>
       <h4>{card.question}</h4>
       {card.context ? <p className="canvas-agent-ask-context">{card.context}</p> : null}
-      {card.node_keys?.length ? (
+      {card.mode === 'approve_run_node' && card.node_keys?.length ? (
+        <div className="canvas-agent-run-previews">
+          {card.node_keys.map(id => {
+            const node = previews?.get(id);
+            return node
+              ? <ApprovalPreview key={id} node={node} onLocate={() => onLocateNode?.(id)} />
+              : <span key={id}>{nodeLabels?.[id] || '暂无节点预览'}</span>;
+          })}
+        </div>
+      ) : card.node_keys?.length ? (
         <p className="canvas-agent-ask-nodes" title={card.node_keys.join(' ')}>
           {card.node_keys.map((id) => (
             <button

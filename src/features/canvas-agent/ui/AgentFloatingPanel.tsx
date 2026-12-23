@@ -50,7 +50,7 @@ import {
   X,
 } from 'lucide-react';
 import { isInfiniteCanvasEditorOpen, applyServerCanvasMutation, observeCanvasMutation, getDeprecatedView, subscribeDeprecatedView, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
-import { CANVAS_GENERATOR_TYPES, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor } from '../core/canvasFacade';
+import { CANVAS_GENERATOR_TYPES, approvalNodePreviews, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
 import { referenceClampLabels } from '../core/referencePrompt';
 import { approveRunCard, parseAskAnswer, parseAskAnswers } from '../core/askCard';
@@ -2062,11 +2062,11 @@ export function AgentFloatingPanel({
     }
   }, [impactChoice, replaceProposals, replaceRunApproval]);
 
-  const dock = pendingAskDock(messages, askAnswers);
+  const dock = useMemo(() => pendingAskDock(messages, askAnswers), [messages, askAnswers]);
   const { questionId, questions, showComposer } = dock;
   const localId = Object.keys(localRunCards).find((id) => proposals.some((p) => p.id === id && p.status === 'pending'));
   const approvalId = localId || dock.approvalId;
-  const approvals = localId ? [localRunCards[localId]] : dock.approvals;
+  const approvals = useMemo(() => localId ? [localRunCards[localId]] : dock.approvals, [localId, localRunCards, dock.approvals]);
   const nodeCount = localId ? localRunCards[localId].node_keys?.length : dock.nodeCount;
   const hasRunApproval = approvals.length > 0;
   const saveState = useCanvasBridgeStore((state) => state.saveState);
@@ -3821,6 +3821,10 @@ export function AgentFloatingPanel({
   );
 
   const approvalCollapsed = collapsedApprovalId === approvalId;
+  const previews = useMemo(() => {
+    if (!visible || approvalCollapsed || !approvals.length) return undefined;
+    return approvalNodePreviews(approvals.flatMap(card => card.node_keys || []));
+  }, [visible, approvalCollapsed, approvals, activeCanvasId, canvasMutationRevision, saveState, applyingCount]);
 
   // 运行审批期间允许继续追问，普通提问卡仍需先答完。
   useEffect(() => {
@@ -4804,11 +4808,7 @@ export function AgentFloatingPanel({
               ) : null}
               {questions.length ? (
                 <div className="canvas-agent-ask-dock">
-                  <div className="canvas-agent-ask-dock-head">
-                    <span>[?] 询问中</span>
-                    <small>{questions.length} 项</small>
-                  </div>
-                  <AskPager cards={questions} onSubmit={(answers) => submitAsks(questionId, answers)} />
+                  <AskPager key={questionId} cards={questions} onSubmit={(answers) => submitAsks(questionId, answers)} />
                 </div>
               ) : null}
               {approvals.length ? (
@@ -4828,7 +4828,7 @@ export function AgentFloatingPanel({
                         <AskCardView
                           key={`${approvalId}:${card.id}`}
                           card={card}
-                          nodeLabels={nodeLabelsFor(card.node_keys || [])}
+                          previews={previews}
                           onLocateNode={locateNodeOnCanvas}
                           onSubmit={(answer) => localId
                             ? answerLocalRun(localId, answer.selected[0] === '批准')

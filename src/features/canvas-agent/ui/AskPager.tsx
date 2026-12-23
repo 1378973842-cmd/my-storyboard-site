@@ -12,8 +12,8 @@ export function AskPager({
 }) {
   const [index, setIndex] = useState(0);
   const [chosen, setChosen] = useState<AskAnswer[]>([]);
-  const [picked, setPicked] = useState<string[]>([]);
-  const [draft, setDraft] = useState('');
+  const picked = chosen[index]?.selected || [];
+  const draft = chosen[index]?.input || '';
   const [writing, setWriting] = useState(false);
   if (!cards.length) return null;
   const answeredAll = Boolean(answers && cards.every((card) => answers.some((answer) => (
@@ -42,118 +42,83 @@ export function AskPager({
   const card = cards[Math.min(index, cards.length - 1)];
   const texts = card.options.filter((item) => item.type === 'text');
   const write = card.options.find((item) => item.type === 'input');
-  const placeholder = write && write.type === 'input' ? (write.placeholder || '自己写') : '自己写';
-  const show = (answer: AskAnswer | undefined) => {
-    setPicked(answer && answer.selected[0] !== ASK_DEFAULT ? answer.selected : []);
-    setDraft(answer?.input || '');
-    setWriting(Boolean(answer?.input));
+  const placeholder = write?.placeholder?.trim();
+  const show = (page: number) => {
+    setIndex(page);
+    setWriting(Boolean(chosen[page]?.input));
   };
-  const remember = (answer: AskAnswer) => {
-    const next = chosen.slice(0, index);
+  const remember = (answer: AskAnswer, advance = false) => {
+    const next = [...chosen];
     next[index] = answer;
+    setChosen(next);
+    if (!advance) return;
     if (index + 1 >= cards.length) {
-      onSubmit(next);
+      onSubmit(next.map(item => ({ ...item, input: item.input?.trim() || undefined })));
       return;
     }
-    setChosen(next);
-    setIndex(index + 1);
-    show(next[index + 1]);
+    show(index + 1);
   };
+  const current = { cardId: card.id, mode: card.mode, question: card.question };
+  const canContinue = Boolean(picked.length || draft.trim());
+  const advance = () => remember({ ...current, selected: picked, input: draft }, true);
   return (
     <section className="canvas-agent-ask is-pager" aria-label={card.question}>
       <div className="canvas-agent-ask-head">
         <h4>{card.question}</h4>
-        <span className="canvas-agent-ask-state is-asking">询问中…</span>
+        <span className="canvas-agent-ask-state is-asking" aria-live="polite">
+          {chosen[index]?.skipped ? '已跳过' : '询问中…'}
+        </span>
         <div className="canvas-agent-ask-pager">
-          <button type="button" onClick={() => {
-            if (!index) return;
-            setIndex(index - 1);
-            show(chosen[index - 1]);
-          }} disabled={!index} aria-label="上一题">‹</button>
+          <button type="button" onClick={() => show(index - 1)} disabled={!index} aria-label="上一题">‹</button>
           <span>{index + 1}/{cards.length}</span>
-          <button type="button" onClick={() => {
-            setIndex(index + 1);
-            show(chosen[index + 1]);
-          }} disabled={!chosen[index] || index + 1 >= cards.length} aria-label="下一题">›</button>
+          <button type="button" onClick={() => show(index + 1)}
+            disabled={(!canContinue && !chosen[index]?.skipped) || index + 1 >= cards.length} aria-label="下一题">›</button>
         </div>
       </div>
-      <div className="canvas-agent-ask-options canvas-agent-ask-list">
+      <div key={card.id} className="canvas-agent-ask-options canvas-agent-ask-list">
         {texts.map((item, order) => (
           item.type === 'text' ? (
             <button
               key={item.label}
               type="button"
               className={picked.includes(item.label) ? 'is-picked' : ''}
+              aria-pressed={picked.includes(item.label)}
               onClick={() => {
-                setDraft('');
                 setWriting(false);
-                if (card.mode === 'multiple') {
-                  setPicked((current) => (
-                    current.includes(item.label)
-                      ? current.filter((label) => label !== item.label)
-                      : [...current, item.label]
-                  ));
-                  return;
-                }
-                setPicked([item.label]);
+                const selected = card.mode === 'multiple'
+                  ? picked.includes(item.label) ? picked.filter(label => label !== item.label) : [...picked, item.label]
+                  : [item.label];
+                remember({ ...current, selected, ...(card.mode === 'multiple' && draft ? { input: draft } : {}) });
               }}
-            ><i>{order + 1}</i><span>{item.label}</span></button>
+            ><i aria-hidden="true">{String.fromCharCode(65 + order)}</i><span>{item.label}</span></button>
           ) : null
         ))}
-        <label
-          className={writing || draft.trim() ? 'is-picked' : ''}
-          onClick={() => {
-            setWriting(true);
-            if (card.mode === 'single') setPicked([]);
-          }}
-        >
+        <label className={writing || draft.trim() ? 'is-picked' : ''}>
           <span className="canvas-agent-ask-list-write">自己写</span>
           <input
             value={draft}
-            placeholder={placeholder}
-            aria-label={placeholder}
+            placeholder={placeholder && placeholder !== '自己写' ? placeholder : '输入其他想法'}
+            aria-label={placeholder || '自己写'}
             onFocus={() => {
               setWriting(true);
-              if (card.mode === 'single') setPicked([]);
+              if (card.mode === 'single' && picked.length) remember({ ...current, selected: [] });
             }}
             onKeyDown={(event) => {
-              if (event.key !== 'Enter') return;
+              if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
               event.preventDefault();
-              const input = draft.trim();
-              if (!input) return;
-              remember({
-                cardId: card.id,
-                mode: card.mode,
-                question: card.question,
-                selected: input && card.mode === 'single' ? [] : picked,
-                ...(input ? { input } : {}),
-              });
+              if (draft.trim()) advance();
             }}
             onChange={(event) => {
-              setDraft(event.target.value);
-              setWriting(true);
-              // 单选时选了“自己写”就取消其它选项；多选可以同时保留
-              if (card.mode === 'single') setPicked([]);
+              remember({ ...current, selected: card.mode === 'single' ? [] : picked, input: event.target.value });
             }}
           />
         </label>
       </div>
       <div className="canvas-agent-ask-nav">
-        <button type="button" className="canvas-agent-ask-skip" onClick={() => remember(defaultAskAnswer(card))}>跳过</button>
-        <button
-          type="button"
-          disabled={!picked.length && !draft.trim()}
-          onClick={() => {
-            const input = draft.trim();
-            remember({
-              cardId: card.id,
-              mode: card.mode,
-              question: card.question,
-              selected: input && card.mode === 'single' ? [] : picked,
-              ...(input ? { input } : {}),
-            });
-          }}
-        >继续</button>
+        <button type="button" className="canvas-agent-ask-skip" onClick={() => remember(defaultAskAnswer(card), true)}>跳过</button>
+        <button type="button" disabled={!canContinue} onClick={advance}>
+          {index === cards.length - 1 ? '提交' : '继续'}
+        </button>
       </div>
     </section>
   );

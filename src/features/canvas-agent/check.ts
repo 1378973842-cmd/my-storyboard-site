@@ -5611,7 +5611,7 @@ assert.throws(
   /未知键：params/,
 );
 const facadeSource = readFileSync(new URL('./core/canvasFacade.ts', import.meta.url), 'utf8');
-{
+async function checkApprovalPreviewsAndBatch() {
   // 编译真实 facade，仅替换浏览器画布引擎。预算后改变状态，确保执行前仍会读新快照。
   const nodes = Array.from({ length: 20 }, (_, i) => ({
     id: 'batch-' + i, type: 'generator', x: 0, y: 0, prompt: '画面', runStatus: '',
@@ -5649,7 +5649,28 @@ const facadeSource = readFileSync(new URL('./core/canvasFacade.ts', import.meta.
   assert.match(failures[0], /正在运行/);
   assert.match(failures[1], /没有内容/);
   console.log('[Wave 1] 20 节点预算与校验共 21 次快照，18 通过、2 拒绝');
+
+  assert.doesNotMatch(askPagerSource, /chosen\.slice\(0,\s*index\)/);
+  assert.match(pagerHtml, />A<\/i>/);
+  assert.match(crowded, />提交<\/button>/);
+  const video = { id: 'vid_a', type: 'video', title: '开场', prompt: '{{ref_a}} 走向 {{missing}}',
+    model: 'happywan-standard', aspectRatio: '16:9', resolution: '1080p', duration: 'auto', generateAudio: false };
+  const digest = runScopeDigest([video], [video.id]);
+  for (const patch of [{ aspectRatio: '9:16' }, { resolution: '720p' }, { generateAudio: true }]) {
+    assert.notEqual(runScopeDigest([{ ...video, ...patch }], [video.id]), digest);
+  }
+  const previews = mod.exports.approvalNodePreviews(['vid_a', 'ref_a'], [
+    video, { id: 'ref_a', type: 'generator', title: '小狐狸', prompt: '角色图' },
+  ]);
+  const html = renderToStaticMarkup(createElement(AskCardView, {
+    card: approveRunCard(['vid_a', 'ref_a'])!, previews, onSubmit() {},
+  }));
+  assert.match(html, /查看提示词.*「小狐狸」 走向 「引用已失效」.*HappyWan Standard.*16:9.*1080p.*智能时长.*声音关/);
+  assert.doesNotMatch(html, /vid_a|ref_a|missing|\{\{/);
+  assert.equal(previews.get('ref_a')?.generateAudio, undefined);
+  assert.equal(video.prompt, '{{ref_a}} 走向 {{missing}}');
 }
+await checkApprovalPreviewsAndBatch();
 const batchSource = facadeSource.slice(facadeSource.indexOf('export async function batchApplyChanges'));
 const promptSource = [
   './server/registerCanvasAgentRoutes.ts',

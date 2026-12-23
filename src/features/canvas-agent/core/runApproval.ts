@@ -5,7 +5,7 @@ import type { CanvasEdgeSnapshot, CanvasNodeSnapshot } from '../types';
  * 位置、选中、运行态、保存态都不进指纹：它们变了不代表「要跑的东西」变了。
  * 产物字段（url 这类）不在目标节点的指纹里：后台写回产出会让等待中的卡瞬间失效。
  */
-const CONTENT_KEYS = ['prompt', 'text', 'model', 'duration', 'references', 'fidelity', 'shots'] as const;
+const CONTENT_KEYS = ['prompt', 'text', 'model', 'duration', 'aspectRatio', 'resolution', 'generateAudio', 'references', 'fidelity', 'shots'] as const;
 /** 上游节点的产出也决定这次跑出来什么，所以上游多算几个产物字段。 */
 const UPSTREAM_OUTPUT_KEYS = ['url', 'imageUrl', 'videoUrl'] as const;
 
