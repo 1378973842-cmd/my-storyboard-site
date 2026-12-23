@@ -85,6 +85,20 @@ export type CanvasSnapshot = {
     image: Array<{ id: string; models: string[] }>;
     chat: Array<{ id: string; models: string[] }>;
     video: string[];
+    videoCapabilities?: Record<string, {
+      duration: [number, number];
+      smart?: '-1' | 'auto';
+      resolutions: string[];
+      imageRefs: number;
+      videoRefs: number;
+      audioRefs: number;
+      firstLastFrames: boolean;
+      returnLastFrame: boolean;
+      previewUpgrade: boolean;
+      upgradeTargets?: string[];
+      mentionSyntax?: 'seedance' | 'happywan';
+      inputVideoBilledPerSecond?: boolean;
+    }>;
   };
   availableAssets?: Array<{ id: string; name: string; url: string; category: string; uploadedAt?: number }>;
 };

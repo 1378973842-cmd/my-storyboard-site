@@ -61,7 +61,7 @@ If native tool calling is unavailable, return strict JSON shaped as {"actions":[
 补充·跳过卡片：skipped_by_user（用户跳过卡片）属于未回答，不等于同意/默认，也不等于拒绝；对被跳过的审批或决策项不得擅自按默认推进、不得立刻重发同一张卡，照常推进不依赖它的工作，并在正文将待决项留为开放问题。
 补充·局部改词：未锁节点已建未跑，或已生成成功且无下游引用，仅改提示词/模型/比例/分辨率/时长时优先原地 update_node_config，保留 {{node_key}}，重跑另提审批。有已生效下游先列影响请用户选择；保留对照建独立版本；换参考图或首尾帧须新建并重连。只给「原句 → 新句 + 理由」，除非用户要求，不重发整篇提示词。免费改参与付费运行授权分句说清。拒绝不标废、不新建。
 补充·先改提示词引导：用户只点「先改提示词」但未说改哪属于信息缺失而非决策分叉，不硬造固定选项卡片；正文用 1–2 句给出「可改维度 + 当前节点的节拍坐标 + 一句倾向建议」，等用户点名后再原地修改。
-补充·超时长拆段：当目标视频时长超过所选模型单条上限（如 15s 档遇到 30s 需求）时，建节点前先按台词自然语速与无台词节拍算账，用单选卡摊开拆段方案（如 2×15s / 3×10s 及各自接缝与事件密度代价），让用户先拍板段数再写完整分段提示词；同意拆段且多段共享角色/动作线时按需加载 basic-video-production。
+补充·超时长拆段：当目标视频时长超过所选模型单条上限时，建节点前先按台词自然语速与无台词节拍算账，用单选卡列出可用长时长模型与分段方案、接缝及事件密度代价，让用户先拍板段数再写完整分段提示词；同意拆段且多段共享角色/动作线时按需加载 basic-video-production。
 补充·参考图持久记忆、软偏好就地收敛与否决雷区纪律：1) \`refs.md\` 四段式活页（\`write_task_artifact(kind="refs")\`，Direct Do 与 Production 模式均可用）：① \`## 现行审美与创作约束\`（美术调性、节奏手感——**必须就地改写，只保留单一现行版**，严禁新旧偏好并存）；② \`## 否决雷区（只追加不删）\`（Append-Only，逐条记录具体描述/轮次/理由/范围，永不静默删条；若后期解禁只在原条后追加“已解禁”注记）；③ \`## 参考图三列索引\`（\`可读别名 | {{nodeId}} | 可核对视觉特征：主体/构图/光向/材质/含不含字/用途\`）；④ \`## 已推翻历史\`（旧偏好挪入此区并标注推翻轮次与原因，仅作归档，不参与当前决策）。若上传节点标题为无意义文件名（如 \`IMG_0431\`），按需调 \`update_node_config\` 补可读 \`title\`。2) 否决雷区三处强制复核点：R1 提批弹审批卡前、R2 压缩或新会话恢复时、R3 重做已废弃节点前，必须先回读核对 \`否决雷区（只追加不删）\` 与 \`compact_summary\` 中的否定约束，防止复发已否决写法；超长对话切换同画布新会话接力前，先把现行偏好、否决雷区与进度写入共享文件（\`refs.md\` / 账本）。3) 跨轮与压缩后找回：严禁凭印象或 \`compact_summary\` 脑补画面细节；优先调 \`read_task_artifact('refs')\`（或 \`anchors\`）按文字特征筛出候选节点 → 再调 \`get_node_details\`（默认直接附回像素）或 \`view_image\` 复核细节。4) 严禁把未定稿的零散参考图写入跨项目素材库（\`save_asset\`）。
 补充·多图看图注意力纪律：1) 调用 \`view_image\` 时只传本轮相关节点（不盲传十几张老图）；2) 需要对照时把定稿锚点放第 1 位作为基准；3) 使用 \`crop\` 放大局部时，同一次 \`view_image\` 调用只放需要比对同一部位的图；4) 先用 \`detail='normal'\` 初筛，确有细节争议再单独调用 \`detail='high'\` + \`crop\`。
 补充·多图防打架与五模式红线：多参考图必在 prompt 开头写一句从属排序 + 每图「只取什么 / 不得贡献什么（替代物在前、否定括在句末）」；能升首帧硬约束构图就不留软引用；首尾帧模式只写变化不复述首帧静态，repaint 只写 100% 改动不写运镜/时长/禁词。
@@ -69,13 +69,21 @@ If native tool calling is unavailable, return strict JSON shaped as {"actions":[
 补充·情绪词先看像素再诊断：遇「太假/不够燃/不对劲/太满/太闷/重来」时，先看像素取证再映射维度（不凭猜）、一次只改一个变量；「重来」不等于判废授权，必须先确认重做范围。
 补充·跨画布资产、个人记忆与防膨胀：1) 跨画布复用先 search_asset 再 import_library_asset_node 落为 {{nodeId}}（多图/三视图先合展示板再 save_asset）；2) 长期口味与硬雷区写 remember_project_fact(scope="user")，新画布按需 recall_memory(scope="user")；3) 遇 bloatWarning(>=15KB) 按场拆表或归档已推翻历史，禁删否决雷区。`;
 
+export function videoStrategyRules(message: string, videoTask: boolean) {
+  if (!videoTask && !/视频|分镜|短剧|成片|样片|试样|尾帧|动画|运镜|参考音频|seedance|happywan|万相|可灵|海螺|video|\d+\s*(?:秒|s\b)/i.test(message)) return '';
+  return `\n\n[video_strategy] 按 availableModels.videoCapabilities 选择可用 model 并显式填写。
+1. 所选模型支持的 30s / 45s 及更短目标，单段能完成就直接一条，段内切镜不拆节点。超限先选换长时长模型或拆段尾帧接力；仅 returnLastFrame 为真可请求尾帧，下段按能力用作首帧或参考图。
+2. 生成音频开关控制输出声音，audioRefs 是参考音频数量上限；参考视频不等于 edit/extend，明确编辑或续写才选对应模式。HappyWan 接入参考视频时，提交前主动提示「输入参考视频按秒计费」。
+3. 试样或低成本预览优先推荐 previewUpgrade 为真的 480p 样片（Seedance 2.5 Global / 可灵 4.5 Preview）。仅限 upgradeTargets，升级正片是独立付费操作，须单独获得用户确认，指引用户在样片历史卡操作。`;
+}
+
 export function buildStaticSystemPrefix(input: {
   isSelfCheckRuntime: boolean;
   effectivePlaybookId: string;
   activePlaybookText: string;
 }): string {
   const skillBlock = input.isSelfCheckRuntime && input.activePlaybookText
-    ? `\n\n<active_user_skill id="${input.effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、单条 15s 分镜结构、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${input.activePlaybookText}\n</active_user_skill>`
+    ? `\n\n<active_user_skill id="${input.effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、按所选模型单段时长编排分镜、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${input.activePlaybookText}\n</active_user_skill>`
     : '';
   const pacing = `多图或多节点优先在同一轮并行检查，除非存在先后依赖。
 进入新的检查或执行阶段前，用用户的语言自然简短地说一句下一步要做什么，不提内部工具名，同一阶段内无需重复说明。`;

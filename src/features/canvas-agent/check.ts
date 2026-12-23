@@ -1,3 +1,4 @@
+import { storyboardVideoPlan, deriveStoryboardFromDraft } from './core/storyboardDerive';
 import { VIDEO_MODELS, videoCapability, videoRatios } from '../../lib/videoModelCapabilities.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -86,6 +87,7 @@ import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
 import { CONTEXT_NOTICE, ModelConnectTimeoutError, parseToolCalls } from './server/llmClient';
 import {
   CHANNEL_RULES,
+  videoStrategyRules,
   SYSTEM_PROMPT,
   buildCanvasChangelogPrompt,
   buildCanvasContextTruncatedReminder,
@@ -3813,7 +3815,8 @@ assert.equal(
   payloadCards[0]?.options[0]?.type === 'text' ? payloadCards[0].options[0].label : '',
   '使用资产库中已有的角色（推荐）',
 );
-assert.match(approvalRouteSource, /海螺 H3 支持 5-15s/);
+assert.match(approvalRouteSource, /videoPlan\.capacityText/);
+assert.doesNotMatch(approvalRouteSource, /海螺 H3 支持 5-15s/);
 assert.deepEqual(declaredNodeIds('- 节点：char_a\n- 节点：char_b'), ['char_a', 'char_b']);
 assert.deepEqual(missingDeclaredNodes('- 节点：char_a', [{ id: 'char_a', type: 'generator' }]), []);
 assert.deepEqual(missingDeclaredNodes('- 节点：char_a', [{ id: 'other', type: 'generator' }]), ['char_a']);
@@ -4240,6 +4243,48 @@ assert.ok(longPacked.length > fixturePacked.length);
 assert.ok(longPacked.length < 14_000);
 
 const engineSource = readFileSync('src/lib/infiniteCanvas/canvasEngine.js', 'utf8');
+function checkAgentVideoCapabilities() {
+  const ids = VIDEO_MODELS.map(c => c.id);
+  const models = new Function('videoModels', 'modelProfile', `
+    const canvasAgentModelsFromConfig = true, imageApiProviders = () => [], chatApiProviders = () => [];
+    ${engineSlice(engineSource, 'function canvasAgentAvailableModels()', '/** Canvas Agent 只读桥')}
+    return canvasAgentAvailableModels();
+  `)(ids, videoCapability) as NonNullable<CanvasSnapshot['availableModels']>;
+  assert.deepEqual(models.video, ids);
+  const context = (model: string) => serializeCanvasContext({
+    ...snapshot, availableModels: models, selectedNodeIds: ['v'], nodes: [{ type: 'video', id: 'v', model }],
+  });
+  const text = context('seedance-2.5-global');
+  const caps = JSON.parse(text.split('```json\n')[1].split('\n```')[0]).availableModels.videoCapabilities;
+  assert.deepEqual(caps['seedance-2.5-global'].duration, [4, 30]);
+  assert.deepEqual(caps['seedance-2.5-global'].upgradeTargets, ['native1080p', 'native4k']);
+  assert.equal(caps['kling-4.5-preview'].firstLastFrames, true);
+  assert.equal(caps['kling-4.5-preview'].previewUpgrade, true);
+  assert.equal(caps['happywan-standard'].inputVideoBilledPerSecond, true);
+  assert.deepEqual(caps['happywan-prime'].duration, [2, 45]);
+  assert.doesNotMatch(JSON.stringify(caps), /aliases|defaultResolution|family|validDays|modes/);
+  for (const [id, seconds] of [['seedance-2.5-global', 30], ['happywan-prime', 45], ['kling-4.5-preview', 45]] as const) {
+    const plan = storyboardVideoPlan(context(id), '', `做一条${seconds}秒的视频`);
+    assert.equal(plan.model.id, id);
+    assert.equal(plan.issue, '');
+    assert.equal(plan.duration, seconds);
+    const { storyboard } = deriveStoryboardFromDraft(planDraft, undefined, plan.model);
+    const review = checkStoryboardAgainstDraft(planDraft, storyboard, `模型：${id}\n要求时长：${seconds}s`, plan.capacityText);
+    assert.equal(review.ok, true, review.detail);
+    assert.equal(review.capacityMax, seconds);
+  }
+  assert.equal(storyboardVideoPlan(text, '', '换成 HappyWan Prime 做 45 秒').model.id, 'happywan-prime');
+  assert.equal(storyboardVideoPlan('', '模型：seedance-2.6-global').duration, 30);
+  assert.match(storyboardVideoPlan(text, '', '45秒').issue, /30s.*换长时长模型或拆段尾帧接力/);
+  assert.equal(videoStrategyRules('你好', false), '');
+  const rules = videoStrategyRules('HappyWan 参考视频', false);
+  assert.match(rules, /HappyWan.*输入参考视频按秒计费/);
+  assert.match(rules, /升级正片.*单独获得用户确认/);
+  assert.match(sd25Main, /纯文本提示词.*不发起付费生成/);
+  console.log('[video capabilities] projection, 30s/45s, overflow choices, billing and prompt-only skill: ok');
+}
+checkAgentVideoCapabilities();
+
 function checkDeprecatedView() {
   const dock = readFileSync('src/components/InfiniteCanvas/CanvasBoardColorPicker.tsx', 'utf8');
   for (const source of [dock, approvalPanelSource]) {

@@ -27,7 +27,8 @@ import { parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
 import { completeTaskStep, ensureTask, nextActionForStep, readRefsArtifactStats, readTaskArtifact, readTaskState, reopenTaskStep, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
-import { deriveStoryboardFromDraft } from '../core/storyboardDerive.js';
+import { videoCapability } from '../../../lib/videoModelCapabilities.js';
+import { deriveStoryboardFromDraft, storyboardVideoPlan, videoDurationIssue } from '../core/storyboardDerive.js';
 
 
 import { canvasIndexContext, selectionContext, type CompactCanvasNode } from '../core/canvasSelection.js';
@@ -59,6 +60,7 @@ import {
   buildCompactSummaryReminder,
   buildPreviousTurnRecovery,
   buildStaticSystemPrefix,
+  videoStrategyRules,
 } from './turnContextBuilder.js';
 import { buildCleanAnchorPrompts, formatDirectorOverviewMarkdown } from './legacyStageCompat.js';
 import { advanceExecutionTrace, artifactTitle, finalTraceContent } from '../core/conversationUiState.js';
@@ -668,6 +670,9 @@ export function registerCanvasAgentRoutes(
     }
     const history = compacted.kept;
     const context = String(body.context || '');
+    const videoIndex = conversation && stageBeforeHistory ? readTaskArtifact(conversation.id, 'index') : '';
+    const videoPlan = storyboardVideoPlan(context, videoIndex, turnMessage);
+    const videoDefaults = { model: videoPlan.model.id, duration: videoPlan.duration, resolution: videoPlan.model.defaultResolution };
     const playbookText = requestedPlaybookId && readPlaybookText ? readPlaybookText(requestedPlaybookId) : '';
     const knowledgeTextForPrompt = requestedPlaybookId && readPlaybookKnowledgeText
       ? readPlaybookKnowledgeText(requestedPlaybookId).trim()
@@ -1174,7 +1179,7 @@ export function registerCanvasAgentRoutes(
     if (isSelfCheckRuntime && conversation && taskForTurn?.current === 'storyboard'
       && !readTaskArtifact(conversation.id, 'storyboard').trim()) {
       const draftText = readTaskArtifact(conversation.id, 'draft');
-      const derived = deriveStoryboardFromDraft(draftText, 15);
+      const derived = deriveStoryboardFromDraft(draftText, videoPlan.duration, videoPlan.model);
       if (derived.storyboard) {
         writeTaskArtifact(conversation.id, 'storyboard', derived.storyboard, false);
         const done = completeTaskStep(conversation.id, 'storyboard');
@@ -1187,9 +1192,7 @@ export function registerCanvasAgentRoutes(
         readTaskArtifact(conversation.id, 'draft'),
         readTaskArtifact(conversation.id, 'storyboard'),
         readTaskArtifact(conversation.id, 'index'),
-        requestedPlaybookId && readPlaybookKnowledgeText
-          ? readPlaybookKnowledgeText(requestedPlaybookId)
-          : '',
+        videoPlan.capacityText,
       );
       if (check.ok) {
         const reviewed = completeTaskStep(conversation.id, 'review');
@@ -1428,15 +1431,27 @@ export function registerCanvasAgentRoutes(
       ).map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
       const fragments = parseStoryboardFragments(readTaskArtifact(conversation.id, 'storyboard'));
       let cursor = 0;
-      const shotLines = fragments.length
-        ? fragments.map((frag, idx) => {
-          const dur = Math.max(1, Number(frag.duration) || 5);
-          const line = `分镜${idx + 1}丨${cursor}-${cursor + dur}s丨中景推进：${frag.source}`;
-          cursor += dur;
-          return line;
-        })
-        : ['分镜1丨0-5s丨大远景推进', '分镜2丨5-10s丨近景交锋', '分镜3丨10-15s丨特写收束'];
-      const duration = Math.max(5, Math.min(15, cursor || 15));
+      const shots = fragments.length ? fragments : ['大远景推进', '近景交锋', '特写收束'].map((source, i) => ({
+        source, duration: Math.round((i + 1) * videoPlan.duration / 3) - Math.round(i * videoPlan.duration / 3),
+      }));
+      const shotLines = shots.map((frag, idx) => {
+        const end = Number((cursor + Number(frag.duration)).toFixed(2));
+        const line = `分镜${idx + 1}丨${cursor}-${end}s丨中景推进：${frag.source}`;
+        cursor = end;
+        return line;
+      });
+      const duration = cursor;
+      const issue = videoPlan.issue || videoDurationIssue(videoPlan.model, duration)
+        || (!Number.isInteger(duration) ? '请先确认分镜总时长，节点时长须为整数秒。' : '');
+      if (issue) {
+        streamText(res, issue);
+        if (db) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', issue, {});
+        if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'finish', { result: { replyChars: issue.length } });
+        if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: issue.length, proposalActions: 0 });
+        sendEvent(res, { type: 'done' });
+        res.end();
+        return;
+      }
       const videoId = `vid_final_${Date.now()}`;
       const refPrefix = ids.length ? `严格参考 ${ids.map((id) => `{{${id}}}`).join('、')} 的角色与场景外观特征。\n` : '';
       const actions: CanvasAction[] = [
@@ -1447,10 +1462,9 @@ export function registerCanvasAgentRoutes(
           position: { x: 560, y: 620 },
           initialParams: {
             title: '成片视频节点',
-            model: 'hailuo-h3',
+            ...videoDefaults,
             duration,
             aspectRatio: '16:9',
-            resolution: '1080P',
             prompt: `${refPrefix}${shotLines.join('\n')}`,
             reason: '创建成片视频节点并关联锚点参考',
           },
@@ -1546,7 +1560,7 @@ export function registerCanvasAgentRoutes(
         writeTaskArtifact(conversation.id, 'anchors', ['# 锚点登记（单镜自动完成）', ...anchorIds.map((id, i) => `- ${labels[i] || '锚点'} 节点：${id}`)].join('\n'), false);
       }
       if (!readTaskArtifact(conversation.id, 'storyboard').trim()) {
-        const derived = deriveStoryboardFromDraft(readTaskArtifact(conversation.id, 'draft'), 15);
+        const derived = deriveStoryboardFromDraft(readTaskArtifact(conversation.id, 'draft'), videoPlan.duration, videoPlan.model);
         if (derived.storyboard) writeTaskArtifact(conversation.id, 'storyboard', derived.storyboard, false);
       }
       for (const st of ['draft', 'anchors', 'storyboard', 'review', 'anchor_runs'] as const) {
@@ -1850,7 +1864,7 @@ export function registerCanvasAgentRoutes(
         readTaskArtifact(conversation.id, 'draft'),
         readTaskArtifact(conversation.id, 'storyboard'),
         readTaskArtifact(conversation.id, 'index'),
-        knowledgeTextForPrompt,
+        videoPlan.capacityText,
       );
       if (check.ok || !/没有制作清单/.test(check.reason)) return '';
       const picked = selectKnowledgeForUse(knowledgeTextForPrompt, turnMessage, ['collect-params', 'estimate']);
@@ -1879,7 +1893,7 @@ export function registerCanvasAgentRoutes(
             ? `\n\n[stage_rule] 【锚点局部重画阶段】用户审阅了刚生成的锚点图（见附图）并提出修改意见：「${reviewNote || '需要重画'}」。请结合附图与反馈：1. 在正文中简述原图问题与修正方案；2. 只针对有问题被点名的锚点调用 create_canvas_nodes 创建新版 v2 节点（nodeType='generator', ratio='16:9', initialParams 中设置 replacesNodeId 为旧锚点节点 ID，写出修正后的纯净提示词），保留已合格的锚点不要重复创建！【工具与参数铁律】严禁手写假节点 ID（如 gen_17947990001）或假模型名（如 runninghub:niji7）；图片锚点 model 固定为 nano-banana-pro，ratio 固定 16:9；严禁只口头询问批准而不调用工具，决定重建必须在当轮直接 create_canvas_nodes。`
             : taskForTurn?.current === 'storyboard_runs'
               ? (combatPromptMode
-                ? '\n\n[stage_rule] 【锚点资产 AI 自动自检（Skill 规格 + 跨图一致性推理）与成片推进阶段】三张锚点图已全部生成，真实图像已随本消息附上。三张锚点图的真实高清像素已直接作为【附图1：主角锚点（主角）】【附图2：对手锚点（对手）】【附图3：场景锚点（场景）】传入你的视觉通道，无需重复调用 view_image，请直接观察附图像素。请无需用户手动确认，直接执行双层自检并分流：1. 正文输出《🔍 锚点资产视觉自检报告》，第一层按 Skill 规格核查三视图四维质量与场景纯空镜可交互元素，第二层推理三张图渲染体系、画风、头身比是否一致（例如 3D 国漫 CGI 与写实摄影场景是否打架）；【严禁和稀泥铁律】若角色为 3D 国漫 CGI 而场景是写实自然摄影风（缺少 CGI 边缘光与材质感），必须判定跨图画风不统一并走分支 A，只重建场景 v2，本轮不得创建 video；只有三张全属 3D CGI 才可走分支 B。2. 若某张图违规或画风冲突，只针对该图调用 create_canvas_nodes 新建 v2（ratio 16:9，replacesNodeId 填旧 ID），保留合格节点；3. 若全部合格，在正文中只输出《分镜概览表（SB-01~04）》、场景真实可破坏物安排与四层配比摘要（严禁在聊天正文打印 800-1500 字的完整视频 prompt 原文），并将完整的 800-1500 字四层结构提示词写入 video 节点的 initialParams.prompt 中，再调用 create_canvas_nodes 创建 1 个 video 节点（duration=15, aspectRatio 16:9, model hailuo-h3，prompt 用 {{节点ID}} 引用三个锚点且时间段合计 15s），再调用 connect_workflow_edges 连三个锚点到 video。【防盲猜铁律】必须基于随消息附上的真实图片像素观察，报告中要写出只有看图才能看到的细节（站姿、武器特写位置、英文设计表文字、海浪与闪电构图、写实摄影感 vs 3D 建模感），严禁照抄 Prompt 里的 Octane render 等字眼假装看图；若未收到图像立即调用 view_image 或如实说明。【工具与参数铁律】严禁手写假节点 ID（如 gen_17947990001）或假模型名（如 runninghub:niji7）；图片锚点 model 固定为 nano-banana-pro，ratio 固定 16:9；严禁只口头询问批准而不调用工具，决定重建必须在当轮直接 create_canvas_nodes。不要发「三张锚点图检查」卡。'
+                ? '\n\n[stage_rule] 【锚点资产 AI 自动自检（Skill 规格 + 跨图一致性推理）与成片推进阶段】三张锚点图已全部生成，真实图像已随本消息附上。三张锚点图的真实高清像素已直接作为【附图1：主角锚点（主角）】【附图2：对手锚点（对手）】【附图3：场景锚点（场景）】传入你的视觉通道，无需重复调用 view_image，请直接观察附图像素。请无需用户手动确认，直接执行双层自检并分流：1. 正文输出《🔍 锚点资产视觉自检报告》，第一层按 Skill 规格核查三视图四维质量与场景纯空镜可交互元素，第二层推理三张图渲染体系、画风、头身比是否一致（例如 3D 国漫 CGI 与写实摄影场景是否打架）；【严禁和稀泥铁律】若角色为 3D 国漫 CGI 而场景是写实自然摄影风（缺少 CGI 边缘光与材质感），必须判定跨图画风不统一并走分支 A，只重建场景 v2，本轮不得创建 video；只有三张全属 3D CGI 才可走分支 B。2. 若某张图违规或画风冲突，只针对该图调用 create_canvas_nodes 新建 v2（ratio 16:9，replacesNodeId 填旧 ID），保留合格节点；3. 若全部合格，在正文中只输出《分镜概览表（SB-01~04）》、场景真实可破坏物安排与四层配比摘要（严禁在聊天正文打印 800-1500 字的完整视频 prompt 原文），并将完整的 800-1500 字四层结构提示词写入 video 节点的 initialParams.prompt 中，再调用 create_canvas_nodes 创建 1 个 video 节点（按所选模型能力设定 duration 和 model，aspectRatio 16:9，prompt 用 {{节点ID}} 引用三个锚点且时间段合计等于 duration），再调用 connect_workflow_edges 连三个锚点到 video。【防盲猜铁律】必须基于随消息附上的真实图片像素观察，报告中要写出只有看图才能看到的细节（站姿、武器特写位置、英文设计表文字、海浪与闪电构图、写实摄影感 vs 3D 建模感），严禁照抄 Prompt 里的 Octane render 等字眼假装看图；若未收到图像立即调用 view_image 或如实说明。【工具与参数铁律】严禁手写假节点 ID（如 gen_17947990001）或假模型名（如 runninghub:niji7）；图片锚点 model 固定为 nano-banana-pro，ratio 固定 16:9；严禁只口头询问批准而不调用工具，决定重建必须在当轮直接 create_canvas_nodes。不要发「三张锚点图检查」卡。'
                 : '\n\n[stage_rule] 【锚点资产 AI 自动自检与成片推进阶段】已确认的角色与场景锚点图已全部生成并作为附图传入视觉通道。请直接观察附图像素完成质量与画风一致性核查：若某张图存在瑕疵或画风割裂，只针对该图调用 create_canvas_nodes 新建 v2（replacesNodeId 填旧 ID）；若全部合格，则按当前分镜规范构建 video 节点并用 {{节点ID}} 引用已确认锚点，随后 connect_workflow_edges 连线。')
               : combatSession
                 && (gateStage === '' || gateStage === 'direction')
@@ -2183,7 +2197,8 @@ export function registerCanvasAgentRoutes(
       compact: Boolean(compacted.digest),
       ...(db && conversation ? readRecoveryJobs(db, req.authUser?.id || '', conversation.id, conversation.canvas_id, jobId) : {}),
     });
-    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}\n\n${contextForPrompt}`;
+    const videoRules = videoStrategyRules(turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected));
+    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(model);
     const anthropicCacheControl = {
       type: 'ephemeral',
@@ -2352,7 +2367,7 @@ export function registerCanvasAgentRoutes(
         && isCombatPlaybook()
         && (process.argv.some((arg) => arg.includes('check.ts'))
           || process.env.CANVAS_AGENT_VIDEO_FALLBACK === '1');
-      if (allowDeterministicVideoFallback && conversation && taskForTurn?.current === 'storyboard_runs'
+      if (allowDeterministicVideoFallback && !videoPlan.issue && conversation && taskForTurn?.current === 'storyboard_runs'
         && [gateFacts.character_anchor, gateFacts.opponent_anchor, gateFacts.scene_anchor].filter(Boolean).length >= 3
         && !effectedNodes.some((n) => n.nodeType === 'video')
         && (turnMessage.startsWith('[[自动]]') || /继续|生成视频|出片/.test(turnMessage))) {
@@ -2389,10 +2404,8 @@ export function registerCanvasAgentRoutes(
             type: 'create_node', tempId, nodeType: 'video',
             initialParams: {
               title: '打斗动画·成片视频',
-              model: 'hailuo-h3',
-              duration: 15,
+              ...videoDefaults,
               aspectRatio: '16:9',
-              resolution: '768P',
               prompt: layered,
             },
           },
@@ -2413,7 +2426,7 @@ export function registerCanvasAgentRoutes(
           ],
           node_keys: [tempId],
         };
-        const text = '已按分镜账本直接组装 15s 成片视频节点（含四层提示词），请批准运行。';
+        const text = `已按分镜账本直接组装 ${videoPlan.duration}s 成片视频节点（含四层提示词），请批准运行。`;
         streamText(res, text);
         sendEvent(res, { type: 'proposal', proposal });
         sendEvent(res, { type: 'ask', asks: [ask] });
@@ -3154,9 +3167,9 @@ export function registerCanvasAgentRoutes(
                   readTaskArtifact(conversation.id, 'draft'),
                   sbRaw,
                   readTaskArtifact(conversation.id, 'index'),
-                  activeKnowledgeText || (requestedPlaybookId && readPlaybookKnowledgeText ? readPlaybookKnowledgeText(requestedPlaybookId) : ''),
+                  videoPlan.capacityText,
                 );
-                if (!check.ok && sbFrags.length > 0) {
+                if (!check.ok && check.durationTarget === null && sbFrags.length > 0) {
                   check = checkStoryboardAgainstDraft(readTaskArtifact(conversation.id, 'draft'), sbRaw);
                 }
                 if (!check.ok) throw new Error(`${check.reason}：${check.detail}`);
@@ -3414,7 +3427,12 @@ export function registerCanvasAgentRoutes(
             ], false, controller.signal);
             let patched = 0;
             const createdVideoIds = new Set<string>();
-            const videoDurations = new Map<string, number>();
+            const videoDurations = new Map<string, string | number>();
+            const rememberDuration = (id: string, raw: unknown) => {
+              if (raw === 'auto' || String(raw) === '-1') videoDurations.set(id, String(raw));
+              else if (raw != null && Number.isFinite(Number(raw))) videoDurations.set(id, Number(raw));
+            };
+            const timelineModels = new Map<string, string>();
             const originalPrompts = new Map<string, string>();
             for (const original of actionCalls) {
               const originalArgs = safeArgs(original);
@@ -3429,8 +3447,8 @@ export function registerCanvasAgentRoutes(
                   if (!id) continue;
                   createdVideoIds.add(id);
                   if (prompt) originalPrompts.set(id, prompt);
-                  const duration = Number(params?.duration);
-                  if (Number.isFinite(duration)) videoDurations.set(id, duration);
+                  if (params?.model) timelineModels.set(id, String(params.model));
+                  rememberDuration(id, params?.duration);
                 }
               } else if (original.function.name === 'update_node_config') {
                 const updates = Array.isArray(originalArgs.updates) ? originalArgs.updates : [];
@@ -3440,8 +3458,8 @@ export function registerCanvasAgentRoutes(
                   const patch = item.patch as Record<string, unknown> | undefined;
                   if (!id) continue;
                   if (typeof patch?.prompt === 'string' && patch.prompt) originalPrompts.set(id, patch.prompt);
-                  const duration = Number(patch?.duration);
-                  if (Number.isFinite(duration)) videoDurations.set(id, duration);
+                  if (patch?.model) timelineModels.set(id, String(patch.model));
+                  rememberDuration(id, patch?.duration);
                 }
               }
             }
@@ -3449,8 +3467,8 @@ export function registerCanvasAgentRoutes(
               const node = nodeRaw as Record<string, unknown>;
               if (String(node.nodeType || '') !== 'video') continue;
               const id = String(node.id || '');
-              const duration = Number(node.duration);
-              if (id && Number.isFinite(duration) && !videoDurations.has(id)) videoDurations.set(id, duration);
+              if (node.model && !timelineModels.has(id)) timelineModels.set(id, String(node.model));
+              if (id && !videoDurations.has(id)) rememberDuration(id, node.duration);
             }
             const candidates = new Map<string, string>();
             for (const call of parseToolCalls(refine)) {
@@ -3467,10 +3485,18 @@ export function registerCanvasAgentRoutes(
             const validationErrors: string[] = [];
             const checkStatus = { timeline: '通过', count: '通过', semantic: '通过' };
             for (const [target, prompt] of candidates) {
-              const duration = videoDurations.get(target);
-              if (duration === undefined) {
+              const requested = videoDurations.get(target);
+              const cap = videoCapability(timelineModels.get(target) || videoPlan.model.id);
+              // Smart duration has no fixed sum. Validate explicit shot ranges against their last endpoint.
+              const smart = cap?.smart && requested === cap.smart;
+              const ends = smart ? [...prompt.matchAll(/(?:分镜|Shot)\s*\d+\s*丨[^\n]*?([\d.]+)\s*[-–]\s*([\d.]+)\s*s/gi)] : [];
+              if (smart && !ends.length && !/(?:分镜|Shot)\s*\d+\s*丨/i.test(prompt)) continue;
+              const duration = smart ? Number(ends.at(-1)?.[2]) : Number(requested);
+              const issue = !cap ? '不支持的视频模型' : !Number.isFinite(duration)
+                ? '没有有效节点时长，无法核对分镜时间线' : videoDurationIssue(cap, duration);
+              if (issue) {
                 checkStatus.timeline = '受阻';
-                validationErrors.push(`节点 ${target}：没有节点时长，无法核对分镜时间线`);
+                validationErrors.push(`节点 ${target}：${issue}`);
                 continue;
               }
               const candidateAction = createdVideoIds.has(target)
@@ -3730,11 +3756,11 @@ export function registerCanvasAgentRoutes(
         } else {
           const ids = [gateFacts.character_anchor, gateFacts.opponent_anchor, gateFacts.scene_anchor]
             .map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
-          if (ids.length >= 3) {
+          if (ids.length >= 3 && !videoPlan.issue) {
             const tempId = `vid_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
             actions.push({
               type: 'create_node', tempId, nodeType: 'video',
-              initialParams: { title: '成片视频', model: 'hailuo-h3', duration: 15, aspectRatio: '16:9', resolution: '768P', prompt: extractedVideoPrompt },
+              initialParams: { title: '成片视频', ...videoDefaults, aspectRatio: '16:9', prompt: extractedVideoPrompt },
             });
             for (const id of ids) actions.push({ type: 'connect_nodes', sourceNodeId: id, targetNodeId: tempId });
             actions.push({ type: 'execute_node_skill', nodeId: tempId });
@@ -3807,7 +3833,7 @@ export function registerCanvasAgentRoutes(
         actions = nextActions;
       }
       if (sceneV2Action) branchApprovalQuestion = '检测到场景锚点为写实摄影风，需替换为 3D 国漫 CGI 渲染风格的 v2 节点。是否批准运行？';
-      else if (videoAction) branchApprovalQuestion = '三张锚点视觉核验已全部通过，已创建 15s 分镜成片视频节点。是否批准运行？';
+      else if (videoAction) branchApprovalQuestion = '三张锚点视觉核验已全部通过，已创建分镜成片视频节点。是否批准运行？';
       const tempIdMap = new Map<string, string>();
       for (const action of actions) {
         if (action.type !== 'create_node' || !action.tempId) continue;
@@ -3959,7 +3985,7 @@ export function registerCanvasAgentRoutes(
           taskForTurn.current = completeTaskStep(conversation.id, 'anchors').current;
         }
         if (isSelfCheckRuntime && taskForTurn.current === 'storyboard' && !readTaskArtifact(conversation.id, 'storyboard').trim()) {
-          const derived = deriveStoryboardFromDraft(readTaskArtifact(conversation.id, 'draft'), 15);
+          const derived = deriveStoryboardFromDraft(readTaskArtifact(conversation.id, 'draft'), videoPlan.duration, videoPlan.model);
           if (derived.storyboard) {
             writeTaskArtifact(conversation.id, 'storyboard', derived.storyboard, false);
             taskForTurn.current = completeTaskStep(conversation.id, 'storyboard').current;
@@ -3984,7 +4010,7 @@ export function registerCanvasAgentRoutes(
             writeTaskArtifact(conversation.id, 'anchors', formatAnchorLedgerMarkdown(curFacts, [], { includeOpponent: combatWriteMode }), false);
           }
           if (!readTaskArtifact(conversation.id, 'storyboard').trim()) {
-            const derived = deriveStoryboardFromDraft(readTaskArtifact(conversation.id, 'draft'), 15);
+            const derived = deriveStoryboardFromDraft(readTaskArtifact(conversation.id, 'draft'), videoPlan.duration, videoPlan.model);
             if (derived.storyboard) writeTaskArtifact(conversation.id, 'storyboard', derived.storyboard, false);
           }
           for (const st of ['draft', 'anchors', 'storyboard', 'review'] as const) {
@@ -3997,7 +4023,7 @@ export function registerCanvasAgentRoutes(
       const createdVideo = actions.find((a): a is Extract<CanvasAction, { type: 'create_node' }> => a.type === 'create_node' && a.nodeType === 'video');
       if (createdVideo) {
         const videoParams = (createdVideo.initialParams || {}) as Record<string, unknown>;
-        if (!String(videoParams.title || '').trim() || /^[A-Za-z]/.test(String(videoParams.title || ''))) videoParams.title = '15s 分镜成片视频';
+        if (!String(videoParams.title || '').trim() || /^[A-Za-z]/.test(String(videoParams.title || ''))) videoParams.title = '分镜成片视频';
         createdVideo.initialParams = videoParams;
       }
       if (conversation && createdVideo?.tempId) {
@@ -4074,7 +4100,7 @@ export function registerCanvasAgentRoutes(
         });
       } catch { /* 画布读取失败时保留原坐标 */ }
       const multiVideoNotice = multiVideo.dropped
-        ? `检测到一次建了 ${multiVideo.dropped} 个视频节点，已阻止。成片只建一个 video 节点，一次生成完整分镜；把 duration 设成目标时长（海螺 H3 支持 5-15s），不要拆成多条。`
+        ? `检测到一次建了 ${multiVideo.dropped} 个视频节点，已阻止。${videoPlan.issue || `单段可覆盖时成片只建一个 video 节点，${videoPlan.model.label} 支持 ${videoPlan.model.min}–${videoPlan.model.max}s。`}`
         : '';
       const guardNotice = [assetGuardNotice, multiVideoNotice].filter(Boolean).join('\n\n');
       // 特效打斗：准备阶段先拦下建/连/改/运行，逼模型把主角和对手问清楚。
@@ -4980,7 +5006,7 @@ export function registerCanvasAgentRoutes(
             '| :--- | :--- |',
             '| ① 风格层 | 3D 渲染体系、色调、高对比光影、头身比锁定、三张锚点职责 |',
             '| ② 运镜层 | 建立缓推/仰拍 → 蓄力环绕急推 → 爆发侧跟跳切 → 终结俯拍拉远 |',
-            '| ③ 核心画面层 | 0-3s 建立 / 3-6.8s 蓄力 / 6.8-12s 爆发 / 12-15s 终结与冲击帧 |',
+            '| ③ 核心画面层 | 按分镜时间线安排建立、蓄力、爆发、终结与冲击帧 |',
             '| ④ 细节层 | 粒子、材质、布料、残影、体积光、冷暖双色约束 |',
             '',
             '### 7 类常见改法（供对号入座）',

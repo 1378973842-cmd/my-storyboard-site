@@ -40160,11 +40160,27 @@ function agentSourcesForSnapshot(node){
     return generatorSources(node, null).map(summarizeCanvasAgentSource);
 }
 function canvasAgentAvailableModels(){
+    const video = (videoModels.length ? videoModels : DEFAULT_VIDEO_MODELS).slice();
+    const videoCapabilities = {};
+    for(const id of video){
+        const cap = modelProfile(id);
+        if(!cap) continue;
+        videoCapabilities[id] = {
+            duration:[cap.min, cap.max], resolutions:[...cap.resolutions],
+            imageRefs:cap.maxImages, videoRefs:cap.maxVideos, audioRefs:cap.maxAudios,
+            firstLastFrames:Boolean(cap.frameRoles), returnLastFrame:cap.returnLastFrame,
+            previewUpgrade:Boolean(cap.previewUpgrade),
+            ...(cap.smart && {smart:cap.smart}),
+            ...(cap.previewUpgrade && {upgradeTargets:[...cap.previewUpgrade.targetResolutions]}),
+            ...(cap.mentionSyntax && {mentionSyntax:cap.mentionSyntax}),
+            ...(cap.inputVideoBilledPerSecond && {inputVideoBilledPerSecond:true}),
+        };
+    }
     return {
         fromConfig: canvasAgentModelsFromConfig,
         image: imageApiProviders().map(p => ({ id: p.id, models: allImageModels(p.id) })),
         chat: chatApiProviders().map(p => ({ id: p.id, models: providerChatModels(p.id) })),
-        video: videoModels.length ? videoModels.slice() : DEFAULT_VIDEO_MODELS.slice(),
+        video, videoCapabilities,
     };
 }
 /** Canvas Agent 只读桥：外部拿快照，不暴露闭包内的可变引用。 */
