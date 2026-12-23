@@ -522,6 +522,7 @@ function writeDoc(doc: CanvasDocument) {
   const slimmed = slimCanvasDocument(doc);
   writeDocAtomic(slimmed, { bumpUpdatedAt: true });
   doc.updated_at = slimmed.updated_at;
+  return slimmed;
 }
 
 function toRecord(doc: CanvasDocument): CanvasRecord {
@@ -845,6 +846,7 @@ export function patchCanvas(
   ctx?: CanvasAccessContext | null,
 ) {
   const doc = getCanvas(id, true, ctx);
+  const baseUpdatedAt = doc.updated_at;
   const nodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
   const connections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
   const mutated = new Map<string, Record<string, unknown>>();
@@ -934,14 +936,17 @@ export function patchCanvas(
 
   doc.nodes = nodes;
   doc.connections = connections;
-  writeDoc(doc);
+  const saved = writeDoc(doc);
   if (mutated.size > 0 || removedNodeIds.length > 0 || edgesMutated) {
+    const connectionsChanged = edgesMutated || removedNodeIds.length > 0;
     canvasEventBus.publish({
       canvasId: doc.id,
       type: "canvas.ops",
+      baseUpdatedAt,
       updatedAt: Number(doc.updated_at || 0),
-      nodes: [...mutated.values()],
-      connections: edgesMutated || removedNodeIds.length > 0 ? connections : [],
+      nodes: (saved.nodes as Record<string, unknown>[]).filter(node => mutated.has(String(node?.id))),
+      connectionsChanged,
+      connections: connectionsChanged ? connections : [],
       ...(removedNodeIds.length ? { removedNodeIds } : {}),
       actor: {
         kind: "server",

@@ -35,6 +35,7 @@ import { coerceReferenceImageModel, referenceCapsuleLabel, referenceConnectionOr
 import { canvasSaveKind, nextCanvasSaveState } from './canvasSaveState.ts';
 import { bumpCanvasMutation, resetCanvasBridge, setCanvasAgentActivity, syncCanvasBridge } from '../../stores/useCanvasBridgeStore.ts';
 import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../../features/canvas-agent/core/operatingModel.ts';
+import { remoteMutationCandidate } from './canvasMutationMerge.ts';
 import { mergeCanvasThreeWay, normalizeNodeStacks } from './canvasConflictMerge.js';
 import {
     canOrphanOntoCurrent,
@@ -1515,6 +1516,32 @@ let remoteSyncBusy = false;
 let canvasEventSource = null;
 let canvasEventSourceCanvasId = '';
 let observedVersion = 0;
+let remotePull = null;
+let previousMergeBase = null;
+const mutationWaiters = new Set();
+function settleMutationWaiters(cancel = false, pulled = false){
+    for(const waiter of mutationWaiters){
+        if(!cancel && !waiter.version && !pulled) continue;
+        if(!cancel && waiter.version > lastAcknowledgedSnapshot?.updated_at) continue;
+        mutationWaiters.delete(waiter);
+        waiter.resolve(cancel ? null : {before:previousMergeBase, after:lastAcknowledgedSnapshot});
+    }
+}
+// 聊天流只提供水位。等待同画布权威更新完成，异步回调在当前合并和渲染结束后执行。
+export function observeCanvasMutation(canvasId, updatedAt){
+    if(!canvasId || canvas?.id !== canvasId || canvasSaveState === 'conflict') return Promise.resolve(null);
+    if(!Number.isSafeInteger(updatedAt) || updatedAt <= 0){
+        // 旧聊天事件没有可验证的水位，至少等到完整 GET 确认后才能释放审批保护。
+        const ready = new Promise(resolve => mutationWaiters.add({version:0, resolve}));
+        void syncRemoteCanvasNow();
+        return ready;
+    }
+    observeRemoteVersion(updatedAt, canvasId);
+    if(lastAcknowledgedSnapshot?.updated_at >= updatedAt){
+        return Promise.resolve({before:previousMergeBase, after:lastAcknowledgedSnapshot});
+    }
+    return new Promise(resolve => mutationWaiters.add({version:updatedAt, resolve}));
+}
 // 确认版本只取自快照。任务轮询只有时间戳，不能作为全量 PUT 的基准。
 let lastAcknowledgedSnapshot = null;
 let canvasSaveState = 'clean';
@@ -1538,7 +1565,9 @@ function acknowledgeServerSnapshot(doc, mode = 'sync'){
     const {id, updated_at, nodes, connections, settings} = doc;
     if(!canvas || id !== canvas.id || !updated_at || !Array.isArray(nodes) || !Array.isArray(connections)) return;
     if(!reset && (canvasSaveState === 'conflict' || updated_at < lastAcknowledgedSnapshot?.updated_at)) return;
+    previousMergeBase = mode === 'merge' ? lastAcknowledgedSnapshot : null;
     lastAcknowledgedSnapshot = structuredClone({id, updated_at, nodes, connections, settings});
+    settleMutationWaiters(reset);
     observedVersion = reset ? Number(updated_at) : Math.max(observedVersion, Number(updated_at));
     canvas.updated_at = updated_at;
     lastKnownSavedNodeCount = nodes.length;
@@ -6461,6 +6490,7 @@ function canvasConflictMessage(){
         : '画布版本冲突，已保留本地草稿。请核对两个版本后再保存。';
 }
 function retainConflictedDraft(){
+    settleMutationWaiters(true);
     setCanvasSaveState('conflict');
     saveCanvasAgain = false;
     localCanvasDirty = true;
@@ -6471,23 +6501,44 @@ function retainConflictedDraft(){
     stashLiveCanvasDraft({ persistSession: true });
     softAlert(message);
 }
-function mergeRemoteCanvas(remote){
-    if(!remote?.updated_at || remote.id !== canvas.id || Number(remote.updated_at) < observedVersion) return false;
+function mergeRemoteCanvas(remote, changedNodes = null){
+    if(!remote?.updated_at || remote.id !== canvas.id || (!changedNodes && remote.updated_at < observedVersion)) return false;
     const local = { id: canvas.id, nodes: serializableCanvasNodes(), connections, settings:canvas.settings };
     const merged = mergeCanvasThreeWay(lastAcknowledgedSnapshot, local, remote, deletedCanvasNodeIds);
     if(!merged) return false;
+    // 只确认纯远端 R。先深拷贝，再把 M 写入可变的 UI 节点，避免嵌套媒体数组污染基准。
+    acknowledgeServerSnapshot(remote, 'merge');
+    const remoteNodes = new Map((changedNodes || remote.nodes).map(node => [node.id, node]));
+    // 完整快照只扫描一次在途任务，避免每个生成节点各自遍历整板。
+    const pendingIds = new Set();
+    for(const node of nodes){
+        if(!Array.isArray(node._pending)) continue;
+        for(const task of node._pending){
+            pendingIds.add(node.type === 'output' ? task.run?.node?.id : node.id);
+        }
+    }
     // 保持引用和未序列化的运行态。仅删除三路合并明确移除的持久字段。
     const live = new Map(nodes.map((node, i) => [node.id, { node, saved: local.nodes[i] }]));
     nodes = merged.nodes.map(next => {
         const entry = live.get(next.id);
         if(!entry) return next;
+        if(changedNodes && !remoteNodes.has(next.id)) return entry.node;
         for(const key of Object.keys(entry.saved)){
             if(!Object.hasOwn(next, key)) delete entry.node[key];
         }
-        return Object.assign(entry.node, next);
+        const gen = isGenConsoleNode(entry.node);
+        const prevUrls = gen ? new Set(generatorPreviewUrls(entry.node).map(outputUrlValue).filter(Boolean)) : null;
+        Object.assign(entry.node, next);
+        if(gen) reconcileMergedGenerator(entry.node, remoteNodes.get(next.id), prevUrls, pendingIds.has(next.id));
+        return entry.node;
     });
     connections = merged.connections;
-    acknowledgeServerSnapshot(remote);
+    const kept = new Set(merged.nodes.map(node => node.id));
+    const removed = [...selected].filter(id => !kept.has(id));
+    if(removed.length){
+        removed.forEach(id => selected.delete(id));
+        syncCanvasBridge({ selectedNodeIds: [...selected] });
+    }
     canvas.nodes = nodes;
     canvas.connections = connections;
     canvas.settings = merged.settings;
@@ -6611,6 +6662,12 @@ async function saveCanvas(){
                 // 交互结束后仍用旧基准重新请求，不能提前承认尚未合并的版本。
                 saveCanvasAgain = false;
                 clearTimeout(saveTimer);
+                saveTimer = setTimeout(saveCanvas, 1200);
+                return;
+            }
+            if(remote?.updated_at < observedVersion){
+                // 409 携带的快照也可能落后于在途增量，不能将过期回包判为字段冲突。
+                void syncRemoteCanvasNow();
                 saveTimer = setTimeout(saveCanvas, 1200);
                 return;
             }
@@ -8165,6 +8222,12 @@ function applyRemoteCanvasData(remote, opts = {}){
     if(remote.updated_at < observedVersion || (!opts.force && canvasSaveState === 'conflict')) return;
     const force = Boolean(opts.force);
     if(!force && (localCanvasDirty || saveTimer || savingCanvasNow || saveCanvasAgain)){
+        // 缺口恢复允许脏稿三路合并，不清除保存定时器、编辑状态或视口。
+        if(observedVersion > lastAcknowledgedSnapshot?.updated_at && !isCanvasInteracting() && !isCanvasTextEditing()){
+            if(!mergeRemoteCanvas(remote)) return retainConflictedDraft();
+            renderMergedCanvas();
+            return;
+        }
         clearTimeout(remoteSyncTimer);
         remoteSyncTimer = setTimeout(syncRemoteCanvasNow, 1000);
         return;
@@ -8304,62 +8367,75 @@ async function refreshMissingCanvasAssets(){
     }
 }
 async function syncRemoteCanvasNow(){
-    if(!canvas) return;
-    if(isCanvasInteracting() || isCanvasTextEditing()){
+    if(!canvas || canvasSaveState === 'conflict') return;
+    const id = canvas.id, epoch = canvasMediaEpoch;
+    if(remotePull?.id === id && remotePull.epoch === epoch) return remotePull.promise;
+    const current = () => canvas?.id === id && canvasMediaEpoch === epoch && canvasSaveState !== 'conflict';
+    const retry = (delay) => {
         clearTimeout(remoteSyncTimer);
-        remoteSyncTimer = setTimeout(syncRemoteCanvasNow, 900);
+        remoteSyncTimer = setTimeout(() => { if(current()) void syncRemoteCanvasNow(); }, delay);
+    };
+    if(openingCanvas || isCanvasInteracting() || isCanvasTextEditing()){
+        retry(900);
         return;
     }
-    if(Date.now() - lastBoardInteractionAt < CANVAS_INTERACTION_COOLDOWN_MS){
-        clearTimeout(remoteSyncTimer);
-        remoteSyncTimer = setTimeout(syncRemoteCanvasNow, CANVAS_INTERACTION_COOLDOWN_MS);
-        return;
-    }
-    try {
-        const res = await apiFetch(`/api/canvases/${canvas.id}`);
-        if(!res.ok) throw new Error(tr('canvas.openFailed'));
-        const data = await res.json();
-        const remote = data.canvas;
-        const remoteUpdatedAt = Number(remote?.updated_at || 0);
-        const localUpdatedAt = Number(lastAcknowledgedSnapshot?.updated_at || 0);
-        if(remoteUpdatedAt > localUpdatedAt){
-            applyRemoteCanvasData(remote);
+    const pull = {id, epoch};
+    remotePull = pull;
+    pull.promise = (async () => {
+        try {
+            const res = await apiFetch('/api/canvases/' + encodeURIComponent(id), {signal:AbortSignal.timeout(20000)});
+            if(!res.ok) throw new Error('canvas sync failed');
+            const {canvas:remote} = await res.json();
+            if(!current() || remote?.id !== id || !Number.isSafeInteger(remote.updated_at)
+                || remote.updated_at < observedVersion) return;
+            if(remote.updated_at > lastAcknowledgedSnapshot?.updated_at){
+                observeRemoteVersion(remote.updated_at, id);
+                if(isCanvasInteracting() || isCanvasTextEditing()) return;
+                applyRemoteCanvasData(remote);
+            }
+            if(remote.updated_at === lastAcknowledgedSnapshot?.updated_at) settleMutationWaiters(false, true);
+        } catch(e) {
+            if(current()) setStatus('Sync failed');
+        } finally {
+            if(remotePull === pull) remotePull = null;
+            if(current() && (mutationWaiters.size || observedVersion > lastAcknowledgedSnapshot?.updated_at)) retry(1200);
         }
-    } catch(e) {
-        console.error(e);
-        setStatus('Sync failed');
-    }
+    })();
+    return pull.promise;
 }
-async function checkRemoteCanvasVersion(){
-    if(!canvas || applyingRemoteCanvas || remoteSyncBusy) return;
+async function checkRemoteCanvasVersion(onOpen = false){
+    if(!canvas || applyingRemoteCanvas || (!onOpen && remoteSyncBusy)) return;
     if(
-        typeof EventSource !== 'undefined'
+        !onOpen && typeof EventSource !== 'undefined'
         && canvasEventSource
         && canvasEventSourceCanvasId === canvas.id
         && canvasEventSource.readyState === EventSource.OPEN
     ) {
         return;
     }
-    if(document.hidden) return;
-    if(isImageEditOpen()) return;
-    if(isCanvasInteracting() || isCanvasTextEditing()) return;
-    if(Date.now() - lastBoardInteractionAt < CANVAS_INTERACTION_COOLDOWN_MS) return;
+    if(!onOpen && (document.hidden || isCanvasInteracting() || isCanvasTextEditing()
+        || Date.now() - lastBoardInteractionAt < CANVAS_INTERACTION_COOLDOWN_MS)) return;
+    const id = canvas.id, epoch = canvasMediaEpoch;
     remoteSyncBusy = true;
     try {
-        const res = await apiFetch(`/api/canvases/${canvas.id}/meta`);
+        const res = await apiFetch(`/api/canvases/${canvas.id}/meta`, {signal:AbortSignal.timeout(20000)});
         if(!res.ok) throw new Error('meta failed');
         const meta = await res.json();
+        if(canvas?.id !== id || epoch !== canvasMediaEpoch) return;
         const remoteUpdatedAt = Number(meta.updated_at || 0);
         if(remoteUpdatedAt > Number(lastAcknowledgedSnapshot?.updated_at || 0)){
+            observeRemoteVersion(remoteUpdatedAt, id);
             await syncRemoteCanvasNow();
         }
     } catch(e) {
-        // 轮询失败不打扰创作；下一轮会重试。
+        if(onOpen && canvas?.id === id && epoch === canvasMediaEpoch) void syncRemoteCanvasNow();
     } finally {
         remoteSyncBusy = false;
     }
 }
 function closeCanvasEventSource(){
+    settleMutationWaiters(true);
+    previousMergeBase = null;
     if(canvasEventSource){
         try { canvasEventSource.close(); } catch(_) {}
         canvasEventSource = null;
@@ -8381,7 +8457,11 @@ function openCanvasEventSource(canvasId){
     const es = new EventSource(`/api/canvases/${encodeURIComponent(targetId)}/events`, { withCredentials: true });
     canvasEventSource = es;
     canvasEventSourceCanvasId = targetId;
+    es.addEventListener('open', () => {
+        if(canvasEventSource === es && canvas?.id === targetId) void checkRemoteCanvasVersion(true);
+    });
     es.addEventListener('canvas.ops', (ev) => {
+        if(canvasEventSource !== es) return;
         if(!canvas || String(canvas.id) !== targetId) return;
         let payload = null;
         try {
@@ -8390,13 +8470,7 @@ function openCanvasEventSource(canvasId){
             return;
         }
         if(!payload || String(payload.canvasId || '') !== targetId) return;
-        const remoteUpdatedAt = Number(payload.updatedAt || 0);
-        applyServerCanvasMutation({
-            nodes: Array.isArray(payload.nodes) ? payload.nodes : [],
-            connections: Array.isArray(payload.connections) ? payload.connections : [],
-            removedNodeIds: Array.isArray(payload.removedNodeIds) ? payload.removedNodeIds : [],
-            updatedAt: remoteUpdatedAt,
-        });
+        applyServerCanvasMutation(payload);
     });
     es.addEventListener('canvas.agent_activity', (ev) => {
         if(!canvas || String(canvas.id) !== targetId) return;
@@ -39880,114 +39954,66 @@ export function setHideDeprecatedNodes(hidden){
     return deprecated.size;
 }
 
-// 只把服务端已确认的增量并入旧基准，不能把正在编辑的节点、拖拽坐标或本地连线一并确认为已保存。
-function applyConfirmedServerMutation(updatedAt, incomingNodes, incomingConnections, removedNodeIds){
-    const base = lastAcknowledgedSnapshot;
-    if(!base || base.id !== canvas?.id || !Number.isFinite(updatedAt) || updatedAt <= base.updated_at) return;
-    // 已知缺少更早的写入时不能跨过它确认；补拉快照或由 409 完成三路合并。
-    if(observedVersion > base.updated_at && updatedAt > observedVersion){
-        observeRemoteVersion(updatedAt, canvas.id);
-        return;
+function reconcileMergedGenerator(existing, incoming, prevUrls, hasActivePending){
+    if(!incoming) return;
+    const nextUrls = generatorPreviewUrls(existing).map(outputUrlValue).filter(Boolean);
+    const newlyArrived = prevUrls ? nextUrls.filter(u => !prevUrls.has(u)) : [];
+    if(incoming.running === false || incoming.runStatus === 'done' || incoming.runStatus === 'failed'){
+        existing.running = hasActivePending;
+        if(hasActivePending) existing.runStatus = 'running';
     }
-    const removed = new Set(removedNodeIds);
-    const byId = new Map(base.nodes.map(node => [node.id, node]));
-    for(const id of removed) byId.delete(id);
-    for(const node of incomingNodes){
-        if(node?.id && !removed.has(node.id)) byId.set(node.id, structuredClone(node));
+    if(Array.isArray(existing._stageSlots) && existing._stageSlots.length){
+        for(const url of newlyArrived){
+            if(existing._stageSlots.some(s => s?.kind === 'url' && outputUrlValue(s.url) === url)) continue;
+            const pendingIdx = existing._stageSlots.findIndex(s => s?.kind === 'pending');
+            if(pendingIdx >= 0){
+                const stamp = String(existing._stageSlots[pendingIdx]?.aspect || '').trim();
+                existing._stageSlots[pendingIdx] = stamp ? { kind: 'url', url, aspect: stamp } : { kind: 'url', url };
+            } else {
+                existing._stageSlots.push({ kind: 'url', url });
+            }
+        }
+        if(incoming.running === false && !hasActivePending){
+            existing._stageSlots = existing._stageSlots.filter(s => s?.kind !== 'pending');
+        }
+        if(newlyArrived.length) syncPreviewRoundUrlsFromStageSlots(existing);
+        if(newlyArrived.length > 0 && generatorUsesTimeLayout(existing) && !existing.primaryPinned && !existing.primaryUrl && existing.previewRoundUrls?.length){
+            existing.previewIndex = Math.max(0, existing.previewRoundUrls.length - 1);
+        }
     }
-    // canvas.ops 仅在边有变化时携带整表，纯节点补丁的空数组不能清空旧连线。
-    const edges = incomingConnections.length ? structuredClone(incomingConnections) : base.connections;
-    lastAcknowledgedSnapshot = {
-        ...base, updated_at:updatedAt, nodes:[...byId.values()],
-        connections:edges.filter(edge => !removed.has(edge.from) && !removed.has(edge.to)),
-    };
-    lastKnownSavedNodeCount = byId.size;
-    observedVersion = Math.max(observedVersion, updatedAt);
-    canvas.updated_at = updatedAt;
+}
+function renderMergedCanvas(){
+    safeRender({force:true});
+    syncCanvasEmptyGuide();
+    bumpCanvasMutation();
 }
 
-/** 服务端已直写节点/连线：按真实 nodeId 增量合入本地画布，不再重写 ID。 */
-/**
- * @param {{nodes?: Array<Record<string, unknown>>, connections?: Array<Record<string, unknown>>, updatedAt?: number}} mutation
- */
+function applyConfirmedServerMutation(event){
+    const remote = remoteMutationCandidate(lastAcknowledgedSnapshot, event);
+    if(remote === 'skip') return;
+    if(Number.isSafeInteger(event.updatedAt)) observeRemoteVersion(event.updatedAt, canvas.id);
+    if(remote === 'pull' || openingCanvas || isCanvasInteracting() || isCanvasTextEditing()){
+        void syncRemoteCanvasNow();
+        return;
+    }
+    if(!mergeRemoteCanvas(remote, event.nodes)) return retainConflictedDraft();
+    renderMergedCanvas();
+}
+
 export function applyServerCanvasMutation(mutation = {}){
-    const incomingNodes = Array.isArray(mutation.nodes) ? mutation.nodes : [];
-    const incomingConnections = Array.isArray(mutation.connections) ? mutation.connections : [];
-    const removedNodeIds = Array.isArray(mutation.removedNodeIds)
-        ? mutation.removedNodeIds.map((id) => String(id || '').trim()).filter(Boolean)
-        : [];
-    if(!incomingNodes.length && !incomingConnections.length && !removedNodeIds.length) return;
-    const updatedAt = Number(mutation.updatedAt || 0);
-    if(!canvas || canvasSaveState === 'conflict' || (updatedAt && updatedAt <= lastAcknowledgedSnapshot?.updated_at)) return;
-    if(updatedAt && updatedAt < observedVersion) return;
-    const hotNodeIds = new Set();
-    if(dragNode?.node?.id) hotNodeIds.add(String(dragNode.node.id));
-    (dragNode?.children || []).forEach(child => { if(child?.node?.id) hotNodeIds.add(String(child.node.id)); });
-    if(pendingNodeDrag?.node?.id) hotNodeIds.add(String(pendingNodeDrag.node.id));
-    if(resizeNode?.node?.id) hotNodeIds.add(String(resizeNode.node.id));
-    if(removedNodeIds.length){
-        const removeSet = new Set(removedNodeIds);
-        nodes = nodes.filter(node => !removeSet.has(String(node?.id || '')));
-        removedNodeIds.forEach(id => selected.delete(id));
+    if(!canvas || canvasSaveState === 'conflict') return;
+    if(mutation.canvasId !== undefined || mutation.updatedAt !== undefined){
+        if(mutation.canvasId === canvas.id) applyConfirmedServerMutation(mutation);
+        return;
     }
-    for(const raw of incomingNodes){
-        if(!raw || !raw.id) continue;
-        const existing = nodes.find(node => node.id === raw.id);
-        if(!existing && deletedCanvasNodeIds.has(raw.id)) continue;
-        if(existing) {
-            const incoming = {...raw};
-            // 拖拽/缩放中的节点保留本地实时坐标，服务端旧 x/y 不得弹回。
-            if(hotNodeIds.has(String(raw.id))) {
-                delete incoming.x;
-                delete incoming.y;
-            }
-            const wasGenConsole = isGenConsoleNode(existing);
-            const prevUrls = wasGenConsole
-                ? new Set(generatorPreviewUrls(existing).map(outputUrlValue).filter(Boolean))
-                : null;
-            Object.assign(existing, incoming);
-            if(wasGenConsole){
-                const nextUrls = generatorPreviewUrls(existing).map(outputUrlValue).filter(Boolean);
-                const newlyArrived = prevUrls ? nextUrls.filter(u => !prevUrls.has(u)) : [];
-                const hasActivePending = agentPendingCount(existing.id) > 0;
-                if(hasActivePending && (incoming.running === false || incoming.runStatus === 'done')){
-                    existing.running = true;
-                    existing.runStatus = 'running';
-                }
-                if(Array.isArray(existing._stageSlots) && existing._stageSlots.length){
-                    for(const url of newlyArrived){
-                        if(existing._stageSlots.some(s => s?.kind === 'url' && outputUrlValue(s.url) === url)) continue;
-                        const pendingIdx = existing._stageSlots.findIndex(s => s?.kind === 'pending');
-                        if(pendingIdx >= 0){
-                            const stamp = String(existing._stageSlots[pendingIdx]?.aspect || '').trim();
-                            existing._stageSlots[pendingIdx] = stamp ? { kind: 'url', url, aspect: stamp } : { kind: 'url', url };
-                        } else {
-                            existing._stageSlots.push({ kind: 'url', url });
-                        }
-                    }
-                    if(incoming.running === false && !hasActivePending){
-                        existing._stageSlots = existing._stageSlots.filter(s => s?.kind !== 'pending');
-                    }
-                    syncPreviewRoundUrlsFromStageSlots(existing);
-                    if(newlyArrived.length > 0 && generatorUsesTimeLayout(existing) && !existing.primaryPinned && !existing.primaryUrl && existing.previewRoundUrls?.length){
-                        existing.previewIndex = Math.max(0, existing.previewRoundUrls.length - 1);
-                    }
-                }
-            }
-        } else nodes.push({ ...raw });
+    // 没有版本的文档上传回执仅可插入新节点，不能覆盖既有节点或推进基准。
+    let inserted = false;
+    for(const node of mutation.nodes || []){
+        if(!node?.id || deletedCanvasNodeIds.has(node.id) || nodes.some(n => n.id === node.id)) continue;
+        nodes.push(structuredClone(node));
+        inserted = true;
     }
-    for(const edge of incomingConnections){
-        const from = String(edge?.from || edge?.sourceNodeId || '');
-        const to = String(edge?.to || edge?.targetNodeId || '');
-        if(!from || !to || connections.some(item => item.from === from && item.to === to)) continue;
-        connections.push({ id: edge.id || uid('c'), from, to });
-    }
-    if(updatedAt) applyConfirmedServerMutation(updatedAt, incomingNodes, incomingConnections, removedNodeIds);
-    sanitizeConnections();
-    render({force:true});
-    syncCanvasEmptyGuide();
-    if(removedNodeIds.length) syncCanvasBridge({ selectedNodeIds: [...selected] });
-    bumpCanvasMutation();
+    if(inserted) renderMergedCanvas();
 }
 
 export function applyCanvasAgentActions(rawActions=[], session){

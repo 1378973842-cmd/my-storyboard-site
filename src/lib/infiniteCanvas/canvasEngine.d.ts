@@ -94,11 +94,19 @@ export function applyCanvasAgentActions(
   idMap: Record<string, string>;
 };
 export function setHideDeprecatedNodes(hidden: boolean): number;
-export function applyServerCanvasMutation(mutation: {
-  nodes?: Array<Record<string, unknown>>;
-  connections?: Array<Record<string, unknown>>;
-  updatedAt?: number;
-}): void;
+type ConfirmedCanvas = {
+  updated_at: number;
+  nodes: Array<Record<string, unknown> & { id: string; type: string }>;
+  connections: Array<{ id: string; from: string; to: string }>;
+};
+export function observeCanvasMutation(canvasId: string, updatedAt?: number): Promise<{
+  before: ConfirmedCanvas | null;
+  after: ConfirmedCanvas;
+} | null>;
+export function applyServerCanvasMutation(mutation:
+  | import('./canvasMutationMerge').CanvasMutation
+  | { nodes: Array<Record<string, unknown>> }
+): void;
 export function executeCanvasAgentNodeSkill(nodeId: string, onSubmitted?: () => void): Promise<unknown>;
 export function withCanvasAgentNode(
   nodeId: string,

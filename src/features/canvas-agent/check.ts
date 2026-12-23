@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { nextCanvasSaveState, canvasSaveKind } from '../../lib/infiniteCanvas/canvasSaveState';
+import { remoteMutationCandidate } from '../../lib/infiniteCanvas/canvasMutationMerge';
 import { mergeCanvasThreeWay, normalizeNodeStacks } from '../../lib/infiniteCanvas/canvasConflictMerge.js';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -4235,6 +4236,45 @@ assert.ok(longPacked.length > fixturePacked.length);
 assert.ok(longPacked.length < 14_000);
 
 const engineSource = readFileSync('src/lib/infiniteCanvas/canvasEngine.js', 'utf8');
+function checkCanvasEventVersions() {
+  const patchBusRoot = mkdtempSync(path.join(tmpdir(), 'canvas-event-bus-patch-'));
+  let unsubPatch: (() => void) | null = null;
+  try {
+    initInfiniteCanvasStore(patchBusRoot);
+    const createdDoc = createCanvas({ title: 'SSE 广播测试板' }, { userId: 'u-sse' });
+    const patchEvents: CanvasRealtimeEvent[] = [];
+    unsubPatch = canvasEventBus.subscribe(createdDoc.id, (ev) => patchEvents.push(ev));
+    const patchedDoc = patchCanvas(
+      createdDoc.id,
+      [
+        { op: 'upsert_node', node: { id: 'node-sse-1', type: 'prompt', prompt: 'hello' } },
+        { op: 'upsert_node', node: { id: 'node-sse-2', type: 'generator', prompt: 'world' } },
+        { op: 'add_edges', edges: [{ from: 'node-sse-1', to: 'node-sse-2' }] },
+      ],
+      { userId: 'u-sse' },
+    );
+    assert.equal(patchEvents.length, 1);
+    assert.equal(patchEvents[0].canvasId, createdDoc.id);
+    assert.equal(patchEvents[0].type, 'canvas.ops');
+    assert.equal(patchEvents[0].updatedAt, patchedDoc.updated_at);
+    assert.equal(patchEvents[0].nodes.length, 2);
+    assert.equal(patchEvents[0].connections.length, 1);
+    assert.equal(patchEvents[0].actor.userId, 'u-sse');
+    assert.equal(patchEvents[0].baseUpdatedAt, createdDoc.updated_at);
+    assert.equal(patchEvents[0].connectionsChanged, true);
+    const nodeOnly = patchCanvas(createdDoc.id, [{op:'patch_node', nodeId:'node-sse-1', patch:{text:'x'}}], {userId:'u-sse'});
+    patchCanvas(createdDoc.id, [{op:'replace_edges', edges:[]}], {userId:'u-sse'});
+    assert.equal(patchEvents[1].baseUpdatedAt, patchedDoc.updated_at);
+    assert.equal(patchEvents[1].connectionsChanged, false);
+    assert.equal(patchEvents[2].baseUpdatedAt, nodeOnly.updated_at);
+    assert.equal(patchEvents[2].connectionsChanged, true);
+    assert.deepEqual(patchEvents[2].connections, []);
+  } finally {
+    unsubPatch?.();
+    canvasEventBus.clear();
+    rmSync(patchBusRoot, { recursive: true, force: true });
+  }
+}
 async function checkCanvasSaveRecovery() {
   assert.equal(runApprovalBusy(true, 0, 'clean'), true);
   for (const count of [2, 1]) assert.equal(runApprovalBusy(false, count, 'clean'), true);
@@ -4251,29 +4291,42 @@ async function checkCanvasSaveRecovery() {
     assert.match(body, /\.every\(.*task_id\)\) opts\.onSubmitted\?\.\(\)/);
   }
   const mutation = engineSlice(engineSource, 'export function applyServerCanvasMutation', 'export function applyCanvasAgentActions');
-  assert.match(mutation, /applyConfirmedServerMutation\(updatedAt/);
+  assert.match(mutation, /applyConfirmedServerMutation\(mutation/);
   assert.doesNotMatch(mutation, /scheduleSave\(\)/);
   // 运行实际引擎函数，只替换 DOM、网络、定时器。请求由测试显式放行，覆盖回包乱序。
-  const create = new Function('nextCanvasSaveState', 'canvasSaveKind', 'syncCanvasBridge', 'mergeCanvasThreeWay', `
+  const create = new Function('nextCanvasSaveState', 'canvasSaveKind', 'syncCanvasBridge', 'mergeCanvasThreeWay', 'remoteMutationCandidate', `
     let canvas, nodes, connections, canvasMediaEpoch = 0, lastKnownSavedNodeCount;
     let selected = new Set(), deletedCanvasNodeIds = new Set(), saveCarriesIntentionalDelete = false;
     let dragNode, pendingNodeDrag, resizeNode, saveTimer, remoteSyncTimer, gateStatus, currentCanvasTitle, emojiPickerCanvasId;
     let localCanvasDirty, saveCanvasAgain, savingCanvasNow, canvasSaveInFlight, structureRevisionAtLastSuccessfulSave;
-    const localStructureRevision = 0, viewport = {}, CLIENT_ID = 'test', canvases = [];
-    const applyingRemoteCanvas = false, openingCanvas = false, isCanvasInteracting = () => false;
-    const isCanvasTextEditing = () => false, isGenConsoleNode = () => false;
+    let viewport = {}; const localStructureRevision = 0, CLIENT_ID = 'test', canvases = [];
+    let applyingRemoteCanvas = false, editing = false, remoteSyncBusy = false, onOpen;
+    const openingCanvas = false, isCanvasInteracting = () => false, isCanvasTextEditing = () => editing;
+    const isGenConsoleNode = n => ['generator','video'].includes(n.type);
+    const generatorPreviewUrls = n => n.previewRoundUrls || [], outputUrlValue = u => u;
+    const generatorUsesTimeLayout = () => false;
+    const CANVAS_INTERACTION_COOLDOWN_MS = 0, lastBoardInteractionAt = 0, MAX_GEN_PREVIEW = 50;
+    const isImageEditOpen = () => false, imageEditViewportBackup = null, imageEditViewportAnimActive = false;
+    const canvasThemeMode = '', applyCanvasTheme = () => {}, applyViewport = () => {};
     const saveEl = {dataset:{}, classList:{toggle(){}}}, domGet = () => saveEl, langIsEn = () => false;
     const noop = () => {}, render = noop, safeRender = noop, syncCanvasEmptyGuide = noop, bumpCanvasMutation = noop;
     const sanitizeConnections = noop, setGateFeedback = noop, stashLiveCanvasDraft = noop, softAlert = noop;
     const loadCanvasList = noop, renderCanvasList = noop, clearLiveCanvasDraft = noop, syncCurrentCanvasTimeLabel = noop;
     const dismissCurrentEmptyGuide = noop, scheduleStashLiveCanvasDraft = noop;
-    const serializableCanvasNodes = () => nodes, console = {error:noop}, setTimeout = fn => fn, clearTimeout = noop;
+    const serializableCanvasNodes = () => nodes.map(({_pending, _stageSlots, running, ...node}) => node);
+    const console = {error:noop}, setTimeout = fn => fn, clearTimeout = noop;
+    const gets = [];
     let sent, finish, fail, canvasEventSource, canvasEventSourceCanvasId, receiveOps;
     const setCanvasAgentActivity = noop;
     class EventSource {
-      addEventListener(name, fn){ if(name === 'canvas.ops') receiveOps = fn; }
+      close(){}
+      addEventListener(name, fn){
+        if(name === 'canvas.ops') receiveOps = fn;
+        if(name === 'open') onOpen = fn;
+      }
     }
     const apiFetch = (_, opts) => new Promise((resolve, reject) => {
+      if(!opts?.body) return gets.push({path:_, finish:data => resolve({ok:true,json:async()=>data})});
       sent = {body:JSON.parse(opts.body), signal:opts.signal};
       finish = (doc, status=200) => resolve({status, ok:status === 200, json:async () => ({canvas:doc})});
       fail = reject;
@@ -4284,8 +4337,10 @@ async function checkCanvasSaveRecovery() {
     ${engineSlice(engineSource, 'function canvasConflictMessage(', 'async function loadConfig(')}
     ${engineSlice(engineSource, 'function acceptCanvasMetadata(', 'function startTitleEdit(')}
     ${engineSlice(engineSource, 'async function setCanvasTitle(', 'function abortCanvasMediaLoads(')}
-    ${engineSlice(engineSource, 'function applyConfirmedServerMutation(', 'export function applyCanvasAgentActions(')}
-    ${engineSlice(engineSource, 'function closeCanvasEventSource(', 'function startCanvasRemotePolling(')}
+    ${engineSlice(engineSource, 'function reconcileMergedGenerator(', 'export function applyCanvasAgentActions(')}
+    ${engineSlice(engineSource, 'function syncPreviewRoundUrlsFromStageSlots(', 'function fillGeneratorPendingSlot(')}
+    ${engineSlice(engineSource, 'function remoteCanvasContentEquals(', 'function canvasLocalAssetUrls(')}
+    ${engineSlice(engineSource, 'async function syncRemoteCanvasNow(', 'function startCanvasRemotePolling(')}
     function open(id){
       canvasMediaEpoch++;
       nodes = [{id:'old', x:1}];
@@ -4295,15 +4350,187 @@ async function checkCanvasSaveRecovery() {
       openCanvasEventSource(id);
     }
     open('board');
-    return {open, ops:delta => receiveOps({data:JSON.stringify({canvasId:canvas.id,...delta})}),
+    return {open, gets, reconnect:() => onOpen(), observeCanvasMutation, syncRemoteCanvasNow,
+      edit:active => editing = active, tick:() => remoteSyncTimer(),
+      ops:delta => receiveOps({data:JSON.stringify({canvasId:canvas.id,connections:[],connectionsChanged:false,...delta})}),
       applyServerCanvasMutation, saveCanvas, scheduleSave, setStatus, setCanvasTitle, setCanvasIcon,
       observeRemoteVersion, syncSaveSubtitleTime, finish:(...args) => finish(...args), fail:e => fail(e),
       state:() => ({finish, base:lastAcknowledgedSnapshot, observedVersion, sent, busy:savingCanvasNow || canvasSaveInFlight,
-        nodes, dirty:localCanvasDirty, state:canvasSaveState, kind:saveEl.dataset.kind})};
+        nodes, connections, dirty:localCanvasDirty, state:canvasSaveState, kind:saveEl.dataset.kind})};
   `);
-  const make = () => create(nextCanvasSaveState, canvasSaveKind, syncCanvasBridge, mergeCanvasThreeWay);
+  const make = () => create(nextCanvasSaveState, canvasSaveKind, syncCanvasBridge, mergeCanvasThreeWay, remoteMutationCandidate);
   const version = (updated_at: number) => ({id:'board', updated_at, nodes:[{id:'old', x:1}], connections:[], settings:{}});
-  const delta = {updatedAt:2, nodes:[{id:'new', prompt:'原稿'}]};
+  const delta = {baseUpdatedAt:1, updatedAt:2, nodes:[{id:'new', prompt:'原稿'}]};
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  // 1/3/5/9 连续事件、重放、乱序和边表替换；观察到较新版本不应吃掉中间合法事件。
+  const chain = make();
+  chain.observeRemoteVersion(8, 'board');
+  const line = {id:'link', from:'old', to:'new'};
+  chain.ops({...delta, connectionsChanged:true, connections:[line]});
+  chain.state().nodes[1].prompt = '编辑中';
+  chain.scheduleSave();
+  chain.ops({baseUpdatedAt:2, updatedAt:5, nodes:[{id:'new', prompt:'远端', model:'v2'}]});
+  chain.ops(delta);
+  assert.deepEqual(chain.state().connections, [line]);
+  assert.equal(chain.state().nodes[1].prompt, '编辑中');
+  assert.equal(chain.state().nodes[1].model, 'v2');
+  assert.equal(chain.state().base.nodes[1].prompt, '远端');
+  chain.ops({baseUpdatedAt:5, updatedAt:8, nodes:[], connectionsChanged:true});
+  assert.deepEqual(chain.state().connections, []);
+  assert.deepEqual(chain.state().base.connections, []);
+  assert.equal(chain.gets.length, 0);
+  assert.equal(chain.state().state, 'dirty');
+
+  // 2/10/11/12 缺口单飞、旧服务端、过旧响应、切板、重连后无后续事件。
+  const gap = make();
+  gap.state().nodes[0].prompt = '本地';
+  gap.scheduleSave();
+  gap.ops({...delta, baseUpdatedAt:2, updatedAt:4, removedNodeIds:['old']});
+  gap.ops({...delta, baseUpdatedAt:4, updatedAt:6});
+  assert.equal(gap.gets.length, 1);
+  assert.equal(gap.state().nodes.length, 1);
+  assert.equal(gap.state().base.updated_at, 1);
+  gap.gets[0].finish({canvas:version(4)});
+  await flush();
+  assert.equal(gap.state().base.updated_at, 1);
+  gap.tick();
+  gap.gets[1].finish({canvas:{...version(6), nodes:[{id:'old',x:8}, {id:'new'}]}});
+  await flush();
+  assert.equal(gap.state().nodes[0].prompt, '本地');
+  assert.equal(gap.state().nodes[0].x, 8);
+  assert.equal(gap.state().base.nodes[0].prompt, undefined);
+  assert.equal(gap.state().base.updated_at, 6);
+  assert.equal(gap.state().state, 'dirty');
+  const legacy = make();
+  legacy.ops({updatedAt:7, nodes:[{id:'old',x:7}]});
+  assert.equal(legacy.state().nodes[0].x, 1);
+  assert.equal(legacy.gets.length, 1);
+  const cancelled = legacy.observeCanvasMutation('board', 7);
+  legacy.open('other');
+  legacy.open('board');
+  legacy.gets[0].finish({canvas:version(7)});
+  await flush();
+  assert.equal(await cancelled, null);
+  assert.equal(legacy.state().base.updated_at, 1);
+  legacy.reconnect();
+  assert.match(legacy.gets[1].path, /\/meta$/);
+  legacy.gets[1].finish({updated_at:8});
+  await flush();
+  legacy.gets[2].finish({canvas:{...version(8),nodes:[{id:'old',x:8}]}});
+  await flush();
+  assert.equal(legacy.state().nodes[0].x, 8);
+  assert.equal(legacy.state().base.updated_at, 8);
+
+  // 4/6/8 图片和视频异步回填、同一产物重复到达、本地编辑与冲突。
+  for (const type of ['video','generator']) {
+    for (const pollFirst of [false,true]) {
+      const media = make();
+      const original = {id:'old',x:1,type,prompt:'原稿',resolution:'1K',previewRoundUrls:[],generatedOutputs:[]};
+      media.ops({...delta,nodes:[original]});
+      const live = media.state().nodes[0];
+      Object.assign(live, {prompt:'新稿',resolution:'2K',_stageSlots:[{kind:'pending'}],running:true});
+      media.scheduleSave();
+      const done = {...original, running:false, runStatus:'done', generatedOutputs:['A'], previewRoundUrls:['A']};
+      if (pollFirst) {
+        media.observeRemoteVersion(3, 'board');
+        live.generatedOutputs.push('A');
+      }
+      media.ops({baseUpdatedAt:2,updatedAt:3,nodes:[done]});
+      media.observeRemoteVersion(3, 'board');
+      assert.equal(media.state().nodes[0], live);
+      assert.equal(live.prompt, '新稿');
+      assert.equal(live.resolution, '2K');
+      assert.equal(live.runStatus, 'done');
+      assert.deepEqual(live.generatedOutputs, ['A']);
+      assert.deepEqual(live.previewRoundUrls, ['A']);
+      assert.equal(live._stageSlots.filter((s:any) => s.kind === 'pending').length, 0);
+      live.generatedOutputs.push('B');
+      assert.deepEqual(media.state().base.nodes[0], done);
+      assert.equal(media.gets.length, 0);
+    }
+  }
+  const clash = make();
+  clash.state().nodes[0].url = 'local';
+  clash.ops({...delta,nodes:[{id:'old',x:1,url:'remote'}]});
+  assert.equal(clash.state().state, 'conflict');
+  assert.equal(clash.state().nodes[0].url, 'local');
+  assert.equal(clash.state().base.updated_at, 1);
+
+  // 7 执行面板真实的通知/审批分支：两个通道交换先后顺序，聊天中的部分字段不得直接写画布。
+  const panel = new Function('observeCanvasMutation', 'getCanvasSnapshot', 'runScopeMatches', 'runScopeDigest', `
+    const assistantId='reply', streamId=1, activeStreamIdRef={current:1}, sessionEpochRef={current:1};
+    const loadedCanvasIdRef={current:'board'}, applyingRef={current:0}, pendingCanvasRef={}, setApplyingCount=()=>{};
+    const card={mode:'approve_run_node',id:'run',node_keys:['new']};
+    const messagesRef={}, askAnswersRef={}, runScopeRef={current:new Map()};
+    const pendingAskDock=()=>({approvalId:'previous',approvals:[card]});
+    const rememberRunScope=(msg,c,s=getCanvasSnapshot())=>{
+      runScopeRef.current.set(msg+':run',{nodeIds:c.node_keys,digest:runScopeDigest(s.nodes,c.node_keys,s.connections)});
+    };
+    rememberRunScope('previous',card);
+    function receive(event){
+      if(event.type==='ask'){
+        const mappedAsks=[card];
+        ${engineSlice(approvalPanelSource, '        const remember = () => {', "      } else if (event.type === 'artifacts_updated')")}
+      }
+    }
+    return {receive, busy:applyingRef, scopes:runScopeRef.current};
+  `);
+  for (const chatFirst of [true,false]) {
+    const board = make();
+    const ui = panel(board.observeCanvasMutation, board.state, runScopeMatches, runScopeDigest);
+    if (!chatFirst) board.ops(delta);
+    ui.receive({type:'canvas_mutated',updated_at:2,nodes:[{id:'new',prompt:'不可信'}]});
+    ui.receive({type:'ask'});
+    if (chatFirst) {
+      assert.equal(ui.busy.current, 1);
+      assert.equal(ui.scopes.has('reply:run'), false);
+      assert.equal(board.state().nodes.length, 1);
+      board.ops(delta);
+    }
+    await flush();
+    assert.equal(ui.busy.current, 0);
+    assert.equal(board.state().nodes[1].prompt, '原稿');
+    for (const key of ['previous:run','reply:run']) {
+      assert.equal(runScopeMatches(ui.scopes.get(key), board.state().nodes, ['new']), true);
+    }
+    board.applyServerCanvasMutation({nodes:[{id:'new',prompt:'覆盖'}, {id:'doc'}]});
+    assert.equal(board.state().nodes[1].prompt, '原稿');
+    assert.equal(board.state().nodes[2].id, 'doc');
+    assert.equal(board.state().base.nodes.length, 2);
+    assert.equal(board.state().base.updated_at, 2);
+  }
+  const paired = make();
+  const notice = panel(paired.observeCanvasMutation, paired.state, runScopeMatches, runScopeDigest);
+  for (const updated_at of [2,3]) notice.receive({type:'canvas_mutated',updated_at,nodes:[{id:'new'}]});
+  paired.ops(delta);
+  paired.ops({baseUpdatedAt:2,updatedAt:3,nodes:[{id:'new',prompt:'更新'}]});
+  paired.state().nodes[1].prompt = '用户编辑';
+  await flush();
+  const refreshed = notice.scopes.get('previous:run');
+  assert.equal(runScopeMatches(refreshed, paired.state().base.nodes, ['new']), true);
+  assert.equal(runScopeMatches(refreshed, paired.state().nodes, ['new']), false);
+  assert.equal(notice.busy.current, 0);
+  const typing = make();
+  typing.edit(true);
+  typing.ops(delta);
+  assert.equal(typing.gets.length, 0);
+  assert.equal(typing.state().base.updated_at, 1);
+  typing.edit(false);
+  typing.tick();
+  typing.gets[0].finish({canvas:{...version(2),nodes:[...version(2).nodes,...delta.nodes]}});
+  await flush();
+  assert.equal(typing.state().nodes[1].prompt, '原稿');
+  const big = make();
+  const many = Array.from({length:5000}, (_, i) => ({id:'n'+i, type:'generator', x:i, prompt:'画面'.repeat(50)}));
+  big.ops({...delta,nodes:many});
+  const start = performance.now();
+  big.ops({baseUpdatedAt:2,updatedAt:3,nodes:[{...many[0],x:99}]});
+  const elapsed = performance.now()-start;
+  assert.equal(big.state().nodes.length, 5001);
+  assert.equal(big.state().nodes[1].x, 99);
+  assert.ok(elapsed < 2000, '大画布单节点合并耗时异常');
+  console.log('[canvas-sync-2a] 5001 nodes, one update (no DOM):', elapsed.toFixed(1), 'ms');
+
   for (const pollFirst of [true, false]) {
     const h = make();
     if (pollFirst) {
@@ -4315,7 +4542,7 @@ async function checkCanvasSaveRecovery() {
     h.ops(delta);
     h.state().nodes[1].prompt = '本地编辑';
     h.observeRemoteVersion(2, 'board');
-    h.applyServerCanvasMutation(delta); // 同版本重放不能覆盖后续编辑
+    h.ops(delta); // 同版本重放不能覆盖后续编辑
     h.scheduleSave();
     h.setStatus('Saved');
     assert.equal(useCanvasBridgeStore.getState().saveState, 'dirty');
@@ -4348,7 +4575,7 @@ async function checkCanvasSaveRecovery() {
   }
   const h = make();
   const first = h.saveCanvas();
-  h.applyServerCanvasMutation({...delta, updatedAt:3});
+  h.ops({...delta, updatedAt:3});
   h.finish(version(2));
   await first;
   assert.equal(h.state().base.updated_at, 3);
@@ -8816,34 +9043,7 @@ try {
   assert.equal(testBus.replaySince('canvas-b', 0).length, 0);
   unsubKeep();
 
-  const patchBusRoot = mkdtempSync(path.join(tmpdir(), 'canvas-event-bus-patch-'));
-  let unsubPatch: (() => void) | null = null;
-  try {
-    initInfiniteCanvasStore(patchBusRoot);
-    const createdDoc = createCanvas({ title: 'SSE 广播测试板' }, { userId: 'u-sse' });
-    const patchEvents: CanvasRealtimeEvent[] = [];
-    unsubPatch = canvasEventBus.subscribe(createdDoc.id, (ev) => patchEvents.push(ev));
-    const patchedDoc = patchCanvas(
-      createdDoc.id,
-      [
-        { op: 'upsert_node', node: { id: 'node-sse-1', type: 'prompt', prompt: 'hello' } },
-        { op: 'upsert_node', node: { id: 'node-sse-2', type: 'generator', prompt: 'world' } },
-        { op: 'add_edges', edges: [{ from: 'node-sse-1', to: 'node-sse-2' }] },
-      ],
-      { userId: 'u-sse' },
-    );
-    assert.equal(patchEvents.length, 1);
-    assert.equal(patchEvents[0].canvasId, createdDoc.id);
-    assert.equal(patchEvents[0].type, 'canvas.ops');
-    assert.equal(patchEvents[0].updatedAt, patchedDoc.updated_at);
-    assert.equal(patchEvents[0].nodes.length, 2);
-    assert.equal(patchEvents[0].connections.length, 1);
-    assert.equal(patchEvents[0].actor.userId, 'u-sse');
-  } finally {
-    unsubPatch?.();
-    canvasEventBus.clear();
-    rmSync(patchBusRoot, { recursive: true, force: true });
-  }
+  checkCanvasEventVersions();
 
   // 7. useCanvasBridgeStore 状态同步、选区去重、mutationRevision 单调递增及依赖隔离
   const bridgeStoreSource = readFileSync(new URL('../../stores/useCanvasBridgeStore.ts', import.meta.url), 'utf8');

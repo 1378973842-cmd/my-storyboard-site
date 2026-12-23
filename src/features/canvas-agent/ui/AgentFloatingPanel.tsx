@@ -48,7 +48,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { isInfiniteCanvasEditorOpen, applyServerCanvasMutation, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
+import { isInfiniteCanvasEditorOpen, applyServerCanvasMutation, observeCanvasMutation, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
 import { CANVAS_GENERATOR_TYPES, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
 import { referenceClampLabels } from '../core/referencePrompt';
@@ -1012,10 +1012,10 @@ export function AgentFloatingPanel({
     setProposals(resolved);
   }, []);
   /** 记下这张卡发出时指向的节点与内容。卡上是临时 id 时，落板后要再记一次。 */
-  const rememberRunScope = useCallback((messageId: string, card: AskCard) => {
+  const rememberRunScope = useCallback((messageId: string, card: AskCard,
+    snapshot: Pick<ReturnType<typeof getCanvasSnapshot>, 'nodes' | 'connections'> = getCanvasSnapshot()) => {
     const nodeIds = [...(card.node_keys || [])].filter(Boolean);
     if (!nodeIds.length) return;
-    const snapshot = getCanvasSnapshot();
     runScopeRef.current.set(`${messageId}:${card.id}`, {
       nodeIds,
       digest: runScopeDigest(snapshot.nodes, nodeIds, snapshot.connections),
@@ -1925,6 +1925,7 @@ export function AgentFloatingPanel({
     [jobIdOfProposal, rememberRunScope, replaceProposals, updateProposal],
   );
   // 提案可能并行执行，且写回可能晚于 SSE 结束。
+  const pendingCanvasRef = useRef<{ assistantId: string; ready: Promise<void> } | null>(null);
   const applyingRef = useRef(0);
   const [applyingCount, setApplyingCount] = useState(0);
   const applyProposal = useCallback(async (...args: Parameters<typeof applyProposalImpl>) => {
@@ -2168,26 +2169,38 @@ export function AgentFloatingPanel({
             }
             : item
         )));
-        mappedAsks.forEach((card) => {
-          if (card.mode === 'approve_run_node') rememberRunScope(assistantId, card);
-        });
+        const remember = () => {
+          if (streamId !== undefined && activeStreamIdRef.current !== streamId) return;
+          for (const card of mappedAsks) {
+            if (card.mode === 'approve_run_node') rememberRunScope(assistantId, card);
+          }
+        };
+        const pending = pendingCanvasRef.current;
+        if (pending?.assistantId === assistantId) void pending.ready.then(remember);
+        else remember();
       } else if (event.type === 'canvas_mutated') {
-        // 追问中 Agent 直接修改了审批目标时，按本次落板内容刷新待确认范围。
-        // 原范围已被外部修改时仍保留批准前的过期校验。
+        // 聊天回执可能只有部分节点字段。等待画布 SSE 或补拉合并，期间沿用落板保护，禁止抢先过期或批准。
+        const canvasId = loadedCanvasIdRef.current;
+        const epoch = sessionEpochRef.current;
         const pending = pendingAskDock(messagesRef.current, askAnswersRef.current);
-        const touched = pending.approvals.filter((card) =>
-          card.node_keys?.some((id) => event.nodes.some((node) => node.id === id)));
-        const before = touched.length ? getCanvasSnapshot() : null;
-        const refresh = touched.filter((card) => before && runScopeMatches(
-          runScopeRef.current.get(`${pending.approvalId}:${card.id}`),
-          before.nodes, card.node_keys || [], before.connections,
-        ));
-        applyServerCanvasMutation({
-          nodes: event.nodes,
-          connections: event.connections,
-          updatedAt: event.updated_at,
+        const touched = pending.approvals.filter(card =>
+          card.node_keys?.some(id => event.nodes.some(node => node.id === id)));
+        setApplyingCount(++applyingRef.current);
+        const ready = observeCanvasMutation(canvasId, event.updated_at).then(receipt => {
+          if (!receipt?.before || epoch !== sessionEpochRef.current || canvasId !== loadedCanvasIdRef.current
+            || receipt.after.updated_at !== event.updated_at) return;
+          // 即使画布 SSE 先到，也用合并前的基准核对旧审批。不得捎带批准本地或其他来源的改动。
+          for (const card of touched) {
+            const ids = card.node_keys || [];
+            const scope = runScopeRef.current.get(`${pending.approvalId}:${card.id}`);
+            if (!runScopeMatches(scope, receipt.before.nodes, ids, receipt.before.connections)) continue;
+            rememberRunScope(pending.approvalId, card, receipt.after);
+          }
+        }).finally(() => {
+          if (pendingCanvasRef.current?.ready === ready) pendingCanvasRef.current = null;
+          setApplyingCount(--applyingRef.current);
         });
-        refresh.forEach((card) => rememberRunScope(pending.approvalId, card));
+        pendingCanvasRef.current = { assistantId, ready };
       } else if (event.type === 'artifacts_updated') {
         hasActiveWorkflowRef.current = true;
         void refreshArtifacts();

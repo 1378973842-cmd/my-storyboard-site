@@ -8,6 +8,9 @@ export type CanvasRealtimeEvent = {
   seq: number;
   canvasId: string;
   type: "canvas.ops";
+  /** 旧事件没有前置版本，客户端需补拉完整画布。 */
+  baseUpdatedAt?: number;
+  connectionsChanged?: boolean;
   updatedAt: number;
   nodes: Array<Record<string, unknown>>;
   connections: Array<Record<string, unknown>>;
