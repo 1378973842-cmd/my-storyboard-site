@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ASK_DEFAULT, type AskAnswer, type AskCard } from '../core/askCard';
+import { ASK_DEFAULT, RUN_EDIT_FIRST, type AskAnswer, type AskCard } from '../core/askCard';
 import type { ApprovalNodePreview } from '../core/canvasFacade';
 
 function ApprovalPreview({ node, onLocate }: { node: ApprovalNodePreview; onLocate: () => void }) {
@@ -7,7 +7,7 @@ function ApprovalPreview({ node, onLocate }: { node: ApprovalNodePreview; onLoca
   const params = [
     node.model, node.aspectRatio, node.resolution, node.duration,
     node.generateAudio === undefined ? '' : node.generateAudio ? '声音开' : '声音关',
-  ].filter(Boolean);
+  ].map(value => value?.trim()).filter(Boolean).join(' · ');
   return (
     <article className="canvas-agent-run-preview">
       <div className="canvas-agent-run-preview-head">
@@ -19,11 +19,7 @@ function ApprovalPreview({ node, onLocate }: { node: ApprovalNodePreview; onLoca
         )}
       </div>
       {node.prompt && <p className={expanded ? 'is-expanded' : ''}>{node.prompt}</p>}
-      {params.length > 0 && (
-        <div className="canvas-agent-run-params">
-          {params.map((label, i) => <span key={i}>{label}</span>)}
-        </div>
-      )}
+      {params && <div className="canvas-agent-run-params" title={params}>{params}</div>}
     </article>
   );
 }
@@ -58,9 +54,13 @@ export function AskCardView({
       ...(input.trim() ? { input: input.trim() } : {}),
     });
   };
+  const skip = () => {
+    if (locked) return;
+    onSubmit({ cardId: card.id, mode: card.mode, question: card.question, selected: [], skipped: true });
+  };
   return (
     <section className={`canvas-agent-ask is-${card.mode}`} aria-label={card.question}>
-      <h4>{card.question}</h4>
+      {card.mode !== 'approve_run_node' && <h4>{card.question}</h4>}
       {card.context ? <p className="canvas-agent-ask-context">{card.context}</p> : null}
       {card.mode === 'approve_run_node' && card.node_keys?.length ? (
         <div className="canvas-agent-run-previews">
@@ -94,6 +94,20 @@ export function AskCardView({
             ? '已跳过'
             : answer?.input || answer?.selected.join('、')}
         </p>
+      ) : card.mode === 'approve_run_node' ? (
+        <footer className="canvas-agent-run-footer">
+          <div className="canvas-agent-run-secondary">
+            <span>{card.node_keys?.length || 0} 个节点待运行</span>
+            <div>
+              <button type="button" onClick={() => send([RUN_EDIT_FIRST])}>{RUN_EDIT_FIRST}</button>
+              <button type="button" onClick={skip}>跳过</button>
+            </div>
+          </div>
+          <div className="canvas-agent-run-actions">
+            <button type="button" onClick={() => send(['拒绝'])}>拒绝</button>
+            <button type="button" className="is-approve" onClick={() => send(['批准'])}>批准</button>
+          </div>
+        </footer>
       ) : (
         <>
           <p className="canvas-agent-ask-state is-asking">询问中…</p>
@@ -152,14 +166,7 @@ export function AskCardView({
             <button type="button" onClick={() => picked.length && send(picked)}>提交</button>
           ) : null}
           <div className="canvas-agent-ask-nav">
-            <button
-              type="button"
-              className="canvas-agent-ask-skip"
-              onClick={() => {
-                if (locked) return;
-                onSubmit({ cardId: card.id, mode: card.mode, question: card.question, selected: [], skipped: true });
-              }}
-            >跳过</button>
+            <button type="button" className="canvas-agent-ask-skip" onClick={skip}>跳过</button>
           </div>
         </>
       )}

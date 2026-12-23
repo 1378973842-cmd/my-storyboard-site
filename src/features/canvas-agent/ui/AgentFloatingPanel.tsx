@@ -3823,7 +3823,30 @@ export function AgentFloatingPanel({
   const approvalCollapsed = collapsedApprovalId === approvalId;
   const previews = useMemo(() => {
     if (!visible || approvalCollapsed || !approvals.length) return undefined;
-    return approvalNodePreviews(approvals.flatMap(card => card.node_keys || []));
+    const ids = approvals.flatMap(card => card.node_keys || []);
+    const nodes = getCanvasSnapshot().nodes;
+    const previews = approvalNodePreviews(ids, nodes);
+    // 生图节点另有 ratio / size 等字段，只补充本次预览，不写回画布。
+    const ratios = new Map([
+      ['square', '1:1'], ['portrait', '2:3'], ['landscape', '3:2'], ['portrait43', '3:4'],
+      ['landscape43', '4:3'], ['story', '9:16'], ['wide', '16:9'], ['source', '原图比例'],
+    ]);
+    for (const node of nodes) {
+      const preview = previews.get(node.id);
+      if (!preview || node.type === 'video') continue;
+      const ratio = preview.aspectRatio.trim() || String(node.ratio || '').trim();
+      const size = node.resolution === 'custom' ? node.customSize || node.size : node.size;
+      const resolution = preview.resolution === 'custom' ? '' : preview.resolution.trim();
+      const dimensions = typeof size === 'string' || typeof size === 'number' ? String(size).trim() : '';
+      const specs = [resolution];
+      if (dimensions && dimensions.toLowerCase() !== resolution.toLowerCase()) specs.push(dimensions);
+      previews.set(node.id, {
+        ...preview,
+        aspectRatio: ratio === 'custom' ? String(node.customRatio || '') : ratios.get(ratio) || ratio,
+        resolution: specs.filter(Boolean).join(' · '),
+      });
+    }
+    return previews;
   }, [visible, approvalCollapsed, approvals, activeCanvasId, canvasMutationRevision, saveState, applyingCount]);
 
   // 运行审批期间允许继续追问，普通提问卡仍需先答完。
@@ -4647,6 +4670,7 @@ export function AgentFloatingPanel({
                 const jobWaiting = activeJob.status === 'waiting_approval';
                 if (jobWaiting && !pendingProposal) return null;
                 const waiting = jobWaiting && pendingProposal;
+                if (waiting && hasRunApproval) return null;
                 const interrupted = !waiting && !alive;
                 const runIds = Array.isArray(activeJob.result?.runNodeIds)
                   ? (activeJob.result?.runNodeIds as unknown[]).map(String).filter(Boolean)
