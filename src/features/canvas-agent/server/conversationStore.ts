@@ -33,6 +33,7 @@ export function initCanvasAgentConversationSchema(
       user_id TEXT NOT NULL,
       canvas_id TEXT NOT NULL,
       title TEXT NOT NULL,
+      title_source TEXT DEFAULT '',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       agent_playbook_id TEXT NOT NULL DEFAULT '',
@@ -59,6 +60,7 @@ export function initCanvasAgentConversationSchema(
     CREATE INDEX IF NOT EXISTS idx_canvas_agent_messages_conversation
       ON canvas_agent_messages(conversation_id, created_at ASC);
   `);
+  ensureConversationColumn(db, "title_source", "TEXT DEFAULT ''");
   ensureConversationColumn(db, "agent_playbook_id", "TEXT NOT NULL DEFAULT ''");
   ensureConversationColumn(db, "agent_stage", "INTEGER");
   ensureConversationColumn(db, "agent_cited_nodes", "TEXT NOT NULL DEFAULT ''");
@@ -578,10 +580,24 @@ export function renameCanvasAgentConversation(
 ): CanvasAgentConversation | null {
   db.prepare(
     `UPDATE canvas_agent_conversations
-     SET title = ?, updated_at = ?
+     SET title = ?, title_source = 'manual', updated_at = ?
      WHERE id = ? AND user_id = ?`
   ).run(normalizeTitle(title), Date.now(), conversationId, userId);
   return getOwnedCanvasAgentConversation(db, userId, conversationId);
+}
+
+export function setAutoCanvasAgentConversationTitle(
+  db: InstanceType<typeof Database>,
+  userId: string,
+  conversationId: string,
+  value: string,
+): boolean {
+  const title = normalizeTitle(value, "").replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, "").slice(0, 24);
+  if (!title) return false;
+  return db.prepare(
+    `UPDATE canvas_agent_conversations SET title = ?, title_source = 'auto'
+     WHERE id = ? AND user_id = ? AND COALESCE(title_source, '') != 'manual'`
+  ).run(title, conversationId, userId).changes > 0;
 }
 
 export function deleteCanvasAgentConversation(
@@ -847,7 +863,7 @@ export function resolveCanvasAgentConversation(
   return createCanvasAgentConversation(db, userId, canvasId, normalizeTitle(firstMessage).slice(0, 28));
 }
 
-function normalizeTitle(value: string): string {
+function normalizeTitle(value: string, fallback = "未命名对话"): string {
   const cleaned = String(value || "")
     // 标题里不要出现 {{节点}} 引用，读起来像乱码
     .replace(/\{\{[^{}]*\}\}/g, " ")
@@ -857,7 +873,7 @@ function normalizeTitle(value: string): string {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 80);
-  return cleaned || "未命名对话";
+  return cleaned || fallback;
 }
 
 function parseMetadata(value: string): Record<string, unknown> {

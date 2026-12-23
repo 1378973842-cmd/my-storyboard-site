@@ -135,7 +135,9 @@ import {
   recordConversationCitations,
   recordConversationEffected,
   recordConversationStage,
+  renameCanvasAgentConversation,
   resolveCanvasAgentConversation,
+  setAutoCanvasAgentConversationTitle,
   hasConversationAskHistory,
   setConversationCancelMarker,
   takeConversationCancelMarker,
@@ -12041,6 +12043,22 @@ function runBatchM52Regression(): void {
   const db = new Database(':memory:');
   try {
     initCanvasAgentConversationSchema(db);
+    {
+      const { id, title } = resolveCanvasAgentConversation(db, 'user', 'canvas', '', '{{img}} ' + '长'.repeat(32));
+      const read = () => db.prepare('SELECT title, title_source, updated_at FROM canvas_agent_conversations WHERE id = ?').get(id);
+      const auto = (value: string) => setAutoCanvasAgentConversationTitle(db, 'user', id, value);
+      db.prepare('UPDATE canvas_agent_conversations SET updated_at = 1 WHERE id = ?').run(id);
+      assert.equal(title, '长'.repeat(28));
+      assert.equal(auto('  “ ”\n。'), false);
+      assert.deepEqual(read(), { title, title_source: '', updated_at: 1 });
+      assert.equal(auto('： “森林\n冒险。”'), true);
+      assert.deepEqual(read(), { title: '森林 冒险', title_source: 'auto', updated_at: 1 });
+      assert.equal(auto('新'.repeat(30)), true);
+      assert.deepEqual(read(), { title: '新'.repeat(24), title_source: 'auto', updated_at: 1 });
+      const manual = renameCanvasAgentConversation(db, 'user', id, '手动标题');
+      assert.equal(auto('迟到的自动标题'), false);
+      assert.deepEqual(read(), { title: '手动标题', title_source: 'manual', updated_at: manual?.updated_at });
+    }
     const conv = resolveCanvasAgentConversation(
       db,
       'm52-user',

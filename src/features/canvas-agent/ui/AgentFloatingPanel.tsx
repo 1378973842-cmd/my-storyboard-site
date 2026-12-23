@@ -1069,6 +1069,10 @@ export function AgentFloatingPanel({
   const [renamingHistoryId, setRenamingHistoryId] = useState('');
   const [renamingHistoryDraft, setRenamingHistoryDraft] = useState('');
   const renamingHistoryCommitRef = useRef(false);
+  const titleSyncRef = useRef({ editing: false, saving: 0, revision: 0 });
+  useLayoutEffect(() => {
+    titleSyncRef.current.editing = renaming || renamingHistoryId === conversationId && !!conversationId;
+  }, [renaming, renamingHistoryId, conversationId]);
   const [notice, setNotice] = useState('');
   /** 打开面板时找回「这轮还没结束」的作业。 */
   const [activeJob, setActiveJob] = useState<AgentJobView | null>(null);
@@ -1606,8 +1610,14 @@ export function AgentFloatingPanel({
   }, [clearQueuedMessages]);
 
   const refreshConversations = useCallback(async (canvasId: string) => {
+    const sync = titleSyncRef.current;
+    const revision = sync.revision;
+    const epoch = sessionEpochRef.current;
     const items = await listAgentConversations(canvasId);
+    if (epoch !== sessionEpochRef.current || revision !== sync.revision) return items;
     setConversations(items);
+    const current = items.find(item => item.id === conversationIdRef.current);
+    if (current?.title && !sync.editing && !sync.saving) setTitle(current.title);
     return items;
   }, []);
 
@@ -1728,19 +1738,27 @@ export function AgentFloatingPanel({
     [clearConversationView, conversationId, refreshConversations, showConversation],
   );
 
-  const persistTitle = useCallback(async () => {
-    setRenaming(false);
-    if (!conversationId) return;
+  const saveConversationTitle = useCallback(async (id: string, draft: string) => {
+    const sync = titleSyncRef.current;
+    sync.saving++;
     try {
-      const conversation = await renameAgentConversation(conversationId, title);
-      setTitle(conversation.title);
+      const conversation = await renameAgentConversation(id, draft);
+      sync.revision++; // 丢弃手动保存前发出的旧列表回包。
+      if (conversationIdRef.current === id) setTitle(conversation.title);
       setConversations((items) =>
         items.map((item) => (item.id === conversation.id ? conversation : item)),
       );
     } catch (renameError) {
       setError(renameError instanceof Error ? renameError.message : String(renameError));
+    } finally {
+      sync.saving--;
     }
-  }, [conversationId, title]);
+  }, []);
+
+  const persistTitle = useCallback(async () => {
+    setRenaming(false);
+    if (conversationId) await saveConversationTitle(conversationId, title);
+  }, [conversationId, title, saveConversationTitle]);
 
   const startHistoryRename = useCallback((id: string, currentTitle: string) => {
     renamingHistoryCommitRef.current = false;
@@ -1766,19 +1784,11 @@ export function AgentFloatingPanel({
       return;
     }
     try {
-      const updated = await renameAgentConversation(id, draft);
-      setConversations((items) =>
-        items.map((item) => (item.id === updated.id ? updated : item)),
-      );
-      if (conversationIdRef.current === updated.id) {
-        setTitle(updated.title);
-      }
-    } catch (renameError) {
-      setError(renameError instanceof Error ? renameError.message : String(renameError));
+      await saveConversationTitle(id, draft);
     } finally {
       renamingHistoryCommitRef.current = false;
     }
-  }, [conversations, renamingHistoryDraft]);
+  }, [conversations, renamingHistoryDraft, saveConversationTitle]);
 
   const updateProposal = useCallback((id: string, patch: Partial<ActionProposal>) => {
     replaceProposals((items) => items.map((item) => (item.id === id ? { ...item, ...patch } : item)));
@@ -2335,7 +2345,7 @@ export function AgentFloatingPanel({
           .replace(/\{\{[^{}]*$/, ' ')
           .replace(/\s+/g, ' ')
           .trim();
-        if (cleanTitle) setTitle(cleanTitle.slice(0, 16));
+        if (cleanTitle) setTitle(cleanTitle.slice(0, 28));
       }
       setMessages((items) => (text && !regenerate ? [...items, userMessage, assistantMessage] : [...items, assistantMessage]));
       if (!isFromQueue) {
