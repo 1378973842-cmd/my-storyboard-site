@@ -9,6 +9,7 @@ export type CanvasTaskWritebackInput = {
   urls?: string[];
   svgUrl?: string;
   lastFrameUrl?: string;
+  upgradeResolution?: string;
   prompt?: string;
   model?: string;
   error?: string;
@@ -78,8 +79,9 @@ export function writeCanvasTaskResult(input: CanvasTaskWritebackInput, db?: Inst
   const newerAtSameTime = sameTime && db?.prepare(
     'SELECT 1 FROM canvas_tasks a JOIN canvas_tasks b ON a.rowid > b.rowid WHERE a.task_id = ? AND b.task_id = ?'
   ).get(taskId, lastId);
-  if ((taskId && taskId === lastId) || (startedAt > 0 && startedAt < lastAt)
-    || (sameTime && !newerAtSameTime) || (taskId && lastId && !startedAt)) {
+  const stale = (startedAt > 0 && startedAt < lastAt)
+    || (sameTime && !newerAtSameTime) || (taskId && lastId && !startedAt);
+  if ((taskId && taskId === lastId) || (stale && !input.upgradeResolution)) {
     return { mutated: false, updatedAt: 0 };
   }
 
@@ -111,7 +113,10 @@ export function writeCanvasTaskResult(input: CanvasTaskWritebackInput, db?: Inst
     }
     const history: unknown[] = [];
     const seenHistory = new Set<string>();
-    for (const item of Array.isArray(node.history) ? node.history : []) {
+    const existingHistory = Array.isArray(node.history) ? node.history : [];
+    const previous = input.upgradeResolution && !existingHistory.length && Array.isArray(node.previewRoundUrls)
+      ? node.previewRoundUrls.map(url => ({ url: outputUrl(url) })) : existingHistory;
+    for (const item of previous) {
       const url = outputUrl(item);
       if (url && seenHistory.has(url)) continue;
       if (url) seenHistory.add(url);
@@ -122,6 +127,7 @@ export function writeCanvasTaskResult(input: CanvasTaskWritebackInput, db?: Inst
       seenHistory.add(url);
       history.push({
         url,
+        ...(input.upgradeResolution ? { resolution: input.upgradeResolution } : {}),
         ...(input.lastFrameUrl ? { lastFrameUrl: input.lastFrameUrl } : {}),
         prompt: String(input.prompt || node.prompt || '').trim(),
         model: String(input.model || node.model || '').trim(),
@@ -140,7 +146,8 @@ export function writeCanvasTaskResult(input: CanvasTaskWritebackInput, db?: Inst
         : Date.now(),
     );
     const svgUrl = String(input.svgUrl || '').trim();
-    patch = {
+    // A slower upgrade still owns a paid history entry, never a newer run's primary slot.
+    patch = stale ? { history, generatedOutputs: generated } : {
       url: firstUrl,
       mediaUrl: firstUrl,
       ...(input.kind === 'image' ? { imageUrl: firstUrl } : { videoUrl: firstUrl, lastFrameUrl: input.lastFrameUrl || '' }),

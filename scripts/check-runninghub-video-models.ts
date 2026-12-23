@@ -13,6 +13,9 @@ import { initCanvasMediaUsageSchema } from '../src/features/canvas-agent/server/
 import { readCanvasTask, saveCanvasTask, saveCanvasTaskUpstreamId } from '../src/services/canvasTaskLedger';
 import { persistVideoOutputs } from '../src/services/runningHubVideoResults';
 
+import { initVideoSources } from '../src/services/videoArtifactSources';
+import { initInfiniteCanvasStore, createCanvas, patchCanvas, getCanvas } from '../src/services/infiniteCanvasStore';
+
 const root = mkdtempSync(path.join(tmpdir(), 'dg-rh-video-'));
 const db = new Database(':memory:');
 initCanvasMediaUsageSchema(db);
@@ -22,8 +25,11 @@ const host = 'https://mock.invalid';
 const mp4 = host + '/video.mp4';
 const png = host + '/frame.png';
 const results = [{ url: png, fileType: 'png' }, { url: mp4, fileType: 'mp4' }];
+let asUser = 'tester';
+let pauseUpgrade: Promise<void> | undefined;
+let failUpgrade = false;
 const app = express();
-app.use(express.json(), (req, _res, next) => { Object.assign(req, { authUser: { id: 'tester' } }); next(); });
+app.use(express.json(), (req, _res, next) => { Object.assign(req, { authUser: { id: asUser } }); next(); });
 const recover = registerCanvasVideoRoutes(app, { projectRoot: root, db });
 const server = app.listen(0, '127.0.0.1');
 await once(server, 'listening');
@@ -48,6 +54,10 @@ globalThis.fetch = async (url, init) => {
     return Response.json(success);
   }
   calls.push({ path: dest.slice(host.length), body });
+  if (dest.endsWith('/draft-to-video')) {
+    if (pauseUpgrade) await pauseUpgrade;
+    if (failUpgrade) return Response.json({message:'expired external-1'}, {status:410});
+  }
   return Response.json(immediate ? success : { taskId: 'external-1', status: 'RUNNING' });
 };
 
@@ -61,7 +71,7 @@ async function post(model: string, options: Record<string, unknown>, status = 20
   return out;
 }
 function verify(result: any) {
-  assert.equal(result.upstreamTaskId, 'external-1');
+  assert(result.artifactId && !JSON.stringify(result).includes('external-1'));
   assert.equal(result.url, result.videos[0].url);
   assert.equal(readFileSync(path.join(root, 'public', result.url), 'utf8'), 'movie');
   assert.equal(readFileSync(path.join(root, 'public', result.lastFrameUrl), 'utf8'), 'frame');
@@ -235,6 +245,136 @@ try {
   verify(readCanvasTask(db, 'resume', 'tester')?.result);
   await assert.rejects(persistVideoOutputs({ results: [{ url: png, fileType: 'mp4' }] }, png, root), /不一致/);
   await assert.rejects(persistVideoOutputs({}, png, root), /未返回可识别的视频/);
+  // Exercise real SQLite ownership, task reservation, server writeback and recovery.
+  initInfiniteCanvasStore(root);
+  const owner = { userId: 'tester' };
+  const board = createCanvas({ title: 'preview test' }, owner);
+  const target = { canvas_id: board.id, node_id: 'video1' };
+  const history = () => (getCanvas(board.id, false, owner).nodes[0] as any).history;
+  const sample = await post(seed.id, { resolution:'480p', draft:true, duration:10 });
+  const other = await post(wan.id, { resolution:'480p' });
+  verify(sample);
+  assert(sample.canUpgrade && !other.canUpgrade);
+  patchCanvas(board.id, [{ op:'upsert_node', node:{ id:target.node_id, type:'video',
+    history:[{url:sample.url}], previewRoundUrls:[sample.url], prompt:'edited after draft' } }], owner);
+  async function finish(id: string, expected = 'succeeded') {
+    for (let i = 0; i < 160; i++) {
+      const state = await (await original(base + '/api/canvas-video-tasks/' + id)).json();
+      assert(!JSON.stringify(state).includes('external-'));
+      if (['succeeded','failed'].includes(state.status)) {
+        assert.equal(state.status, expected, state.error);
+        return state;
+      }
+      await new Promise(r => setTimeout(r, 20));
+    }
+    throw Error('task timeout');
+  }
+  const kTask = await post(kling.id, { ...target, resolution:'480p' }, 200, true);
+  const kSample = (await finish(kTask.task_id)).result;
+  verify(kSample);
+  assert.deepEqual(kSample.upgradeTargets, ['1080p']);
+  const lookup = async () => {
+    const resp = await original(base + '/api/canvas-video-previews', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({urls:[sample.url,kSample.url,other.url]}),
+    });
+    const info = await resp.json();
+    assert(!JSON.stringify(info).includes('external-'));
+    return info.previews;
+  };
+  const upgrade = (source: any, resolution: string, status = 200) => post('ignored', {
+    ...target, operation:'upgrade', artifactId:source.artifactId, resolution, taskId:'forged',
+    prompt:'changed', duration:30, watermark:false, returnLastFrame:true, outputFormat:'mov',
+  }, status, true);
+  const start = calls.length;
+  asUser = 'other-user';
+  assert.deepEqual(await lookup(), []);
+  await upgrade(sample, 'native4k', 404);
+  asUser = 'tester';
+  await upgrade(other, 'native1080p', 400);
+  await upgrade(kSample, 'native4k', 400);
+  await post(seed.id, {operation:'upgrade', artifactId:sample.artifactId}, 400);
+  for (const [src, days] of [[sample,7],[kSample,14]] as const) {
+    const row = db.prepare('SELECT * FROM video_artifact_sources WHERE artifact_id=?').get(src.artifactId) as any;
+    assert.equal(row.expires_at - row.created_at, days * 86400000);
+    const age = db.prepare('UPDATE video_artifact_sources SET created_at=?, expires_at=? WHERE artifact_id=?');
+    age.run(Date.now() - (days+1)*86400000, Date.now()-1000, src.artifactId);
+    await upgrade(src, src.upgradeTargets[0], 410);
+    assert.equal((await lookup()).length, 1);
+    age.run(row.created_at, row.expires_at, src.artifactId);
+  }
+  assert.equal(calls.length, start);
+  db.prepare('DELETE FROM video_artifact_sources WHERE artifact_id=?').run(kSample.artifactId);
+  initVideoSources(db);
+  const restored = (await lookup()).find((p:any) => p.url === kSample.url);
+  assert.deepEqual(restored.upgradeTargets, ['1080p']);
+  kSample.artifactId = restored.artifactId;
+  db.prepare('DELETE FROM canvas_task_runs WHERE task_id=?').run(kTask.task_id);
+  db.prepare('DELETE FROM canvas_tasks WHERE task_id=?').run(kTask.task_id);
+  assert.equal((await lookup()).length, 2);
+  console.log('PASS ownership, non-draft, expiry, target whitelist and source retention after task deletion');
+
+  charged = true;
+  let release!: () => void;
+  pauseUpgrade = new Promise<void>(resolve => { release = resolve; });
+  const pending = await upgrade(sample, 'native1080p');
+  await upgrade(sample, 'native1080p', 409);
+  assert.equal(calls.length, start+1);
+  assert((await lookup()).some((p:any) => p.pending[0]?.taskId === pending.task_id));
+  release();
+  pauseUpgrade = undefined;
+  const hd = (await finish(pending.task_id)).result;
+  assert(!hd.canUpgrade);
+  assert(db.prepare('SELECT 1 FROM canvas_media_usage WHERE task_id=? AND cost_usd>0').get(pending.task_id));
+  immediate = true;
+  charged = false;
+  const uhdTask = await upgrade(sample, 'native4k');
+  const uhd = (await finish(uhdTask.task_id)).result;
+  assert(db.prepare('SELECT 1 FROM canvas_media_usage WHERE task_id=? AND unpriced=1').get(uhdTask.task_id));
+  const kFinal = (await finish((await upgrade(kSample,'1080p')).task_id)).result;
+  assert.deepEqual(calls.slice(start), [
+    ...['native1080p','native4k'].map(resolution => ({
+      path:'/openapi/v2/bytedance/seedance-2.5-global-token/draft-to-video',
+      body:{draftTaskId:'external-1', resolution, outputFormat:'mov', watermark:false, returnLastFrame:true},
+    })),
+    {path:'/openapi/v2/kling-v4.5-preview/draft-to-video',body:{taskId:'external-1', watermark:false}},
+  ]);
+  assert.deepEqual(history().map((item:any) => item.url), [sample,kSample,hd,uhd,kFinal].map(r=>r.url));
+  assert.equal(history().at(-1).lastFrameUrl, kFinal.lastFrameUrl);
+  assert.equal(history().at(-1).prompt, 'test');
+  console.log('PASS native1080p/native4k/Kling 1080p, duplicate rejection, preview retention, history and billing');
+  failUpgrade = true;
+  const failed = await finish((await upgrade(sample,'native4k')).task_id, 'failed');
+  assert.match(failed.error,/过期/);
+  assert.equal(calls.length, start+4);
+  assert.equal(history().length, 5);
+  assert(calls.at(-1)!.path.endsWith('/draft-to-video'));
+  failUpgrade = false;
+  const restartCount = calls.length;
+  for (const [id, operation, resolution] of [['resume-draft','generate','480p'],['resume-upgrade','upgrade','native4k']]) {
+    saveCanvasTask(db, { id, userId:'tester', nodeId:target.node_id, canvasId:board.id, taskType:'canvas-video',
+      payload:{...target,operation,model:seed.id,prompt:'original',resolution},status:'running',
+      error:'',result:null,createdAt:Date.now(),updatedAt:Date.now() });
+    saveCanvasTaskUpstreamId(db,id,'external-1','/openapi/v2/query');
+    await recover();
+    const recovered = (await finish(id)).result;
+    verify(recovered);
+    assert.equal(recovered.canUpgrade, operation === 'generate');
+    assert.equal(history().at(-1).url,recovered.url);
+  }
+  assert.equal(restartCount,calls.length);
+  const previous = history().at(-1).url;
+  saveCanvasTask(db, { id:'late', userId:'tester', nodeId:target.node_id, canvasId:board.id, taskType:'canvas-video',
+    payload:{...target,operation:'upgrade',model:seed.id,resolution:'native4k'},status:'running',
+    error:'',result:null,createdAt:now - 20000,updatedAt:now });
+  saveCanvasTaskUpstreamId(db,'late','external-1','/openapi/v2/query');
+  await recover();
+  const late = (await finish('late')).result;
+  assert.equal(history().at(-1).url,late.url);
+  assert.equal((getCanvas(board.id, false, owner).nodes[0] as any).videoUrl,previous);
+  assert.equal(restartCount,calls.length);
+  console.log('PASS legacy backfill and late upgrade retained without replacing newer primary');
+  console.log('PASS failure without regeneration, recovery via query only for both draft and upgrade');
   process.env.UPSTREAM_VIDEO_PROXY_MAX_BYTES = '2';
   await assert.rejects(persistVideoOutputs({}, mp4, root), /大小限制/);
   console.log('PASS reversed PNG/MP4, stream limit, synchronous, polling and recovery without resubmission');

@@ -36,3 +36,17 @@ export async function runVideoAdapter(model: VideoCapability, p: CanvasVideoPayl
   const { path, body } = adapter(job);
   return submitAndPollRunningHub(env, path, body, 'canvas-video/' + model.id, hooks);
 }
+
+export function upgradeVideo(p: CanvasVideoPayload, sourceId: string,
+  hooks: Parameters<typeof submitAndPollRunningHub>[4]) {
+  const seed = p.model === 'seedance-2.5-global';
+  if (!seed && p.model !== 'kling-4.5-preview') throw new Error('不支持样片升级');
+  const path = seed
+    ? process.env.RUNNINGHUB_SEEDANCE_25_DRAFT_UPGRADE_PATH || '/openapi/v2/bytedance/seedance-2.5-global-token/draft-to-video'
+    : process.env.RUNNINGHUB_KLING_45_DRAFT_UPGRADE_PATH || '/openapi/v2/kling-v4.5-preview/draft-to-video';
+  const body = seed
+    ? { draftTaskId: sourceId, resolution: p.resolution, outputFormat: p.outputFormat,
+        watermark: p.watermark, returnLastFrame: p.returnLastFrame }
+    : { taskId: sourceId, watermark: p.watermark };
+  return submitAndPollRunningHub(getRunningHubEnv(), path, body, 'canvas-video/upgrade', hooks);
+}

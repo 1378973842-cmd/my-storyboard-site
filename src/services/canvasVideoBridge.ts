@@ -1,7 +1,8 @@
 import type { Express, Request, RequestHandler, Response } from "express";
 import type Database from "better-sqlite3";
 import { videoCapability, videoIssue, type VideoOptions } from "../lib/videoModelCapabilities.js";
-import { runVideoAdapter } from "./runningHubVideoAdapter.js";
+import { initVideoSources, lookupVideoPreviews, prepareVideoUpgrade, recordVideoSource } from "./videoArtifactSources.js";
+import { runVideoAdapter, upgradeVideo } from "./runningHubVideoAdapter.js";
 import { persistVideoOutputs } from "./runningHubVideoResults.js";
 import { v4 as uuidv4 } from "uuid";
 import { extractUpstreamCost, isIntegratedMediaModel } from "../features/canvas-agent/core/mediaPricing.js";
@@ -26,6 +27,8 @@ import {
 } from "./canvasContentFidelity.js";
 
 export type CanvasVideoPayload = VideoOptions & {
+  operation?: 'generate' | 'upgrade';
+  artifactId?: string;
   prompt?: string;
   provider_id?: string;
   model?: string;
@@ -65,8 +68,11 @@ type CanvasVideoResult = {
   videos: Array<{ url: string; kind: "video" }>;
   url: string;
   model: string;
-  upstream_url?: string;
-  upstreamTaskId?: string;
+  artifactId?: string;
+  resolution?: string;
+  expiresAt?: number;
+  canUpgrade?: boolean;
+  upgradeTargets?: string[];
   lastFrameUrl?: string;
 };
 
@@ -117,7 +123,9 @@ function videoErrorText(error: unknown): string {
     if (detail && !parts.includes(detail)) parts.push(detail);
     cause = cause.cause;
   }
-  return parts.join(" | ");
+  const text = parts.join(" | ");
+  return /task_?id["']?\s*[:=]/i.test(text)
+    ? '上游视频任务异常，请核验任务状态后再尝试' : text;
 }
 
 function collectUrls(list: CanvasVideoPayload["images"]): string[] {
@@ -133,6 +141,8 @@ function collectUrls(list: CanvasVideoPayload["images"]): string[] {
 }
 
 function validateVideoPayload(payload: CanvasVideoPayload): { prompt: string; model: string } {
+  if (payload.operation !== undefined && payload.operation !== 'generate')
+    throw Object.assign(new Error('升级仅支持异步视频任务接口'), { status: 400 });
   const prompt = String(payload.prompt || "").trim();
   const model = String(payload.model || "").trim();
   if (!prompt) throw Object.assign(new Error("缺少 prompt"), { status: 400 });
@@ -177,9 +187,12 @@ async function executeCanvasVideoJob(
   userId: string,
   payload: CanvasVideoPayload,
   deps: CanvasVideoBridgeDeps,
-  hooks?: { onUpstreamTaskId?: (taskId: string) => void }
+  hooks?: { onUpstreamTaskId?: (taskId: string) => void; sourceId?: string; taskId: string; createdAt: number }
 ): Promise<CanvasVideoResult> {
-  const { prompt, model } = validateVideoPayload(payload);
+  const createdAt = hooks?.createdAt ?? Date.now();
+  const { prompt, model } = payload.operation === 'upgrade'
+    ? { prompt: payload.prompt || '', model: payload.model! }
+    : validateVideoPayload(payload);
   const images = collectUrls(payload.images);
   const videos = Array.isArray(payload.videos)
     ? payload.videos.map((v) => String(v || "").trim()).filter(Boolean)
@@ -201,18 +214,21 @@ async function executeCanvasVideoJob(
     prompt, images, videos, audios, resolution: payload.resolution, duration: payload.duration,
     ratio: payload.aspect_ratio, projectRoot: deps.projectRoot, ...callbacks,
   };
-  const upstreamUrl = isSparkVideo20Model(model)
+  if (payload.operation === 'upgrade' && !hooks?.sourceId) throw new Error('缺少样片来源');
+  const upstreamUrl = payload.operation === 'upgrade'
+    ? await upgradeVideo(payload, hooks!.sourceId!, callbacks)
+    : isSparkVideo20Model(model)
     ? await runSparkVideo20Job({ ...legacy, generateAudio: payload.generate_audio,
         realPersonMode: payload.real_person_mode, watermark: payload.watermark, seed: payload.seed })
     : capability.family === 'hailuo'
       ? await runHailuoH3VideoJob(legacy)
       : await runVideoAdapter(capability, payload, deps.projectRoot, callbacks);
-  return persistVideoResult(userId, payload, deps, upstreamUrl, response, upstreamTaskId);
+  return persistVideoResult(userId, payload, deps, upstreamUrl, response, upstreamTaskId, hooks?.taskId || uuidv4(), createdAt);
 }
 
 async function persistVideoResult(
   userId: string, payload: CanvasVideoPayload, deps: CanvasVideoBridgeDeps,
-  upstreamUrl: string, response: unknown, upstreamTaskId?: string,
+  upstreamUrl: string, response: unknown, upstreamTaskId: string | undefined, taskId: string, createdAt: number,
 ): Promise<CanvasVideoResult> {
   const resolvedModel = videoCapability(payload.model)!.id;
   const upstreamCostUsd = extractUpstreamCost(response) ?? undefined;
@@ -229,14 +245,17 @@ async function persistVideoResult(
         durationSec: duration,
         count: 1,
         referenceImages: collectUrls(payload.images).length,
-        upstreamCostUsd,
+        upstreamCostUsd, taskId,
       });
     }
   } catch (error) {
     console.warn('[billing] media video record failed:', error instanceof Error ? error.message : String(error));
   }
   // A successful paid job stays billable even when a later transfer fails.
-  const { video: localUrl, lastFrameUrl, upstream } = await persistVideoOutputs(response, upstreamUrl, deps.projectRoot);
+  const { video: localUrl, lastFrameUrl } = await persistVideoOutputs(response, upstreamUrl, deps.projectRoot);
+  const artifact = deps.db && userId
+    ? recordVideoSource(deps.db, userId, localUrl, payload, upstreamTaskId || '', taskId, createdAt)
+    : undefined;
   if (lastFrameUrl) deps.onFramePersisted?.(lastFrameUrl, userId);
   deps.onPersisted?.(localUrl, userId, {
     prompt: String(payload.prompt || "").trim(),
@@ -250,7 +269,7 @@ async function persistVideoResult(
     videos: [{ url: localUrl, kind: "video" }],
     url: localUrl,
     model: resolvedModel,
-    upstream_url: upstream, lastFrameUrl, upstreamTaskId,
+    lastFrameUrl, ...artifact,
   };
 }
 
@@ -278,16 +297,24 @@ async function runCanvasVideoTask(
       prompt: String(payload.prompt || ""),
       model: result.model,
       lastFrameUrl: result.lastFrameUrl,
+      upgradeResolution: payload.operation === 'upgrade' ? payload.resolution : undefined,
       taskId: task.id,
       taskStartedAt: task.created_at,
     }, deps.db);
+    if (payload.operation === 'upgrade' && !writeback.mutated)
+      task.error = '正片已转存，但原节点无法写入。请在生成历史查看，勿重复付费。';
     task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistVideoTask(task, deps);
   } catch (e) {
     task.status = "failed";
-    task.error = videoErrorText(e);
+    task.error = payload.operation === 'upgrade'
+      ? (/expired|invalid|过期|失效|不存在/i.test(videoErrorText(e))
+        ? '样片任务已失效或过期，无法升级，未重新生成'
+        : '正片升级失败，请核查上游任务状态及费用，未重新生成')
+      : videoErrorText(e);
     task.updated_at = Date.now();
-    const writeback = writeCanvasTaskResult({
+    // An upgrade failure must not mark an already successful preview as failed.
+    const writeback = payload.operation === 'upgrade' ? { updatedAt: 0 } : writeCanvasTaskResult({
       canvasId: task.canvasId,
       nodeId: task.nodeId,
       userId: task.userId,
@@ -305,6 +332,7 @@ async function runCanvasVideoTask(
 export async function recoverInterruptedCanvasTasks(deps: CanvasVideoBridgeDeps): Promise<void> {
   const { db } = deps;
   if (!db) return;
+  initVideoSources(db);
   const rows = db.prepare(`SELECT task_id, user_id, upstream_query_path FROM canvas_tasks
     WHERE task_type = 'canvas-video' AND status IN ('queued', 'running') ORDER BY rowid`
   ).all() as Array<{ task_id: string; user_id: string; upstream_query_path: string }>;
@@ -326,7 +354,7 @@ export async function recoverInterruptedCanvasTasks(deps: CanvasVideoBridgeDeps)
         if (row.upstream_query_path) env.queryPath = row.upstream_query_path;
         let response: unknown;
         const url = await pollRunningHubTask(env, upstreamId, "canvas-video/recover", raw => { response = raw; });
-        return persistVideoResult(task.userId, task.payload, deps, url, response, upstreamId);
+        return persistVideoResult(task.userId, task.payload, deps, url, response, upstreamId, task.id, task.created_at);
       });
     } catch {
       console.error("[canvas-video] recovery failed", row.task_id);
@@ -358,15 +386,31 @@ async function handleCanvasVideoSync(
 
 export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeDeps) {
   const gate = deps.requireGate;
-  if (deps.db) initCanvasTaskLedger(deps.db);
+  if (deps.db) {
+    initCanvasTaskLedger(deps.db);
+    initVideoSources(deps.db);
+  }
 
-  app.post("/api/canvas-video-tasks", ...(gate ? [gate] : []), (req, res) => {
+  app.post("/api/canvas-video-previews", ...(gate ? [gate] : []), (req, res) => {
+    const user = req.authUser?.id;
+    const urls = req.body?.urls;
+    if (!user || !deps.db) return res.json({ previews: [] });
+    if (!Array.isArray(urls) || urls.length > 200 || urls.some(u => typeof u !== 'string'))
+      return res.status(400).json({ error: '无效的样片列表' });
+    return res.json({ previews: lookupVideoPreviews(deps.db, user, urls) });
+  });
+
+  app.post("/api/canvas-video-tasks", ...(gate ? [gate] : []), async (req, res) => {
     try {
-      const payload = (req.body || {}) as CanvasVideoPayload;
-      validateVideoPayload(payload);
+      const input = (req.body || {}) as CanvasVideoPayload;
+      const upgrade = input.operation === 'upgrade'
+        ? await prepareVideoUpgrade(deps.db, deps.projectRoot, req.authUser?.id || '', input)
+        : null;
+      const payload = upgrade?.payload ?? input;
+      if (!upgrade) validateVideoPayload(payload);
       const taskId = `canvas_vid_${uuidv4().replace(/-/g, "")}`;
       const now = Date.now();
-      tasks.set(taskId, {
+      const task: CanvasVideoTask = {
         id: taskId,
         userId: req.authUser?.id || "",
         canvasId: String(payload.canvas_id || ""),
@@ -377,10 +421,17 @@ export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeD
         updated_at: now,
         result: null,
         error: "",
-      });
-      const task = tasks.get(taskId)!;
-      persistVideoTask(task, deps);
+      };
+      try {
+        persistVideoTask(task, deps);
+      } catch (err) {
+        if (upgrade && (err as {code?: string}).code === 'SQLITE_CONSTRAINT_UNIQUE')
+          return res.status(409).json({ error: '该样片的同规格正片正在升级，请勿重复提交' });
+        throw new Error('无法保存视频任务，未发起付费提交');
+      }
+      tasks.set(taskId, task);
       void runCanvasVideoTask(task, deps, () => executeCanvasVideoJob(task.userId, payload, deps, {
+        taskId, createdAt: now, sourceId: upgrade?.upstreamId,
         onUpstreamTaskId(upstreamId) {
           task.upstreamTaskId = upstreamId;
           task.updated_at = Date.now();
@@ -409,12 +460,15 @@ export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeD
         status: "failed",
       });
     }
+    // Whitelist public fields even for legacy task results stored before upgrade support.
+    const r = task.status === 'succeeded' ? task.result : null;
     return res.json({
       id: task.id,
       status: task.status,
-      result: task.status === "succeeded" ? task.result : null,
+      result: r ? { model: r.model, url: r.url, videos: r.videos, lastFrameUrl: r.lastFrameUrl,
+        artifactId: r.artifactId, resolution: r.resolution, expiresAt: r.expiresAt,
+        canUpgrade: Boolean(r.canUpgrade && Number(r.expiresAt) > Date.now()), upgradeTargets: r.upgradeTargets } : null,
       error: task.error || undefined,
-      upstream_task_id: task.upstreamTaskId || undefined,
       canvasUpdatedAt: "canvasUpdatedAt" in task ? task.canvasUpdatedAt : undefined,
       updated_at: "updated_at" in task ? task.updated_at : task.updatedAt,
     });

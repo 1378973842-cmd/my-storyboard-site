@@ -25989,6 +25989,93 @@ function showGenHistoryPendingDetail(node, pending){
         };
     }
 }
+// Upgrades are server-authored history entries. Never echo them through a second local PUT.
+const upgradingVideos = new Set();
+async function watchVideoUpgrade(node, source, resolution, taskId){
+    const key = source.artifactId + ':' + resolution;
+    if(upgradingVideos.has(key)) return;
+    const owner = canvas?.id;
+    const active = () => owner === canvas?.id && nodes.includes(node);
+    upgradingVideos.add(key);
+    try {
+        if(!taskId){
+            const task = await createCanvasVideoTask({
+                operation:'upgrade', artifactId:source.artifactId, resolution, canvas_id:owner, node_id:node.id,
+            });
+            taskId = task.task_id;
+        }
+        while(taskId && active()){
+            const res = await apiFetch('/api/canvas-video-tasks/' + encodeURIComponent(taskId));
+            if(!res.ok) throw new Error('无法查询升级进度，请稍后查看历史，勿重复提交');
+            const data = await res.json();
+            if(!active()) return;
+            if(data.status === 'failed') throw new Error(data.error || '正片升级失败');
+            if(data.status === 'succeeded'){
+                if(data.error) softAlert(data.error);
+                // Wait for the authoritative merge, including a full pull after a server restart.
+                const merged = observeCanvasMutation(owner, data.canvasUpdatedAt);
+                if(data.canvasUpdatedAt > lastAcknowledgedSnapshot?.updated_at) void syncRemoteCanvasNow();
+                await merged;
+                return;
+            }
+            await sleep(2200);
+        }
+    } catch(error){
+        if(active()) softAlert(error.message || '无法确认升级状态，请稍后查看历史');
+    } finally {
+        upgradingVideos.delete(key);
+        if(active() && genHistoryPanelNodeId === node.id) refreshOpenGenHistoryPanel();
+    }
+}
+
+async function bindVideoUpgrades(grid, node){
+    const cards = [...grid.querySelectorAll('[data-history-url]')];
+    for(let i = 0; i < cards.length; i += 200){
+        const group = cards.slice(i, i + 200);
+        const res = await apiFetch('/api/canvas-video-previews', {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({urls:group.map(card => card.dataset.historyUrl)}),
+        });
+        if(!res.ok) return;
+        const { previews } = await res.json();
+        if(!group[0]?.isConnected || !nodes.includes(node)) return;
+        const sources = new Map(previews.map(p => [p.url, p]));
+        for(const card of group){
+            const source = sources.get(card.dataset.historyUrl);
+            if(!source?.canUpgrade || source.resolution !== '480p' || source.expiresAt <= Date.now()) continue;
+            const row = document.createElement('div');
+            row.className = 'video-upgrade-actions';
+            row.dataset.action = 'upgrade';
+            for(const resolution of source.upgradeTargets){
+                const key = source.artifactId + ':' + resolution;
+                const pending = source.pending.find(p => p.resolution === resolution);
+                const label = resolution === 'native4k' ? '4K' : '1080p';
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.disabled = !!pending || upgradingVideos.has(key);
+                button.textContent = button.disabled ? label + ' 升级中' : '转 ' + label;
+                button.onclick = event => {
+                    event.stopPropagation();
+                    if(button.disabled || upgradingVideos.has(key)) return;
+                    if(Date.now() >= source.expiresAt){ row.remove(); return; }
+                    if(!window.confirm('将基于原 480p 样片任务升级为 ' + label + ' 正片，不会改变构图与动作。本次升级将产生费用，确认继续？')) return;
+                    button.disabled = true;
+                    button.textContent = label + ' 升级中';
+                    void watchVideoUpgrade(node, source, resolution);
+                };
+                row.append(button);
+                if(pending && pending.canvasId === canvas?.id && pending.nodeId === node.id)
+                    void watchVideoUpgrade(node, source, resolution, pending.taskId);
+            }
+            const hint = document.createElement('small');
+            hint.textContent = '剩余约 ' + Math.ceil((source.expiresAt - Date.now()) / 86400000) + ' 天可升';
+            hint.title = new Date(source.expiresAt).toLocaleString();
+            row.append(hint);
+            card.append(row);
+        }
+    }
+}
+
 function renderGenHistoryPanelContent(node){
     if(!genHistoryPanelEl || !node) return;
     const grid = genHistoryPanelEl.querySelector('.gen-history-grid');
@@ -26040,6 +26127,9 @@ function renderGenHistoryPanelContent(node){
         grid.innerHTML = `${pendingHtml}${doneHtml}`;
     }
     bindGenHistoryMediaActions(grid, node);
+    if(node.type === 'video') void bindVideoUpgrades(grid, node).catch(() => {
+        console.warn('[canvas-video] 暂时无法核验样片升级资格');
+    });
     grid.querySelectorAll('.gen-history-card.is-pending[data-pending-id]').forEach(card => {
         card.onclick = e => {
             if(e.target.closest('[data-action]')) return;

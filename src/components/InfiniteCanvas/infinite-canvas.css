@@ -4749,6 +4749,16 @@ html.canvas-text-expand-open { overflow:hidden; }
   user-select:none;
   transition:outline-color .2s ease, background .2s ease;
 }
+.video-upgrade-actions {
+  display:flex; flex-wrap:wrap; gap:5px; align-items:center; cursor:default;
+}
+.video-upgrade-actions button {
+  font-size:11px; line-height:1.5; color:inherit; background:rgba(144,115,240,.18);
+  border:1px solid rgba(164,137,248,.32); border-radius:7px; padding:3px 7px; cursor:pointer;
+}
+.video-upgrade-actions button:hover:not(:disabled) { background:rgba(144,115,240,.35); }
+.video-upgrade-actions button:disabled { opacity:.55; cursor:wait; }
+.video-upgrade-actions small { font-size:10px; opacity:.72; }
 .gen-history-card:focus-visible {
   outline:0.5px solid rgba(255,255,255,.45);
 }
