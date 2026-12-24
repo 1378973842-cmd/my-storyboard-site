@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync, copyFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { checkStoryboardAgainstDraft } from '../core/planCheck.js';
+import type { TaskProgress, TaskProgressStep } from '../types.js';
 
 /**
  * 制作任务账本：文件是权威源，数据库只做渲染缓存。
@@ -240,6 +241,28 @@ function atomicWrite(filePath: string, content: string): void {
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmp, content, 'utf8');
   renameSync(tmp, filePath);
+}
+
+/** 只投影完成标记。current 在全部完成和等待交付时都可能是 compose。 */
+export function projectTaskProgress(state: TaskState, { running }: { running: boolean }): TaskProgress {
+  const done = new Set(state.todos.filter(todo => todo.done === true).map(todo => todo.step));
+  const steps: TaskProgressStep[] = [
+    { id: 'planning', label: '方案规划', action: '定稿、确定参考素材并核对分镜',
+      done: done.has('draft') && done.has('anchors') && done.has('storyboard') && done.has('review') },
+    { id: 'generation', label: '素材生成', action: '生成角色、场景参考图和分镜视频',
+      done: done.has('anchor_runs') && done.has('storyboard_runs') },
+    { id: 'delivery', label: '成片交付', action: '合成并交付最终成片', done: done.has('compose') },
+  ];
+  return {
+    taskId: state.id, title: progressText(state.title) || '制作任务', updatedAt: state.updatedAt,
+    status: steps.every(step => step.done) ? 'completed' : running ? 'running' : 'pending', steps,
+  };
+}
+
+export function progressText(value: string): string {
+  const text = String(value || '').replace(/\{\{[^}]*\}\}/g, '参考素材').replace(/[*#~]/g, '').trim();
+  if (/[\\/{}`]|\w+_\w+|\b(?:token|api.key|nodeId|prompt|model|params|facts)\s*[:=]|\.(?:md|json)\b/i.test(text)) return '';
+  return Array.from(text.replace(/\s+/g, ' ')).slice(0, 48).join('');
 }
 
 function currentOf(todos: TaskTodo[]): TaskStep {

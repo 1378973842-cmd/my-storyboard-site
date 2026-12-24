@@ -265,17 +265,26 @@ export type AnchorHistoryEntry = {
 
 export type { PromptIndex, PromptSection } from './core/promptIndex';
 
+export type TaskProgressStep = { id: string; label: string; action: string; done: boolean };
+export type TaskProgress = {
+  taskId: string;
+  title: string;
+  updatedAt: number;
+  status: 'running' | 'pending' | 'completed';
+  steps: TaskProgressStep[];
+};
+
 export type CanvasAgentStreamEvent =
-  | { type: 'meta'; model: string; conversationId?: string; jobId?: string; citedNodes?: string[]; effectedNodes?: Array<{ id: string; nodeType: string; label?: string }>; hasActiveWorkflow?: boolean }
+  | { type: 'meta'; model: string; conversationId?: string; jobId?: string; citedNodes?: string[]; effectedNodes?: Array<{ id: string; nodeType: string; label?: string }>; hasActiveWorkflow?: boolean; taskProgress?: TaskProgress }
   | { type: 'anchors'; history: AnchorHistoryEntry[] }
   | { type: 'promptIndex'; index: PromptIndex }
   | { type: 'delta'; text: string; round?: number }
   | { type: 'thinking'; text: string }
   | { type: 'tool'; log: AgentToolLog; round?: number }
   | { type: 'proposal'; proposal: ActionProposal }
-  | { type: 'done'; content?: string }
+  | { type: 'done'; content?: string; taskProgress?: TaskProgress }
   | { type: 'error'; error: string }
   | { type: 'ask'; asks: AskCard[] }
   | { type: 'canvas_mutated'; nodes: Array<Record<string, unknown>>; connections: Array<Record<string, unknown>>; updated_at?: number }
-  | { type: 'artifacts_updated'; conversationId: string }
+  | { type: 'artifacts_updated'; conversationId: string; taskProgress?: TaskProgress }
   | { type: 'context_usage'; usedTokens: number; contextLimit: number; cacheReadTokens: number; remainingPercent: number };

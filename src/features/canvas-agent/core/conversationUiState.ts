@@ -1,6 +1,20 @@
-import type { AgentChatMessage, AgentStoredMessage, AgentToolLog, AgentTraceBlock, CanvasAgentStreamEvent, CanvasNodeSnapshot } from '../types';
+import type { AgentChatMessage, AgentStoredMessage, AgentToolLog, AgentTraceBlock, CanvasAgentStreamEvent, CanvasNodeSnapshot, TaskProgress } from '../types';
 import type { AskAnswer } from './askCard';
 import { mediaRunState } from './effectLedger';
+
+export function mergeTaskProgress(current?: TaskProgress, incoming?: TaskProgress) {
+  if (!incoming || !incoming.steps.length) return current;
+  // 同一版本也可能从执行中进入等待审批，允许等时间戳的状态收口。
+  if (current && incoming.updatedAt < current.updatedAt) return current;
+  if (current?.taskId === incoming.taskId && current.updatedAt === incoming.updatedAt
+    && current.status === incoming.status && current.title === incoming.title
+    && JSON.stringify(current.steps) === JSON.stringify(incoming.steps)) return current;
+  return incoming;
+}
+
+export function progressStatus(progress: TaskProgress, running: boolean): TaskProgress['status'] {
+  return progress.steps.every(step => step.done) ? 'completed' : running ? 'running' : 'pending';
+}
 
 const ARTIFACT_TITLES: Record<string, string> = {
   draft: '创作稿', anchors: '锚点集', storyboard: '分镜表', index: '画布索引', refs: '参考与约束',

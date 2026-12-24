@@ -365,6 +365,7 @@ async function setNextActionHandler(ctx: LiveToolContext, args: Record<string, u
     Array.isArray(args.node_ids) ? args.node_ids.map(String) : [],
     String(args.intent || '') === 'answer' ? 'answer' : 'advance',
   );
+  ctx.notifyArtifactsUpdated();
   return { content: JSON.stringify({ ok: true, action: 'set_next_action' }) };
 }
 
@@ -466,6 +467,7 @@ async function completeTaskStepHandler(ctx: LiveToolContext, args: Record<string
   const step = args.step as TaskStep;
   const warning = step === 'anchors' ? ctx.assertAnchorNodesOnCanvas() : '';
   const state = completeTaskStep(ctx.conversationId, step, ctx.canvasId);
+  ctx.notifyArtifactsUpdated();
   return { content: JSON.stringify({ ok: true, step, current: state.current, ...(warning ? { warning } : {}) }) };
 }
 

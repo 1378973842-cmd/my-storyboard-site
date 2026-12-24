@@ -56,6 +56,7 @@ import { copyCanvasDocumentTo, getCanvas, patchCanvas, pruneCanvasSnapshots, rea
 import { createAgentApiKey, listAgentApiKeys, revokeAgentApiKey } from './agentApiKeyStore.js';
 import { extractPdfText, ScriptDocumentError } from './scriptDocumentText.js';
 import { isTerminalAgentJob } from '../core/jobState.js';
+import { readConversationProgress } from './taskProgress.js';
 
 export function registerCanvasAgentAuxRoutes(
   app: Express,
@@ -692,6 +693,7 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
         return res.json({
           conversation,
           messages: listCanvasAgentMessages(db, userId, conversation.id),
+          taskProgress: readConversationProgress(db, userId, conversation, false),
           citedNodes: readConversationCitedNodes(db, userId, conversation.id),
           effectedNodes: readConversationEffected(db, userId, conversation.id),
           hasActiveWorkflow: conversationHasActiveWorkflow(userId, conversation.id),

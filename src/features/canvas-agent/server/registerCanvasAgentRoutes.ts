@@ -25,7 +25,8 @@ import { actionReasonText, interpretCanvasProposalText, normalizeCanvasActions, 
 import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
-import { completeTaskStep, ensureTask, nextActionForStep, readRefsArtifactStats, readTaskArtifact, readTaskState, reopenTaskStep, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
+import { completeTaskStep as completeStep, ensureTask as ensureLedger, nextActionForStep, readRefsArtifactStats, readTaskArtifact, readTaskState, reopenTaskStep as reopenStep, setTaskCursor, setTaskNextAction as saveNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
+import { readConversationProgress } from './taskProgress.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
 import { videoCapability } from '../../../lib/videoModelCapabilities.js';
 import { deriveStoryboardFromDraft, storyboardVideoPlan, videoDurationIssue } from '../core/storyboardDerive.js';
@@ -64,7 +65,7 @@ import {
 } from './turnContextBuilder.js';
 import { buildCleanAnchorPrompts, formatDirectorOverviewMarkdown } from './legacyStageCompat.js';
 import { advanceExecutionTrace, artifactTitle, finalTraceContent } from '../core/conversationUiState.js';
-import { actionsForTool, extractStreamingToolLabel, formatCompletedToolLabel, formatFailedToolLabel, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent, SILENT_RETRY_SAFE_TOOLS, startTurnTrace, streamText, toolLogLabel } from './routeHelpers.js';
+import { actionsForTool, extractStreamingToolLabel, formatCompletedToolLabel, formatFailedToolLabel, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent as writeEvent, SILENT_RETRY_SAFE_TOOLS, startTurnTrace, streamText, toolLogLabel } from './routeHelpers.js';
 import { splitPromptSections, type PromptIndex } from '../core/promptIndex.js';
 import { extractReasoningText } from '../core/reasoning.js';
 
@@ -606,6 +607,29 @@ export function registerCanvasAgentRoutes(
         || Boolean(stageJson.stage && stageJson.stage !== ''),
       );
     })();
+    // 包括审批回执、取消与阶段提前返回，统一在原有事件上携带最新只读快照。
+    const sendEvent: typeof writeEvent = (response, event) => {
+      if (db && conversation && (event.type === 'meta' || event.type === 'artifacts_updated' || event.type === 'done')) {
+        const running = event.type !== 'done' && !planAnswer?.selected.includes('取消')
+          && askAnswer?.mode !== 'approve_run_node';
+        const taskProgress = readConversationProgress(db, req.authUser?.id || '', conversation, running);
+        if (taskProgress) return writeEvent(response, { ...event, taskProgress });
+      }
+      writeEvent(response, event);
+    };
+    const notifyArtifactsUpdated = () => {
+      if (conversation) sendEvent(res, { type: 'artifacts_updated', conversationId: conversation.id });
+    };
+    // 路由的直接推进与 Live 工具共用通知，只有成功落账后才刷新。
+    const notifying = <Args extends unknown[]>(write: (...args: Args) => TaskState) => (...args: Args) => {
+      const state = write(...args);
+      notifyArtifactsUpdated();
+      return state;
+    };
+    const ensureTask = notifying(ensureLedger);
+    const completeTaskStep = notifying(completeStep);
+    const reopenTaskStep = notifying(reopenStep);
+    const setTaskNextAction = notifying(saveNextAction);
     sendEvent(res, {
       type: 'meta',
       model,
@@ -2664,9 +2688,7 @@ export function registerCanvasAgentRoutes(
           connections,
           ...(updatedAt ? { updated_at: updatedAt } : {}),
         }),
-        notifyArtifactsUpdated: () => {
-          if (conversation) sendEvent(res, { type: 'artifacts_updated', conversationId: conversation.id });
-        },
+        notifyArtifactsUpdated,
         notifyAnchorsHistory: (history) => sendEvent(res, { type: 'anchors', history }),
         appendEffectedNodes: (nodes) => {
           effectedNodes = [...effectedNodes, ...nodes];
@@ -5211,6 +5233,7 @@ export function registerCanvasAgentRoutes(
             ...(persistedProposal ? { proposal: persistedProposal } : {}),
             ...(persistedThinking ? { thinking: persistedThinking } : {}),
             ...(persistedTurnToolMessages.length ? { turnToolMessages: persistedTurnToolMessages } : {}),
+          ...(liveCreatedNodeIds.length ? { createdMediaIds: liveCreatedNodeIds } : {}),
             ...(persistedContextUsage ? { contextUsage: persistedContextUsage } : {}),
             ...(persistedAsks.length ? { asks: persistedAsks } : {}),
             ...(persistedPromptIndex ? { promptIndex: persistedPromptIndex } : {}),

@@ -1122,6 +1122,62 @@ html.canvas-image-edit-open .canvas-agent-layer {
 }
 
 /* 作业横幅：关页回来先看这一行，判断上一轮还在不在。 */
+.canvas-agent-progress {
+  --progress-check: #94cdb2;
+  flex: none;
+  margin: 8px 0 12px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  background: color-mix(in srgb, currentColor 4%, transparent);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-progress { --progress-check: #237655; }
+.canvas-agent-progress header, .canvas-agent-progress li {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+}
+.canvas-agent-progress header { justify-content: space-between; }
+.canvas-agent-progress strong {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.canvas-agent-progress [role="status"] {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  white-space: pre;
+  opacity: .8;
+}
+.canvas-agent-progress [data-state="completed"] { color: var(--progress-check); }
+.canvas-agent-progress ol {
+  display: grid;
+  gap: 7px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.canvas-agent-progress li { align-items: flex-start; overflow-wrap: anywhere; }
+.canvas-agent-progress li div { opacity: .84; }
+.canvas-agent-progress li b { font-weight: 500; }
+.canvas-agent-progress li.is-done div { opacity: .65; }
+.canvas-agent-progress li span {
+  display: grid;
+  place-items: center;
+  margin-top: 3px;
+  width: 13px;
+  height: 13px;
+  box-sizing: border-box;
+  flex: none;
+  border-radius: 50%;
+  border: 1px dashed color-mix(in srgb, currentColor 52%, transparent);
+}
+.canvas-agent-progress li.is-done span { color: var(--progress-check); border: none; }
+
 .canvas-agent-job {
   display: flex;
   align-items: center;

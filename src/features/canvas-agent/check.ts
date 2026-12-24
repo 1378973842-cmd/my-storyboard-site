@@ -104,7 +104,9 @@ import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, Turn
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
-import { latestActiveConversationError, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
+import { latestActiveConversationError, mergeTaskProgress, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
+import { projectTaskProgress } from './server/taskLedger';
+import { projectPlanProgress } from './server/taskProgress';
 import { AGENT_MODEL_OPTIONS, AGENT_MODEL_STORAGE_KEY, readStoredAgentModel, writeStoredAgentModel } from './core/agentModelOptions';
 import { HOME_AGENT_LAUNCH_EVENT, HOME_AGENT_LAUNCH_TTL_MS, clearPendingHomeAgentLaunch, consumePendingHomeAgentLaunch, setPendingHomeAgentLaunch } from './core/homeAgentHandoff';
 import { AskCardView } from './ui/AskCardView';
@@ -797,6 +799,41 @@ assert.equal(toolContract('read_task_artifact')?.resultStatus, 'read');
 process.env.CANVAS_AGENT_TASK_DIR = mkdtempSync(path.join(tmpdir(), 'canvas-agent-task-'));
 const taskConversation = 'phase1-task-test';
 const createdTask = ensureTask(taskConversation, { title: '阶段1 账本', goal: '打斗', skill: 'canvas-combat-fx' });
+function checkTaskProgress() {
+  const project = (n: number, running = false) => projectTaskProgress({
+    ...createdTask, current: 'compose', facts: { secret: '内部参数' },
+    todos: createdTask.todos.map((todo, i) => ({ ...todo, done: i < n })),
+  }, { running });
+  for (const [n, count] of [[0, 0], [3, 0], [4, 1], [5, 1], [6, 2], [7, 3]]) {
+    const progress = project(n);
+    assert.equal(progress.steps.length, 3);
+    assert.equal(progress.steps.filter(s => s.done).length, count);
+    assert.equal(progress.status, n === 7 ? 'completed' : 'pending');
+    assert.equal(project(n, true).status, n === 7 ? 'completed' : 'running');
+    assert.deepEqual(Object.keys(progress).sort(), ['status', 'steps', 'taskId', 'title', 'updatedAt']);
+    assert.doesNotMatch(JSON.stringify(progress), /内部参数|task-state|\.md/);
+  }
+  const pending = mergeTaskProgress(project(4, true), project(4))!;
+  assert.equal(pending.status, 'pending');
+  assert.equal(mergeTaskProgress(pending, undefined), pending);
+  assert.equal(mergeTaskProgress(pending, { ...project(0), updatedAt: 1 }), pending);
+  assert.equal(progressStatus(pending, false), 'pending');
+  assert.equal(progressStatus(project(7), true), 'completed');
+  const plan = { id: 'p', context: '1. 角色定妆图\n2. 生成视频', updatedAt: 1, title: '动画' };
+  const image = { id: 'g', type: 'generator', url: '/uploads/a.png' };
+  const video = { id: 'v', type: 'video', url: '/uploads/a.mp4' };
+  for (const node of [{ ...video, runStatus: 'failed' }, { ...video, running: true },
+    { ...video, runStatus: 'submitted' }, { ...video, url: '', runStatus: 'done' }]) {
+    const progress = projectPlanProgress(plan, [image, node], false);
+    assert.deepEqual(progress.steps.map(s => s.done), [true, true, false]);
+    assert.equal(progress.status, 'pending');
+  }
+  assert.equal(projectPlanProgress(plan, [image, video], false).status, 'completed');
+  const panel = readFileSync('src/features/canvas-agent/ui/AgentFloatingPanel.tsx', 'utf8');
+  assert.equal(panel.match(/<TaskProgressCard\b/g)?.length, 1);
+  assert.doesNotMatch(panel, /server\/(taskProgress|taskLedger)/);
+}
+checkTaskProgress();
 assert.equal(createdTask.current, 'draft');
 // Layer 2A：真实账本字段、服务端画布和作业联合恢复，不读取摘要正文或自检开关。
 {
@@ -10035,6 +10072,56 @@ try {
     assert.ok(addr && typeof addr === 'object');
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
+    async function checkProgressHistory() {
+      const owner = 'user-guard-1';
+      const thread = createCanvasAgentConversation(guardDb, owner, board.id, '计划进度');
+      const history = async () => {
+        const response = await fetch(`${baseUrl}/api/canvas-agent/conversations/${thread.id}/messages`);
+        assert.equal(response.status, 200);
+        return (await response.json() as { taskProgress?: import('./types').TaskProgress }).taskProgress;
+      };
+      assert.equal(await history(), undefined);
+      const ask = (id: string) => appendCanvasAgentMessage(guardDb, owner, thread.id, 'assistant', '', {
+        asks: [{ id, mode: 'plan', context: '### 雨夜\n1. 生成定妆图\n2. 生成视频', question: '执行计划', options: [] }],
+      });
+      ask('plan-cancel');
+      assert.equal(await history(), undefined);
+      appendCanvasAgentMessage(guardDb, owner, thread.id, 'user', '', {
+        askAnswer: { cardId: 'plan-cancel', mode: 'plan', selected: ['取消'] },
+      });
+      assert.equal(await history(), undefined);
+      ask('plan-yes');
+      appendCanvasAgentMessage(guardDb, owner, thread.id, 'user', '', {
+        askAnswers: [{ cardId: 'plan-yes', mode: 'plan', selected: ['同意开始'] }],
+      });
+      for (const choice of ['拒绝', '先改提示词']) {
+        appendCanvasAgentMessage(guardDb, owner, thread.id, 'user', '', {
+          askAnswer: { cardId: 'ask-run', mode: 'approve_run_node', selected: [choice] },
+        });
+        const task = await history();
+        assert.equal(task?.status, 'pending');
+        assert.deepEqual(task?.steps.map(step => step.done), [true, false, false]);
+      }
+      assert.equal(readTaskState(thread.id), null);
+      appendCanvasAgentMessage(guardDb, owner, thread.id, 'assistant', '', { createdMediaIds: [glassNodeId] });
+      assert.deepEqual((await history())?.steps.map(step => step.done), [true, true, false]);
+      const ledger = ensureTask(thread.id, { title: '制作账本' });
+      assert.equal((await history())?.taskId, ledger.id);
+      const receipt = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ canvasId: board.id, conversationId: thread.id, watchingNodeIds: [],
+          askAnswer: { cardId: 'ask-run', mode: 'approve_run_node', selected: ['批准'] } }),
+      });
+      const events = (await receipt.text()).split('\n').filter(line => line.startsWith('data: '))
+        .map(line => JSON.parse(line.slice(6)));
+      for (const type of ['meta', 'done']) {
+        const progress = events.find(event => event.type === type)?.taskProgress;
+        assert.equal(progress?.taskId, ledger.id);
+        assert.equal(progress?.status, 'pending');
+      }
+    }
+    await checkProgressHistory();
+
     // 1) 无 playbookId 的轻量改图会话收到 [[自动]] 唤醒，不得写入锚点或建立幽灵 task
     const conv = createCanvasAgentConversation(guardDb, 'user-guard-1', board.id, '帮我改下酒杯白天版');
     const chatRes = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
@@ -10054,6 +10141,7 @@ try {
     assert.equal(chatRes.status, 200);
     const chatBody = await chatRes.text();
     assert.match(chatBody, /"hasActiveWorkflow":false/);
+    assert.doesNotMatch(chatBody, /"taskProgress":/);
     assert.match(chatBody, /"model":"moonshot:kimi-k3\.1-pro"/);
     assert.deepEqual(guardDb.prepare('SELECT model FROM canvas_agent_turns WHERE conversation_id = ?').get(conv.id),
       { model: 'moonshot:kimi-k3.1-pro' });

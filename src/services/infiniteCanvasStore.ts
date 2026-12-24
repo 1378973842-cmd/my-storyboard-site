@@ -660,11 +660,15 @@ function maybePersistSlimmed(doc: CanvasDocument): CanvasDocument {
   return slimmed;
 }
 
-export function getCanvas(id: string, allowDeleted = false, ctx?: CanvasAccessContext | null) {
+export function readCanvasSnapshot(id: string, allowDeleted = false, ctx?: CanvasAccessContext | null) {
   const doc = readDoc(id);
   if (!allowDeleted && doc.deleted_at) throw new Error("画布已在回收站");
   assertCanvasAccess(doc, ctx ?? null);
-  return maybePersistSlimmed(doc);
+  return doc;
+}
+
+export function getCanvas(id: string, allowDeleted = false, ctx?: CanvasAccessContext | null) {
+  return maybePersistSlimmed(readCanvasSnapshot(id, allowDeleted, ctx));
 }
 
 /** Agent 回滚用：把画布文档原样拷一份（apply 之前）。 */

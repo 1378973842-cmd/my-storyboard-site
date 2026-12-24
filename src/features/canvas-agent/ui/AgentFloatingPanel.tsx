@@ -95,7 +95,7 @@ import type { CanvasNodeSnapshot } from '../types';
 import { AskCardView } from './AskCardView';
 import { buildAutoWakeSuffix, evaluateAutoWake, watchManualApprovalTarget } from '../core/autoWake';
 import { mediaRunState, mergeEffectedNodes } from '../core/effectLedger';
-import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, nodeAlreadyRunForApproval, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
+import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, mergeTaskProgress, nodeAlreadyRunForApproval, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
 import { EffectLabels, SparkleGlyph, ThinkingFold } from './TurnLabels';
@@ -108,6 +108,7 @@ import type {
   AgentChatMessage,
   AgentConversation,
   CanvasAgentStreamEvent,
+  TaskProgress,
   PromptIndex,
 } from '../types';
 import type { AskAnswer, AskCard } from '../core/askCard';
@@ -121,6 +122,31 @@ import './canvas-agent.css';
 
 const spring = { type: 'spring' as const, stiffness: 300, damping: 30 };
 const APPROVAL_WAITING_LABEL = ['等待', '确认'].join('');
+
+function TaskProgressCard({ progress, running }: { progress: TaskProgress; running: boolean }) {
+  const status = progressStatus(progress, running);
+  const count = progress.steps.filter(step => step.done).length;
+  return (
+    <section className="canvas-agent-progress" aria-label="任务进度">
+      <header>
+        <strong title={progress.title}>任务：{progress.title}</strong>
+        <span role="status" data-state={status}>
+          · {{ running: '进行中', pending: '待执行', completed: '已完成' }[status]} {count}/{progress.steps.length}
+        </span>
+      </header>
+      <ol>
+        {progress.steps.map(step => (
+          <li key={step.id} className={step.done ? 'is-done' : ''}>
+            <span role="img" aria-label={step.done ? '已完成' : '未完成'}>
+              {step.done && <Check size={13} strokeWidth={2.5} aria-hidden="true" />}
+            </span>
+            <div><b>{step.label}</b>：{step.action}</div>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
 
 function allNodesAlreadyRunForApproval(
   nodes: readonly CanvasNodeSnapshot[],
@@ -1088,6 +1114,7 @@ export function AgentFloatingPanel({
   const [notice, setNotice] = useState('');
   /** 打开面板时找回「这轮还没结束」的作业。 */
   const [activeJob, setActiveJob] = useState<AgentJobView | null>(null);
+  const [taskProgress, setTaskProgress] = useState<TaskProgress>();
   const [jobNoticeHidden, setJobNoticeHidden] = useState(false);
   const [rollbackConfirmId, setRollbackConfirmId] = useState('');
   const [impactChoice, setImpactChoice] = useState<ImpactChoice[] | null>(null);
@@ -1438,6 +1465,7 @@ export function AgentFloatingPanel({
     setAttachments([]);
     setAskAnswers({});
     setConversationId('');
+    setTaskProgress(undefined);
     setContextUsage(null);
     setTitle('探索创作方向');
     setMessages([]);
@@ -1483,8 +1511,10 @@ export function AgentFloatingPanel({
     setLocalRunCards({});
     setRollbackConfirmId('');
     setActiveJob(null);
+    if (id !== conversationIdRef.current) setTaskProgress(undefined);
     const data = await loadAgentConversation(id);
     if (sessionEpochRef.current !== epoch || activeStreamIdRef.current !== loadStream) return;
+    setTaskProgress(current => mergeTaskProgress(current, data.taskProgress));
     runScopeRef.current.clear();
     lastIdMapRef.current = {};
     const liveNodes = getCanvasSnapshot().nodes;
@@ -2090,6 +2120,12 @@ export function AgentFloatingPanel({
   const agentRunning = !activityExpired && agentActivity?.status === 'running'
     && agentActivity.canvasId === activeCanvasId && agentActivity.conversationId === conversationId;
   const approvalBusy = runApprovalBusy(streaming || agentRunning, applyingCount, saveState);
+  const progressRunning = useMemo(() => {
+    if (!taskProgress) return false;
+    if (autoWatchRef.current.size && getCanvasSnapshot().nodes.some(node =>
+      autoWatchRef.current.has(node.id) && (node.running || /^(running|queued|processing)$/i.test(String(node.runStatus))))) return true;
+    return (streaming || agentRunning) && !hasRunApproval && !plan && !questions.length;
+  }, [taskProgress, canvasMutationRevision, streaming, agentRunning, hasRunApproval, plan, questions.length]);
   const approvalBlocked = useCallback(() => approvalBusy
     || runApprovalBusy(streamingRef.current, applyingRef.current, useCanvasBridgeStore.getState().saveState), [approvalBusy]);
 
@@ -2164,6 +2200,9 @@ export function AgentFloatingPanel({
   const handleAgentEvent = useCallback(
     (assistantId: string, event: CanvasAgentStreamEvent, streamId?: number, planReply = false) => {
       if (streamId !== undefined && activeStreamIdRef.current !== streamId) return;
+      if (event.type === 'meta' || event.type === 'artifacts_updated' || event.type === 'done') {
+        if (event.taskProgress) setTaskProgress(current => mergeTaskProgress(current, event.taskProgress));
+      }
       if (event.type === 'meta' || event.type === 'delta' || event.type === 'done') {
         setError('');
         if (pendingFeedbackIdRef.current) {
@@ -4688,6 +4727,7 @@ export function AgentFloatingPanel({
                   </>
                 );
               })()}
+              {taskProgress && <TaskProgressCard progress={taskProgress} running={progressRunning} />}
               {impactChoice?.length ? (
                 <section className="canvas-agent-impact" aria-label="下游处理">
                   <h4>下游已有成片</h4>
