@@ -212,6 +212,8 @@ export const coreCanvasTools: AIToolDefinition[] = [
               {
                 tempId: { type: 'string' },
                 nodeType: { type: 'string', enum: [...AGENT_CREATABLE_NODE_TYPES] },
+                assetKind: { type: 'string', enum: ['character', 'scene', 'prop', 'audio', 'shot', 'delivery'], description: '可选的资产归属类别提示。' },
+                groupLabel: { type: 'string', description: '仅在按场次或段落细分镜头制作组时填写，如「第1场 · 雨夜门口」。' },
                 initialParams: { type: 'object', additionalProperties: true },
                 position: objectSchema(
                   { x: { type: 'number' }, y: { type: 'number' } },

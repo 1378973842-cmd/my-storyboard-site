@@ -74,6 +74,7 @@ import { sanitizeSvgMarkup } from '../../lib/infiniteCanvas/svgTextEditor';
 import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES } from './core/reactLoopTools';
 import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup } from './core/turnToolHistory';
 import { isNodeExplicitlyDeprecated, computeCanvasAutoLayout, estimateNodeSize, markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
+import { planAssetGroups, type AssetKind, type AssetNode, type CreatedAsset } from './core/assetGrouping';
 import { loadCustomAgentPlaybooks, safeSkillSlug, skillAssistant } from './core/skillAssistant';
 import { allCanvasAITools } from './tools/skillRegistry';
 import { runtimeInspectionTools, executeInspectionTool, extractNodeImageUrl, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
@@ -10631,6 +10632,89 @@ try {
   assert.equal(pureChatExtraCalls, 0, '正常纯建议不得触发纠偏重试');
   assert.equal(pureChatRes.stopReason, 'none');
 }
+
+function checkAssetGrouping() {
+  const labels: Record<AssetKind, string> = {
+    character: '角色资产', scene: '场景资产', prop: '道具资产', audio: '声音素材', shot: '镜头制作', delivery: '成片交付',
+  };
+  const schema = createTool.function.parameters.properties.nodes.items;
+  assert.deepEqual(schema.required, ['tempId', 'nodeType']);
+  assert.deepEqual(schema.properties.assetKind.enum, Object.keys(labels));
+  assert.equal(schema.properties.groupLabel.type, 'string');
+  const make = (id: string, extra: Partial<CreatedAsset> = {}): CreatedAsset =>
+    ({ id, type: 'generator', x: 100, y: 200, w: 200, h: 180, ...extra });
+  const frames = (nodes: AssetNode[]) => nodes.filter(n => n.type === 'group');
+  const byId = (nodes: AssetNode[], id: string) => nodes.find(n => n.id === id)!;
+  const separate = (a: AssetNode, b: AssetNode) =>
+    a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+
+  for (const assetKind of Object.keys(labels) as AssetKind[]) {
+    const result = planAssetGroups([], [make('a', { assetKind }), make('b', { assetKind })]);
+    const [group] = frames(result);
+    assert.match(group.id, /^grp_/);
+    assert.equal(group.name, labels[assetKind]);
+    assert.equal(group.floatTitle, group.name);
+    assert.deepEqual(group.agentGroup, { kind: assetKind, key: assetKind, label: group.name, managed: true });
+  }
+  const shot = { type: 'video', groupLabel: '  第1场  \n ·   雨夜门口  ' };
+  const firstShot = planAssetGroups([], [make('s1', shot)]);
+  const scenes = planAssetGroups(firstShot, [make('s2', shot), make('s3', { type: 'video' }),
+    make('s4', { type: 'video', groupLabel: '  ' }), make('s5', { ...shot, groupLabel: '雨'.repeat(100) }),
+    make('s6', { ...shot, groupLabel: '雨'.repeat(100) })]);
+  assert.deepEqual(frames(scenes).map(g => [g.name, g.items]), [
+    ['第1场 · 雨夜门口', ['s1', 's2']], ['镜头制作', ['s3', 's4']], ['雨'.repeat(80), ['s5', 's6']],
+  ]);
+  assert.ok(frames(scenes).every((g, i, all) => all.slice(i + 1).every(other => separate(g, other))));
+  const inferred = planAssetGroups([], [make('a', { type: 'audio' }), make('b', { title: '街巷空镜' }),
+    make('c', { title: '道具图' }), make('d', { type: 'video', title: '最终成片' }),
+    make('e', { title: '角色与场景' }), make('f'), make('g', { mode: '人物定妆' })]);
+  assert.deepEqual(inferred.map(n => n.agentAssetKind), ['audio', 'scene', 'prop', 'delivery', undefined, undefined, 'character']);
+
+  const first = planAssetGroups([], [make('a', { title: '角色定妆' })]);
+  assert.equal(first.length, 1);
+  assert.deepEqual([first[0].x, first[0].y], [100, 200]);
+  const second = make('b', { assetKind: 'character', title: '道具', w: 160, h: 210 });
+  const pair = planAssetGroups(first, [second]);
+  const [frame] = frames(pair);
+  assert.deepEqual(frame.items, ['a', 'b']);
+  assert.deepEqual([frame.x, frame.y, frame.w, frame.h], [76, 144, 528, 290]);
+  const more = [make('c', { title: '人物', w: 180 }), make('d', { title: '角色', w: 220 })];
+  const graph = { nodes: pair, connections: [{ id: 'link', from: 'a', to: 'b' }] };
+  const before = structuredClone({ graph, more });
+  const grid = planAssetGroups(graph.nodes, more);
+  assert.deepEqual({ graph, more }, before);
+  assert.equal(frames(grid).length, 1);
+  const expanded = byId(grid, frame.id);
+  assert.deepEqual(expanded.items, ['a', 'b', 'c', 'd']);
+  assert.deepEqual([expanded.x, expanded.y, expanded.w, expanded.h], [76, 144, 848, 550]);
+  const coords = (nodes: AssetNode[]) => ['a', 'b', 'c', 'd'].map(id => {
+    const n = byId(nodes, id), g = byId(nodes, frame.id);
+    return [n.x - g.x, n.y - g.y];
+  });
+  assert.deepEqual(coords(grid), [[24, 56], [364, 56], [644, 56], [24, 346]]);
+  const obstacle = make('wall', { type: 'prompt', x: 700 });
+  const manual = make('manual', { type: 'group', items: ['taken'], y: 600, w: 900 });
+  const shifted = planAssetGroups([...pair, obstacle, manual], more);
+  assert.ok(separate(byId(shifted, frame.id), obstacle) && separate(byId(shifted, frame.id), manual));
+  assert.deepEqual(coords(shifted), coords(grid));
+  const occupied = make('taken', { title: '角色', y: 600 });
+  const protectedNodes = [manual, occupied, make('out', { title: '角色', agentGroupOptOut: true }),
+    make('locked', { title: '角色', locked: true }), make('old', { title: '角色', deprecated: true })];
+  const fresh = planAssetGroups(protectedNodes, more);
+  assert.deepEqual(fresh.slice(0, protectedNodes.length), protectedNodes);
+  const newFrame = frames(fresh)[1];
+  assert.deepEqual(newFrame.items, ['c', 'd']);
+  assert.ok(protectedNodes.every(n => separate(newFrame, n)));
+  for (const change of [{ name: '手工组' }, { floatTitle: '用户改名' },
+    { agentGroup: { ...frame.agentGroup, managed: false } }]) {
+    const kept = [...first, second, { ...frame, ...change }];
+    assert.deepEqual(planAssetGroups(kept, [more[0]]).slice(0, kept.length), kept);
+  }
+  const full = planAssetGroups([], Array.from({ length: 99 }, (_, i) => make('p' + i, { title: '道具' })));
+  const capped = planAssetGroups(full, [make('p99', { title: '道具' }), make('p100', { title: '道具' })]);
+  assert.deepEqual(frames(capped).map(g => (g.items as string[]).length), [100]);
+}
+checkAssetGrouping();
 
 {
   // computeCanvasAutoLayout 回归测试

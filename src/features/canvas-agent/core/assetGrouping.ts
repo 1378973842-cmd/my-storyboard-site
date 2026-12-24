@@ -1,0 +1,163 @@
+import type { CanvasNodeSnapshot } from '../types.js';
+import { estimateNodeSize, isNodeExplicitlyDeprecated, LAYOUT_GAP_X, LAYOUT_GAP_Y, LAYOUT_SAFE } from './canvasLayout.js';
+
+const LABELS = {
+  character: '角色资产', scene: '场景资产', prop: '道具资产',
+  audio: '声音素材', shot: '镜头制作', delivery: '成片交付',
+} as const;
+export type AssetKind = keyof typeof LABELS;
+type GroupSpec = { kind: AssetKind; key: string; label: string };
+export type AssetNode = CanvasNodeSnapshot & {
+  agentAssetKind?: AssetKind;
+  agentGroupKey?: string;
+  agentGroupOptOut?: boolean;
+  agentGroup?: GroupSpec & { managed?: boolean };
+};
+export type CreatedAsset = AssetNode & { assetKind?: AssetKind; groupLabel?: string };
+
+// 与原生 fitGroupFrameToChildren 一致，框与成员均使用世界坐标。
+const PAD_X = 24, PAD_TOP = 56, PAD_BOTTOM = 24;
+const MAX_ITEMS = 100;
+const COLUMNS = 3;
+
+function cleanLabel(value: unknown): string {
+  return typeof value === 'string' ? Array.from(value.replace(/\s+/g, ' ').trim()).slice(0, 80).join('').trim() : '';
+}
+
+function inferKind(node: AssetNode): AssetKind | undefined {
+  if (node.type === 'audio' || node.mediaKind === 'audio') return 'audio';
+  if (!['image', 'generator', 'video', 'output'].includes(node.type)) return;
+  if (typeof node.mode === 'string' && Object.hasOwn(LABELS, node.mode)) return node.mode as AssetKind;
+  const text = [node.floatTitle || node.title || node.name, node.mode].join(' ');
+  const matches: AssetKind[] = [];
+  if (/角色|人物|定妆/.test(text)) matches.push('character');
+  if (/场景|空镜/.test(text)) matches.push('scene');
+  if (/道具/.test(text)) matches.push('prop');
+  if (/成片|交付/.test(text)) matches.push('delivery');
+  if (matches.length) return matches.length === 1 ? matches[0] : undefined;
+  return node.type === 'video' ? 'shot' : undefined;
+}
+
+function groupSpec(node: CreatedAsset): GroupSpec | undefined {
+  const custom = cleanLabel(node.groupLabel);
+  const kind = node.assetKind ?? (custom ? 'shot' : node.agentAssetKind ?? inferKind(node));
+  if (!kind || !Object.hasOwn(LABELS, kind)) return;
+  const saved = node.agentGroupKey?.startsWith('shot:') ? cleanLabel(node.agentGroupKey.slice(5)) : '';
+  const label = kind === 'shot' ? custom || saved || LABELS.shot : LABELS[kind];
+  return { kind, label, key: label === LABELS[kind] ? kind : `shot:${label}` };
+}
+
+function movable(node: AssetNode) {
+  return !node.locked && !node.agentGroupOptOut && !isNodeExplicitlyDeprecated(node) && !node.supersededBy;
+}
+
+function isContainer(node: AssetNode) {
+  return ['group', 'imageBatch', 'promptGroup'].includes(node.type);
+}
+
+function sizeOf(node: AssetNode) {
+  const fallback = estimateNodeSize(node);
+  return {
+    w: Number.isFinite(node.w) && node.w > 0 ? node.w : fallback.w,
+    h: Number.isFinite(node.h) && node.h > 0 ? node.h : fallback.h,
+  };
+}
+
+function layoutFrame(board: Map<string, AssetNode>, frame: AssetNode, members: AssetNode[]) {
+  const widths = Array<number>(COLUMNS).fill(0);
+  const heights: number[] = [];
+  members.forEach((node, i) => {
+    const { w, h } = sizeOf(node);
+    const row = Math.floor(i / COLUMNS);
+    widths[i % COLUMNS] = Math.max(widths[i % COLUMNS], w);
+    heights[row] = Math.max(heights[row] || 0, h);
+  });
+  const offsets = (sizes: number[], gap: number) => {
+    const starts = [0];
+    for (let i = 1; i < sizes.length; i++) starts.push(starts[i - 1] + sizes[i - 1] + gap);
+    return starts;
+  };
+  const cols = offsets(widths, LAYOUT_GAP_X);
+  const rows = offsets(heights, LAYOUT_GAP_Y);
+  const lastCol = Math.min(members.length, COLUMNS) - 1;
+  const w = Math.max(160, PAD_X * 2 + cols[lastCol] + widths[lastCol]);
+  const h = Math.max(120, PAD_TOP + rows.at(-1)! + heights.at(-1)! + PAD_BOTTOM);
+  const x = frame.x ?? (members[0].x ?? 0) - PAD_X;
+  let y = frame.y ?? (members[0].y ?? 0) - PAD_TOP;
+
+  // 按顶边顺序向下避让，排除本框和所有即将重新定位的成员。
+  const ids = new Set(members.map(node => node.id));
+  const obstacles = [...board.values()].filter(n => n.id !== frame.id && !ids.has(n.id));
+  obstacles.sort((a, b) => (a.y ?? 0) - (b.y ?? 0));
+  for (const other of obstacles) {
+    const left = other.x ?? 0, top = other.y ?? 0;
+    if (top >= y + h + LAYOUT_SAFE) break;
+    const size = sizeOf(other);
+    if (left < x + w + LAYOUT_SAFE && left + size.w + LAYOUT_SAFE > x && top + size.h + LAYOUT_SAFE > y) {
+      y = top + size.h + LAYOUT_GAP_Y;
+    }
+  }
+  members.forEach((node, i) => board.set(node.id, {
+    ...node, x: x + PAD_X + cols[i % COLUMNS], y: y + PAD_TOP + rows[Math.floor(i / COLUMNS)],
+    agentAssetKind: frame.agentGroup.kind, agentGroupKey: frame.agentGroup.key,
+  }));
+  board.set(frame.id, { ...frame, x, y, w, h, items: [...ids] });
+}
+
+/** 输入为已分配真实 ID 的节点。返回完整节点列表，仅整理本批触及的类别，不接收或改写连线。 */
+export function planAssetGroups(existing: readonly AssetNode[], created: readonly CreatedAsset[]): AssetNode[] {
+  const board = new Map(existing.map(n => [n.id, n]));
+  const containers = [...existing, ...created].filter(isContainer);
+  const owners = new Map<string, string>();
+  for (const group of containers) {
+    if (!Array.isArray(group.items)) continue;
+    // 多重归属时不自动修复，也不允许任何一个框挪动这个成员。
+    for (const id of group.items) owners.set(id, owners.has(id) ? '' : group.id);
+  }
+  const touched = new Map<string, GroupSpec>();
+  for (const input of created) {
+    if (!input.id || board.has(input.id)) continue;
+    const { assetKind, groupLabel, ...node } = input;
+    const spec = !isContainer(node) && movable(node) && !owners.has(node.id) && groupSpec(input);
+    if (spec) {
+      node.agentAssetKind = spec.kind;
+      node.agentGroupKey = spec.key;
+      touched.set(spec.key, spec);
+    }
+    board.set(node.id, node);
+  }
+  const candidates = new Map<string, AssetNode[]>();
+  for (const node of board.values()) {
+    if (isContainer(node) || !movable(node) || owners.has(node.id)) continue;
+    const key = groupSpec(node)?.key;
+    if (!key || !touched.has(key)) continue;
+    if (!candidates.has(key)) candidates.set(key, []);
+    candidates.get(key)!.push(node);
+  }
+  for (const spec of touched.values()) {
+    const loose = candidates.get(spec.key);
+    if (!loose?.length) continue;
+    for (const frame of containers) {
+      const meta = frame.agentGroup;
+      if (frame.type !== 'group' || !movable(frame) || meta?.key !== spec.key || meta.kind !== spec.kind || meta.managed === false
+        || (!frame.name && !frame.floatTitle)
+        || [frame.name, frame.floatTitle].some(value => value != null && value !== meta.label)
+        || !Array.isArray(frame.items) || frame.items.length >= MAX_ITEMS) continue;
+      const members = frame.items.map(id => board.get(id));
+      if (members.length + loose.length < 2 || members.some(n => !n || !movable(n)
+        || owners.get(n.id) !== frame.id || isContainer(n))) continue;
+      layoutFrame(board, frame, [...members, ...loose.splice(0, MAX_ITEMS - members.length)]);
+      if (!loose.length) break;
+    }
+    while (loose.length >= 2) {
+      const members = loose.splice(0, MAX_ITEMS);
+      const base = `grp_${members[0].id}`;
+      let id = base;
+      for (let i = 2; board.has(id); i++) id = `${base}_${i}`;
+      layoutFrame(board, {
+        id, type: 'group', name: spec.label, floatTitle: spec.label, agentGroup: { ...spec, managed: true },
+      }, members);
+    }
+  }
+  return [...board.values()];
+}
