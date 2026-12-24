@@ -4426,11 +4426,15 @@ function checkAgentVideoCapabilities() {
     { role: 'user', content: '写一篇童话' }, { role: 'assistant', content: '需要视频吗？' },
   ]), '');
   const rules = videoStrategyRules('HappyWan 参考视频', false);
-  assert.match(rules, /单条长视频.*固定角色.*≥3 个空间.*画布无参考图.*不立项不强拆.*先出角色图.*纯文生直出.*不擅自建图/);
+  assert.match(rules, /4\. 单条长视频仅在.*固定角色.*≥3 个空间.*画布无参考图.*询问卡.*不擅自建图.*扣除已有可用参考图.*不立项不强拆.*HappyWan 45s 支持单段就不拆/);
+  assert.match(rules, /纯文生直出（0 张，最省，有漂移风险）.*基础一致性（1 张角色图）.*主体与空间折中（推荐，最多 3 张.*2 张主体 \+ 1 张核心场景.*1 张主体 \+ 2 张关键空间/);
   assert.match(rules, /情绪\/类型词.*≥30s.*1 轮 ask_user.*故事方向与画风.*自由输入.*具体画面或短片\/单图直接推进/);
   assert.match(rules, /HappyWan 用 Standard.*默认 720p.*横屏 16:9.*Prime\/1080p\/4K\/HDR 仅在用户明确要求时启用/);
   assert.match(rules, /HappyWan.*输入参考视频按秒计费/);
   assert.match(rules, /7\. HappyWan 已挂角色.*\{\{真实节点ID\}\}.*重复外观描写.*未挂参考图时保留必要外观描述/);
+  const bindingRule = rules.split('\n').find(line => line.startsWith('8. ')) || '';
+  assert.match(bindingRule, /多图绑定.*每张图一行.*取什么、不取什么.*统一主体名.*不互换.*超过 10s 的单段视频.*绝对站位.*有来源的光线.*道具状态链/);
+  assert.ok(bindingRule.length <= 100);
   assert.match(rules, /升级正片.*单独获得用户确认/);
   assert.match(sd25Main, /纯文本提示词.*不发起付费生成/);
   console.log('[video capabilities] projection, 30s/45s, overflow choices, billing and prompt-only skill: ok');
@@ -11367,6 +11371,9 @@ function runBatchJRegression() {
   assert.match(turnCtxSrc, /先拍板段数/);
 
   const specDoc = readFileSync(new URL('../../../prompts/production-storyboard-spec.md', import.meta.url), 'utf8');
+  assert.match(specDoc, /绝对站位.*画面左\/中\/右、前\/后及朝向.*禁用「身旁」「对面」/);
+  assert.match(specDoc, /有来源的光线.*光源、方向与冷暖.*禁用.*电影级打光/);
+  assert.match(specDoc, /道具状态链.*归属、位置、持握方式.*跨段承接/);
   const orchDoc = readFileSync(new URL('../../../prompts/production-orchestration.md', import.meta.url), 'utf8');
   const auditDoc = readFileSync(new URL('../../../prompts/production-audit.md', import.meta.url), 'utf8');
 
@@ -12183,6 +12190,7 @@ async function runBatchM21Regression(): Promise<void> {
 function runBatchM3Regression(): void {
   // 1) 常驻前缀：CHANNEL_RULES 新增字符 <= 600 字（基准 4078 -> <= 4678）
   assert.ok(CHANNEL_RULES.length <= 4678, `CHANNEL_RULES 长度 ${CHANNEL_RULES.length} 不得超过 4678（增量上限 600）`);
+  assert.equal(CHANNEL_RULES.length, 4617, '视频策略只动态注入，常驻判据长度保持不变');
   assert.match(CHANNEL_RULES, /多图防打架/);
   assert.match(CHANNEL_RULES, /从属排序/);
   assert.match(CHANNEL_RULES, /模糊需求四档/);
@@ -12214,6 +12222,20 @@ function runBatchM3Regression(): void {
 
   // 3) 4 份制作规范下沉关键词校验
   const anchorsDoc = readFileSync(path.join(process.cwd(), 'prompts/production-anchors.md'), 'utf8');
+  assert.match(anchorsDoc, /登记不等于出图.*跨 ≥2 个制作段落复用或需要独立控制一致性.*只出现一次.*道具用文字描述/);
+  assert.match(anchorsDoc, /人物用 3:4.*纯色或浅灰底.*中性表情.*自然站姿.*双手空着.*独立道具分开出图/);
+  assert.match(anchorsDoc, /动物或方形主体用 1:1.*纯底.*中性姿态.*完整轮廓/);
+  assert.match(anchorsDoc, /单侧出镜用正面定妆图.*转身、背影或多角度.*16:9 三视图/);
+  assert.match(anchorsDoc, /独立道具用 1:1.*只画道具本体.*完整结构/);
+  assert.match(anchorsDoc, /场景或空间必须跟随成片画幅.*无人物空景.*光源方向与冷暖/);
+  assert.match(anchorsDoc, /风格板可选 1:1 或 3:4.*只借质感与色板.*不借物体造型/);
+  assert.match(anchorsDoc, /资产分析、锚点登记与质检阶段.*3–5 条可核对特征/);
+  assert.match(anchorsDoc, /已绑定参考图的视频生成正文删去重复外观词.*取什么、不取什么与必要变化/);
+  const videoDoc = readPlaybookSkillFile(process.cwd(), 'canvas-video-piece', 'playbook_video_content.prompt.md');
+  assert.match(videoDoc, /每张图独立一行.*真实 .*\{\{nodeId\}\}.*取什么、不取什么/);
+  assert.match(videoDoc, /已由图锚定的外观.*不在视频正文重复描写/);
+  assert.match(videoDoc, /统一主体名.*禁用模糊代词.*外观、毛色、服装、动作.*不互相交换/);
+  assert.match(videoDoc, /每段提示词逐字复用同一句整体风格描述.*只取笔触与色板/);
   for (const re of [/四图分工防打架/, /三层锚点分离法/, /L1 脸模层/, /L2 无头/, /三人同框五段句式/]) {
     assert.match(anchorsDoc, re);
   }
