@@ -4,7 +4,7 @@ import { rmSync } from "node:fs";
 import { v4 as uuidv4 } from "uuid";
 import { mergeEffectedNodes, parseEffectedNodes, type EffectedNode } from "../core/effectLedger";
 import { citationsInUserMessage } from "../core/referencePrompt";
-import type { AskCard } from "../core/askCard";
+import { normalizePlanSpec, type AskCard, type PlanSpec } from "../core/askCard";
 import type { CanvasAction } from "../types";
 import { getAgentJob, transitionAgentJob } from "./agentJobStore";
 
@@ -161,24 +161,50 @@ export function writeConversationCompactCache(
 }
 
 /** 技能阶段数据（目前只有特效打斗用）：stage + 已确认的事实。 */
+export type TaskSpec = PlanSpec & {
+  taskId: string;
+  revision: number;
+  mode: "light" | "production";
+  vetoes: string[];
+  refNodeIds?: string[];
+  updatedAt: number;
+};
+
+export type TaskSpecInput = Omit<TaskSpec, "revision" | "updatedAt" | "vetoes"> & { vetoes?: string[] };
+
+function storedTaskSpec(input: TaskSpecInput, revision: number, updatedAt: number, priorVetoes: string[] = []): TaskSpec {
+  const spec = normalizePlanSpec(input);
+  const ids = Array.isArray(input.refNodeIds)
+    ? input.refNodeIds.filter(id => typeof id === "string" && id.trim()) : [];
+  return {
+    ...spec, taskId: input.taskId, mode: input.mode, revision, updatedAt,
+    vetoes: [...new Set([...priorVetoes, ...(spec.vetoes || [])])],
+    ...(ids.length ? { refNodeIds: [...new Set(ids)] } : {}),
+  };
+}
+
 export function readConversationStageData(
   db: InstanceType<typeof Database>,
   userId: string,
   conversationId: string,
-): { stage: string; facts: Record<string, unknown>; playbookId?: string } {
+): { stage: string; facts: Record<string, unknown>; playbookId?: string; taskSpec?: TaskSpec } {
   const row = db.prepare(
     "SELECT agent_stage_data FROM canvas_agent_conversations WHERE id = ? AND user_id = ?"
   ).get(conversationId, userId) as { agent_stage_data?: string } | undefined;
   const raw = String(row?.agent_stage_data || "").trim();
   if (!raw) return { stage: "", facts: {} };
   try {
-    const parsed = JSON.parse(raw) as { stage?: unknown; facts?: unknown; playbookId?: unknown };
+    const parsed = JSON.parse(raw) as { stage?: unknown; facts?: unknown; playbookId?: unknown; taskSpec?: TaskSpec };
+    const spec = parsed.taskSpec;
     return {
       stage: typeof parsed.stage === "string" ? parsed.stage : "",
       facts: parsed.facts && typeof parsed.facts === "object" && !Array.isArray(parsed.facts)
         ? parsed.facts as Record<string, unknown>
         : {},
       ...(typeof parsed.playbookId === "string" && parsed.playbookId ? { playbookId: parsed.playbookId } : {}),
+      ...(spec && typeof spec.taskId === "string" && spec.taskId && ["light", "production"].includes(spec.mode)
+        && Number.isSafeInteger(spec.revision) && spec.revision > 0 && Number.isFinite(spec.updatedAt)
+        ? { taskSpec: storedTaskSpec(spec, spec.revision, spec.updatedAt) } : {}),
     };
   } catch {
     return { stage: "", facts: {} };
@@ -189,18 +215,26 @@ export function writeConversationStageData(
   db: InstanceType<typeof Database>,
   userId: string,
   conversationId: string,
-  next: { stage?: string; facts?: Record<string, unknown>; playbookId?: string },
+  next: { stage?: string; facts?: Record<string, unknown>; playbookId?: string; taskSpec?: TaskSpecInput },
 ): void {
-  const current = readConversationStageData(db, userId, conversationId);
-  const merged = {
-    stage: next.stage ?? current.stage,
-    facts: { ...current.facts, ...(next.facts || {}) },
-    playbookId: next.playbookId ?? current.playbookId ?? "",
-    updatedAt: Date.now(),
-  };
-  db.prepare(
-    "UPDATE canvas_agent_conversations SET agent_stage_data = ? WHERE id = ? AND user_id = ?"
-  ).run(JSON.stringify(merged), conversationId, userId);
+  db.transaction(() => {
+    const current = readConversationStageData(db, userId, conversationId);
+    const now = Date.now();
+    // 普通阶段写入保留规格及其版本。显式换版只继承否决记录，不回填旧风格或旧规格。
+    const taskSpec = next.taskSpec
+      ? storedTaskSpec(next.taskSpec, (current.taskSpec?.revision ?? 0) + 1, now, current.taskSpec?.vetoes)
+      : current.taskSpec;
+    const merged = {
+      stage: next.stage ?? current.stage,
+      facts: { ...current.facts, ...(next.facts || {}) },
+      playbookId: next.playbookId ?? current.playbookId ?? "",
+      taskSpec,
+      updatedAt: now,
+    };
+    db.prepare(
+      "UPDATE canvas_agent_conversations SET agent_stage_data = ? WHERE id = ? AND user_id = ?"
+    ).run(JSON.stringify(merged), conversationId, userId);
+  })();
 }
 
 export function readConversationStage(  db: InstanceType<typeof Database>,

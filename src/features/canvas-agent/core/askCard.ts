@@ -9,6 +9,15 @@ export type AskOption =
   | { type: 'text'; label: string }
   | { type: 'input'; placeholder?: string };
 
+export type PlanSpec = {
+  model?: string;
+  duration?: number;
+  ratio?: string;
+  resolution?: string;
+  styleSentence?: string;
+  vetoes?: string[];
+};
+
 export type AskCard = {
   id: string;
   mode: AskMode;
@@ -17,6 +26,7 @@ export type AskCard = {
   node_key?: string;
   node_keys?: string[];
   context?: string;
+  spec?: PlanSpec;
 };
 
 export type AskAnswer = {
@@ -72,13 +82,34 @@ function optionList(value: unknown): AskOption[] {
   return options;
 }
 
+/** 卡片只提供创作规格。任务身份、版本、节点归属和授权均由服务端确定。 */
+export function normalizePlanSpec(input: unknown): PlanSpec {
+  const raw = record(input);
+  const spec: PlanSpec = {};
+  const singleLine = (value: unknown, limit: number): value is string =>
+    typeof value === 'string' && !!value.trim() && !/[\u0000-\u001f\u007f\u2028\u2029]/.test(value)
+    && [...value].length <= limit;
+  if (singleLine(raw.model, 48)) spec.model = raw.model.trim();
+  if (typeof raw.duration === 'number' && Number.isFinite(raw.duration) && raw.duration > 0) spec.duration = raw.duration;
+  if (singleLine(raw.ratio, 16) && /^(?:\d{1,3}[:：]\d{1,3}|adaptive|auto)$/i.test(raw.ratio)) spec.ratio = raw.ratio.replace('：', ':');
+  if (singleLine(raw.resolution, 16)) spec.resolution = raw.resolution.trim();
+  if (singleLine(raw.styleSentence, 60)) spec.styleSentence = raw.styleSentence;
+  if (Array.isArray(raw.vetoes)) {
+    spec.vetoes = [...new Set(raw.vetoes.filter((item): item is string => typeof item === 'string')
+      .map(item => item.trim()).filter(Boolean))];
+  }
+  return spec;
+}
+
 function oneCard(value: unknown, index: number): AskCard | null {
   const raw = record(value);
   const mode = String(raw.mode || '').trim();
   if (mode === 'plan') {
     const context = typeof raw.context === 'string' ? raw.context.trim() : '';
     if (!context || context.length > 4000 || raw.node_keys != null || raw.node_key != null) return null;
+    const spec = normalizePlanSpec(raw.spec);
     return {
+      ...(Object.keys(spec).length ? { spec } : {}),
       id: String(raw.id || 'plan').trim() || 'plan',
       mode, question: '执行计划', context,
       options: PLAN_CHOICES.map(label => ({ type: 'text', label })),

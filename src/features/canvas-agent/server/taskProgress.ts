@@ -1,10 +1,66 @@
 import type Database from 'better-sqlite3';
 import type { CanvasNodeSnapshot, TaskProgress, TaskProgressStep } from '../types.js';
 import { mediaOutputUrls, mediaRunState } from '../core/effectLedger.js';
-import { parseAskAnswer, parseAskAnswers } from '../core/askCard.js';
+import { normalizePlanSpec, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
+import { VIDEO_MODELS } from '../../../lib/videoModelCapabilities.js';
+import type { TaskSpec, TaskSpecInput } from './conversationStore.js';
 import { readCanvasSnapshot } from '../../../services/infiniteCanvasStore.js';
 import { progressText, projectTaskProgress, readTaskState } from './taskLedger.js';
 import { hasChangedRunConfig } from './liveToolExecutor.js';
+
+const videoNames = VIDEO_MODELS.flatMap(m => [m.id, m.label, ...m.aliases]).sort((a, b) => b.length - a.length);
+
+/** 只从已核验的计划提取缺项。优先交付规格，避免把某一镜的时长或定妆图比例当作成片要求。 */
+export function confirmedPlanSpec(card: AskCard, ledgerId?: string): TaskSpecInput {
+  const text = (card.context || '').replace(/[*#\x60]/g, '');
+  const delivery = text.split(/交付规格|成片规格/).at(-1) || text;
+  const pick = (pattern: RegExp) => delivery.match(pattern)?.[1] || text.match(pattern)?.[1];
+  const model = [delivery, text].map(source => videoNames.find(name => source.toLowerCase().includes(name.toLowerCase())))
+    .find(Boolean) || pick(/(?:模型|model)\s*[:：]\s*([a-z][\w.-]*)/i) || pick(/(HappyWan)/i);
+  const duration = pick(/(?:总时长|成片时长|目标时长)\s*[:：]?\s*(\d+(?:\.\d+)?)/)
+    || pick(/(?:^|[^\d.-])(\d+(?:\.\d+)?)\s*(?:秒|s\b)/i);
+  const ratio = pick(/(?:^|[^\d])(\d{1,2}\s*[:：]\s*\d{1,2})(?!\d)/)?.replace(/\s/g, '');
+  const resolution = pick(/(\d{3,4}p|[1248]k)(?![a-z\d])/i);
+  return {
+    taskId: ledgerId || card.id, mode: ledgerId ? 'production' : 'light',
+    ...normalizePlanSpec({ model, duration: Number(duration), ratio, resolution }),
+    ...normalizePlanSpec(card.spec),
+  };
+}
+
+/** 只读投影。单一交付节点的实时参数优先；不得拿定妆图或其他会话的视频覆盖成片规格。 */
+export function activeTaskSpec(
+  spec: TaskSpec | undefined,
+  snapshot?: ProgressSnapshot,
+  canvas?: { nodes: unknown[]; connections: unknown[] } | null,
+): TaskSpec | undefined {
+  if (!spec || snapshot?.progress.status === 'completed') return;
+  if (!snapshot) return spec.mode === 'light' ? spec : undefined;
+  if (snapshot.progress.taskId !== spec.taskId) return;
+  const active = (snapshot.directNodes || snapshot.productionNodes || []).filter(n => !n.deprecated && !n.supersededBy && !n.disabled);
+  const videos = active.filter(n => n.type === 'video');
+  const target = videos.length === 1 ? videos[0] : undefined;
+  const current = target ? normalizePlanSpec({
+    model: target.model, duration: Number(target.duration),
+    ratio: target.aspectRatio || target.ratio, resolution: target.resolution || target.size,
+  }) : {};
+  const refs = new Set(videos.length && canvas ? [] : spec.refNodeIds);
+  if (canvas && videos.length) {
+    const ids = new Set(videos.map(n => n.id));
+    for (const edge of canvas.connections as Array<{ from: string; to: string }>) {
+      if (ids.has(edge.to)) refs.add(edge.from);
+    }
+    for (const node of videos) {
+      for (const match of String(node.prompt || '').matchAll(/\{\{([^{}]+)\}\}/g)) refs.add(match[1].trim());
+    }
+  } else if (spec.duration || spec.mode === 'production' || snapshot.progress.steps.some(step => step.id === 'video')) {
+    for (const n of active) if (n.type === 'generator' || n.type === 'image') refs.add(n.id);
+  }
+  const refNodeIds = canvas ? (canvas.nodes as CanvasNodeSnapshot[])
+    .filter(n => refs.has(n.id) && ['image', 'generator'].includes(n.type) && !n.deprecated && !n.supersededBy && !n.disabled)
+    .map(n => n.id) : [...refs];
+  return { ...spec, ...current, refNodeIds };
+}
 
 type Plan = { id: string; context: string; title: string; updatedAt: number };
 type MediaKind = 'generator' | 'video';
@@ -91,23 +147,31 @@ export function readConversationProgress(
   return readProgressSnapshot(db, userId, thread, running)?.progress;
 }
 
-/** 仅动态上下文需要 Direct Do 的节点；与进度共用同一份任务范围和画布快照。 */
+type ProgressSnapshot = {
+  progress: TaskProgress;
+  directNodes?: CanvasNodeSnapshot[];
+  productionNodes?: CanvasNodeSnapshot[];
+};
+
+/** 节点仅供动态上下文使用，不传入 SSE 或历史进度。 */
 export function readProgressSnapshot(
-  db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean,
-): { progress: TaskProgress; directNodes?: CanvasNodeSnapshot[] } | undefined {
+  db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean, spec?: TaskSpec,
+): ProgressSnapshot | undefined {
   try {
     const state = readTaskState(thread.id);
     if (state) {
       const progress = projectTaskProgress(state, { running });
-      if (!progress.steps[1].done) return { progress };
+      const needNodes = spec?.taskId === state.id;
+      if (!progress.steps[1].done && !needNodes) return { progress };
       // 账本的完成标记不能覆盖已知的失败或仍在排队的节点。仅修正投影，不改账本。
       const media = taskMedia(db, userId, thread, state.createdAt);
+      if (!progress.steps[1].done) return { progress, productionNodes: media.nodes };
       if (media.nodes.some(node => ['generator', 'video'].includes(node.type) && !hasProduct(node))) {
         progress.steps[1].done = false;
         progress.status = running ? 'running' : 'pending';
       }
       progress.updatedAt = Math.max(progress.updatedAt, media.updatedAt);
-      return { progress };
+      return { progress, ...(needNodes ? { productionNodes: media.nodes } : {}) };
     }
     const plan = db.prepare(
       "SELECT rowid AS seq, json_extract(metadata_json,'$.asks[0].id') AS id, " +

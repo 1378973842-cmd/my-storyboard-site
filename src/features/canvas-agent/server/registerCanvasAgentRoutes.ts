@@ -26,7 +26,7 @@ import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertCanvasVideoS
 import { parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
 import { completeTaskStep as completeStep, ensureTask as ensureLedger, nextActionForStep, readRefsArtifactStats, readTaskArtifact, readTaskState, reopenTaskStep as reopenStep, setTaskCursor, setTaskNextAction as saveNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
-import { readConversationProgress, readProgressSnapshot } from './taskProgress.js';
+import { activeTaskSpec, confirmedPlanSpec, readConversationProgress, readProgressSnapshot } from './taskProgress.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
 import { videoCapability } from '../../../lib/videoModelCapabilities.js';
 import { deriveStoryboardFromDraft, storyboardVideoPlan, videoDurationIssue } from '../core/storyboardDerive.js';
@@ -38,7 +38,7 @@ import { declaredNodeIds, missingDeclaredNodes, missingNodeIds, type CanvasNodeL
 import { turnStatePrefix } from '../core/turnState.js';
 
 import type { ActionProposal, CanvasAction } from '../types.js';
-import { appendCanvasAgentMessage, discardPendingRunProposals, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, setAutoCanvasAgentConversationTitle, type CanvasAgentConversation } from './conversationStore.js';
+import { appendCanvasAgentMessage, discardPendingRunProposals, getOwnedCanvasAgentConversation, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, setAutoCanvasAgentConversationTitle, type CanvasAgentConversation } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
 import { assertAgentCanvasWrite, assertLedgerWriteAllowed, executeLiveTool, groupedCreationOps, hasChangedRunConfig, type LiveToolContext } from './liveToolExecutor.js';
 import { initCanvasAgentTraceSchema, recordAgentTrace, type AgentTraceInput } from './agentTraceStore.js';
@@ -62,6 +62,7 @@ import {
   buildPreviousTurnRecovery,
   buildStaticSystemPrefix,
   formatPendingProgressContext,
+  formatTaskSpecContext,
   videoStrategyRules,
 } from './turnContextBuilder.js';
 import { buildCleanAnchorPrompts, formatDirectorOverviewMarkdown } from './legacyStageCompat.js';
@@ -280,17 +281,21 @@ function patchAgentCanvas(id: string, ops: CanvasPatchOp[], ctx: Parameters<type
 
 // Live 的写操作只在执行器内落盘。路由只接手明确停在用户决策上的调用。
 /** 只取当前会话末尾的待答计划，用户回执入库后同一卡即失效。 */
-export function pendingPlanContext(
+function pendingPlanCard(
   db: InstanceType<typeof Database>, userId: string, canvasId: string, conversationId: string, cardId: string,
-): string {
+): AskCard | undefined {
   const row = db.prepare(`SELECT m.role, m.metadata_json FROM canvas_agent_messages m
     JOIN canvas_agent_conversations c ON c.id = m.conversation_id AND c.user_id = m.user_id
     WHERE m.user_id = ? AND m.conversation_id = ? AND c.canvas_id = ?
     ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1`)
     .get(userId, conversationId, canvasId) as { role: string; metadata_json: string } | undefined;
-  if (row?.role !== 'assistant') return '';
+  if (row?.role !== 'assistant') return;
   const [pending] = normalizeAskCards(JSON.parse(row.metadata_json).asks);
-  return pending?.mode === 'plan' && pending.id === cardId ? pending.context || '' : '';
+  return pending?.mode === 'plan' && pending.id === cardId ? pending : undefined;
+}
+
+export function pendingPlanContext(...args: Parameters<typeof pendingPlanCard>): string {
+  return pendingPlanCard(...args)?.context || '';
 }
 
 export function liveDecisionCalls(calls: ToolCall[], stoppedForDecision: boolean): ToolCall[] {
@@ -446,19 +451,12 @@ export function registerCanvasAgentRoutes(
         return res.status(429).json({ error: '这一轮的日额度已用完，稍后再试。' });
       }
       try {
-        if (planAnswer) {
-          planContext = pendingPlanContext(db, req.authUser?.id || '', canvasId, String(body.conversationId), planAnswer.cardId);
-          if (!planContext) {
-            return res.status(409).json({ error: '执行计划已失效或已回答，请刷新会话。' });
-          }
-        }
-        conversation = resolveCanvasAgentConversation(
-          db,
-          req.authUser?.id || '',
-          canvasId,
-          String(body.conversationId || ''),
-          message,
-        );
+        const userId = req.authUser?.id || '';
+        const threadId = String(body.conversationId || '');
+        conversation = planAnswer
+          ? getOwnedCanvasAgentConversation(db, userId, threadId)
+          : resolveCanvasAgentConversation(db, userId, canvasId, threadId, message);
+        if (!conversation) return res.status(409).json({ error: '执行计划已失效，请刷新会话。' });
         // 重试只重新生成，不再写一条重复的用户消息。
         if (!regenerate) {
           const userMeta: Record<string, unknown> = askBatch.length
@@ -472,14 +470,23 @@ export function registerCanvasAgentRoutes(
             userMeta.playbookId = requestedPlaybookId;
             userMeta.skillLabel = matchedPlaybook?.title || requestedPlaybookId;
           }
-          appendCanvasAgentMessage(
-            db,
-            req.authUser?.id || '',
-            conversation.id,
-            'user',
-            message || (continueJobId ? '（继续）' : ''),
-            userMeta,
-          );
+          const resolvedId = conversation.id;
+          const appendUser = () => appendCanvasAgentMessage(db, userId, resolvedId, 'user', message || (continueJobId ? '（继续）' : ''), userMeta);
+          if (planAnswer) {
+            // 防重放：待答卡校验、回执和规格一起提交，不等首个模型或工具回包。
+            db.transaction(() => {
+              const card = pendingPlanCard(db, userId, canvasId, threadId, planAnswer.cardId);
+              if (!card) throw Object.assign(new Error('执行计划已失效或已回答，请刷新会话。'), { status: 409 });
+              planContext = card.context || '';
+              appendUser();
+              if (planAnswer.selected[0] === '同意开始') {
+                const ledgerId = readTaskState(threadId)?.id;
+                writeConversationStageData(db, userId, threadId, { taskSpec: confirmedPlanSpec(card, ledgerId) });
+              }
+            })();
+          } else {
+            appendUser();
+          }
         }
         citedNodes = recordConversationCitations(
           db,
@@ -811,6 +818,17 @@ export function registerCanvasAgentRoutes(
     const stageData = db && conversation
       ? readConversationStageData(db, req.authUser?.id || '', conversation.id)
       : { stage: '', facts: {} };
+    // 同意计划后本轮才立项时，只迁移这张卡的规格，避免关联到会话里更早的任务。
+    const bindAcceptedPlan = (task: TaskState | null) => {
+      if (!task || !db || !conversation || planAnswer?.selected[0] !== '同意开始') return;
+      const userId = req.authUser?.id || '';
+      const current = readConversationStageData(db, userId, conversation.id).taskSpec;
+      if (current?.mode !== 'light' || current.taskId !== planAnswer.cardId) return;
+      writeConversationStageData(db, userId, conversation.id, {
+        taskSpec: { ...current, taskId: task.id, mode: 'production' },
+      });
+      stageData.taskSpec = readConversationStageData(db, userId, conversation.id).taskSpec;
+    };
     // 文件账本是权威源；数据库阶段只做渲染缓存。
     const taskBefore = conversation ? readTaskState(conversation.id) : null;
     // 同一份事实：有账本时只认文件；数据库只在还没有账本的第一轮兜底。
@@ -1056,6 +1074,7 @@ export function registerCanvasAgentRoutes(
         preparing: !hasAnchor && !hasDetailedBrief,
       })
       : null;
+    bindAcceptedPlan(autoTask);
     if (autoTask && conversation && Object.keys(gateFacts).length) {
       updateTaskFacts(conversation.id, gateFacts);
       autoTask.facts = { ...gateFacts };
@@ -2174,7 +2193,6 @@ export function registerCanvasAgentRoutes(
       truncated: Boolean(rawCanvasIndex?.truncated) || canvasIndexItems.length > 80,
     };
     const workflowActiveForPrompt = isProductionWorkflow();
-    const earlierText = buildCompactSummaryReminder(compacted.digest, workflowActiveForPrompt);
     const canvasObservationText = buildCanvasChangelogPrompt(canvasObservationChangesJson, workflowActiveForPrompt);
     const selectionText = !isSelfCheckRuntime ? selectionContext(selectedNodeIds, canvasIndex.items) : '';
     const canvasIndexText = !isSelfCheckRuntime ? canvasIndexContext(canvasIndex, { includeLedgerHint: workflowActiveForPrompt }) : '';
@@ -2225,13 +2243,17 @@ export function registerCanvasAgentRoutes(
       ...recoveryJobs,
     });
     const snapshot = db && conversation
-      ? readProgressSnapshot(db, req.authUser?.id || '', conversation, false) : undefined;
+      ? readProgressSnapshot(db, req.authUser?.id || '', conversation, false, stageData.taskSpec) : undefined;
+    const spec = activeTaskSpec(stageData.taskSpec, snapshot, liveCanvasForVideoEdit);
+    const lightTask = !taskBefore && !autoTask && Boolean(spec || (snapshot?.directNodes && snapshot.progress.status !== 'completed'));
+    const earlierText = buildCompactSummaryReminder(compacted.digest, workflowActiveForPrompt, lightTask);
     const taskStateForPrompt = taskStatePrompt(taskForTurn).slice(0, 5000)
-      + formatPendingProgressContext(snapshot?.progress, snapshot?.directNodes, recoveryJobs);
+      + formatPendingProgressContext(snapshot?.progress, snapshot?.directNodes, recoveryJobs)
+      + formatTaskSpecContext(spec);
     // 计划回执、参考图自动唤醒通常没有视频关键词，仍需沿用已确认的轻量视频策略。
     const pendingPlanVideo = snapshot?.directNodes && snapshot.progress.steps.some(step => step.id === 'video' && !step.done);
     const videoRules = videoStrategyRules(
-      turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected || pendingPlanVideo),
+      turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected || pendingPlanVideo || spec?.duration),
       askAnswer ? [askAnswer] : askBatch, history,
     );
     const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}\n\n${contextForPrompt}`;
@@ -2654,6 +2676,7 @@ export function registerCanvasAgentRoutes(
         const outcome = await executeLiveTool(call as unknown as Parameters<typeof executeLiveTool>[0], liveToolContext);
         if (call.function.name === 'start_production_task' && conversation) {
           taskForTurn = readTaskState(conversation.id);
+          bindAcceptedPlan(taskForTurn);
         }
         return outcome;
       };
@@ -3104,6 +3127,7 @@ export function registerCanvasAgentRoutes(
                 skill: resolvedSkill,
               });
               taskForTurn = state;
+              bindAcceptedPlan(state);
               const persistedSkill = String(state.skill || resolvedSkill).trim();
               if (db) {
                 try {

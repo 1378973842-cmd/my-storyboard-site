@@ -99,6 +99,7 @@ import {
   buildPreviousTurnRecovery,
   buildStaticSystemPrefix,
   formatPendingProgressContext,
+  formatTaskSpecContext,
 } from './server/turnContextBuilder';
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, runLiveReactEngine } from './server/liveReactEngine';
@@ -108,7 +109,7 @@ import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { latestActiveConversationError, mergeTaskProgress, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
 import { projectTaskProgress } from './server/taskLedger';
-import { projectPlanProgress } from './server/taskProgress';
+import { activeTaskSpec, confirmedPlanSpec, projectPlanProgress, readProgressSnapshot } from './server/taskProgress';
 import { AGENT_MODEL_OPTIONS, AGENT_MODEL_STORAGE_KEY, readStoredAgentModel, writeStoredAgentModel } from './core/agentModelOptions';
 import { HOME_AGENT_LAUNCH_EVENT, HOME_AGENT_LAUNCH_TTL_MS, clearPendingHomeAgentLaunch, consumePendingHomeAgentLaunch, setPendingHomeAgentLaunch } from './core/homeAgentHandoff';
 import { AskCardView } from './ui/AskCardView';
@@ -545,6 +546,19 @@ async function checkPlanApproval() {
   assert.deepEqual(card.options, ['同意开始', '修改意见', '取消'].map(label => ({ type: 'text', label })));
   for (const context of ['', '  ', null, {}, 'a'.repeat(4001)]) assert.deepEqual(normalizeAskCards({ ...plan, context }), []);
   assert.deepEqual(normalizeAskCards({ ...plan, node_keys: ['n1'] }), []);
+  assert.ok(schema.properties?.cards.items?.properties?.spec?.properties?.styleSentence);
+  assert.equal(card.spec, undefined);
+  const [withSpec] = normalizeAskCards({ ...plan, spec: {
+    model: 'happywan-standard', duration: 45, ratio: '16:9', resolution: '720p',
+    styleSentence: '  逐字  保留。', vetoes: ['不要雨', '不要雨', '', 42], taskId: 'forged', revision: 999,
+  } });
+  assert.deepEqual(withSpec.spec, {
+    model: 'happywan-standard', duration: 45, ratio: '16:9', resolution: '720p',
+    styleSentence: '  逐字  保留。', vetoes: ['不要雨'],
+  });
+  assert.equal(normalizeAskCards({ ...plan, spec: { styleSentence: '字'.repeat(61) } })[0]?.spec?.styleSentence, undefined);
+  const fallback = confirmedPlanSpec({ ...card, context: '人物参考图 3:4，镜头 5 秒。交付规格：HappyWan Standard｜45 秒｜16：9｜720p' });
+  assert.deepEqual(fallback, { taskId: 'p1', mode: 'light', model: 'HappyWan Standard', duration: 45, ratio: '16:9', resolution: '720p' });
   assert.deepEqual(withRunApproval([card], ['n1']), []);
   const dock = pendingAskDock([{ id: 'm', asks: [card] }], {});
   assert.equal(dock.plan, card);
@@ -10334,6 +10348,103 @@ try {
       assert.equal(readTaskState(heavy.id)?.todos[0].done, true);
     }
     await checkLightProduction();
+
+    // U4.2：经真实回执入口验证激活时点，所有数据均在临时画布和内存库。
+    async function checkTaskSpecActivation() {
+      const userId = 'user-guard-1';
+      const canvas = createCanvas({ title: '轻量规格' }, { userId });
+      const thread = createCanvasAgentConversation(guardDb, userId, canvas.id, '计划规格');
+      const read = () => readConversationStageData(guardDb, userId, thread.id).taskSpec;
+      const ask = (id: string, styleSentence: string, vetoes: string[]) => {
+        const asks = normalizeAskCards({ mode: 'plan', id,
+          context: '成片目标：雨夜短片\n主要步骤：先生成参考图再制作视频\n交付规格：HappyWan Standard｜45s｜16:9｜720p',
+          spec: { styleSentence, vetoes, resolution: '1080p' },
+        });
+        appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', { asks });
+      };
+      const answer = async (cardId: string, choice: string, expected = 200, playbookId = '') => {
+        const receipt = { mode: 'plan', cardId, selected: [choice],
+          ...(choice === '修改意见' ? { input: '改风格' } : {}), spec: { model: 'forged' } };
+        const response = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ canvasId: canvas.id, conversationId: thread.id, askAnswer: receipt, playbookId }),
+        });
+        assert.equal(response.status, expected);
+        await response.text();
+      };
+      assert.equal(formatTaskSpecContext(read()), '');
+      for (const choice of ['取消', '修改意见']) {
+        ask('plan-' + choice, '不生效', ['无效否决']);
+        assert.equal(read(), undefined);
+        await answer('plan-' + choice, choice);
+        assert.equal(read(), undefined);
+      }
+      ask('plan-first', '水彩，  暖灰底。', ['禁霓虹']);
+      assert.equal(read(), undefined);
+      await answer('plan-first', '同意开始');
+      const first = read()!;
+      assert.deepEqual(first, {
+        taskId: 'plan-first', mode: 'light', revision: 1, updatedAt: first.updatedAt,
+        model: 'HappyWan Standard', duration: 45, ratio: '16:9', resolution: '1080p',
+        styleSentence: '水彩，  暖灰底。', vetoes: ['禁霓虹'],
+      });
+      assert.equal(readTaskState(thread.id), null);
+      await answer('plan-first', '同意开始', 409);
+      writeConversationStageData(guardDb, userId, thread.id, { stage: 'params', facts: { private: '不得注入' } });
+      writeConversationStageData(guardDb, userId, thread.id, { playbookId: 'basic-video-production' });
+      assert.deepEqual(read(), first);
+      ask('plan-cancel-revision', '取消版', ['无效']);
+      await answer('plan-cancel-revision', '取消');
+      assert.deepEqual(read(), first);
+      ask('plan-edit', '未确认风格', []);
+      await answer('plan-edit', '修改意见');
+      assert.deepEqual(read(), first);
+      ask('plan-next', '线描冷调。', ['禁霓虹', '不加字幕']);
+      assert.deepEqual(read(), first);
+      await answer('plan-next', '同意开始');
+      const revised = read()!;
+      assert.equal(revised.revision, 2);
+      assert.equal(revised.styleSentence, '线描冷调。');
+      assert.deepEqual(revised.vetoes, ['禁霓虹', '不加字幕']);
+      const nodes = [
+        { id: 'ref', type: 'generator', ratio: '3:4', model: 'image-model' },
+        { id: 'film', type: 'video', model: 'happywan-prime', duration: '30', aspectRatio: '9:16', resolution: '720p' },
+      ];
+      const connections = [{ id: 'edge', from: 'ref', to: 'film' }];
+      saveCanvas(canvas.id, { nodes, connections }, { userId });
+      appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', { createdMediaIds: ['ref', 'film'] });
+      const snapshot = readProgressSnapshot(guardDb, userId, thread, false);
+      const active = activeTaskSpec(revised, snapshot, { nodes, connections });
+      const block = formatTaskSpecContext(active);
+      assert.match(block, /\[当前任务规格\].*实时画布节点参数.*当前规格.*历史摘要/);
+      assert.match(block, /happywan-prime｜30s｜9:16｜720p｜参考图 1 张/);
+      assert.match(block, /统一风格：线描冷调。\n否决：禁霓虹、不加字幕/);
+      assert.doesNotMatch(block, /水彩|未确认风格|不得注入|image-model|1080p/);
+      assert.deepEqual(read(), revised, '画布覆盖仅作用于只读投影');
+      const long = formatTaskSpecContext({ ...revised, styleSentence: '猫'.repeat(60), vetoes: Array(100).fill('不加多余物体') });
+      assert.ok(long.length <= 260 && long.includes('猫'.repeat(60)));
+      const compact = buildCompactSummaryReminder('历史摘要', false, true);
+      assert.match(compact, /当前任务进度.*当前任务规格.*实时画布/);
+      assert.doesNotMatch(compact, /draft\.md|anchors\.md|storyboard\.md|read_task_artifact/);
+      assert.equal(activeTaskSpec(revised, { progress: { ...snapshot!.progress, status: 'completed' } }), undefined);
+      writeConversationStageData(guardDb, userId, thread.id, { taskSpec: { taskId: revised.taskId, mode: 'light', model: 'new' } });
+      const updated = read()!;
+      assert.equal(updated.revision, 3);
+      assert.equal(updated.styleSentence, undefined);
+      assert.equal(updated.duration, undefined);
+      assert.deepEqual(updated.vetoes, revised.vetoes);
+      ask('plan-promote', '短剧版', []);
+      await answer('plan-promote', '同意开始', 200, 'ai-short-drama-production');
+      const ledger = readTaskState(thread.id)!;
+      assert.equal(read()?.taskId, ledger.id);
+      assert.equal(read()?.styleSentence, '短剧版');
+      ask('plan-heavy', '正式版', []);
+      await answer('plan-heavy', '同意开始');
+      assert.equal(read()?.mode, 'production');
+      assert.equal(read()?.taskId, ledger.id);
+      assert.equal(readTaskState(thread.id)?.todos.length, 7);
+    }
+    await checkTaskSpecActivation();
 
     // 1) 无 playbookId 的轻量改图会话收到 [[自动]] 唤醒，不得写入锚点或建立幽灵 task
     const conv = createCanvasAgentConversation(guardDb, 'user-guard-1', board.id, '帮我改下酒杯白天版');

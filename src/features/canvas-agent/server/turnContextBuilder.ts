@@ -4,6 +4,7 @@ import { mediaRunState } from '../core/effectLedger.js';
 import type { CanvasNodeSnapshot, TaskProgress } from '../types.js';
 import { operatingPrompt } from '../core/operatingModel.js';
 import type { AgentJob } from './agentJobStore.js';
+import type { TaskSpec } from './conversationStore.js';
 import { nextActionForStep, progressText, type TaskState } from './taskLedger.js';
 
 export const SYSTEM_PROMPT = `You are DreamGrid's AI Creative Assistant for infinite-canvas image generation, editing, design, and video production.
@@ -136,6 +137,28 @@ function recoveryId(value: unknown): string {
   return typeof value === 'string' && /^[\w.:-]{1,160}$/.test(value) ? value : '?';
 }
 
+/** 动态块不带任务 ID、内部事实或路径。风格句整句保留，否决项只展示放得下的完整条目。 */
+export function formatTaskSpecContext(spec?: TaskSpec): string {
+  if (!spec) return '';
+  const style = spec.styleSentence ? '\n统一风格：' + spec.styleSentence : '';
+  const refs = '参考图 ' + (spec.refNodeIds?.length || 0) + ' 张';
+  let block = '\n\n[当前任务规格] 实时画布节点参数 > 当前规格 > 历史摘要';
+  const fields = [spec.model, spec.duration && spec.duration + 's', spec.ratio, spec.resolution];
+  const values: string[] = [];
+  for (const field of fields) {
+    if (field && (block + '\n' + [...values, field, refs].join('｜') + style).length <= 260) values.push(field);
+  }
+  block += '\n' + [...values, refs].join('｜') + style;
+  let count = 0;
+  for (const veto of spec.vetoes) {
+    const next = (count ? '、' : '\n否决：') + veto.replace(/\s+/g, ' ');
+    if (block.length + next.length > 260) continue;
+    block += next;
+    count++;
+  }
+  return block;
+}
+
 export function formatPendingProgressContext(
   progress?: TaskProgress, directNodes: CanvasNodeSnapshot[] = [], recovery?: Pick<RecoveryInput, 'media' | 'watch'>,
 ): string {
@@ -251,10 +274,15 @@ export function buildPreviousTurnRecovery(input: RecoveryInput): string {
   return block;
 }
 
-export function buildCompactSummaryReminder(digest: string, isProductionWorkflow: boolean): string {
+export function buildCompactSummaryReminder(digest: string, isProductionWorkflow: boolean, lightTask = false): string {
   if (!digest) return '';
+  if (lightTask && !isProductionWorkflow) {
+    return '\n\n[compact_summary_active]\n轻量制作从[当前任务进度]与[当前任务规格]恢复，先用 get_node_details 核对实时画布节点。'
+      + '画布真实参数优先于当前规格，历史摘要仅供参考，不得据此覆盖手动修改或恢复已否决的要求。运行仍须审批。'
+      + '\n[earlier_turns]\n' + digest;
+  }
   return isProductionWorkflow
-    ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值，严禁凭摘要脑补画面细节。真值优先级：账本文件（anchors.md / storyboard.md / refs.md） > task > 摘要。如需确认节点状态、参考图特征、引用关系或参数，必须先回读 task 与账本文件（优先 read_task_artifact('refs') 或 read_task_artifact('anchors') 筛出候选节点，再调 get_node_details 或 view_image 核验像素），不得凭摘要猜测。\n[earlier_turns]\n${digest}`
+    ? `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值，严禁凭摘要脑补画面细节。节点参数以实时画布为准，当前任务规格优先于历史摘要。制作进度以账本文件（anchors.md / storyboard.md / refs.md）与 task 为准。如需确认节点状态、参考图特征、引用关系或参数，必须先回读 task 与账本文件（优先 read_task_artifact('refs') 或 read_task_artifact('anchors') 筛出候选节点，再调 get_node_details 或 view_image 核验像素），不得凭摘要猜测。\n[earlier_turns]\n${digest}`
     : `\n\n[compact_summary_active]\n早期对话已压缩，摘要仅提供方向、不提供真值，严禁凭摘要脑补画面细节；如需确认画布节点状态、参考图特征、引用关系或参数，请先查阅工作区参考图索引 refs.md 筛出候选节点，再以实时画布上下文、get_node_details（默认直接附回像素）与 view_image 为准，不得凭摘要猜测。\n[earlier_turns]\n${digest}`;
 }
 

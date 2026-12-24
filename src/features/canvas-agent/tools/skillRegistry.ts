@@ -284,6 +284,17 @@ export const coreCanvasTools: AIToolDefinition[] = [
                 mode: { type: 'string', enum: ['single', 'multiple', 'plan'] },
                 question: { type: 'string' },
                 context: { type: 'string', description: 'Required Markdown summary for plan (1–4000 characters), optional lead-in otherwise.' },
+                spec: {
+                  ...objectSchema({
+                    model: { type: 'string', description: 'Delivery model ID' },
+                    duration: { type: 'number', description: 'Total duration in seconds' },
+                    ratio: { type: 'string', description: 'Delivery aspect ratio, e.g. 16:9' },
+                    resolution: { type: 'string', description: 'Delivery resolution, e.g. 720p' },
+                    styleSentence: { type: 'string', description: 'One verbatim style sentence, at most 60 characters' },
+                    vetoes: { type: 'array', items: { type: 'string' }, description: 'Explicit user exclusions, one per item' },
+                  }),
+                  description: 'Plan only. Supply the complete current specifications consistent with the visible plan. Omit unknown fields.',
+                },
                 options: {
                   type: 'array',
                   items: objectSchema(
