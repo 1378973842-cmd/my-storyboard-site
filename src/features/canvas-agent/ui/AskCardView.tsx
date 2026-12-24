@@ -1,10 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ASK_DEFAULT, RUN_EDIT_FIRST, type AskAnswer, type AskCard } from '../core/askCard';
 import type { ApprovalControl, ApprovalNodePreview } from '../core/canvasFacade';
 
 type EditParameter = (nodeId: string, field: ApprovalControl['key'], value: string) => void;
 
-function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit }: {
+function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit, draft, onDraft }: {
+  draft?: string;
+  onDraft: (value?: string) => void;
   id: string;
   node?: ApprovalNodePreview;
   title: string;
@@ -24,7 +26,25 @@ function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit 
         <button type="button" title={`定位到「${title}」`} onClick={onLocate}>{title}</button>
         {node?.prompt && <button type="button" onClick={onLocate}>查看提示词</button>}
       </div>
-      {node?.prompt && <p>{node.prompt}</p>}
+      {node?.editablePrompt && onEdit ? (
+        <textarea className="canvas-agent-run-prompt" rows={4} aria-label={`${title} · 提示词`}
+          placeholder="输入提示词" title="失焦或 Ctrl / ⌘ + Enter 保存"
+          value={draft ?? node.rawPrompt ?? ''}
+          onChange={event => onDraft(event.target.value)}
+          onKeyDown={event => {
+            event.stopPropagation();
+            if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              event.currentTarget.blur();
+            }
+          }}
+          onBlur={() => {
+            if (draft === undefined) return;
+            onDraft();
+            onEdit(id, 'prompt', draft);
+          }}
+        />
+      ) : node && <p className="canvas-agent-run-prompt" tabIndex={0}>{node.prompt}</p>}
       {onEdit && node?.controls?.length ? (
         <div className="canvas-agent-run-controls">
           {node.controls.map(({ key, label, options, value }) => {
@@ -68,6 +88,13 @@ export function AskCardView({
   const ids = card.node_keys || [];
   const selectedIds = ids.filter(id => !excluded.includes(id));
   const count = selectedIds.length;
+  // 只保留正在输入的草稿。失焦后由快照提供正文，写入被拒时自然恢复原文。
+  const [promptDraft, setPromptDraft] = useState<{ id: string; value: string } | null>(null);
+  useEffect(() => {
+    if (promptDraft && (!ids.includes(promptDraft.id) || !previews?.get(promptDraft.id)?.editablePrompt)) {
+      setPromptDraft(null);
+    }
+  }, [promptDraft, ids, previews]);
   const [picked, setPicked] = useState<string[]>([]);
   const [draft, setDraft] = useState('');
   const locked = Boolean(answer && (answer.skipped === true || (answer.selected?.length || 0) > 0 || answer.input?.trim()));
@@ -96,6 +123,8 @@ export function AskCardView({
           {ids.map(id => (
             <ApprovalPreview key={id} id={id} node={previews?.get(id)} onEdit={onEdit}
               title={previews?.get(id)?.title || nodeLabels?.[id] || '暂无节点预览'}
+              draft={promptDraft?.id === id ? promptDraft.value : undefined}
+              onDraft={value => setPromptDraft(value === undefined || value === previews?.get(id)?.rawPrompt ? null : { id, value })}
               checked={!excluded.includes(id)}
               onToggle={() => setExcluded(old => old.includes(id) ? old.filter(item => item !== id) : [...old, id])}
               onLocate={() => onLocateNode?.(id)} />
@@ -135,7 +164,7 @@ export function AskCardView({
           </div>
           <div className="canvas-agent-run-actions">
             <button type="button" onClick={() => send(['拒绝'])}>拒绝</button>
-            <button type="button" className="is-approve" disabled={!count} onClick={() => send(['批准'])}>
+            <button type="button" className="is-approve" disabled={!count || !!promptDraft} onClick={() => send(['批准'])}>
               {count && count < ids.length ? '批准所选' : '批准'}
             </button>
           </div>

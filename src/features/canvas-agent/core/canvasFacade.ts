@@ -1,6 +1,8 @@
 import {
   CANVAS_GENERATOR_TYPES,
   applyCanvasAgentActions,
+  approvalNodeTitle,
+  isPlainApprovalPrompt,
   approvalParameterOptions,
   editApprovalParameter,
   type ApprovalControl,
@@ -126,6 +128,8 @@ export type ApprovalNodePreview = Readonly<{
   title: string;
   type: string;
   prompt: string;
+  rawPrompt?: string;
+  editablePrompt?: boolean;
   model: string;
   aspectRatio: string;
   resolution: string;
@@ -147,6 +151,9 @@ export function approvalNodePreviews(ids: readonly string[], nodes = getCanvasSn
     if (!node) continue;
     const video = node.type === 'video';
     const cap = video ? videoCapability(node.model) : undefined;
+    const media = video || node.type === 'generator';
+    const rawPrompt = String(node.prompt ?? '');
+    const readOnly = Boolean(node.locked || node.disabled || node.running || ['running', 'queued'].includes(String(node.runStatus)));
     const prompt = String(node.prompt || node.text || '').trim().replace(/\{\{([^{}]+)\}\}/g, (_, key: string) => {
       const ref = byId.get(key.trim());
       return ref ? `「${name(ref) || '参考素材'}」` : '「引用已失效」';
@@ -154,10 +161,12 @@ export function approvalNodePreviews(ids: readonly string[], nodes = getCanvasSn
     const duration = String(node.duration ?? '').trim() || '5';
     const ratio = String(node.aspectRatio || (video ? 'adaptive' : ''));
     previews.set(id, {
-      title: name(node) || prompt.slice(0, 14) || (video ? '视频节点' : '生成节点'),
+      title: media ? approvalNodeTitle(node) : name(node) || prompt.slice(0, 14) || '生成节点',
+      rawPrompt,
+      editablePrompt: media && !readOnly && isPlainApprovalPrompt(rawPrompt),
       type: node.type,
       controls: approvalParameterOptions(node),
-      readOnly: Boolean(node.locked || node.disabled || node.running || ['running', 'queued'].includes(String(node.runStatus))),
+      readOnly,
       prompt,
       model: cap?.label || String(node.model || ''),
       aspectRatio: ratio === 'adaptive' ? '自适应' : ratio,

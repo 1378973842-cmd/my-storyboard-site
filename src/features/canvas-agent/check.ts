@@ -1,4 +1,5 @@
 import { storyboardVideoPlan, deriveStoryboardFromDraft } from './core/storyboardDerive';
+import { buildVideoReferenceIndex, videoPromptParts } from '../../lib/videoPromptReferences';
 import { VIDEO_MODELS, videoCapability, videoRatios, videoIssue } from '../../lib/videoModelCapabilities.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -5613,6 +5614,44 @@ assert.throws(
   /未知键：params/,
 );
 const facadeSource = readFileSync(new URL('./core/canvasFacade.ts', import.meta.url), 'utf8');
+function approvalLabelsForTest() {
+  return new Function('buildVideoReferenceIndex', 'videoPromptParts', `
+    const nodes = [], langIsEn = () => false;
+    ${engineSlice(engineSource, 'function nodeFloatTitleCustom(', 'function applyNodeFloatTitleCustom(')}
+    ${engineSlice(engineSource, 'function floatTitleKindMeta(', 'function derivedFloatTitleHtml(')}
+    ${engineSlice(engineSource, 'function ensureNodeFloatIndex(', 'function nodeFloatTitleIconHtml(')}
+    ${engineSlice(engineSource, 'export function approvalNodeTitle(', 'function nodeFloatTitleHtml(')}
+    ${engineSlice(engineSource, 'export function isPlainApprovalPrompt(', 'function approvalParameterPatch(')}
+    return {approvalNodeTitle, isPlainApprovalPrompt};
+  `)(buildVideoReferenceIndex, videoPromptParts);
+}
+
+function checkApprovalPresentation() {
+  const { approvalNodeTitle } = approvalLabelsForTest();
+  for (const type of ['generator', 'video']) {
+    const node = { id: 'n1', type, floatTitleIndex: 3, title: '雨夜街角', name: '小猫' };
+    assert.equal(approvalNodeTitle({ ...node, floatTitle: '手动改名' }), '手动改名');
+    assert.equal(approvalNodeTitle(node), '雨夜街角');
+    for (const title of ['n1', '{{n1}}', '生成节点', '视频节点']) {
+      assert.equal(approvalNodeTitle({ ...node, title }), '小猫');
+    }
+    assert.equal(approvalNodeTitle({ ...node, title: '', name: '' }), type === 'video' ? '视频节点 3' : '图片节点 3');
+  }
+  assert.equal(approvalNodeTitle({ type: 'video', title: '原视频', floatTitleKind: 'trim', floatTitleIndex: 2 }), '剪辑 2');
+  const code = engineSlice(approvalPanelSource, 'function runBatchSignature(', 'function appliedStageOutcome(');
+  const hide = new Function(esbuildTransformSync(code, { loader: 'ts' }).code + ';return hideRunProposal')();
+  const actions = ['tmp','b'].map(nodeId => ({ type: 'execute_node_skill', nodeId }));
+  const cards = [{ node_keys: ['b','a'] }];
+  const map = { tmp: 'a' };
+  assert.equal(hide({ status: 'pending', actions }, cards, map), true);
+  assert.equal(hide({ status: 'pending', actions }, [{ node_keys: ['a'] }], map), false);
+  assert.equal(hide({ status: 'applying', actions }, [], map), true);
+  for (const status of ['exec_failed', 'failed']) assert.equal(hide({ status, actions }, cards, map), false);
+  for (const status of ['pending', 'applying']) {
+    assert.equal(hide({ status, actions: [{ type: 'create_node' }, ...actions] }, cards, map), false);
+  }
+}
+checkApprovalPresentation();
 async function checkApprovalPreviewsAndBatch() {
   // 编译真实 facade，仅替换浏览器画布引擎。预算后改变状态，确保执行前仍会读新快照。
   const nodes = Array.from({ length: 20 }, (_, i) => ({
@@ -5623,6 +5662,7 @@ async function checkApprovalPreviewsAndBatch() {
   let reads = 0;
   const engine = {
     CANVAS_GENERATOR_TYPES: GENERATOR_TYPES,
+    ...approvalLabelsForTest(),
     approvalParameterOptions: () => [],
     getCanvasAgentSnapshot: () => {
       reads++;
@@ -5671,6 +5711,9 @@ async function checkApprovalPreviewsAndBatch() {
   assert.match(html, /查看提示词.*「小狐狸」 走向 「引用已失效」.*HappyWan Standard.*16:9.*1080p.*智能时长.*声音关/);
   assert.doesNotMatch(html, /vid_a|ref_a|missing|\{\{/);
   assert.equal(previews.get('ref_a')?.generateAudio, undefined);
+  assert.equal(previews.get('ref_a')?.editablePrompt, true);
+  assert.equal(previews.get('vid_a')?.editablePrompt, false);
+  assert.equal(previews.get('vid_a')?.rawPrompt, video.prompt);
   assert.equal(video.prompt, '{{ref_a}} 走向 {{missing}}');
 }
 await checkApprovalPreviewsAndBatch();
@@ -5696,12 +5739,13 @@ function checkApprovalSubset() {
     ids, 'b', { ratio: 'wide' }), false);
   const refreshed = { nodeIds: ids, digest: runScopeDigest(after.nodes, ids) };
   assert.deepEqual(approvedSubset(refreshed, after, ids, selected), selected);
-  assert.match(askCardViewSource, /disabled=\{!count\}/);
+  assert.match(askCardViewSource, /disabled=\{!count \|\| !!promptDraft\}/);
   assert.doesNotMatch(approvalPanelSource, /\.\.\.cardNodeKeys, \.\.\.proposalRunIds/);
   // 使用真实选项和写入桥，桩替换 DOM 与保存，验证不能绕过白名单或付费保护。
   const video = { id: 'v', type: 'video', model: 'seedance-2.5-global', resolution: '480p',
     duration: 30, draft: true, locked: true, running: false };
-  const bridge = compileClamp('videoIssue', 'nodes', `
+  const image = { id: 'g', type: 'generator', prompt: '原文' };
+  const bridge = compileClamp('videoIssue', 'nodes', 'buildVideoReferenceIndex', 'videoPromptParts', `
     ${clampHelpers}
     ${engineSlice(engineSource, 'function resetVideoModelOptions(', 'function bindVideoDockControls(')}
     ${engineSlice(engineSource, 'export function approvalParameterOptions(', 'export function withCanvasAgentNode(')}
@@ -5712,13 +5756,19 @@ function checkApprovalSubset() {
     function scheduleSave(){ saved++; }
     function refreshNodes(){} function pushUndo(){}
     return {edit:editApprovalParameter, saves:()=>saved};
-  `)(videoIssue, [video]);
+  `)(videoIssue, [video, image], buildVideoReferenceIndex, videoPromptParts);
   assert.throws(() => bridge.edit('v', 'duration', '5'), /锁定/);
   video.locked = false;
   video.running = true;
   assert.throws(() => bridge.edit('v', 'duration', '5'), /运行中/);
   video.running = false;
-  assert.throws(() => bridge.edit('v', 'prompt', 'other'), /不支持/);
+  for (const prompt of ['{{n1}}', '@Image1', '@Video 1', '@audio2']) {
+    image.prompt = prompt;
+    assert.throws(() => bridge.edit('g', 'prompt', '覆盖'), /引用/);
+    assert.equal(image.prompt, prompt);
+  }
+  image.prompt = '原文';
+  for (const prompt of ['   ', '加入{{', '@Image 2']) assert.throws(() => bridge.edit('g', 'prompt', prompt), /空|引用/);
   assert.throws(() => bridge.edit('v', 'duration', '45'), /不支持/);
   assert.equal(bridge.saves(), 0);
   const original = { nodes: [{ ...video }], connections: [] };
@@ -5726,6 +5776,18 @@ function checkApprovalSubset() {
   assert.equal(video.draft, undefined);
   assert.equal(bridge.saves(), 1);
   assert.ok(matchesApprovalEdit(original, { nodes: [video], connections: [] }, ['v'], 'v', patch));
+  const oldImage = { nodes: [{ ...image }], connections: [] };
+  assert.deepEqual(bridge.edit('g', 'prompt', image.prompt), {});
+  assert.equal(bridge.saves(), 1);
+  const changed = bridge.edit('g', 'prompt', '雨夜小猫');
+  assert.deepEqual(changed, { prompt: '雨夜小猫' });
+  assert.equal(bridge.saves(), 2);
+  assert.ok(matchesApprovalEdit(oldImage, { nodes: [image], connections: [] }, ['g'], 'g', changed));
+  const editedScope = { nodeIds: ['g'], digest: runScopeDigest([image], ['g']) };
+  assert.ok(runScopeMatches(editedScope, [image], ['g']));
+  assert.equal(runScopeMatches(editedScope, [{ ...image, prompt: '外部变更' }], ['g']), false);
+  assert.deepEqual(bridge.edit('v', 'prompt', '新的视频提示词'), { prompt: '新的视频提示词' });
+  assert.equal(video.resolution, '720p');
   const safe = new Function(engineSlice(engineSource, 'function approvalSafeRect(', '/** Pin / 搜索') +
     'return approvalSafeRect')();
   const view = { left: 20, top: 40, width: 1000, height: 800 };

@@ -2955,7 +2955,7 @@ details.canvas-agent-turn-label > .canvas-agent-md {
   border-radius: 10px;
 }
 .canvas-agent-run-preview.is-unchecked { background: transparent; }
-.canvas-agent-run-preview.is-unchecked :is(p, .canvas-agent-run-controls) { opacity: 0.6; }
+.canvas-agent-run-preview.is-unchecked :is(.canvas-agent-run-prompt, .canvas-agent-run-controls) { opacity: 0.6; }
 .canvas-agent-run-preview-head input[type="checkbox"] {
   flex: none;
   margin: 0;
@@ -2992,16 +2992,35 @@ details.canvas-agent-turn-label > .canvas-agent-md {
   color: var(--dg-accent, #ffb866);
 }
 .canvas-agent-run-preview-head button:hover { text-decoration: underline; }
-.canvas-agent-run-preview p {
-  margin: 5px 0 0;
+.canvas-agent-run-preview .canvas-agent-run-prompt {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 6.2em;
+  margin: 7px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  line-height: 1.55;
-  opacity: 0.85;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
+  resize: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+  opacity: 0.88;
+}
+.canvas-agent-run-prompt:is(:hover, :focus) {
+  scrollbar-color: var(--dg-muted, #afadb2) transparent;
+  opacity: 1;
+}
+.canvas-agent-run-prompt:focus {
+  outline: 1px solid var(--dg-border, #474749);
+  outline-offset: 2px;
 }
 .canvas-agent-run-controls {
   display: flex;

@@ -16203,6 +16203,11 @@ function imageEditOriginLabel(kind){
 /** 用户双击浮标改过的显示名（优先于默认「图片节点 N」等） */
 function nodeFloatTitleCustom(node){
     const ft = String(node?.floatTitle || '').trim();
+    if((node?.type === 'generator' || node?.type === 'video') && !floatTitleKindMeta(node.floatTitleKind)){
+        return [ft, node.title, node.name].map(value => String(value || '').trim())
+            .find(value => value && value !== node.id && !value.includes('{{')
+                && !['生成节点','图片节点','视频节点'].includes(value)) || '';
+    }
     if(ft) return ft;
     if(node?.type === 'imageBatch' || node?.type === 'group'){
         return String(node?.name || node?.title || '').trim();
@@ -16319,14 +16324,24 @@ function nodeFloatTitleIconHtml(kind){
     if(kind === 'video') return `<i data-lucide="clapperboard"></i>`;
     return `<i data-lucide="image"></i>`;
 }
+// 审批卡读取快照时只在副本上推算缺失的编号，不修改节点。
+export function approvalNodeTitle(node){
+    const title = nodeFloatTitleCustom(node);
+    if(title) return title;
+    const kind = floatTitleKindMeta(node.floatTitleKind);
+    const meta = kind || nodeFloatTitleMeta(node.type);
+    if(!meta) return '';
+    const n = Number(node.floatTitleIndex) > 0 ? Number(node.floatTitleIndex)
+        : kind ? ensureFloatTitleIndexByKind({...node}, kind.kind) : ensureNodeFloatIndex({...node}, node.type);
+    return langIsEn() ? `${meta.en} ${n}` : `${meta.zh} ${n}`;
+}
 function nodeFloatTitleHtml(node){
     const derived = derivedFloatTitleHtml(node);
     if(derived) return derived;
     const meta = nodeFloatTitleMeta(node?.type);
     if(!meta) return '';
     const n = ensureNodeFloatIndex(node, node.type);
-    const fallback = langIsEn() ? `${meta.en} ${n}` : `${meta.zh} ${n}`;
-    const label = nodeFloatTitleCustom(node) || fallback;
+    const label = approvalNodeTitle(node);
     return `<span class="canvas-float-title gen-float-title" data-float-kind="${escapeAttr(meta.kind)}" data-float-index="${n}" title="${escapeAttr(label)}">${nodeFloatTitleIconHtml(meta.kind)}<span class="float-title-label" data-float-rename="1">${escapeHtml(label)}</span></span>`;
 }
 /** 框组 / 图片组：壳外左上浮标（纯文字，无图标/删除） */
@@ -40617,10 +40632,19 @@ export function approvalParameterOptions(node){
     return controls;
 }
 
-export function editApprovalParameter(nodeId, key, value){
-    const node = nodes.find(n => n.id === nodeId);
-    if(!canvas || openingCanvas || applyingRemoteCanvas || !node || node.locked || isNodeDisabled(node) || isNodeLinkFlowing(node)){
-        throw new Error('节点已锁定、运行中或暂不可编辑。');
+// 用空索引解析时，历史 @Image / @Video / @Audio 序号均标为未绑定。
+export function isPlainApprovalPrompt(text){
+    return typeof text === 'string' && !text.includes('{{')
+        && (!text.includes('@') || !videoPromptParts(text, buildVideoReferenceIndex([], () => '')).some(part => part.error));
+}
+function approvalParameterPatch(node, key, value){
+    if(key === 'prompt'){
+        if(!['generator','video'].includes(node.type) || !isPlainApprovalPrompt(node.prompt ?? '')){
+            throw new Error('此节点或引用提示词请在画布中编辑。');
+        }
+        if(typeof value !== 'string' || !value.trim()) throw new Error('提示词不能为空，已恢复原文。');
+        if(!isPlainApprovalPrompt(value)) throw new Error('请在画布中添加素材引用，已恢复原文。');
+        return value === node.prompt ? {} : {prompt:value};
     }
     const control = approvalParameterOptions(node).find(item => item.key === key);
     if(!control?.options.some(item => item.value === value)) throw new Error('当前节点不支持该参数。');
@@ -40638,6 +40662,15 @@ export function editApprovalParameter(nodeId, key, value){
     for(const field of new Set([...Object.keys(node), ...Object.keys(next)])){
         if(!Object.is(node[field], next[field])) patch[field] = next[field];
     }
+    return patch;
+}
+
+export function editApprovalParameter(nodeId, key, value){
+    const node = nodes.find(n => n.id === nodeId);
+    if(!canvas || openingCanvas || applyingRemoteCanvas || !node || node.locked || isNodeDisabled(node) || isNodeLinkFlowing(node)){
+        throw new Error('节点已锁定、运行中或暂不可编辑。');
+    }
+    const patch = approvalParameterPatch(node, key, value);
     if(!Object.keys(patch).length) return patch;
     pushUndo();
     for(const [field, v] of Object.entries(patch)){

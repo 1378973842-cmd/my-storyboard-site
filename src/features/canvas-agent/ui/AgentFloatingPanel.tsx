@@ -142,6 +142,18 @@ function approvalTargetIds(
   return [...new Set([...cardIds, ...actionIds].filter(Boolean))];
 }
 
+function runBatchSignature(ids: string[], idMap: Record<string, string>) {
+  return JSON.stringify([...new Set(ids.map(id => idMap[id] || id))].sort());
+}
+
+function hideRunProposal(proposal: ActionProposal, approvals: AskCard[], idMap: Record<string, string>) {
+  if (!proposal.actions.length || !proposal.actions.every(action => action.type === 'execute_node_skill')) return false;
+  if (proposal.status === 'applying') return true;
+  if (proposal.status !== 'pending') return false;
+  const signature = runBatchSignature(proposal.actions.map(action => action.nodeId), idMap);
+  return approvals.some(card => runBatchSignature(card.node_keys || [], idMap) === signature);
+}
+
 function appliedStageOutcome(playbookId: string, current: ActionProposal) {
   const stage = current.status === 'applied'
     ? inferAppliedPlaybookStage(
@@ -3820,7 +3832,10 @@ export function AgentFloatingPanel({
 
   const editRunParameter = (card: AskCard, nodeId: string, key: ApprovalControl['key'], value: string) => {
     const scopeKey = `${approvalId}:${card.id}`;
-    if (approvalBlocked() || askedRef.current.has(scopeKey) || !approvals.includes(card)) return;
+    if (approvalBlocked() || askedRef.current.has(scopeKey) || !approvals.includes(card)) {
+      if (key === 'prompt') setNotice('当前审批暂不可编辑，已恢复原文。');
+      return;
+    }
     const ids = card.node_keys || [];
     const before = getCanvasSnapshot();
     if (!ids.includes(nodeId) || before.canvasId !== activeCanvasId ||
@@ -3959,7 +3974,7 @@ export function AgentFloatingPanel({
       onWheel={stopEvent}
       onKeyDownCapture={(event) => {
         const target = event.target as HTMLElement | null;
-        if (target?.closest('.canvas-agent-composer-input')) return;
+        if (target?.closest('.canvas-agent-composer-input, textarea.canvas-agent-run-prompt')) return;
         stopEvent(event);
       }}
       onKeyUpCapture={stopEvent}
@@ -4570,6 +4585,7 @@ export function AgentFloatingPanel({
                 const historyRows = proposalRows.filter(({ proposal }) => proposalDisplayTier(proposal.status) === 2);
                 const seenRunSignatures = new Set<string>();
                 const visibleActiveRows = activeRows.filter(({ proposal }) => {
+                  if (hideRunProposal(proposal, approvals, lastIdMapRef.current)) return false;
                   if (proposal.status === 'exec_failed') {
                     const latestAt = Math.max(0, ...proposals.map((item) => Number(item.createdAt) || 0));
                     const newerExists = latestAt > (Number(proposal.createdAt) || 0);
@@ -4587,8 +4603,8 @@ export function AgentFloatingPanel({
                     .filter((action) => action.type === 'execute_node_skill')
                     .map((action) => String(action.nodeId || ''));
                   const onlyRun = runIds.length > 0 && runIds.length === proposal.actions.length;
-                  if (!onlyRun || (proposal.status !== 'pending' && proposal.status !== 'applying')) return true;
-                  const signature = [...runIds].sort().join(',');
+                  if (!onlyRun || proposal.status !== 'pending') return true;
+                  const signature = runBatchSignature(runIds, lastIdMapRef.current);
                   if (seenRunSignatures.has(signature)) return false;
                   seenRunSignatures.add(signature);
                   return true;

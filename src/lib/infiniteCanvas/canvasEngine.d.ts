@@ -24,11 +24,13 @@ export function fitCanvasViewportAll(): void;
 export function organizeAllCanvasNodes(): boolean;
 export function locateCanvasNode(nodeId: string, avoidAgent?: boolean): boolean;
 export type ApprovalControl = {
-  key: 'model' | 'ratio' | 'aspectRatio' | 'resolution' | 'duration' | 'generateAudio';
+  key: 'prompt' | 'model' | 'ratio' | 'aspectRatio' | 'resolution' | 'duration' | 'generateAudio';
   label: string;
   value: string;
   options: { value: string; label: string }[];
 };
+export function approvalNodeTitle(node: Record<string, unknown>): string;
+export function isPlainApprovalPrompt(text: string): boolean;
 export function approvalParameterOptions(node: Record<string, unknown>): ApprovalControl[];
 export function editApprovalParameter(nodeId: string, key: ApprovalControl['key'], value: string): Record<string, unknown>;
 export function isCanvasMinimapVisible(): boolean;
