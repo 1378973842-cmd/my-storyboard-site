@@ -39,7 +39,7 @@ function overlaps(
   nodes: readonly LayoutNode[],
 ): LayoutNode | undefined {
   return nodes.find((node) => {
-    const other = estimateNodeSize(node);
+    const other = autoNodeSize(node);
     const x = Number(node.x) || 0;
     const y = Number(node.y) || 0;
     return candidateX < x + other.w + LAYOUT_SAFE
@@ -57,8 +57,8 @@ function avoidOverlap(
 ): number {
   let nextY = y;
   let hit = overlaps(x, nextY, size, nodes);
-  for (let guard = 0; hit && guard < 100; guard += 1) {
-    nextY = (Number(hit.y) || LAYOUT_TOP) + estimateNodeSize(hit).h + LAYOUT_GAP_Y;
+  while (hit) {
+    nextY = (Number(hit.y) || 0) + autoNodeSize(hit).h + LAYOUT_GAP_Y;
     hit = overlaps(x, nextY, size, nodes);
   }
   return nextY;
@@ -81,6 +81,11 @@ export function deprecatedRowPosition(
   return { x, y: avoidOverlap(x, activeBottom(nodes) + LAYOUT_GAP_Y * 3, size, nodes) };
 }
 
+function isPostNode(node: LayoutNode): boolean {
+  const producer = String(node.producedBy || node.toolName || node.agentTool || node.title || '');
+  return /extract_video_frames|composite_video|后期|成片|合成/i.test(producer);
+}
+
 /**
  * 轻量泳道排布：左锚点区、中视频区、右后期区、底部废片行。
  * 每个候选位置都经过真实尺寸 AABB 防重叠。
@@ -90,7 +95,7 @@ export function resolveLanePosition(
   nodes: readonly LayoutNode[],
   connections: readonly LayoutNode[] = [],
 ): { x: number; y: number } {
-  const size = estimateNodeSize(node);
+  const size = autoNodeSize(node);
   if (isNodeExplicitlyDeprecated(node)) return deprecatedRowPosition(node, nodes);
   const type = String(node.type || node.nodeType || 'image');
   const findNode = (id: string) => nodes.find((item) => String(item.id || '') === id);
@@ -100,22 +105,30 @@ export function resolveLanePosition(
     .map((edge) => findNode(String(edge.from || edge.sourceNodeId || '')))
     .filter((item): item is LayoutNode => Boolean(item));
   const sourceVideo = upstream.find((item) => String(item.type || '') === 'video');
-  const producer = String(node.producedBy || node.toolName || node.agentTool || node.title || '');
-  const isPost = /extract_video_frames|composite_video|后期|成片|合成/i.test(producer);
+  const isPost = isPostNode(node);
 
   let x = LAYOUT_COL_ANCHOR;
   let y = LAYOUT_TOP;
+  if (isPost || type === 'video') {
+    x = isPost ? LAYOUT_COL_POST : LAYOUT_COL_VIDEO;
+    // 锚点横排后，视频和后期泳道随前一层的实际右边界右移。
+    for (const item of nodes) {
+      if (isNodeExplicitlyDeprecated(item)) continue;
+      if (['generator', 'image', 'prompt'].includes(autoNodeType(item))
+        || (isPost && item.type === 'video' && !isPostNode(item)) || upstream.includes(item)) {
+        x = Math.max(x, (Number(item.x) || 0) + autoNodeSize(item).w + LAYOUT_GAP_X);
+      }
+    }
+  }
   if (isPost) {
-    x = LAYOUT_COL_POST;
     const sourceY = sourceVideo ? Number(sourceVideo.y) || LAYOUT_TOP : LAYOUT_TOP;
     y = sourceY;
   } else if (type === 'video') {
-    x = LAYOUT_COL_VIDEO;
     if (upstream.length) {
       const centers = upstream.map((item) => (Number(item.y) || LAYOUT_TOP) + estimateNodeSize(item).h / 2);
       y = centers.reduce((sum, value) => sum + value, 0) / centers.length - size.h / 2;
     } else {
-      const sameColumn = nodes.filter((item) => String(item.type || '') === 'video' && Number(item.x) === LAYOUT_COL_VIDEO && !isNodeExplicitlyDeprecated(item));
+      const sameColumn = nodes.filter((item) => String(item.type || '') === 'video' && Number(item.x) === x && !isNodeExplicitlyDeprecated(item));
       y = sameColumn.length
         ? Math.max(...sameColumn.map((item) => (Number(item.y) || LAYOUT_TOP) + estimateNodeSize(item).h)) + LAYOUT_GAP_Y
         : LAYOUT_TOP + 300;
@@ -128,6 +141,54 @@ export function resolveLanePosition(
       : LAYOUT_TOP;
   }
   return { x, y: avoidOverlap(x, y, size, nodes) };
+}
+
+/** 只定位本批新节点。先排无依赖的同类行，再按已解析的引用放置下游。 */
+export function positionCreatedNodes(
+  created: LayoutNode[], existing: LayoutNode[], connections: LayoutNode[],
+  resolve: (node: LayoutNode, placed: LayoutNode[], edges: LayoutNode[]) => { x: number; y: number },
+) {
+  const placed = [...existing];
+  const pending = new Set(created);
+  const parents = new Map<string, string[]>();
+  for (const edge of connections) {
+    const to = String(edge.to || edge.targetNodeId);
+    if (!parents.has(to)) parents.set(to, []);
+    parents.get(to)!.push(String(edge.from || edge.sourceNodeId));
+  }
+  for (const type of ['image', 'prompt', 'generator', 'video']) {
+    const group = created.filter(n => n.type === type && !parents.has(String(n.id))
+      && !isPostNode(n) && !isNodeExplicitlyDeprecated(n));
+    if (!group.length) continue;
+    const origin = resolve(group[0], placed, connections);
+    let y = origin.y;
+    for (let i = 0; i < group.length; i += 3) {
+      const row = group.slice(i, i + 3);
+      const sizes = row.map(autoNodeSize);
+      const w = sizes.reduce((sum, size) => sum + size.w, 0) + (row.length - 1) * LAYOUT_GAP_X;
+      const h = Math.max(...sizes.map(size => size.h));
+      // 整行一起避让，避免第三张遇到障碍时单独掉到下一行。
+      y = avoidOverlap(origin.x, y, { w, h }, placed);
+      let x = origin.x;
+      row.forEach((node, index) => {
+        Object.assign(node, { x, y });
+        x += sizes[index].w + LAYOUT_GAP_X;
+        placed.push(node);
+        pending.delete(node);
+      });
+      y += h + 320; // 为下方的生成控制台留空
+    }
+  }
+  const waiting = new Set(Array.from(pending, n => String(n.id)));
+  while (pending.size) {
+    // 互相引用时按原顺序打破环，仍走碰撞避让。
+    const node = [...pending].find(n => !parents.get(String(n.id))?.some(id => waiting.has(id)))
+      ?? pending.values().next().value!;
+    Object.assign(node, resolve(node, placed, connections));
+    placed.push(node);
+    pending.delete(node);
+    waiting.delete(String(node.id));
+  }
 }
 
 /** 自动标废 v1，并把它下沉到废片横排。未运行节点不会命中。 */

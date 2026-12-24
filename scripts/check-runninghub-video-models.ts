@@ -131,10 +131,11 @@ try {
   }
   for (const c of [seed, next, flash, wan, prime]) {
     const modeKey = c.family === 'seedance' ? 'omniReferenceTaskType' : 'referenceTaskType';
-    const node = { model: c.id, [modeKey]: 'edit', duration: '15', aspectRatio: '16:9' };
+    const node = Object.freeze({ model: c.id, [modeKey]: 'edit', duration: '15', aspectRatio: '16:9' });
     const panel = ui.videoDockSizePanelHtml(node);
-    assert.equal(node.duration, c.smart);
-    assert.equal(node.aspectRatio, 'adaptive');
+    assert.equal(node.duration, '15');
+    assert.equal(node.aspectRatio, '16:9');
+    assert(panel.includes('<option value="adaptive" selected>'));
     assert.match(panel, /<select[^>]*video-duration[^>]*disabled/);
     assert(panel.includes(`<option value="${c.smart}" selected>智能</option>`));
     assert(!panel.includes('value="16:9"'));

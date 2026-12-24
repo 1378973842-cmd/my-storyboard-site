@@ -3847,7 +3847,7 @@ export function AgentFloatingPanel({
       const patch = editApprovalParameter(nodeId, key, value);
       const after = getCanvasSnapshot();
       if (after.canvasId !== before.canvasId || !matchesApprovalEdit(before, after, ids, nodeId, patch)) {
-        setNotice('检测到其他变化，原审批未更新，请重新发起运行。');
+        setNotice('编辑后检测到预期外的节点或上游变化，本卡审批已失效。请核对画布并重新发起运行。');
         return;
       }
       rememberRunScope(approvalId, card, after);
@@ -3858,7 +3858,7 @@ export function AgentFloatingPanel({
 
   const approvalCollapsed = collapsedApprovalId === approvalId;
   const previews = useMemo(() => {
-    if (!visible || approvalCollapsed || !approvals.length) return undefined;
+    if (!visible || !approvals.length) return undefined;
     const ids = approvals.flatMap(card => card.node_keys || []);
     const nodes = getCanvasSnapshot().nodes;
     const previews = approvalNodePreviews(ids, nodes);
@@ -3883,7 +3883,7 @@ export function AgentFloatingPanel({
       });
     }
     return previews;
-  }, [visible, approvalCollapsed, approvals, activeCanvasId, canvasMutationRevision, saveState, applyingCount]);
+  }, [visible, approvals, activeCanvasId, canvasMutationRevision, saveState, applyingCount]);
 
   // 运行审批期间允许继续追问，普通提问卡仍需先答完。
   useEffect(() => {
@@ -4698,7 +4698,7 @@ export function AgentFloatingPanel({
                 </section>
               ) : null}
               {error ? <div className="canvas-agent-error">{error}</div> : null}
-              {notice ? <div className="canvas-agent-notice">{notice}</div> : null}
+              {notice ? <div className="canvas-agent-notice" role="status">{notice}</div> : null}
               {activeJob && !jobNoticeHidden && !streaming ? (() => {
                 const beat = activeJob.heartbeat_at || activeJob.updated_at || 0;
                 const alive = Date.now() - beat < 90_000;
@@ -4883,7 +4883,7 @@ export function AgentFloatingPanel({
                     <span>运行审批待确认 · {nodeCount} 个节点{saveState === 'conflict' ? ' · 请先解决画布冲突' : saveState === 'error' ? ' · 请先保存画布' : ''}</span>
                     <small>{approvalCollapsed ? <>展开 <ChevronDown /></> : <>收起 <ChevronUp /></>}</small>
                   </button>
-                  <fieldset disabled={approvalBusy} hidden={approvalCollapsed}>
+                  <fieldset disabled={approvalBusy} inert={approvalCollapsed}>
                     {approvals.map((card) => (
                       <AskCardView
                         key={`${approvalId}:${card.id}`}

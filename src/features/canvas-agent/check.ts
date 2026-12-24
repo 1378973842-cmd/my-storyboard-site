@@ -3621,7 +3621,7 @@ function checkApprovalComposer() {
   }
   assert.match(approvalPanelSource, /canvas-agent-run-approval[\s\S]*aria-expanded=\{!approvalCollapsed\}[\s\S]*submitAsk\(approvalId, answer, selectedIds\)[\s\S]*\{showComposer && \(\s*<div className="canvas-agent-composer"/);
   assert.match(approvalPanelSource, /if \(!pendingRun\) void ackAgentJob\(previousJob, 'finish'/);
-  assert.match(approvalPanelSource, /<fieldset disabled=\{approvalBusy\} hidden=\{approvalCollapsed\}>/);
+  assert.match(approvalPanelSource, /<fieldset disabled=\{approvalBusy\} inert=\{approvalCollapsed\}>/);
   assert.match(approvalPanelSource, /const submitAsk =[\s\S]*?approvalBlocked\(\).*return;\s*askedRef.current.add\(key\)/);
   assert.match(approvalPanelSource, /expireRunApproval\(previous.approvalId, card, proposal\)/);
   console.log('[ApprovalComposer] 追问保留审批及输入框、折叠、忙碌与保存保护、部分删除保留、全删失效、替换与四种答复、普通卡互斥通过');
@@ -5747,15 +5747,43 @@ function checkApprovalSubset() {
   const image = { id: 'g', type: 'generator', prompt: '原文' };
   const bridge = compileClamp('videoIssue', 'nodes', 'buildVideoReferenceIndex', 'videoPromptParts', `
     ${clampHelpers}
+    ${engineSlice(engineSource, 'const LEGACY_RATIO_TO_ASPECT', 'const RES_LONG_SIDE')}
+    ${engineSlice(engineSource, 'const GENERATOR_ALL_RATIO_KEYS', 'function generatorNanoBananaProModel(')}
+    ${engineSlice(engineSource, 'function resolveRatioForCaps(', 'function displayedImageDimensions(')}
+    ${engineSlice(engineSource, 'function bindImageGenDockControls(', 'function remountImageGenDock(')}
+    ${engineSlice(engineSource, 'function videoDockSizePanelHtml(', 'const legacyVideoBindings')}
     ${engineSlice(engineSource, 'function resetVideoModelOptions(', 'function bindVideoDockControls(')}
+    ${engineSlice(engineSource, 'function bindVideoDockControls(', 'function buildVideoDockContent(')}
     ${engineSlice(engineSource, 'export function approvalParameterOptions(', 'export function withCanvasAgentNode(')}
-    const canvas = {}, openingCanvas = false, applyingRemoteCanvas = false, imageGenDockNodeId = '';
+    const canvas = {}, openingCanvas = false, applyingRemoteCanvas = false;
+    let imageGenDockNodeId = '';
+    const noop = () => {}, empty = () => [], langIsEn = () => false;
+    const resolveImageModel = String, resolveImageProviderId = String, genRatioShortLabel = String;
+    const providerImageModels = () => ['nano-banana-pro','gpt-image-2'];
+    const escapeAttr = String, escapeHtml = String, tr = String, mountCanvasCustomSelects = noop;
+    const syncConnectedImageBatchMembership = noop, orderedSources = empty, generatorSources = empty;
+    const renderGenDockImageInputs = noop, annotateVideoDockFrameRoles = noop, bindCascadeButtons = noop;
+    const agentPendingRunState = () => ({}), hasUpstreamLoop = noop, agentGenRunActionsHtml = noop;
+    const videoProviderOptions = noop, videoModelOptions = noop, cascadeBtnHtml = noop, retryBarHtml = noop;
+    function remountImageGenDock(node) {
+      imageGenDockNodeId = node.id;
+      const ratio = { dataset:{} }, resolution = { options:[], classList:{toggle:noop} };
+      const wrap = { querySelector: key => ({'.ratio':ratio, '.resolution':resolution})[key], querySelectorAll:empty };
+      if (node.type === 'video') {
+        const html = videoDockShellHtml(node);
+        bindVideoDockControls(wrap, node);
+        return html;
+      }
+      bindImageGenDockControls(wrap, node);
+      return [ratio.value, resolution.value];
+    }
     const isNodeDisabled = n => n.disabled, isNodeLinkFlowing = n => n.running;
     const resolveVideoProviderId = id => id, providerVideoModels = () => DEFAULT_VIDEO_MODELS;
     let saved = 0;
     function scheduleSave(){ saved++; }
     function refreshNodes(){} function pushUndo(){}
-    return {edit:editApprovalParameter, saves:()=>saved};
+    return {edit:editApprovalParameter, saves:()=>saved, mount:remountImageGenDock,
+      reset:items=>{ nodes.splice(0,nodes.length,...items); imageGenDockNodeId=''; }};
   `)(videoIssue, [video, image], buildVideoReferenceIndex, videoPromptParts);
   assert.throws(() => bridge.edit('v', 'duration', '5'), /锁定/);
   video.locked = false;
@@ -5788,6 +5816,38 @@ function checkApprovalSubset() {
   assert.equal(runScopeMatches(editedScope, [{ ...image, prompt: '外部变更' }], ['g']), false);
   assert.deepEqual(bridge.edit('v', 'prompt', '新的视频提示词'), { prompt: '新的视频提示词' });
   assert.equal(video.resolution, '720p');
+  // 用真实的 dock 绑定、编辑桥、全卡指纹及结算函数回放，缺省值不能变成隐式改参。
+  for (const when of ['before', 'closed', 'after']) {
+    for (const [id, key, value] of [['g','prompt','新图'], ['g','ratio','16:9'], ['g','resolution','2k'],
+      ['g','model','gpt-image-2'], ['v','prompt','新视频'], ['v','duration','30']]) {
+      const items = [
+        { id: 'g', type: 'generator', model: 'nano-banana-pro', prompt: '图' },
+        { id: 'v', type: 'video', model: 'seedance-2.5-global', prompt: '视频' },
+      ];
+      bridge.reset(items);
+      const ids = ['g', 'v'];
+      const target = items.find(n => n.id === id)!;
+      const before = { nodes: structuredClone(items), connections: [] };
+      if (when === 'before') {
+        const display = bridge.mount(target);
+        if (id === 'g') assert.deepEqual(display, ['1:1', '1k']);
+        else assert.match(display, /setting-check active" data-video-toggle="generateAudio"/);
+        assert.deepEqual(items, before.nodes);
+      }
+      const delta = bridge.edit(id, key, value);
+      const snapshot = { nodes: items, connections: [] };
+      assert.ok(matchesApprovalEdit(before, snapshot, ids, id, delta));
+      const refreshed = { nodeIds: ids, digest: runScopeDigest(items, ids) };
+      if (when === 'after') bridge.mount(target);
+      const settle = () => settleRunCardAnswer({
+        cardId: 'run', mode: 'approve_run_node', selected: ['批准'], question: '',
+      }, approvedSubset(refreshed, snapshot, ids, [id]).length > 0);
+      assert.equal(settle().expired, false);
+      Object.assign(items.find(n => n.id !== id)!, { resolution: '4k' });
+      assert.deepEqual(settle().answer.selected, ['已过期']);
+    }
+  }
+  console.log('[U1.4] 生图/视频审批编辑、控制台三种挂载时序及整卡过期保护通过');
   const safe = new Function(engineSlice(engineSource, 'function approvalSafeRect(', '/** Pin / 搜索') +
     'return approvalSafeRect')();
   const view = { left: 20, top: 40, width: 1000, height: 800 };
@@ -8129,6 +8189,40 @@ async function checkApprovalIntegrity() {
   console.log('[审批一致性] 末轮收口、落盘校验、锚点分类、工具日志、审批标题、作业收口通过');
 }
 await checkApprovalIntegrity();
+
+// 混合批次故意先声明下游，验证临时引用解析后再定位。
+for (const count of [2, 3, 4]) {
+  const images = Array.from({ length: count }, (_, i) => ({
+    nodeType: 'generator', tempId: 'art' + i, initialParams: { ratio: i === 1 ? '9:16' : '16:9' },
+  }));
+  const placed: Record<string, unknown>[] = [];
+  const ctx = {
+    ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+    turnIdMap: {}, liveCreatedNodeIds: [], resolveCleanNodePosition: resolveLanePosition,
+    patchCanvas: (ops: CanvasPatchOp[]) => {
+      for (const op of ops) if (op.op === 'upsert_node') placed.push(op.node);
+      return { updated_at: 1, nodes: placed, connections: [] };
+    },
+  };
+  await executeLiveTool({ id: 'row', type: 'function', function: {
+    name: 'create_canvas_nodes', arguments: JSON.stringify({ nodes: [
+      { nodeType: 'video', initialParams: { prompt: '{{art0}}' } }, ...images,
+    ] }),
+  } }, ctx as unknown as Parameters<typeof executeLiveTool>[1]);
+  assert.equal(placed.length, count + 1);
+  const [video, ...row] = placed;
+  const right = (n: Record<string, unknown>) => Number(n.x) + estimateNodeSize(n).w;
+  for (let i = 1; i < Math.min(count, 3); i++) {
+    assert.equal(row[i].y, row[0].y);
+    assert.ok(Number(row[i].x) > right(row[i - 1]));
+  }
+  if (count === 4) {
+    assert.equal(row[3].x, row[0].x);
+    assert.ok(Number(row[3].y) >= Number(row[0].y) + Math.max(...row.slice(0, 3).map(n => estimateNodeSize(n).h)) + 300);
+  }
+  assert.ok(Number(video.x) > Math.max(...row.map(right)));
+}
+console.log('[U1.4] 批量创建 2–4 张混合画幅、换行留空及下游视频避让通过');
 
 // Batch 1：走真实工具入口，使用内存画布。
 async function checkBatchOneGuards() {

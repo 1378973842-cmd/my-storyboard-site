@@ -28021,11 +28021,6 @@ function genDockShellHtml(node, opts={}){
 function renderGeneratorBody(node){
     const wrap = document.createElement('div');
     wrap.className = 'generator-body gen-stage-only';
-    if(imageProviderIsListed(node.apiProvider)) node.apiProvider = resolveImageProviderId(node.apiProvider || '');
-    const migratedModel = normalizeLegacyImageModelId(node.model);
-    if(migratedModel !== String(node.model || '').trim()) node.model = migratedModel;
-    const imageProviderModels = providerImageModels(resolveImageProviderId(node.apiProvider || ''));
-    if(!imageProviderModels.length) node.model = '';
     wrap.innerHTML = `${nodeFloatTitleHtml(node)}<div class="gen-stage-slot">${renderGenStageHtml(node)}</div>`;
     refreshGenStage(wrap, node);
     refreshIcons(wrap);
@@ -28149,17 +28144,6 @@ function positionImageGenDock(node){
 }
 function bindImageGenDockControls(wrap, node){
     if(!node || node.type !== 'generator') return;
-    if(imageProviderIsListed(node.apiProvider)) node.apiProvider = resolveImageProviderId(node.apiProvider || '');
-    const migratedModel = normalizeLegacyImageModelId(node.model);
-    if(migratedModel !== String(node.model || '').trim()) node.model = migratedModel;
-    const models = providerImageModels(node.apiProvider);
-    const resolvedModel = resolveImageModel(node.model);
-    // 模型不在当前 provider 列表时保留已选值（下拉会补 orphan option），禁止打回 models[0]=nano
-    if(!models.length && !resolvedModel) node.model = '';
-    else if(resolvedModel) node.model = resolvedModel;
-    else node.model = models[0] || '';
-    if(node.prompt == null) node.prompt = '';
-    node.count = Math.max(1, Math.min(8, Number(node.count || 1)));
     const providerSelect = wrap.querySelector('.provider-select');
     const modelSelect = wrap.querySelector('.model-select');
     const gearBtn = wrap.querySelector('.gen-dock-gear');
@@ -28192,7 +28176,8 @@ function bindImageGenDockControls(wrap, node){
     const refreshSizeSelectUi = (selectEl) => {
         selectEl?.__canvasCustomSelect?.refresh?.();
     };
-    const syncSizeControlsLite = () => {
+    // 初次挂载只规范化展示副本。用户改选参数时才在真实节点上做联动。
+    const syncSizeControlsLite = (node) => {
         normalizeApiNodeSizeChoice(node);
         const caps = generatorModelCaps(node.model);
         const isNb3 = Boolean(caps.showNb3Panel);
@@ -28217,7 +28202,6 @@ function bindImageGenDockControls(wrap, node){
             }
             const ratioValue = resolveRatioForCaps(node.ratio, caps);
             ratioSelect.value = ratioValue;
-            node.ratio = ratioValue;
             refreshSizeSelectUi(ratioSelect);
         }
         if(resolutionSelect){
@@ -28235,7 +28219,6 @@ function bindImageGenDockControls(wrap, node){
                     ? node.resolution
                     : (effectiveResKeys[0] || '1k');
                 resolutionSelect.value = resolutionValue;
-                node.resolution = resolutionValue;
                 refreshSizeSelectUi(resolutionSelect);
             }
         }
@@ -28324,6 +28307,7 @@ function bindImageGenDockControls(wrap, node){
         const qualityRow = wrap.querySelector('.gen-dock-quality-row');
         if(qualitySelect){
             const showQuality = Boolean(caps.showQuality);
+            if(showQuality) qualitySelect.value = node.quality;
             qualitySelect.classList.toggle('is-hidden', !showQuality);
             qualitySelect.toggleAttribute('hidden', !showQuality);
             if(qualityRow) qualityRow.hidden = !showQuality;
@@ -28368,7 +28352,7 @@ function bindImageGenDockControls(wrap, node){
             const providerModels = providerImageModels(node.apiProvider);
             if(!providerModels.includes(resolveImageModel(node.model))) node.model = providerModels[0] || '';
             if(modelSelect) modelSelect.innerHTML = imageModelOptions(node.model, node.apiProvider);
-            syncSizeControlsLite();
+            syncSizeControlsLite(node);
             scheduleSave();
             positionImageGenDock(node);
         };
@@ -28381,7 +28365,7 @@ function bindImageGenDockControls(wrap, node){
             node.model = e.target.value;
             // 仅当空台可视比例真变了才 morph；改模型常只换 caps，误 morph 会因锚点量尺抖动上移
             const arBefore = genStageTileAspectCss(node);
-            syncSizeControlsLite();
+            syncSizeControlsLite(node);
             const arAfter = genStageTileAspectCss(node);
             if(arBefore !== arAfter) morphEmptyGenStageToConsoleRatio(node);
             else if(imageGenDockNodeId === node.id) positionImageGenDock(node);
@@ -28394,7 +28378,7 @@ function bindImageGenDockControls(wrap, node){
         ratioSelect.onchange = e => {
             e.stopPropagation();
             node.ratio = e.target.value || resolveRatioForCaps('', generatorModelCaps(node.model));
-            syncSizeControlsLite();
+            syncSizeControlsLite(node);
             morphEmptyGenStageToConsoleRatio(node);
             scheduleSave();
         };
@@ -28405,7 +28389,7 @@ function bindImageGenDockControls(wrap, node){
         resolutionSelect.onchange = e => {
             e.stopPropagation();
             node.resolution = e.target.value || '1k';
-            syncSizeControlsLite();
+            syncSizeControlsLite(node);
             scheduleSave();
             positionImageGenDock(node);
         };
@@ -28483,7 +28467,7 @@ function bindImageGenDockControls(wrap, node){
                 node.nb3Background = 'transparent';
                 node.nb3OutputFormat = 'png';
             }
-            syncSizeControlsLite();
+            syncSizeControlsLite(node);
             scheduleSave();
             if(imageGenDockNodeId === node.id) positionImageGenDock(node);
         };
@@ -28506,7 +28490,7 @@ function bindImageGenDockControls(wrap, node){
             e.stopPropagation();
             node.nb3Background = e.target.value || 'auto';
             if(node.nb3Background === 'transparent') node.nb3OutputFormat = 'png';
-            syncSizeControlsLite();
+            syncSizeControlsLite(node);
             scheduleSave();
         };
     }
@@ -28573,7 +28557,7 @@ function bindImageGenDockControls(wrap, node){
             applyCount(Number(node.count || 1) + delta);
         };
     });
-    syncSizeControlsLite();
+    syncSizeControlsLite({...node});
     if(syncConnectedImageBatchMembership(node)) scheduleSave();
     const sources = orderedSources(node, generatorSources(node));
     const allowMultimodalNb3 = isNanoBanana3Model(node.model);
@@ -35853,7 +35837,6 @@ async function runTextNodeChat(nodeId){
 function renderVideoBody(node){
     const wrap = document.createElement('div');
     wrap.className = 'generator-body gen-stage-only';
-    if(node.prompt == null) node.prompt = '';
     if(!Array.isArray(node.history)) node.history = [];
     if(!Array.isArray(node.previewRoundUrls)) node.previewRoundUrls = [];
     wrap.innerHTML = `${nodeFloatTitleHtml(node)}<div class="gen-stage-slot">${renderGenStageHtml(node)}</div>`;
@@ -35862,7 +35845,8 @@ function renderVideoBody(node){
     return wrap;
 }
 /** 视频控制台：比例 / 分辨率 / 时长（对齐图片 dock 芯片条） */
-function videoDockSizePanelHtml(node){
+function videoDockSizePanelHtml(source){
+    const node = {...source};
     applyVideoModelDefaults(node);
     const c = modelProfile(node.model);
     if(!c) return '<span>不支持的视频模型，请重新选择</span>';
@@ -35932,7 +35916,8 @@ function videoDockAdvancedHtml(node){
     `;
 }
 /** 视频生成控制台壳：与图片 Gen Console 同构（提示词 + 参考 + 底栏芯片） */
-function videoDockShellHtml(node){
+function videoDockShellHtml(source){
+    const node = {...source};
     node.apiProvider = resolveVideoProviderId(node.apiProvider || 'runninghub');
     node.model = node.model || providerVideoModels(node.apiProvider)[0] || 'hailuo-h3';
     applyVideoModelDefaults(node);
@@ -36381,10 +36366,6 @@ function bindVideoDockControls(wrap, node){
     const ordered = orderedSources(node, inputSources);
     const imageInputs = ordered.filter(src => src.refs?.length);
     const promptInputs = ordered.filter(src => src.prompt && !src.refs?.length);
-    node.apiProvider = resolveVideoProviderId(node.apiProvider || 'runninghub');
-    node.model = node.model || providerVideoModels(node.apiProvider)[0] || 'hailuo-h3';
-    applyVideoModelDefaults(node);
-    if(node.prompt == null) node.prompt = '';
     const durationBounds = () => videoDurationBounds(node.model);
 
     const localPrompt = wrap.querySelector('.gen-dock-prompt');
@@ -36417,10 +36398,7 @@ function bindVideoDockControls(wrap, node){
     const durationInput = wrap.querySelector('.video-duration');
     const aspectSelect = wrap.querySelector('.video-aspect');
     const resolutionSelect = wrap.querySelector('.video-resolution');
-    if(providerSelect) providerSelect.value = node.apiProvider;
-    if(durationInput) durationInput.value = String(node.duration);
-    if(aspectSelect) aspectSelect.value = node.aspectRatio;
-    if(resolutionSelect) resolutionSelect.value = node.resolution;
+    // 壳已按模型默认值选中控件，绑定事件时保留这些显示值。
     function changeVideoOptions(){
         normalizeVideoOptions(node);
         scheduleSave();
@@ -36492,7 +36470,7 @@ function bindVideoDockControls(wrap, node){
         btn.onclick = e => {
             e.stopPropagation();
             const field = btn.dataset.videoToggle;
-            node[field] = !node[field];
+            node[field] = !btn.classList.contains('active');
             scheduleSave();
             if(imageGenDockNodeId === node.id) remountImageGenDock(node);
             else refreshNodes([node.id]);
@@ -39304,7 +39282,13 @@ function perItemGroupImageRefs(sources, loopCtx){
     const batch = resolvePerItemGroupBatch(sources, loopCtx);
     return batch?.itemRefs?.length >= 2 && !batch.sharedRefs?.length ? batch.itemRefs : null;
 }
-async function buildGeneratorTaskPayload(gen, prompt, refs){
+async function buildGeneratorTaskPayload(source, prompt, refs){
+    // 尺寸计算（含跟随原图）只改本次请求副本，未打开控制台也使用相同模型默认值。
+    const gen = {...source};
+    const caps = generatorModelCaps(gen.model);
+    if(!gen.ratio && gen.resolution !== 'custom') gen.ratio = resolveRatioForCaps('', caps);
+    if(!gen.resolution && caps.showNb3Panel && ['upsample','layer_decompose'].includes(gen.nb3Mode)) gen.resolution = '2k';
+    if(!gen.quality && caps.showQuality) gen.quality = caps.defaultQuality;
     const rawPrompt = prompt || 'Edit the reference images.';
     const payload = {
         prompt: rawPrompt,
@@ -39763,7 +39747,15 @@ async function runVideoNode(nodeId, opts={}){
         rejectCanvasAgentPrecondition(node, '参考素材仍在上传，请稍后再运行', opts);
         return;
     }
-    const issue = videoIssue(cap, node, {images:refs.length, videos:videoRefs.length, audios:audioRefs.length});
+    // 只补缺省值，显式越界参数仍由 videoIssue 拦截。
+    const mode = cap.family === 'happywan' ? node.referenceTaskType : node.omniReferenceTaskType;
+    const options = {
+        ...node,
+        duration:node.duration ?? (mode === 'edit' ? cap.smart : 5),
+        aspectRatio:node.aspectRatio || node.ratio || 'adaptive',
+        resolution:node.resolution || cap.defaultResolution,
+    };
+    const issue = videoIssue(cap, options, {images:refs.length, videos:videoRefs.length, audios:audioRefs.length});
     if(issue){ rejectCanvasAgentPrecondition(node, issue, opts); return; }
     if(cap.frameRoles){
         if(refs[0]) refs[0] = {...refs[0], role:refs.length === 1 && node.singleFrameRole === 'last_frame' ? 'last_frame' : 'first_frame'};
@@ -39777,9 +39769,9 @@ async function runVideoNode(nodeId, opts={}){
         prompt,
         provider_id:resolveVideoProviderId(node.apiProvider || 'comfly'),
         model:cap.id,
-        duration:node.duration ?? 5,
-        aspect_ratio:node.aspectRatio || 'adaptive',
-        resolution:node.resolution || cap.defaultResolution,
+        duration:options.duration,
+        aspect_ratio:options.aspectRatio,
+        resolution:options.resolution,
         images:refs,
         videos:videoRefs.map(ref => ref.url),
         audios:audioRefs.map(ref => ref.url),
@@ -40409,20 +40401,7 @@ export function applyCanvasAgentActions(rawActions=[], session){
                 node.y = point.y;
                 // 本会话创建的节点。闸门只认这个字段，不认用户怎么说。补丁写不进来。
                 if(conversationId) node.agentConversationId = conversationId;
-                // 抬升在这里做，是因为它原本发生在控制台挂载时
-                // （applyVideoModelDefaults 只在挂载、新建、人改模型时跑）。
-                // 惰性抬升有两个问题：
-                // - 用户不点节点时抬升可能根本不发生；
-                //   update 路径更糟，提交时也不抬，4 原样送给海螺；
-                // - 抬升时机不可预测，所以无从记录。
-                // 复用 applyVideoModelDefaults 而不是另写范围判断，
-                // 是为了不制造第七份副本。
-                // 类型判断加在调用点：现有调用方传的都是视频节点，
-                // 共用函数不该为 Agent 路径改。
-                // 人类路径不经过这里，行为不变。
-                // 控制台以后挂上时 videoDockShellHtml 会再跑一次
-                // applyVideoModelDefaults。提前抬过之后那次是幂等空操作。
-                // 惰性抬升没有消失，它变成了兜底。
+                // Agent 创建时记录参数校正，控制台挂载只处理展示副本。
                 if(node.type === 'video') commitAgentVideoParamClamp(node);
                 // dock 在 add 时按当时的 prompt 挂上；同节点后续 refresh 不 remount，这里只对齐 textarea。
                 if(imageGenDockNodeId === node.id && imageGenDockEl){
@@ -40610,7 +40589,7 @@ export function approvalParameterOptions(node){
         if(!c) return controls;
         const mode = videoTaskMode(c, node);
         const res = node.resolution || c.defaultResolution;
-        add('aspectRatio','画幅',node.aspectRatio || 'adaptive',videoRatios(c,res,mode), v => v === 'adaptive' ? '自适应' : v);
+        add('aspectRatio','画幅',node.aspectRatio || node.ratio || 'adaptive',videoRatios(c,res,mode), v => v === 'adaptive' ? '自适应' : v);
         add('resolution','分辨率',res,c.resolutions, v => v.replace(/^native/i,'原生 '));
         const seconds = mode === 'edit' ? [] : Array.from({length:c.max-c.min+1},(_,i) => c.min+i);
         if(c.smart) seconds.unshift(c.smart);

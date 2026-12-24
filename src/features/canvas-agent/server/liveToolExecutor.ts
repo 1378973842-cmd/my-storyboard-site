@@ -8,7 +8,7 @@ import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
 import { extractVideoFrame, compositeVideos } from '../../../services/ffmpegMediaTools.js';
 import { videoCapability, videoIssue } from '../../../lib/videoModelCapabilities.js';
 import { groundedSearch } from '../core/groundedSearch.js';
-import { computeCanvasAutoLayout, markReplacedNodeDeprecated } from '../core/canvasLayout.js';
+import { computeCanvasAutoLayout, markReplacedNodeDeprecated, positionCreatedNodes } from '../core/canvasLayout.js';
 import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/assetImport.js';
 import type { CanvasNodeLike } from '../core/declaredNodes.js';
 import { IMMUTABLE_NODE_MEDIA_FIELDS, UPDATE_PARAM_KEYS, type AgentPlaybook } from '../tools/skillRegistry.js';
@@ -669,7 +669,7 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     }
     return { raw, params, replacedId };
   });
-  for (const { raw, params, replacedId } of requests) {
+  for (const { raw, params } of requests) {
     if (String(params.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
     const type = String(raw.nodeType || 'image');
     const id = `${type === 'video' ? 'vid' : type === 'generator' ? 'gen' : 'img'}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
@@ -679,9 +679,6 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     node.model = normalizedModel.model;
     if (type === 'video') validateAgentVideo(node);
     if (normalizedModel.warning) modelWarnings.set(id, normalizedModel.warning);
-    const pos = ctx.resolveCleanNodePosition(node, nodes, connections);
-    node.x = pos.x;
-    node.y = pos.y;
     if (raw.tempId) {
       const alias = String(raw.tempId);
       if (Object.hasOwn(idMap, alias) || doc.nodes.some(existing => existing.id === alias)) {
@@ -691,16 +688,18 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     }
     created.push(node);
     nodes.push(node);
-    if (replacedId) {
-      const deprecated = markReplacedNodeDeprecated(nodes, replacedId, id);
-      if (deprecated) updated.push(deprecated);
-    }
   }
   const resolvedIdMap = { ...ctx.turnIdMap, ...idMap };
   const autoEdges: Array<Record<string, unknown>> = [];
   for (const node of created) {
     autoEdges.push(...appendAutoReferenceEdges(nodes, connections, String(node.id || ''), node, resolvedIdMap, doc.nodes));
   }
+  positionCreatedNodes(created, doc.nodes, connections, ctx.resolveCleanNodePosition);
+  requests.forEach(({ replacedId }, index) => {
+    if (!replacedId) return;
+    const deprecated = markReplacedNodeDeprecated(nodes, replacedId, String(created[index].id));
+    if (deprecated) updated.push(deprecated);
+  });
   const ops: CanvasPatchOp[] = created.map((node) => ({ op: 'upsert_node', node }));
   for (const node of updated) {
     ops.push({
