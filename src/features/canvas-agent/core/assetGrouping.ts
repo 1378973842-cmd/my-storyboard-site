@@ -57,17 +57,21 @@ function isContainer(node: AssetNode) {
 
 function sizeOf(node: AssetNode) {
   const fallback = estimateNodeSize(node);
+  if (['generator', 'image', 'video'].includes(node.type)) return fallback;
   return {
     w: Number.isFinite(node.w) && node.w > 0 ? node.w : fallback.w,
     h: Number.isFinite(node.h) && node.h > 0 ? node.h : fallback.h,
   };
 }
 
-function layoutFrame(board: Map<string, AssetNode>, frame: AssetNode, members: AssetNode[]) {
+// 服务端按图台比例预排，画布端可用实测世界尺寸复算。只返回几何信息。
+export function assetFrameGeometry(
+  board: ReadonlyMap<string, AssetNode>, frame: AssetNode, members: AssetNode[], measure = sizeOf,
+) {
   const widths = Array<number>(COLUMNS).fill(0);
   const heights: number[] = [];
   members.forEach((node, i) => {
-    const { w, h } = sizeOf(node);
+    const { w, h } = measure(node);
     const row = Math.floor(i / COLUMNS);
     widths[i % COLUMNS] = Math.max(widths[i % COLUMNS], w);
     heights[row] = Math.max(heights[row] || 0, h);
@@ -78,6 +82,7 @@ function layoutFrame(board: Map<string, AssetNode>, frame: AssetNode, members: A
     return starts;
   };
   const cols = offsets(widths, LAYOUT_GAP_X);
+  // 浮标题上探 44px，首行 56px 和行间 80px 已分别留出 12px 和 36px。
   const rows = offsets(heights, LAYOUT_GAP_Y);
   const lastCol = Math.min(members.length, COLUMNS) - 1;
   const w = Math.max(160, PAD_X * 2 + cols[lastCol] + widths[lastCol]);
@@ -92,16 +97,24 @@ function layoutFrame(board: Map<string, AssetNode>, frame: AssetNode, members: A
   for (const other of obstacles) {
     const left = other.x ?? 0, top = other.y ?? 0;
     if (top >= y + h + LAYOUT_SAFE) break;
-    const size = sizeOf(other);
+    const size = measure(other);
     if (left < x + w + LAYOUT_SAFE && left + size.w + LAYOUT_SAFE > x && top + size.h + LAYOUT_SAFE > y) {
       y = top + size.h + LAYOUT_GAP_Y;
     }
   }
+  const positions = members.map((_, i) => ({
+    x: x + PAD_X + cols[i % COLUMNS], y: y + PAD_TOP + rows[Math.floor(i / COLUMNS)],
+  }));
+  return { x, y, w, h, positions };
+}
+
+function layoutFrame(board: Map<string, AssetNode>, frame: AssetNode, members: AssetNode[]) {
+  const { positions, ...bounds } = assetFrameGeometry(board, frame, members);
   members.forEach((node, i) => board.set(node.id, {
-    ...node, x: x + PAD_X + cols[i % COLUMNS], y: y + PAD_TOP + rows[Math.floor(i / COLUMNS)],
+    ...node, ...positions[i],
     agentAssetKind: frame.agentGroup.kind, agentGroupKey: frame.agentGroup.key,
   }));
-  board.set(frame.id, { ...frame, x, y, w, h, items: [...ids] });
+  board.set(frame.id, { ...frame, ...bounds, items: members.map(node => node.id) });
 }
 
 /** 输入为已分配真实 ID 的节点。返回完整节点列表，仅整理本批触及的类别，不接收或改写连线。 */

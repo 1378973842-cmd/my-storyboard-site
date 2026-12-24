@@ -74,7 +74,7 @@ import { sanitizeSvgMarkup } from '../../lib/infiniteCanvas/svgTextEditor';
 import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES } from './core/reactLoopTools';
 import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup } from './core/turnToolHistory';
 import { isNodeExplicitlyDeprecated, computeCanvasAutoLayout, estimateNodeSize, markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
-import { planAssetGroups, type AssetKind, type AssetNode, type CreatedAsset } from './core/assetGrouping';
+import { assetFrameGeometry, planAssetGroups, type AssetKind, type AssetNode, type CreatedAsset } from './core/assetGrouping';
 import { loadCustomAgentPlaybooks, safeSkillSlug, skillAssistant } from './core/skillAssistant';
 import { allCanvasAITools } from './tools/skillRegistry';
 import { runtimeInspectionTools, executeInspectionTool, extractNodeImageUrl, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
@@ -4274,6 +4274,11 @@ assert.doesNotMatch(playbookPanelSource, /canvas-agent-chip-row/);
 assert.doesNotMatch(playbookPanelSource, /chipsInline/);
 // 仅多节点审批预览允许横向滚动，编辑区及其他元素仍不可横向溢出。
 function checkApprovalScroll(css: string) {
+  assert.match(askCardViewSource, /data-scrollable=\{ids\.length > 2 \|\| undefined\}/);
+  assert.match(css, /\.canvas-agent-run-previews\[data-scrollable\]\s*\{[^}]*overflow-x:\s*scroll[^}]*padding-bottom:/);
+  assert.match(css, /\.canvas-agent-run-previews\[data-scrollable\]::-webkit-scrollbar-thumb\s*\{/);
+  assert.doesNotMatch(askCardViewSource, /title="失焦或/);
+  assert.match(css, /\.canvas-agent-run-prompt:focus \+ \.canvas-agent-prompt-hint/);
   assert.match(css, /\.canvas-agent-run-previews\s*\{[^}]*overflow-x:\s*auto/);
   assert.match(css, /\.canvas-agent-run-previews\s*\{[^}]*overscroll-behavior-x:\s*contain/);
   assert.doesNotMatch(css, /\.canvas-agent-(?:run-previews|run-prompt|plan-body)\s*\{[^}]*overscroll-behavior(?:-y)?:\s*contain/);
@@ -10802,6 +10807,80 @@ function checkAgentFrameMembership() {
   }
 }
 checkAgentFrameMembership();
+
+function checkMeasuredAssetFrames() {
+  const fn = (name: string) => engineSlice(engineSource, 'function ' + name + '(', '\n}') + '\n}';
+  const stageSize = new Function('node', `
+    const generatorPreviewUrls = () => [], upstreamReferenceNodeSize = () => ({});
+    ${engineSlice(engineSource, 'const LEGACY_RATIO_TO_ASPECT =', 'const ASPECT_TO_LEGACY_RATIO')}
+    ${engineSlice(engineSource, 'const CANVAS_MEDIA_MIN_EDGE =', ';')};
+    ${['genStageAspectLabelFromNode', 'aspectLabelToCss', 'genStageTileAspectCss',
+      'parseAspectRatioParts', 'canvasFitByMinEdge', 'canvasFitFromAspect'].map(fn).join('\n')}
+    return canvasFitFromAspect(genStageTileAspectCss(node));
+  `);
+  for (const type of ['generator', 'video']) {
+    for (const ratio of ['16:9', '4:3', '1:1', '3:4', '9:16', undefined]) {
+      const n = { type, w: 260, [type === 'video' ? 'aspectRatio' : 'ratio']: ratio };
+      const tile = stageSize(n);
+      const estimate = estimateNodeSize(n);
+      assert.equal(estimate.w, tile.w);
+      const outerHeight = ratio === '4:3' ? 502 : ratio === '16:9' || (!ratio && type === 'video') ? 507 : tile.h;
+      assert.equal(estimate.h, outerHeight, type + ':' + ratio);
+    }
+  }
+  assert.deepEqual(estimateNodeSize({ type: 'image', w: 260 }), { w: 260, h: 260 });
+  assert.deepEqual(estimateNodeSize({ type: 'image', w: 260, ratio: '16:9' }), { w: 882, h: 496 });
+  assert.deepEqual(estimateNodeSize({ type: 'image', w: 340, h: 280, _userSized: true }), { w: 340, h: 280 });
+  const inputs: CreatedAsset[] = [
+    { id: 'portrait', type: 'generator', ratio: '3:4' },
+    { id: 'square', type: 'image', ratio: '1:1' },
+    { id: 'wide', type: 'video', aspectRatio: '16:9', ratio: '9:16' },
+    { id: 'vertical', type: 'video', aspectRatio: '9:16' },
+    { id: 'landscape', type: 'generator', ratio: '4:3' },
+  ];
+  const nodes = planAssetGroups([], inputs.map(n => ({ ...n, w: 260, assetKind: 'shot' })));
+  const frame = nodes.find(n => n.type === 'group')!;
+  const members = nodes.filter(n => n !== frame);
+  const sizes = [[496, 661], [496, 496], [882, 507], [496, 882], [661, 502]];
+  const verify = () => members.forEach(({x, y}, i) => {
+    const [w, h] = sizes[i];
+    assert.ok(x >= frame.x + 24 && y >= frame.y + 56);
+    assert.ok(x + w <= frame.x + frame.w - 24 && y + h <= frame.y + frame.h - 24);
+    for (let j = 0; j < i; j++) {
+      const b = members[j];
+      assert.ok(x >= b.x + sizes[j][0] || b.x >= x + w || y - 44 >= b.y + sizes[j][1] || b.y - 44 >= y + h);
+    }
+  });
+  verify();
+  // 同一批节点解码后变宽、换比例变高。运行真实保护函数，模拟未缩放的 offset 尺寸。
+  const repair = new Function('nodes', 'sizes', 'assetFrameGeometry', `
+    const FRAME_GROUP_PAD_X = 24, FRAME_GROUP_PAD_TOP = 56, FRAME_GROUP_PAD_BOTTOM = 24;
+    const LAYOUT_GAP_X = 120, LAYOUT_GAP_Y = 80;
+    const dragNode = null, pendingNodeDrag = null, resizeNode = null, CSS = {escape: id => id};
+    const scheduleMinimapRender = () => {}, scheduleViewportNodeCull = () => {};
+    const nodesEl = {querySelector: selector => {
+      const index = nodes.findIndex(n => selector.includes('"'+n.id+'"'));
+      const [offsetWidth, offsetHeight] = sizes[index] || [1,1];
+      return {style:{}, offsetWidth, offsetHeight, classList:{contains: () => false}};
+    }};
+    ${fn('isGroupNodeType')}
+    ${fn('repairAgentFrames')}
+    repairAgentFrames(new Set(['portrait', 'square']));
+  `);
+  sizes[0] = [1100, 496];
+  sizes[1] = [496, 1050];
+  frame.agentGroup.managed = false;
+  const manual = structuredClone(nodes);
+  repair(nodes, sizes, assetFrameGeometry);
+  assert.deepEqual(nodes, manual);
+  frame.agentGroup.managed = true;
+  repair(nodes, sizes, assetFrameGeometry);
+  verify();
+  const settled = structuredClone(nodes);
+  repair(nodes, sizes, assetFrameGeometry);
+  assert.deepEqual(nodes, settled);
+}
+checkMeasuredAssetFrames();
 
 function checkAssetGrouping() {
   const labels: Record<AssetKind, string> = {

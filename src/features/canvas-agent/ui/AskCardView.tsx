@@ -55,7 +55,7 @@ function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit,
       ) : null}
       {node?.editablePrompt && onEdit ? (
         <textarea className="canvas-agent-run-prompt" rows={4} aria-label={`${title} · 提示词`}
-          placeholder="输入提示词" title="失焦或 Ctrl / ⌘ + Enter 保存"
+          placeholder="输入提示词" aria-describedby={`prompt-save-${id}`}
           value={draft ?? node.rawPrompt ?? ''}
           onChange={event => onDraft(event.target.value)}
           onKeyDown={event => {
@@ -77,6 +77,9 @@ function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit,
             ? <span key={i} className="canvas-agent-ref-pill is-broken">{part.label}</span>
             : <ReferenceButton key={i} inline item={part} onLocate={onLocate} />)}
         </p>
+      )}
+      {node?.editablePrompt && onEdit && (
+        <small className="canvas-agent-prompt-hint" id={`prompt-save-${id}`}>失焦或 Ctrl / ⌘ + Enter 保存</small>
       )}
       {onEdit && node?.controls?.length ? (
         <div className="canvas-agent-run-controls">
@@ -177,7 +180,7 @@ export function AskCardView({
       {card.mode !== 'approve_run_node' && <h4>{card.question}</h4>}
       {card.context ? <p className="canvas-agent-ask-context">{card.context}</p> : null}
       {card.mode === 'approve_run_node' && card.node_keys?.length ? (
-        <div className="canvas-agent-run-previews">
+        <div className="canvas-agent-run-previews" data-scrollable={ids.length > 2 || undefined}>
           {ids.map(id => (
             <ApprovalPreview key={id} id={id} node={previews?.get(id)} onEdit={onEdit}
               title={previews?.get(id)?.title || nodeLabels?.[id] || '暂无节点预览'}

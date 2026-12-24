@@ -3107,6 +3107,34 @@ details.canvas-agent-turn-label > .canvas-agent-md {
   background: color-mix(in srgb, currentColor 4%, transparent);
   border-radius: 10px;
 }
+.canvas-agent-run-previews[data-scrollable] {
+  --scroll-track: color-mix(in srgb, currentColor 10%, transparent);
+  --scroll-thumb: color-mix(in srgb, currentColor 48%, transparent);
+  overflow-x: scroll;
+  padding-bottom: 8px;
+  scrollbar-color: var(--scroll-thumb) var(--scroll-track);
+}
+.canvas-agent-run-previews[data-scrollable] > .canvas-agent-run-preview {
+  flex: 0 0 max(190px, calc(50% - 4px));
+}
+@supports selector(::-webkit-scrollbar) {
+  .canvas-agent-run-previews[data-scrollable] {
+    scrollbar-width: auto;
+    scrollbar-color: auto;
+  }
+  .canvas-agent-run-previews[data-scrollable]::-webkit-scrollbar { height: 9px; }
+  .canvas-agent-run-previews[data-scrollable]::-webkit-scrollbar-track {
+    background: var(--scroll-track);
+    border-radius: 9px;
+  }
+  .canvas-agent-run-previews[data-scrollable]::-webkit-scrollbar-thumb {
+    background: var(--scroll-thumb);
+    border-radius: 9px;
+  }
+  .canvas-agent-run-previews[data-scrollable]::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in srgb, currentColor 68%, transparent);
+  }
+}
 .canvas-agent-run-preview.is-unchecked { background: transparent; }
 .canvas-agent-run-preview.is-unchecked :is(.canvas-agent-run-prompt, .canvas-agent-run-controls) { opacity: 0.6; }
 .canvas-agent-run-preview-head input[type="checkbox"] {
@@ -3240,6 +3268,15 @@ button.canvas-agent-ref-pill:hover {
   outline: 1px solid var(--dg-border, #474749);
   outline-offset: 2px;
 }
+.canvas-agent-prompt-hint {
+  display: block;
+  visibility: hidden;
+  margin-top: 4px;
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--dg-muted, #afadb2);
+}
+.canvas-agent-run-prompt:focus + .canvas-agent-prompt-hint { visibility: visible; }
 .canvas-agent-run-controls {
   display: flex;
   flex-wrap: wrap;

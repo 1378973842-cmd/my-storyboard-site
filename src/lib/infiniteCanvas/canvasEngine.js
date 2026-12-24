@@ -37,7 +37,8 @@ import { coerceReferenceImageModel, referenceCapsuleLabel, referenceConnectionOr
 import { canvasSaveKind, nextCanvasSaveState } from './canvasSaveState.ts';
 import { bumpCanvasMutation, resetCanvasBridge, setCanvasAgentActivity, syncCanvasBridge } from '../../stores/useCanvasBridgeStore.ts';
 import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../../features/canvas-agent/core/operatingModel.ts';
-import { isNodeExplicitlyDeprecated } from '../../features/canvas-agent/core/canvasLayout.ts';
+import { isNodeExplicitlyDeprecated, LAYOUT_GAP_X, LAYOUT_GAP_Y } from '../../features/canvas-agent/core/canvasLayout.ts';
+import { assetFrameGeometry } from '../../features/canvas-agent/core/assetGrouping.ts';
 import { remoteMutationCandidate } from './canvasMutationMerge.ts';
 import { mergeCanvasThreeWay, normalizeNodeStacks } from './canvasConflictMerge.js';
 import {
@@ -1322,6 +1323,7 @@ let linkGeomFilter = null;
 let layoutLinkRefreshToken = 0;
 let nodeLayoutObserver = null;
 let nodeLayoutRefreshTimer = null;
+let pendingLayoutIds = new Set();
 let resizeNode = null;
 let llmPaneDrag = null;
 let tempLink = null;
@@ -6006,7 +6008,6 @@ function bindNodeLayoutObserver(el){
     if(!nodeLayoutObserver){
         // 在 RO 回调里缓存真实布局尺寸，供端口锚点使用（避免在能量动画路径读 offset 强制布局）
         nodeLayoutObserver = new ResizeObserver((entries) => {
-            const dirty = new Set();
             for(const entry of entries || []){
                 const target = entry?.target;
                 const id = target?.dataset?.id;
@@ -6017,10 +6018,14 @@ function bindNodeLayoutObserver(el){
                 const h = Math.round(target.offsetHeight || 0);
                 if(w > 0) n._layoutW = w;
                 if(h > 0) n._layoutH = h;
-                dirty.add(id);
+                pendingLayoutIds.add(id);
             }
             clearTimeout(nodeLayoutRefreshTimer);
-            nodeLayoutRefreshTimer = setTimeout(() => {
+            nodeLayoutRefreshTimer = setTimeout(function flushLayout(){
+                const dirty = pendingLayoutIds;
+                pendingLayoutIds = new Set();
+                repairAgentFrames(dirty);
+                if(pendingLayoutIds.size) nodeLayoutRefreshTimer = setTimeout(flushLayout, 80);
                 scheduleLinkGeometryRefresh(dirty.size ? dirty : null);
                 // 节点真实高度落稳后重贴浮动控制台（视频空台改比例后尤甚）
                 if(imageGenDockNodeId && dirty.has(imageGenDockNodeId)){
@@ -8060,6 +8065,7 @@ function abortCanvasMediaLoads(){
         clearTimeout(nodeLayoutRefreshTimer);
         nodeLayoutRefreshTimer = null;
     }
+    pendingLayoutIds.clear();
     if(typeof _imageBatchRelayoutTimers !== 'undefined'){
         _imageBatchRelayoutTimers.forEach(timer => clearTimeout(timer));
         _imageBatchRelayoutTimers.clear();
@@ -10829,6 +10835,51 @@ function groupGridMetrics(group, children){
         childW: Math.max(...metrics.map(m => m.w), 180),
         childH: Math.max(...metrics.map(m => m.h), 120),
     };
+}
+// 图片解码、图台换比例后，仅修复越界或挤到一起的托管成员。正常手排不动。
+function repairAgentFrames(dirty){
+    const frames = nodes.filter(g => g.type === 'group' && g.agentGroup?.managed === true
+        && !g.locked && Array.isArray(g.items) && g.items.some(id => dirty.has(id))
+        && [g.name, g.floatTitle].every(t => t == null || t === g.agentGroup.label));
+    if(!frames.length || !nodesEl) return;
+    const board = new Map(nodes.map(n => [n.id, n]));
+    const owners = new Map();
+    for(const group of nodes){
+        if(!isGroupNodeType(group.type) || !Array.isArray(group.items)) continue;
+        for(const id of group.items) owners.set(id, owners.has(id) ? null : group.id);
+    }
+    const element = n => nodesEl.querySelector(`.node[data-id="${CSS.escape(n.id)}"]`);
+    for(const frame of frames){
+        const members = frame.items.map(id => board.get(id));
+        if(members.some(n => !n || n.locked || n.agentGroupOptOut || isGroupNodeType(n.type) || owners.get(n.id) !== frame.id)) continue;
+        const els = members.map(element);
+        const shell = element(frame);
+        if(!shell || els.some(el => !el?.offsetWidth || !el.offsetHeight)) continue;
+        if(dragNode || pendingNodeDrag || resizeNode || els.some(el => el.classList.contains('is-aspect-morph'))){
+            pendingLayoutIds.add(members[0].id);
+            continue;
+        }
+        const boxes = members.map((n, i) => ({x:n.x, y:n.y, w:els[i].offsetWidth, h:els[i].offsetHeight}));
+        // 标题在图台上方 44px，56px 顶距包含标题；两行之间预留标题和呼吸空间。
+        const unsafe = boxes.some((a, i) => a.x < frame.x + FRAME_GROUP_PAD_X || a.y < frame.y + FRAME_GROUP_PAD_TOP
+            || a.x + a.w > frame.x + frame.w - FRAME_GROUP_PAD_X
+            || a.y + a.h > frame.y + frame.h - FRAME_GROUP_PAD_BOTTOM
+            || boxes.some((b, j) => j < i && a.x < b.x + b.w + LAYOUT_GAP_X && b.x < a.x + a.w + LAYOUT_GAP_X
+                && a.y < b.y + b.h + LAYOUT_GAP_Y && b.y < a.y + a.h + LAYOUT_GAP_Y));
+        if(!unsafe) continue;
+        const measured = new Map(members.map((n, i) => [n.id, boxes[i]]));
+        const {positions, ...bounds} = assetFrameGeometry(board, frame, members, n => measured.get(n.id) || nodeRect(n));
+        // 只同步几何，不重建节点、不发起保存，避免只读挂载使审批卡变灰。
+        Object.assign(frame, bounds);
+        Object.assign(shell.style, {left:frame.x+'px', top:frame.y+'px', width:frame.w+'px', height:frame.h+'px'});
+        members.forEach((n, i) => {
+            Object.assign(n, positions[i]);
+            Object.assign(els[i].style, {left:n.x+'px', top:n.y+'px'});
+            dirty.add(n.id);
+        });
+        scheduleMinimapRender();
+        scheduleViewportNodeCull();
+    }
 }
 /** 框组：只扩外框包住成员，不重排内部；顶边加大以包住子图浮标 */
 function fitGroupFrameToChildren(group, opts={}){

@@ -8,8 +8,36 @@ export const LAYOUT_COL_ANCHOR = 120;
 export const LAYOUT_COL_VIDEO = 1122;
 export const LAYOUT_COL_POST = 2124;
 
+const legacyRatios: Record<string, string> = {
+  square: '1:1', portrait: '2:3', landscape: '3:2', portrait43: '3:4', landscape43: '4:3', story: '9:16', wide: '16:9',
+};
+
 export function estimateNodeSize(node: LayoutNode): { w: number; h: number } {
-  const ratio = String(node.ratio || node.aspectRatio || (node.initialParams as Record<string, unknown> | undefined)?.ratio || '16:9');
+  const type = autoNodeType(node);
+  const params = node.initialParams as LayoutNode | undefined;
+  const imageRatio = node.ratio || params?.ratio;
+  const videoRatio = node.aspectRatio || params?.aspectRatio;
+  let ratio = String(type === 'video' ? videoRatio || imageRatio || '' : imageRatio || videoRatio || '').trim();
+  if (['generator', 'image', 'video'].includes(type)) {
+    // 自动图台的 w=260 是数据层基宽。与 genStageTileAspectCss / canvasFitByMinEdge 同步。
+    const w = Number(node.w), h = Number(node.h);
+    const sized = Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0;
+    if (sized && (node._userSized || type !== 'video')) return { w, h: Math.max(96, h) };
+    if (type === 'image' && !ratio && !node.url) return { w: w > 0 ? w : 260, h: 260 };
+    if (ratio === 'custom' || ratio === 'source') ratio = String(node.customRatio || params?.customRatio || '');
+    if (Object.hasOwn(legacyRatios, ratio)) ratio = legacyRatios[ratio];
+    const pair = ratio.match(/^(\d+)\s*[:/]\s*(\d+)$/);
+    const natural = node._stageAspect as LayoutNode | undefined;
+    const fallback = type === 'video' ? 16 / 9 : type === 'generator' ? 2 / 3 : 1;
+    const aspect = Number(natural?.nw) / Number(natural?.nh) || (pair ? Number(pair[1]) / Number(pair[2]) : fallback);
+    const ar = Number.isFinite(aspect) && aspect > 0 ? aspect : fallback;
+    const edge = type === 'image' && Number(node._fitMinEdge) > 0 ? Math.max(48, Number(node._fitMinEdge)) : 496;
+    const width = Math.round(edge * Math.max(1, ar));
+    // .node-body 每侧 12px，远景为 6px，图片为 0。横图计入外壳，竖图按无内边距的上界预留。
+    const inset = type === 'image' ? 0 : 24;
+    const height = Math.max(edge / Math.min(1, ar), (width - inset) / ar + inset);
+    return { w: width, h: Math.max(96, Math.round(height)) };
+  }
   if (/9\s*:\s*16/.test(ratio)) return { w: 496, h: 882 };
   if (/1\s*:\s*1/.test(ratio)) return { w: 600, h: 600 };
   return { w: 882, h: 496 };
