@@ -40,7 +40,7 @@ import { turnStatePrefix } from '../core/turnState.js';
 import type { ActionProposal, CanvasAction } from '../types.js';
 import { appendCanvasAgentMessage, discardPendingRunProposals, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, setAutoCanvasAgentConversationTitle, type CanvasAgentConversation } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
-import { assertAgentCanvasWrite, executeLiveTool, hasChangedRunConfig, type LiveToolContext } from './liveToolExecutor.js';
+import { assertAgentCanvasWrite, executeLiveTool, groupedCreationOps, hasChangedRunConfig, type LiveToolContext } from './liveToolExecutor.js';
 import { initCanvasAgentTraceSchema, recordAgentTrace, type AgentTraceInput } from './agentTraceStore.js';
 import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
 import { countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
@@ -4395,6 +4395,18 @@ export function registerCanvasAgentRoutes(
           const doc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
           const existingNodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
           assertAgentActionsUnlocked(actions, existingNodes);
+          const originalCount = existingNodes.length;
+          // 兼容路径的 CanvasAction 不含分类提示，按 tempId 回查，避免动作过滤后错位。
+          const hints = new Map<string, Record<string, unknown>>();
+          for (const call of actionCalls) {
+            if (call.function.name !== 'create_canvas_nodes') continue;
+            const { nodes } = safeArgs(call);
+            if (!Array.isArray(nodes)) continue;
+            for (const raw of nodes.slice(0, 20)) {
+              const key = String(raw?.tempId || '').trim();
+              if (key) hints.set(key, raw);
+            }
+          }
           const existingConnections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
           const idMap: Record<string, string> = {};
           const created: Array<Record<string, unknown>> = [];
@@ -4446,7 +4458,6 @@ export function registerCanvasAgentRoutes(
             if (action.tempId) idMap[action.tempId] = realId;
             created.push(node);
             existingNodes.push(node);
-            patchOps.push({ op: 'upsert_node', node });
             if (oldId) {
               const deprecated = markReplacedNodeDeprecated(existingNodes, oldId, realId);
               if (deprecated) {
@@ -4487,6 +4498,8 @@ export function registerCanvasAgentRoutes(
             updated.push(target);
             patchOps.push({ op: 'patch_node', nodeId: String(target.id || ''), patch });
           }
+          patchOps.push(...groupedCreationOps(existingNodes.slice(0, originalCount), created,
+            created.map(node => hints.get(String(node.tempId)))));
           if (newEdges.length) patchOps.push({ op: 'add_edges', edges: newEdges });
           const patched = patchAgentCanvas(conversation.canvas_id, patchOps, {
             userId: req.authUser?.id || '',
@@ -4503,7 +4516,7 @@ export function registerCanvasAgentRoutes(
           );
           sendEvent(res, {
             type: 'canvas_mutated',
-            nodes: [...created, ...updated],
+            nodes: patched.mutatedNodes,
             connections: patched.connections,
             updated_at: patched.updated_at,
           });
@@ -4564,7 +4577,7 @@ export function registerCanvasAgentRoutes(
               ? { ...action, nodeId: idMap[action.nodeId] || action.nodeId }
               : action);
         } catch (error) {
-          if ((error as { code?: string })?.code === 'AGENT_NODE_LOCKED') throw error;
+          if ((error as { code?: string })?.code === 'AGENT_NODE_LOCKED' || (error as { status?: number })?.status === 409) throw error;
           console.warn('[canvas-agent] direct canvas write failed:', error instanceof Error ? error.message : String(error));
         }
       }

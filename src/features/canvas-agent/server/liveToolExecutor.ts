@@ -1,6 +1,7 @@
 import { assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../core/operatingModel.js';
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
 import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
 import type { CanvasPatchOp } from '../../../services/infiniteCanvasStore.js';
@@ -9,6 +10,7 @@ import { extractVideoFrame, compositeVideos } from '../../../services/ffmpegMedi
 import { videoCapability, videoIssue } from '../../../lib/videoModelCapabilities.js';
 import { groundedSearch } from '../core/groundedSearch.js';
 import { computeCanvasAutoLayout, markReplacedNodeDeprecated, positionCreatedNodes } from '../core/canvasLayout.js';
+import { planAssetGroups, type AssetNode, type CreatedAsset } from '../core/assetGrouping.js';
 import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/assetImport.js';
 import type { CanvasNodeLike } from '../core/declaredNodes.js';
 import { IMMUTABLE_NODE_MEDIA_FIELDS, UPDATE_PARAM_KEYS, type AgentPlaybook } from '../tools/skillRegistry.js';
@@ -649,6 +651,42 @@ function appendAutoReferenceEdges(
   return newEdges;
 }
 
+// 两条落板路径共用同一份节点差量。分组只参与布局，不接收连线，也不增加运行目标。
+export function groupedCreationOps(
+  existing: Record<string, unknown>[],
+  created: Record<string, unknown>[],
+  hints: (Record<string, unknown> | undefined)[],
+): CanvasPatchOp[] {
+  if (!created.length) return [];
+  const assets = created.map((node, i) => {
+    // 分类提示只读节点项顶层，initialParams 不能伪造托管状态。
+    const { assetKind, groupLabel } = hints[i] ?? {};
+    const asset = { ...node } as CreatedAsset;
+    asset.assetKind = typeof assetKind === 'string' ? assetKind as CreatedAsset['assetKind'] : undefined;
+    asset.groupLabel = typeof groupLabel === 'string' ? groupLabel : undefined;
+    delete asset.agentGroup;
+    delete asset.agentGroupKey;
+    delete asset.agentAssetKind;
+    delete asset.agentGroupOptOut;
+    return asset;
+  });
+  const before = new Map(existing.map(node => [node.id, node]));
+  const ops: CanvasPatchOp[] = [];
+  for (const node of planAssetGroups(existing as AssetNode[], assets)) {
+    const old = before.get(node.id);
+    if (!old) {
+      ops.push({ op: 'upsert_node', node });
+    } else if (old !== node) {
+      const patch: Record<string, unknown> = {};
+      for (const key of ['x', 'y', 'w', 'h', 'items', 'agentAssetKind', 'agentGroupKey']) {
+        if (!isDeepStrictEqual(old[key], node[key])) patch[key] = node[key];
+      }
+      if (Object.keys(patch).length) ops.push({ op: 'patch_node', nodeId: node.id, patch });
+    }
+  }
+  return ops;
+}
+
 async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const doc = readCanvasDoc(ctx);
   const nodes = doc.nodes.map(node => ({ ...node }));
@@ -702,7 +740,7 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     const deprecated = markReplacedNodeDeprecated(nodes, replacedId, String(created[index].id));
     if (deprecated) updated.push(deprecated);
   });
-  const ops: CanvasPatchOp[] = created.map((node) => ({ op: 'upsert_node', node }));
+  const ops = groupedCreationOps(nodes.slice(0, doc.nodes.length), created, requests.map(r => r.raw));
   for (const node of updated) {
     ops.push({
       op: 'patch_node',
@@ -725,7 +763,7 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
   for (const node of created) {
     if (node.type === 'generator' || node.type === 'video') ctx.liveCreatedNodeIds.push(String(node.id));
   }
-  ctx.notifyCanvasMutation([...created, ...updated], patched.connections, patched.updated_at);
+  ctx.notifyCanvasMutation(patched.nodes, patched.connections, patched.updated_at);
   if (created.length) {
     ctx.appendEffectedNodes(created.map((node) => ({
       id: String(node.id || ''),

@@ -9067,6 +9067,97 @@ const patchRoot = mkdtempSync(path.join(tmpdir(), 'canvas-patch-'));
 try {
   initInfiniteCanvasStore(patchRoot);
   const patchCtx = { userId: 'patch-user' };
+  async function checkGroupedCanvasWrites() {
+    // U3.4：真实工具入口 → 单次增量写入 → 重新读取临时画布。
+    const board = createCanvas({ title: 'asset-groups' }, patchCtx);
+    const read = () => {
+      const doc = getCanvas(board.id, true, patchCtx);
+      return { nodes: doc.nodes as AssetNode[], connections: doc.connections as CanvasSnapshot['connections'] };
+    };
+    const writes: CanvasPatchOp[][] = [];
+    const notices: Record<string, unknown>[][] = [];
+    const conflict = Object.assign(new Error('画布版本冲突'), { status: 409 });
+    let rejectWrite = false;
+    const create = async (...nodes: Record<string, unknown>[]) => {
+      const ctx = {
+        ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+        turnIdMap: {}, liveCreatedNodeIds: [], resolveCleanNodePosition: resolveLanePosition,
+        readCanvasDoc: read,
+        patchCanvas: (ops: CanvasPatchOp[]) => {
+          writes.push(ops);
+          assertAgentCanvasWrite(read().nodes, ops);
+          if (rejectWrite) throw conflict;
+          const result = patchCanvas(board.id, ops, patchCtx);
+          return { ...result, nodes: result.mutatedNodes };
+        },
+        notifyCanvasMutation: (changed: Record<string, unknown>[]) => notices.push(changed),
+      } as unknown as Parameters<typeof executeLiveTool>[1];
+      const count = writes.length;
+      const result = await executeLiveTool({ id: 'group', type: 'function', function: {
+        name: 'create_canvas_nodes', arguments: JSON.stringify({ nodes }),
+      } }, ctx);
+      const receipt = JSON.parse(result.content);
+      assert.equal(writes.length, count + 1);
+      assert.equal(receipt.createdNodes.length, nodes.length);
+      assert.deepEqual(ctx.liveCreatedNodeIds, Object.values(receipt.idMap));
+      const ops = writes[count];
+      assert.ok(ops.every(op => op.op === 'upsert_node' || op.op === 'patch_node'));
+      assert.deepEqual(notices.at(-1)!.map(n => n.id), ops.map(op => op.op === 'upsert_node' ? op.node.id : op.nodeId));
+      return receipt.idMap as Record<string, string>;
+    };
+    const character = (tempId: string) => ({
+      nodeType: 'generator', tempId, assetKind: 'character',
+      initialParams: { prompt: '白底', assetKind: 'prop', groupLabel: '伪造', agentGroupOptOut: true },
+    });
+    const { a } = await create(character('a'));
+    const [first] = read().nodes;
+    assert.equal(read().nodes.length, 1);
+    assert.equal(first.agentGroupKey, 'character');
+    const edges = [{ id: 'ref', from: 'source', to: a }];
+    // 右侧障碍使新框整体避让，旧成员只需改 y。
+    const source = { id: 'source', type: 'image', url: 'ref.png', x: first.x + 400, y: first.y,
+      title: '角色参考', agentGroupOptOut: true };
+    saveCanvas(board.id, { nodes: [first, source], connections: edges }, patchCtx);
+    const digest = runScopeDigest(read().nodes, [a], edges);
+    const { b } = await create(character('b'));
+    const frame = read().nodes.find(n => n.type === 'group')!;
+    assert.deepEqual(frame.items, [a, b]);
+    assert.equal(frame.agentGroup.managed, true);
+    assert.deepEqual(writes[1].filter(op => op.op === 'patch_node'),
+      [{ op: 'patch_node', nodeId: a, patch: { y: frame.y + 56 } }]);
+    assert.deepEqual(read().nodes.find(n => n.id === a), { ...first, y: frame.y + 56 });
+    assert.deepEqual(read().nodes.find(n => n.id === source.id), source);
+    const { c } = await create({ nodeType: 'generator', tempId: 'c', initialParams: { title: '角色定妆', prompt: '白底' } });
+    const expanded = read().nodes.find(n => n.id === frame.id)!;
+    assert.deepEqual(expanded.items, [a, b, c]);
+    assert.deepEqual(writes[2].filter(op => op.op === 'patch_node'),
+      [{ op: 'patch_node', nodeId: frame.id, patch: { w: expanded.w, items: [a, b, c] } }]);
+    for (const manual of [{ floatTitle: '手工改名' }, { agentGroup: { ...expanded.agentGroup, managed: false } }]) {
+      const protectedFrame = { ...expanded, ...manual };
+      saveCanvas(board.id, { nodes: read().nodes.map(n => n.id === frame.id ? protectedFrame : n), connections: edges }, patchCtx);
+      await create(character('extra'));
+      assert.deepEqual(read().nodes.find(n => n.id === frame.id), protectedFrame);
+    }
+    const shot = (tempId: string) => ({ nodeType: 'generator', tempId, groupLabel: ' 第1场 · 门口 ', initialParams: { prompt: '雨夜' } });
+    const { left, right } = await create(shot('left'), shot('right'));
+    assert.equal(writes.at(-1)!.length, 3);
+    assert.deepEqual(read().nodes.find(n => n.name === '第1场 · 门口')?.items, [left, right]);
+    const saved = read();
+    assert.ok(saved.nodes.every(n => !('assetKind' in n) && !('groupLabel' in n)));
+    assert.deepEqual(saved.connections, edges);
+    assert.equal(runScopeDigest(saved.nodes, [a], saved.connections), digest);
+    const count = notices.length;
+    await assert.rejects(create(shot('x'), { ...shot('y'), initialParams: { prompt: '{{missing_ref}}' } }), /节点不存在/);
+    assert.equal(writes.length, count);
+    rejectWrite = true;
+    await assert.rejects(create(shot('x'), shot('y')), error => error === conflict);
+    assert.equal(notices.length, count);
+    assert.deepEqual(read(), saved);
+    assert.match(liveRouteSource, /patchOps\.push\(\.\.\.groupedCreationOps\([\s\S]*?patchAgentCanvas\(conversation\.canvas_id, patchOps/);
+    assert.match(liveRouteSource, /status === 409\) throw error;\s*console\.warn\('\[canvas-agent\] direct canvas write failed/);
+    console.log('[U3.4] 分组原子落板、最小差量、手动保护、指纹与连线、校验失败及 409 通过');
+  }
+  await checkGroupedCanvasWrites();
   {
     // 直接执行引擎函数，替换浏览器 DOM、撤销和事件出口。
     const names = ['serializableCanvasNode', 'normalizePinColor', 'canvasStacks', 'stackMemberHidden',
