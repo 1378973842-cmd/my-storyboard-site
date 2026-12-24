@@ -30,6 +30,13 @@ export type ApprovalControl = {
   options: { value: string; label: string }[];
 };
 export function approvalNodeTitle(node: Record<string, unknown>): string;
+type ReferenceModule = typeof import('../videoPromptReferences');
+export function approvalReferenceData(
+  node: Record<string, unknown>, sources: Parameters<ReferenceModule['buildVideoReferenceIndex']>[0], text: string,
+): {
+  entries: ReturnType<ReferenceModule['buildVideoReferenceIndex']>['entries'];
+  parts: ReturnType<ReferenceModule['videoPromptParts']>;
+};
 export function isPlainApprovalPrompt(text: string): boolean;
 export function approvalParameterOptions(node: Record<string, unknown>): ApprovalControl[];
 export function editApprovalParameter(nodeId: string, key: ApprovalControl['key'], value: string): Record<string, unknown>;

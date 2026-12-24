@@ -1,8 +1,27 @@
 import { useEffect, useState } from 'react';
+import { Film, Image as ImageIcon, Music2 } from 'lucide-react';
 import { ASK_DEFAULT, RUN_EDIT_FIRST, type AskAnswer, type AskCard } from '../core/askCard';
-import type { ApprovalControl, ApprovalNodePreview } from '../core/canvasFacade';
+import type { ApprovalControl, ApprovalNodePreview, ApprovalReference } from '../core/canvasFacade';
 
 type EditParameter = (nodeId: string, field: ApprovalControl['key'], value: string) => void;
+
+function ReferenceButton({ item, inline, onLocate }: {
+  item: ApprovalReference; inline?: boolean; onLocate?: (id: string) => void;
+}) {
+  const Icon = item.kind === 'video' ? Film : item.kind === 'audio' ? Music2 : ImageIcon;
+  const [failedUrl, setFailedUrl] = useState('');
+  const locate = () => onLocate?.(item.nodeId);
+  return (
+    <button type="button" className={inline ? 'canvas-agent-ref-pill' : 'canvas-agent-ref-thumb'}
+      title={`双击定位到「${item.title}」`} aria-label={`${item.label}，定位到${item.title}`}
+      onDoubleClick={locate} onClick={event => { if (event.detail === 0) locate(); }}>
+      {item.thumbUrl && item.thumbUrl !== failedUrl
+        ? <img src={item.thumbUrl} alt="" draggable={false} loading="lazy" onError={() => setFailedUrl(item.thumbUrl)} />
+        : <Icon aria-hidden="true" size={inline ? 13 : 18} />}
+      {inline ? item.label : <span>{item.index}</span>}
+    </button>
+  );
+}
 
 function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit, draft, onDraft }: {
   draft?: string;
@@ -12,7 +31,7 @@ function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit,
   title: string;
   checked: boolean;
   onToggle: () => void;
-  onLocate: () => void;
+  onLocate?: (id: string) => void;
   onEdit?: EditParameter;
 }) {
   const params = node ? [
@@ -23,9 +42,16 @@ function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit,
     <article className={`canvas-agent-run-preview${checked ? '' : ' is-unchecked'}`}>
       <div className="canvas-agent-run-preview-head">
         <input type="checkbox" aria-label={`选择「${title}」`} checked={checked} onChange={onToggle} />
-        <button type="button" title={`定位到「${title}」`} onClick={onLocate}>{title}</button>
-        {node?.prompt && <button type="button" onClick={onLocate}>查看提示词</button>}
+        <button type="button" title={`定位到「${title}」`} onClick={() => onLocate?.(id)}>{title}</button>
+        {node?.prompt && <button type="button" onClick={() => onLocate?.(id)}>查看提示词</button>}
       </div>
+      {node?.references.length ? (
+        <div className="canvas-agent-ref-strip" role="group" aria-label="参考素材">
+          {node.references.map(ref => (
+            <ReferenceButton key={ref.kind + ref.index} item={ref} onLocate={onLocate} />
+          ))}
+        </div>
+      ) : null}
       {node?.editablePrompt && onEdit ? (
         <textarea className="canvas-agent-run-prompt" rows={4} aria-label={`${title} · 提示词`}
           placeholder="输入提示词" title="失焦或 Ctrl / ⌘ + Enter 保存"
@@ -44,7 +70,13 @@ function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit,
             onEdit(id, 'prompt', draft);
           }}
         />
-      ) : node && <p className="canvas-agent-run-prompt" tabIndex={0}>{node.prompt}</p>}
+      ) : node && (
+        <p className="canvas-agent-run-prompt" tabIndex={0}>
+          {node.promptParts.map((part, i) => 'text' in part ? part.text : part.broken
+            ? <span key={i} className="canvas-agent-ref-pill is-broken">{part.label}</span>
+            : <ReferenceButton key={i} inline item={part} onLocate={onLocate} />)}
+        </p>
+      )}
       {onEdit && node?.controls?.length ? (
         <div className="canvas-agent-run-controls">
           {node.controls.map(({ key, label, options, value }) => {
@@ -127,7 +159,7 @@ export function AskCardView({
               onDraft={value => setPromptDraft(value === undefined || value === previews?.get(id)?.rawPrompt ? null : { id, value })}
               checked={!excluded.includes(id)}
               onToggle={() => setExcluded(old => old.includes(id) ? old.filter(item => item !== id) : [...old, id])}
-              onLocate={() => onLocateNode?.(id)} />
+                onLocate={onLocateNode} />
           ))}
         </div>
       ) : card.node_keys?.length ? (

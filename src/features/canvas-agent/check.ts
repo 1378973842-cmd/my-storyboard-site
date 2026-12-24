@@ -1,5 +1,5 @@
 import { storyboardVideoPlan, deriveStoryboardFromDraft } from './core/storyboardDerive';
-import { buildVideoReferenceIndex, videoPromptParts } from '../../lib/videoPromptReferences';
+import { bindLegacyVideoPrompt, buildVideoReferenceIndex, videoPromptParts } from '../../lib/videoPromptReferences';
 import { VIDEO_MODELS, videoCapability, videoRatios, videoIssue } from '../../lib/videoModelCapabilities.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -3622,6 +3622,9 @@ function checkApprovalComposer() {
   assert.match(approvalPanelSource, /canvas-agent-run-approval[\s\S]*aria-expanded=\{!approvalCollapsed\}[\s\S]*submitAsk\(approvalId, answer, selectedIds\)[\s\S]*\{showComposer && \(\s*<div className="canvas-agent-composer"/);
   assert.match(approvalPanelSource, /if \(!pendingRun\) void ackAgentJob\(previousJob, 'finish'/);
   assert.match(approvalPanelSource, /<fieldset disabled=\{approvalBusy\} inert=\{approvalCollapsed\}>/);
+  const header = approvalPanelSource.split('canvas-agent-ask-dock canvas-agent-run-approval">')[1].split('<fieldset')[0];
+  assert.match(header, /<div className="canvas-agent-ask-dock-head">\s*<span>运行审批待确认[^<]+<\/span>\s*<button[^>]*aria-expanded=\{!approvalCollapsed\}\s+onClick=/);
+  assert.equal(header.match(/onClick=/g)?.length, 1);
   assert.match(approvalPanelSource, /const submitAsk =[\s\S]*?approvalBlocked\(\).*return;\s*askedRef.current.add\(key\)/);
   assert.match(approvalPanelSource, /expireRunApproval\(previous.approvalId, card, proposal\)/);
   console.log('[ApprovalComposer] 追问保留审批及输入框、折叠、忙碌与保存保护、部分删除保留、全删失效、替换与四种答复、普通卡互斥通过');
@@ -4145,7 +4148,8 @@ assert.doesNotMatch(playbookPanelSource, /chipsInline/);
 // 仅多节点审批预览允许横向滚动，编辑区及其他元素仍不可横向溢出。
 function checkApprovalScroll(css: string) {
   assert.match(css, /\.canvas-agent-run-previews\s*\{[^}]*overflow-x:\s*auto/);
-  assert.doesNotMatch(css.replace(/\.canvas-agent-run-previews\s*\{[^}]*\}/g, ''), /overflow-x:\s*auto/);
+  assert.match(css, /\.canvas-agent-ref-strip\s*\{[^}]*overflow-x:\s*auto/);
+  assert.doesNotMatch(css.replace(/\.canvas-agent-(?:run-previews|ref-strip)\s*\{[^}]*\}/g, ''), /overflow-x:\s*auto/);
 }
 checkApprovalScroll(readFileSync(new URL('./ui/canvas-agent.css', import.meta.url), 'utf8'));
 assert.doesNotMatch(playbookPanelSource, /移除引用/);
@@ -5663,6 +5667,15 @@ async function checkApprovalPreviewsAndBatch() {
   const engine = {
     CANVAS_GENERATOR_TYPES: GENERATOR_TYPES,
     ...approvalLabelsForTest(),
+    approvalReferenceData: new Function('buildVideoReferenceIndex', 'bindLegacyVideoPrompt', 'videoPromptParts', `
+      const canvas = {id:'test'}, supportsVideoMentions = () => true, isMissingAssetUrl = () => false;
+      ${engineSlice(engineSource, 'function isAudioUrl(url){', 'function imageRefsOnly')}
+      ${engineSlice(engineSource, 'function isVideoUrl(url){', 'function canvasThumbUrl(')}
+      ${engineSlice(engineSource, 'function orderedSources(', 'function imageSourceIdsFor(')}
+      ${engineSlice(engineSource, 'const legacyVideoBindings', 'function videoEditorIndex(')}
+      ${engineSlice(engineSource, 'export function approvalReferenceData(', 'export function approvalParameterOptions(')}
+      return approvalReferenceData;
+    `)(buildVideoReferenceIndex, bindLegacyVideoPrompt, videoPromptParts),
     approvalParameterOptions: () => [],
     getCanvasAgentSnapshot: () => {
       reads++;
@@ -5702,19 +5715,49 @@ async function checkApprovalPreviewsAndBatch() {
   for (const patch of [{ aspectRatio: '9:16' }, { resolution: '720p' }, { generateAudio: true }]) {
     assert.notEqual(runScopeDigest([{ ...video, ...patch }], [video.id]), digest);
   }
-  const previews = mod.exports.approvalNodePreviews(['vid_a', 'ref_a'], [
-    video, { id: 'ref_a', type: 'generator', title: '小狐狸', prompt: '角色图' },
-  ]);
+  const ref = { id: 'ref_a', type: 'generator', title: '小狐狸', prompt: '角色图', history: [{ url: '/fox.png' }] };
+  const previews = mod.exports.approvalNodePreviews(['vid_a', 'ref_a'], [video, ref],
+    [{ id: 'link', from: ref.id, to: video.id }]);
   const html = renderToStaticMarkup(createElement(AskCardView, {
     card: approveRunCard(['vid_a', 'ref_a'])!, previews, onSubmit() {},
   }));
-  assert.match(html, /查看提示词.*「小狐狸」 走向 「引用已失效」.*HappyWan Standard.*16:9.*1080p.*智能时长.*声音关/);
+  assert.match(html, /查看提示词.*双击定位到「小狐狸」.*图片 1.*走向.*引用已失效.*HappyWan Standard.*16:9.*1080p.*智能时长.*声音关/);
+  assert.match(html, /canvas-agent-ref-thumb.*fox.png.*canvas-agent-ref-pill/);
   assert.doesNotMatch(html, /vid_a|ref_a|missing|\{\{/);
   assert.equal(previews.get('ref_a')?.generateAudio, undefined);
   assert.equal(previews.get('ref_a')?.editablePrompt, true);
   assert.equal(previews.get('vid_a')?.editablePrompt, false);
   assert.equal(previews.get('vid_a')?.rawPrompt, video.prompt);
   assert.equal(video.prompt, '{{ref_a}} 走向 {{missing}}');
+  const photo = { id: 'photo', type: 'image', url: '/tree.jpg' };
+  const mixed = { ...video, inputs: ['photo', 'ref_a:preview'],
+    prompt: '{{ref_a}} @Image 1 @Video1 @Audio 1 {{ref_a}} @Image9',
+    agentSources: [
+      { id: 'ref_a:preview', type: 'generatedImage', label: '', refs: ['/fox.png'] },
+      { id: 'photo', type: 'image', label: '', refs: ['/tree.jpg'] },
+      { id: 'clip', type: 'video', label: '', refs: ['/a.mp4'] },
+      { id: 'sound', type: 'audio', label: '', refs: ['/a.wav'] },
+    ] };
+  const readMixed = () => mod.exports.approvalNodePreviews([video.id], [mixed, ref, photo,
+    { id: 'clip', type: 'video' }, { id: 'sound', type: 'image', mediaKind: 'audio' }], []).get(video.id)!;
+  const preview = readMixed();
+  assert.deepEqual(preview.references.map(r => [r.nodeId, r.label, r.thumbUrl]), [
+    ['photo', '图片 1', '/tree.jpg'], ['ref_a', '图片 2', '/fox.png'], ['clip', '视频 1', ''], ['sound', '音频 1', ''],
+  ]);
+  assert.deepEqual(preview.promptParts.flatMap(p => 'text' in p ? [] : [p.label]),
+    ['图片 2', '图片 1', '视频 1', '音频 1', '图片 2', '引用已失效']);
+  assert.deepEqual(mixed.inputs, ['photo', 'ref_a:preview']);
+  mixed.inputs.reverse();
+  const reordered = readMixed().promptParts[2];
+  assert.ok('nodeId' in reordered && reordered.nodeId === 'photo');
+  const gen = { id: 'gen', type: 'generator', prompt: '{{ref_a}} {{photo}} {{ref_a}} {{gone}}' };
+  const imagePreview = mod.exports.approvalNodePreviews(['gen'], [gen, ref, photo],
+    [{ id: 'p', from: photo.id, to: gen.id }]).get('gen')!;
+  assert.deepEqual(imagePreview.references.map(r => r.nodeId), ['photo', 'ref_a']);
+  assert.deepEqual(imagePreview.promptParts.flatMap(p => 'text' in p ? [] : [p.label]),
+    ['图片 2', '图片 1', '图片 2', '引用已失效']);
+  assert.doesNotMatch(JSON.stringify(imagePreview.promptParts), /\{\{|gone/);
+  assert.match(askCardViewSource, /onDoubleClick=\{locate\}/);
 }
 await checkApprovalPreviewsAndBatch();
 
@@ -5858,6 +5901,22 @@ function checkApprovalSubset() {
   console.log('[ApprovalSubset] full scope, subset, parameter edits and safe viewport: ok');
 }
 checkApprovalSubset();
+for (const reduce of [true, false]) {
+  const locate = new Function('reduce', `
+    const canvas = {}, board = {}, nodesEl = {}, nodes = [{id:'ref'}], selected = new Set(), viewport = {};
+    const noop = () => {}, touchBoardInteraction = noop, refreshGeometryAfterLayout = noop, applyViewport = noop;
+    const rebindDomIfStale = noop, revealStackMember = noop, refreshSelectionVisuals = noop, flashLocateNodeOnCanvas = noop;
+    const langIsEn = noop, setStatus = noop, matchMedia = () => ({matches:reduce});
+    let saves = 0, animated = 0;
+    const scheduleViewportSave = () => saves++, viewportTargetForCanvasLocate = () => ({x:1,y:2,scale:1});
+    const animateViewportTo = async () => { animated++; return true; };
+    ${engineSlice(engineSource, 'function focusCanvasNodeById(', 'function approvalSafeRect(')}
+    ${engineSlice(engineSource, 'async function animateCanvasLocateToNode(', 'function closeCanvasNodeSearch(')}
+    return async avoid => { locateCanvasNode('ref', avoid); await Promise.resolve(); return [saves, animated]; };
+  `)(reduce);
+  assert.deepEqual(await locate(true), [0, reduce ? 0 : 1]);
+  assert.deepEqual(await locate(false), [1, reduce ? 0 : 2]);
+}
 const batchSource = facadeSource.slice(facadeSource.indexOf('export async function batchApplyChanges'));
 const promptSource = [
   './server/registerCanvasAgentRoutes.ts',

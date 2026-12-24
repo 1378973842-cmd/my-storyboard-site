@@ -3860,8 +3860,8 @@ export function AgentFloatingPanel({
   const previews = useMemo(() => {
     if (!visible || !approvals.length) return undefined;
     const ids = approvals.flatMap(card => card.node_keys || []);
-    const nodes = getCanvasSnapshot().nodes;
-    const previews = approvalNodePreviews(ids, nodes);
+    const { nodes, connections } = getCanvasSnapshot();
+    const previews = approvalNodePreviews(ids, nodes, connections);
     // 生图节点另有 ratio / size 等字段，只补充本次预览，不写回画布。
     const ratios = new Map([
       ['square', '1:1'], ['portrait', '2:3'], ['landscape', '3:2'], ['portrait43', '3:4'],
@@ -4874,15 +4874,16 @@ export function AgentFloatingPanel({
               ) : null}
               {approvals.length ? (
                 <div className="canvas-agent-ask-dock canvas-agent-run-approval">
-                  <button
-                    type="button"
-                    className="canvas-agent-ask-dock-head"
-                    aria-expanded={!approvalCollapsed}
-                    onClick={() => setCollapsedApprovalId(approvalCollapsed ? '' : approvalId)}
-                  >
+                  <div className="canvas-agent-ask-dock-head">
                     <span>运行审批待确认 · {nodeCount} 个节点{saveState === 'conflict' ? ' · 请先解决画布冲突' : saveState === 'error' ? ' · 请先保存画布' : ''}</span>
-                    <small>{approvalCollapsed ? <>展开 <ChevronDown /></> : <>收起 <ChevronUp /></>}</small>
-                  </button>
+                    <button
+                      type="button"
+                      aria-expanded={!approvalCollapsed}
+                      onClick={() => setCollapsedApprovalId(approvalCollapsed ? '' : approvalId)}
+                    >
+                      {approvalCollapsed ? <>展开 <ChevronDown /></> : <>收起 <ChevronUp /></>}
+                    </button>
+                  </div>
                   <fieldset disabled={approvalBusy} inert={approvalCollapsed}>
                     {approvals.map((card) => (
                       <AskCardView

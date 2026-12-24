@@ -40573,6 +40573,14 @@ export function executeCanvasAgentNodeSkill(nodeId, onSubmitted){
         });
     });
 }
+// 与控制台、提交端共享素材顺序、失效判定和历史编号绑定，只在副本上整理 inputs。
+export function approvalReferenceData(node, sources, text){
+    const index = videoReferenceIndex(orderedSources({...node}, sources));
+    const bound = node.type === 'video' && supportsVideoMentions(node.model)
+        ? boundVideoText(node, node.id, text, index)
+        : bindLegacyVideoPrompt(text, index);
+    return {entries:index.entries, parts:videoPromptParts(bound, index)};
+}
 // 只读生成审批卡选项。写入时再从活节点校验，拒绝陈旧选项或任意 patch。
 export function approvalParameterOptions(node){
     if(!node || !['generator','video'].includes(node.type)) return [];
@@ -46000,16 +46008,16 @@ async function animateCanvasLocateToNode(nodeId, { onArrived = null, avoidAgent 
         applyViewport();
         refreshGeometryAfterLayout();
         touchBoardInteraction();
-        scheduleViewportSave();
+        if(!avoidAgent) scheduleViewportSave();
         onArrived?.();
         return true;
     }
     const ok = await animateViewportTo(target, { stiffness: 260, damping: 32, maxMs: 920 });
     refreshGeometryAfterLayout();
-    // 无论动画是否被中途取消，都以当前视口续命；成功落到目标后再落盘
+    // 审批卡只读定位不进入保存队列，普通定位仍保存视口。
     touchBoardInteraction();
     if(ok){
-        scheduleViewportSave();
+        if(!avoidAgent) scheduleViewportSave();
         onArrived?.();
     }
     return ok;

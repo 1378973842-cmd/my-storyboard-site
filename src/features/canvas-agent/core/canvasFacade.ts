@@ -2,6 +2,7 @@ import {
   CANVAS_GENERATOR_TYPES,
   applyCanvasAgentActions,
   approvalNodeTitle,
+  approvalReferenceData,
   isPlainApprovalPrompt,
   approvalParameterOptions,
   editApprovalParameter,
@@ -39,6 +40,7 @@ import {
   assertAgentCanExecute,
   assertCanvasVideoShotTimelines,
   downstreamChoices,
+  mentionLook,
   settleAgentStaleAfterExecution,
   type ImpactChoice,
 } from './operatingModel';
@@ -124,11 +126,23 @@ export function nodeLabelsFor(ids: readonly string[]): Record<string, string> {
   return labels;
 }
 
+export type ApprovalReference = Readonly<{
+  nodeId: string;
+  index: number;
+  kind: 'image' | 'video' | 'audio';
+  label: string;
+  title: string;
+  thumbUrl: string;
+}>;
+type ApprovalPromptPart = { text: string } | (ApprovalReference & { broken: boolean });
+
 export type ApprovalNodePreview = Readonly<{
   title: string;
   type: string;
   prompt: string;
   rawPrompt?: string;
+  references: ApprovalReference[];
+  promptParts: ApprovalPromptPart[];
   editablePrompt?: boolean;
   model: string;
   aspectRatio: string;
@@ -139,13 +153,79 @@ export type ApprovalNodePreview = Readonly<{
   readOnly?: boolean;
 }>;
 
+type PreviewNode = CanvasSnapshot['nodes'][number];
+const mediaLabels = { image: '图片', video: '视频', audio: '音频' };
+
+function previewName(node: PreviewNode) {
+  return [node.floatTitle, node.title, node.name].map(v => String(v || '').trim())
+    .find(v => v && v !== node.id && !v.includes('{{'));
+}
+
+function approvalMedia(node: PreviewNode, text: string, byId: Map<string, PreviewNode>, parents: string[]) {
+  // 引擎快照已选好生成台当前产物。组、批次的合成来源须还原成可定位的子节点。
+  const children = new Map<string, string>();
+  for (const id of parents) {
+    const items = byId.get(id)?.items;
+    if (Array.isArray(items)) for (const child of items) children.set(id + ':' + child, child);
+  }
+  const sources: Parameters<typeof approvalReferenceData>[1] = [];
+  const seen = new Set<string>();
+  for (const source of node.agentSources ?? []) {
+    const imageId = children.get(source.id);
+    const id = imageId || (source.type === 'generatedImage' ? source.id.replace(/:preview$/, '') : source.id);
+    const parent = byId.get(id);
+    if (parent?.disabled || !source.refs?.length) continue;
+    const kind = String(parent?.mediaKind || (imageId ? parent?.type : source.type));
+    sources.push({ id: source.id, type: source.type, imageId, refs: source.refs.map(url => ({ url, kind })) });
+    seen.add(id);
+  }
+  const addSource = (id: string) => {
+    const parent = byId.get(id);
+    if (seen.has(id) || !parent || parent.disabled || id === node.id) return;
+    const url = mentionLook(parent).preview;
+    if (!url) return;
+    seen.add(id);
+    sources.push({ id, type: parent.type, refs: [{ url, kind: String(parent.mediaKind || parent.type) }] });
+  };
+  // 旧快照只有连线。视频引用必须实际接入；生图另支持正文直接点名的素材。
+  if (!node.agentSources) parents.forEach(addSource);
+  if (node.type === 'generator') {
+    for (const match of text.matchAll(/\{\{([^{}]+)\}\}/g)) addSource(match[1].trim());
+  }
+  const { entries, parts } = approvalReferenceData(node, sources, text);
+  const references: ApprovalReference[] = [];
+  const indexed = new Map<typeof entries[number], ApprovalReference>();
+  for (const entry of entries) {
+    const { nodeId, kind, index } = entry;
+    const parent = byId.get(nodeId);
+    if (!parent || parent.disabled) continue;
+    const label = mediaLabels[kind] + ' ' + index;
+    const thumbUrl = String(parent.thumbUrl || parent.thumbnailUrl || (kind === 'image' ? entry.ref.url : parent.coverUrl || ''));
+    const title = parent.type === 'generator' || parent.type === 'video' ? approvalNodeTitle(parent) : previewName(parent);
+    const ref = { nodeId, kind, index, label, title: title || label, thumbUrl };
+    references.push(ref);
+    indexed.set(entry, ref);
+  }
+  const promptParts: ApprovalPromptPart[] = parts.map(part => {
+    if (!part.entry && !part.error) return { text: part.text };
+    const ref = part.entry && indexed.get(part.entry);
+    return ref && !part.error ? { ...ref, broken: false } : {
+      broken: true, nodeId: '', kind: 'image', index: 0, thumbUrl: '', label: '引用已失效', title: '引用已失效',
+    };
+  });
+  const prompt = promptParts.map(p => 'text' in p ? p.text : '「' + p.title + '」').join('').trim();
+  return { references, promptParts, prompt };
+}
+
 /** 整批只读一次，引用名和待运行参数来自同一版画布。 */
-export function approvalNodePreviews(ids: readonly string[], nodes = getCanvasSnapshot().nodes) {
+export function approvalNodePreviews(ids: readonly string[], nodes: CanvasSnapshot['nodes'], connections: CanvasSnapshot['connections']) {
   const byId = new Map(nodes.map(node => [node.id, node]));
   const previews = new Map<string, ApprovalNodePreview>();
-  const name = (node: CanvasSnapshot['nodes'][number]) =>
-    [node.floatTitle, node.title, node.name].map(v => String(v || '').trim())
-      .find(v => v && v !== node.id && !v.includes('{{'));
+  const parents = new Map<string, string[]>();
+  for (const { from, to } of connections) {
+    if (!parents.has(to)) parents.set(to, []);
+    parents.get(to)!.push(from);
+  }
   for (const id of new Set(ids)) {
     const node = byId.get(id);
     if (!node) continue;
@@ -154,20 +234,17 @@ export function approvalNodePreviews(ids: readonly string[], nodes = getCanvasSn
     const media = video || node.type === 'generator';
     const rawPrompt = String(node.prompt ?? '');
     const readOnly = Boolean(node.locked || node.disabled || node.running || ['running', 'queued'].includes(String(node.runStatus)));
-    const prompt = String(node.prompt || node.text || '').trim().replace(/\{\{([^{}]+)\}\}/g, (_, key: string) => {
-      const ref = byId.get(key.trim());
-      return ref ? `「${name(ref) || '参考素材'}」` : '「引用已失效」';
-    });
+    const content = approvalMedia(node, String(node.prompt || node.text || ''), byId, parents.get(id) || []);
     const duration = String(node.duration ?? '').trim() || '5';
     const ratio = String(node.aspectRatio || (video ? 'adaptive' : ''));
     previews.set(id, {
-      title: media ? approvalNodeTitle(node) : name(node) || prompt.slice(0, 14) || '生成节点',
+      title: media ? approvalNodeTitle(node) : previewName(node) || content.prompt.slice(0, 14) || '生成节点',
       rawPrompt,
       editablePrompt: media && !readOnly && isPlainApprovalPrompt(rawPrompt),
       type: node.type,
       controls: approvalParameterOptions(node),
       readOnly,
-      prompt,
+      ...content,
       model: cap?.label || String(node.model || ''),
       aspectRatio: ratio === 'adaptive' ? '自适应' : ratio,
       resolution: String(node.resolution || cap?.defaultResolution || '').replace(/^native/i, '原生 '),
