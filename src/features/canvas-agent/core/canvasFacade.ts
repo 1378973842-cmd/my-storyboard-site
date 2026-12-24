@@ -1,6 +1,9 @@
 import {
   CANVAS_GENERATOR_TYPES,
   applyCanvasAgentActions,
+  approvalParameterOptions,
+  editApprovalParameter,
+  type ApprovalControl,
   executeCanvasAgentNodeSkill,
   flattenCanvasAgentParameters,
   getCanvasAgentSnapshot,
@@ -13,7 +16,7 @@ import {
   type CanvasAgentEngineAction,
 } from '../../../lib/infiniteCanvas/canvasEngine.js';
 
-export { CANVAS_GENERATOR_TYPES };
+export { CANVAS_GENERATOR_TYPES, editApprovalParameter, type ApprovalControl };
 import type {
   CanvasAction,
   CanvasSnapshot,
@@ -101,8 +104,8 @@ export function getCanvasSnapshot(): CanvasSnapshot {
 }
 
 /** Agent 卡片定位到画布节点；不存在时由引擎静默返回 false。 */
-export function locateCanvasNode(nodeId: string): boolean {
-  return locateCanvasNodeInternal(String(nodeId || ''));
+export function locateCanvasNode(nodeId: string, avoidAgent = false): boolean {
+  return locateCanvasNodeInternal(String(nodeId || ''), avoidAgent);
 }
 
 /** 卡片上给用户看的节点名。id 对用户没意义，只在节点找不到时兜底。 */
@@ -128,6 +131,8 @@ export type ApprovalNodePreview = Readonly<{
   resolution: string;
   duration?: string;
   generateAudio?: boolean;
+  controls?: ApprovalControl[];
+  readOnly?: boolean;
 }>;
 
 /** 整批只读一次，引用名和待运行参数来自同一版画布。 */
@@ -151,6 +156,8 @@ export function approvalNodePreviews(ids: readonly string[], nodes = getCanvasSn
     previews.set(id, {
       title: name(node) || prompt.slice(0, 14) || (video ? '视频节点' : '生成节点'),
       type: node.type,
+      controls: approvalParameterOptions(node),
+      readOnly: Boolean(node.locked || node.disabled || node.running || ['running', 'queued'].includes(String(node.runStatus))),
       prompt,
       model: cap?.label || String(node.model || ''),
       aspectRatio: ratio === 'adaptive' ? '自适应' : ratio,

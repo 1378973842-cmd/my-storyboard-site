@@ -13590,6 +13590,7 @@ function openVideoTrimDock(node){
     closeVideoCaptureMenu();
     removeImageActionBar();
     if(imageGenDockNodeId === node.id && imageGenDockEl){
+        resetApprovalDockScale();
         imageGenDockEl.hidden = true;
         imageGenDockEl.style.visibility = 'hidden';
         imageGenDockEl.style.pointerEvents = 'none';
@@ -27303,6 +27304,7 @@ function playGenStageFlipMorph(stage, firstMap, ghosts, {expanding=true, node=nu
 /** 图台收回：控制台就地淡出，翻牌结束后再决定淡入或卸掉 */
 function softHideImageGenDockForCollapse(){
     if(!imageGenDockEl || imageGenDockEl.hidden) return false;
+    resetApprovalDockScale();
     const el = imageGenDockEl;
     el.dataset.stageCollapseExit = '1';
     el.style.pointerEvents = 'none';
@@ -28022,6 +28024,7 @@ function dragTouchesImageGenDock(){
 }
 function collapseImageGenDockForDrag(){
     if(!imageGenDockEl || !dragTouchesImageGenDock()) return;
+    resetApprovalDockScale();
     imageGenDockEl.hidden = true;
     imageGenDockEl.setAttribute('aria-hidden', 'true');
     imageGenDockEl.style.pointerEvents = 'none';
@@ -28029,6 +28032,7 @@ function collapseImageGenDockForDrag(){
 /** 拉端口连线时收起生图控制台，避免挡线/挡落点 */
 function collapseImageGenDockForLink(){
     if(!imageGenDockEl || imageGenDockEl.hidden) return;
+    resetApprovalDockScale();
     imageGenDockEl.hidden = true;
     imageGenDockEl.setAttribute('aria-hidden', 'true');
     imageGenDockEl.style.pointerEvents = 'none';
@@ -28074,7 +28078,11 @@ function purgeOrphanImageGenDocks(keepEl=null){
         });
     });
 }
+function resetApprovalDockScale(){
+    imageGenDockEl?.style.removeProperty('--approval-dock-scale');
+}
 function removeImageGenDock(opts={}){
+    resetApprovalDockScale();
     closeSparkAtPicker();
     if(imageGenDockEl?.__sizeOutsideClose){
         document.removeEventListener('pointerdown', imageGenDockEl.__sizeOutsideClose, true);
@@ -28115,7 +28123,7 @@ function positionImageGenDock(node){
     imageGenDockEl.style.position = 'absolute';
     imageGenDockEl.style.left = `${nodeRect.left - boardRect.left + nodeRect.width / 2}px`;
     imageGenDockEl.style.top = `${nodeRect.bottom - boardRect.top + gap}px`;
-    imageGenDockEl.style.transform = 'translateX(-50%)';
+    imageGenDockEl.style.transform = 'translateX(-50%) scale(var(--approval-dock-scale, 1))';
     imageGenDockEl.style.transformOrigin = 'top center';
     // 宽度随底栏内容（provider/模型全名）伸缩，不固定 720 把字截成 Running…
     imageGenDockEl.style.width = 'max-content';
@@ -28711,6 +28719,7 @@ function syncImageGenDock(){
     } else if(disabled){
         // 禁用：与节点变灰同帧收起；隐藏而非销毁，恢复时可瞬间展开
         if(imageGenDockNodeId === only.id && imageGenDockEl?.isConnected){
+            resetApprovalDockScale();
             imageGenDockEl.hidden = true;
             imageGenDockEl.setAttribute('aria-hidden', 'true');
             imageGenDockEl.style.pointerEvents = 'none';
@@ -36337,6 +36346,20 @@ function mountPromptCapsules(el, node){
         scheduleSave();
     };
 }
+function resetVideoModelOptions(node){
+    const c = modelProfile(node.model);
+    for(const key of ['draft','referenceTaskType','omniReferenceTaskType','dynamicRange','bitrateMode','returnLastFrame','conversionSlots','singleFrameRole']) delete node[key];
+    node.generateAudio = Boolean(c?.audio);
+    node.resolution = c?.defaultResolution;
+    node.useFrameRoles = Boolean(c?.frameRoles);
+}
+function normalizeVideoOptions(node){
+    const c = modelProfile(node.model);
+    if(!c?.hdr || node.resolution !== '4k') delete node.dynamicRange;
+    else node.outputFormat = 'mp4';
+    if(node.resolution !== '480p') delete node.draft;
+    applyVideoModelDefaults(node);
+}
 function bindVideoDockControls(wrap, node){
     if(!wrap || !node || node.type !== 'video') return;
     const inputSources = generatorSources(node);
@@ -36384,11 +36407,7 @@ function bindVideoDockControls(wrap, node){
     if(aspectSelect) aspectSelect.value = node.aspectRatio;
     if(resolutionSelect) resolutionSelect.value = node.resolution;
     function changeVideoOptions(){
-        const c = modelProfile(node.model);
-        if(!c?.hdr || node.resolution !== '4k') delete node.dynamicRange;
-        else node.outputFormat = 'mp4';
-        if(node.resolution !== '480p') delete node.draft;
-        applyVideoModelDefaults(node);
+        normalizeVideoOptions(node);
         scheduleSave();
         if(imageGenDockNodeId === node.id) remountImageGenDock(node);
         else refreshNodes([node.id]);
@@ -36420,11 +36439,7 @@ function bindVideoDockControls(wrap, node){
             const prev = node.model;
             node.model = e.target.value;
             if(prev !== node.model){
-                const c = modelProfile(node.model);
-                for(const key of ['draft','referenceTaskType','omniReferenceTaskType','dynamicRange','bitrateMode','returnLastFrame','conversionSlots','singleFrameRole']) delete node[key];
-                node.generateAudio = Boolean(c?.audio);
-                node.resolution = c?.defaultResolution;
-                node.useFrameRoles = Boolean(c?.frameRoles);
+                resetVideoModelOptions(node);
             }
             changeVideoOptions();
         };
@@ -40564,6 +40579,77 @@ export function executeCanvasAgentNodeSkill(nodeId, onSubmitted){
         });
     });
 }
+// 只读生成审批卡选项。写入时再从活节点校验，拒绝陈旧选项或任意 patch。
+export function approvalParameterOptions(node){
+    if(!node || !['generator','video'].includes(node.type)) return [];
+    const controls = [];
+    function add(key, label, value, values, format = String){
+        if(!values.length) return;
+        const options = values.map(v => ({value:String(v), label:format(v)}));
+        controls.push({key, label, value:String(value ?? ''), options});
+    }
+    if(node.type === 'video'){
+        const models = providerVideoModels(resolveVideoProviderId(node.apiProvider || 'runninghub')).filter(modelProfile);
+        const c = modelProfile(node.model || models[0]);
+        add('model', '视频模型', c?.id || node.model, models, id => modelProfile(id).label);
+        if(!c) return controls;
+        const mode = videoTaskMode(c, node);
+        const res = node.resolution || c.defaultResolution;
+        add('aspectRatio','画幅',node.aspectRatio || 'adaptive',videoRatios(c,res,mode), v => v === 'adaptive' ? '自适应' : v);
+        add('resolution','分辨率',res,c.resolutions, v => v.replace(/^native/i,'原生 '));
+        const seconds = mode === 'edit' ? [] : Array.from({length:c.max-c.min+1},(_,i) => c.min+i);
+        if(c.smart) seconds.unshift(c.smart);
+        add('duration','时长',mode === 'edit' ? c.smart : node.duration ?? 5,seconds, v => v === c.smart ? '智能时长' : v+' 秒');
+        if(c.audio) add('generateAudio','生成声音',node.generateAudio ?? true,[true,false], v => v ? '声音开' : '声音关');
+    } else {
+        const models = providerImageModels(resolveImageProviderId(node.apiProvider || ''));
+        const caps = generatorModelCaps(node.model);
+        add('model','生图模型',node.model,models);
+        if(node.resolution !== 'custom'){
+            const ratios = caps.ratioKeys.filter(v => v !== 'custom' || node.customRatio);
+            add('ratio','画幅',resolveRatioForCaps(node.ratio,caps),ratios, v => v === 'custom' ? node.customRatio : genRatioShortLabel(v));
+        }
+        const res = caps.showNb3Panel && ['upsample','layer_decompose'].includes(node.nb3Mode)
+            ? ['2k','4k','8k'] : caps.resolutionKeys;
+        add('resolution','分辨率',node.resolution || res[0],res.filter(v => v !== 'custom' || node.customSize),
+            v => v === 'custom' ? node.customSize : v.toUpperCase());
+    }
+    return controls;
+}
+
+export function editApprovalParameter(nodeId, key, value){
+    const node = nodes.find(n => n.id === nodeId);
+    if(!canvas || openingCanvas || applyingRemoteCanvas || !node || node.locked || isNodeDisabled(node) || isNodeLinkFlowing(node)){
+        throw new Error('节点已锁定、运行中或暂不可编辑。');
+    }
+    const control = approvalParameterOptions(node).find(item => item.key === key);
+    if(!control?.options.some(item => item.value === value)) throw new Error('当前节点不支持该参数。');
+    const next = {...node, [key]:key === 'generateAudio' ? value === 'true' : value};
+    if(node.type === 'video'){
+        if(key === 'model' && node.model !== value) resetVideoModelOptions(next);
+        normalizeVideoOptions(next);
+        const issue = videoIssue(modelProfile(next.model), next);
+        if(issue) throw new Error(issue);
+    } else {
+        normalizeApiNodeSizeChoice(next);
+    }
+    // 在重绘前确定预期差量，不能把其他来源的变化纳入授权。
+    const patch = {};
+    for(const field of new Set([...Object.keys(node), ...Object.keys(next)])){
+        if(!Object.is(node[field], next[field])) patch[field] = next[field];
+    }
+    if(!Object.keys(patch).length) return patch;
+    pushUndo();
+    for(const [field, v] of Object.entries(patch)){
+        if(v === undefined) delete node[field];
+        else node[field] = v;
+    }
+    refreshNodes([node.id]);
+    if(imageGenDockNodeId === node.id) remountImageGenDock(node);
+    scheduleSave();
+    return patch;
+}
+
 export function withCanvasAgentNode(nodeId, mutate){
     const node = nodes.find(item => item.id === String(nodeId || ''));
     if(node && typeof mutate === 'function') mutate(node);
@@ -45808,7 +45894,7 @@ function flashLocateNodeOnCanvas(nodeId){
     );
     return flashFavoriteLocateEl(prefer || nodeEl);
 }
-function focusCanvasNodeById(nodeId, select = false){
+function focusCanvasNodeById(nodeId, select = false, avoidAgent = false){
     if(!canvas || !board || !nodesEl) return;
     rebindDomIfStale();
     const node = nodes.find(n => n.id === nodeId);
@@ -45821,26 +45907,61 @@ function focusCanvasNodeById(nodeId, select = false){
     if(select) selected.add(nodeId);
     refreshSelectionVisuals();
     void animateCanvasLocateToNode(node.id, {
+        avoidAgent,
         onArrived: () => flashLocateNodeOnCanvas(node.id),
     });
     setStatus(langIsEn() ? 'Located node on canvas' : '已定位到画布节点');
 }
 
 /** Agent 面板 → 画布定位；节点不存在时静默忽略。 */
-export function locateCanvasNode(nodeId){
+export function locateCanvasNode(nodeId, avoidAgent = false){
     const id = String(nodeId || '').trim();
     if(!id || !canvas || !board || !nodesEl) return false;
     if(!nodes.some(n => n.id === id)) return false;
-    focusCanvasNodeById(id);
+    focusCanvasNodeById(id, avoidAgent, avoidAgent);
     return true;
 }
+// 面板与视口的交集将可用空间分为四个候选矩形，返回面积最大者（画布局部坐标）。
+function approvalSafeRect(view, panel){
+    const {width:w, height:h} = view;
+    const full = {x:0, y:0, w, h};
+    if(!panel || !panel.width || !panel.height) return full;
+    const left = Math.max(0, panel.left-view.left);
+    const top = Math.max(0, panel.top-view.top);
+    const right = Math.min(w, panel.left+panel.width-view.left);
+    const bottom = Math.min(h, panel.top+panel.height-view.top);
+    if(left >= right || top >= bottom) return full;
+    return [
+        {x:0, y:0, w:left, h}, {x:right, y:0, w:w-right, h},
+        {x:0, y:0, w, h:top}, {x:0, y:bottom, w, h:h-bottom},
+    ].reduce((a,b) => a.w*a.h >= b.w*b.h ? a : b);
+}
 /** Pin / 搜索 / 收藏共用：缩放到 0.4 并居中的视口目标 */
-function viewportTargetForCanvasLocate(nodeId){
+function viewportTargetForCanvasLocate(nodeId, avoidAgent){
+    if(!avoidAgent) resetApprovalDockScale();
     if(!board || !nodeId) return null;
     const box = nodeBounds([nodeId]);
     if(!box || !(box.w > 0 || box.h > 0 || Number.isFinite(box.x))) return null;
     const rect = board.getBoundingClientRect();
     if(!(rect.width > 0) || !(rect.height > 0)) return null;
+    if(avoidAgent){
+        const panel = document.querySelector('.canvas-agent-panel');
+        const safe = approvalSafeRect(rect, panel?.getBoundingClientRect());
+        if(!safe.w || !safe.h) return null;
+        const dock = imageGenDockNodeId === nodeId && !imageGenDockEl?.hidden ? imageGenDockEl : null;
+        // 控制台在屏幕坐标中，缩放画布不会缩小它。按实际尺寸预留高度和间距。
+        const dockScale = dock ? Math.min(1, (safe.w-32)/Math.max(1,dock.offsetWidth),
+            safe.h*0.45/Math.max(1,dock.offsetHeight)) : 1;
+        if(dock){
+            dock.style.setProperty('--approval-dock-scale', String(Math.max(0.1,dockScale)));
+            positionImageGenDock(nodes.find(n => n.id === nodeId));
+        }
+        const reserve = dock ? 16 + dock.offsetHeight*dockScale : 0;
+        const scale = Math.max(0.08, Math.min(1.25, (safe.w-64)/box.w, (safe.h-reserve-64)/box.h));
+        const centerY = Math.min(safe.h/2, safe.h-reserve-24-box.h*scale/2);
+        return {x:safe.x+safe.w/2-(box.x+box.w/2)*scale,
+            y:safe.y+centerY-(box.y+box.h/2)*scale, scale};
+    }
     const scale = 0.4;
     const cx = box.x + box.w / 2;
     const cy = box.y + box.h / 2;
@@ -45851,8 +45972,8 @@ function viewportTargetForCanvasLocate(nodeId){
     };
 }
 /** 视口弹簧飞到节点；到达后再打流光，避免硬切 */
-async function animateCanvasLocateToNode(nodeId, { onArrived = null } = {}){
-    const target = viewportTargetForCanvasLocate(nodeId);
+async function animateCanvasLocateToNode(nodeId, { onArrived = null, avoidAgent = false } = {}){
+    const target = viewportTargetForCanvasLocate(nodeId, avoidAgent);
     if(!target){
         onArrived?.();
         return false;

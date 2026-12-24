@@ -22,7 +22,15 @@ export function resetCanvasViewportZoom(): void;
 export function zoomCanvasViewport(factor: number): void;
 export function fitCanvasViewportAll(): void;
 export function organizeAllCanvasNodes(): boolean;
-export function locateCanvasNode(nodeId: string): boolean;
+export function locateCanvasNode(nodeId: string, avoidAgent?: boolean): boolean;
+export type ApprovalControl = {
+  key: 'model' | 'ratio' | 'aspectRatio' | 'resolution' | 'duration' | 'generateAudio';
+  label: string;
+  value: string;
+  options: { value: string; label: string }[];
+};
+export function approvalParameterOptions(node: Record<string, unknown>): ApprovalControl[];
+export function editApprovalParameter(nodeId: string, key: ApprovalControl['key'], value: string): Record<string, unknown>;
 export function isCanvasMinimapVisible(): boolean;
 export function setCanvasMinimapVisible(visible: boolean): boolean;
 export function toggleCanvasMinimapVisible(): boolean;

@@ -50,7 +50,7 @@ import {
   X,
 } from 'lucide-react';
 import { isInfiniteCanvasEditorOpen, applyServerCanvasMutation, observeCanvasMutation, getDeprecatedView, subscribeDeprecatedView, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
-import { CANVAS_GENERATOR_TYPES, approvalNodePreviews, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor } from '../core/canvasFacade';
+import { CANVAS_GENERATOR_TYPES, approvalNodePreviews, editApprovalParameter, type ApprovalControl, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
 import { referenceClampLabels } from '../core/referencePrompt';
 import { approveRunCard, parseAskAnswer, parseAskAnswers } from '../core/askCard';
@@ -111,7 +111,7 @@ import type {
   PromptIndex,
 } from '../types';
 import type { AskAnswer, AskCard } from '../core/askCard';
-import { runScopeDigest, runScopeMatches, actionsReleasedForApproval, type RunScope } from '../core/runApproval';
+import { approvedSubset, matchesApprovalEdit, runScopeDigest, runScopeMatches, actionsReleasedForApproval, type RunScope } from '../core/runApproval';
 import { settleRunCardAnswer } from '../core/runCardSettlement';
 import { AGENT_MODEL_OPTIONS, readStoredAgentModel, writeStoredAgentModel, type AgentModelId } from '../core/agentModelOptions';
 import { DgSelect } from '../../../components/DgSelect';
@@ -1801,10 +1801,13 @@ export function AgentFloatingPanel({
       if (retryingFailed) updateProposal(proposal.id, { status: 'applying', error: '' });
       const approval = approvedNodeIds && approvedNodeIds.length ? approvedNodeIds : null;
       const released = new Set(approval || []);
-      const actions = actionsReleasedForApproval(proposal.actions, released);
+      // 审批卡的节点已经落板。只放行本次选中的执行动作，不重放结构或改参动作。
+      const candidates = onSubmitted ? proposal.actions.flatMap(action => action.type === 'execute_node_skill'
+        ? [{ ...action, nodeId: lastIdMapRef.current[action.nodeId] || action.nodeId }] : []) : proposal.actions;
+      const actions = actionsReleasedForApproval(candidates, released);
       if (!actions.length) return;
       const runNodeIds = runNodeIdsOf(actions);
-      if (runNodeIds.length) {
+      if (runNodeIds.length && !onSubmitted) {
         manualWatchRef.current.clear();
         autoWatchRef.current.clear();
         runNodeIds.forEach((nodeId) => autoWatchRef.current.add(nodeId));
@@ -1924,6 +1927,7 @@ export function AgentFloatingPanel({
           ...item,
           asks: item.asks.map((card) => {
             if (card.mode !== 'approve_run_node' || !card.node_keys) return card;
+            if (item.id !== currentProposal?.messageId || !card.node_keys.some(id => idMap[id])) return card;
             const next = { ...card, node_keys: card.node_keys.map((id) => idMap[id] || id) };
             // 临时 id 落成真 id 后，这张卡的授权范围要按新 id 重新记一次。
             rememberRunScope(item.id, next);
@@ -2054,13 +2058,14 @@ export function AgentFloatingPanel({
       const card = kind === 'redo' ? approveRunCard(nodeIds) : null;
       if (card) {
         replaceRunApproval(proposal.id);
+        rememberRunScope(proposal.id, card);
         setLocalRunCards({ [proposal.id]: card });
       }
       if (kind === 'replace' && modeRef.current === 'auto') void applyRef.current(proposal);
     } catch (choiceError) {
       setError(choiceError instanceof Error ? choiceError.message : String(choiceError));
     }
-  }, [impactChoice, replaceProposals, replaceRunApproval]);
+  }, [impactChoice, rememberRunScope, replaceProposals, replaceRunApproval]);
 
   const dock = useMemo(() => pendingAskDock(messages, askAnswers), [messages, askAnswers]);
   const { questionId, questions, showComposer } = dock;
@@ -2080,18 +2085,33 @@ export function AgentFloatingPanel({
    * 本地重做提案自己的审批卡。批准后显式传入本次放行的节点集：
    * 拒绝就放弃提案。
    */
-  const answerLocalRun = useCallback((proposalId: string, approved: boolean) => {
+  const answerLocalRun = useCallback((proposalId: string, answer: AskAnswer, selectedIds: string[]) => {
     const card = localRunCards[proposalId];
     if (!card || approvalBlocked()) return;
     setLocalRunCards({});
     const proposal = proposalsRef.current.find((item) => item.id === proposalId);
     if (proposal?.status !== 'pending') return;
-    if (!approved) {
+    if (answer.selected[0] !== '批准' || answer.skipped) {
       discardProposal(proposal);
       return;
     }
-    void applyRef.current(proposal, [...(card.node_keys || [])]);
-  }, [approvalBlocked, discardProposal, localRunCards]);
+    const scope = runScopeRef.current.get(`${proposalId}:${card.id}`);
+    const released = approvedSubset(scope, getCanvasSnapshot(), card.node_keys || [], selectedIds);
+    if (!released.length) {
+      updateProposal(proposalId, { status: 'expired' });
+      setNotice('审批范围已变化，请重新发起运行。');
+      return;
+    }
+    anchorWatchRef.current = false;
+    manualWatchRef.current.clear();
+    autoWatchRef.current.clear();
+    const epoch = sessionEpochRef.current;
+    void applyRef.current(proposal, released, ids => {
+      if (epoch !== sessionEpochRef.current) return;
+      autoWatchRef.current = new Set(ids);
+      wokenBatchSignaturesRef.current.delete([...ids].sort().join(','));
+    });
+  }, [approvalBlocked, discardProposal, localRunCards, updateProposal]);
 
   const refreshArtifacts = useCallback(async () => {
     if (!conversationId) {
@@ -2661,7 +2681,7 @@ export function AgentFloatingPanel({
   }, [activeCanvasId, agentRunning, applyingCount, approvalId, canvasMutationRevision, expireRunApproval,
     hasRunApproval, localId, localRunCards, streaming, updateProposal, visible]);
 
-  const submitAsk = useCallback((messageId: string, answer: AskAnswer) => {
+  const submitAsk = useCallback((messageId: string, answer: AskAnswer, selectedIds: string[]) => {
     const key = `${messageId}:${answer.cardId}`;
     if (streaming || askedRef.current.has(key) || approvalBlocked() || messageId !== approvalId) return;
     askedRef.current.add(key);
@@ -2677,42 +2697,21 @@ export function AgentFloatingPanel({
         && (!cardNodeKeys.length || cardNodeKeys.includes(action.nodeId))
       ))
     ));
-    const proposalRunIds = (cardProposal?.actions || [])
-      .filter((action) => action.type === 'execute_node_skill')
-      .map((action) => String(action.nodeId || ''))
-      .filter(Boolean);
-    let runNodes = answer.mode === 'approve_run_node' && answer.selected[0] === '批准' && !answer.skipped
-      ? [...new Set([...cardNodeKeys, ...proposalRunIds])]
-      : [];
-    if (answer.mode === 'approve_run_node' && answer.selected[0] === '批准' && !answer.skipped && card) {
-      const approvalSnapshot = getCanvasSnapshot();
-      const liveRunIds = runNodes.map((id) => lastIdMapRef.current[id] || id);
-      if (allNodesAlreadyRunForApproval(
-        approvalSnapshot.nodes,
-        liveRunIds,
-      )) {
-        settleManualRunApproval(messageId, card, cardProposal);
-        return;
-      }
+    const approving = answer.mode === 'approve_run_node' && answer.selected[0] === '批准' && !answer.skipped;
+    const snapshot = approving ? getCanvasSnapshot() : null;
+    let runNodes = snapshot ? approvedSubset(
+      runScopeRef.current.get(key), snapshot, cardNodeKeys, selectedIds.map(id => lastIdMapRef.current[id] || id),
+    ) : [];
+    if (snapshot && card && runNodes.length && allNodesAlreadyRunForApproval(snapshot.nodes, cardNodeKeys)) {
+      settleManualRunApproval(messageId, card, cardProposal);
+      return;
     }
     // 批准的对象是「那一刻看到的内容」。卡上的节点集或内容在批准前变过，这张卡就作废，
     // 不跑、也不假装批过。过期/拒绝都要结算提案，并且把答复发出去：
     // 只结算不发，服务端会一直以为卡还在等；只发不结算，本地 proposal 仍 pending。
     let effectiveAnswer = answer;
     if (answer.mode === 'approve_run_node') {
-      const approvalSnapshot = getCanvasSnapshot();
-      if (runNodes.length && !runScopeRef.current.get(key)) {
-        const allExist = runNodes.every((id) => approvalSnapshot.nodes.some((n) => n.id === id));
-        if (allExist && card) rememberRunScope(messageId, { ...card, node_keys: runNodes });
-      }
-      const live = runNodes.length
-        ? runScopeMatches(
-          runScopeRef.current.get(key),
-          approvalSnapshot.nodes,
-          runNodes,
-          approvalSnapshot.connections,
-        )
-        : false;
+      const live = runNodes.length > 0;
       const settlement = settleRunCardAnswer(answer, live);
       effectiveAnswer = settlement.answer;
       if (settlement.discard) {
@@ -2743,10 +2742,10 @@ export function AgentFloatingPanel({
         setNotice('已跳过本次运行审批，节点保持待运行状态。');
         runNodes = [];
       } else {
-        setNotice('已批准，开始生成…');
+        setNotice(`已批准运行 ${runNodes.length}/${cardNodeKeys.length} 个节点，开始生成…`);
+        anchorWatchRef.current = false;
         manualWatchRef.current.clear();
         autoWatchRef.current.clear();
-        runNodes.forEach((nodeId) => autoWatchRef.current.add(nodeId));
         wokenBatchSignaturesRef.current.delete([...runNodes].sort().join(','));
       }
     }
@@ -2884,7 +2883,6 @@ export function AgentFloatingPanel({
     playbookId,
     preferredModel,
     refreshConversations,
-    rememberRunScope,
     settleManualRunApproval,
     streaming,
   ]);
@@ -3819,6 +3817,29 @@ export function AgentFloatingPanel({
     },
     [expanded, floating, floatingHeight, floatingPosition, portalRoot, width],
   );
+
+  const editRunParameter = (card: AskCard, nodeId: string, key: ApprovalControl['key'], value: string) => {
+    const scopeKey = `${approvalId}:${card.id}`;
+    if (approvalBlocked() || askedRef.current.has(scopeKey) || !approvals.includes(card)) return;
+    const ids = card.node_keys || [];
+    const before = getCanvasSnapshot();
+    if (!ids.includes(nodeId) || before.canvasId !== activeCanvasId ||
+        !runScopeMatches(runScopeRef.current.get(scopeKey), before.nodes, ids, before.connections)) {
+      setNotice('审批内容已变化，请重新发起运行。');
+      return;
+    }
+    try {
+      const patch = editApprovalParameter(nodeId, key, value);
+      const after = getCanvasSnapshot();
+      if (after.canvasId !== before.canvasId || !matchesApprovalEdit(before, after, ids, nodeId, patch)) {
+        setNotice('检测到其他变化，原审批未更新，请重新发起运行。');
+        return;
+      }
+      rememberRunScope(approvalId, card, after);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '参数修改失败。');
+    }
+  };
 
   const approvalCollapsed = collapsedApprovalId === approvalId;
   const previews = useMemo(() => {
@@ -4846,21 +4867,20 @@ export function AgentFloatingPanel({
                     <span>运行审批待确认 · {nodeCount} 个节点{saveState === 'conflict' ? ' · 请先解决画布冲突' : saveState === 'error' ? ' · 请先保存画布' : ''}</span>
                     <small>{approvalCollapsed ? <>展开 <ChevronDown /></> : <>收起 <ChevronUp /></>}</small>
                   </button>
-                  {!approvalCollapsed ? (
-                    <fieldset disabled={approvalBusy}>
-                      {approvals.map((card) => (
-                        <AskCardView
-                          key={`${approvalId}:${card.id}`}
-                          card={card}
-                          previews={previews}
-                          onLocateNode={locateNodeOnCanvas}
-                          onSubmit={(answer) => localId
-                            ? answerLocalRun(localId, answer.selected[0] === '批准')
-                            : submitAsk(approvalId, answer)}
-                        />
-                      ))}
-                    </fieldset>
-                  ) : null}
+                  <fieldset disabled={approvalBusy} hidden={approvalCollapsed}>
+                    {approvals.map((card) => (
+                      <AskCardView
+                        key={`${approvalId}:${card.id}`}
+                        card={card}
+                        previews={previews}
+                        onLocateNode={id => locateCanvasNode(id, true)}
+                        onEdit={(id, key, value) => editRunParameter(card, id, key, value)}
+                        onSubmit={(answer, selectedIds) => localId
+                          ? answerLocalRun(localId, answer, selectedIds)
+                          : submitAsk(approvalId, answer, selectedIds)}
+                      />
+                    ))}
+                  </fieldset>
                 </div>
               ) : null}
               {showComposer && (

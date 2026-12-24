@@ -1,25 +1,48 @@
 import { useState } from 'react';
 import { ASK_DEFAULT, RUN_EDIT_FIRST, type AskAnswer, type AskCard } from '../core/askCard';
-import type { ApprovalNodePreview } from '../core/canvasFacade';
+import type { ApprovalControl, ApprovalNodePreview } from '../core/canvasFacade';
 
-function ApprovalPreview({ node, onLocate }: { node: ApprovalNodePreview; onLocate: () => void }) {
-  const [expanded, setExpanded] = useState(false);
-  const params = [
+type EditParameter = (nodeId: string, field: ApprovalControl['key'], value: string) => void;
+
+function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit }: {
+  id: string;
+  node?: ApprovalNodePreview;
+  title: string;
+  checked: boolean;
+  onToggle: () => void;
+  onLocate: () => void;
+  onEdit?: EditParameter;
+}) {
+  const params = node ? [
     node.model, node.aspectRatio, node.resolution, node.duration,
     node.generateAudio === undefined ? '' : node.generateAudio ? '声音开' : '声音关',
-  ].map(value => value?.trim()).filter(Boolean).join(' · ');
+  ].map(value => value?.trim()).filter(Boolean).join(' · ') : '';
   return (
-    <article className="canvas-agent-run-preview">
+    <article className={`canvas-agent-run-preview${checked ? '' : ' is-unchecked'}`}>
       <div className="canvas-agent-run-preview-head">
-        <button type="button" title={`定位到「${node.title}」`} onClick={onLocate}>{node.title}</button>
-        {node.prompt && (
-          <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
-            {expanded ? '收起提示词' : '查看提示词'}
-          </button>
-        )}
+        <input type="checkbox" aria-label={`选择「${title}」`} checked={checked} onChange={onToggle} />
+        <button type="button" title={`定位到「${title}」`} onClick={onLocate}>{title}</button>
+        {node?.prompt && <button type="button" onClick={onLocate}>查看提示词</button>}
       </div>
-      {node.prompt && <p className={expanded ? 'is-expanded' : ''}>{node.prompt}</p>}
-      {params && <div className="canvas-agent-run-params" title={params}>{params}</div>}
+      {node?.prompt && <p>{node.prompt}</p>}
+      {onEdit && node?.controls?.length ? (
+        <div className="canvas-agent-run-controls">
+          {node.controls.map(({ key, label, options, value }) => {
+            const current = options.find(option => option.value === value);
+            const text = current?.label || value || '未设置';
+            return (
+              <label key={key} title={node.readOnly ? '锁定或运行中，暂不可编辑' : `${label} · ${text}`}>
+                <span>{text}</span>
+                <select aria-label={`${title} · ${label}`} value={value} disabled={node.readOnly}
+                  onChange={event => onEdit(id, key, event.target.value)}>
+                  {!current && <option disabled value={value}>{text}</option>}
+                  {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+                </select>
+              </label>
+            );
+          })}
+        </div>
+      ) : params && <div className="canvas-agent-run-params" title={params}>{params}</div>}
     </article>
   );
 }
@@ -30,15 +53,21 @@ export function AskCardView({
   nodeLabels,
   previews,
   onSubmit,
+  onEdit,
   onLocateNode,
 }: {
   card: AskCard;
   answer?: AskAnswer;
   nodeLabels?: Record<string, string>;
   previews?: ReadonlyMap<string, ApprovalNodePreview>;
-  onSubmit: (answer: AskAnswer) => void;
+  onSubmit: (answer: AskAnswer, selectedNodeIds: string[]) => void;
+  onEdit?: EditParameter;
   onLocateNode?: (nodeId: string) => void;
 }) {
+  const [excluded, setExcluded] = useState<string[]>([]);
+  const ids = card.node_keys || [];
+  const selectedIds = ids.filter(id => !excluded.includes(id));
+  const count = selectedIds.length;
   const [picked, setPicked] = useState<string[]>([]);
   const [draft, setDraft] = useState('');
   const locked = Boolean(answer && (answer.skipped === true || (answer.selected?.length || 0) > 0 || answer.input?.trim()));
@@ -52,11 +81,11 @@ export function AskCardView({
       question: card.question,
       selected,
       ...(input.trim() ? { input: input.trim() } : {}),
-    });
+    }, selected[0] === '批准' ? selectedIds : []);
   };
   const skip = () => {
     if (locked) return;
-    onSubmit({ cardId: card.id, mode: card.mode, question: card.question, selected: [], skipped: true });
+    onSubmit({ cardId: card.id, mode: card.mode, question: card.question, selected: [], skipped: true }, []);
   };
   return (
     <section className={`canvas-agent-ask is-${card.mode}`} aria-label={card.question}>
@@ -64,12 +93,13 @@ export function AskCardView({
       {card.context ? <p className="canvas-agent-ask-context">{card.context}</p> : null}
       {card.mode === 'approve_run_node' && card.node_keys?.length ? (
         <div className="canvas-agent-run-previews">
-          {card.node_keys.map(id => {
-            const node = previews?.get(id);
-            return node
-              ? <ApprovalPreview key={id} node={node} onLocate={() => onLocateNode?.(id)} />
-              : <span key={id}>{nodeLabels?.[id] || '暂无节点预览'}</span>;
-          })}
+          {ids.map(id => (
+            <ApprovalPreview key={id} id={id} node={previews?.get(id)} onEdit={onEdit}
+              title={previews?.get(id)?.title || nodeLabels?.[id] || '暂无节点预览'}
+              checked={!excluded.includes(id)}
+              onToggle={() => setExcluded(old => old.includes(id) ? old.filter(item => item !== id) : [...old, id])}
+              onLocate={() => onLocateNode?.(id)} />
+          ))}
         </div>
       ) : card.node_keys?.length ? (
         <p className="canvas-agent-ask-nodes" title={card.node_keys.join(' ')}>
@@ -97,7 +127,7 @@ export function AskCardView({
       ) : card.mode === 'approve_run_node' ? (
         <footer className="canvas-agent-run-footer">
           <div className="canvas-agent-run-secondary">
-            <span>{card.node_keys?.length || 0} 个节点待运行</span>
+            <span>已选择 {count}{ids.length > 1 ? `/${ids.length}` : ''} 个节点</span>
             <div>
               <button type="button" onClick={() => send([RUN_EDIT_FIRST])}>{RUN_EDIT_FIRST}</button>
               <button type="button" onClick={skip}>跳过</button>
@@ -105,7 +135,9 @@ export function AskCardView({
           </div>
           <div className="canvas-agent-run-actions">
             <button type="button" onClick={() => send(['拒绝'])}>拒绝</button>
-            <button type="button" className="is-approve" onClick={() => send(['批准'])}>批准</button>
+            <button type="button" className="is-approve" disabled={!count} onClick={() => send(['批准'])}>
+              {count && count < ids.length ? '批准所选' : '批准'}
+            </button>
           </div>
         </footer>
       ) : (

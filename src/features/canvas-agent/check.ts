@@ -1,5 +1,5 @@
 import { storyboardVideoPlan, deriveStoryboardFromDraft } from './core/storyboardDerive';
-import { VIDEO_MODELS, videoCapability, videoRatios } from '../../lib/videoModelCapabilities.js';
+import { VIDEO_MODELS, videoCapability, videoRatios, videoIssue } from '../../lib/videoModelCapabilities.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { transformSync as esbuildTransformSync } from 'esbuild';
@@ -40,7 +40,7 @@ import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, execut
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
 import { type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
-import { actionsReleasedForApproval, runScopeDigest, runScopeMatches } from './core/runApproval';
+import { actionsReleasedForApproval, approvedSubset, matchesApprovalEdit, runScopeDigest, runScopeMatches } from './core/runApproval';
 import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettlement';
 import { turnStatePrefix } from './core/turnState';
 import { checkStoryboardAgainstDraft } from './core/planCheck';
@@ -3618,9 +3618,9 @@ function checkApprovalComposer() {
     assert.equal(answered.approvals.length, 0);
     assert.equal(answered.showComposer, true);
   }
-  assert.match(approvalPanelSource, /canvas-agent-run-approval[\s\S]*aria-expanded=\{!approvalCollapsed\}[\s\S]*submitAsk\(approvalId, answer\)[\s\S]*\{showComposer && \(\s*<div className="canvas-agent-composer"/);
+  assert.match(approvalPanelSource, /canvas-agent-run-approval[\s\S]*aria-expanded=\{!approvalCollapsed\}[\s\S]*submitAsk\(approvalId, answer, selectedIds\)[\s\S]*\{showComposer && \(\s*<div className="canvas-agent-composer"/);
   assert.match(approvalPanelSource, /if \(!pendingRun\) void ackAgentJob\(previousJob, 'finish'/);
-  assert.match(approvalPanelSource, /<fieldset disabled=\{approvalBusy\}>/);
+  assert.match(approvalPanelSource, /<fieldset disabled=\{approvalBusy\} hidden=\{approvalCollapsed\}>/);
   assert.match(approvalPanelSource, /const submitAsk =[\s\S]*?approvalBlocked\(\).*return;\s*askedRef.current.add\(key\)/);
   assert.match(approvalPanelSource, /expireRunApproval\(previous.approvalId, card, proposal\)/);
   console.log('[ApprovalComposer] 追问保留审批及输入框、折叠、忙碌与保存保护、部分删除保留、全删失效、替换与四种答复、普通卡互斥通过');
@@ -4141,10 +4141,12 @@ assert.match(playbookPanelSource, /UserMessageBody/);
 assert.match(playbookPanelSource, /canvas-agent-composer-input/);
 assert.doesNotMatch(playbookPanelSource, /canvas-agent-chip-row/);
 assert.doesNotMatch(playbookPanelSource, /chipsInline/);
-assert.doesNotMatch(
-  readFileSync(new URL('./ui/canvas-agent.css', import.meta.url), 'utf8'),
-  /overflow-x:\s*auto/,
-);
+// 仅多节点审批预览允许横向滚动，编辑区及其他元素仍不可横向溢出。
+function checkApprovalScroll(css: string) {
+  assert.match(css, /\.canvas-agent-run-previews\s*\{[^}]*overflow-x:\s*auto/);
+  assert.doesNotMatch(css.replace(/\.canvas-agent-run-previews\s*\{[^}]*\}/g, ''), /overflow-x:\s*auto/);
+}
+checkApprovalScroll(readFileSync(new URL('./ui/canvas-agent.css', import.meta.url), 'utf8'));
 assert.doesNotMatch(playbookPanelSource, /移除引用/);
 assert.doesNotMatch(playbookPanelSource, /setInput\(insertMention/);
 const playbookClientSource = readFileSync(new URL('./core/agentService.ts', import.meta.url), 'utf8');
@@ -5621,6 +5623,7 @@ async function checkApprovalPreviewsAndBatch() {
   let reads = 0;
   const engine = {
     CANVAS_GENERATOR_TYPES: GENERATOR_TYPES,
+    approvalParameterOptions: () => [],
     getCanvasAgentSnapshot: () => {
       reads++;
       return structuredClone({ ...snapshot, nodes, connections: [], selectedNodeIds: [] });
@@ -5671,6 +5674,68 @@ async function checkApprovalPreviewsAndBatch() {
   assert.equal(video.prompt, '{{ref_a}} 走向 {{missing}}');
 }
 await checkApprovalPreviewsAndBatch();
+
+function checkApprovalSubset() {
+  const ids = ['a', 'b', 'c'];
+  const nodes = ids.map(id => ({ id, type: 'generator', ratio: 'square', resolution: '1k' }));
+  const before = { nodes, connections: [] };
+  const scope = { nodeIds: ids, digest: runScopeDigest(nodes, ids) };
+  for (const key of ['ratio', 'size', 'customRatio', 'customSize']) {
+    assert.equal(runScopeMatches(scope, [{ ...nodes[0], [key]: 'changed' }, ...nodes.slice(1)], ids), false);
+  }
+  const selected = approvedSubset(scope, before, ids, ['a', 'c']);
+  assert.deepEqual(actionsReleasedForApproval(ids.map(nodeId => ({ type: 'execute_node_skill', nodeId })),
+    new Set(selected)).map(a => a.nodeId), ['a', 'c']);
+  for (const invalid of [[], ['a','x'], ['b','b']]) assert.deepEqual(approvedSubset(scope, before, ids, invalid), []);
+  assert.deepEqual(approvedSubset(undefined, before, ids, ids), []);
+  const after = { ...before, nodes: nodes.map(n => n.id === 'b' ? { ...n, ratio: 'wide' } : n) };
+  assert.deepEqual(approvedSubset(scope, after, ids, selected), []); // 未勾选的 b 被外部修改也要过期
+  assert.equal(matchesApprovalEdit(before, after, ids, 'b', { ratio: 'wide' }), true);
+  assert.equal(matchesApprovalEdit(before, after, ids, 'a', { ratio: 'wide' }), false);
+  assert.equal(matchesApprovalEdit(before, { ...after, connections: [{ id: 'ab', from: 'a', to: 'b' }] },
+    ids, 'b', { ratio: 'wide' }), false);
+  const refreshed = { nodeIds: ids, digest: runScopeDigest(after.nodes, ids) };
+  assert.deepEqual(approvedSubset(refreshed, after, ids, selected), selected);
+  assert.match(askCardViewSource, /disabled=\{!count\}/);
+  assert.doesNotMatch(approvalPanelSource, /\.\.\.cardNodeKeys, \.\.\.proposalRunIds/);
+  // 使用真实选项和写入桥，桩替换 DOM 与保存，验证不能绕过白名单或付费保护。
+  const video = { id: 'v', type: 'video', model: 'seedance-2.5-global', resolution: '480p',
+    duration: 30, draft: true, locked: true, running: false };
+  const bridge = compileClamp('videoIssue', 'nodes', `
+    ${clampHelpers}
+    ${engineSlice(engineSource, 'function resetVideoModelOptions(', 'function bindVideoDockControls(')}
+    ${engineSlice(engineSource, 'export function approvalParameterOptions(', 'export function withCanvasAgentNode(')}
+    const canvas = {}, openingCanvas = false, applyingRemoteCanvas = false, imageGenDockNodeId = '';
+    const isNodeDisabled = n => n.disabled, isNodeLinkFlowing = n => n.running;
+    const resolveVideoProviderId = id => id, providerVideoModels = () => DEFAULT_VIDEO_MODELS;
+    let saved = 0;
+    function scheduleSave(){ saved++; }
+    function refreshNodes(){} function pushUndo(){}
+    return {edit:editApprovalParameter, saves:()=>saved};
+  `)(videoIssue, [video]);
+  assert.throws(() => bridge.edit('v', 'duration', '5'), /锁定/);
+  video.locked = false;
+  video.running = true;
+  assert.throws(() => bridge.edit('v', 'duration', '5'), /运行中/);
+  video.running = false;
+  assert.throws(() => bridge.edit('v', 'prompt', 'other'), /不支持/);
+  assert.throws(() => bridge.edit('v', 'duration', '45'), /不支持/);
+  assert.equal(bridge.saves(), 0);
+  const original = { nodes: [{ ...video }], connections: [] };
+  const patch = bridge.edit('v', 'resolution', '720p');
+  assert.equal(video.draft, undefined);
+  assert.equal(bridge.saves(), 1);
+  assert.ok(matchesApprovalEdit(original, { nodes: [video], connections: [] }, ['v'], 'v', patch));
+  const safe = new Function(engineSlice(engineSource, 'function approvalSafeRect(', '/** Pin / 搜索') +
+    'return approvalSafeRect')();
+  const view = { left: 20, top: 40, width: 1000, height: 800 };
+  assert.deepEqual(safe(view, { ...view, left: 720, width: 300 }), { x: 0, y: 0, w: 700, h: 800 });
+  assert.deepEqual(safe(view, { ...view, width: 300 }), { x: 300, y: 0, w: 700, h: 800 });
+  assert.deepEqual(safe(view, { left: 220, top: 340, width: 600, height: 200 }),
+    { x: 0, y: 0, w: 1000, h: 300 });
+  console.log('[ApprovalSubset] full scope, subset, parameter edits and safe viewport: ok');
+}
+checkApprovalSubset();
 const batchSource = facadeSource.slice(facadeSource.indexOf('export async function batchApplyChanges'));
 const promptSource = [
   './server/registerCanvasAgentRoutes.ts',
@@ -10871,7 +10936,7 @@ function runBatchIRegression() {
   assert.match(cssSrc, /\.canvas-agent-ask-dock\s*\{[\s\S]*overflow:\s*hidden;/);
   assert.match(cssSrc, /\.canvas-agent-ask-dock \.canvas-agent-ask-options\s*\{[\s\S]*overflow-y:\s*auto;/);
   assert.match(cssSrc, /\.canvas-agent-ask-dock \.canvas-agent-ask-nav\s*\{[\s\S]*flex:\s*none;/);
-  assert.doesNotMatch(cssSrc, /overflow-x:\s*auto/);
+  checkApprovalScroll(cssSrc);
 }
 
 /** 批次 J 回归：验证 LibTV 手册 XXIII & XXIV 核心规范及私有工具名防泄露 */
@@ -12718,7 +12783,7 @@ async function runBatchP2Regression(): Promise<void> {
   const cssSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/canvas-agent.css'), 'utf8');
   assert.match(cssSrc, /turn-label > summary, \.canvas-agent-trace-thinking > summary, \.canvas-agent-step-media > summary, \.canvas-agent-step-strip button\):focus\s*\{\s*outline: none/);
   assert.match(cssSrc, /turn-label > summary, \.canvas-agent-trace-thinking > summary, \.canvas-agent-step-media > summary, \.canvas-agent-step-strip button\):focus-visible\s*\{\s*outline: 1px solid/);
-  assert.doesNotMatch(cssSrc, /overflow-x:\s*auto/);
+  checkApprovalScroll(cssSrc);
   assert.match(cssSrc, /@keyframes canvas-agent-shimmer/);
   assert.match(cssSrc, /@keyframes canvas-agent-sparkle-breathe/);
   assert.match(cssSrc, /\.canvas-agent-shimmer-text/);

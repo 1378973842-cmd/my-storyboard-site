@@ -5,7 +5,9 @@ import type { CanvasEdgeSnapshot, CanvasNodeSnapshot } from '../types';
  * 位置、选中、运行态、保存态都不进指纹：它们变了不代表「要跑的东西」变了。
  * 产物字段（url 这类）不在目标节点的指纹里：后台写回产出会让等待中的卡瞬间失效。
  */
-const CONTENT_KEYS = ['prompt', 'text', 'model', 'duration', 'aspectRatio', 'resolution', 'generateAudio', 'references', 'fidelity', 'shots'] as const;
+const CONTENT_KEYS = ['prompt', 'text', 'model', 'duration', 'aspectRatio', 'ratio', 'size', 'customRatio', 'customSize',
+  'resolution', 'generateAudio', 'draft', 'referenceTaskType', 'omniReferenceTaskType', 'dynamicRange',
+  'returnLastFrame', 'outputFormat', 'bitrateMode', 'useFrameRoles', 'singleFrameRole', 'conversionSlots', 'references', 'fidelity', 'shots'] as const;
 /** 上游节点的产出也决定这次跑出来什么，所以上游多算几个产物字段。 */
 const UPSTREAM_OUTPUT_KEYS = ['url', 'imageUrl', 'videoUrl'] as const;
 
@@ -65,6 +67,30 @@ export function runScopeMatches(
   if (expected.length !== actual.length) return false;
   if (expected.some((id, index) => id !== actual[index])) return false;
   return scope.digest === runScopeDigest(nodes, scope.nodeIds, connections);
+}
+
+type ApprovalSnapshot = { nodes: CanvasNodeSnapshot[]; connections: CanvasEdgeSnapshot[] };
+
+/** 必须先核对原卡，选择范围只能缩小。缺失、重复、越界均不放行。 */
+export function approvedSubset(
+  scope: RunScope | undefined, snapshot: ApprovalSnapshot, cardIds: string[], selected: readonly string[],
+): string[] {
+  if (!runScopeMatches(scope, snapshot.nodes, cardIds, snapshot.connections)) return [];
+  const chosen = new Set(selected);
+  if (!chosen.size || chosen.size !== selected.length || new Set(cardIds).size !== cardIds.length) return [];
+  const present = new Set(snapshot.nodes.map(node => node.id));
+  if (cardIds.some(id => !present.has(id))) return [];
+  const result = cardIds.filter(id => chosen.has(id));
+  return result.length === chosen.size ? result : [];
+}
+
+/** 用编辑桥在写入前算出的期望差异重建基准，不能直接信任写入后的现场。 */
+export function matchesApprovalEdit(
+  before: ApprovalSnapshot, after: ApprovalSnapshot, ids: string[], nodeId: string, patch: Record<string, unknown>,
+): boolean {
+  if (!ids.includes(nodeId)) return false;
+  const expected = before.nodes.map(node => node.id === nodeId ? { ...node, ...patch } : node);
+  return runScopeDigest(expected, ids, before.connections) === runScopeDigest(after.nodes, ids, after.connections);
 }
 
 /** 没有放行就只留结构动作；有放行也只跑卡上列出的那些节点。 */
