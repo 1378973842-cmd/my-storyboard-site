@@ -2210,7 +2210,7 @@ export function AgentFloatingPanel({
           pendingFeedbackIdRef.current = '';
         }
       }
-      if (event.type === 'delta' || event.type === 'tool' || event.type === 'ask'
+      if (event.type === 'delta' || event.type === 'tool' || event.type === 'ask' || event.type === 'proposal'
         || event.type === 'done' || event.type === 'error') {
         setMessages((items) => items.map((item) => item.id === assistantId
           ? { ...item, ...advanceExecutionTrace(item, event) } : item));
@@ -4539,9 +4539,13 @@ export function AgentFloatingPanel({
                     if (cards[0]?.mode === 'plan') {
                       const result = askAnswers[`${message.id}:${cards[0].id}`];
                       return result ? (
-                        <p className="canvas-agent-plan-result">
-                          执行计划 · {result.selected[0]}{result.input && ` · ${result.input}`}
-                        </p>
+                        <details className="canvas-agent-plan-history">
+                          <summary>执行计划 · {result.selected[0]}</summary>
+                          <div className="canvas-agent-plan-body">
+                            <AssistantMarkdown text={cards[0].context || ''} />
+                          </div>
+                          {result.input && <p className="canvas-agent-plan-result">修改意见：{result.input}</p>}
+                        </details>
                       ) : null;
                     }
                     const pending = cards.some((card) => !askAnswers[`${message.id}:${card.id}`]);

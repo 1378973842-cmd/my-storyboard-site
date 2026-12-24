@@ -33,7 +33,7 @@ export function startTurnTrace(res: Response): TurnTrace {
 
 export function sendEvent(res: Response, event: CanvasAgentStreamEvent) {
   const trace: TurnTrace | undefined = res.locals?.agentTurnTrace;
-  if (trace && (event.type === 'tool' || event.type === 'delta' || event.type === 'ask')) {
+  if (trace && (event.type === 'tool' || event.type === 'delta' || event.type === 'ask' || event.type === 'proposal')) {
     if (event.type === 'tool') event = { ...event, round: event.round ?? (trace.round || 1) };
     trace.state = advanceExecutionTrace(trace.state, event);
   }

@@ -27,16 +27,21 @@ export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], run
   const active = nodes.filter(node => !node.deprecated && ['generator', 'video'].includes(node.type));
   const steps: TaskProgressStep[] = [{ id: 'scope', label: '方案确认', action: '确认执行范围与制作计划', done: true }];
   // 同类步骤缺少一一绑定时合并为一个批次，避免一张图勾完多个步骤。
-  const media = new Map<MediaKind, string[]>();
-  for (const action of actions) {
-    const kind = /视频|动画|成片|影片/.test(action) ? 'video'
-      : /图|角色定妆|场景设计|生图/.test(action) ? 'generator' : undefined;
-    if (!kind) continue;
-    const batch = media.get(kind) || [];
-    batch.push(action);
-    media.set(kind, batch);
-  }
-  for (const [kind, descriptions] of media) {
+  const image = /图|角色定妆|场景设计/;
+  const video = /视频|动画|成片|影片/;
+  const content = actions.length ? actions : [progressText(plan.context)];
+  const media = new Set<MediaKind>();
+  const hasImageStep = content.some(line => image.test(line) && !video.test(line));
+  for (const [kind, pattern] of [['generator', image], ['video', video]] as const) {
+    const descriptions = content.filter(line => pattern.test(line)).flatMap(line => {
+      if (!image.test(line) || !video.test(line)) return [line];
+      const part = line.split(/[，,；;。+＋]/).find(text => pattern.test(text))?.trim() || line;
+      // 视频沿用前一步参考图时，不再要求多出一张图。
+      if (kind === 'generator' && hasImageStep && /(?:用|基于|借助|挂载)参考图/.test(part)) return [];
+      return [part];
+    });
+    if (!descriptions.length) continue;
+    media.add(kind);
     const label = kind === 'video' ? '视频生成' : '图片生成';
     const action = descriptions.length === 1 ? descriptions[0] : '完成计划中的全部' + label;
     const batch = active.filter(n => n.type === kind);

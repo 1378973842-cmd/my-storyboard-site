@@ -46,7 +46,7 @@ export function approvalOutcomeLabel(selected: readonly string[]): string {
 }
 
 export type ExecutionTrace = Pick<AgentChatMessage, 'content' | 'toolLogs' | 'traceBlocks'>;
-type TraceEvent = Extract<CanvasAgentStreamEvent, { type: 'delta' | 'tool' | 'done' | 'error' | 'ask' }>;
+type TraceEvent = Extract<CanvasAgentStreamEvent, { type: 'delta' | 'tool' | 'done' | 'error' | 'ask' | 'proposal' }>;
 
 function updateStep(logs: AgentToolLog[], log: AgentToolLog) {
   const at = logs.findIndex((item) => item.id === log.id);
@@ -90,8 +90,14 @@ export function advanceExecutionTrace(state: ExecutionTrace, event: TraceEvent):
         ? { ...b, toolLogs: updateStep(b.toolLogs, event.log) } : b);
     }
   } else {
+    const submitted = (event.type === 'ask' && event.asks.some(card => card.mode === 'approve_run_node'))
+      || (event.type === 'proposal' && event.proposal.actions.some(action => action.type === 'execute_node_skill'));
+    if (event.type === 'proposal' && !submitted) return state;
     const settle = (log: AgentToolLog): AgentToolLog => {
-      if (log.state !== 'running') return log;
+      if (submitted && log.name === 'trigger_skill_execution' && (log.state === 'queued' || log.state === 'running')) {
+        return { ...log, state: 'done', label: '提交节点运行审批' };
+      }
+      if (event.type === 'proposal' || log.state !== 'running') return log;
       if (event.type === 'ask' && log.name === 'ask_user') {
         return { ...log, state: 'done', label: '已发起询问' };
       }

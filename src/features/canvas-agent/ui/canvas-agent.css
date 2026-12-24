@@ -2976,6 +2976,26 @@ details.canvas-agent-turn-label > .canvas-agent-md {
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
+.canvas-agent-plan-history > summary {
+  width: fit-content;
+  cursor: pointer;
+  font-size: 12px;
+  color: color-mix(in srgb, currentColor 80%, transparent);
+}
+.canvas-agent-plan-history[open] > summary { margin-bottom: 8px; }
+.canvas-agent-plan-body > .canvas-agent-md { gap: 0; }
+.canvas-agent-plan-body > .canvas-agent-md > :is(h1, h2, h3, h4) {
+  margin: 10px 0 4px;
+  line-height: 1.45;
+}
+.canvas-agent-plan-body > .canvas-agent-md > p { margin: 4px 0; }
+.canvas-agent-plan-body > .canvas-agent-md > :is(ol, ul) {
+  margin: 5px 0;
+  padding-left: 20px;
+  line-height: 1.7;
+}
+.canvas-agent-plan-body > .canvas-agent-md > :first-child { margin-top: 0; }
+.canvas-agent-plan-body > .canvas-agent-md > :last-child { margin-bottom: 0; }
 .canvas-agent-plan small, .canvas-agent-plan-result {
   color: color-mix(in srgb, currentColor 72%, transparent);
   font-size: 12px;
@@ -4180,9 +4200,14 @@ button.canvas-agent-ref-pill:hover {
 .canvas-agent-step-media > summary::-webkit-details-marker { display: none; }
 .canvas-agent-step-media[open] > summary svg { transform: rotate(90deg); }
 
+.canvas-agent-message :is(details.canvas-agent-turn-label, .canvas-agent-plan-history) > summary:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
 .canvas-agent-message :is(details.canvas-agent-turn-label > summary, .canvas-agent-trace-thinking > summary, .canvas-agent-step-media > summary, .canvas-agent-step-strip button):focus {
   outline: none;
 }
+.canvas-agent-message .canvas-agent-plan-history > summary:focus-visible,
 .canvas-agent-message :is(details.canvas-agent-turn-label > summary, .canvas-agent-trace-thinking > summary, .canvas-agent-step-media > summary, .canvas-agent-step-strip button):focus-visible {
   outline: 1px solid color-mix(in srgb, var(--dg-accent, currentColor) 65%, transparent);
   outline-offset: 2px;

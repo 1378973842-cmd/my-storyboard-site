@@ -829,7 +829,16 @@ function checkTaskProgress() {
     assert.equal(progress.status, 'pending');
   }
   assert.equal(projectPlanProgress(plan, [image, video], false).status, 'completed');
+  for (const context of ['先生成 1 张角色锚点图，再生成 1 条 45 秒视频', '1. 角色锚点图 + 45 秒视频',
+    '1. 生成 45 秒视频\n2. 角色参考图', '1. 生成角色图\n2. 用参考图制作视频']) {
+    const mixed = projectPlanProgress({ ...plan, context }, [image], false);
+    assert.deepEqual(mixed.steps.map(s => s.label), ['方案确认', '图片生成', '视频生成']);
+    assert.deepEqual(mixed.steps.map(s => s.done), [true, true, false]);
+  }
+  const twoClips = projectPlanProgress({ ...plan, context: '1. 角色图 + 开场视频\n2. 结尾视频' }, [image, video], false);
+  assert.deepEqual(twoClips.steps.map(s => s.done), [true, true, false]);
   const panel = readFileSync('src/features/canvas-agent/ui/AgentFloatingPanel.tsx', 'utf8');
+  assert.match(panel, /<details className="canvas-agent-plan-history">\s*<summary>执行计划 · \{result\.selected\[0\]\}<\/summary>[\s\S]*?<AssistantMarkdown text=\{cards\[0\]\.context/);
   assert.equal(panel.match(/<TaskProgressCard\b/g)?.length, 1);
   assert.doesNotMatch(panel, /server\/(taskProgress|taskLedger)/);
 }
@@ -8289,6 +8298,25 @@ async function checkApprovalIntegrity() {
   const asked = advanceExecutionTrace(asking, ask);
   assert.deepEqual(asked.toolLogs?.[0], { ...askLog, state: 'done', label: '已发起询问' });
   assert.deepEqual(advanceExecutionTrace(asked, { type: 'done' }).toolLogs, asked.toolLogs);
+  const approval = { type: 'ask' as const, asks: [approveRunCard(['v'])!] };
+  const proposal: ActionProposal = {
+    id: 'run', title: '运行', summary: '', actions: [{ type: 'execute_node_skill', nodeId: 'v' }],
+    status: 'pending', requiresApproval: true, generative: true, createdAt: 1,
+  };
+  for (const state of ['queued', 'running'] as const) {
+    const trigger = { id: 'trigger', name: 'trigger_skill_execution', state, label: '运行节点' };
+    const expected = { ...trigger, state: 'done', label: '提交节点运行审批' };
+    const pending = advanceExecutionTrace({ content: '' }, { type: 'tool', round: 1, log: trigger });
+    assert.deepEqual(advanceExecutionTrace(pending, approval).toolLogs, [expected]);
+    const res = { locals: {}, write: () => true } as unknown as Parameters<typeof sendEvent>[0];
+    const server = startTurnTrace(res);
+    sendEvent(res, { type: 'tool', log: trigger });
+    sendEvent(res, { type: 'tool', log });
+    sendEvent(res, { type: 'proposal', proposal });
+    assert.deepEqual(server.state.toolLogs, [expected, log]);
+    sendEvent(res, approval);
+    assert.deepEqual(advanceExecutionTrace(server.state, { type: 'done' }).toolLogs?.[0], expected);
+  }
   for (const event of [ask, { type: 'done' as const }]) {
     assert.deepEqual(advanceExecutionTrace(trace, event).toolLogs?.[0], { ...log, state: 'failed', label: '未收到执行结果' });
   }
@@ -13158,6 +13186,7 @@ async function runBatchP2Regression(): Promise<void> {
   assert.match(cssSrc, /turn-label > summary, \.canvas-agent-trace-thinking > summary, \.canvas-agent-step-media > summary, \.canvas-agent-step-strip button\):focus-visible\s*\{\s*outline: 1px solid/);
   checkApprovalScroll(cssSrc);
   assert.match(cssSrc, /@keyframes canvas-agent-shimmer/);
+  assert.match(cssSrc, /summary:focus:not\(:focus-visible\)\s*\{\s*outline: none;\s*box-shadow: none/);
   assert.match(cssSrc, /@keyframes canvas-agent-sparkle-breathe/);
   assert.match(cssSrc, /\.canvas-agent-shimmer-text/);
   assert.match(cssSrc, /\.canvas-agent-sparkle/);
