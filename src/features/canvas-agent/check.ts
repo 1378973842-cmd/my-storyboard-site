@@ -48,7 +48,7 @@ import { checkStoryboardAgainstDraft } from './core/planCheck';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from './core/knowledgeContext';
 import { completeTaskStep, ensureTask, listTaskArtifacts, readRefsArtifactStats, readTaskArtifact, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
 import { validateLibraryAssetId, validateLibraryAssetSource } from './core/assetImport';
-import { buildAutoWakeSuffix, evaluateAutoWake, watchManualApprovalTarget } from './core/autoWake';
+import { buildAutoWakeSuffix, evaluateAutoWake, referenceBatchIds, watchManualApprovalTarget } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
 import { countAnthropicCacheBreakpoints, postAnthropicMessages, toAnthropicRequest } from '../../services/anthropicMessagesAdapter';
 import { calculateMediaCost, isIntegratedMediaModel } from './core/mediaPricing';
@@ -99,11 +99,12 @@ import {
   buildPreviousTurnRecovery,
   buildStaticSystemPrefix,
   formatPendingProgressContext,
-  formatTaskSpecContext,
+  formatTaskSpecContext, referenceReviewRules,
 } from './server/turnContextBuilder';
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
+import { canRepairReference, deliveredReferenceIds, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -2588,6 +2589,63 @@ assert.equal(evaluateAutoWake({ ...wakeInput, nodes: wakeNodes.slice(1) }).actio
 assert.equal(evaluateAutoWake({ ...wakeInput, nodes: [
   ...wakeNodes.slice(1), { id: 'a', type: 'generator', runStatus: 'running', url: '/old.png' },
 ] }).action, 'wait');
+// U4.3：两名主体共用旧角色槽时也必须逐 ID 收到真实整图、提交结论。
+function checkReferenceBatch() {
+  const refs = ['女孩', '橘猫', '便利店'].map((title, i) => ({
+    id: 'gen_ref_' + i, type: 'generator', title, runStatus: 'done', url: '/uploads/ref' + i + '.png',
+    agentAssetKind: i < 2 ? 'character' : 'scene',
+  }));
+  const ids = refs.map(n => n.id);
+  const video = { id: 'video', type: 'video' };
+  const nodes = [...refs, video, { ...refs[0], id: 'old', deprecated: true }];
+  const wake = evaluateAutoWake({ ...wakeInput, nodes, watchedIds: [...ids, ids[0]] });
+  assert.equal(wake.action, 'wake');
+  assert.deepEqual(wake.done, ids);
+  assert.deepEqual(referenceBatchIds(nodes, [...wake.done, 'old', 'missing', 'video']), ids);
+  const rows = referenceReviews(nodes, ids, [], new Set(), new Set());
+  const rules = referenceReviewRules(rows, []);
+  for (const id of ids) assert.ok(rules.includes(id + '=pending_ai'));
+  assert.match(rules, /同轮并发 view_image.*6 张.*normal.*high.*crop/);
+  assert.match(rules, /主观审美分歧先展示成品图再 ask_user/);
+  assert.match(rules, /先问是否重新生成/);
+  assert.equal(referenceReviewRules([], []), '');
+  const sent = new Set(deliveredReferenceIds([
+    { type: 'text', text: '未送达：橘猫（id=gen_ref_1）。实际附图顺序以此为准：女孩（id=gen_ref_0）、便利店（id=gen_ref_2）。' },
+    { type: 'image_url' }, { type: 'image_url' },
+  ], ids));
+  assert.deepEqual([...sent], [ids[0], ids[2]]);
+  assert.deepEqual(deliveredReferenceIds([{ type: 'text', text: '实际附图顺序：gen_ref_1 裁剪 [0,0,1,1]。' }, { type: 'image_url' }], ids), []);
+  const runs = [...ids, video.id].map(nodeId => ({ type: 'execute_node_skill' as const, nodeId }));
+  const options = { automatic: true, failedWake: false, retryRequested: false, repairId: '' };
+  const approve = (repairId = '') => filterReviewedRuns(runs, nodes, rows, { ...options, repairId });
+  for (const i of [0, 2]) recordReferenceReview(rows[i], 'ok', sent, refs[i]);
+  assert.throws(() => recordReferenceReview(rows[1], 'ok', sent, refs[1]), /真实像素/);
+  assert.equal(referencesReady(rows, nodes), false);
+  assert.deepEqual(approve(), [], '待验收的第二名主体阻止视频补卡');
+  sent.add(ids[1]);
+  recordReferenceReview(rows[1], 'rework', sent, refs[1]);
+  assert.ok(canRepairReference(rows[1], nodes, []));
+  assert.deepEqual(approve(ids[1]), [runs[1]]);
+  assert.ok(!canRepairReference(rows[1], [{ ...refs[1], locked: true }], []));
+  assert.ok(!canRepairReference(rows[1], [...refs, { ...video, runStatus: 'done' }], [{ from: ids[1], to: video.id }]));
+  const failed = referenceReviews(nodes, ids, rows, new Set(), new Set([ids[1]]));
+  assert.equal(failed[1].status, 'failed');
+  assert.ok(!canRepairReference(failed[1], nodes, []));
+  assert.deepEqual(filterReviewedRuns(runs, nodes, failed, { ...options, failedWake: true }), []);
+  assert.match(referenceReviewRules(failed, [ids[1]]), /绝不自动重试/);
+  const refreshed = { ...refs[1], lastCompletedTaskId: 'rerun' };
+  assert.throws(() => recordReferenceReview(rows[1], 'ok', sent, refreshed), /已变化/);
+  rows[1] = referenceReviews([refreshed], ids, rows, new Set(), new Set())[0];
+  assert.equal(rows[1].status, 'pending_ai');
+  refs[1] = refreshed;
+  nodes[1] = refreshed;
+  recordReferenceReview(rows[1], 'ok', sent, refreshed);
+  assert.deepEqual(approve(), [runs[3]]);
+  const changed = referenceReviews([{ ...refreshed, ratio: '3:4' }], ids, rows, new Set(), new Set());
+  assert.equal(changed[0].status, 'changed');
+  assert.deepEqual(filterReviewedRuns(runs.slice(1, 2), nodes, changed, { ...options, automatic: false }), []);
+}
+checkReferenceBatch();
 const selectionIndex = compactCanvasIndex([
   { id: 'n1', title: '节点一', type: 'generator', runStatus: 'done', prompt: 'secret', generatedOutputs: ['/x.jpg'] },
   { id: 'n2', title: '节点二', type: 'video', runStatus: 'running', prompt: 'secret' },
@@ -8518,6 +8576,21 @@ async function checkBatchOneGuards() {
   target.lastCompletedTaskId = 't2';
   assert.equal(blocked(), true, '成功回填后即使 URL 复用也恢复防重');
 
+  Object.assign(source, { prompt: '持伞', url: '/uploads/hero.png', runStatus: 'done' });
+  const checks = referenceReviews(nodes, [source.id], [], new Set(), new Set());
+  assert.equal(autoAnchorReviews({ character_anchor: 'three-view:' + source.id, character_reviewed: 'ok' },
+    false, checks).character_reviewed, 'pending_ai', '不能继承旧槽位结论');
+  recordReferenceReview(checks[0], 'rework', new Set([source.id]), source);
+  assert.ok(canRepairReference(checks[0], nodes, []));
+  const beforeRepair = writes.length;
+  await run('update_node_config', { updates: [{ nodeId: source.id, patch: { prompt: '空手', reason: '误持独立道具，移除雨伞' } }] });
+  assert.deepEqual(writes.slice(beforeRepair).map(op => op.op), ['patch_node']);
+  assert.ok(hasChangedRunConfig(source));
+  assert.equal(referencesReady(checks, nodes), false);
+  assert.deepEqual(filterReviewedRuns([source, target].map(n => ({ type: 'execute_node_skill', nodeId: n.id })),
+    nodes, checks, { automatic: true, repairId: source.id, failedWake: false, retryRequested: false }),
+  [{ type: 'execute_node_skill', nodeId: source.id }]);
+
   const facts = {
     character_anchor: 'three-view:hero', character_anchor_reviewed: 'ok', character_reviewed: 'pending_ai',
     scene_anchor: 'three-view:old', scene_reviewed: 'ok', scene_anchor_reviewed: 'ok', opponent_reviewed: 'ok',
@@ -10445,6 +10518,48 @@ try {
       assert.equal(readTaskState(thread.id)?.todos.length, 7);
     }
     await checkTaskSpecActivation();
+
+    // 走真实 HTTP 唤醒和会话持久化。假模型没有返回逐图视觉结论，不能靠 generated 推进。
+    async function checkPendingReferences(production: boolean) {
+      const userId = 'user-guard-1';
+      const canvas = createCanvas({ title: '三图联合验收' }, { userId });
+      const thread = createCanvasAgentConversation(guardDb, userId, canvas.id, '女孩、橘猫与便利店');
+      const ids = ['gen_girl', 'gen_cat', 'gen_shop'];
+      const nodes = ids.map((id, i) => ({ id, title: ['角色女孩', '角色橘猫', '场景便利店'][i],
+        type: 'generator', runStatus: 'done', url: '/uploads/' + id + '.png' }));
+      saveCanvas(canvas.id, { nodes, connections: [] }, { userId });
+      if (production) {
+        ensureTask(thread.id, { title: '三图联合验收', canvasId: canvas.id });
+        for (const kind of ['draft', 'anchors', 'storyboard'] as const) {
+          writeTaskArtifact(thread.id, kind, '三张参考图', false);
+          completeTaskStep(thread.id, kind);
+        }
+        completeTaskStep(thread.id, 'review');
+      } else {
+        appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', {
+          asks: [{ id: 'plan-refs', mode: 'plan', question: '计划', context: '三张参考图和视频', options: [] }],
+        });
+        appendCanvasAgentMessage(guardDb, userId, thread.id, 'user', '', {
+          askAnswer: { cardId: 'plan-refs', mode: 'plan', selected: ['同意开始'] },
+        });
+      }
+      appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', { createdMediaIds: ids });
+      const response = await fetch(baseUrl + '/api/canvas-agent/chat', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ canvasId: canvas.id, conversationId: thread.id,
+          message: '[[自动]] 已生成：女孩（id=gen_girl，type=generator）；已生成：便利店（id=gen_shop，type=generator）',
+          runStates: Object.fromEntries(ids.map(id => [id, 'generated'])) }),
+      });
+      assert.equal(response.status, 200);
+      assert.doesNotMatch(await response.text(), /"mode":"approve_run_node"/);
+      const batch = readConversationStageData(guardDb, userId, thread.id).facts.referenceBatch as { rows: Array<{ id: string; status: string }> };
+      assert.deepEqual(batch.rows.map(row => row.id).sort(), [...ids].sort());
+      assert.ok(batch.rows.every(r => r.status === 'pending_ai'));
+      assert.equal(readTaskState(thread.id)?.current, production ? 'anchor_runs' : undefined);
+    }
+
+    await checkPendingReferences(false);
+    await checkPendingReferences(true);
 
     // 1) 无 playbookId 的轻量改图会话收到 [[自动]] 唤醒，不得写入锚点或建立幽灵 task
     const conv = createCanvasAgentConversation(guardDb, 'user-guard-1', board.id, '帮我改下酒杯白天版');
@@ -12766,6 +12881,11 @@ function runBatchM3Regression(): void {
     assert.match(anchorsDoc, re);
   }
   const auditDoc = readFileSync(path.join(process.cwd(), 'prompts/production-audit.md'), 'utf8');
+  for (const doc of [anchorsDoc, auditDoc]) {
+    assert.match(doc, /明确违规.*原地.*update_node_config.*重跑审批/);
+    assert.match(doc, /真实失败绝不自动重试/);
+    assert.match(doc, /锁定原件只读/);
+  }
   for (const re of [/六类崩坏/, /失败.*不可能/, /NB3 SVG 活文字编辑器/, /六大情绪词/, /太假了/, /J\/L-cut/, /S1–S7/]) {
     assert.match(auditDoc, re);
   }

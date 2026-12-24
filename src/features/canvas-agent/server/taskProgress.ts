@@ -155,13 +155,13 @@ type ProgressSnapshot = {
 
 /** 节点仅供动态上下文使用，不传入 SSE 或历史进度。 */
 export function readProgressSnapshot(
-  db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean, spec?: TaskSpec,
+  db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean, spec?: TaskSpec, includeReviewNodes = false,
 ): ProgressSnapshot | undefined {
   try {
     const state = readTaskState(thread.id);
     if (state) {
       const progress = projectTaskProgress(state, { running });
-      const needNodes = spec?.taskId === state.id;
+      const needNodes = includeReviewNodes || spec?.taskId === state.id;
       if (!progress.steps[1].done && !needNodes) return { progress };
       // 账本的完成标记不能覆盖已知的失败或仍在排队的节点。仅修正投影，不改账本。
       const media = taskMedia(db, userId, thread, state.createdAt);

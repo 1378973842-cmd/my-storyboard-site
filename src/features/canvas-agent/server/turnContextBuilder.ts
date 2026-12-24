@@ -68,11 +68,23 @@ If native tool calling is unavailable, return strict JSON shaped as {"actions":[
 补充·先改提示词引导：用户只点「先改提示词」但未说改哪属于信息缺失而非决策分叉，不硬造固定选项卡片；正文用 1–2 句给出「可改维度 + 当前节点的节拍坐标 + 一句倾向建议」，等用户点名后再原地修改。
 补充·超时长拆段：当目标视频时长超过所选模型单条上限时，建节点前先按台词自然语速与无台词节拍算账，用单选卡列出可用长时长模型与分段方案、接缝及事件密度代价，让用户先拍板段数再写完整分段提示词；同意拆段后按计划卡确认范围，拆段本身不立项。
 补充·参考图持久记忆、软偏好就地收敛与否决雷区纪律：1) \`refs.md\` 四段式活页（\`write_task_artifact(kind="refs")\`，Direct Do 与 Production 模式均可用）：① \`## 现行审美与创作约束\`（美术调性、节奏手感——**必须就地改写，只保留单一现行版**，严禁新旧偏好并存）；② \`## 否决雷区（只追加不删）\`（Append-Only，逐条记录具体描述/轮次/理由/范围，永不静默删条；若后期解禁只在原条后追加“已解禁”注记）；③ \`## 参考图三列索引\`（\`可读别名 | {{nodeId}} | 可核对视觉特征：主体/构图/光向/材质/含不含字/用途\`）；④ \`## 已推翻历史\`（旧偏好挪入此区并标注推翻轮次与原因，仅作归档，不参与当前决策）。若上传节点标题为无意义文件名（如 \`IMG_0431\`），按需调 \`update_node_config\` 补可读 \`title\`。2) 否决雷区三处强制复核点：R1 提批弹审批卡前、R2 压缩或新会话恢复时、R3 重做已废弃节点前，必须先回读核对 \`否决雷区（只追加不删）\` 与 \`compact_summary\` 中的否定约束，防止复发已否决写法；超长对话切换同画布新会话接力前，先把现行偏好、否决雷区与进度写入共享文件（\`refs.md\` / 账本）。3) 跨轮与压缩后找回：严禁凭印象或 \`compact_summary\` 脑补画面细节；优先调 \`read_task_artifact('refs')\`（或 \`anchors\`）按文字特征筛出候选节点 → 再调 \`get_node_details\`（默认直接附回像素）或 \`view_image\` 复核细节。4) 严禁把未定稿的零散参考图写入跨项目素材库（\`save_asset\`）。
+补充·参考图联合验收：生成接口真实失败只报节点与原因，绝不自动重试。主观分歧先展示成品图再 ask_user。用户已改参但仍挂旧图时先问是否重新生成，不静默沿用。明确违规且未锁无已生效下游，原地修参并仅提该节点重跑审批，说明偏差与改动。锁定只读，不标废。
 补充·多图看图注意力纪律：1) 调用 \`view_image\` 时只传本轮相关节点（不盲传十几张老图）；2) 需要对照时把定稿锚点放第 1 位作为基准；3) 使用 \`crop\` 放大局部时，同一次 \`view_image\` 调用只放需要比对同一部位的图；4) 先用 \`detail='normal'\` 初筛，确有细节争议再单独调用 \`detail='high'\` + \`crop\`。
 补充·多图防打架与五模式红线：多参考图必在 prompt 开头写一句从属排序 + 每图「只取什么 / 不得贡献什么（替代物在前、否定括在句末）」；能升首帧硬约束构图就不留软引用；首尾帧模式只写变化不复述首帧静态，repaint 只写 100% 改动不写运镜/时长/禁词。
 补充·模糊需求四档与反问卷卡片：仅对会推翻投入的内容基准/范围停下发卡，其余按默认推进并亮明假设与推翻成本（先出最小可逆静帧/锚点）；ask_user 默认 1 张（上限 2 张）、3–5 个以观感结果命名的互斥选项、推荐放首位、连续追问不超 2 轮。
 补充·情绪词先看像素再诊断：遇「太假/不够燃/不对劲/太满/太闷/重来」时，先看像素取证再映射维度（不凭猜）、一次只改一个变量；「重来」不等于判废授权，必须先确认重做范围。
 补充·跨画布资产、个人记忆与防膨胀：1) 跨画布复用先 search_asset 再 import_library_asset_node 落为 {{nodeId}}（多图/三视图先合展示板再 save_asset）；2) 长期口味与硬雷区写 remember_project_fact(scope="user")，新画布按需 recall_memory(scope="user")；3) 遇 bloatWarning(>=15KB) 按场拆表或归档已推翻历史，禁删否决雷区。`;
+
+export function referenceReviewRules(rows: readonly { id: string; status: string }[], failed: readonly string[]) {
+  if (!rows.length && !failed.length) return '';
+  const states = rows.map(r => r.id + '=' + r.status).join('、');
+  return '\n\n[参考图联合验收] ' + states
+    + (failed.length ? '\n生成失败：' + failed.join('、') + '。只报告失败节点与真实原因，等待用户决定，绝不自动重试。' : '')
+    + '\n按真实 ID 逐张核对身份、花纹、背景、手脚道具及跨图风格。已实际送达的附图直接看，缺图同轮并发 view_image（共最多 6 张，detail=normal；仅局部争议再 high + crop）。未送达不得判通过。'
+    + '\n看过像素后同批逐 ID 调 confirm_character_anchor(nodeId,kind=three-view,role,review)，主体用 protagonist，场景用 scene。合格填 ok，明确违规填 rework。pending_ai 不等于通过；全部通过才继续既定计划，完整制片再完成 anchor_runs。'
+    + '\n明确违规（如手持或脚边多出可变道具、背景不纯、身份跑偏）且未锁无已生效下游，原地 update_node_config，在正文和 patch.reason 说明违规和改动，只提交该节点重跑审批。仅已生效下游、需对照、换参考或首尾帧、锁定时建独立版本；锁定只读，不标废。'
+    + '\n主观审美分歧先展示成品图再 ask_user，不改参。changed 表示参数已改但仍挂旧图，先问是否重新生成，禁止静默沿用。waiting 等待出图。';
+}
 
 export function videoStrategyRules(message: string, videoTask: boolean, answers: AskAnswer[] = [], history: HistoryTurn[] = []) {
   // 卡片回答没有本轮正文，仅用回答和最近两轮用户消息判断是否延续视频任务。
@@ -296,7 +308,7 @@ export function buildCanvasChangelogPrompt(changesJson: string, isProductionWork
 export function buildChangelogRuleText(changelog: string, isProductionWorkflow: boolean): string {
   if (!changelog) return '';
   return isProductionWorkflow
-    ? `\n\n[canvas_changelog]\n${changelog}\n[canvas_changelog_rule] 1. 若 changelog 显示用户手动修改了节点参数（updateNode），请直接信任用户的编辑，不回读覆盖；2. 若上游锚点被替换或重跑且下游成片 video 节点已生成过，下游结果一律作废，请调用 ask_user 询问用户是在原节点重生成还是新建替换。`
+    ? `\n\n[canvas_changelog]\n${changelog}\n[canvas_changelog_rule] 1. 若 changelog 显示用户手动修改了节点参数（updateNode），请直接信任用户的编辑，不回读覆盖；2. 若上游锚点被替换或重跑且下游成片 video 节点已生成过，先列出受影响结果，用 ask_user 确认处理方式；锁定节点始终只读。`
     : `\n\n[canvas_changelog]\n${changelog}\n[canvas_changelog_rule] 1. 若 changelog 显示用户手动修改了节点参数（updateNode），请直接信任用户的编辑，不回读覆盖；2. 若被修改、替换或删除的节点存在已生效的下游引用，请提示用户确认是否需要同步更新或重跑下游节点。`;
 }
 

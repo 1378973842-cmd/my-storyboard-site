@@ -53,14 +53,21 @@ function mediaState(node: CanvasNodeSnapshot | undefined): 'created' | 'generate
   return 'created';
 }
 
+/** 以任务和本批唤醒的真实 ID 取并集，同角色的不同资产不能互相覆盖。 */
+export function referenceBatchIds(nodes: readonly CanvasNodeSnapshot[], ids: readonly string[]): string[] {
+  const active = new Set(nodes.filter(n => ['generator', 'image'].includes(n.type)
+    && !n.deprecated && !n.supersededBy && !n.disabled).map(n => n.id));
+  return [...new Set(ids)].filter(id => active.has(id));
+}
+
 /**
  * 审批后的自动唤醒决策。纯函数：不读写 React 状态，不触发副作用。
  * 同一个 batch signature 已唤醒过时返回 wait，避免重复 [[自动]]。
  */
 export function evaluateAutoWake(input: AutoWakeInput): AutoWakeDecision {
   const nodeById = new Map(input.nodes.map((node) => [String(node.id || ''), node]));
-  const watched = [...input.watchedIds];
-  const fallback = (input.fallbackIds || []).filter((id) => nodeById.has(id));
+  const watched = [...new Set(input.watchedIds)];
+  const fallback = [...new Set(input.fallbackIds)].filter((id) => nodeById.has(id));
   const targets = watched.length ? watched : fallback;
   const signature = [...targets].sort().join(',');
   if (!targets.length) return { action: 'wait', reason: 'no-targets', targets, done: [], failed: [], waiting: 0, signature };
@@ -84,10 +91,10 @@ export function evaluateAutoWake(input: AutoWakeInput): AutoWakeDecision {
 }
 
 export const WORKFLOW_AUTO_WAKE_SUFFIX =
-  '。已批准并完成节点生成，请立即做像素级视觉自检；若全部通过且无需用户拍板，请遵循「默认继续」原则，在同一轮直接完成账本登记、分镜写入、视频节点创建与连线，并提交视频运行审批，不要停在口头预告。';
+  '。已批准并完成节点生成，请按真实节点 ID 联合验收参考图，未看像素不得判通过；若全部通过且无需用户拍板，请遵循「默认继续」原则，在同一轮直接完成账本登记、分镜写入、视频节点创建与连线，并提交视频运行审批，不要停在口头预告。';
 
 export const DIRECT_AUTO_WAKE_SUFFIX =
-  '。已批准并完成节点生成，请检查生成结果是否满足用户本次需求并简洁汇报；不要擅自启动制作账本或追加未要求的视频/分镜流程。';
+  '。已批准并完成节点生成，若是已确认计划的参考图，请按真实节点 ID 联合验收，通过后继续计划；否则检查生成结果并简洁汇报；不要擅自启动制作账本或追加未要求的视频/分镜流程。';
 
 export function buildAutoWakeSuffix(options: {
   hasFailed: boolean;
