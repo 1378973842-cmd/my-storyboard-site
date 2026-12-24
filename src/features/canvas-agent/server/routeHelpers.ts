@@ -174,8 +174,26 @@ const COMPLETED_TOOL_STATIC_LABELS: Record<string, string> = {
   grounded_search: '已完成联网检索',
 };
 
+export function formatFailedToolLabel(name: string, args: Record<string, unknown> = {}): string {
+  if (name === 'create_canvas_nodes') {
+    const nodes = Array.isArray(args.nodes) ? args.nodes : [];
+    if (nodes.length && nodes.every(node => node?.nodeType === 'video')) return '视频节点创建失败';
+    if (nodes.length && nodes.every(node => node?.nodeType === 'generator')) return '图片节点创建失败';
+    return '节点创建失败';
+  }
+  switch (name) {
+    case 'connect_workflow_edges': return '节点连线失败';
+    case 'update_node_config': return '节点配置更新失败';
+    case 'trigger_skill_execution': return '运行审批提交失败';
+    case 'view_image': case 'view_video': return '素材查看失败';
+    case 'write_task_artifact': return '制作文件写入失败';
+    case 'complete_task_step': return '步骤更新失败';
+    default: return '操作未成功';
+  }
+}
+
 /**
- * 统一格式化工具完成态/失败态展示文案：全中文化、绝不暴露底层英文 toolName，
+ * 统一格式化工具完成态展示文案：全中文化、绝不暴露底层英文 toolName，
  * 同时保留 AgentFloatingPanel.tsx (/已写入\s+[a-z]+\.md/) 与收口摘要正则所需关键字。
  */
 export function formatCompletedToolLabel(

@@ -2080,7 +2080,7 @@ export function AgentFloatingPanel({
   }, [impactChoice, rememberRunScope, replaceProposals, replaceRunApproval]);
 
   const dock = useMemo(() => pendingAskDock(messages, askAnswers), [messages, askAnswers]);
-  const { questionId, questions, showComposer } = dock;
+  const { questionId, questions, plan, showComposer } = dock;
   const localId = Object.keys(localRunCards).find((id) => proposals.some((p) => p.id === id && p.status === 'pending'));
   const approvalId = localId || dock.approvalId;
   const approvals = useMemo(() => localId ? [localRunCards[localId]] : dock.approvals, [localId, localRunCards, dock.approvals]);
@@ -2162,7 +2162,7 @@ export function AgentFloatingPanel({
   }, []);
 
   const handleAgentEvent = useCallback(
-    (assistantId: string, event: CanvasAgentStreamEvent, streamId?: number) => {
+    (assistantId: string, event: CanvasAgentStreamEvent, streamId?: number, planReply = false) => {
       if (streamId !== undefined && activeStreamIdRef.current !== streamId) return;
       if (event.type === 'meta' || event.type === 'delta' || event.type === 'done') {
         setError('');
@@ -2263,6 +2263,8 @@ export function AgentFloatingPanel({
             getCanvasSnapshot().nodes.map((node) => String(node.id)),
           );
         }
+        // 计划回执只确认方案。即使处于自动模式，含运行的提案也必须等用户另行批准。
+        if (planReply && event.proposal.actions.some(action => action.type === 'execute_node_skill')) return;
         const autoApproveGenerated = approvalModeRef.current === 'auto'
           && event.proposal.actions.some((action) => action.type === 'execute_node_skill');
         if (autoApproveGenerated) {
@@ -2953,7 +2955,7 @@ export function AgentFloatingPanel({
       ...(preferredModel ? { preferredModel } : {}),
       citedNodeIds: citedNodesRef.current,
       signal: controller.signal,
-      onEvent: (event) => handleAgentEvent(assistantMessage.id, event, streamId),
+      onEvent: (event) => handleAgentEvent(assistantMessage.id, event, streamId, answers[0].mode === 'plan'),
     }).catch((streamError) => {
       if (activeStreamIdRef.current === streamId) {
         if (!controller.signal.aborted) {
@@ -3974,7 +3976,7 @@ export function AgentFloatingPanel({
       onWheel={stopEvent}
       onKeyDownCapture={(event) => {
         const target = event.target as HTMLElement | null;
-        if (target?.closest('.canvas-agent-composer-input, textarea.canvas-agent-run-prompt')) return;
+        if (target?.closest('.canvas-agent-composer-input, textarea.canvas-agent-run-prompt, .canvas-agent-plan textarea')) return;
         stopEvent(event);
       }}
       onKeyUpCapture={stopEvent}
@@ -4495,6 +4497,14 @@ export function AgentFloatingPanel({
                   )}
                   {message.asks?.length ? (() => {
                     const cards = message.asks || [];
+                    if (cards[0]?.mode === 'plan') {
+                      const result = askAnswers[`${message.id}:${cards[0].id}`];
+                      return result ? (
+                        <p className="canvas-agent-plan-result">
+                          执行计划 · {result.selected[0]}{result.input && ` · ${result.input}`}
+                        </p>
+                      ) : null;
+                    }
                     const pending = cards.some((card) => !askAnswers[`${message.id}:${card.id}`]);
                     const approval = cards.some((card) => card.mode === 'approve_run_node');
                     const answeredCards = cards.filter((card) => askAnswers[`${message.id}:${card.id}`]);
@@ -4867,12 +4877,16 @@ export function AgentFloatingPanel({
                   ) : null}
                 </div>
               ) : null}
-              {questions.length ? (
+              {plan ? (
+                <div className="canvas-agent-ask-dock canvas-agent-plan">
+                  <AskCardView key={plan.id} card={plan} onSubmit={answer => submitAsks(questionId, [answer])} />
+                </div>
+              ) : questions.length ? (
                 <div className="canvas-agent-ask-dock">
                   <AskPager key={questionId} cards={questions} onSubmit={(answers) => submitAsks(questionId, answers)} />
                 </div>
               ) : null}
-              {approvals.length ? (
+              {!plan && approvals.length ? (
                 <div className="canvas-agent-ask-dock canvas-agent-run-approval">
                   <div className="canvas-agent-ask-dock-head">
                     <span>运行审批待确认 · {nodeCount} 个节点{saveState === 'conflict' ? ' · 请先解决画布冲突' : saveState === 'error' ? ' · 请先保存画布' : ''}</span>

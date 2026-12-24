@@ -9,6 +9,7 @@ import { CONTEXT_NOTICE } from './llmClient.js';
 import { PreflightLimit, type VisionInput } from './visionPreflight.js';
 import { sanitizeErrorForModel } from './mediaInspector.js';
 import type { AgentToolMedia } from '../types.js';
+import { containsPlan, normalizeAskCards } from '../core/askCard.js';
 
 export type LiveToolCall = {
   id: string;
@@ -72,6 +73,7 @@ export type LiveReactDeps = {
   onToolStart?: (call: LiveToolCall) => void;
   onToolLog?: (call: LiveToolCall, outcome: LiveToolOutcome) => void;
   maxToolRounds?: number;
+  revisingPlan?: boolean;
   /** 最新一次真实用量的剩余比例，未上报时不做水位判断。 */
   contextRemaining?: () => number | undefined;
   /** 同批次连续只读安全工具的最大并发度，默认 4。 */
@@ -89,6 +91,20 @@ export type LiveReactResult = {
 
 /** 只有用户决策类工具会跳出循环；其余全部由 dispatcher 原地执行。 */
 export const LIVE_STOP_TOOL_NAMES = new Set(['ask_user', 'trigger_skill_execution']);
+
+/** 在并发读取、画布落板和运行审批分流之前检查整个调用批次。 */
+export function checkPlanBatch(calls: readonly Pick<LiveToolCall, 'function'>[]) {
+  for (const call of calls) {
+    if (call.function.name !== 'ask_user') continue;
+    const args = JSON.parse(call.function.arguments);
+    if (!containsPlan(args)) continue;
+    const [plan] = normalizeAskCards(args);
+    if (calls.length !== 1 || plan?.mode !== 'plan') {
+      throw new Error('执行计划必须单卡独占一轮，正文需为 1–4000 字符，不能指定运行节点。本批工具未执行。');
+    }
+    return plan;
+  }
+}
 
 /** 当前注册的 38 个工具必须全部在这张派发表中有明确归属。 */
 export const LIVE_DISPATCH_TOOL_NAMES = new Set([
@@ -279,6 +295,8 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     })) {
       throw new Error('模型工具调用参数不完整，本批工具未执行，请重试。');
     }
+    const plan = checkPlanBatch(calls);
+    if (deps.revisingPlan && !plan) throw new Error('修改意见后仅可重新提交执行计划，本批工具未执行。');
     const hardLimit = (deps.contextRemaining?.() ?? 1) <= 0.10;
     if (!calls.length) {
       if (hardLimit) {

@@ -174,7 +174,7 @@ export const TOOL_ARG_SHAPES: Record<string, string> = {
   create_canvas_nodes: '{"nodes":[{"tempId":"...","nodeType":"generator|image|video|prompt","initialParams":{...}}]}',
   connect_workflow_edges: '{"edges":[{"sourceNodeId":"...","targetNodeId":"..."}]}',
   update_node_config: '{"updates":[{"nodeId":"...","patch":{...}}]}',
-  ask_user: '{"cards":[{"mode":"single|multiple","question":"...","options":[...]}]}',
+  ask_user: '{"cards":[{"mode":"single|multiple|plan","question":"...","context":"plan 必填 Markdown","options":[]}]}',
   confirm_character_anchor: '{"kind":"reference|three-view","nodeId":"...","role":"protagonist|opponent|scene"}',
   write_task_artifact: '{"kind":"draft|index|anchors|storyboard|refs","content":"..."}',
   complete_task_step: '{"step":"draft|anchors|storyboard|review|anchor_runs|storyboard_runs|compose"}',
@@ -208,7 +208,7 @@ export function toolEnumsIssue(call: ToolCall): string {
   if (call.function.name === 'ask_user') {
     const cards = Array.isArray(args.cards) ? args.cards : [];
     for (const [index, raw] of cards.entries()) {
-      const issue = allow(`cards[${index}].mode`, (raw as Record<string, unknown>)?.mode, ['single', 'multiple']);
+      const issue = allow(`cards[${index}].mode`, (raw as Record<string, unknown>)?.mode, ['single', 'multiple', 'plan']);
       if (issue) return issue;
     }
   }

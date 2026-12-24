@@ -6,7 +6,7 @@ import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 
 import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
 import { availableInputBudget, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './visionPreflight.js';
-import { isLiveStopTool, liveToolFailure, runLiveReactEngine } from './liveReactEngine.js';
+import { checkPlanBatch, isLiveStopTool, liveToolFailure, runLiveReactEngine } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
 import { compositeVideos, extractVideoFrame, postProductionTools } from '../../../services/ffmpegMediaTools.js';
 import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
@@ -20,7 +20,7 @@ import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
 
 
 
-import { collectAskCards, formatAskAnswerForLlm, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
+import { collectAskCards, containsPlan, formatAskAnswerForLlm, normalizeAskCards, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
 import { actionReasonText, interpretCanvasProposalText, normalizeCanvasActions, recoverCanvasProposalSummary, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
 import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { parseRunStates } from '../core/effectLedger.js';
@@ -64,7 +64,7 @@ import {
 } from './turnContextBuilder.js';
 import { buildCleanAnchorPrompts, formatDirectorOverviewMarkdown } from './legacyStageCompat.js';
 import { advanceExecutionTrace, artifactTitle, finalTraceContent } from '../core/conversationUiState.js';
-import { actionsForTool, extractStreamingToolLabel, formatCompletedToolLabel, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent, SILENT_RETRY_SAFE_TOOLS, startTurnTrace, streamText, toolLogLabel } from './routeHelpers.js';
+import { actionsForTool, extractStreamingToolLabel, formatCompletedToolLabel, formatFailedToolLabel, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent, SILENT_RETRY_SAFE_TOOLS, startTurnTrace, streamText, toolLogLabel } from './routeHelpers.js';
 import { splitPromptSections, type PromptIndex } from '../core/promptIndex.js';
 import { extractReasoningText } from '../core/reasoning.js';
 
@@ -277,6 +277,20 @@ function patchAgentCanvas(id: string, ops: CanvasPatchOp[], ctx: Parameters<type
 }
 
 // Live 的写操作只在执行器内落盘。路由只接手明确停在用户决策上的调用。
+/** 只取当前会话末尾的待答计划，用户回执入库后同一卡即失效。 */
+export function pendingPlanContext(
+  db: InstanceType<typeof Database>, userId: string, canvasId: string, conversationId: string, cardId: string,
+): string {
+  const row = db.prepare(`SELECT m.role, m.metadata_json FROM canvas_agent_messages m
+    JOIN canvas_agent_conversations c ON c.id = m.conversation_id AND c.user_id = m.user_id
+    WHERE m.user_id = ? AND m.conversation_id = ? AND c.canvas_id = ?
+    ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1`)
+    .get(userId, conversationId, canvasId) as { role: string; metadata_json: string } | undefined;
+  if (row?.role !== 'assistant') return '';
+  const [pending] = normalizeAskCards(JSON.parse(row.metadata_json).asks);
+  return pending?.mode === 'plan' && pending.id === cardId ? pending.context || '' : '';
+}
+
 export function liveDecisionCalls(calls: ToolCall[], stoppedForDecision: boolean): ToolCall[] {
   return stoppedForDecision ? calls.filter(call => isLiveStopTool(call.function.name)) : [];
 }
@@ -399,6 +413,15 @@ export function registerCanvasAgentRoutes(
     const continueJobId = String(body.continueJobId || '').trim();
     const regenerate = body.regenerate === true;
     const requestedPlaybookId = typeof body.playbookId === 'string' ? body.playbookId.trim() : '';
+    const firstAnswer = askAnswer || askBatch[0];
+    const planAnswer = firstAnswer?.mode === 'plan' ? firstAnswer : null;
+    let planContext = '';
+    const answeringPlan = containsPlan([body.askAnswer, body.askAnswers])
+      || (askAnswer ? [askAnswer] : askBatch).some(item => item.cardId.startsWith('plan-'));
+    if (answeringPlan && (
+      !planAnswer || !db || !body.conversationId || regenerate || continueJobId || body.watchingNodeIds != null
+      || (body.askAnswer != null && body.askAnswers != null) || String(body.message || '').trim()
+    )) return res.status(400).json({ error: '请单独回答当前执行计划。' });
     if (!message && !requestedPlaybookId && !askAnswer && !askBatch.length && !continueJobId) {
       return res.status(400).json({ error: '缺少消息内容' });
     }
@@ -421,6 +444,12 @@ export function registerCanvasAgentRoutes(
         return res.status(429).json({ error: '这一轮的日额度已用完，稍后再试。' });
       }
       try {
+        if (planAnswer) {
+          planContext = pendingPlanContext(db, req.authUser?.id || '', canvasId, String(body.conversationId), planAnswer.cardId);
+          if (!planContext) {
+            return res.status(409).json({ error: '执行计划已失效或已回答，请刷新会话。' });
+          }
+        }
         conversation = resolveCanvasAgentConversation(
           db,
           req.authUser?.id || '',
@@ -601,6 +630,16 @@ export function registerCanvasAgentRoutes(
         seq: traceSeq,
       });
     };
+    if (planAnswer?.selected[0] === '取消') {
+      const text = '已取消执行计划，未提交生成。';
+      streamText(res, text);
+      if (db && conversation) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, {});
+      if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'finish', { result: { planCancelled: true } });
+      if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: text.length, proposalActions: 0 });
+      sendEvent(res, { type: 'done' });
+      res.end();
+      return;
+    }
     if ((!isSelfCheckRuntime || Array.isArray(body.watchingNodeIds)) && askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '批准') {
       let watchingNodeIds: string[] = [];
       if (db && conversation && jobId) {
@@ -2237,7 +2276,9 @@ export function registerCanvasAgentRoutes(
     const messages: Array<Record<string, unknown>> = [
       ...systemMessages,
       ...historyForReplay,
-      { role: 'user', content: askBatch.length
+      { role: 'user', content: planAnswer
+          ? `[原执行计划]\n${planContext}\n${formatAskAnswerForLlm(planAnswer)}`
+          : askBatch.length
           ? askBatch.map(formatAskAnswerForLlm).join('\n')
           : askAnswer
             ? formatAskAnswerForLlm(askAnswer)
@@ -2648,6 +2689,7 @@ export function registerCanvasAgentRoutes(
       if (!isSelfCheckRuntime) {
         let liveVisionMessage: Record<string, unknown> | null = null;
         const liveResult = await runLiveReactEngine({
+          revisingPlan: planAnswer?.selected[0] === '修改意见',
           first,
           messages,
           contextRemaining: () => contextRemaining,
@@ -2731,7 +2773,7 @@ export function registerCanvasAgentRoutes(
             const log = {
               id: logId,
               name: toolName,
-              label: formatCompletedToolLabel(toolName, toolArgs),
+              label: isError ? formatFailedToolLabel(toolName, toolArgs) : formatCompletedToolLabel(toolName, toolArgs),
               state: isError ? 'failed' as const : 'done' as const,
               ...(outcome.media?.length ? { media: outcome.media } : {}),
             };
@@ -2775,6 +2817,7 @@ export function registerCanvasAgentRoutes(
       const parsedCalls = liveEngineHandled
         ? liveDecisionCalls(parseToolCalls(first), terminalToolSeen)
         : parseToolCalls(first);
+      const planCard = checkPlanBatch(parsedCalls);
       const knownNodeIds = new Set(effectedNodes.map((node) => node.id));
       try {
         for (const node of readCanvasNodes()) {
@@ -4667,7 +4710,13 @@ export function registerCanvasAgentRoutes(
         sendEvent(res, { type: 'ask', asks });
       };
 
-      if (rejectedRunCard && !actions.length && !asks.length) {
+      if (planCard) {
+        // 不采用模型生成的卡 ID，也不把 Markdown 摘要再次拼入聊天正文。
+        asks = [{ ...planCard, id: `plan-${turnId || crypto.randomUUID()}` }];
+        persistedText = '请确认执行计划。';
+        streamText(res, persistedText);
+        publishAsks();
+      } else if (rejectedRunCard && !actions.length && !asks.length) {
         persistedText = '已取消运行这批节点（节点已保留在画布上）。您可以直接告诉我需要调整哪个节点的提示词、设定或参数，我为您更新节点配置后再重新提请运行。';
         streamText(res, persistedText);
       } else if (toolArgNotice && !calls.length) {

@@ -272,16 +272,16 @@ export const coreCanvasTools: AIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'ask_user',
-      description: 'Ask with one card per question, same order. Do not also write the question in chat text. Each card needs type text choices and one type input. Do not use this to approve a run.',
+    description: 'Ask ordinary questions with text choices and one input each. For a plan, send only one card, Markdown in context, options: []. Never repeat the card in chat or approve a run.',
       parameters: objectSchema(
         {
           cards: {
             type: 'array',
             items: objectSchema(
               {
-                mode: { type: 'string', enum: ['single', 'multiple'] },
+                mode: { type: 'string', enum: ['single', 'multiple', 'plan'] },
                 question: { type: 'string' },
-                context: { type: 'string', description: 'Optional natural-language lead-in shown above the question.' },
+                context: { type: 'string', description: 'Required Markdown summary for plan (1–4000 characters), optional lead-in otherwise.' },
                 options: {
                   type: 'array',
                   items: objectSchema(

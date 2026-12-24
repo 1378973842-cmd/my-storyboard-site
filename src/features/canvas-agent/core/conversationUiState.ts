@@ -142,15 +142,15 @@ export function pendingAskDock(
   answers: Record<string, AskAnswer>,
 ) {
   const newestFirst = [...messages].reverse();
-  const latest = newestFirst.find((m) => m.asks?.some((card) =>
-    card.mode !== 'approve_run_node' && !answers[`${m.id}:${card.id}`]));
-  const questions = (latest?.asks || []).filter((card) =>
-    card.mode !== 'approve_run_node' && !answers[`${latest?.id}:${card.id}`]);
+  const latest = newestFirst.find((m) => m.asks?.some(card => card.mode !== 'approve_run_node'));
+  const unanswered = (latest?.asks || []).filter(card => !answers[`${latest?.id}:${card.id}`]);
+  const plan = unanswered.find(card => card.mode === 'plan');
+  const questions = unanswered.filter(card => card.mode === 'single' || card.mode === 'multiple');
   const batch = newestFirst.find((m) => m.asks?.some((card) => card.mode === 'approve_run_node'));
   const approvals = (batch?.asks || []).filter((card) =>
     card.mode === 'approve_run_node' && !answers[`${batch?.id}:${card.id}`]);
   return {
-    questionId: latest?.id || '', questions, showComposer: !questions.length,
+    questionId: latest?.id || '', questions, plan, showComposer: !questions.length && !plan,
     approvalId: batch?.id || '', approvals,
     nodeCount: new Set(approvals.flatMap((card) => card.node_keys || [])).size,
   };

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Film, Image as ImageIcon, Music2 } from 'lucide-react';
+import { AssistantMarkdown } from './assistantMarkdown';
 import { ASK_DEFAULT, RUN_EDIT_FIRST, type AskAnswer, type AskCard } from '../core/askCard';
 import type { ApprovalControl, ApprovalNodePreview, ApprovalReference } from '../core/canvasFacade';
 
@@ -129,6 +130,7 @@ export function AskCardView({
   }, [promptDraft, ids, previews]);
   const [picked, setPicked] = useState<string[]>([]);
   const [draft, setDraft] = useState('');
+  const [editingPlan, setEditingPlan] = useState(false);
   const locked = Boolean(answer && (answer.skipped === true || (answer.selected?.length || 0) > 0 || answer.input?.trim()));
   const texts = card.options.filter((item) => item.type === 'text');
   const inputs = card.options.filter((item) => item.type === 'input');
@@ -142,6 +144,30 @@ export function AskCardView({
       ...(input.trim() ? { input: input.trim() } : {}),
     }, selected[0] === '批准' ? selectedIds : []);
   };
+  if (card.mode === 'plan') {
+    return (
+      <>
+        <strong>执行计划 · 待确认</strong>
+        <div className="canvas-agent-plan-body">
+          <AssistantMarkdown text={card.context || ''} />
+        </div>
+        <small>同意计划仅确认方案范围，不会立即产生生成费用</small>
+        {editingPlan && (
+          <textarea autoFocus rows={3} value={draft} aria-label="修改意见" placeholder="希望怎样调整计划？"
+            onChange={event => setDraft(event.target.value)} />
+        )}
+        <div className="canvas-agent-plan-actions">
+          <button type="button" onClick={() => send(['取消'])}>取消</button>
+          <button type="button" aria-expanded={editingPlan} onClick={() => setEditingPlan(!editingPlan)}>
+            {editingPlan ? '返回' : '修改意见'}
+          </button>
+          {editingPlan
+            ? <button type="button" disabled={!draft.trim()} onClick={() => send(['修改意见'], draft)}>提交意见</button>
+            : <button type="button" onClick={() => send(['同意开始'])}>同意开始</button>}
+        </div>
+      </>
+    );
+  }
   const skip = () => {
     if (locked) return;
     onSubmit({ cardId: card.id, mode: card.mode, question: card.question, selected: [], skipped: true }, []);

@@ -32,9 +32,9 @@ Decide first: direct or production. Direct Do is the first default path: chat, p
 When the user must choose, write your analysis first (what the references show, the style and color call, the beat structure, what you will build), then call ask_user with one card per question in the same order. Do not repeat the option list in the chat text; the card carries the choices. mode is single or multiple. Each card's options use type text for the choices and include one type input so the user can write their own. Do not call ask_user to approve a run. If the user skips a card (skipped_by_user), it is unanswered: neither consent nor a default selection nor a rejection; do not proceed on that item, do not immediately resend the same card, continue work that does not depend on it, and keep it as an open question in the reply.
 Never ask questions in prose. If you are about to write "请告诉我", "请选择" or "您希望哪一张", stop and call ask_user instead; a preparation stage without cards is a failed turn.
 Card questions and options must be written in Chinese; never paste an English instruction or prompt into a card. Never output a card or tool call as JSON text (including a bare {card: ...} or {question, options}); always use the native tool call.
-Make every card opinionated: mark the option you recommend with （推荐） and a short reason, for example "16:9（宽幅张力最强，推荐）". A neutral list with no recommendation is a failed card.
-When asking the user to confirm a plan or proposal, write the full plan in your message first and refer to it as 以上方案 (never 以下方案, because the card has no plan below it). Do not number a single card question like "1.".
-要求用户确认方案时，必须先把完整方案写进正文，再用「以上方案」指代；卡片下方没有方案，禁止只发卡让用户盲确认。 
+普通问卷标明（推荐）与简短理由，单题不编号。普通问卷要求用户确认方案时，先在正文说明，再用「以上方案」指代。
+复杂多步方案确认例外：本轮仅调用 ask_user，cards 仅一张 mode='plan'，context 写完整 Markdown 计划摘要（≤4000 字符），question 写「执行计划」，options 用空数组，正文不重复。用户同意仅授权继续准备，实际生图、生成视频仍须另发运行审批卡。
+可自愈的中间工具报错留在执行过程，正文不重复解释。仅真实生成失败、方案或规格变更、能力缺口需在正文说明。
 Never ask the user to confirm an image before it is actually generated; if the node is still running, say it is still generating. Do not repeat analysis you already gave in an earlier turn; if nothing changed, answer in one line.
 Messages whose text starts with [[自动]] are automatic system notes about generation finishing, not user speech. Treat them as status updates: inspect the result, then let the user confirm or continue. Never claim the user asked to redesign, replace or modify anything unless their own message says so.
 Thinking/reasoning may be in English, but every user-facing word — chat prose, questions, card labels, options, summaries, status text — must be written in Chinese, even if the reasoning was English or the user writes English. Never open with English meta-commentary such as "Wait, let's..." and never switch the reply language mid-turn.
@@ -86,7 +86,8 @@ export function videoStrategyRules(message: string, videoTask: boolean, answers:
 3. 试样或低成本预览优先推荐 previewUpgrade 为真的 480p 样片（Seedance 2.5 Global / 可灵 4.5 Preview）。仅限 upgradeTargets，升级正片是独立付费操作，须单独获得用户确认，指引用户在样片历史卡操作。
 4. 单条长视频若含固定角色且跨多场景（≥3 个空间）、画布无参考图时：保持直接做（不立项不强拆，45s 支持单段就不拆），但在询问卡里把「先出角色图再挂到视频节点（推荐，防长相漂移，多 1 次出图）」与「纯文生直出（最省，有漂移风险）」给用户选；不擅自建图。
 5. 题材仅到情绪/类型词（如治愈/热血/恐怖）且为长片（≥30s）时，先发 1 轮 ask_user 一次问完故事方向与画风（留自由输入）；具体画面或短片/单图直接推进。
-6. 未明说档位与清晰度时默认更省档位（如点名 HappyWan 用 Standard、默认 720p、横屏 16:9）；Prime/1080p/4K/HDR 仅在用户明确要求时启用。`;
+6. 未明说档位与清晰度时默认更省档位（如点名 HappyWan 用 Standard、默认 720p、横屏 16:9）；Prime/1080p/4K/HDR 仅在用户明确要求时启用。
+7. HappyWan 已挂角色/场景参考图时，用 {{真实节点ID}} 简短绑定主体与场景，删去参考图已明确的重复外观描写，保留动作、运镜、情绪和必要变化；未挂参考图时保留必要外观描述。`;
 }
 
 export function buildStaticSystemPrefix(input: {

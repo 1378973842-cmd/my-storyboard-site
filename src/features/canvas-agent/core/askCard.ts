@@ -1,7 +1,8 @@
 // 提问走卡片。答案是结构化字段，不进用户消息正文。
 // 审批卡只在跑节点前出现，选项固定两个，一次批准只放行列出的节点各一次。
 
-export const ASK_MODES = ['single', 'multiple', 'approve_run_node'] as const;
+export const ASK_MODES = ['single', 'multiple', 'plan', 'approve_run_node'] as const;
+const PLAN_CHOICES = ['同意开始', '修改意见', '取消'];
 export type AskMode = (typeof ASK_MODES)[number];
 
 export type AskOption =
@@ -74,6 +75,15 @@ function optionList(value: unknown): AskOption[] {
 function oneCard(value: unknown, index: number): AskCard | null {
   const raw = record(value);
   const mode = String(raw.mode || '').trim();
+  if (mode === 'plan') {
+    const context = typeof raw.context === 'string' ? raw.context.trim() : '';
+    if (!context || context.length > 4000 || raw.node_keys != null || raw.node_key != null) return null;
+    return {
+      id: String(raw.id || 'plan').trim() || 'plan',
+      mode, question: '执行计划', context,
+      options: PLAN_CHOICES.map(label => ({ type: 'text', label })),
+    };
+  }
   if (mode !== 'single' && mode !== 'multiple' && mode !== 'approve_run_node') return null;
   // 有的模型把问题写在 title 而不是 question。
   const question = String(raw.question || raw.title || '').trim()
@@ -115,7 +125,16 @@ function oneCard(value: unknown, index: number): AskCard | null {
   };
 }
 
-export function normalizeAskCards(input: unknown): AskCard[] {  const raw = record(input);
+export function containsPlan(input: unknown): boolean {
+  const raw = record(input);
+  if (Array.isArray(input)) return input.some(containsPlan);
+  return String(raw.mode || '').trim() === 'plan'
+    || (Array.isArray(raw.cards) && raw.cards.some(containsPlan))
+    || (Array.isArray(raw.asks) && raw.asks.some(containsPlan));
+}
+
+export function normalizeAskCards(input: unknown): AskCard[] {
+  const raw = record(input);
   const list = Array.isArray(input)
     ? input
     : Array.isArray(raw.cards)
@@ -125,6 +144,7 @@ export function normalizeAskCards(input: unknown): AskCard[] {  const raw = reco
         : input && typeof input === 'object'
           ? [input]
           : [];
+  if (list.length !== 1 && containsPlan(list)) return [];
   const cards: AskCard[] = [];
   list.forEach((item, index) => {
     const card = oneCard(item, index);
@@ -271,6 +291,7 @@ export function approveRunCard(nodeKeys: string[]): AskCard | null {
 
 /** 模型自己写的审批卡丢掉。即将运行的节点由这一侧列全，选项固定三个。 */
 export function withRunApproval(cards: AskCard[], executeNodeIds: string[]): AskCard[] {
+  if (containsPlan(cards)) return cards.length === 1 && !executeNodeIds.length ? cards : [];
   const rest = cards.filter((card) => card.mode !== 'approve_run_node');
   const run = approveRunCard(executeNodeIds);
   return run ? [...rest, run] : rest;
@@ -291,12 +312,16 @@ function asksFromProse(text: string): AskCard[] {
 }
 
 export function collectAskCards(toolAsks: unknown[], prose: string, executeNodeIds: string[]): AskCard[] {
+  if (containsPlan(toolAsks)) {
+    return toolAsks.length === 1 && !executeNodeIds.length ? normalizeAskCards(toolAsks[0]) : [];
+  }
   const fromTools = toolAsks.flatMap((item) => normalizeAskCards(item));
   const cards = fromTools.length ? fromTools : asksFromProse(prose);
   return withRunApproval(cards, executeNodeIds);
 }
 
 export function defaultAskAnswer(card: AskCard): AskAnswer {
+  if (card.mode === 'plan') throw new Error('执行计划需要明确选择，不能跳过。');
   return {
     cardId: card.id,
     mode: card.mode,
@@ -308,6 +333,7 @@ export function defaultAskAnswer(card: AskCard): AskAnswer {
 
 export function parseAskAnswers(value: unknown): AskAnswer[] {
   if (!Array.isArray(value)) return [];
+  if (value.length !== 1 && containsPlan(value)) return [];
   return value.flatMap((item) => {
     const answer = parseAskAnswer(item);
     return answer ? [answer] : [];
@@ -318,7 +344,16 @@ export function parseAskAnswer(value: unknown): AskAnswer | null {
   const raw = record(value);
   const cardId = String(raw.cardId || '').trim();
   const mode = String(raw.mode || '').trim();
-  if (!cardId || (mode !== 'single' && mode !== 'multiple' && mode !== 'approve_run_node')) return null;
+  if (!cardId) return null;
+  if (mode === 'plan') {
+    if (raw.skipped || raw.node_keys != null || raw.node_key != null
+      || !Array.isArray(raw.selected) || raw.selected.length !== 1 || !PLAN_CHOICES.includes(raw.selected[0])) return null;
+    const choice = raw.selected[0];
+    const input = typeof raw.input === 'string' ? raw.input.trim() : '';
+    if (choice === '修改意见' ? !input : raw.input !== undefined) return null;
+    return { cardId, mode, selected: [choice], ...(input ? { input } : {}) };
+  }
+  if (mode !== 'single' && mode !== 'multiple' && mode !== 'approve_run_node') return null;
   const selected = Array.isArray(raw.selected)
     ? raw.selected.map((item) => String(item || '').trim()).filter(Boolean)
     : [];
@@ -345,6 +380,11 @@ export function isRunApproved(answer: AskAnswer | null | undefined): boolean {
 
 /** 审批答案进入模型上下文时用明确状态，不把「过期/拒绝/先改」误读成已批准。 */
 export function formatAskAnswerForLlm(answer: AskAnswer): string {
+  if (answer.mode === 'plan') {
+    if (answer.selected[0] === '同意开始') return '[计划已确认] 仅授权按方案继续准备，未授权付费运行。生图、视频生成仍须单独提交运行审批。';
+    if (answer.selected[0] === '修改意见') return `[修订计划] 仅按以下意见修订并单独重发 plan 卡，禁止执行：${answer.input}`;
+    return '[计划已取消] 立即停止，不得继续准备、运行或自动重发。';
+  }
   const skipped = answer.skipped === true || answer.selected[0] === ASK_DEFAULT;
   if (skipped) {
     if (answer.mode === 'approve_run_node') {

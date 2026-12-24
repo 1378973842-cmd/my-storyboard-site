@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { ChevronRight, FileText, Image as ImageIcon, ListTree, LocateFixed, Video, X } from 'lucide-react';
+import { Check, ChevronRight, Circle, CircleAlert, FileText, Image as ImageIcon, ListTree, LocateFixed, Video, X } from 'lucide-react';
 import type { AgentToolMedia } from '../types';
 import { getCanvasSnapshot } from '../core/canvasFacade';
 import {
@@ -141,7 +141,8 @@ export function ThinkingFold({
                 aria-label={step.state === 'done' ? '已执行' : step.state === 'failed' ? '失败' : step.state === 'queued' ? '排队中' : '运行中'}>
                 {step.state === 'running' ? (
                   <SparkleGlyph small />
-                ) : step.state === 'failed' ? '×' : step.state === 'queued' ? '·' : '✓'}
+                ) : step.state === 'failed' ? <CircleAlert size={13} />
+                  : step.state === 'queued' ? <Circle size={7} /> : <Check size={13} />}
               </span>
               <div className="canvas-agent-activity-label">
                 {step.media?.length

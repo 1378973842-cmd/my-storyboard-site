@@ -39,7 +39,7 @@ import { sortBatchExecutions } from './core/executionOrder';
 import { buildChronologicalHistory, streamCanvasAgent } from './core/agentService';
 import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
-import { type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseInlineAskCards, withRunApproval } from './core/askCard';
+import { ASK_MODES, type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseAskAnswers, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
 import { actionsReleasedForApproval, approvedSubset, matchesApprovalEdit, runScopeDigest, runScopeMatches } from './core/runApproval';
 import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettlement';
@@ -98,10 +98,10 @@ import {
   buildPreviousTurnRecovery,
   buildStaticSystemPrefix,
 } from './server/turnContextBuilder';
-import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
+import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
-import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
+import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { latestActiveConversationError, pendingAskDock, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
@@ -532,6 +532,73 @@ const mixedUses = mixedResult.messages.reduce((count, message) => (
 const mixedResults = mixedResult.messages.filter((message) => message.role === 'tool').length;
 assert.equal(mixedUses, mixedResults);
 assert.match(JSON.stringify(mixedResult.messages), /pending_user_approval/);
+async function checkPlanApproval() {
+  const plan = { id: 'p1', mode: 'plan', context: '### 分镜\n1. 角色定妆', options: [{ type: 'text', label: '批准' }] };
+  const [card] = normalizeAskCards({ cards: [plan] });
+  assert.ok(ASK_MODES.includes('plan'));
+  const schema = allCanvasAITools.find(t => t.function.name === 'ask_user')!.function.parameters;
+  assert.deepEqual(JSON.parse(JSON.stringify(schema)).properties.cards.items.properties.mode.enum, ['single', 'multiple', 'plan']);
+  assert.deepEqual(card.options, ['同意开始', '修改意见', '取消'].map(label => ({ type: 'text', label })));
+  for (const context of ['', '  ', null, {}, 'a'.repeat(4001)]) assert.deepEqual(normalizeAskCards({ ...plan, context }), []);
+  assert.deepEqual(normalizeAskCards({ ...plan, node_keys: ['n1'] }), []);
+  assert.deepEqual(withRunApproval([card], ['n1']), []);
+  const dock = pendingAskDock([{ id: 'm', asks: [card] }], {});
+  assert.equal(dock.plan, card);
+  assert.equal(dock.questions.length + dock.approvals.length, 0);
+  assert.equal(dock.showComposer, false);
+  assert.match(readFileSync('src/features/canvas-agent/ui/AgentFloatingPanel.tsx', 'utf8'),
+    /onKeyDownCapture=\{[^}]*target\?\.closest\('[^']*\.canvas-agent-plan textarea'\)\) return;/);
+  const yes = { mode: 'plan', cardId: 'p1', selected: ['同意开始'] };
+  const edit = { ...yes, selected: ['修改意见'] };
+  const cancel = { ...yes, selected: ['取消'] };
+  for (const bad of [{ ...yes, skipped: true }, { ...yes, input: 'x' }, { ...cancel, input: 'x' },
+    edit, { ...edit, input: ' ' }, { ...yes, selected: ['批准'] }, { ...yes, selected: ['取消', '同意开始'] }]) {
+    assert.equal(parseAskAnswer(bad), null);
+  }
+  assert.deepEqual(parseAskAnswers([yes, {}]), []);
+  assert.deepEqual(parseAskAnswers([yes, { ...yes, mode: 'approve_run_node', selected: ['批准'] }]), []);
+  assert.deepEqual(parseAskAnswers([yes]), [yes]);
+  assert.equal(isRunApproved(parseAskAnswer(yes)), false);
+  const db = new Database(':memory:');
+  initCanvasAgentConversationSchema(db);
+  const thread = createCanvasAgentConversation(db, 'owner', 'board', '计划');
+  appendCanvasAgentMessage(db, 'owner', thread.id, 'assistant', '', { asks: [card] });
+  assert.equal(pendingPlanContext(db, 'owner', 'board', thread.id, card.id), plan.context);
+  assert.equal(pendingPlanContext(db, 'other', 'board', thread.id, card.id), '');
+  assert.equal(pendingPlanContext(db, 'owner', 'other', thread.id, card.id), '');
+  assert.equal(pendingPlanContext(db, 'owner', 'board', thread.id, 'foreign'), '');
+  appendCanvasAgentMessage(db, 'owner', thread.id, 'user', '', { askAnswers: [yes] });
+  assert.equal(pendingPlanContext(db, 'owner', 'board', thread.id, card.id), '');
+  db.close();
+  assert.match(formatAskAnswerForLlm(parseAskAnswer(yes)!), /未授权付费/);
+  assert.match(formatAskAnswerForLlm(parseAskAnswer({ ...edit, input: '换画风' })!), /修订.*换画风/);
+  assert.match(formatAskAnswerForLlm(parseAskAnswer(cancel)!), /立即停止/);
+  const ask = (cards: unknown[]) => ({ id: 'ask-plan', type: 'function' as const,
+    function: { name: 'ask_user', arguments: JSON.stringify({ cards }) } });
+  assert.equal(toolEnumsIssue(ask([plan])), '');
+  assert.ok(toolEnumsIssue(ask([{ mode: 'approve_run_node' }])));
+  let executions = 0;
+  const run = (calls: LiveToolCallShape[], revisingPlan = false) => runLiveReactEngine({
+    first: { choices: [{ message: { role: 'assistant', tool_calls: calls } }] },
+    messages: [], parseToolCalls, revisingPlan, signal: new AbortController().signal,
+    captureThinking: () => {}, visibleText: () => '', closingPrompt: '', hadToolExecution: () => false,
+    callTurnModel: async () => assert.fail('计划必须独占本轮'),
+    executeTool: async () => { executions++; return { content: '{}' }; },
+  });
+  const create = { id: 'c', function: { name: 'create_canvas_nodes', arguments: '{}' } };
+  const trigger = { id: 't', function: { name: 'trigger_skill_execution', arguments: '{}' } };
+  for (const batch of [[create, ask([plan])], [ask([plan]), trigger], [create, trigger, ask([plan])],
+    [ask([plan, { mode: 'single', question: '混排' }])], [ask([plan]), ask([plan])]]) {
+    await assert.rejects(run(batch), /执行计划必须单卡/);
+  }
+  await assert.rejects(run([create], true), /修改意见/);
+  assert.equal((await run([ask([plan])])).stopReason, 'ask');
+  assert.equal(executions, 0);
+  assert.match(readFileSync('src/features/canvas-agent/server/liveReactEngine.ts', 'utf8'), /deps\.maxToolRounds \?\? 12/);
+  assert.equal(formatFailedToolLabel('create_canvas_nodes', { nodes: [{ nodeType: 'video' }] }), '视频节点创建失败');
+  for (const name of allRegisteredTools) assert.doesNotMatch(formatFailedToolLabel(name), /已完成|已直接|已提交/);
+}
+await checkPlanApproval();
 {
   const group = (name: string, content: string) => storedTurnToolGroup(name, [
     { role: 'assistant', tool_calls: [{ id: name, function: { name, arguments: '{}' } }] },
@@ -4300,6 +4367,7 @@ function checkAgentVideoCapabilities() {
   assert.match(rules, /情绪\/类型词.*≥30s.*1 轮 ask_user.*故事方向与画风.*自由输入.*具体画面或短片\/单图直接推进/);
   assert.match(rules, /HappyWan 用 Standard.*默认 720p.*横屏 16:9.*Prime\/1080p\/4K\/HDR 仅在用户明确要求时启用/);
   assert.match(rules, /HappyWan.*输入参考视频按秒计费/);
+  assert.match(rules, /7\. HappyWan 已挂角色.*\{\{真实节点ID\}\}.*重复外观描写.*未挂参考图时保留必要外观描述/);
   assert.match(rules, /升级正片.*单独获得用户确认/);
   assert.match(sd25Main, /纯文本提示词.*不发起付费生成/);
   console.log('[video capabilities] projection, 30s/45s, overflow choices, billing and prompt-only skill: ok');
@@ -11988,8 +12056,10 @@ function runBatchM3Regression(): void {
   assert.match(CHANNEL_RULES, /反问卷/);
   assert.match(CHANNEL_RULES, /情绪词先看像素/);
   assert.match(CHANNEL_RULES, /不等于判废授权/);
-  // Batch 2 新增聊天附图用途与导演回复边界，共 307 字符。
-  assert.equal(SYSTEM_PROMPT.length, 9066 + 307, 'SYSTEM_PROMPT 体量不应无故膨胀');
+  // U2.1 合并重复的方案确认约束，新增计划卡与自愈规则后净减少 192 字符。
+  assert.equal(SYSTEM_PROMPT.length, 9181, 'SYSTEM_PROMPT 体量不应无故膨胀');
+  assert.match(SYSTEM_PROMPT, /mode='plan'.*context.*正文不重复.*另发运行审批卡/);
+  assert.match(SYSTEM_PROMPT, /可自愈的中间工具报错留在执行过程/);
 
   // 2) routeHelpers.actionsForTool：trigger_skill_execution 支持 15 个且上限放宽至 20
   const ids15 = Array.from({ length: 15 }, (_, i) => `shot_${i + 1}`);
