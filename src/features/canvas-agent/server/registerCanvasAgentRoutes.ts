@@ -1,7 +1,7 @@
 import type { Express, RequestHandler } from 'express';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { referenceBatchIds } from '../core/autoWake.js';
+import { referenceBatchIds, readyVideoWake, type VideoWave } from '../core/autoWake.js';
 import type Database from 'better-sqlite3';
 import { extractNodeImageUrl, extractVideoFramesForVision, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, resolveNodeImageForVision, runtimeInspectionTools } from './mediaInspector.js';
 import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
@@ -51,7 +51,7 @@ import { compactHistoryWithLlm, resolveCompactKeep } from '../core/history.js';
 import { resolveAgentTextModel } from '../core/agentModelOptions.js';
 import { citationsInUserMessage } from '../core/referencePrompt.js';
 import { COMBAT_ANCHOR_NOTICE, COMBAT_OPPONENT_NOTICE, COMBAT_REVIEW_NOTICE, COMBAT_SCENE_NOTICE, combatStageDecision } from '../core/combatStage.js';
-import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, shouldAutoApproveVideoRun, shouldBlockDuplicateRun } from '../core/runProposal.js';
+import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, currentMediaReady, partitionVideoWave, shouldBlockDuplicateRun } from '../core/runProposal.js';
 import { createStreamTextFilter } from '../core/streamFilter.js';
 import { callModel, ModelConnectTimeoutError, parseToolCalls, safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
 import { registerCanvasAgentAuxRoutes } from './agentAuxRoutes.js';
@@ -390,6 +390,62 @@ export function pendingPlanContext(...args: Parameters<typeof pendingPlanCard>):
 
 export function liveDecisionCalls(calls: ToolCall[], stoppedForDecision: boolean): ToolCall[] {
   return stoppedForDecision ? calls.filter(call => isLiveStopTool(call.function.name)) : [];
+}
+
+/** 原素材只读；单条无剪裁、混音等操作时直接交付原片。 */
+export function assertLocalComposite(
+  args: Record<string, unknown>, nodes: Record<string, unknown>[], reuseId: string,
+) {
+  const clips = Array.isArray(args.videoList) ? args.videoList : [];
+  const target = reuseId ? nodes.find(n => n.id === reuseId) : undefined;
+  assertAgentNodeUnlocked(target, '合成覆盖');
+  if (target && (target.model !== 'ffmpeg' || clips.some(clip =>
+    [target.url, target.videoUrl, target.mediaUrl].includes(clip.sourceVideoPath)))) {
+    throw new Error('请保留源素材，仅可复用非输入的未锁定合成节点。');
+  }
+  const [clip] = clips;
+  if (clips.length === 1 && args.keepVideoAudio !== false && !(Array.isArray(args.audioList) && args.audioList.length)
+    && !Number(clip.startPosition) && clip.endPosition == null && Number(clip.volume ?? 1) === 1
+    && !Number(clip.decibel) && !Number(clip.audioOffsetSec) && !Number(clip.fadeInSec) && !Number(clip.fadeOutSec)) {
+    throw new Error('单条成片无需拼接，请直接交付原视频。');
+  }
+}
+
+export function allShotsReady(nodes: readonly CanvasNodeSnapshot[]) {
+  const shots = nodes.filter(n => n.type === 'video' && n.model !== 'ffmpeg' && !n.disabled
+    && !n.deprecated && !n.agentDeprecated && !n.supersededBy);
+  return shots.length > 0 && shots.every(n => currentMediaReady(n) && !hasChangedRunConfig(n));
+}
+
+/** 发卡前最后一道闸，显式 trigger、新建补卡与局部接力共用同一画布快照。 */
+export function planVideoApprovals(
+  actions: CanvasAction[], nodes: CanvasNodeSnapshot[], edges: Record<string, unknown>[],
+  wave: VideoWave, signature: string, completed: string[], canResume: boolean, created: string[] = [],
+) {
+  const resumed = canResume ? readyVideoWake(wave, signature, completed, nodes, edges, hasChangedRunConfig) : [];
+  // 重放自动通知时，即使模型再次显式 trigger，也不能复活已送审或被拒的镜头。
+  const requested = actions.flatMap(a => {
+    if (a.type !== 'execute_node_skill') return [];
+    if (signature && nodes.some(n => n.id === a.nodeId && n.type === 'video')
+      && (wave.signature === signature || (wave.deferred.length && !created.includes(a.nodeId) && !resumed.includes(a.nodeId)))) return [];
+    return [a.nodeId];
+  });
+  const batch = partitionVideoWave([...requested, ...resumed], nodes, edges, hasChangedRunConfig);
+  const ready = new Set(batch.ready);
+  const next = actions.filter(a => a.type !== 'execute_node_skill' || ready.has(a.nodeId));
+  for (const nodeId of resumed) {
+    if (ready.has(nodeId) && !requested.includes(nodeId)) next.push({ type: 'execute_node_skill', nodeId });
+  }
+  // 只记被视频依赖隔离的节点，未勾选或拒绝的就绪节点不在续接范围。
+  const waiting = new Map(wave.deferred.map(row => [row.id, row]));
+  for (const id of ready) waiting.delete(id);
+  for (const row of batch.deferred) {
+    if (row.upstream.some(id => nodes.some(n => n.id === id && n.type === 'video'))) waiting.set(row.id, row);
+  }
+  return {
+    actions: next, blocked: batch.deferred.length,
+    wave: { taskId: wave.taskId, deferred: [...waiting.values()], signature: signature || wave.signature },
+  };
 }
 
 export function filterPersistedRuns(actions: CanvasAction[], nodes: readonly CanvasNodeLike[]): CanvasAction[] {
@@ -1702,8 +1758,16 @@ export function registerCanvasAgentRoutes(
       ? priorBatch.rows.filter(row => typeof row?.id === 'string') : [];
     const reviewNodes = [...observedById.values()] as CanvasNodeSnapshot[];
     const wakeIds = wakeResults.map(m => m[3]);
-    const watchedIds = automatic && db && conversation
-      ? latestWatchingJob(db, req.authUser?.id || '', conversation.id)?.watching_node_ids || [] : [];
+    const watch = automatic && db && conversation ? latestWatchingJob(db, req.authUser?.id || '', conversation.id) : null;
+    const watchedIds = watch?.watching_node_ids || [];
+    const videoTaskId = reviewTask || conversation?.id || '';
+    const priorWave = stageData.facts.videoWave as VideoWave | undefined;
+    const wave: VideoWave = !cancelMarker && priorWave?.taskId === videoTaskId && Array.isArray(priorWave.deferred)
+      && priorWave.deferred.every(row => typeof row?.id === 'string' && Array.isArray(row.upstream))
+      ? priorWave : { taskId: videoTaskId, signature: '', deferred: [] };
+    const completedSources = watchedIds.filter(id => wakeIds.includes(id) && !failedIds.has(id) && runStates[id] !== 'failed'
+      && observedById.get(id)?.type === 'video' && currentMediaReady(observedById.get(id)));
+    const wakeSignature = watch && completedSources.length ? reviewStamp([watch.id, ...completedSources.sort()]) : '';
     if (watchedIds.some(id => wakeIds.includes(id))) wakeIds.push(...watchedIds);
     const batchIds = [
       ...wakeIds, ...(stageData.taskSpec?.taskId === reviewTask ? stageData.taskSpec?.refNodeIds || [] : []),
@@ -1749,11 +1813,15 @@ export function registerCanvasAgentRoutes(
         }
       }
     }
-    if (conversation && taskForTurn?.current === 'storyboard_runs' && (!reviews.length || passed)) {
-      const generatedVideo = effectedNodes.some((n) => n.nodeType === 'video' && runStates[String(n.id)] === 'generated');
-      if (generatedVideo) {
-        try { taskForTurn.current = completeTaskStep(conversation.id, 'storyboard_runs').current; } catch { /* 等视频结果 */ }
-      }
+    const shotIds = new Set(taskNodes.filter(n => n.type === 'video').map(n => n.id));
+    for (const row of wave.deferred) shotIds.add(row.id);
+    if (!shotIds.size && taskForTurn) {
+      for (const n of effectedNodes) if (n.nodeType === 'video') shotIds.add(String(n.id));
+    }
+    const priorShots = reviewNodes.filter(n => shotIds.has(n.id));
+    if (conversation && taskForTurn?.current === 'storyboard_runs' && (!reviews.length || passed)
+      && !taskNodes.some(n => n.type === 'video' && n.agentStale) && allShotsReady(priorShots)) {
+      try { taskForTurn.current = completeTaskStep(conversation.id, 'storyboard_runs').current; } catch { /* 等视频结果 */ }
     }
     const hasAnchorRefImage = String(gateFacts.character_anchor || '').startsWith('reference:');
     if (hasAnchorRefImage) {
@@ -2361,10 +2429,16 @@ export function registerCanvasAgentRoutes(
       + referenceReviewRules(reviewTurn || reviews.some(r => r.status !== 'ok') ? reviews : [], [...failedIds]);
     // 计划回执、参考图自动唤醒通常没有视频关键词，仍需沿用已确认的轻量视频策略。
     const pendingPlanVideo = snapshot?.directNodes && snapshot.progress.steps.some(step => step.id === 'video' && !step.done);
-    const videoRules = videoStrategyRules(
+    let videoRules = videoStrategyRules(
       turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected || pendingPlanVideo || spec?.duration),
       askAnswer ? [askAnswer] : askBatch, history,
     );
+    if (videoRules) {
+      videoRules += '\n已确认拆段时默认在动作停顿处切分，共享已验收锚点的独立镜头同轮建齐、同卡并行。仅连续动作局部接力，先等上游真产物，必要时 extract_video_frames 抽尾帧图再绑定，后继另提审批。'
+        + '目标为完整成片且多段全部完成，按分镜顺序直接调用本地免费 composite_video，保留源片、不覆盖锁定成片。单段不拼，额外付费另审。';
+      if (wakeSignature && wave.deferred.length) videoRules += '\n已建待接力节点（勿重复创建，只续接就绪项）：'
+        + wave.deferred.map(row => row.id).join('、');
+    }
     const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(model);
     const anthropicCacheControl = {
@@ -2695,17 +2769,18 @@ export function registerCanvasAgentRoutes(
       let lastNonEmptyContent = extractTextLlmMessageContent(model, first).trim();
       const turnIdMap: Record<string, string> = {};
       const liveCreatedNodeIds: string[] = [];
-      // 收口预告与实际补卡共用筛选条件。发卡前重新读取，避免期间节点被删除。
+      const assertShotsReady = (step: string) => {
+        if (!['storyboard_runs', 'compose'].includes(step)) return;
+        const shots = (readCanvasNodes() as CanvasNodeSnapshot[]).filter(n => shotIds.has(n.id) || liveCreatedNodeIds.includes(n.id));
+        if (shots.some(n => n.type === 'video') && !allShotsReady(shots)) throw new Error('仍有分镜未生成完成，不能提前交付。');
+      };
       const pendingLiveRuns = () => {
         if (!conversation || !liveCreatedNodeIds.length) return [];
         try {
           const doc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
           const nodes = doc.nodes as Array<Record<string, unknown>>;
           const edges = doc.connections as Array<Record<string, unknown>>;
-          return [...new Set(liveCreatedNodeIds)].filter(id => {
-            const node = nodes.find(n => n.id === id);
-            return node && (String(node.type || node.nodeType) !== 'video' || shouldAutoApproveVideoRun(id, nodes, edges));
-          });
+          return partitionVideoWave(liveCreatedNodeIds, nodes, edges, hasChangedRunConfig).ready;
         } catch { return []; }
       };
       const liveToolMemory = db && conversation
@@ -2809,6 +2884,12 @@ export function registerCanvasAgentRoutes(
           }
           return { content: JSON.stringify({ ok: true, nodeId: row.id, reviewed: row.status,
             outstanding: reviews.filter(r => r.status !== 'ok').map(r => r.id) }) };
+        }
+        if (name === 'complete_task_step') assertShotsReady(normalizeTaskStep(args.step));
+        if (name === 'composite_video') {
+          if (automatic && Array.isArray(args.videoList) && args.videoList.length > 1) assertShotsReady('compose');
+          const key = String(args.reuseNodeId || '').trim();
+          assertLocalComposite(args, liveToolContext.readCanvasDoc().nodes, turnIdMap[key] || key);
         }
         const creates = name === 'create_canvas_nodes' && Array.isArray(args.nodes) ? args.nodes : [];
         const updates = name === 'update_node_config' && Array.isArray(args.updates) ? args.updates : [];
@@ -3122,7 +3203,7 @@ export function registerCanvasAgentRoutes(
         if (call.function.name === 'trigger_skill_execution') {
           for (const id of ids) {
             const node = allNodes.find((item) => String(item.id || '') === id);
-            if (node && String(node.runStatus || '') === 'running') {
+            if (node && node.type !== 'video' && String(node.runStatus || '') === 'running') {
               return `节点 ${id} 正在运行，已拒绝重复提交，避免双倍扣费。`;
             }
           }
@@ -3130,7 +3211,8 @@ export function registerCanvasAgentRoutes(
         if (call.function.name === 'trigger_skill_execution') {
           for (const id of ids) {
             const node = allNodes.find((item) => String(item.id || '') === id);
-            if (!node) continue;
+            // 视频在发卡前逐 ID 分波，不能因一个后继未就绪而丢掉整个 trigger。
+            if (!node || node.type === 'video') continue;
             const refs = [
               ...(Array.isArray(node.referenceNodeIds) ? node.referenceNodeIds : []),
               node.startFrameImageNodeId,
@@ -3423,6 +3505,7 @@ export function registerCanvasAgentRoutes(
               return;
             } else {
               const step = normalizeTaskStep(args.step) as TaskStep;
+              assertShotsReady(step);
               if (['anchor_runs', 'storyboard_runs', 'compose'].includes(step)
                 && !referencesReady(reviews, readCanvasNodes() as CanvasNodeSnapshot[])) throw new Error('参考图尚未全部验收通过。');
               if (step === 'anchors') assertAnchorNodesOnCanvas();
@@ -3523,6 +3606,8 @@ export function registerCanvasAgentRoutes(
               nodeType = 'image';
               title = `尾帧参考 · ${sourcePath.split('/').pop() || 'video'}`;
             } else {
+              if (automatic && Array.isArray(args.videoList) && args.videoList.length > 1) assertShotsReady('compose');
+              assertLocalComposite(args, liveNodes, reuseNodeId);
               const rawVideos = Array.isArray(args.videoList) ? args.videoList as Array<Record<string, unknown>> : [];
               if (!rawVideos.length) throw new Error('composite_video 需要 videoList');
               const videoList = rawVideos.map((item) => ({
@@ -3534,6 +3619,7 @@ export function registerCanvasAgentRoutes(
               const rawAudios = Array.isArray(args.audioList) ? args.audioList as Array<Record<string, unknown>> : [];
               const composite = await compositeVideos({
                 ...mediaRoot,
+                keepVideoAudio: args.keepVideoAudio !== false,
                 videoList,
                 audioList: rawAudios.map((item) => ({
                   sourceAudioPath: String(item.sourceAudioPath || ''),
@@ -4327,7 +4413,7 @@ export function registerCanvasAgentRoutes(
       // 成片只允许一个视频节点；剧情动画是多段形态，按 skill 的结构声明放行。
       const allowMultiVideo = Boolean(agentPlaybooks.find((item) => item.id === effectivePlaybookId)?.videoShape === 'multi'
         || /多视频节点|拆成多个视频|每镜一个视频|分段视频节点/.test(turnMessage));
-      const multiVideo = collapseMultiVideoProposal(actions, turnMessage, allowMultiVideo);
+      const multiVideo = collapseMultiVideoProposal(actions, (automatic ? '' : turnMessage) + '\n' + planContext, allowMultiVideo);
       actions = multiVideo.actions;
       // 防重叠：替换节点放旧节点正下方；缺失/重复坐标按 generator/video 分层排布。
       try {
@@ -4755,24 +4841,32 @@ export function registerCanvasAgentRoutes(
           .map((action) => action.type === 'execute_node_skill'
             ? { ...action, nodeId: turnIdMap[action.nodeId] || action.nodeId }
             : action);
-        const hasAsk = actionCalls.some((call) => call.function.name === 'ask_user');
-        if (!hasAsk) {
-          for (const nodeId of repairId ? [repairId] : pendingLiveRuns()) {
+        if (!actionCalls.some(call => call.function.name === 'ask_user')) {
+          // 包括待接力镜头，交给最终分波一起判断并记录，不能在此丢掉未就绪 ID。
+          for (const nodeId of repairId ? [repairId] : liveCreatedNodeIds) {
             if (!actions.some((action) => action.type === 'execute_node_skill' && action.nodeId === nodeId)) {
               actions.push({ type: 'execute_node_skill', nodeId });
             }
           }
         }
       }
-      const approvalNodes = conversation && actions.some(action => action.type === 'execute_node_skill')
-        ? readCanvasNodes() : [];
+      const resumeWave = Boolean(wakeSignature && wave.deferred.length && !runCardPending && !pendingAsks.length
+        && !repairId && !cancelMarker && !actionCalls.some(call => call.function.name === 'ask_user'));
+      const approvalDoc = conversation && (resumeWave || actions.some(a => a.type === 'execute_node_skill'))
+        ? liveToolContext.readCanvasDoc() : { nodes: [], connections: [] };
+      const approvalNodes = approvalDoc.nodes as CanvasNodeSnapshot[];
+      let nextWave = wave;
       actions = filterPersistedRuns(actions, approvalNodes);
       // 显式触发和新建节点自动补卡都在此复核，避免补卡绕过前置验收。
       if (approvalNodes.length) {
         const filtered = filterReviewedRuns(actions, approvalNodes as CanvasNodeSnapshot[], reviews,
           { automatic, failedWake, retryRequested, repairId, created: liveCreatedNodeIds });
         if (filtered.length < actions.length && !failedWake) batchNotice = '参考图尚未全部验收通过，未提交下游运行审批。';
-        actions = filtered;
+        const result = planVideoApprovals(filtered, approvalNodes, approvalDoc.connections, wave, wakeSignature,
+          completedSources, resumeWave && referencesReady(reviews, approvalNodes), liveCreatedNodeIds);
+        if (result.blocked) batchNotice = '上游产物尚未就绪，依赖镜头将单独提请审批。';
+        actions = result.actions;
+        nextWave = result.wave;
       }
       const runApprovalIds = [...new Set(actions.flatMap((action) => (
         action.type === 'execute_node_skill' ? [action.nodeId] : []
@@ -5438,6 +5532,10 @@ export function registerCanvasAgentRoutes(
               : persistedToolLogs.length ? { toolLogs: persistedToolLogs } : {}),
           },
         );
+      }
+      if (db && conversation && (wave.deferred.length || nextWave.deferred.length || (cancelMarker && priorWave))
+        && JSON.stringify(priorWave) !== JSON.stringify(nextWave)) {
+        writeConversationStageData(db, req.authUser?.id || '', conversation.id, { facts: { videoWave: nextWave } });
       }
       if (db && jobId) {
         // 有提案/提问卡就停在「等用户」，否则这一轮已经结束。

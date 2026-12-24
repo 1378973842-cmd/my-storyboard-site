@@ -1,4 +1,5 @@
 import type { CanvasAction } from '../types';
+import { videoDependencyIds } from './executionOrder';
 import { COMBAT_PLAYBOOK_ID } from './combatStage';
 
 const GENERATIVE_NODE_TYPES = new Set(['image', 'video', 'generator']);
@@ -17,7 +18,7 @@ export function collapseMultiVideoProposal(
     action.type === 'create_node' && action.nodeType === 'video'
   ));
   if (videos.length <= 1) return { actions, dropped: 0 };
-  if (/分段|多个视频|拆成|拼接|多版本|多平台/.test(message)) {
+  if (/分段|拆段|多段|[2-9两二三四五六七八九十]\s*段|独立分镜|分镜并行|多个视频|拆成|拼接|多版本|多平台/.test(message)) {
     return { actions, dropped: 0 };
   }
   const droppedIds = new Set(videos.map((action) => (
@@ -51,11 +52,19 @@ export function appendRunProposalForNewGenerativeNodes(
   ];
 }
 
-function hasMediaOutput(node: Record<string, unknown> | undefined): boolean {
-  if (!node) return false;
-  return ['url', 'imageUrl', 'videoUrl', 'audioUrl', 'resultUrl', 'mediaUrl']
-    .some((key) => typeof node[key] === 'string' && String(node[key]).trim())
-    || (Array.isArray(node.generatedOutputs) && node.generatedOutputs.length > 0);
+type NodeRecord = Record<string, unknown>;
+
+export function currentMediaReady(node: NodeRecord | undefined): boolean {
+  if (!node || node.running || node.disabled || node.agentDeprecated || node.deprecated || node.supersededBy || node.agentStale
+    || node.runError || (node.agentLastError as { message?: string })?.message
+    || /^(pending|queued|submitted|processing|running|failed|error|cancelled|canceled|expired|not_run)$/i.test(String(node.runStatus))) return false;
+  const output = (value: unknown) => typeof value === 'string' && !!value.trim() && !value.trim().startsWith('blob:');
+  const video = (node.type || node.nodeType) === 'video';
+  const keys = video ? ['url', 'videoUrl', 'resultUrl', 'mediaUrl', 'src']
+    : ['url', 'imageUrl', 'audioUrl', 'resultUrl', 'mediaUrl', 'src'];
+  return keys.some(key => output(node[key]))
+    || (Array.isArray(node.generatedOutputs) && node.generatedOutputs.some(item =>
+      output(item) || output(item?.url) || output(video ? item?.video_url : item?.image_url)));
 }
 
 /**
@@ -74,38 +83,41 @@ export function shouldBlockDuplicateRun(input: {
   return Boolean(input.hasOutputUrl) && runStatus === 'done' && !input.configChanged;
 }
 
-function promptNodeIds(node: Record<string, unknown> | undefined): string[] {
-  if (!node) return [];
-  const initial = node.initialParams && typeof node.initialParams === 'object' ? node.initialParams as Record<string, unknown> : {};
-  const prompt = String(node.prompt || initial.prompt || '');
-  return [...prompt.matchAll(/\{\{\s*([^}]+?)\s*\}\}/g)]
-    .map((match) => String(match[1] || '').trim())
-    .filter(Boolean);
+/** 只提已就绪的一波。即使上游仍挂旧产物，只要同批将重跑也必须隔离。 */
+export function partitionVideoWave(
+  ids: readonly string[], nodes: readonly NodeRecord[], edges: readonly NodeRecord[],
+  changed: (node: NodeRecord) => boolean = () => false,
+) {
+  const byId = new Map(nodes.map(node => [String(node.id), node]));
+  const requested = new Set(ids);
+  const ready: string[] = [];
+  const deferred: { id: string; upstream: string[] }[] = [];
+  for (const id of requested) {
+    const node = byId.get(id);
+    if (!node) continue;
+    if ((node.type || node.nodeType) !== 'video') { ready.push(id); continue; }
+    if (node.model === 'ffmpeg' || node.agentDeprecated || node.deprecated || node.supersededBy || node.disabled || node.running
+      || /^(running|pending|queued|submitted|processing)$/i.test(String(node.runStatus))) continue;
+    const params = { ...(node.initialParams as NodeRecord), ...node };
+    const upstream = videoDependencyIds(node, edges).filter(source => {
+      const input = byId.get(source);
+      if (!input) return true;
+      // 首尾帧槽要求真实图片节点。视频 URL、returnLastFrame 请求标志均不能代替抽出的帧图。
+      if ([params.startFrameImageNodeId, params.endFrameImageNodeId].includes(source)
+        && !['image', 'generator'].includes(String(input.type || input.nodeType))) return true;
+      if (['text', 'prompt', 'group', 'llm'].includes(String(input.type || input.nodeType))) return false;
+      return requested.has(source) || !currentMediaReady(input) || changed(input);
+    });
+    if (upstream.length) deferred.push({ id, upstream });
+    else ready.push(id);
+  }
+  return { ready, deferred };
 }
 
-/**
- * 视频自动补运行审批的安全阀：视频 prompt 的 {{nodeId}} 引用和画布入边都算依赖。
- * 依赖节点还没有媒体 URL 时，不能和尚未生成的锚点混进同一张审批卡。
- */
 export function shouldAutoApproveVideoRun(
   videoNodeId: string,
   nodes: ReadonlyArray<Record<string, unknown>>,
   edges: ReadonlyArray<Record<string, unknown>>,
 ): boolean {
-  const video = nodes.find((node) => String(node.id || '') === videoNodeId);
-  if (!video || String(video.type || video.nodeType || '') !== 'video') return true;
-  const incoming = edges
-    .filter((edge) => String(edge.to || edge.targetNodeId || '') === videoNodeId)
-    .map((edge) => String(edge.from || edge.sourceNodeId || '').trim())
-    .filter(Boolean);
-  const dependencies = new Set([...promptNodeIds(video), ...incoming]);
-  for (const dependencyId of dependencies) {
-    if (dependencyId === videoNodeId) continue;
-    const dependency = nodes.find((node) => String(node.id || '') === dependencyId);
-    if (!dependency) return false;
-    const type = String(dependency.type || dependency.nodeType || '');
-    if (['text', 'prompt', 'group', 'llm'].includes(type)) continue;
-    if (!hasMediaOutput(dependency)) return false;
-  }
-  return true;
+  return partitionVideoWave([videoNodeId], nodes, edges).ready.includes(videoNodeId);
 }

@@ -35,7 +35,7 @@ import { buildNineGridImagePrompt } from '../../lib/nineGrid/nineGridCore.js';
 import { initAssetLibraryStore } from '../../services/assetLibraryStore';
 import { formatNineGridRefLooksForPhaseA } from '../../services/canvasNineGridBridge';
 import { checkCanvasContentFidelity } from '../../services/canvasContentFidelity';
-import { sortBatchExecutions } from './core/executionOrder';
+import { assertNoExecutionCycle, sortBatchExecutions } from './core/executionOrder';
 import { buildChronologicalHistory, streamCanvasAgent } from './core/agentService';
 import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
@@ -104,7 +104,7 @@ import {
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
-import { canRepairReference, deliveredReferenceIds, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
+import { allShotsReady, assertLocalComposite, planVideoApprovals, canRepairReference, deliveredReferenceIds, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -2646,6 +2646,78 @@ function checkReferenceBatch() {
   assert.deepEqual(filterReviewedRuns(runs.slice(1, 2), nodes, changed, { ...options, automatic: false }), []);
 }
 checkReferenceBatch();
+
+// U4.4：从运行请求到真实审批卡，验证同波并发、局部接力与交付边界。
+function checkVideoWaves() {
+  const anchor = { id: 'ref', type: 'generator', url: '/uploads/ref.png', runStatus: 'done' };
+  const reviews = referenceReviews([anchor], ['ref'], [], new Set(), new Set());
+  recordReferenceReview(reviews[0], 'ok', new Set(['ref']), anchor);
+  const shots = ['a', 'b', 'c'].map(id => ({ id, type: 'video', prompt: '{{ref}}' }));
+  const nodes = [anchor, ...shots];
+  const runs = shots.map(n => ({ type: 'execute_node_skill' as const, nodeId: n.id }));
+  const options = { automatic: true, failedWake: false, retryRequested: false, repairId: '' };
+  const verified = filterReviewedRuns(runs, nodes, reviews, options);
+  const empty = { taskId: 'plan', signature: '', deferred: [] };
+  const cards = (result: ReturnType<typeof planVideoApprovals>) => collectAskCards([], '',
+    result.actions.flatMap(a => a.type === 'execute_node_skill' ? [a.nodeId] : []));
+  const parallel = cards(planVideoApprovals(verified, nodes, [], empty, '', [], false));
+  assert.equal(parallel.length, 1);
+  assert.deepEqual(parallel[0].node_keys, ['a', 'b', 'c']);
+  assert.equal(collapseMultiVideoProposal(shots.map(n => ({ type: 'create_node', nodeType: 'video', tempId: n.id })), '三段独立分镜').dropped, 0);
+
+  const chain = [anchor, shots[0], { ...shots[1], prompt: '{{ref}} {{a}}' }, shots[2], { id: 'd', type: 'video' }];
+  const edges = [{ from: 'b', to: 'd' }];
+  const mixed = [...runs, { type: 'execute_node_skill' as const, nodeId: 'd' }];
+  const first = planVideoApprovals(mixed, chain, edges, empty, '', [], false);
+  assert.deepEqual(cards(first)[0].node_keys, ['a', 'c']);
+  assert.deepEqual(first.wave.deferred.map(row => row.id), ['b', 'd']);
+  assert.throws(() => assertNoExecutionCycle(runs, { ...snapshot, nodes: chain, connections: [] }, runs), /分波/);
+  const done = { ...shots[0], runStatus: 'done', videoUrl: '/a.mp4' };
+  const after = chain.map(n => n.id === 'a' ? done : n);
+  assert.equal(allShotsReady(after), false);
+  assert.deepEqual(cards(planVideoApprovals(mixed, after, edges, empty, '', [], false))[0].node_keys, ['a', 'c'], '上游同批重跑时旧产物不能解锁下游');
+  for (const patch of [{ running: true }, { runStatus: 'failed' }, { agentStale: true }, { videoUrl: '', history: ['/old.mp4'] }]) {
+    assert.equal(shouldAutoApproveVideoRun('b', [{ ...done, ...patch }, chain[2], anchor], []), false);
+  }
+  assert.equal(shouldAutoApproveVideoRun('b', [{ ...done, returnLastFrame: true }, { ...shots[1], startFrameImageNodeId: 'a' }, anchor], []), false);
+  assert.equal(shouldAutoApproveVideoRun('b', [{ ...shots[0], imageUrl: '/poster.png' }, chain[2], anchor], []), false);
+  const tail = { id: 'tail', type: 'image' };
+  const next = { id: 'next', type: 'video', initialParams: { startFrameImageNodeId: 'tail' } };
+  assert.equal(shouldAutoApproveVideoRun('next', [tail, next], []), false);
+  assert.equal(shouldAutoApproveVideoRun('next', [{ ...tail, url: '/last.png' }, next], []), true);
+  assert.equal(shouldAutoApproveVideoRun('next', [{ ...next, referenceNodeIds: ['missing'] }, { ...tail, url: '/last.png' }], []), false);
+  const wake = { ...wakeInput, nodes: after, watchedIds: ['a', 'b'] };
+  const local = evaluateAutoWake(wake);
+  assert.equal(local.action, 'wake');
+  assert.deepEqual(local.done, ['a']);
+  assert.equal(evaluateAutoWake({ ...wake, alreadyWoken: true }).action, 'wait');
+  assert.equal(evaluateAutoWake({ ...wake, nodes: after.map(n => n.id === 'b' ? { ...n, running: true } : n) }).action, 'wait');
+  const second = planVideoApprovals([runs[2]], after, edges, first.wave, 'job-a', local.done, true);
+  assert.deepEqual(cards(second)[0].node_keys, ['b']);
+  assert.equal(cards(planVideoApprovals([runs[1]], after, edges, second.wave, 'job-a', ['a'], true)).length, 0);
+  assert.equal(cards(planVideoApprovals([], after, edges, first.wave, 'unrelated', ['c'], true)).length, 0);
+  assert.equal(cards(planVideoApprovals([], after, edges, first.wave, 'paused', ['a'], false)).length, 0);
+  const last = after.map(n => n.id === 'b' ? { ...n, url: '/b.mp4' } : n);
+  assert.deepEqual(cards(planVideoApprovals([], last, edges, second.wave, 'job-b', ['b'], true))[0].node_keys, ['d']);
+  assert.ok(allShotsReady(shots.map(n => ({ ...n, videoUrl: '/' + n.id + '.mp4' }))));
+
+  const final = { id: 'final', type: 'video', model: 'ffmpeg', url: '/final.mp4' };
+  const clips = [{ sourceVideoPath: '/a.mp4' }, { sourceVideoPath: '/b.mp4' }];
+  assert.doesNotThrow(() => assertLocalComposite({ videoList: clips }, [done, final], 'final'));
+  assert.throws(() => assertLocalComposite({ videoList: clips }, [done], 'a'), /保留源素材/);
+  assert.throws(() => assertLocalComposite({ videoList: clips }, [{ ...final, locked: true }], 'final'), /锁定/);
+  assert.throws(() => assertLocalComposite({ videoList: [clips[0]] }, [done], ''), /单条成片无需拼接/);
+  assert.doesNotThrow(() => assertLocalComposite({ videoList: [{ ...clips[0], startPosition: -5 }] }, [done], ''));
+  assert.doesNotThrow(() => assertLocalComposite({ videoList: [clips[0]], keepVideoAudio: false }, [done], ''));
+  assert.equal(cards(planVideoApprovals([{ type: 'execute_node_skill', nodeId: 'final' }], [final], [], empty, '', [], false)).length, 0);
+  for (const file of ['production-anchors.md', 'playbook_video_content.prompt.md', 'production-orchestration.md']) {
+    const text = readFileSync('prompts/' + file, 'utf8');
+    assert.doesNotMatch(text, /拼接.{0,15}(?:由用户|外部完成)|逐段确认/);
+    assert.match(text, /本地免费.*拼接|本地免费.*composite_video/);
+    if (file.startsWith('playbook')) assert.match(text, /动作停顿.*瞬态声.*底噪.*无背景音乐.*BGM/);
+  }
+}
+checkVideoWaves();
 const selectionIndex = compactCanvasIndex([
   { id: 'n1', title: '节点一', type: 'generator', runStatus: 'done', prompt: 'secret', generatedOutputs: ['/x.jpg'] },
   { id: 'n2', title: '节点二', type: 'video', runStatus: 'running', prompt: 'secret' },

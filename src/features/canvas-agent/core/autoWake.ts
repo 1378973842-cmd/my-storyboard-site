@@ -1,3 +1,5 @@
+import { videoDependencyIds } from './executionOrder';
+import { currentMediaReady, partitionVideoWave } from './runProposal';
 import type { CanvasNodeSnapshot } from '../types';
 
 export type AutoWakeDecision = {
@@ -43,6 +45,7 @@ function mediaState(node: CanvasNodeSnapshot | undefined): 'created' | 'generate
   if (message || String(record.runError || '').trim()) return 'failed';
   const runStatus = String(record.runStatus || '').toLowerCase();
   if (runStatus === 'error' || runStatus === 'failed') return 'failed';
+  if (node.type === 'video') return currentMediaReady(node) ? 'generated' : 'created';
   if (runStatus === 'done') return 'generated';
   const urlKeys = ['url', 'imageUrl', 'videoUrl', 'mediaUrl', 'resultUrl', 'src'] as const;
   if (urlKeys.some((key) => typeof record[key] === 'string' && String(record[key]).trim())) return 'generated';
@@ -51,6 +54,29 @@ function mediaState(node: CanvasNodeSnapshot | undefined): 'created' | 'generate
     if (Array.isArray(value) && value.length > 0) return 'generated';
   }
   return 'created';
+}
+
+export type VideoWave = {
+  taskId: string;
+  deferred: { id: string; upstream: string[] }[];
+  signature: string;
+};
+
+/** 只续接上轮实际隔离的后继。以真实提交批次去重，不从整张画布猜测待运行镜头。 */
+export function readyVideoWake(
+  wave: VideoWave, signature: string, completed: readonly string[],
+  nodes: readonly CanvasNodeSnapshot[], edges: readonly Record<string, unknown>[],
+  changed: (node: Record<string, unknown>) => boolean,
+): string[] {
+  if (!signature || signature === wave.signature) return [];
+  const candidates = wave.deferred.flatMap(({ id, upstream }) => {
+    const target = nodes.find(n => n.id === id);
+    if (!target || target.type !== 'video' || target.locked || target.agentStale || changed(target)
+      || mediaState(target) !== 'created' || /^(done|expired|cancelled|canceled)$/i.test(String(target.runStatus))) return [];
+    const sources = videoDependencyIds(target, edges);
+    return upstream.some(source => completed.includes(source) && sources.includes(source)) ? [id] : [];
+  });
+  return partitionVideoWave(candidates, nodes, edges, changed).ready;
 }
 
 /** 以任务和本批唤醒的真实 ID 取并集，同角色的不同资产不能互相覆盖。 */
@@ -82,7 +108,17 @@ export function evaluateAutoWake(input: AutoWakeInput): AutoWakeDecision {
     else if (state === 'failed') failed.push(id);
     else waiting += 1;
   }
-  if (waiting) return { action: 'wait', reason: 'still-running', targets, done, failed, waiting, signature };
+  if (waiting) {
+    // 兼容旧批次将整条链列入监听。仅剔除尚未提交的依赖后继，不能丢掉在跑的并行任务。
+    const idle = targets.filter(id => !done.includes(id) && !failed.includes(id));
+    const chainOnly = !input.hasPendingApproval && done.length && idle.every(id => {
+      const n = nodeById.get(id);
+      if (!n || n.type !== 'video' || n.running || n.locked || !/^(not_run|created|idle)?$/i.test(String(n.runStatus || ''))) return false;
+      const sources = [...videoDependencyIds(n), ...(n.agentSources || []).map(source => source.id)];
+      return sources.some(source => source !== id && targets.includes(source) && nodeById.get(source)?.type === 'video');
+    });
+    if (!chainOnly) return { action: 'wait', reason: 'still-running', targets, done, failed, waiting, signature };
+  }
   if (!done.length && !failed.length) return { action: 'wait', reason: 'no-result', targets, done, failed, waiting, signature };
   if (input.hasPendingApproval && !done.length) return { action: 'wait', reason: 'pending-approval', targets, done, failed, waiting, signature };
   if (input.wakeInFlight) return { action: 'wait', reason: 'wake-in-flight', targets, done, failed, waiting, signature };
@@ -91,10 +127,10 @@ export function evaluateAutoWake(input: AutoWakeInput): AutoWakeDecision {
 }
 
 export const WORKFLOW_AUTO_WAKE_SUFFIX =
-  '。已批准并完成节点生成，请按真实节点 ID 联合验收参考图，未看像素不得判通过；若全部通过且无需用户拍板，请遵循「默认继续」原则，在同一轮直接完成账本登记、分镜写入、视频节点创建与连线，并提交视频运行审批，不要停在口头预告。';
+  '。若完成的是视频，只续接上游已就绪的分镜并另提审批；完整成片所需各段齐备后直接本地免费拼接，单段不拼。若完成的是参考图，请按真实节点 ID 联合验收参考图，未看像素不得判通过；若全部通过且无需用户拍板，请遵循「默认继续」原则，在同一轮直接完成账本登记、分镜写入、视频节点创建与连线，并提交视频运行审批，不要停在口头预告。';
 
 export const DIRECT_AUTO_WAKE_SUFFIX =
-  '。已批准并完成节点生成，若是已确认计划的参考图，请按真实节点 ID 联合验收，通过后继续计划；否则检查生成结果并简洁汇报；不要擅自启动制作账本或追加未要求的视频/分镜流程。';
+  '。已批准并完成节点生成，若为已确认的多段视频，只续接已就绪后继并另提审批，完整成片各段齐备后直接本地免费拼接；若是已确认计划的参考图，请按真实节点 ID 联合验收，通过后继续计划；否则检查生成结果并简洁汇报；不要擅自启动制作账本或追加未要求的视频/分镜流程。';
 
 export function buildAutoWakeSuffix(options: {
   hasFailed: boolean;

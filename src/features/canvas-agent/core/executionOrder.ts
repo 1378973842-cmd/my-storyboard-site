@@ -1,5 +1,23 @@
 import type { CanvasAction, CanvasSnapshot, ExecuteNodeSkillAction } from '../types';
 
+/** 按真实 ID 合并连线、参数与正文引用。尾帧图也必须是有产物的真实节点。 */
+export function videoDependencyIds(
+  node: Record<string, unknown>, edges: readonly Record<string, unknown>[] = [],
+): string[] {
+  const params = { ...(node.initialParams as Record<string, unknown>), ...node };
+  const ids = new Set<string>();
+  const add = (id: unknown) => { if (typeof id === 'string' && id.trim()) ids.add(id.trim()); };
+  for (const edge of edges) if ((edge.to || edge.targetNodeId) === node.id) add(edge.from || edge.sourceNodeId);
+  for (const match of String(params.prompt || '').matchAll(/\{\{([^{}]+)\}\}/g)) add(match[1]);
+  for (const key of ['referenceNodeIds', 'referenceImageNodeIds', 'imageNodeIds']) {
+    const list = params[key];
+    if (Array.isArray(list)) list.forEach(add);
+  }
+  add(params.startFrameImageNodeId);
+  add(params.endFrameImageNodeId);
+  return [...ids];
+}
+
 function resolvedExecutionIds(
   executions: ExecuteNodeSkillAction[],
   resolveId: (nodeId: string) => string,
@@ -34,6 +52,10 @@ function executionPrecedenceEdges(
     edges.push([from, to]);
   };
   for (const edge of snapshot.connections) add(edge.from, edge.to);
+  for (const node of snapshot.nodes) {
+    if (node.type !== 'video' || !members.has(resolveId(node.id))) continue;
+    for (const id of videoDependencyIds(node)) add(id, node.id);
+  }
   for (const action of guarded) {
     if (action.type !== 'connect_nodes') continue;
     add(action.sourceNodeId, action.targetNodeId);
@@ -78,12 +100,14 @@ export function assertNoExecutionCycle(
   guarded: CanvasAction[],
 ): void {
   const identity = (nodeId: string) => nodeId;
-  const cycle = findExecutionCycle(
-    resolvedExecutionIds(executions, identity),
-    executionPrecedenceEdges(executions, snapshot, guarded, identity),
-  );
-  if (!cycle) return;
-  throw new Error(`执行成环：${cycle.join(' → ')}。请修正后重新提交。`);
+  const edges = executionPrecedenceEdges(executions, snapshot, guarded, identity);
+  const cycle = findExecutionCycle(resolvedExecutionIds(executions, identity), edges);
+  if (cycle) throw new Error(`执行成环：${cycle.join(' → ')}。请修正后重新提交。`);
+  // 已落板的审批卡会并发执行。旧卡或审批后新连的上下游不能靠拓扑排序保证安全。
+  const videos = new Set(snapshot.nodes.filter(n => n.type === 'video').map(n => n.id));
+  if (edges.some(([from, to]) => videos.has(from) && videos.has(to))) {
+    throw new Error('同批视频存在上游依赖，请按就绪顺序分波重新审批。');
+  }
 }
 
 // cascade 不会重跑 gen→gen。上游还没有预览时 mediaRefsFromNode 为空，这是静默坏状态。
