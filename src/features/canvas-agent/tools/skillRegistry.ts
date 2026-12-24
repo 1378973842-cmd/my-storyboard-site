@@ -274,7 +274,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'ask_user',
-    description: 'Ask ordinary questions with text choices and one input each. For a plan, send only one card, Markdown in context, options: []. Never repeat the card in chat or approve a run.',
+    description: 'Ask ordinary questions with text choices and one input each. For prerequisite generation or separate video segments, send one plan card (150–250 Chinese characters in context, options: []). Skip plans for standalone images and single text-to-video nodes. Never repeat the card in chat or approve a run.',
       parameters: objectSchema(
         {
           cards: {
@@ -375,7 +375,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
     function: {
       name: 'start_production_task',
       description:
-        'Create the production task ledger before building nodes. Use when the work needs multiple generations with consistent characters/scenes or production assets (draft, anchors, storyboard). Do not use for a direct one-shot edit.',
+        'Start a seven-step ledger only for explicit project setup, requested script/storyboard documents, complex long-form or episodic projects, or explicitly selected heavy production skills. Never start one just for reference images, a plan card or an ordinary short video.',
       parameters: objectSchema(
         {
           title: { type: 'string' },
@@ -391,7 +391,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
     function: {
       name: 'write_task_artifact',
       description:
-        'Limit large writes to 1–2 calls per model round (draft/storyboard/anchors/index/refs). Only write independent files in parallel. Wait for ok:true on each write before starting the next batch. Merge status updates for the same batch of nodes into one write per file. ' +
+        'Only refs is allowed without a production ledger. Never copy node prompts into files. Limit large writes to 1–2 calls per model round (draft/storyboard/anchors/index/refs). Only write independent files in parallel. Wait for ok:true on each write before starting the next batch. Merge status updates for the same batch of nodes into one write per file. ' +
         'Write a workspace/production artifact file (draft/index/anchors/storyboard/refs). This is the authoritative source, not chat. Use append to stay within the 8192-token output budget; the 200,000-character file cap is unrelated. "refs" (refs.md) is a lightweight canvas-shared 4-section notebook: "## 现行审美与创作约束" (in-place rewrite, single active version only — never keep conflicting old preferences), "## 否决雷区（只追加不删）" (append-only veto log with detail/turn/reason/scope; if lifted, append note instead of deleting), "## 参考图三列索引" (可读别名 | {{nodeId}} | 可核对视觉特征), and "## 已推翻历史" (archived old preferences with turn/reason). "refs" is allowed even in non-Production / Direct Do mode without starting a production task; draft/index/anchors/storyboard remain Production-only. Optionally advance the storyboard cursor with the last 12 characters already registered.',
       parameters: objectSchema(
         {
@@ -412,7 +412,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
     function: {
       name: 'set_next_action',
       description:
-        'Persist only the current step-specific plan (params and dependent node ids) to the task ledger. The action type is derived from task current; action_type is optional/legacy. For advance, pass step equal to the current todo or the plan is ignored.',
+        'Requires an existing seven-step ledger. Persist only the current step-specific plan (params and dependent node ids) to the task ledger. The action type is derived from task current; action_type is optional/legacy. For advance, pass step equal to the current todo or the plan is ignored.',
       parameters: objectSchema(
         {
           action_type: { type: 'string', enum: ['create_node', 'connect_nodes', 'update_node_params', 'execute_node_skill', 'ask_user', 'review', 'none'] },
@@ -476,7 +476,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
     function: {
       name: 'read_skill_file',
       description:
-        'Read one supporting document of a skill in full (no paging). Use skill_name plus relative_path listed by load_skill. Legacy file parameter is accepted only for the current skill.',
+        'Read one supporting document in full. Batch independent reads together. Use skill_name plus relative_path listed by load_skill. Legacy file parameter is accepted only for the current skill.',
       parameters: objectSchema(
         {
           skill_name: { type: 'string' },
@@ -577,7 +577,7 @@ export const agentPlaybooks: AgentPlaybook[] = [
   {
     id: 'basic-video-production',
     title: '通用视频制作编排',
-    when: '需要多次生成并保持一致、或用户明确要求制作流程/锚点/分镜资产时，按需加载',
+    when: '仅限明确立项、交付剧本分镜文档、多集或分钟级复杂工程、显式重型专项制作；普通短片及补参考图不加载',
     path: 'prompts/production-orchestration.md',
     videoShape: 'multi',
     hiddenInPicker: true,
@@ -636,6 +636,11 @@ export const agentPlaybooks: AgentPlaybook[] = [
     ],
   },
 ];
+
+/** 只有用户本轮明确选择的重型专项才自动立项。videoShape 只描述视频形态。 */
+export function startsProductionLedger(requestedPlaybookId: string): boolean {
+  return ['ai-short-drama-production', 'canvas-combat-fx', 'canvas-video-piece'].includes(requestedPlaybookId);
+}
 
 export function isProductionPlaybook(playbookId: string | null | undefined): boolean {
   const id = String(playbookId || '').trim();

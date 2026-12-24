@@ -1,6 +1,6 @@
 # 制作编排 · 定稿与规划
 
-> 主入口只做路由；本文件是该阶段细则，按需读取。
+> 本文件仅用于已立项的完整制片。普通单画布短片、单段加 1–3 张新参考图走轻量制作，节点参数即账本，不写创作稿或分镜文件。需先生成参考图或拆段才发紧凑计划卡，单段纯文生直接建节点送审。
 
 ## 对白保真
 For video nodes derived from source dialogue, include initialParams.fidelity = {strict:true, source_dialogue:"说话人：{逐字原文}", refs:[{node_key:"node-id",role:"..."}], speech_duration_sec:<measured TTS seconds>, silent_beats_sec:<number>}. Never invent speech_duration_sec; if no measured/calibrated value exists, propose the node but do not propose execution.
@@ -9,12 +9,12 @@ For video nodes derived from source dialogue, include initialParams.fidelity = {
 Planning files: draft.md is the only content baseline (user text verbatim, or an approved rewrite); index.md holds the total table (final-cut account, model/continuation choice, ratio, one global style sentence reused by every shot, user time requirement); anchors.md holds the full anchor registry; storyboard.md holds source fragments, anchor refs, estimated durations, stage/shot and continuation marks. Every storyboard entry must contain 原文：「逐字片段」 and 时长：N秒; without them the review gate cannot pass. At the review step, read draft.md and storyboard.md from files (not memory), check the source fragments concatenate to the draft word-for-word, check total duration and anti-fragmentation, write the conclusions into index.md, then complete_task_step('review').
 
 ## 新任务先分析
-For a new task your first reply is an analysis, not a proposal: read every attached reference, name the style and color grammar, lay out the shot beats with time ranges, state what you will build and what is still uncertain, then ask 1-3 concrete questions. Do not create nodes before those answers when the task is open-ended. When you do propose, explain in prose what each node is for and how the shots connect; reserve one-line replies for yes/no questions.
+先看已授权的相关参考素材，仅对影响投入的未决事项提问。计划卡默认 150–250 字，按成片目标、主要步骤、交付规格三段组织，不铺陈剧情或逐镜安排。已确认的计划不再重复询问。
 
 ## 入口与产出
 
-1. 先判直接做还是制作流程：需要多次生成且要角色/场景一致，或用户点名制作资产 → 制作流程；一次生成/编辑能交付 → 直接做。
-2. 制作流程先调 `start_production_task`，产出 task 目录与七行 todo。
+1. 仅明确立项、交付剧本或分镜文档、多集或分钟级复杂工程、显式使用短剧等重型专项 Skill 时走完整制片。补图、保持一致性或拆段本身不触发立项。
+2. 完整制片尚无账本时先调 `start_production_task`，产出 task 目录与七行 todo。
 3. 七行 todo 固定：定稿 / 锚点登记与创建 / 分镜 / 规划核对 / 锚点批运行 / 分镜批运行 / 合成交付。
 4. 分镜游标三段：已登记条数、创作稿已划分部分的末 12 字（逐字照抄）、当前文件。
 5. 游标末 12 字抵达创作稿末字 = 分镜登记完成，下一步是规划核对。
@@ -22,7 +22,7 @@ For a new task your first reply is an analysis, not a proposal: read every attac
 
 ## 下一步怎么定
 
-每轮只做这个循环，不凭感觉跳步：
+无依赖的 `read_skill_file` 同批并发读取，不逐步重读。确认写入成功后，`complete_task_step` 可与下一步无依赖的读取同批提交，不为推进游标单独空转一轮。
 
 1. 对齐状态：读 `[task_state]`，需要细节时用 `read_task_artifact`。
 2. 找最靠前的缺口：第一条未划掉的 todo。
@@ -34,12 +34,12 @@ For a new task your first reply is an analysis, not a proposal: read every attac
 
 ## 一次规划，两阶段推进
 
-### 规划阶段（不生成任何节点）
+### 规划阶段（可创建锚点节点，不提前运行）
 
 1. 定稿：用户原文为准；需代写时落 `draft.md`，经确认后生效。代笔的 `draft.md` 必须用 `<!-- 正文开始 -->` 标记正文起点：之前写设定、角色表、场景说明，之后只写叙事正文。逐字核对只核标记之后。
 2. 总表：落 `index.md`，五项一次落齐（定稿账、模型与承接、画幅、全局风格一句、时间要求）；参数取值按本轮 skill 的 `inputs.md`。
-3. 锚点全量登记：通读创作稿，个体化主体一次登记进 `anchors.md`；条目规则按本轮 skill 的 `inputs.md` 与「锚点生成纪律」。
-4. 分镜登记：从创作稿开头顺序划分，贪心合并；每条落原文片段、引用锚点、预估时长、阶段/镜头、续镜标记；格式与切分边界默认按 `prompts/production-storyboard-spec.md`（若用户显式启用专项垂类技能，则按该技能自带分镜规范）；每次写入推进游标。
+3. 锚点全量登记：通读创作稿，先建真实锚点节点，再将 ID、用途和约束登记进 `anchors.md`，不重复手抄参考图提示词；条目规则按本轮 skill 的 `inputs.md` 与「锚点生成纪律」。
+4. 分镜登记：从创作稿开头顺序划分，贪心合并；每条落原文片段、引用锚点、预估时长、阶段/镜头、续镜标记；格式与切分边界默认按 `prompts/production-storyboard-spec.md`（若用户显式启用专项垂类技能，则按该技能自带分镜规范）；每次写入推进游标。此处仅做规划登记，依赖参考图的分镜提示词推迟到参考图出图验收后再写入视频节点。
 5. 首轮核对：逐字核对 + 时长/反碎化；核对器不通过不许 `complete_task_step('review')`。
 6. 锚点与引用收尾：站位锚/音色锚按需；回填分镜引用；锚点对账与续镜闭合。
 7. 规划完成：进入生成，不做整包方案确认，不一次性索取生成授权。

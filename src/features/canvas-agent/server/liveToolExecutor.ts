@@ -33,6 +33,7 @@ import {
   completeTaskStep,
   ensureTask,
   readTaskArtifactSlice,
+  readTaskState,
   setTaskNextAction,
   setTaskPreparing,
   writeTaskArtifact,
@@ -1262,8 +1263,18 @@ function normalizeLiveCall(call: LiveToolCall, ctx: LiveToolContext) {
   return { args, normalized };
 }
 
+/** 账本底层写操作会 ensureTask。只允许显式立项，refs 独立于制作账本。 */
+export function assertLedgerWriteAllowed(conversationId: string, name: string, kind: unknown): void {
+  if (name !== 'complete_task_step' && name !== 'set_next_action'
+    && !(name === 'write_task_artifact' && kind !== 'refs')) return;
+  if (!readTaskState(conversationId)) {
+    throw new Error('当前没有制作账本。轻量制作直接使用画布节点参数，仅可维护 refs；只有完整制片才先调用 start_production_task。');
+  }
+}
+
 export async function executeLiveTool(call: LiveToolCall, ctx: LiveToolContext): Promise<LiveToolOutcome> {
   const { args, normalized } = normalizeLiveCall(call, ctx);
+  assertLedgerWriteAllowed(ctx.conversationId, call.function.name, args.kind);
   const handler = LIVE_INLINE_TOOL_HANDLERS[call.function.name];
   let outcome: LiveToolOutcome;
   if (handler) {

@@ -1,10 +1,15 @@
 # 制作编排（所有制作 skill 共用）
 
-> 主入口只保留定位、账本纪律与阶段路由；阶段细则在子规范里，走到该阶段再用 `read_skill_file` 读取，不一次预载全部。
+> 先分流。只有明确立项、要求交付剧本或分镜文档、多集或分钟级复杂工程、显式使用短剧等重型专项 Skill，才进入下文的完整七步制片。已有账本继续推进。读取本规范不等于立项。
+
+## 轻量制作
+
+普通单画布短片、单段视频加 1–3 张新参考图均不建七步账本。节点参数即账本，参考图提示词写入节点后不手抄进文档。无需前置生成的单图或单段纯文生直接建节点并提运行审批，不发计划卡。
+有必须先生成的参考图或需拆段时，先发一张紧凑计划卡。确认后同批建好独立参考图，标注资产类别供平台自动分组并提交运行审批。参考图出图验收后才写分镜提示词并建视频节点，另发运行审批卡。禁止提前写完整创作稿或分镜。轻量制作到此为止，不执行下方账本流程。
 
 ## 核心定位
 
-这是所有制作 skill 共用的轻量编排层，不绑定某一条 skill，也不负责具体模型、镜头词汇与垂类题材技法。进入视频制作后先读本入口，再按当前阶段读取对应子规范。
+完整制片先读主规范。按需用 `read_skill_file` 同批并发读取无依赖的子规范，已读内容无需逐步重读。子规范中的「单独调用」指每份文件独立传参，不要求每份独占一轮。
 
 - 使用已加载的 skill 时，必须逐项核对它的全部步骤和要求，明确每项为：执行、暂不执行、不适用、受阻。任何步骤不得未经检查直接跳过。
 - skill 定义的产物，落入本编排的四个账本文件（draft.md / index.md / anchors.md / storyboard.md），不另立文件，中间产物一个不少。skill 自带的清单、表格、编号体系，映射到这四个文件里已有的字段；映射不了的，落 index.md 并注明为什么映射不了。
@@ -15,7 +20,9 @@
 2. **工具契约与费用护栏听底座**：单轮工具并发上限、审批卡（`trigger_skill_execution`）、`{{nodeId}}` 引用语法与账本落盘规则不可被 Skill 覆盖；若 Skill 写了更大的并发数，按底座上限拆多轮执行并如实说明。
 3. **陌生工具名自动映射**：若外部 Skill 提及本平台不存在的工具名（如 `generate_image_v3`、`analyze_video` 等），严禁报错中断或假装执行，自动映射到 DreamGrid 对应真实工具（如 `create_canvas_nodes` + `trigger_skill_execution`、`view_video` + `analyze_audio`）并向用户说明，同时迁移其合理纪律。
 
-## 账本纪律
+## 完整制片的账本纪律
+
+节点参数即账本。文档登记真实节点 ID、用途、约束和状态，不重复抄写节点提示词。规划分镜只登记原文片段、时长和引用；依赖参考图的生成提示词等出图验收后再写。
 
 - `draft.md`、`index.md`、`anchors.md`、`storyboard.md` 是唯一内容基线；聊天与记忆不是真值。
 - Batch derivation follows references, not guessing: run anchor images before any storyboard video whose prompt references them; never propose a storyboard video run while its anchor has no generated image. Parallelize only independent storyboards. One task produces exactly one final cut; do not create multiple final video nodes unless the user explicitly asks for separate segments.
@@ -51,7 +58,7 @@ When you create image, video or generator nodes, propose running them in the sam
 - 锚点使用中性表情、自然站姿，不带剧情动作。
 - `<!-- 正文开始 -->` 是 draft.md 的正文起点标记；代笔草稿必须带上。
 - 多段衔接守两层正交：身份与画风靠复用锚点 + 逐字光语言；状态承接必须把前段结束状态（站位、手持物、朝向、光向）逐字写进后段开头，必要时再配尾帧短链。
-- 分钟级长片（>30s / 12–20 镜）必须反转策略：切断尾帧长链（默认靠同批锚点 + 每镜换机位，仅相邻 2–3 镜动作连续时用局部尾帧短链），按场/幕组织分镜并将质检前移到锚点层，交付时诚实披露抽检与未逐帧核验范围。
+- 分钟级复杂长片（多段、12–20 镜）必须反转策略：切断尾帧长链（默认靠同批锚点 + 每镜换机位，仅相邻 2–3 镜动作连续时用局部尾帧短链），按场/幕组织分镜并将质检前移到锚点层，交付时诚实披露抽检与未逐帧核验范围。
 
 ## 大审批卡并发流水线
 

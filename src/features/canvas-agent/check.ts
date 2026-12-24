@@ -10268,6 +10268,73 @@ try {
     }
     await checkProgressHistory();
 
+    // U4.1：旧的制片技能标记、计划确认和锚点事实本身都不是立项授权。
+    async function checkLightProduction() {
+      const userId = 'user-guard-1';
+      const light = createCanvas({ title: '45s 雨夜短片' }, { userId });
+      const thread = createCanvasAgentConversation(guardDb, userId, light.id, '单段 45s + 3 张参考图');
+      const chat = async (conversationId: string, body: Record<string, unknown>) => {
+        const res = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ canvasId: light.id, conversationId, ...body }),
+        });
+        assert.equal(res.status, 200);
+        const stream = await res.text();
+        assert.doesNotMatch(stream, /"type":"error"/);
+        return stream;
+      };
+      writeConversationStageData(guardDb, userId, thread.id, { playbookId: 'basic-video-production', stage: 'direction' });
+      appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', {
+        asks: [{ id: 'plan-rain', mode: 'plan', question: '执行计划', options: [],
+          context: '成片目标：雨夜短片\n主要步骤：生成女孩、猫和便利店 3 张参考图，验收后制作视频\n交付规格：HappyWan 45s 单段' }],
+      });
+      assert.match(await chat(thread.id, { askAnswer: {
+        mode: 'plan', cardId: 'plan-rain', selected: ['同意开始'],
+      } }), /"hasActiveWorkflow":false/);
+      assert.equal(readTaskState(thread.id), null);
+      await chat(thread.id, { playbookId: 'basic-video-production', askAnswer: {
+        mode: 'single', cardId: 'anchor-style', selected: ['三视图'],
+      } });
+      assert.equal(readConversationStageData(guardDb, userId, thread.id).facts.anchor_choice, 'three-view');
+      assert.equal(readTaskState(thread.id), null, 'persistFacts 不能为通用视频技能立项');
+
+      const ctx = {
+        ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+        userId, canvasId: light.id, conversationId: thread.id, turnIdMap: {}, liveCreatedNodeIds: [],
+        readCanvasDoc: () => getCanvas(light.id, true, { userId }),
+        patchCanvas: (ops: CanvasPatchOp[]) => patchCanvas(light.id, ops, { userId }),
+      } as unknown as Parameters<typeof executeLiveTool>[1];
+      const run = (name: string, args: Record<string, unknown>) => executeLiveTool({
+        id: name, function: { name, arguments: JSON.stringify(args) },
+      }, ctx);
+      await run('create_canvas_nodes', { nodes: ['女孩', '猫', '便利店'].map((title, i) => ({
+        tempId: 'ref' + i, nodeType: 'generator', assetKind: i === 2 ? 'scene' : 'character',
+        initialParams: { title, prompt: title + '参考图' },
+      })) });
+      assert.equal(ctx.liveCreatedNodeIds.length, 3);
+      const nodes = getCanvas(light.id, true, { userId }).nodes as AssetNode[];
+      assert.ok(nodes.some(node => node.type === 'group'));
+      assert.equal(readTaskState(thread.id), null);
+      await run('write_task_artifact', { kind: 'refs', content: '参考素材索引' });
+      for (const kind of ['draft', 'index', 'anchors', 'storyboard'] as const) {
+        await assert.rejects(run('write_task_artifact', { kind, content: '不得写入' }), /没有制作账本/);
+        assert.equal(readTaskArtifact(thread.id, kind, light.id), '');
+      }
+      await assert.rejects(run('complete_task_step', { step: 'draft' }), /没有制作账本/);
+      await assert.rejects(run('set_next_action', { params: {}, node_ids: [] }), /没有制作账本/);
+      assert.equal(readTaskState(thread.id), null);
+
+      const heavy = createCanvasAgentConversation(guardDb, userId, light.id, '短剧专项');
+      await chat(heavy.id, { playbookId: 'ai-short-drama-production', message: '制作三集短剧' });
+      assert.equal(readTaskState(heavy.id)?.todos.length, 7);
+      assert.equal(readTaskState(heavy.id)?.skill, 'ai-short-drama-production');
+      ctx.conversationId = heavy.id;
+      await run('write_task_artifact', { kind: 'draft', content: '第一集' });
+      await run('complete_task_step', { step: 'draft' });
+      assert.equal(readTaskState(heavy.id)?.todos[0].done, true);
+    }
+    await checkLightProduction();
+
     // 1) 无 playbookId 的轻量改图会话收到 [[自动]] 唤醒，不得写入锚点或建立幽灵 task
     const conv = createCanvasAgentConversation(guardDb, 'user-guard-1', board.id, '帮我改下酒杯白天版');
     const chatRes = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
@@ -10417,6 +10484,7 @@ try {
     );
     assert.equal(notifiedArtifacts, true);
     assert.equal(readTaskState(wfConv.id)?.skill, 'basic-video-production');
+    assert.equal(readTaskState(wfConv.id)?.todos.length, 7);
     assert.equal(readConversationStage(guardDb, 'user-guard-1', wfConv.id).playbookId, 'basic-video-production');
     assert.equal(readConversationStageData(guardDb, 'user-guard-1', wfConv.id).stage, 'direction');
 
@@ -12523,7 +12591,21 @@ async function runBatchM21Regression(): Promise<void> {
 function runBatchM3Regression(): void {
   // 1) 常驻前缀：CHANNEL_RULES 新增字符 <= 600 字（基准 4078 -> <= 4678）
   assert.ok(CHANNEL_RULES.length <= 4678, `CHANNEL_RULES 长度 ${CHANNEL_RULES.length} 不得超过 4678（增量上限 600）`);
-  assert.equal(CHANNEL_RULES.length, 4617, '视频策略只动态注入，常驻判据长度保持不变');
+  assert.match(CHANNEL_RULES, /无前置依赖的单段纯文生.*运行审批卡，不发计划卡/);
+  assert.match(CHANNEL_RULES, /先生成参考图.*1–3 张.*拆段.*计划卡.*自动分组.*出图验收通过后才写分镜.*另提运行审批/);
+  assert.match(CHANNEL_RULES, /完整 7 步制片仅限.*立项.*多集.*重型专项/);
+  assert.match(CHANNEL_RULES, /150–250 字.*成片目标.*主要步骤.*交付规格.*不复述完整剧情.*不展开逐段安排/);
+  assert.doesNotMatch(SYSTEM_PROMPT, /generating multiple new character\/scene anchor images first/);
+  for (const workflow of [true, false]) assert.match(buildClosingPrompt(workflow), /最终交付限 100 字以内.*不含链接 URL/);
+  const lightRules = videoStrategyRules('HappyWan 45s 单段 + 3 张参考图', false);
+  assert.match(lightRules, /前置参考图或需拆段.*计划卡.*先建图送审.*出图验收后.*单段纯文生不发计划卡/);
+  assert.match(lightRules, /100–180 字.*15s 视频约 450–700 字.*一主动作一主运镜.*严禁.*脚边配饰/);
+  for (const file of ['production-orchestration.md', 'production-draft.md']) {
+    const text = readFileSync(path.join('prompts', file), 'utf8');
+    assert.match(text, /节点参数即账本/);
+    assert.match(text, /read_skill_file.*同批并发/);
+    assert.match(text, /出图验收后/);
+  }
   assert.match(CHANNEL_RULES, /多图防打架/);
   assert.match(CHANNEL_RULES, /从属排序/);
   assert.match(CHANNEL_RULES, /模糊需求四档/);
@@ -13745,7 +13827,10 @@ function runBatchP23Regression(): void {
   assert.match(llmClientSrc, /tool_choice:\s*'none'/);
 
   const routesSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/registerCanvasAgentRoutes.ts'), 'utf8');
-  assert.match(routesSrc, /请直接用中文向用户汇报你刚才的检查结论、已执行的画布修改与待审批事项/);
+  assert.match(routesSrc, /closingPromptMessage = \{\s*role: 'user',\s*content: buildClosingPrompt\(isProductionWorkflow\(\)\)/);
+  for (const workflow of [true, false]) {
+    assert.match(buildClosingPrompt(workflow), /用中文汇报，不调用工具.*待审批事项/);
+  }
   assert.match(routesSrc, /existingToolResultIds/);
 
   assert.equal(agentPlaybooks.length, 8);

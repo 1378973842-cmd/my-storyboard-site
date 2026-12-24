@@ -13,7 +13,7 @@ import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } 
 import { extractTextLlmMessageContent, isAnthropicTextModel } from '../../../services/canvasTextLlmBridge.js';
 import { canvasEventBus } from '../../../services/canvasEventBus.js';
 
-import { agentPlaybooks, allCanvasAITools, IMMUTABLE_NODE_MEDIA_FIELDS, isCombatPlaybookId, isProductionPlaybook } from '../tools/skillRegistry.js';
+import { agentPlaybooks, allCanvasAITools, IMMUTABLE_NODE_MEDIA_FIELDS, isCombatPlaybookId, isProductionPlaybook, startsProductionLedger } from '../tools/skillRegistry.js';
 import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
 
 
@@ -40,7 +40,7 @@ import { turnStatePrefix } from '../core/turnState.js';
 import type { ActionProposal, CanvasAction } from '../types.js';
 import { appendCanvasAgentMessage, discardPendingRunProposals, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, setAutoCanvasAgentConversationTitle, type CanvasAgentConversation } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
-import { assertAgentCanvasWrite, executeLiveTool, groupedCreationOps, hasChangedRunConfig, type LiveToolContext } from './liveToolExecutor.js';
+import { assertAgentCanvasWrite, assertLedgerWriteAllowed, executeLiveTool, groupedCreationOps, hasChangedRunConfig, type LiveToolContext } from './liveToolExecutor.js';
 import { initCanvasAgentTraceSchema, recordAgentTrace, type AgentTraceInput } from './agentTraceStore.js';
 import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
 import { countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
@@ -586,28 +586,11 @@ export function registerCanvasAgentRoutes(
       void summarizeConversationTitle(db, req.authUser?.id || '', conversation.id, message, model)
         .catch(() => { /* 保留首条消息的截断标题，不影响聊天流。 */ });
     }
-    const metaHasActiveWorkflow = (() => {
-      if (requestedPlaybookId) {
-        if (isProductionPlaybook(requestedPlaybookId)) return true;
-        if (!conversation) return false;
-        let taskSkill = '';
-        try { taskSkill = String(readTaskState(conversation.id)?.skill || '').trim(); } catch { /* ignore */ }
-        return isProductionPlaybook(taskSkill);
-      }
-      if (!conversation) return false;
-      let taskSkill = '';
-      try { taskSkill = String(readTaskState(conversation.id)?.skill || '').trim(); } catch { /* ignore */ }
-      if (isProductionPlaybook(taskSkill)) return true;
-      if (!db) return false;
-      const stageRow = readConversationStage(db, req.authUser?.id || '', conversation.id);
-      const stageJson = readConversationStageData(db, req.authUser?.id || '', conversation.id);
-      return Boolean(
-        isProductionPlaybook(stageRow.playbookId)
-        || isProductionPlaybook(stageJson.playbookId)
-        || (stageRow.stage !== null && stageRow.stage !== undefined)
-        || Boolean(stageJson.stage && stageJson.stage !== ''),
-      );
-    })();
+    const explicitProductionSkill = startsProductionLedger(requestedPlaybookId);
+    let metaHasActiveWorkflow = explicitProductionSkill;
+    if (!metaHasActiveWorkflow && conversation) {
+      try { metaHasActiveWorkflow = Boolean(readTaskState(conversation.id)); } catch { /* 进度读取失败不阻断审批回执 */ }
+    }
     // 包括审批回执、取消与阶段提前返回，统一在原有事件上携带最新只读快照。
     const sendEvent: typeof writeEvent = (response, event) => {
       if (db && conversation && (event.type === 'meta' || event.type === 'artifacts_updated' || event.type === 'done')) {
@@ -844,19 +827,8 @@ export function registerCanvasAgentRoutes(
       && /优化|润色|改写|重写|提示词|prompt|文案|咨询|分析|只输出|不要.*视频|不.*视频/i.test(turnMessage)
       && !/继续|接着|下一步|按刚才|按上面|生成视频|建.*视频|分镜/i.test(turnMessage);
     const storedSkill = String(storedStage.playbookId || stageData.playbookId || taskBefore?.skill || '').trim();
-    const requestedIsProduction = isProductionPlaybook(requestedPlaybookId);
-    const requestedIsNonProduction = Boolean(requestedPlaybookId) && !requestedIsProduction;
-    const storedIsProduction = isProductionPlaybook(storedSkill);
-    const taskBeforeIsProduction = isProductionPlaybook(taskBefore?.skill);
-    const hasProductionWorkflowBeforeTurn = !directIntent
-      && !(requestedIsNonProduction && !taskBeforeIsProduction)
-      && Boolean(
-        requestedIsProduction
-        || storedIsProduction
-        || taskBeforeIsProduction
-        || (storedStage.stage !== null && storedStage.stage !== undefined)
-        || (gateStage && gateStage !== ''),
-      );
+    const requestedIsNonProduction = Boolean(requestedPlaybookId) && !isProductionPlaybook(requestedPlaybookId);
+    const hasProductionWorkflowBeforeTurn = !directIntent && Boolean(taskBefore || explicitProductionSkill);
     const isCombatBeforeTurn = isCombatPlaybookId(requestedPlaybookId)
       || isCombatPlaybookId(taskBefore?.skill)
       || (!requestedIsNonProduction && isCombatPlaybookId(storedSkill));
@@ -864,21 +836,8 @@ export function registerCanvasAgentRoutes(
       if (!db || !conversation) return;
       resetReboundReviews(gateFacts, patch);
       writeConversationStageData(db, req.authUser?.id || '', conversation.id, { facts: patch });
-      // 仅在已有制作账本或显式启用制作技能时同步到文件账本，严禁给无 skill 或非生产技能会话凭空建账本。
-      const activeSkill = String(requestedPlaybookId || storedSkill || taskBefore?.skill || '').trim();
-      let existingTask: TaskState | null = null;
-      try { existingTask = readTaskState(conversation.id); } catch { existingTask = null; }
-      if (existingTask || isProductionPlaybook(activeSkill)) {
-        if (!existingTask) {
-          ensureTask(conversation.id, {
-            title: turnMessage.replace(/^\[\[自动\]\]\s*/, '').slice(0, 40) || '制作任务',
-            goal: turnMessage.slice(0, 2000),
-            skill: activeSkill,
-            canvasId: conversation.canvas_id,
-          });
-        }
-        updateTaskFacts(conversation.id, patch);
-      }
+      // updateTaskFacts 只同步已有账本；本轮首次显式立项的事实在建账后补齐。
+      updateTaskFacts(conversation.id, patch);
       Object.assign(gateFacts, patch);
     };
     // 客户端每轮都带节点状态：已生成的锚点图直接补锚点，别等自动通知被卡住。
@@ -1064,8 +1023,7 @@ export function registerCanvasAgentRoutes(
       conversation && taskBefore ? readTaskArtifact(conversation.id, 'draft', conversation.canvas_id) : '',
       conversation && taskBefore ? readTaskArtifact(conversation.id, 'index', conversation.canvas_id) : '',
     ].join('\n');
-    const allowDetailedBriefGate = !nonProductionSkill
-      && isProductionPlaybook(effectivePlaybookId || storedSkill || taskBefore?.skill);
+    const allowDetailedBriefGate = !nonProductionSkill && hasProductionWorkflowBeforeTurn;
     const hasDetailedBrief = allowDetailedBriefGate && Boolean(
       /\d+\s*(?:秒|s\b)/i.test(combinedBrief)
       && (/(?:16:9|9:16|1:1|4:3|3:4|1080p|720p|768p|2k|4k)/i.test(combinedBrief) || combinedBrief.length >= 24)
@@ -1087,8 +1045,8 @@ export function registerCanvasAgentRoutes(
       : (activeKnowledgeText
         ? selectKnowledgeForUse(activeKnowledgeText, turnMessage, ['collect-params', 'storyboard', 'prompt', 'prompt-example', 'estimate']).knowledge
         : '');
-    // 加载了技能即视为制作流程：自动建账本，下一步由文件里的第一条未划掉 todo 算出。
-    const autoTask = conversation && effectivePlaybookId && selectedPlaybook?.videoShape && !taskBefore
+    // 通用编排、旧阶段标记和 videoShape 均不自动立项；普通工程由显式工具启动。
+    const autoTask = conversation && explicitProductionSkill && !taskBefore
       ? ensureTask(conversation.id, {
         title: turnMessage.replace(/^\[\[自动\]\]\s*/, '').slice(0, 40) || '制作任务',
         goal: turnMessage.slice(0, 2000),
@@ -1098,27 +1056,12 @@ export function registerCanvasAgentRoutes(
         preparing: !hasAnchor && !hasDetailedBrief,
       })
       : null;
+    if (autoTask && conversation && Object.keys(gateFacts).length) {
+      updateTaskFacts(conversation.id, gateFacts);
+      autoTask.facts = { ...gateFacts };
+    }
     let taskForTurn = directIntent ? null : (autoTask || taskBefore);
-    const isProductionWorkflow = (): boolean => {
-      if (directIntent) return false;
-      let liveTaskSkill = '';
-      if (conversation) {
-        try { liveTaskSkill = String(readTaskState(conversation.id)?.skill || '').trim(); } catch { /* ignore */ }
-      }
-      const hasProductionTask = isProductionPlaybook(taskBefore?.skill)
-        || isProductionPlaybook(taskForTurn?.skill)
-        || isProductionPlaybook(liveTaskSkill);
-      if (nonProductionSkill && !hasProductionTask) return false;
-      return Boolean(
-        isProductionPlaybook(effectivePlaybookId)
-        || isProductionPlaybook(storedSkill)
-        || hasProductionTask
-        || (!nonProductionSkill && (
-          (storedStage.stage !== null && storedStage.stage !== undefined)
-          || Boolean(gateStage && gateStage !== '')
-        )),
-      );
-    };
+    const isProductionWorkflow = (): boolean => Boolean(taskForTurn);
     const isCombatPlaybook = (): boolean => (
       isCombatPlaybookId(effectivePlaybookId)
       || isCombatPlaybookId(taskForTurn?.skill)
@@ -2241,10 +2184,10 @@ export function registerCanvasAgentRoutes(
         ? `${context.slice(0, 12000)}${buildCanvasContextTruncatedReminder(workflowActiveForPrompt)}`
         : context);
     const selectedSkillHint = !isSelfCheckRuntime && requestedPlaybookId
-      ? `\n\n[user_selected_skill]\n用户本轮显式指定使用技能 \`${requestedPlaybookId}\`。请先调用 load_skill 读取主规范，再按主规范列出的 relative_path 调 read_skill_file 读取当前阶段子规范。`
+      ? `\n\n[user_selected_skill]\n用户本轮显式指定使用技能 \`${requestedPlaybookId}\`。请先调用 load_skill 读取主规范，需要的独立子规范按 relative_path 同批调用 read_skill_file，已读不重读。`
       : '';
     const nonProductionSkillHint = !isSelfCheckRuntime && nonProductionSkill && !workflowActiveForPrompt
-      ? `\n\n[active_prompt_skill]\n当前会话已加载提示词类技能 \`${effectivePlaybookId}\`（Direct Do 模式）。除非用户明确要求改做多条视频制片工程或先批量生成新锚点图，否则必须保持在该技能的 Direct Do 路径内：素材齐备后直接在聊天正文输出完整提示词，禁止调用 load_skill('basic-video-production')、start_production_task 或写入 draft/index/anchors/storyboard 账本文件。`
+      ? `\n\n[active_prompt_skill]\n当前会话已加载提示词类技能 \`${effectivePlaybookId}\`（Direct Do 模式）。除非用户明确要求完整制片，否则必须保持在该技能的 Direct Do 路径内：素材齐备后直接在聊天正文输出完整提示词，禁止调用 load_skill('basic-video-production')、start_production_task 或写入 draft/index/anchors/storyboard 账本文件。`
       : '';
     const liveStageText = isSelfCheckRuntime ? stageText : changelogRuleText;
     const liveStageAnchor = isSelfCheckRuntime ? stageAnchor : '';
@@ -2285,8 +2228,10 @@ export function registerCanvasAgentRoutes(
       ? readProgressSnapshot(db, req.authUser?.id || '', conversation, false) : undefined;
     const taskStateForPrompt = taskStatePrompt(taskForTurn).slice(0, 5000)
       + formatPendingProgressContext(snapshot?.progress, snapshot?.directNodes, recoveryJobs);
+    // 计划回执、参考图自动唤醒通常没有视频关键词，仍需沿用已确认的轻量视频策略。
+    const pendingPlanVideo = snapshot?.directNodes && snapshot.progress.steps.some(step => step.id === 'video' && !step.done);
     const videoRules = videoStrategyRules(
-      turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected),
+      turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected || pendingPlanVideo),
       askAnswer ? [askAnswer] : askBatch, history,
     );
     const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}\n\n${contextForPrompt}`;
@@ -2705,7 +2650,13 @@ export function registerCanvasAgentRoutes(
         normalizeArtifactKind,
         normalizeTaskStep,
       };
-      const executeLiveInlineTool = async (call: ToolCall) => executeLiveTool(call as unknown as Parameters<typeof executeLiveTool>[0], liveToolContext);
+      const executeLiveInlineTool = async (call: ToolCall) => {
+        const outcome = await executeLiveTool(call as unknown as Parameters<typeof executeLiveTool>[0], liveToolContext);
+        if (call.function.name === 'start_production_task' && conversation) {
+          taskForTurn = readTaskState(conversation.id);
+        }
+        return outcome;
+      };
       let budgetClosingText = '';
       let executedToolThisTurn = false;
       let continuationRounds = 0;
@@ -3143,6 +3094,7 @@ export function registerCanvasAgentRoutes(
           const args = safeArgs(call);
           const stepLabel = (step: TaskStep) => TASK_STEPS.find((item) => item.step === step)?.label || step;
           try {
+            assertLedgerWriteAllowed(conversation.id, call.function.name, normalizeArtifactKind(args.kind));
             let label = '';
             if (call.function.name === 'start_production_task') {
               const resolvedSkill = String(args.skill || effectivePlaybookId || '').trim() || 'basic-video-production';
@@ -3151,6 +3103,7 @@ export function registerCanvasAgentRoutes(
                 goal: String(args.goal || ''),
                 skill: resolvedSkill,
               });
+              taskForTurn = state;
               const persistedSkill = String(state.skill || resolvedSkill).trim();
               if (db) {
                 try {
@@ -3496,7 +3449,7 @@ export function registerCanvasAgentRoutes(
                   const segDur = Math.max(0.5, Math.round((Number(m[3]) - Number(m[2])) * 10) / 10);
                   syncedLines.push(`## SB-${String(idx + 1).padStart(2, '0')}`, `原文：${String(m[4] || '').trim()}`, `时长：${segDur}s`, '');
                 });
-                writeTaskArtifact(conversation.id, 'storyboard', syncedLines.join('\n'), false);
+                if (readTaskState(conversation.id)) writeTaskArtifact(conversation.id, 'storyboard', syncedLines.join('\n'), false);
                 updateTaskFacts(conversation.id, { prompt_structure_error: '' });
                 gateFacts.prompt_structure_error = '';
               }
@@ -4001,15 +3954,8 @@ export function registerCanvasAgentRoutes(
         });
         actions.push({ type: 'execute_node_skill', nodeId: tempId });
       }
-      if (conversation && isProductionWorkflow() && !taskForTurn && createdGenerators.length > 0) {
-        taskForTurn = readTaskState(conversation.id) || ensureTask(conversation.id, {
-          title: (turnMessage || (combatWriteMode ? '特效打斗任务' : '视频制作任务')).slice(0, 48),
-          goal: (turnMessage || (combatWriteMode ? '特效打斗动画' : '视频制作')).slice(0, 120),
-          skill: effectivePlaybookId || storedSkill || 'basic-video-production',
-          preparing: false,
-        });
-      }
-      if (conversation && isProductionWorkflow() && taskForTurn && createdGenerators.length > 0) {
+      // 建图只接续真实账本，不因节点类型补建。
+      if (conversation && taskForTurn && createdGenerators.length > 0) {
         if (!readTaskArtifact(conversation.id, 'draft').trim()) {
           writeTaskArtifact(conversation.id, 'draft', `<!-- 正文开始 -->\n${(safeFirstText || turnMessage || '制作定稿').slice(0, 4000)}`, false);
           if (taskForTurn.current === 'draft') taskForTurn.current = completeTaskStep(conversation.id, 'draft').current;
@@ -4533,13 +4479,16 @@ export function registerCanvasAgentRoutes(
           };
           persistedToolLogs.push(log);
           sendEvent(res, { type: 'tool', log });
-          for (const kind of ['anchors', 'storyboard'] as const) {
-            let text = readTaskArtifact(conversation.id, kind);
-            if (!text) continue;
-            for (const [tempId, realId] of Object.entries(idMap)) text = text.split(tempId).join(realId);
-            writeTaskArtifact(conversation.id, kind, text, false);
+          const directTask = readTaskState(conversation.id);
+          if (directTask) {
+            for (const kind of ['anchors', 'storyboard'] as const) {
+              let text = readTaskArtifact(conversation.id, kind);
+              if (!text) continue;
+              for (const [tempId, realId] of Object.entries(idMap)) text = text.split(tempId).join(realId);
+              writeTaskArtifact(conversation.id, kind, text, false);
+            }
           }
-          const directFacts = readTaskState(conversation.id)?.facts || taskForTurn?.facts || gateFacts;
+          const directFacts = directTask?.facts || taskForTurn?.facts || gateFacts;
           const directFactPatch: Record<string, unknown> = {};
           const replaceTempIds = (value: string) => {
             let next = value;
@@ -4857,7 +4806,7 @@ export function registerCanvasAgentRoutes(
           });
           const closingPromptMessage = {
             role: 'user',
-            content: '请直接用中文向用户汇报你刚才的检查结论、已执行的画布修改与待审批事项（如有图片自检发现的具体问题与替换原因请逐项写清）；不要再调用任何工具。',
+            content: buildClosingPrompt(isProductionWorkflow()),
           };
           const firstMessage = Array.isArray((first as { choices?: unknown }).choices)
             ? ((first as { choices: Array<{ message?: Record<string, unknown> }> }).choices[0]?.message)
