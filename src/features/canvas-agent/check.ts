@@ -10633,6 +10633,85 @@ try {
   assert.equal(pureChatRes.stopReason, 'none');
 }
 
+function checkAgentFrameMembership() {
+  const fn = (name: string) => engineSlice(engineSource, 'function ' + name + '(', '\n}') + '\n}';
+  // 执行原生归属与松手保存代码，隔离 DOM 和下一帧渲染，直接核对首次保存的快照。
+  const harness = new Function('nodes', 'connections', `
+    const noop = () => {}, nodesEl = { querySelector: () => null }, selected = new Set(), lastMouseBoard = null;
+    const syncNodeGroupMemberClass = noop, reflowGroupsForMovedChildren = noop, refreshNodes = noop,
+      relayoutGroupsWithMeasuredChrome = noop, requestAnimationFrame = noop, syncLinkDomToConnections = noop,
+      prunePromptGroupItems = () => false, isChildDropTargetForGroup = () => true,
+      syncGeneratorInputs = noop, refreshGeneratorInputViews = noop, syncPromptGroupDownstreamLoops = noop,
+      syncLoopCountFromImageBatch = noop, syncLoopCountFromPromptGroup = noop,
+      scheduleLinkGeometryRefresh = noop, scheduleMinimapRender = noop, pushUndo = noop, scheduleSave = noop,
+      closeFrameGroupBgMenu = noop, removeFrameGroupActionBar = noop, commitStructureDomPatch = noop,
+      refreshSelectionVisuals = noop, setStatus = noop, langIsEn = () => false,
+      isGroupHandoffTarget = () => true, canConnect = () => true, uid = () => 'edge';
+    ${['nodeRect', 'findGroupForChild', 'applyNodeFloatTitleCustom', 'markManualFrameExit',
+      'detachNodesFromOtherGroups', 'ungroupFrameGroup', 'handoffExistingInputsToGroup',
+      'isCenterInGroupRect', 'isGroupNodeType', 'collectDragChildren', 'updateGroupMembership'].map(fn).join('\n')}
+    ${engineSlice(engineSource, 'const GROUP_MEMBERSHIP_PAIRS =', 'function isCenterInGroupRect(')}
+    function drop(...deferredMembership) {
+      const nodeDragMoved = true, snapNodesToGroups = () => false;
+      let saved;
+      const scheduleNodeDragSave = () => { saved = structuredClone(nodes); };
+      ${engineSlice(engineSource, 'if(nodeDragMoved || resizeMoved || nodeState?.duplicateCreated){', ' else if(boardPanMoved)')}
+      return saved;
+    }
+    return { drop, updateGroupMembership, applyNodeFloatTitleCustom, detachNodesFromOtherGroups,
+      ungroupFrameGroup, handoffExistingInputsToGroup, collectDragChildren, get edges(){ return connections; } };
+  `);
+  const frame = () => ({ id: 'grp', type: 'group', x: 0, y: 0, w: 600, h: 400, items: ['stay'],
+    name: '镜头制作', floatTitle: '镜头制作', agentGroup: { kind: 'shot', key: 'shot', label: '镜头制作', managed: true } });
+  const member = (type: string, id = type) => ({ id, type, x: 50, y: 70, w: 120, h: 80,
+    agentAssetKind: 'shot', agentGroupKey: 'shot', agentGroupOptOut: undefined });
+  const group = frame(), stay = member('generator', 'stay');
+  const children = ['image', 'generator', 'video', 'audio', 'output'].map(type => member(type));
+  const edges = children.map(n => ({ id: 'e-' + n.id, from: n.id, to: stay.id }));
+  const api = harness([group, stay, ...children], edges);
+  const ids = children.map(n => n.id);
+  assert.equal(api.handoffExistingInputsToGroup(group, children), false);
+  assert.deepEqual(api.drop(...children)[0].items, ['stay', ...ids]);
+  assert.equal(api.edges, edges);
+  for (const node of children) node.x = 700;
+  const saved = api.drop(...children);
+  assert.deepEqual(saved[0].items, ['stay']);
+  assert.deepEqual(api.collectDragChildren(group).map(c => c.node.id), ['stay']);
+  assert.ok(saved.slice(2).every(n => n.agentGroupOptOut === true && n.agentGroupKey === 'shot'));
+  assert.deepEqual(stay, member('generator', 'stay'));
+  assert.equal(api.edges, edges);
+
+  for (const title of ['自定义组名', '']) {
+    const renamed = frame(), child = member('image');
+    const test = harness([renamed, stay, child], edges);
+    test.applyNodeFloatTitleCustom(renamed, title);
+    assert.equal(renamed.agentGroup.managed, false);
+    assert.equal(renamed.agentGroup.label, '镜头制作');
+    assert.equal(renamed.name || '', title);
+    test.drop(child);
+    assert.deepEqual(renamed.items, ['stay', 'image']);
+    assert.equal(test.edges, edges);
+  }
+  const extra = member('video');
+  group.items.push(extra.id);
+  const removed = harness([group, stay, extra], edges);
+  removed.detachNodesFromOtherGroups([extra]);
+  assert.equal(extra.agentGroupOptOut, true);
+  assert.equal(stay.agentGroupOptOut, undefined);
+  removed.ungroupFrameGroup(group.id);
+  assert.equal(stay.agentGroupOptOut, true);
+  assert.equal(removed.edges, edges);
+  for (const [type, accepted] of [['imageBatch', 'image'], ['promptGroup', 'prompt']]) {
+    const batch = { id: 'batch', type, items: [] };
+    const inputs = [...children, member('prompt')];
+    const test = harness([batch, stay, ...inputs], [{ id: 'direct', from: accepted, to: stay.id }]);
+    test.updateGroupMembership(inputs, true);
+    assert.deepEqual(batch.items, [accepted]);
+    assert.deepEqual(test.edges, [{ id: 'edge', from: batch.id, to: stay.id }]);
+  }
+}
+checkAgentFrameMembership();
+
 function checkAssetGrouping() {
   const labels: Record<AssetKind, string> = {
     character: '角色资产', scene: '场景资产', prop: '道具资产', audio: '声音素材', shot: '镜头制作', delivery: '成片交付',

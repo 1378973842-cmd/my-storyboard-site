@@ -10793,7 +10793,7 @@ function findGroupForChild(child, groupType, point=null){
         return pickSmallest(groups.filter(g => isChildDropTargetForGroup(g, child, point)));
     }
     const cr = nodeRect(child);
-    return groups.find(g => isCenterInGroupRect(cr, nodeRect(g))) || null;
+    return groups.find(g => (child.type === 'image' || g.agentGroup) && isCenterInGroupRect(cr, nodeRect(g))) || null;
 }
 function layoutMetricsForChild(child){
     const el = nodesEl?.querySelector(`.node[data-id="${CSS.escape(child.id)}"]`);
@@ -16217,6 +16217,7 @@ function nodeFloatTitleCustom(node){
 function applyNodeFloatTitleCustom(node, next){
     if(!node) return;
     const v = String(next || '').trim().slice(0, 80);
+    if(node.type === 'group' && node.agentGroup) node.agentGroup = { ...node.agentGroup, managed: false };
     if(!v){
         delete node.floatTitle;
         if(node.type === 'imageBatch' || node.type === 'group'){
@@ -44739,13 +44740,19 @@ function selectionImagesForBatch(){
     }
     return out;
 }
+function markManualFrameExit(group, child){
+    if(group.type === 'group' && group.agentGroup?.managed === true) child.agentGroupOptOut = true;
+}
 function detachNodesFromOtherGroups(childNodes, exceptGroupId=''){
     (childNodes || []).forEach(child => {
         if(!child?.id) return;
         nodes.forEach(g => {
             if(!g || g.id === exceptGroupId) return;
             if(!['group', 'imageBatch', 'promptGroup'].includes(g.type) || !Array.isArray(g.items)) return;
-            if(g.items.includes(child.id)) g.items = g.items.filter(id => id !== child.id);
+            if(g.items.includes(child.id)){
+                markManualFrameExit(g, child);
+                g.items = g.items.filter(id => id !== child.id);
+            }
         });
     });
 }
@@ -45021,8 +45028,10 @@ function ungroupFrameGroup(groupId){
     const group = nodes.find(n => n.id === groupId && n.type === 'group');
     if(!group) return;
     pushUndo();
-    const memberIds = [...(group.items || [])].filter(id => nodes.some(n => n.id === id));
-    connections = connections.filter(c => c.from !== group.id && c.to !== group.id);
+    const members = (group.items || []).map(id => nodes.find(n => n.id === id)).filter(Boolean);
+    members.forEach(child => markManualFrameExit(group, child));
+    const memberIds = members.map(child => child.id);
+    if(!group.agentGroup) connections = connections.filter(c => c.from !== group.id && c.to !== group.id);
     nodes = nodes.filter(n => n.id !== group.id);
     selected.clear();
     memberIds.forEach(id => selected.add(id));
@@ -47975,19 +47984,23 @@ function endDrag(event=null){
         });
     }
     if(nodeDragMoved || resizeMoved || nodeState?.duplicateCreated){
+        // 拖动保存会立即抓取快照，Agent 框组的归属与退出标记必须随坐标一起落盘。
+        const touchesAgentFrame = deferredMembership && nodes.some(g => g.type === 'group' && g.agentGroup
+            && deferredMembership.some(n => g.items?.includes(n.id) || isCenterInGroupRect(nodeRect(n), nodeRect(g))));
+        const settleMembership = () => {
+            if(snapNodesToGroups(deferredMembership, lastMouseBoard)){
+                scheduleLinkGeometryRefresh(new Set(deferredMembership.map(n => n.id)));
+                scheduleMinimapRender();
+            }
+            updateGroupMembership(deferredMembership, true);
+        };
+        if(touchesAgentFrame) settleMembership();
         scheduleNodeDragSave();
         requestAnimationFrame(() => {
             refreshGeometryAfterLayout();
             // 松手后全量一次：重算 bounds（拖动中只挪点不扩图）
             scheduleMinimapRender();
-            if(deferredMembership){
-                const snapped = snapNodesToGroups(deferredMembership, lastMouseBoard);
-                if(snapped){
-                    scheduleLinkGeometryRefresh(new Set(deferredMembership.map(n => n.id)));
-                    scheduleMinimapRender();
-                }
-                updateGroupMembership(deferredMembership);
-            }
+            if(deferredMembership && !touchesAgentFrame) settleMembership();
         });
     } else if(boardPanMoved) scheduleViewportSave();
 }
@@ -48031,7 +48044,8 @@ function nodeRect(n){
     return {x:n.x, y:n.y, w, h, cx:n.x + w/2, cy:n.y + h/2};
 }
 function handoffExistingInputsToGroup(group, children){
-    if(!group || !['group','promptGroup','imageBatch'].includes(group.type)) return false;
+    // 框组没有端口，不能接管成员的输入或输出。
+    if(!group || !['promptGroup','imageBatch'].includes(group.type)) return false;
     const childIds = new Set((children || []).filter(n => {
         if(group.type === 'promptGroup') return n?.type === 'prompt';
         return n?.type === 'image';
@@ -48065,6 +48079,10 @@ function handoffExistingInputsToGroup(group, children){
 }
 const GROUP_MEMBERSHIP_PAIRS = [
     {childType:'image', groupType:'group'},
+    {childType:'generator', groupType:'group'},
+    {childType:'video', groupType:'group'},
+    {childType:'audio', groupType:'group'},
+    {childType:'output', groupType:'group'},
     {childType:'image', groupType:'imageBatch'},
     {childType:'prompt', groupType:'promptGroup'}
 ];
@@ -48148,14 +48166,13 @@ function snapNodesToGroups(movingNodes, point=null){
     });
     return snapped;
 }
-function updateGroupMembership(movedNodes){
+function updateGroupMembership(movedNodes, manualDrag=false){
     const pairs = GROUP_MEMBERSHIP_PAIRS;
     let changed = false;
     const affectedGroupIds = new Set();
     const handoffGroupConnections = (group, child) => {
-        if(!group || !['group','promptGroup','imageBatch'].includes(group?.type)) return;
         if(group.type === 'promptGroup' && child?.type !== 'prompt') return;
-        if((group.type === 'group' || group.type === 'imageBatch') && child?.type !== 'image') return;
+        if(group.type === 'imageBatch' && child?.type !== 'image') return;
         const directTargets = connections
             .filter(c => c.from === child.id)
             .map(c => nodes.find(n => n.id === c.to))
@@ -48180,15 +48197,17 @@ function updateGroupMembership(movedNodes){
         });
     };
     pairs.forEach(({childType, groupType}) => {
-        const groups = nodes.filter(n => n.type === groupType);
         const children = movedNodes.filter(n => n?.type === childType);
-        if(!children.length || !groups.length) return;
+        if(!children.length) return;
+        const groups = nodes.filter(n => n.type === groupType && (groupType !== 'group' || childType === 'image' || n.agentGroup));
+        if(!groups.length) return;
         children.forEach(child => {
             const containing = findGroupForChild(child, groupType, lastMouseBoard);
             groups.forEach(g => {
                 if(g === containing) return;
                 const idx = (g.items || []).indexOf(child.id);
                 if(idx >= 0){
+                    if(manualDrag) markManualFrameExit(g, child);
                     g.items.splice(idx, 1);
                     changed = true;
                     affectedGroupIds.add(g.id);
@@ -48202,8 +48221,9 @@ function updateGroupMembership(movedNodes){
                     changed = true;
                     affectedGroupIds.add(containing.id);
                 }
-                handoffGroupConnections(containing, child);
+                if(groupType !== 'group') handoffGroupConnections(containing, child);
             }
+            if(groupType === 'group' && childType !== 'image') syncNodeGroupMemberClass(child.id);
         });
     });
     if(changed){
