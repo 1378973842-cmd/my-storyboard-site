@@ -88,11 +88,18 @@ function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Th
 export function readConversationProgress(
   db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean,
 ): TaskProgress | undefined {
+  return readProgressSnapshot(db, userId, thread, running)?.progress;
+}
+
+/** 仅动态上下文需要 Direct Do 的节点；与进度共用同一份任务范围和画布快照。 */
+export function readProgressSnapshot(
+  db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean,
+): { progress: TaskProgress; directNodes?: CanvasNodeSnapshot[] } | undefined {
   try {
     const state = readTaskState(thread.id);
     if (state) {
       const progress = projectTaskProgress(state, { running });
-      if (!progress.steps[1].done) return progress;
+      if (!progress.steps[1].done) return { progress };
       // 账本的完成标记不能覆盖已知的失败或仍在排队的节点。仅修正投影，不改账本。
       const media = taskMedia(db, userId, thread, state.createdAt);
       if (media.nodes.some(node => ['generator', 'video'].includes(node.type) && !hasProduct(node))) {
@@ -100,7 +107,7 @@ export function readConversationProgress(
         progress.status = running ? 'running' : 'pending';
       }
       progress.updatedAt = Math.max(progress.updatedAt, media.updatedAt);
-      return progress;
+      return { progress };
     }
     const plan = db.prepare(
       "SELECT rowid AS seq, json_extract(metadata_json,'$.asks[0].id') AS id, " +
@@ -119,7 +126,8 @@ export function readConversationProgress(
     if (answer?.mode !== 'plan' || answer.cardId !== plan.id || answer.selected[0] !== '同意开始') return;
 
     const { nodes, updatedAt } = taskMedia(db, userId, thread, reply.created_at);
-    return projectPlanProgress({ ...plan, title: thread.title, updatedAt }, nodes, running);
+    const progress = projectPlanProgress({ ...plan, title: thread.title, updatedAt }, nodes, running);
+    return { progress, directNodes: nodes };
   } catch {
     // 损坏或暂不可读的账本/画布不应中断聊天，也不能将服务端路径透传给客户端。
     return undefined;

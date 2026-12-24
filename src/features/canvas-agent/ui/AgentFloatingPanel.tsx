@@ -10,6 +10,7 @@ import {
   type MutableRefObject,
   type PointerEvent as ReactPointerEvent,
   type DragEvent as ReactDragEvent,
+  type WheelEvent as ReactWheelEvent,
   type SyntheticEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -1125,6 +1126,7 @@ export function AgentFloatingPanel({
   const pendingCancelMarkerRef = useRef(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const autoFollowRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
   const isComposingRef = useRef(false);
   const shiftEnterRef = useRef(false);
   const [showScrollDown, setShowScrollDown] = useState(false);
@@ -1235,8 +1237,30 @@ export function AgentFloatingPanel({
 
   useEffect(() => {
     if (!autoFollowRef.current) return;
-    bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight, behavior: 'smooth' });
-  }, [messages, proposals, error, impactChoice]);
+    bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight, behavior: streaming ? 'auto' : 'smooth' });
+  }, [messages, proposals, error, impactChoice, streaming]);
+
+  const handleMessageWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
+    const body = bodyRef.current;
+    if (!body || !event.deltaY || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const dock = event.currentTarget !== body;
+    // 底部卡片与消息列表是同级元素。内层可滚动时保留原生滚动，到边界再交给消息列表。
+    if (dock) {
+      if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+      for (let el: Element | null = event.target as Element; el && el !== event.currentTarget; el = el.parentElement) {
+        if (el.scrollHeight <= el.clientHeight || !/auto|scroll/.test(getComputedStyle(el).overflowY)) continue;
+        if (event.deltaY < 0 ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1) return;
+      }
+    }
+    if (event.deltaY < 0 && body.scrollTop > 0) {
+      autoFollowRef.current = false;
+      lastScrollTopRef.current = body.scrollTop;
+    }
+    if (dock) {
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? body.clientHeight : 1;
+      body.scrollTop += event.deltaY * unit;
+    }
+  };
 
   useEffect(
     () => () => {
@@ -4347,7 +4371,7 @@ export function AgentFloatingPanel({
               ) : null}
             </header>
 
-            <div ref={bodyRef} className="canvas-agent-body" onDragStart={(event) => {
+            <div ref={bodyRef} className="canvas-agent-body" onWheel={handleMessageWheel} onDragStart={(event) => {
               const image = (event.target as HTMLElement).closest?.('img');
               if (!image || event.dataTransfer.types.includes('application/x-canvas-agent-image')) return;
               beginAgentImageDrag(event as unknown as ReactDragEvent<HTMLImageElement>, image.getAttribute('src') || '', image.getAttribute('alt') || '');
@@ -4355,10 +4379,12 @@ export function AgentFloatingPanel({
               const el = bodyRef.current;
               if (!el) return;
               const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+              const movingDown = el.scrollTop > lastScrollTopRef.current;
+              lastScrollTopRef.current = el.scrollTop;
               if (distance > 120) {
                 autoFollowRef.current = false;
                 setShowScrollDown(true);
-              } else if (distance <= 40) {
+              } else if (distance <= 40 && (movingDown || distance <= 0)) {
                 autoFollowRef.current = true;
                 setShowScrollDown(false);
               }
@@ -4866,7 +4892,7 @@ export function AgentFloatingPanel({
                 onClick={() => {
                   autoFollowRef.current = true;
                   setShowScrollDown(false);
-                  bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight, behavior: 'smooth' });
+                  bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight, behavior: streaming ? 'auto' : 'smooth' });
                 }}
               >
                 ↓
@@ -4922,7 +4948,7 @@ export function AgentFloatingPanel({
                 </div>
               ) : null}
               {plan ? (
-                <div className="canvas-agent-ask-dock canvas-agent-plan">
+                <div className="canvas-agent-ask-dock canvas-agent-plan" onWheel={handleMessageWheel}>
                   <AskCardView key={plan.id} card={plan} onSubmit={answer => submitAsks(questionId, [answer])} />
                 </div>
               ) : questions.length ? (
@@ -4931,7 +4957,7 @@ export function AgentFloatingPanel({
                 </div>
               ) : null}
               {!plan && approvals.length ? (
-                <div className="canvas-agent-ask-dock canvas-agent-run-approval">
+                <div className="canvas-agent-ask-dock canvas-agent-run-approval" onWheel={handleMessageWheel}>
                   <div className="canvas-agent-ask-dock-head">
                     <span>运行审批待确认 · {nodeCount} 个节点{saveState === 'conflict' ? ' · 请先解决画布冲突' : saveState === 'error' ? ' · 请先保存画布' : ''}</span>
                     <button

@@ -26,7 +26,7 @@ import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertCanvasVideoS
 import { parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
 import { completeTaskStep as completeStep, ensureTask as ensureLedger, nextActionForStep, readRefsArtifactStats, readTaskArtifact, readTaskState, reopenTaskStep as reopenStep, setTaskCursor, setTaskNextAction as saveNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
-import { readConversationProgress } from './taskProgress.js';
+import { readConversationProgress, readProgressSnapshot } from './taskProgress.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
 import { videoCapability } from '../../../lib/videoModelCapabilities.js';
 import { deriveStoryboardFromDraft, storyboardVideoPlan, videoDurationIssue } from '../core/storyboardDerive.js';
@@ -61,6 +61,7 @@ import {
   buildCompactSummaryReminder,
   buildPreviousTurnRecovery,
   buildStaticSystemPrefix,
+  formatPendingProgressContext,
   videoStrategyRules,
 } from './turnContextBuilder.js';
 import { buildCleanAnchorPrompts, formatDirectorOverviewMarkdown } from './legacyStageCompat.js';
@@ -2192,7 +2193,6 @@ export function registerCanvasAgentRoutes(
     const stageRuleForPrompt = isStoryboardRunsStage
       ? '\n\n[stage_rule] 直接基于附图做六维质检；合格则输出 <video_prompt> 并创建 video；不合格只重建问题锚点。'
       : stageRule;
-    const taskStateForPrompt = taskStatePrompt(taskForTurn).slice(0, 5000);
     // 旧入口保留可检索签名：operatingPrompt(turnMessage, playbookText)；实际 Skill 以 active_user_skill 区块注入。
     const escapeSkillXml = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const runtimePlaybooks = [...agentPlaybooks, ...loadCustomAgentPlaybooks(process.cwd())];
@@ -2272,13 +2272,19 @@ export function registerCanvasAgentRoutes(
     const refsStatsNotice = refsStats?.exists
       ? `\n\n[workspace_refs_available] 当前画布已存在共享参考图索引 refs.md（${refsStats.chars} 字符 / ${refsStats.bytes} 字节）。需要核对参考图别名、{{nodeId}}、现行审美或否决雷区时，请先调用 read_task_artifact(kind="refs")。`
       : '';
+    const recoveryJobs = db && conversation
+      ? readRecoveryJobs(db, req.authUser?.id || '', conversation.id, conversation.canvas_id, jobId) : undefined;
     const recovery = buildPreviousTurnRecovery({
       task: conversation ? readTaskState(conversation.id) : null,
       facts: gateFacts,
       nodes: observedById,
       compact: Boolean(compacted.digest),
-      ...(db && conversation ? readRecoveryJobs(db, req.authUser?.id || '', conversation.id, conversation.canvas_id, jobId) : {}),
+      ...recoveryJobs,
     });
+    const snapshot = db && conversation
+      ? readProgressSnapshot(db, req.authUser?.id || '', conversation, false) : undefined;
+    const taskStateForPrompt = taskStatePrompt(taskForTurn).slice(0, 5000)
+      + formatPendingProgressContext(snapshot?.progress, snapshot?.directNodes, recoveryJobs);
     const videoRules = videoStrategyRules(
       turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected),
       askAnswer ? [askAnswer] : askBatch, history,

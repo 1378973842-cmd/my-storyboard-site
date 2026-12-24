@@ -97,6 +97,7 @@ import {
   buildCompactSummaryReminder,
   buildPreviousTurnRecovery,
   buildStaticSystemPrefix,
+  formatPendingProgressContext,
 } from './server/turnContextBuilder';
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, runLiveReactEngine } from './server/liveReactEngine';
@@ -819,9 +820,21 @@ function checkTaskProgress() {
   assert.equal(mergeTaskProgress(pending, { ...project(0), updatedAt: 1 }), pending);
   assert.equal(progressStatus(pending, false), 'pending');
   assert.equal(progressStatus(project(7), true), 'completed');
+  assert.equal(formatPendingProgressContext(undefined), '');
+  assert.equal(formatPendingProgressContext(project(7)), '');
+  assert.doesNotMatch(formatPendingProgressContext(pending), /未运行节点|内部参数|facts/);
   const plan = { id: 'p', context: '1. 角色定妆图\n2. 生成视频', updatedAt: 1, title: '动画' };
   const image = { id: 'g', type: 'generator', url: '/uploads/a.png' };
   const video = { id: 'v', type: 'video', url: '/uploads/a.mp4' };
+  const idle = { id: 'gen_1', type: 'generator', runStatus: 'idle' };
+  const context = formatPendingProgressContext(projectPlanProgress(plan, [idle], false), [
+    idle, image, { ...idle, id: 'old', deprecated: true }, { ...idle, id: 'queued', runStatus: 'queued' },
+    { ...idle, id: 'busy' }, { ...idle, id: 'clip', type: 'video', runStatus: 'not_run' },
+  ], { media: [{ nodeId: 'busy', taskId: 'job', status: 'running' }] });
+  assert.match(context, /\[当前任务进度\] 动画 · 待执行 1\/3\n\[x\] 方案确认 \[ \] 图片生成 \[ \] 视频生成/);
+  assert.match(context, /\n未运行节点：gen_1,clip\n用户仅说「继续」不构成付费运行授权.*重新发起运行审批卡。$/);
+  const many = formatPendingProgressContext(pending, Array.from({ length: 60 }, (_, i) => ({ ...idle, id: 'gen_' + i })));
+  assert.ok(many.length <= 300 && many.endsWith('重新发起运行审批卡。'));
   for (const node of [{ ...video, runStatus: 'failed' }, { ...video, running: true },
     { ...video, runStatus: 'submitted' }, { ...video, url: '', runStatus: 'done' }]) {
     const progress = projectPlanProgress(plan, [image, node], false);
@@ -3735,7 +3748,7 @@ function checkApprovalComposer() {
   assert.match(approvalPanelSource, /canvas-agent-run-approval[\s\S]*aria-expanded=\{!approvalCollapsed\}[\s\S]*submitAsk\(approvalId, answer, selectedIds\)[\s\S]*\{showComposer && \(\s*<div className="canvas-agent-composer"/);
   assert.match(approvalPanelSource, /if \(!pendingRun\) void ackAgentJob\(previousJob, 'finish'/);
   assert.match(approvalPanelSource, /<fieldset disabled=\{approvalBusy\} inert=\{approvalCollapsed\}>/);
-  const header = approvalPanelSource.split('canvas-agent-ask-dock canvas-agent-run-approval">')[1].split('<fieldset')[0];
+  const header = approvalPanelSource.split('canvas-agent-ask-dock canvas-agent-run-approval"')[1].split('<fieldset')[0];
   assert.match(header, /<div className="canvas-agent-ask-dock-head">\s*<span>运行审批待确认[^<]+<\/span>\s*<button[^>]*aria-expanded=\{!approvalCollapsed\}\s+onClick=/);
   assert.equal(header.match(/onClick=/g)?.length, 1);
   assert.match(approvalPanelSource, /const submitAsk =[\s\S]*?approvalBlocked\(\).*return;\s*askedRef.current.add\(key\)/);
@@ -4261,6 +4274,10 @@ assert.doesNotMatch(playbookPanelSource, /chipsInline/);
 // 仅多节点审批预览允许横向滚动，编辑区及其他元素仍不可横向溢出。
 function checkApprovalScroll(css: string) {
   assert.match(css, /\.canvas-agent-run-previews\s*\{[^}]*overflow-x:\s*auto/);
+  assert.match(css, /\.canvas-agent-run-previews\s*\{[^}]*overscroll-behavior-x:\s*contain/);
+  assert.doesNotMatch(css, /\.canvas-agent-(?:run-previews|run-prompt|plan-body)\s*\{[^}]*overscroll-behavior(?:-y)?:\s*contain/);
+  assert.match(playbookPanelSource, /className="canvas-agent-body" onWheel=\{handleMessageWheel\}/);
+  assert.match(playbookPanelSource, /event\.deltaY < 0 && body\.scrollTop > 0\) \{\s*autoFollowRef\.current = false/);
   assert.match(css, /\.canvas-agent-ref-strip\s*\{[^}]*overflow-x:\s*auto/);
   assert.doesNotMatch(css.replace(/\.canvas-agent-(?:run-previews|ref-strip)\s*\{[^}]*\}/g, ''), /overflow-x:\s*auto/);
 }

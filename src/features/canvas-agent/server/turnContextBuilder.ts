@@ -1,8 +1,10 @@
 import type { AskAnswer } from '../core/askCard.js';
 import type { HistoryTurn } from '../core/history.js';
+import { mediaRunState } from '../core/effectLedger.js';
+import type { CanvasNodeSnapshot, TaskProgress } from '../types.js';
 import { operatingPrompt } from '../core/operatingModel.js';
 import type { AgentJob } from './agentJobStore.js';
-import { nextActionForStep, type TaskState } from './taskLedger.js';
+import { nextActionForStep, progressText, type TaskState } from './taskLedger.js';
 
 export const SYSTEM_PROMPT = `You are DreamGrid's AI Creative Assistant for infinite-canvas image generation, editing, design, and video production.
 You understand cinematic shot design, pacing, character and style consistency, T2V, I2V, upscaling and production workflow graphs.
@@ -128,6 +130,31 @@ function recoveryLabel(value: unknown): string {
 
 function recoveryId(value: unknown): string {
   return typeof value === 'string' && /^[\w.:-]{1,160}$/.test(value) ? value : '?';
+}
+
+export function formatPendingProgressContext(
+  progress?: TaskProgress, directNodes: CanvasNodeSnapshot[] = [], recovery?: Pick<RecoveryInput, 'media' | 'watch'>,
+): string {
+  if (!progress || progress.status === 'completed') return '';
+  const { steps, status } = progress;
+  const count = steps.filter(step => step.done).length;
+  const title = progressText(progress.title) || '制作任务';
+  const checklist = steps.map(step => `[${step.done ? 'x' : ' '}] ${step.label}`).join(' ');
+  const block = `\n\n[当前任务进度] ${title} · ${status === 'running' ? '进行中' : '待执行'} ${count}/${steps.length}\n${checklist}`;
+  const rule = '\n用户仅说「继续」不构成付费运行授权，恢复前先核对画布节点真实状态，待运行节点须重新发起运行审批卡。';
+  let ids = '';
+  for (const node of directNodes) {
+    const id = recoveryId(node.id);
+    if (id === '?' || !['generator', 'video'].includes(node.type) || node.deprecated || node.supersededBy
+      || node.disabled || node.locked || node.running || node.pending || mediaRunState(node) !== 'created'
+      || !/^(idle|not_run|created|rejected)?$/i.test(String(node.runStatus || ''))) continue;
+    // 画布持久化时可能不含 running，已有作业记录的节点不能按未运行恢复。
+    if (recovery?.watch?.watching_node_ids.includes(id) || recovery?.media?.some(row => row.nodeId === id)) continue;
+    const next = ids ? `${ids},${id}` : `\n未运行节点：${id}`;
+    if (block.length + next.length + rule.length > 300) break;
+    ids = next;
+  }
+  return block + ids + rule;
 }
 
 function recoveryNodeStatus(node: Record<string, unknown> | undefined, watched: boolean): string {
