@@ -45,6 +45,7 @@ export type LiveToolContext = {
   userId: string;
   canvasId: string;
   conversationId: string;
+  styleSentence?: string;
   requestedPlaybookId: string;
   effectivePlaybookId: string;
   runtimePlaybooks: AgentPlaybook[];
@@ -688,6 +689,34 @@ export function groupedCreationOps(
   return ops;
 }
 
+export class AssetSpecError extends Error {}
+
+/** 仅检查新建媒体的确定性约束。持物、背景等画面语义留给视觉验收。 */
+export function assertCreationSpec(
+  type: string, params: Record<string, unknown>, assetKind: unknown, styleSentence?: string,
+) {
+  const prompt = String(params.prompt || '');
+  const image = type === 'generator' || type === 'image';
+  if (!image && type !== 'video') return;
+  const title = String(params.title || params.name || type);
+  const sheet = /三视图|设定表|合照|合影|多视图|三面图|turnaround|character sheet|group photo/i;
+  if (image && !sheet.test(title) && !sheet.test(prompt)) {
+    let ratio = String(params.ratio || params.aspectRatio || '').trim();
+    if (ratio === 'custom' || ratio === 'source') ratio = String(params.customRatio || '');
+    ratio = ratio.replace(/\s/g, '').replace(/[：/]/, ':');
+    if (assetKind === 'character' && ['16:9', '9:16', 'wide', 'story'].includes(ratio)) {
+      throw new AssetSpecError(`「${title}」独立角色图不能用 ${ratio}，人物用 3:4、动物用 1:1，请改画幅后重试。`);
+    }
+    if (assetKind === 'prop' && ratio !== '1:1' && ratio !== 'square') {
+      throw new AssetSpecError(`「${title}」独立道具图请设置画幅 1:1 后重试。`);
+    }
+  }
+  const compact = (text: string) => text.trim().replace(/\s+/g, ' ');
+  if (styleSentence?.trim() && !compact(prompt).includes(compact(styleSentence))) {
+    throw new AssetSpecError(`「${title}」缺少统一风格句，请逐字嵌入提示词后重试：${styleSentence}`);
+  }
+}
+
 async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const doc = readCanvasDoc(ctx);
   const nodes = doc.nodes.map(node => ({ ...node }));
@@ -701,6 +730,7 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     const params = { ...((raw.initialParams || {}) as Record<string, unknown>) };
     delete params.locked;
     delete params.agentRunBaseline;
+    assertCreationSpec(String(raw.nodeType || 'image'), params, raw.assetKind, ctx.styleSentence);
     const key = String(params.replacesNodeId || '').trim().split(':').pop() || '';
     const replacedId = ctx.turnIdMap[key] || key;
     if (replacedId) {

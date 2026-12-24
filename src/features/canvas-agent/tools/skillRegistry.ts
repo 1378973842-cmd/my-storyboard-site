@@ -286,6 +286,15 @@ export const coreCanvasTools: AIToolDefinition[] = [
                 context: { type: 'string', description: 'Required Markdown summary for plan (1–4000 characters), optional lead-in otherwise.' },
                 spec: {
                   ...objectSchema({
+                    title: { type: 'string', description: '项目短名，最多 24 字，不用成片目标、主要步骤、交付规格、执行计划等小节名。' },
+                    steps: {
+                      type: 'array', description: '按实际需要填写计划确认、参考图、视频各阶段，每类至多一条，不填写完成状态。',
+                      items: objectSchema({
+                        id: { type: 'string', enum: ['scope', 'generator', 'video'] },
+                        label: { type: 'string', description: '1–4 字短标题' },
+                        action: { type: 'string', description: '本项目具体可核验的产物或动作，最多 48 字，如生成女孩、橘猫与便利店空景。' },
+                      }, ['id', 'label', 'action']),
+                    },
                     model: { type: 'string', description: 'Delivery model ID' },
                     duration: { type: 'number', description: 'Total duration in seconds' },
                     ratio: { type: 'string', description: 'Delivery aspect ratio, e.g. 16:9' },

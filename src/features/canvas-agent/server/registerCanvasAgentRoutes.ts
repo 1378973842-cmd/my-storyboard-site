@@ -42,7 +42,7 @@ import { turnStatePrefix } from '../core/turnState.js';
 import type { ActionProposal, CanvasAction, CanvasNodeSnapshot } from '../types.js';
 import { appendCanvasAgentMessage, discardPendingRunProposals, getOwnedCanvasAgentConversation, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, setAutoCanvasAgentConversationTitle, type CanvasAgentConversation } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
-import { assertAgentCanvasWrite, assertLedgerWriteAllowed, executeLiveTool, groupedCreationOps, hasChangedRunConfig, type LiveToolContext } from './liveToolExecutor.js';
+import { AssetSpecError, assertCreationSpec, assertAgentCanvasWrite, assertLedgerWriteAllowed, executeLiveTool, groupedCreationOps, hasChangedRunConfig, type LiveToolContext } from './liveToolExecutor.js';
 import { initCanvasAgentTraceSchema, recordAgentTrace, type AgentTraceInput } from './agentTraceStore.js';
 import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
 import { countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
@@ -446,6 +446,23 @@ export function planVideoApprovals(
     actions: next, blocked: batch.deferred.length,
     wave: { taskId: wave.taskId, deferred: [...waiting.values()], signature: signature || wave.signature },
   };
+}
+
+export function approvalRunTail(ids: readonly string[], nodes: readonly CanvasNodeLike[]): string {
+  if (!ids.length) return '';
+  const types = new Map(nodes.map(node => [node.id, node.type]));
+  const count = ids.length;
+  const suffix = '已准备好，点击下方「批准」开始生成。';
+  if (ids.every(id => ['generator', 'image'].includes(String(types.get(id))))) {
+    return (count === 1 ? '参考图' : `${count} 张参考图`) + suffix;
+  }
+  if (ids.every(id => types.get(id) === 'video')) return (count === 1 ? '视频' : `${count} 条视频`) + suffix;
+  return `${count} 个节点已准备好，点击下方「批准」开始运行。`;
+}
+
+export function rejectedRunReply(visible: string, modelText: string): string {
+  return visible.trim() || modelText.trim()
+    || '已取消运行这批节点（节点已保留在画布上）。您可以直接告诉我需要调整哪个节点的提示词、设定或参数，我为您更新节点配置后再重新提请运行。';
 }
 
 export function filterPersistedRuns(actions: CanvasAction[], nodes: readonly CanvasNodeLike[]): CanvasAction[] {
@@ -2820,6 +2837,7 @@ export function registerCanvasAgentRoutes(
         }))
         : [];
       const liveToolContext: LiveToolContext = {
+        styleSentence: spec?.styleSentence,
         userId: req.authUser?.id || '',
         canvasId: conversation?.canvas_id || '',
         conversationId: conversation?.id || '',
@@ -4706,6 +4724,7 @@ export function registerCanvasAgentRoutes(
             if (action.type !== 'create_node') continue;
             const params = (action.initialParams || {}) as Record<string, unknown>;
             const type = String(action.nodeType || 'image');
+            assertCreationSpec(type, params, hints.get(String(action.tempId || ''))?.assetKind, spec?.styleSentence);
             const prefix = type === 'video' ? 'vid' : type === 'generator' ? 'gen' : type === 'prompt' ? 'prompt' : 'img';
             const realId = `${prefix}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
             const node: Record<string, unknown> = {
@@ -4858,7 +4877,7 @@ export function registerCanvasAgentRoutes(
               ? { ...action, nodeId: idMap[action.nodeId] || action.nodeId }
               : action);
         } catch (error) {
-          if ((error as { code?: string })?.code === 'AGENT_NODE_LOCKED' || (error as { status?: number })?.status === 409) throw error;
+          if (error instanceof AssetSpecError || (error as { code?: string })?.code === 'AGENT_NODE_LOCKED' || (error as { status?: number })?.status === 409) throw error;
           console.warn('[canvas-agent] direct canvas write failed:', error instanceof Error ? error.message : String(error));
         }
       }
@@ -5056,8 +5075,8 @@ export function registerCanvasAgentRoutes(
         streamText(res, persistedText);
         publishAsks();
       } else if (rejectedRunCard && !actions.length && !asks.length) {
-        persistedText = '已取消运行这批节点（节点已保留在画布上）。您可以直接告诉我需要调整哪个节点的提示词、设定或参数，我为您更新节点配置后再重新提请运行。';
-        streamText(res, persistedText);
+        // 已流出的正文优先。非流式回复或空正文兜底由轮末统一推送。
+        persistedText = rejectedRunReply(execution.state.content, safeFirstText);
       } else if (toolArgNotice && !calls.length) {
         persistedText = '本轮工具参数校验未通过，已停止自动重试。请调整描述后重试。';
         streamText(res, persistedText);
@@ -5135,11 +5154,11 @@ export function registerCanvasAgentRoutes(
         const priorTurnNarrative = execution.state.content.trim() || (lastNonEmptyContent.trim().startsWith('{') ? '' : lastNonEmptyContent.trim());
         const skipRedundantApprovalFollowup = isTriggerApprovalOnly && priorTurnNarrative.length >= 40;
         if (skipRedundantApprovalFollowup) {
-          const approvalTail = `已提交运行审批卡${proposal.summary ? `（${proposal.summary}）` : ''}，请在下方审批卡点击「批准」后开始生成。`;
+          const approvalTail = approvalRunTail(runApprovalIds, approvalNodes);
           const baseText = bodyLead.trim()
             ? (priorTurnNarrative.includes(bodyLead.trim()) ? priorTurnNarrative : `${priorTurnNarrative}\n\n${bodyLead.trim()}`)
             : priorTurnNarrative;
-          explanation = baseText.includes('审批卡') && baseText.includes('批准')
+          explanation = !approvalTail || (baseText.includes('审批卡') && baseText.includes('批准'))
             ? baseText
             : `${baseText}\n\n${approvalTail}`;
         } else if (calls.length && bodyLead.trim().length < 80) {
@@ -5592,7 +5611,7 @@ export function registerCanvasAgentRoutes(
           proposalActions: persistedProposal?.actions.length || 0,
         });
       }
-      sendEvent(res, { type: 'done', ...(completed.traceBlocks?.length ? { content: persistedText } : {}) });
+      sendEvent(res, { type: 'done', ...(completed.traceBlocks?.length || rejectedRunCard ? { content: persistedText } : {}) });
       res.end();
       if (!isSelfCheckRuntime && !controller.signal.aborted && db && conversation) {
         let thisTurnUserEntry: PreCompactHistoryTurn | null = null;

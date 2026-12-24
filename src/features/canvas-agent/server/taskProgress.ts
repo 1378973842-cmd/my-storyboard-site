@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import type { CanvasNodeSnapshot, TaskProgress, TaskProgressStep } from '../types.js';
 import { mediaOutputUrls, mediaRunState } from '../core/effectLedger.js';
-import { normalizePlanSpec, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
+import { normalizePlanSpec, planDisplayTitle, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
 import { VIDEO_MODELS } from '../../../lib/videoModelCapabilities.js';
 import type { TaskSpec, TaskSpecInput } from './conversationStore.js';
 import { readCanvasSnapshot } from '../../../services/infiniteCanvasStore.js';
@@ -62,7 +62,7 @@ export function activeTaskSpec(
   return { ...spec, ...current, refNodeIds };
 }
 
-type Plan = { id: string; context: string; title: string; updatedAt: number };
+type Plan = { id: string; context: string; title: string; updatedAt: number; spec?: AskCard['spec'] };
 type MediaKind = 'generator' | 'video';
 
 function hasProduct(node: CanvasNodeSnapshot) {
@@ -74,7 +74,9 @@ function hasProduct(node: CanvasNodeSnapshot) {
 /** Markdown 只提供展示文案，列表勾选标记和任务提交记录都不能证明产物完成。 */
 export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], running: boolean): TaskProgress {
   const lines = plan.context.split(/\r?\n/);
-  const heading = lines.find(line => /^#{1,4}\s+/.test(line.trim()));
+  const spec = normalizePlanSpec(plan.spec);
+  const heading = lines.filter(line => /^#{1,4}\s+/.test(line.trim()))
+    .map(line => planDisplayTitle(progressText(line))).find(Boolean);
   const actions = lines.flatMap(line => {
     const match = line.match(/^\s*(?:[-*+]|\d+[.)、．])\s*(?:\[[ xX]\]\s*)?(.+)$/);
     const action = match && progressText(match[1]);
@@ -96,12 +98,12 @@ export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], run
       if (kind === 'generator' && hasImageStep && /(?:用|基于|借助|挂载)参考图/.test(part)) return [];
       return [part];
     });
-    if (!descriptions.length) continue;
+    if (!descriptions.length && !spec.steps?.some(step => step.id === kind)) continue;
     media.add(kind);
     const label = kind === 'video' ? '视频生成' : '图片生成';
     const action = descriptions.length === 1 ? descriptions[0] : '完成计划中的全部' + label;
     const batch = active.filter(n => n.type === kind);
-    steps.push({ id: kind, label, action, done: batch.length >= descriptions.length && batch.every(hasProduct) });
+    steps.push({ id: kind, label, action, done: batch.length >= Math.max(1, descriptions.length) && batch.every(hasProduct) });
   }
   if (steps.length === 1) {
     steps.push({ id: 'output', label: '制作', action: '生成计划所需素材', done: active.length > 0 && active.every(hasProduct) });
@@ -109,15 +111,22 @@ export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], run
     const others = active.filter(node => !media.has(node.type as MediaKind));
     steps.push({ id: 'other', label: '配套素材', action: '完成其余关联素材', done: others.every(hasProduct) });
   }
+  // 计划卡只能命名阶段，不能指定顺序、勾选状态或替代真实产物。
+  for (const step of steps) {
+    const copy = spec.steps?.find(item => item.id === step.id);
+    if (!copy) continue;
+    step.label = progressText(copy.label) || step.label;
+    step.action = progressText(copy.action) || step.action;
+  }
   return {
-    taskId: plan.id, title: progressText(heading || '') || progressText(plan.title) || '执行计划',
+    taskId: plan.id, title: progressText(spec.title || '') || heading || progressText(plan.title) || '执行计划',
     updatedAt: plan.updatedAt, steps,
     status: steps.every(step => step.done) ? 'completed' : running ? 'running' : 'pending',
   };
 }
 
 type Thread = { id: string; canvas_id: string; title: string };
-type StoredPlan = { seq: number; id: string; context: string };
+type StoredPlan = { seq: number; id: string; context: string; specJson: string | null };
 
 /** 仅查询当前任务范围内的落板和审批记录，不读全会话工具参数或历史正文。 */
 function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Thread, since: number) {
@@ -175,7 +184,9 @@ export function readProgressSnapshot(
     }
     const plan = db.prepare(
       "SELECT rowid AS seq, json_extract(metadata_json,'$.asks[0].id') AS id, " +
-      "json_extract(metadata_json,'$.asks[0].context') AS context FROM canvas_agent_messages " +
+      "json_extract(metadata_json,'$.asks[0].context') AS context, " +
+      "CASE WHEN json_type(metadata_json,'$.asks[0].spec')='object' THEN json_extract(metadata_json,'$.asks[0].spec') END AS specJson " +
+      "FROM canvas_agent_messages " +
       "WHERE user_id=? AND conversation_id=? AND role='assistant' AND json_extract(metadata_json,'$.asks[0].mode')='plan' " +
       "ORDER BY rowid DESC LIMIT 1",
     ).get(userId, thread.id) as StoredPlan | undefined;
@@ -190,7 +201,10 @@ export function readProgressSnapshot(
     if (answer?.mode !== 'plan' || answer.cardId !== plan.id || answer.selected[0] !== '同意开始') return;
 
     const { nodes, updatedAt } = taskMedia(db, userId, thread, reply.created_at);
-    const progress = projectPlanProgress({ ...plan, title: thread.title, updatedAt }, nodes, running);
+    const progress = projectPlanProgress({
+      id: plan.id, context: plan.context, title: thread.title, updatedAt,
+      spec: plan.specJson ? JSON.parse(plan.specJson) : undefined,
+    }, nodes, running);
     return { progress, directNodes: nodes };
   } catch {
     // 损坏或暂不可读的账本/画布不应中断聊天，也不能将服务端路径透传给客户端。

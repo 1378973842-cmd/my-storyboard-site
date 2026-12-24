@@ -10,6 +10,8 @@ export type AskOption =
   | { type: 'input'; placeholder?: string };
 
 export type PlanSpec = {
+  title?: string;
+  steps?: Array<{ id: 'scope' | 'generator' | 'video'; label: string; action: string }>;
   model?: string;
   duration?: number;
   ratio?: string;
@@ -82,13 +84,38 @@ function optionList(value: unknown): AskOption[] {
   return options;
 }
 
-/** 卡片只提供创作规格。任务身份、版本、节点归属和授权均由服务端确定。 */
+function displayText(value: unknown, limit: number): string {
+  if (typeof value !== 'string' || /[\u0000-\u001f\u007f\u2028\u2029<>{}\x60]/.test(value)) return '';
+  return [...value.replace(/[*#~]/g, '').replace(/\s+/g, ' ').trim()].slice(0, limit).join('').trim();
+}
+
+export function planDisplayTitle(value: unknown): string {
+  const title = displayText(value, 24).replace(/[：:]\s*$/, '').trim();
+  return /^(成片目标|主要步骤|交付规格|执行计划|制作计划|方案概述|项目概述|制作步骤|交付标准)$/.test(title) ? '' : title;
+}
+
+/** 卡片只提供创作规格与展示文案。任务身份、进度、节点归属和授权均由服务端确定。 */
 export function normalizePlanSpec(input: unknown): PlanSpec {
   const raw = record(input);
   const spec: PlanSpec = {};
   const singleLine = (value: unknown, limit: number): value is string =>
     typeof value === 'string' && !!value.trim() && !/[\u0000-\u001f\u007f\u2028\u2029]/.test(value)
     && [...value].length <= limit;
+  const title = planDisplayTitle(raw.title);
+  if (title) spec.title = title;
+  if (Array.isArray(raw.steps)) {
+    const steps: NonNullable<PlanSpec['steps']> = [];
+    for (const item of raw.steps) {
+      const row = record(item);
+      const id = row.id;
+      if (id !== 'scope' && id !== 'generator' && id !== 'video') continue;
+      const label = displayText(row.label, 4);
+      const action = displayText(row.action, 48);
+      if (label && action && !steps.some(step => step.id === id)) steps.push({ id, label, action });
+      if (steps.length === 3) break;
+    }
+    if (steps.length) spec.steps = steps;
+  }
   if (singleLine(raw.model, 48)) spec.model = raw.model.trim();
   if (typeof raw.duration === 'number' && Number.isFinite(raw.duration) && raw.duration > 0) spec.duration = raw.duration;
   if (singleLine(raw.ratio, 16) && /^(?:\d{1,3}[:：]\d{1,3}|adaptive|auto)$/i.test(raw.ratio)) spec.ratio = raw.ratio.replace('：', ':');

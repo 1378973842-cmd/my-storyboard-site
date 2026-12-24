@@ -82,7 +82,7 @@ import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
 import { buildCompositeFilterGraph, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
-import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, executeLiveTool, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
+import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, reasoningTokenCount, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
@@ -104,7 +104,7 @@ import {
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
-import { allShotsReady, assertLocalComposite, planVideoApprovals, canRepairReference, deliveredReferenceIds, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
+import { allShotsReady, approvalRunTail, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, deliveredReferenceIds, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -549,6 +549,15 @@ async function checkPlanApproval() {
   assert.deepEqual(normalizeAskCards({ ...plan, node_keys: ['n1'] }), []);
   assert.ok(schema.properties?.cards.items?.properties?.spec?.properties?.styleSentence);
   assert.equal(card.spec, undefined);
+  const fields = schema.properties?.cards.items?.properties?.spec?.properties;
+  assert.ok(fields?.title && fields.steps);
+  assert.deepEqual(fields.steps.items?.properties?.id.enum, ['scope', 'generator', 'video']);
+  const [named] = normalizeAskCards({ ...plan, spec: { title: '猫'.repeat(30), steps: [
+    { id: 'generator', label: '独立参考图', action: '绘制橘猫', done: true },
+    { id: 'generator', label: '重复', action: '重复' }, { id: 'run', label: '运行', action: '越权' },
+    { id: 'video', label: '短片', action: '多行\n内容' }, { id: 'scope', label: '', action: '无标题' },
+  ] } });
+  assert.deepEqual(named.spec, { title: '猫'.repeat(24), steps: [{ id: 'generator', label: '独立参考', action: '绘制橘猫' }] });
   const [withSpec] = normalizeAskCards({ ...plan, spec: {
     model: 'happywan-standard', duration: 45, ratio: '16:9', resolution: '720p',
     styleSentence: '  逐字  保留。', vetoes: ['不要雨', '不要雨', '', 42], taskId: 'forged', revision: 999,
@@ -791,6 +800,51 @@ const untouched = markReplacedNodeDeprecated([
 ], 'old-created', 'new-anchor');
 assert.equal(untouched, null);
 const liveRouteSource = readFileSync('src/features/canvas-agent/server/registerCanvasAgentRoutes.ts', 'utf8');
+function checkAssetCreationAndApproval() {
+  const style = '手绘水彩，  暖灰底。';
+  const prompt = '不拿任何东西，无背景。手绘水彩， 暖灰底。';
+  for (const ratio of ['16:9', '9：16']) {
+    assert.throws(() => assertCreationSpec('generator', { aspectRatio: ratio, prompt }, 'character', style), /人物用 3:4、动物用 1:1/);
+    assert.throws(() => assertCreationSpec('generator', { ratio, prompt }, 'prop', style), /道具图.*1:1/);
+  }
+  for (const [kind, ratio] of [['character', '3:4'], ['character', '1:1'], ['prop', '1:1'], ['scene', '16:9']]) {
+    assertCreationSpec('generator', { ratio, prompt }, kind, style);
+  }
+  for (const title of ['三视图', '设定表', '合照']) {
+    assertCreationSpec('generator', { ratio: '16:9', title, prompt }, 'character', style);
+  }
+  for (const type of ['generator', 'image', 'video']) {
+    assert.throws(() => assertCreationSpec(type, { prompt: '水彩画，暖灰底。' }, 'scene', style), /逐字.*手绘水彩，  暖灰底。/);
+    assertCreationSpec(type, { prompt }, 'scene', style);
+  }
+  assertCreationSpec('prompt', {}, undefined, style);
+  assert.match(liveRouteSource, /assertCreationSpec\(type, params, hints\.get.*spec\?\.styleSentence/);
+  const reply = '好，先不生成。三个节点都保留了。';
+  for (const [visible, model] of [[reply, '另一份文案'], ['', reply], ['', '']]) {
+    const deltas: string[] = [];
+    const res = { locals: {}, write: (chunk: string) => deltas.push(JSON.parse(chunk.slice(6)).text) } as unknown as Parameters<typeof startTurnTrace>[0];
+    const trace = startTurnTrace(res);
+    if (visible) sendEvent(res, { type: 'delta', text: visible, round: 1 });
+    const saved = rejectedRunReply(trace.state.content, model);
+    streamText(res, saved);
+    assert.equal(deltas.join(''), saved);
+    if (visible || model) assert.equal(saved, reply);
+    else assert.match(saved, /^已取消运行这批节点/);
+  }
+  assert.match(liveRouteSource, /rejectedRunCard && !actions.length && !asks.length\) \{[^}]*rejectedRunReply\(execution.state.content, safeFirstText\);\s*\}/);
+  const nodes = ['generator', 'image', 'video', 'video', 'audio'].map((type, i) => ({ id: String(i), type }));
+  for (const [ids, text] of [
+    [['0'], '参考图已准备好，点击下方「批准」开始生成。'],
+    [['0', '1'], '2 张参考图已准备好，点击下方「批准」开始生成。'],
+    [['2'], '视频已准备好，点击下方「批准」开始生成。'],
+    [['2', '3'], '2 条视频已准备好，点击下方「批准」开始生成。'],
+    [['0', '2'], '2 个节点已准备好，点击下方「批准」开始运行。'],
+    [['4'], '1 个节点已准备好，点击下方「批准」开始运行。'],
+  ] as const) assert.equal(approvalRunTail(ids, nodes), text);
+  assert.match(liveRouteSource, /const approvalTail = approvalRunTail\(runApprovalIds, approvalNodes\)/);
+  console.log('[U4.6] asset checks, rejection and approval copy: ok');
+}
+checkAssetCreationAndApproval();
 assert.match(liveRouteSource, /const turnIdMap: Record<string, string> = \{\};/);
 assert.match(liveRouteSource, /turnIdMap\[action\.nodeId\] \|\| action\.nodeId/);
 assert.match(liveRouteSource, /liveEngineHandled = true/);
@@ -842,6 +896,28 @@ function checkTaskProgress() {
   const plan = { id: 'p', context: '1. 角色定妆图\n2. 生成视频', updatedAt: 1, title: '动画' };
   const image = { id: 'g', type: 'generator', url: '/uploads/a.png' };
   const video = { id: 'v', type: 'video', url: '/uploads/a.mp4' };
+  for (const title of ['成片目标', '主要步骤', '交付规格', '执行计划', '制作计划', '方案概述']) {
+    const legacy = { ...plan, context: '### **' + title + '：**\n' + plan.context };
+    assert.equal(projectPlanProgress(legacy, [], false).title, plan.title);
+    assert.equal(projectPlanProgress({ ...legacy, spec: { title } }, [], false).title, plan.title);
+  }
+  const story = { ...plan, context: '### 成片目标\n### 橘猫回家\n1. 绘制主角\n2. 制作短片' };
+  assert.equal(projectPlanProgress(story, [], false).title, '橘猫回家');
+  const [structured] = normalizeAskCards({ mode: 'plan', context: story.context, spec: {
+    title: '雨夜橘猫', steps: [
+      { id: 'video', label: '成片', action: '制作 45 秒短片', done: true },
+      { id: 'generator', label: '定妆', action: '绘制橘猫', done: true },
+      { id: 'scope', label: '确认', action: '确定雨夜故事' },
+    ],
+  } });
+  const rich = { ...story, spec: structured.spec };
+  const projected = projectPlanProgress(rich, [image, { ...video, runStatus: 'failed' }], false);
+  assert.equal(projected.title, '雨夜橘猫');
+  assert.deepEqual(projected.steps.map(s => [s.label, s.action, s.done]), [
+    ['确认', '确定雨夜故事', true], ['定妆', '绘制橘猫', true], ['成片', '制作 45 秒短片', false],
+  ]);
+  assert.equal(projectPlanProgress(rich, [], false).status, 'pending');
+  assert.equal(projectPlanProgress(rich, [image, video], false).status, 'completed');
   const idle = { id: 'gen_1', type: 'generator', runStatus: 'idle' };
   const context = formatPendingProgressContext(projectPlanProgress(plan, [idle], false), [
     idle, image, { ...idle, id: 'old', deprecated: true }, { ...idle, id: 'queued', runStatus: 'queued' },
@@ -4581,6 +4657,10 @@ function checkAgentVideoCapabilities() {
   assert.match(rules, /情绪\/类型词.*≥30s.*1 轮 ask_user.*故事方向与画风.*自由输入.*具体画面或短片\/单图直接推进/);
   assert.match(rules, /HappyWan 用 Standard.*默认 720p.*横屏 16:9.*Prime\/1080p\/4K\/HDR 仅在用户明确要求时启用/);
   assert.match(rules, /HappyWan.*输入参考视频按秒计费/);
+  assert.match(rules, /16:9 仅指成片与场景画幅.*不适用于人物、动物或道具/);
+  assert.match(rules, /跨 2 个及以上镜头或有状态变化.*关键道具（如雨伞）.*独立建参考图.*1 镜.*不出图/);
+  assert.match(rules, /人物 3:4，空手.*自然站姿.*动物与独立道具 1:1.*空镜无人物无动物.*只取质感配色不取内容/);
+  assert.match(rules, /视频计划与提示词默认不加背景音乐.*原生环境音.*除非用户明确要求配乐/);
   assert.match(rules, /7\. HappyWan 已挂角色.*\{\{真实节点ID\}\}.*重复外观描写.*未挂参考图时保留必要外观描述/);
   const bindingRule = rules.split('\n').find(line => line.startsWith('8. ')) || '';
   assert.match(bindingRule, /多图绑定.*每张图一行.*取什么、不取什么.*统一主体名.*不互换.*超过 10s 的单段视频.*绝对站位.*有来源的光线.*道具状态链/);
@@ -10414,6 +10494,17 @@ try {
       assert.equal(readTaskState(thread.id), null);
       appendCanvasAgentMessage(guardDb, owner, thread.id, 'assistant', '', { createdMediaIds: [glassNodeId] });
       assert.deepEqual((await history())?.steps.map(step => step.done), [true, true, false]);
+      appendCanvasAgentMessage(guardDb, owner, thread.id, 'assistant', '', {
+        asks: normalizeAskCards({ id: 'named', mode: 'plan', context: '### 成片目标\n1. 参考图\n2. 视频',
+          spec: { title: '雨夜相遇', steps: [{ id: 'generator', label: '锚点', action: '绘制便利店空景' }] } }),
+      });
+      assert.equal(await history(), undefined);
+      appendCanvasAgentMessage(guardDb, owner, thread.id, 'user', '', {
+        askAnswer: { cardId: 'named', mode: 'plan', selected: ['同意开始'] },
+      });
+      const restored = await history();
+      assert.equal(restored?.title, '雨夜相遇');
+      assert.equal(restored?.steps[1].action, '绘制便利店空景');
       const ledger = ensureTask(thread.id, { title: '制作账本' });
       assert.equal((await history())?.taskId, ledger.id);
       const receipt = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
@@ -10470,6 +10561,19 @@ try {
       const run = (name: string, args: Record<string, unknown>) => executeLiveTool({
         id: name, function: { name, arguments: JSON.stringify(args) },
       }, ctx);
+      ctx.styleSentence = '手绘水彩。';
+      const valid = { tempId: 'girl', nodeType: 'generator', assetKind: 'character',
+        initialParams: { ratio: '3:4', prompt: ctx.styleSentence } };
+      for (const [initialParams, expected] of [
+        [{ ratio: '16:9', prompt: ctx.styleSentence }, /人物用 3:4/],
+        [{ ratio: '1:1', prompt: '不同风格' }, /逐字.*手绘水彩。/],
+      ] as const) {
+        await assert.rejects(run('create_canvas_nodes', { nodes: [valid, { ...valid, tempId: 'cat', initialParams }] }), expected);
+        assert.equal(getCanvas(light.id, true, { userId }).nodes.length, 0);
+        assert.deepEqual(ctx.liveCreatedNodeIds, []);
+        assert.deepEqual(ctx.turnIdMap, {});
+      }
+      ctx.styleSentence = undefined;
       await run('create_canvas_nodes', { nodes: ['女孩', '猫', '便利店'].map((title, i) => ({
         tempId: 'ref' + i, nodeType: 'generator', assetKind: i === 2 ? 'scene' : 'character',
         initialParams: { title, prompt: title + '参考图' },
@@ -10567,6 +10671,7 @@ try {
       const block = formatTaskSpecContext(active);
       assert.match(block, /\[当前任务规格\].*实时画布节点参数.*当前规格.*历史摘要/);
       assert.match(block, /happywan-prime｜30s｜9:16｜720p｜参考图 1 张/);
+      assert.match(block, /所有新建参考图与视频节点.*逐字包含.*不得改写或省略/);
       assert.match(block, /统一风格：线描冷调。\n否决：禁霓虹、不加字幕/);
       assert.doesNotMatch(block, /水彩|未确认风格|不得注入|image-model|1080p/);
       assert.deepEqual(read(), revised, '画布覆盖仅作用于只读投影');
