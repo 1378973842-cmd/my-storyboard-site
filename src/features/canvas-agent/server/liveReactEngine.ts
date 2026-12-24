@@ -42,6 +42,38 @@ function failureCategory(message: string): string {
     .replace(/\s+/g, ' ').trim();
 }
 
+export type RoundFeedback = { hasImages: boolean; failed: boolean };
+
+/** 只按本次请求的新证据选档，避免历史附图或已修复的工具错误让后续轮一直高耗。 */
+export function resolveTurnReasoningEffort(input: {
+  useTools: boolean;
+  includeThinking?: boolean;
+  message?: string;
+  planning?: boolean;
+  confirmed?: boolean;
+  reviewTurn?: boolean;
+  hasImages?: boolean;
+  failed?: boolean;
+}) {
+  const text = input.message?.trim() || '';
+  if (!input.useTools || input.includeThinking === false) return { phase: 'closing', effort: 'low' } as const;
+  if (input.failed || /失败|报错|归因|排查|跨镜.*(?:修|改|漂移)|穿帮|接不上|不连贯/.test(text)) {
+    return { phase: 'repair', effort: 'high' } as const;
+  }
+  if (input.reviewTurn || input.hasImages) return { phase: 'visual_qa', effort: 'high' } as const;
+  if (input.confirmed || /^(?:继续|接着做|确认|好的?|同意开始|下一步)[。！!]*$/.test(text)) {
+    return { phase: 'execute', effort: 'low' } as const;
+  }
+  if (!input.planning && /^(?:请问)?(?:什么是|怎么理解|解释一下).{0,40}[?？]?$/.test(text)) {
+    return { phase: 'qa', effort: 'low' } as const;
+  }
+  if (input.planning || text.length >= 160
+    || /规划|计划|方案|策划|需求分析|分析需求|分镜|剧本|短剧|多段|拆段|跨镜|多场景|(?:做|制|生成|创作|设计|拍).*(?:视频|短片|成片|动画|广告|秒|\d+s\b)/i.test(text)) {
+    return { phase: 'plan', effort: 'high' } as const;
+  }
+  return { phase: 'qa', effort: 'low' } as const;
+}
+
 export type LiveReactDeps = {
   first: Record<string, unknown>;
   messages: Array<Record<string, unknown>>;
@@ -50,6 +82,7 @@ export type LiveReactDeps = {
     useTools: boolean,
     signal: AbortSignal,
     includeThinking?: boolean,
+    feedback?: RoundFeedback,
   ) => Promise<Record<string, unknown>>;
   parseToolCalls: (result: Record<string, unknown>) => LiveToolCall[];
   visibleText: (result: Record<string, unknown>) => string;
@@ -252,11 +285,11 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   const failures = new Map<string, { category: string; count: number }>();
   let budgetReason = '本轮工具调用已达上限。';
   let warned = false;
-  const requestNext = async () => {
+  const requestNext = async (feedback?: RoundFeedback) => {
     const warn = !warned && (deps.contextRemaining?.() ?? 1) <= 0.25;
     if (warn) warned = true;
     try {
-      first = await deps.callTurnModel(warn ? [...deps.messages, CONTEXT_NOTICE] : deps.messages, true, deps.signal);
+      first = await deps.callTurnModel(warn ? [...deps.messages, CONTEXT_NOTICE] : deps.messages, true, deps.signal, true, feedback);
       deps.captureThinking(first);
       return true;
     } catch (error) {
@@ -429,6 +462,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       }
     };
     let tripped = false;
+    let failed = false;
     const recordOutcome = (call: LiveToolCall, outcome: LiveToolOutcome) => {
       outcomeByCall.set(call, outcome);
       if (outcome.images) images.push(...outcome.images);
@@ -438,6 +472,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         failures.delete(name);
         if (CANVAS_MUTATION_TOOL_NAMES.has(name)) mutatedOrApprovedThisTurn = true;
       } else {
+        failed = true;
         const category = failureCategory(failure);
         const prev = failures.get(name);
         const count = prev?.category === category ? prev.count + 1 : 1;
@@ -499,7 +534,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       break;
     }
     if (images.length) await deps.afterToolRound?.(deps.messages, images);
-    if (!await requestNext()) break;
+    if (!await requestNext({ hasImages: images.length > 0, failed })) break;
   }
 
   deps.stripTransientVision?.();

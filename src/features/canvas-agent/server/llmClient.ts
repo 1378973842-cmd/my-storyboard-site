@@ -327,6 +327,9 @@ type ResponsesOptions = {
   disableTools?: boolean;
   preflight?: TurnPreflight;
   reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  // 仅 Moonshot 使用阶段建议，不把它当作显式配置传给其他通道或回退模型。
+  turnEffort?: 'low' | 'high';
+  onRequestBudget?: (model: string, effort: string | null) => void;
   maxOutputTokens?: number;
 };
 
@@ -514,6 +517,8 @@ export async function callModelViaResponses(
   const body = options.preflight
     ? await options.preflight.prepare(model, messages, options.maxOutputTokens ?? modelContextProfile(model).maxOutputTokens, build)
     : build();
+  const effort = (body.reasoning as { effort?: string } | undefined)?.effort;
+  options.onRequestBudget?.(model, effort ?? null);
   const label = isSub2ApiTextModel(model) ? 'Sub2API' : 'GPT-6.1';
   const streamEnabled = Boolean(body.stream);
   let lastError: unknown = null;
@@ -673,12 +678,23 @@ export function applyChatCompletionsToolReasoning(
   return body;
 }
 
+function moonshotEffort(raw: unknown) {
+  const value = String(raw || '').trim().toLowerCase();
+  return value === 'low' || value === 'high' || value === 'max' ? value : undefined;
+}
+
 export function resolveMoonshotReasoningEffort(
-  raw = process.env.MOONSHOT_REASONING_EFFORT,
+  raw?: string, fallback: 'low' | 'high' = 'high',
 ): 'low' | 'high' | 'max' {
-  const normalized = String(raw || '').trim().toLowerCase();
-  if (normalized === 'low' || normalized === 'high' || normalized === 'max') return normalized;
-  return 'high';
+  return moonshotEffort(raw) ?? moonshotEffort(process.env.MOONSHOT_REASONING_EFFORT)
+    ?? (fallback === 'low' ? 'low' : 'high');
+}
+
+export function reasoningTokenCount(usage: Record<string, unknown>): number | null {
+  const completion = usage.completion_tokens_details as { reasoning_tokens?: unknown } | undefined;
+  const output = usage.output_tokens_details as { reasoning_tokens?: unknown } | undefined;
+  const count = completion?.reasoning_tokens ?? output?.reasoning_tokens ?? usage.reasoning_tokens;
+  return typeof count === 'number' && Number.isFinite(count) && count >= 0 ? count : null;
 }
 
 function configuredFallbackModel(): string {
@@ -752,7 +768,9 @@ export async function callModel(
     max_tokens: output,
     stream: true,
     ...(isMoonshot ? {
-      reasoning_effort: resolveMoonshotReasoningEffort(responsesOptions.reasoningEffort),
+      reasoning_effort: resolveMoonshotReasoningEffort(
+        responsesOptions.reasoningEffort, includeThinking && tools ? responsesOptions.turnEffort : 'low',
+      ),
       stream_options: { include_usage: true },
     } : {}),
     ...(!includeThinking && isAnthropic ? { anthropicThinking: false } : {}),
@@ -776,6 +794,7 @@ export async function callModel(
   const body = responsesOptions.preflight
     ? await responsesOptions.preflight.prepare(model, messages, output, build, wire)
     : build();
+  responsesOptions.onRequestBudget?.(model, typeof body.reasoning_effort === 'string' ? body.reasoning_effort : null);
   let response: Awaited<ReturnType<typeof postTextLlm>>;
   let raw = '';
   let data: Record<string, unknown> = {};
@@ -964,8 +983,7 @@ export async function callModel(
     console.log('[canvas-agent] usage', model, {
       prompt: usage.prompt_tokens,
       completion: usage.completion_tokens,
-      reasoning_tokens: (usage as { completion_tokens_details?: { reasoning_tokens?: number } })
-        .completion_tokens_details?.reasoning_tokens ?? null,
+      reasoning_tokens: reasoningTokenCount(usage),
       total: usage.total_tokens,
       cache_creation_input_tokens: cache.cache_creation_input_tokens ?? cache.prompt_tokens_details?.cache_creation_input_tokens ?? cache.prompt_tokens_details?.cache_write_tokens ?? 0,
       cache_read_input_tokens: cache.cache_read_input_tokens ?? cache.prompt_tokens_details?.cached_tokens ?? cache.cached_tokens ?? 0,

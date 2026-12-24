@@ -8,7 +8,7 @@ import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 
 import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
 import { availableInputBudget, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './visionPreflight.js';
-import { checkPlanBatch, isLiveStopTool, liveToolFailure, runLiveReactEngine } from './liveReactEngine.js';
+import { checkPlanBatch, isLiveStopTool, liveToolFailure, resolveTurnReasoningEffort, runLiveReactEngine, type RoundFeedback } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
 import { compositeVideos, extractVideoFrame, postProductionTools } from '../../../services/ffmpegMediaTools.js';
 import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
@@ -53,7 +53,7 @@ import { citationsInUserMessage } from '../core/referencePrompt.js';
 import { COMBAT_ANCHOR_NOTICE, COMBAT_OPPONENT_NOTICE, COMBAT_REVIEW_NOTICE, COMBAT_SCENE_NOTICE, combatStageDecision } from '../core/combatStage.js';
 import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, currentMediaReady, partitionVideoWave, shouldBlockDuplicateRun } from '../core/runProposal.js';
 import { createStreamTextFilter } from '../core/streamFilter.js';
-import { callModel, ModelConnectTimeoutError, parseToolCalls, safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
+import { callModel, ModelConnectTimeoutError, parseToolCalls, reasoningTokenCount, safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
 import { registerCanvasAgentAuxRoutes } from './agentAuxRoutes.js';
 import {
   buildCanvasChangelogPrompt,
@@ -1915,6 +1915,7 @@ export function registerCanvasAgentRoutes(
       signal: AbortSignal,
       ask = false,
       includeThinking = true,
+      feedback?: RoundFeedback,
     ) => {
       const live = conversation ? readTaskState(conversation.id) : null;
       const stage = live?.current || taskForTurn?.current || '';
@@ -1967,6 +1968,22 @@ export function registerCanvasAgentRoutes(
           console.warn('[canvas-agent] billing record failed:', error instanceof Error ? error.message : String(error));
         }
       };
+      // 首轮失败后重发同一条用户消息，仍沿用该消息的决策预算。工具回填只看新证据。
+      const opening = turnMessages.at(-1) === initial;
+      const revising = planAnswer?.selected[0] === '修改意见';
+      const closing = terminalToolSeen || (useTools && remaining === 0);
+      const budget = resolveTurnReasoningEffort({
+        useTools: useTools && !closing, includeThinking,
+        message: opening && !automatic ? turnMessage : '',
+        planning: opening && (revising || explicitProductionSkill),
+        confirmed: !opening || automatic || Boolean(continueJobId || (!revising && (askAnswer || askBatch.length))),
+        reviewTurn: opening && reviewTurn,
+        hasImages: feedback?.hasImages || (opening && visionInputs.length > 0
+          && (currentTurnCitedIds.length > 0 || (Array.isArray(body.visionImages) && body.visionImages.length > 0) || /验收|看图|检查|质检|对比/.test(turnMessage))),
+        failed: feedback?.failed || (opening && failedIds.size > 0),
+      });
+      let requestModel = modelArg;
+      let reasoningEffort: string | null = null;
       const recordLlmTrace = (
         startedAt: number,
         round: number,
@@ -1985,11 +2002,14 @@ export function registerCanvasAgentRoutes(
         }
         appendTrace({
           kind: 'llm',
-          name: modelArg,
+          name: requestModel,
           round,
           ok: !error,
           durationMs: Date.now() - startedAt,
-          argsJson: JSON.stringify({ messageCount: turnMessages.length, tools: useToolsFlag }),
+          argsJson: JSON.stringify({
+            messageCount: turnMessages.length, tools: useToolsFlag, phase: budget.phase,
+            reasoningEffort, reasoningTokens: reasoningTokenCount(usage),
+          }),
           resultSummary,
           error: error instanceof Error ? error.message : error ? String(error) : '',
           inputTokens: Number(usage.prompt_tokens ?? usage.input_tokens ?? 0),
@@ -2040,7 +2060,13 @@ export function registerCanvasAgentRoutes(
               state: 'running',
             },
           });
-        }, { preflight })
+        }, {
+          preflight, turnEffort: budget.effort,
+          onRequestBudget(actualModel, effort) {
+            requestModel = actualModel;
+            reasoningEffort = effort;
+          },
+        })
           .then((result) => {
             // 非流式返回的工具轮也走同一可见文本过滤器。
             if (!receivedTextDelta && parseToolCalls(result).length) {
@@ -2061,7 +2087,7 @@ export function registerCanvasAgentRoutes(
           })
           .finally(() => { streamFilter.flush(); });
       };
-      if (terminalToolSeen || (useTools && remaining === 0)) {
+      if (closing) {
         console.log('[canvas-agent] react budget', { used: usedToolCalls, max: MAX_TURN_TOOL_CALLS, tools: 0, mode: terminalToolSeen ? 'terminal-tool' : 'final-text' });
         return invokeModel(false, false);
       }
@@ -2967,7 +2993,8 @@ export function registerCanvasAgentRoutes(
           first,
           messages,
           contextRemaining: () => contextRemaining,
-          callTurnModel: (nextMessages, useTools, signal, includeThinking) => callTurnModel(model, nextMessages, useTools, signal, false, includeThinking),
+          callTurnModel: (nextMessages, useTools, signal, includeThinking, feedback) =>
+            callTurnModel(model, nextMessages, useTools, signal, false, includeThinking, feedback),
           parseToolCalls,
           visibleText: (result) => extractTextLlmMessageContent(model, result),
           captureThinking,

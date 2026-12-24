@@ -83,7 +83,7 @@ import { groundedSearch } from './core/groundedSearch';
 import { buildCompositeFilterGraph, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
 import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, executeLiveTool, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
-import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
+import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, reasoningTokenCount, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
 import { CONTEXT_NOTICE, ModelConnectTimeoutError, parseToolCalls } from './server/llmClient';
@@ -102,7 +102,7 @@ import {
   formatTaskSpecContext, referenceReviewRules,
 } from './server/turnContextBuilder';
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
-import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, runLiveReactEngine } from './server/liveReactEngine';
+import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
 import { allShotsReady, assertLocalComposite, planVideoApprovals, canRepairReference, deliveredReferenceIds, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
@@ -8075,7 +8075,9 @@ async function checkVisionPreflight(root: string) {
       if (temporary) messages.splice(messages.indexOf(temporary), 1);
       temporary = undefined;
     },
-    async callTurnModel(history) {
+    async callTurnModel(history, useTools, _signal, includeThinking, feedback) {
+      const budget = resolveTurnReasoningEffort({ useTools, includeThinking, confirmed: true, ...feedback });
+      assert.equal(budget.effort, [0, 3].includes(rounds.length) ? 'high' : 'low');
       await plan.prepare(model, history, 16384, () => ({ messages: history }));
       rounds.push(await sizes(history));
       plan.recordInput(5000);
@@ -8088,8 +8090,10 @@ async function checkVisionPreflight(root: string) {
   const modes: boolean[] = [];
   const closed = await runLiveReactEngine({
     first: next(1), messages: [], parseToolCalls, signal: new AbortController().signal,
-    async executeTool() { return { content: '{"ok":true}' }; },
-    async callTurnModel(history, useTools) {
+    async executeTool() { return { content: '{"ok":false,"error":"failed"}' }; },
+    async callTurnModel(history, useTools, _signal, includeThinking, feedback) {
+      const budget = resolveTurnReasoningEffort({ useTools, includeThinking, confirmed: true, ...feedback });
+      assert.equal(budget.phase, useTools ? 'repair' : 'closing');
       modes.push(useTools);
       if (useTools) throw new PreflightLimit('超出预算');
       assert.equal(history.filter(m => m.role === 'tool').length, 1);
@@ -14242,6 +14246,31 @@ function runBatchP24Regression(): void {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
+// U4.5：收口优先于视觉/归因，工具失败和附图只提升紧接的一次推理。
+function checkTurnReasoning() {
+  const budget = (input: Partial<Parameters<typeof resolveTurnReasoningEffort>[0]>) =>
+    resolveTurnReasoningEffort({ useTools: true, ...input });
+  assert.deepEqual(budget({ message: '策划一个 45 秒短片，先出三张参考图' }), { phase: 'plan', effort: 'high' });
+  assert.equal(budget({ planning: true }).effort, 'high');
+  assert.deepEqual(budget({ reviewTurn: true, confirmed: true }), { phase: 'visual_qa', effort: 'high' });
+  assert.equal(budget({ hasImages: true, confirmed: true }).effort, 'high');
+  assert.deepEqual(budget({ failed: true, confirmed: true }), { phase: 'repair', effort: 'high' });
+  assert.equal(budget({ message: '排查橘猫跨镜漂移并修复' }).effort, 'high');
+  assert.deepEqual(budget({ message: '你好' }), { phase: 'qa', effort: 'low' });
+  assert.equal(budget({ message: '什么是分镜？' }).effort, 'low');
+  for (const message of ['同意开始', '继续', '读规范，记录分镜步骤']) {
+    assert.deepEqual(budget({ message, confirmed: true }), { phase: 'execute', effort: 'low' });
+  }
+  assert.deepEqual(budget({ includeThinking: false, reviewTurn: true }), { phase: 'closing', effort: 'low' });
+  assert.equal(budget({ useTools: false, failed: true }).effort, 'low');
+  assert.equal(reasoningTokenCount({ completion_tokens_details: { reasoning_tokens: 321 } }), 321);
+  assert.equal(reasoningTokenCount({ output_tokens_details: { reasoning_tokens: 0 } }), 0);
+  assert.equal(reasoningTokenCount({ completion_tokens: 999 }), null);
+  assert.equal(SYSTEM_PROMPT.length, 9181);
+  assert.equal(CHANNEL_RULES.length, 4467);
+}
+checkTurnReasoning();
+
 async function runSub2ApiRegression(): Promise<void> {
   const env = process.env;
   const fetchBefore = globalThis.fetch;
@@ -14257,6 +14286,9 @@ async function runSub2ApiRegression(): Promise<void> {
       assert.ok(new Headers(init?.headers).get('Authorization') === 'Bearer fixture');
       const body = JSON.parse(String(init?.body));
       calls.push({ url: String(url), body });
+      if (String(url).endsWith('/messages')) {
+        return Response.json({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' });
+      }
       if (String(url).endsWith('/chat/completions')) {
         return Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] });
       }
@@ -14369,6 +14401,43 @@ async function runSub2ApiRegression(): Promise<void> {
     assert.equal(calls.at(-1)?.body.reasoning_effort, 'low');
     delete process.env.MOONSHOT_REASONING_EFFORT;
     console.log('[Batch 2] Kimi 对话默认 high、环境 low、显式 high、压缩 low 通过');
+    // 在 fetch 边界核对实际载荷；阶段建议和观测回调不得进入供应商参数。
+    const sendBudget = async (target: string, tools: boolean, thinking: boolean, turnEffort?: 'low' | 'high',
+      reasoningEffort?: 'low' | 'medium' | 'high' | 'max') => {
+      let observed: string | null | undefined;
+      await callModel(target, messages, tools, signal, false, allCanvasAITools, '', undefined, thinking,
+        undefined, undefined, undefined, { turnEffort, reasoningEffort, onRequestBudget: (_, effort) => { observed = effort; } });
+      const body = calls.at(-1)!.body;
+      assert.ok(!('turnEffort' in body) && !('reasoningEffort' in body));
+      assert.equal(observed, body.reasoning_effort ?? (body.reasoning as { effort?: string })?.effort ?? null);
+      return body;
+    };
+    assert.equal((await sendBudget(defaultModel, true, false)).reasoning_effort, 'low');
+    assert.equal((await sendBudget(defaultModel, false, true, 'high')).reasoning_effort, 'low');
+    assert.equal((await sendBudget(defaultModel, true, true, 'low')).reasoning_effort, 'low');
+    assert.equal((await sendBudget(defaultModel, false, false, 'low', 'high')).reasoning_effort, 'high');
+    process.env.MOONSHOT_REASONING_EFFORT = 'max';
+    assert.equal((await sendBudget(defaultModel, false, false)).reasoning_effort, 'max');
+    assert.equal((await sendBudget(defaultModel, true, true, 'high', 'low')).reasoning_effort, 'low');
+    for (const invalid of ['none', 'medium', 'xhigh']) {
+      process.env.MOONSHOT_REASONING_EFFORT = invalid;
+      assert.equal((await sendBudget(defaultModel, false, false, 'high', 'medium')).reasoning_effort, 'low');
+    }
+    delete process.env.MOONSHOT_REASONING_EFFORT;
+    // 旧下拉项会自动迁移到 Kimi，使用未迁移的显式 Claude 配置覆盖原生 Messages 请求。
+    const claudeModel = 'apimart:claude-sonnet-4-6';
+    assert.deepEqual((await sendBudget(claudeModel, true, true, 'low')).thinking, { type: 'enabled', budget_tokens: 4096 });
+    const claude = await sendBudget(claudeModel, false, false, 'low');
+    assert.equal(calls.at(-1)?.url, 'https://apimart.invalid/v1/messages');
+    assert.ok(!('reasoning_effort' in claude) && !('reasoning' in claude) && !('thinking' in claude));
+    const gpt = await sendBudget('apimart:gpt-6.1', true, true, 'low');
+    assert.ok(!('reasoning_effort' in gpt) && !('reasoning' in gpt));
+    process.env.SUB2API_REASONING_EFFORT = 'max';
+    assert.deepEqual((await sendBudget(model, false, false, 'low')).reasoning, { effort: 'max' });
+    process.env.RUNNINGHUB_LLM_API_BASE = 'https://runninghub.invalid';
+    process.env.RUNNINGHUB_LLM_API_KEY = 'fixture';
+    assert.equal((await sendBudget('runninghub:google/gemini-3.5-flash', true, true, 'high')).reasoning_effort, 'low');
+    console.log('[U4.5] Kimi 分阶段预算与覆盖优先级、跨通道载荷隔离和实际档位观测通过');
     await callModel(defaultModel, messages, true, signal);
     await callModel(defaultModel, messages, false, signal);
     assert.equal(calls.at(-1)?.body.max_tokens, 4096);
