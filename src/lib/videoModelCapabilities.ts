@@ -17,7 +17,8 @@ export interface VideoCapability {
   minClipSeconds?: number;
   maxTotalSeconds?: number; // independent video and audio budgets
   modes?: readonly string[];
-  audio: boolean;
+  audio: boolean; // 是否允许用户切换生成声音，不能用来判断成品有没有音轨。
+  audioMayBePresent?: boolean; // 无开关但供应商可能返回有声视频。
   returnLastFrame: boolean;
   frameRoles?: boolean;
   hdr?: boolean;
@@ -44,7 +45,8 @@ const wan = {
 
 export const VIDEO_MODELS: VideoCapability[] = [
   { ...legacy, id: 'hailuo-h3', family: 'hailuo', label: '海螺 H3',
-    aliases: ['minimax-hailuo-h3', 'hailuo-h3-multimodal'], min: 5, audio: false,
+    // RunningHub multimodal-to-video 的 audioUrls 是参考输入，无静音开关；实测可返回有声 AAC。
+    aliases: ['minimax-hailuo-h3', 'hailuo-h3-multimodal'], min: 5, audio: false, audioMayBePresent: true,
     resolutions: ['768P', '2K'], defaultResolution: '768P' },
   { ...legacy, id: 'seedance-2.0', family: 'spark', mentionSyntax: 'seedance', label: 'Seedance 2.0',
     aliases: ['seedance-2', 'seedance2.0', 'sparkvideo-2.0', 'spark-video-2.0'], min: 4,

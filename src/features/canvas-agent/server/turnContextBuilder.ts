@@ -1,4 +1,5 @@
 import type { AskAnswer } from '../core/askCard.js';
+import { videoCapability } from '../../../lib/videoModelCapabilities.js';
 import type { HistoryTurn } from '../core/history.js';
 import { mediaRunState } from '../core/effectLedger.js';
 import type { CanvasNodeSnapshot, TaskProgress } from '../types.js';
@@ -114,17 +115,22 @@ export function videoStrategyRules(message: string, videoTask: boolean, answers:
 16. 交付成片用 [节点标题](canvas://<画布ID>/<节点ID>)，只引用真实成片，禁止输出原始 /uploads/ 路径。抽检后自然说明“画面已抽检”；有音轨时提醒用户播一遍听听声音效果，无音轨或声音关时不要求听审。音轨未知不猜测，不用“导演耳审”等称谓。`;
 }
 
-export function mediaTurnContext(canvasId: string, videos: readonly CanvasNodeSnapshot[], newRequest: boolean) {
+export function mediaTurnContext(canvasId: string, videos: readonly CanvasNodeSnapshot[], newRequest: boolean, reviewedId?: string) {
   const opening = newRequest
     ? '收到新的创作或媒体交付请求时，首轮工具调用前先输出 1 句自然正文，确认收到、点明核心交付物并说明开始准备。'
     : '续跑、答卡或自动核验不重复开场。';
   const refs = videos.map(node => ({
     id: node.id, href: `canvas://${canvasId}/${node.id}`,
-    ...(node.generateAudio === false ? { generateAudio: false } : {}),
+    ...(videoCapability(node.model)?.audioMayBePresent ? { audioMayBePresent: true }
+      : node.generateAudio === false ? { generateAudio: false } : {}),
   }));
   return '\n\n[对话节奏] ' + opening + '中间工具轮保持静默直到交付，需要用户确认或报告失败时除外。'
     + (canvasId ? '\n当前 canvasId=' + JSON.stringify(canvasId) : '')
-    + (canvasId && refs.length ? '\n本轮已有视频产物（按真实 ID 取链接）：' + JSON.stringify(refs) : '');
+    + (canvasId && refs.length ? '\n本轮已有视频产物（按真实 ID 取链接）：' + JSON.stringify(refs) : '')
+    + (refs.some(r => 'audioMayBePresent' in r)
+      ? '\n标记 audioMayBePresent 的视频没有静音开关，generateAudio=false 不代表静音。交付时提醒可能有声，请播放确认，勿声称已听过。' : '')
+    + (reviewedId && refs.some(r => r.id === reviewedId)
+      ? `\n本会话已用 view_video 抽检节点 ${reviewedId} 的当前版本。用户若仅确认保留此版并直接交付，不要重复调用 view_video，直接输出交付正文与 canvas:// 节点链接。` : '');
 }
 
 export function buildStaticSystemPrefix(input: {

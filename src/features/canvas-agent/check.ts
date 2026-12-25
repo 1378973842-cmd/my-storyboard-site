@@ -106,7 +106,7 @@ import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, form
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
 import { allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, deliveredReferenceIds, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
-import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
+import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { latestActiveConversationError, mergeTaskProgress, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
@@ -4802,6 +4802,13 @@ function checkAgentVideoCapabilities() {
   assert.match(delivery, /不重复开场/);
   assert.ok(delivery.includes('canvas://board/vid_1') && delivery.includes('"generateAudio":false'));
   assert.doesNotMatch(delivery, /private.mp4/);
+  const h3 = { type: 'video', id: 'vid_h3', model: 'hailuo-h3', generateAudio: false };
+  assert.equal(videoCapability(h3.model)?.audio, false);
+  const keep = mediaTurnContext('board', [h3], false, h3.id);
+  assert.match(keep, /可能有声.*播放确认/);
+  assert.doesNotMatch(keep, /"generateAudio":false/);
+  assert.match(keep, /当前版本.*不要重复调用 view_video.*canvas:\/\//);
+  assert.doesNotMatch(mediaTurnContext('board', [h3], false, 'other'), /不要重复调用 view_video/);
   assert.match(rules, /4\. 单条长视频仅在.*固定角色.*≥3 个空间.*画布无参考图.*询问卡.*不擅自建图.*扣除已有可用参考图.*不立项不强拆.*HappyWan 45s 支持单段就不拆/);
   assert.match(rules, /纯文生直出（0 张，最省，有漂移风险）.*基础一致性（1 张角色图）.*主体与空间折中（推荐，最多 3 张.*2 张主体 \+ 1 张核心场景.*1 张主体 \+ 2 张关键空间/);
   assert.match(rules, /情绪\/类型词.*≥30s.*1 轮 ask_user.*故事方向与画风.*自由输入.*具体画面或短片\/单图直接推进/);
@@ -6461,6 +6468,12 @@ function checkApprovalSubset() {
     else if (['conflict', 'error', 'replace'].includes(scenario)) assert.deepEqual(ui.released, []);
     else assert.deepEqual(ui.released, [[]], scenario);
   }
+  const seed = { id: 'v', type: 'video', model: 'seedance-2.0', duration: 15, resolution: '720p', aspectRatio: '16:9' };
+  bridge.reset([seed]);
+  bridge.edit('v', 'model', 'hailuo-h3');
+  bridge.mount(seed);
+  assert.equal(seed.model, 'hailuo-h3');
+  assert.equal(seed.duration, 15);
   console.log('[U5.1] 卡内切模型、保存前后一次批准、外部漂移/刷新/冲突拦截与提示词置顶通过');
   // 用真实的 dock 绑定、编辑桥、全卡指纹及结算函数回放，缺省值不能变成隐式改参。
   for (const when of ['before', 'closed', 'after']) {
@@ -10798,12 +10811,23 @@ try {
         assert.equal(response.status, 200);
         return (await response.json() as { taskProgress?: import('./types').TaskProgress }).taskProgress;
       };
-      const chat = async (body: Record<string, unknown>, fixture = '') => {
+      const chat = async (body: Record<string, unknown>, fixture = '', question?: Record<string, unknown>) => {
         const original = globalThis.Response;
         try {
           if (fixture) globalThis.Response = class extends original {
             constructor(data?: BodyInit | null, init?: ResponseInit) {
-              super(typeof data === 'string' ? data.replace('"Fixture provider response."', JSON.stringify(fixture)) : data, init);
+              if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
+                const response = JSON.parse(data);
+                const choice = response.choices[0];
+                choice.message.content = fixture;
+                if (question) {
+                  choice.finish_reason = 'tool_calls';
+                  choice.message.tool_calls = [{ id: 'ask-keep', type: 'function',
+                    function: { name: 'ask_user', arguments: JSON.stringify({ cards: [question] }) } }];
+                }
+                data = JSON.stringify(response);
+              }
+              super(data, init);
             }
           };
           const response = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
@@ -10868,17 +10892,61 @@ try {
       assert.equal((await chat(wake, handoff))('done').status, 'pending');
       assert.equal((await chat({ message: '点评构图' }, final))('done').status, 'pending');
       assert.equal((await chat({ message: '不要交付' }, final))('done').status, 'pending');
-      const delivered = await chat(wake, final);
+      let delivered;
+      if (video) {
+        const target = `canvas://${canvas.id}/${id}`;
+        const link = `[查看成片《晚霞书店与三花猫》](${target})`;
+        const reply = '已保留当前 5 秒版本。画面已抽检，暖光氛围统一。\n\n' + link;
+        const snapshot = () => readProgressSnapshot(guardDb, userId, thread, false)!.singleMedia!;
+        const before = snapshot();
+        const frames = [{ name: 'view_video', id: 'inspect', state: 'done' as const, label: '抽检',
+          media: [{ kind: 'video_frame' as const, nodeId: id, url: '/frame.jpg' }] }];
+        for (const text of ['暂不按成片交付', '暂不交付', '尚未生成', '未生成', '需要重做', '生成失败', '已取消']) {
+          assert.ok(!('deliveredMediaIds' in singleMediaReceipt(before, before, target, text + link, frames, false)), text);
+        }
+        for (const invalid of [target, link.replace(id, 'wrong'), link.replace(canvas.id, 'wrong'),
+          '[  ](' + target + ')', '`' + link + '`', '!' + link]) {
+          assert.ok(!('deliveredMediaIds' in singleMediaReceipt(before, before, target, invalid, frames, false)));
+        }
+        assert.deepEqual(singleMediaReceipt(before, { ...before, output: 'rerun' }, target, reply, frames, false), {});
+        assert.deepEqual(singleMediaReceipt(before, { ...before, config: 'edited' }, target, reply, frames, false), {});
+        assert.deepEqual(singleMediaReceipt(before, before, target, reply, [{ ...frames[0], state: 'failed' }], false), {});
+        const inspected = singleMediaReceipt(before, before, target, reply, frames, true);
+        assert.ok(!('deliveredMediaIds' in inspected));
+        appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', inspected);
+        assert.equal(snapshot().reviewed, true);
+        const choice = '保留当前 5 秒版本，直接交付';
+        const ask = { id: 'ask-0', mode: 'single', question: '这段实际只有 5 秒，接下来怎么处理？',
+          options: [{ type: 'text', label: '重做为 15 秒' }, { type: 'text', label: choice }] };
+        const held = await chat(wake, '画面已抽检。但实际产物只有 5 秒，暂不按成片交付。' + link, ask);
+        assert.deepEqual(held('done').steps.map((step: { done: boolean }) => step.done), [true, true, false]);
+        assert.deepEqual(held('done'), await history());
+        const pending = listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)!.metadata;
+        assert.equal(pending.asks?.[0]?.mode, 'single');
+        assert.equal(pending.deliveredMediaIds, undefined);
+        assert.equal(snapshot().reviewed, true);
+        save({ lastCompletedTaskId: 'different' });
+        assert.equal(snapshot().reviewed, false);
+        assert.equal(snapshot().versionChanged, true);
+        save({ lastCompletedTaskId: 'first' });
+        delivered = await chat({ askAnswers: [{ cardId: ask.id, mode: ask.mode, selected: [choice] }] }, reply);
+      } else {
+        delivered = await chat(wake, final);
+      }
       assert.equal(delivered('meta').steps.at(-1).done, false);
       assert.equal(delivered('done').status, 'completed');
       assert.deepEqual(delivered('done'), await history());
       assert.deepEqual(listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)?.metadata.deliveredMediaIds, [id]);
+      const deliveredNode = readProgressSnapshot(guardDb, userId, thread, false)!.singleMedia!;
+      assert.deepEqual(listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)?.metadata.mediaVersion,
+        { id, output: deliveredNode.output, config: deliveredNode.config, ...(video ? { reviewed: true } : {}) });
       save({ prompt: '手动改词' });
       assert.deepEqual(read()!.steps.slice(-2).map(s => s.done), [false, false]);
       offer();
       assert.equal(read()!.taskId, initial.taskId);
       assert.deepEqual(read()!.steps.slice(-2).map(s => s.done), [false, false]);
       save({ lastCompletedTaskId: 'second', lastCompletedTaskAt: Date.now() });
+      assert.equal(readProgressSnapshot(guardDb, userId, thread, false)!.singleMedia!.reviewed, false);
       assert.deepEqual(read()!.steps.slice(-2).map(s => s.done), [true, false]);
       save({ agentStale: true });
       assert.equal(read()!.steps.at(-2)?.done, false);
@@ -10886,6 +10954,7 @@ try {
     }
     await checkSingleMediaProgress('video');
     await checkSingleMediaProgress('generator');
+    console.log('[U5.4] 版本化抽检、询问后保留 5 秒版、任意标题胶囊及历史 2/3 → 3/3 通过');
     console.log('[U5.3] 无计划视频、单图、重审与版本化交付，实时进度和历史恢复一致');
 
     // U4.1：旧的制片技能标记、计划确认和锚点事实本身都不是立项授权。

@@ -176,12 +176,17 @@ export function readConversationProgress(
   return readProgressSnapshot(db, userId, thread, running)?.progress;
 }
 
+export type SingleMedia = {
+  node: CanvasNodeSnapshot; seq: number; since: number; output: string; config: string;
+  ready: boolean; manual: boolean; reviewed: boolean; versionChanged: boolean;
+};
+
 type ProgressSnapshot = {
   progress: TaskProgress;
   directNodes?: CanvasNodeSnapshot[];
   productionNodes?: CanvasNodeSnapshot[];
   // 单图不是计划中的参考图，不混入联合验收或七步账本。
-  singleMedia?: { node: CanvasNodeSnapshot; seq: number; since: number; output: string; config: string; ready: boolean; manual: boolean };
+  singleMedia?: SingleMedia;
 };
 
 function stamp(value: unknown) {
@@ -231,10 +236,11 @@ function singleMediaProgress(
   // 已看到产物和已交付是两件事。核验后手改参数仍挂旧图时，两步都不能勾选。
   const seen = db.prepare(`
     SELECT rowid AS seq, created_at, json_extract(metadata_json,'$.mediaVersion.output') AS output,
-      json_extract(metadata_json,'$.mediaVersion.config') AS config, json_extract(metadata_json,'$.deliveredMediaIds[0]') AS delivered
+      json_extract(metadata_json,'$.mediaVersion.config') AS config, json_extract(metadata_json,'$.deliveredMediaIds[0]') AS delivered,
+      json_extract(metadata_json,'$.mediaVersion.reviewed') AS reviewed
     FROM canvas_agent_messages WHERE user_id=? AND conversation_id=? AND role='assistant'
       AND json_extract(metadata_json,'$.mediaVersion.id')=? ORDER BY rowid DESC LIMIT 1
-  `).get(userId, thread.id, id) as { seq: number; created_at: number; output: string; config: string; delivered?: string } | undefined;
+  `).get(userId, thread.id, id) as { seq: number; created_at: number; output: string; config: string; delivered?: string; reviewed?: number } | undefined;
   const output = stamp([node.lastCompletedTaskId, node.lastCompletedTaskAt, mediaOutputUrls({ ...node, history: undefined })]);
   const config = stamp(runScopeDigest([node], [id]));
   const sameOutput = seen?.output === output;
@@ -244,7 +250,11 @@ function singleMediaProgress(
     && /^(done|completed|success|generated)$/i.test(String(node.runStatus || ''))
     && (!node.lastCompletedTaskAt || Number(node.lastCompletedTaskAt) >= batch.created_at)
     && !(sameOutput && (seen.seq < batch.seq || seen.config !== config));
-  const delivered = ready && sameOutput && seen.seq > batch.seq && seen.delivered === id;
+  const current = ready && sameOutput && seen.seq > batch.seq && seen.config === config;
+  const delivered = current && seen.delivered === id;
+  const reviewed = current && seen.reviewed === 1;
+  // 询问发出后用户可能已在画布重跑。不能用旧答复确认另一版成品。
+  const versionChanged = !!seen && seen.seq > batch.seq && !current;
   const title = [node.floatTitle, node.title, node.name, thread.title].map(v => progressText(String(v || '')))
     .find(v => v && v !== id && !/^(视频|图片|生图|生成|修图)(节点)?$|^未命名/.test(v)) || (video ? '单段视频' : '图片制作');
   const steps: TaskProgressStep[] = [];
@@ -256,7 +266,7 @@ function singleMediaProgress(
       taskId: 'direct:' + id, title, steps, status: delivered ? 'completed' : running && !rejected ? 'running' : 'pending',
       updatedAt: Math.max(canvas.updated_at, batch.created_at, reply?.created_at || 0, seen?.created_at || 0),
     },
-    singleMedia: { node, seq: batch.seq, since: batch.created_at, output, config, ready, manual },
+    singleMedia: { node, seq: batch.seq, since: batch.created_at, output, config, ready, manual, reviewed, versionChanged },
   };
 }
 
