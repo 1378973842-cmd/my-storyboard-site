@@ -1,6 +1,22 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { Paperclip, X } from 'lucide-react';
 import { ASK_DEFAULT, defaultAskAnswer, type AskAnswer, type AskCard } from '../core/askCard';
+
+function ImagePreview({ file, onRemove }: { file: File; onRemove: () => void }) {
+  const image = useRef<HTMLImageElement>(null);
+  useEffect(() => {
+    const url = URL.createObjectURL(file);
+    if (image.current) image.current.src = url;
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+
+  return (
+    <div className="canvas-agent-ask-thumb">
+      <img ref={image} alt={file.name} draggable={false} />
+      <button type="button" aria-label={`移除 ${file.name}`} onClick={onRemove}><X size={12} /></button>
+    </div>
+  );
+}
 
 export function AskPager({
   cards,
@@ -21,6 +37,7 @@ export function AskPager({
   const picker = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<Record<number, File[]>>({});
   const [uploading, setUploading] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [error, setError] = useState('');
   const images = files[index] || [];
   if (!cards.length) return null;
@@ -101,10 +118,45 @@ export function AskPager({
     remember({ ...current, selected: picked, input: draft });
   };
   const advance = () => remember({ ...current, selected: picked, input: draft }, true);
+  const handleDrag = (event: DragEvent<HTMLElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (uploading) return;
+    if (event.type === 'drop') {
+      setDragging(false);
+      const dropped = [...event.dataTransfer.files];
+      if (dropped.length) addImages(dropped);
+    } else if (event.type === 'dragleave') {
+      // 子元素之间移动时保留高亮，离开整张卡再清除。
+      const next = event.relatedTarget;
+      if (!(next instanceof Node && event.currentTarget.closest('.is-pager')?.contains(next))) setDragging(false);
+    } else {
+      event.dataTransfer.dropEffect = 'copy';
+      setDragging(true);
+    }
+  };
+  const dropHandlers = onUpload ? {
+    onDragEnter: handleDrag, onDragOver: handleDrag, onDragLeave: handleDrag, onDrop: handleDrag,
+  } : {};
+  const attach = onUpload && (
+    <button type="button" className="canvas-agent-ask-attach" aria-label="上传图片"
+      title="选择图片，也可拖拽或粘贴" onClick={() => picker.current?.click()}>
+      <Paperclip size={16} />
+    </button>
+  );
+  const previews = images.length > 0 && (
+    <div className="canvas-agent-ask-thumbs">
+      {images.map((file, i) => (
+        <ImagePreview key={i} file={file}
+          onRemove={() => setFiles({ ...files, [index]: images.filter((_, j) => j !== i) })} />
+      ))}
+    </div>
+  );
   return (
-    <section className="canvas-agent-ask is-pager" aria-label={card.question} inert={uploading}
+    <section className={`canvas-agent-ask is-pager${dragging ? ' is-dragging' : ''}`}
+      aria-label={card.question} aria-busy={uploading} {...dropHandlers}
       onPaste={event => {
-        if (!onUpload) return;
+        if (!onUpload || uploading) return;
         const data = event.clipboardData;
         const incoming = data.files.length ? [...data.files] : [...data.items]
           .map(item => item.getAsFile()).filter((file): file is File => Boolean(file));
@@ -113,8 +165,8 @@ export function AskPager({
         event.stopPropagation();
         addImages(incoming);
       }}>
-      <div className="canvas-agent-ask-head">
-        <h4>{card.question}{required ? '（图片必填）' : ''}</h4>
+      <div className="canvas-agent-ask-head" inert={uploading}>
+        <h4>{card.question}{required && <span className="canvas-agent-ask-required">必填</span>}</h4>
         <span className="canvas-agent-ask-state is-asking" aria-live="polite">
           {chosen[index]?.skipped ? '已跳过' : '询问中…'}
         </span>
@@ -125,7 +177,13 @@ export function AskPager({
             disabled={(!canContinue && !chosen[index]?.skipped) || index + 1 >= cards.length} aria-label="下一题">›</button>
         </div>
       </div>
-      <div key={card.id} className="canvas-agent-ask-options canvas-agent-ask-list">
+      {onUpload && <input hidden ref={picker} type="file" accept="image/*" multiple disabled={uploading}
+        onChange={event => {
+          const pickedFiles = [...(event.currentTarget.files || [])];
+          event.currentTarget.value = '';
+          if (pickedFiles.length) addImages(pickedFiles);
+        }} />}
+      <div key={card.id} className="canvas-agent-ask-options canvas-agent-ask-list" inert={uploading}>
         {texts.map((item, order) => (
           item.type === 'text' ? (
             <button
@@ -143,44 +201,53 @@ export function AskPager({
             ><i aria-hidden="true">{String.fromCharCode(65 + order)}</i><span>{item.label}</span></button>
           ) : null
         ))}
-        <div className="canvas-agent-ask-entry">
-          <label className={writing || draft.trim() ? 'is-picked' : ''}>
-            <span className="canvas-agent-ask-list-write">{card.mode === 'upload' ? '说明' : '自己写'}</span>
-            <input
-              value={draft}
-              placeholder={placeholder && placeholder !== '自己写' ? placeholder : '输入其他想法'}
-              aria-label={placeholder || '自己写'}
-              onFocus={() => setWriting(true)}
-              onKeyDown={(event) => {
-                if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+        {card.mode === 'upload' ? (
+          <div className={`canvas-agent-ask-upload-box${dragging ? ' is-dragging' : ''}`} {...dropHandlers}>
+            <textarea
+              className="canvas-agent-composer-input" rows={3} value={draft}
+              aria-label={card.question} placeholder={placeholder}
+              onChange={event => remember({ ...current, selected: [], input: event.target.value })}
+              onKeyDown={event => {
+                event.stopPropagation();
+                if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey) || event.nativeEvent.isComposing) return;
                 event.preventDefault();
-                if (canContinue) advance();
-              }}
-              onChange={(event) => {
-                remember({ ...current, selected: card.mode === 'single' ? [] : picked, input: event.target.value });
+                if (canContinue && !event.repeat) advance();
               }}
             />
-          </label>
-          {onUpload && <>
-            <input hidden ref={picker} type="file" accept="image/*" multiple onChange={event => {
-              const pickedFiles = [...(event.currentTarget.files || [])];
-              event.currentTarget.value = '';
-              if (pickedFiles.length) addImages(pickedFiles);
-            }} />
-            <button type="button" aria-label="上传图片" title="选择图片，也可粘贴图片" onClick={() => picker.current?.click()}>
-              <Paperclip size={16} />
-            </button>
-          </>}
-        </div>
-        {images.map((file, i) => (
-          <button key={i} type="button" aria-label={`移除 ${file.name}`}
-            onClick={() => setFiles({ ...files, [index]: images.filter((_, j) => j !== i) })}>
-            <X size={14} /><span>{file.name}</span>
-          </button>
-        ))}
+            {previews}
+            {onUpload && <div className="canvas-agent-ask-upload-tools">
+              {attach}
+              <span>{dragging ? '松手添加图片' : '点击 / 拖拽 / 粘贴图片'}</span>
+            </div>}
+          </div>
+        ) : (
+          <>
+            <div className={`canvas-agent-ask-entry${writing || draft.trim() ? ' is-picked' : ''}`}>
+              <label>
+                <span className="canvas-agent-ask-list-write">自己写</span>
+                <input
+                  value={draft}
+                  placeholder={placeholder && placeholder !== '自己写' ? placeholder : '输入其他想法'}
+                  aria-label={placeholder || '自己写'}
+                  onFocus={() => setWriting(true)}
+                  onKeyDown={(event) => {
+                    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                    event.preventDefault();
+                    if (canContinue) advance();
+                  }}
+                  onChange={(event) => {
+                    remember({ ...current, selected: card.mode === 'single' ? [] : picked, input: event.target.value });
+                  }}
+                />
+              </label>
+              {attach}
+            </div>
+            {previews}
+          </>
+        )}
       </div>
       {error && <div role="alert">{error}</div>}
-      <div className="canvas-agent-ask-nav">
+      <div className="canvas-agent-ask-nav" inert={uploading}>
         {!required && <button type="button" className="canvas-agent-ask-skip" onClick={() => {
           setFiles({ ...files, [index]: [] });
           remember(defaultAskAnswer(card), true);

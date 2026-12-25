@@ -632,9 +632,18 @@ async function checkPlanApproval() {
   const uploadHtml = renderToStaticMarkup(createElement(AskPager, {
     cards: [upload], onSubmit() {}, onUpload: async () => [],
   }));
-  assert.match(uploadHtml, /上传图片/);
-  assert.match(uploadHtml, /图片必填/);
-  assert.doesNotMatch(uploadHtml, /跳过/);
+  assert.match(uploadHtml, /请上传群像图<span class="canvas-agent-ask-required">必填<\/span>/);
+  assert.match(uploadHtml, /canvas-agent-ask-upload-box[^>]*><textarea[^>]*rows="3"[^>]*placeholder="补充角色说明"/);
+  assert.match(uploadHtml, /canvas-agent-ask-upload-tools[^>]*><button[^>]*aria-label="上传图片"/);
+  assert.match(uploadHtml, /type="file"[^>]*accept="image\/\*"/);
+  assert.doesNotMatch(uploadHtml, /跳过|图片必填|自己写/);
+  for (const mode of ['single', 'multiple'] as const) {
+    const html = renderToStaticMarkup(createElement(AskPager, {
+      cards: normalizeAskCards({ mode, question: '选择素材' }), onSubmit() {}, onUpload: async () => [],
+    }));
+    assert.match(html, /canvas-agent-ask-entry[^>]*><label>.*自己写.*<\/label><button[^>]*aria-label="上传图片"/);
+    assert.doesNotMatch(html, /canvas-agent-ask-required|<textarea/);
+  }
   const picture = { id: 'img_416304c4086c28_1798198751766', title: '四龟群像站位参考图.png' };
   for (const mode of ['upload', 'single', 'multiple', 'multi']) {
     const selected = mode === 'upload' ? [] : ['上传群像图'];
