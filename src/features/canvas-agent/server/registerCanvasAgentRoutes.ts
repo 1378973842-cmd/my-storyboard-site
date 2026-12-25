@@ -3111,6 +3111,12 @@ export function registerCanvasAgentRoutes(
           first,
           messages,
           contextRemaining: () => contextRemaining,
+          canRequestTools: () => !terminalToolSeen && usedToolCalls < MAX_TURN_TOOL_CALLS,
+          autoReferenceReview: automatic && reviewTurn ? {
+            rows: reviews,
+            videoAction: spec?.steps?.find(step => step.id === 'video')?.action
+              || (snapshot?.directNodes ? snapshot.progress.steps.find(step => step.id === 'video')?.action : undefined),
+          } : undefined,
           callTurnModel: (nextMessages, useTools, signal, includeThinking, feedback) =>
             callTurnModel(model, nextMessages, useTools, signal, false, includeThinking, feedback),
           parseToolCalls,

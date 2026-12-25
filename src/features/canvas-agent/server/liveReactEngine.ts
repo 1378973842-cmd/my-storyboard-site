@@ -102,6 +102,12 @@ export type LiveReactDeps = {
   isProductionWorkflow?: boolean | (() => boolean);
   guardUnexecutedClaims?: boolean;
   guardUnfulfilledNarration?: boolean;
+  canRequestTools?: () => boolean;
+  /** 自动验收时读取同轮逐图更新的状态，不复用开场时的待验列表。 */
+  autoReferenceReview?: {
+    rows: readonly { id: string; status: string }[];
+    videoAction?: string;
+  };
   signal: AbortSignal;
   onBatchChecked?: (calls: LiveToolCall[], issue?: string) => void;
   onToolStart?: (call: LiveToolCall) => void;
@@ -200,11 +206,11 @@ export function hasUnexecutedCanvasActionClaim(text: string): boolean {
 
 const TRAILING_QUESTION_RE = /[?？]\s*[”"’'）)】\]]*$/;
 const CONDITIONAL_OR_WAIT_RE =
-  /等你|如果你|要是你|若你|确认[^，。；\n]{0,4}后|同意后|批准后|点头后|说完后|提供后|需要的话|如需|要不要|是否|可以吗|行不行|好不好|请先确认|请你确认|你决定|由你/;
+  /等你|等待确认|等您|如果你|要是你|若你|确认[^，。；\n]{0,4}后|同意后|批准后|点头后|说完后|提供后|需要的话|如需|要不要|是否|可以吗|行不行|好不好|请先确认|请你确认|你决定|由你/;
 const IMMEDIATE_ACTION_NARRATION_RE =
-  /(?:我(?:先|这就|现在|马上|立刻|直接|去|来|先去|先来|先帮[你您])(?:去|来)?(?:读|看|查看|查|检查|翻|搜|搜索|找|改|修改|更新|写|写入|补|同步|建|创建|连|连接|调|调整|导入|读取)|让我(?:先|来|去)(?:读|看|查看|查|检查|翻|改|修改|更新|写)|先帮[你您](?:读|看|查看|查|检查|翻|搜|改|修改|更新|写|建)|(?:这就|现在就|马上|立刻)(?:去|来)?(?:读|看|查看|查|检查|改|修改|更新|写入|同步|导入))/;
+  /(?:我(?:先|这就|现在|马上|立刻|直接|去|来|先去|先来|先帮[你您])(?:去|来)?(?:读|看|查看|查|检查|翻|搜|搜索|找|改|修改|更新|写|写入|补|同步|建|创建|连|连接|调|调整|导入|读取)|让我(?:先|来|去)(?:读|看|查看|查|检查|翻|改|修改|更新|写)|先帮[你您](?:读|看|查看|查|检查|翻|搜|改|修改|更新|写|建)|(?:这就|现在就|马上|立刻)(?:去|来)?(?:读|看|查看|查|检查|改|修改|更新|写入|同步|导入)|(?:接下来|随后|下面|紧接着|马上|立即|现在)[，, ]?我?(?:会|将|就|来|先|直接)?(?:制作|生成|创建|编写|建(?!议)|发起|推进|拼接|合成)(?!的|了))/;
 const ACTION_OBJECT_RE =
-  /提示词|prompt|节点|参数|配置|账本|refs(?:\.md)?|anchors(?:\.md)?|storyboard(?:\.md)?|draft(?:\.md)?|素材库|记忆|偏好|雷区|图片|参考图|画面|像素|视频|分镜|连线/i;
+  /提示词|prompt|节点|参数|配置|账本|refs(?:\.md)?|anchors(?:\.md)?|storyboard(?:\.md)?|draft(?:\.md)?|素材库|记忆|偏好|雷区|图片|参考图|画面|像素|视频|分镜|连线|成片|片段|短片|审批/i;
 
 /**
  * 检测模型回复末尾句是否出现“预告自己马上要调工具，却忘了发 tool_calls”的模式。
@@ -374,6 +380,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         }
         break;
       }
+      if (deps.canRequestTools?.() === false) break;
       if (finishReason === 'length' && !truncatedRetried && round < maxRounds - 1) {
         truncatedRetried = true;
         const workflowActive = typeof deps.isProductionWorkflow === 'function'
@@ -389,8 +396,10 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         continue;
       }
       const candidateText = deps.visibleText(first).trim();
+      const review = deps.autoReferenceReview;
+      const pending = review?.rows.filter(row => row.status === 'pending_ai').map(row => row.id) ?? [];
       if (
-        deps.guardUnexecutedClaims !== false
+        !pending.length && deps.guardUnexecutedClaims !== false
         && round < maxRounds - 1
         && !mutatedOrApprovedThisTurn
         && !unexecutedClaimRetried
@@ -412,21 +421,25 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         && unfulfilledNarrationNudgeCount < 1
         && usedActionRounds < 5
         && round < maxRounds - 1
-        && isUnfulfilledActionNarration(candidateText)
+        && (pending.length > 0 || isUnfulfilledActionNarration(candidateText))
       ) {
         unfulfilledNarrationNudgeCount += 1;
         console.warn('[canvas-agent] react unfulfilled-narration nudge', {
           round: round + 1,
           usedActionRounds,
-          tail: candidateText.slice(-80),
+          pendingReferences: pending.length,
         });
-        deps.messages.push(
-          { role: 'assistant', content: candidateText },
-          {
-            role: 'user',
-            content: '【系统纠偏】你刚才在回复结尾预告了要执行读取、检查或修改动作，但没有发出任何工具调用（tool_calls）。请立刻直接调用对应工具完成该动作后再承接回复，不要重复已说过的内容；如果实际是在等用户确认，请直接给出明确问题或选项。',
-          },
-        );
+        if (candidateText) deps.messages.push({ role: 'assistant', content: candidateText });
+        deps.messages.push({
+          role: 'user',
+          content: pending.length
+            ? '【系统纠偏】参考图仍待验收：' + pending.join('、') + '。立即调用工具，不要只口头宣布通过或预告下一步。'
+              + '未看到实图先用 view_image，看到后逐节点调用 confirm_character_anchor 记录 ok 或 rework。需用户决定时用 ask_user。'
+              + '仅在全部验收通过且已确认计划要求制作视频时，严格遵循计划的分段数量和每段时长，不得擅自均分或改时长。'
+              + (review?.videoAction ? '已确认的视频步骤：' + review.videoAction + '。' : '')
+              + '按计划用 create_canvas_nodes 创建缺少的视频节点，再用 trigger_skill_execution 提交运行审批，不直接运行。'
+            : '【系统纠偏】你刚才预告了下一步动作，但没有发出工具调用。请立即调用对应工具完成该动作，不要重复已说过的内容；如果实际是在等用户确认，请直接给出明确问题或选项。',
+        });
         if (!await requestNext()) break;
         continue;
       }

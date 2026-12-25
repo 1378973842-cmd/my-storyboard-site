@@ -14266,6 +14266,9 @@ async function runBatchM55Regression(): Promise<void> {
     '让我先看看参考图的像素。',
     '先帮你查一下素材库。',
     '马上更新这个节点的配置。',
+    '两张参考图已核验通过：女孩服装、发型与空手状态准确，小猫橘白花纹清楚，均为干净浅色背景，没有多余道具。接下来制作两段 10 秒视频，保留原台词。',
+    '随后生成视频。', '下面我会创建视频节点。', '紧接着编写分镜。', '马上建节点。',
+    '立即发起运行审批。', '现在推进分镜。', '随后拼接片段。', '接下来合成成片。',
   ];
   for (const sample of positiveCases) {
     assert.equal(isUnfulfilledActionNarration(sample), true, `应判定为未履约动作预告：${sample}`);
@@ -14279,6 +14282,8 @@ async function runBatchM55Regression(): Promise<void> {
     '需要的话我可以帮你查一下素材库。',
     '要不要我先查一下记忆？',
     '是否需要先看下图片？',
+    '接下来制作两段视频？', '现在创建视频节点，等你确认后再继续。',
+    '随后生成视频，等待确认。', '现在生成的视频已在画布上。', '接下来建议使用视频节点。',
     '',
   ];
   for (const sample of negativeCases) {
@@ -14297,6 +14302,69 @@ async function runBatchM55Regression(): Promise<void> {
     const choices = (result as { choices?: Array<{ message?: { content?: unknown } }> }).choices;
     return String(choices?.[0]?.message?.content || '');
   };
+
+  // U5.9：自动验收以当前逐图状态为准，不能把口头结论当成验收回执。
+  const conclusion = '两张参考图已核验通过。';
+  assert.equal(isUnfulfilledActionNarration(conclusion), false);
+  const refs = ['girl', 'cat'].map(id => ({ id, type: 'generator', url: '/uploads/' + id + '.png', runStatus: 'done' }));
+  const ids = refs.map(n => n.id);
+  const rows = referenceReviews(refs, ids, [], new Set(), new Set());
+  const videoAction = '生成8秒林荫道与12秒旧唱片店两段视频';
+  const response = (content: string, ...calls: LiveToolCallShape[]) => ({
+    choices: [{ finish_reason: calls.length ? 'tool_calls' : 'stop', message: { role: 'assistant', content, tool_calls: calls } }],
+  });
+  const tool = (id: string, name: string, args: object) => ({ id, function: { name, arguments: JSON.stringify(args) } });
+  const reviewDeps = (): Parameters<typeof runLiveReactEngine>[0] => ({
+    first: response(conclusion), messages: [], autoReferenceReview: { rows, videoAction },
+    parseToolCalls: parseMockCalls, visibleText: visibleMockText, captureThinking: () => {},
+    callTurnModel: async () => assert.fail('不应额外追推'),
+    executeTool: async () => assert.fail('不应执行工具'),
+    hadToolExecution: () => false, closingPrompt: '收口', signal: new AbortController().signal,
+  });
+  const ask = tool('ask', 'ask_user', { cards: [{ mode: 'single', question: '要保留当前配色吗？' }] });
+  assert.equal((await runLiveReactEngine({ ...reviewDeps(), first: response('', ask) })).stopReason, 'ask');
+  await runLiveReactEngine({ ...reviewDeps(), autoReferenceReview: undefined });
+  await runLiveReactEngine({ ...reviewDeps(), contextRemaining: () => 0.10 });
+  await runLiveReactEngine({ ...reviewDeps(), canRequestTools: () => false });
+  let repeats = 0;
+  await runLiveReactEngine({ ...reviewDeps(), callTurnModel: async () => {
+    repeats++;
+    return response('接下来制作两段视频。');
+  } });
+  assert.equal(repeats, 1, '状态纠偏与预告正则共享一次追推上限');
+
+  let requests = 0;
+  const executed: string[] = [];
+  const reviewed = await runLiveReactEngine({
+    ...reviewDeps(),
+    async callTurnModel(history, useTools) {
+      assert.ok(useTools);
+      if (++requests === 1) {
+        const prompt = String(history.at(-1)?.content);
+        assert.match(prompt, /girl、cat.*逐节点调用 confirm_character_anchor.*全部验收通过.*分段数量和每段时长/);
+        assert.ok(prompt.includes(videoAction));
+        assert.match(prompt, /create_canvas_nodes.*trigger_skill_execution.*审批/);
+        return response('', ...ids.map(nodeId => tool(nodeId, 'confirm_character_anchor',
+          { nodeId, kind: 'three-view', role: 'protagonist', review: 'ok' })));
+      }
+      assert.equal(requests, 2);
+      assert.ok(referencesReady(rows, refs));
+      return response('', tool('create', 'create_canvas_nodes', {
+        nodes: [8, 12].map(duration => ({ tempId: 'v' + duration, nodeType: 'video', initialParams: { duration } })),
+      }), tool('approve', 'trigger_skill_execution', { nodeIds: ['v8', 'v12'] }));
+    },
+    async executeTool(call) {
+      executed.push(call.function.name);
+      if (call.function.name === 'confirm_character_anchor') {
+        const index = ids.indexOf(JSON.parse(call.function.arguments).nodeId);
+        recordReferenceReview(rows[index], 'ok', new Set(ids), refs[index]);
+      }
+      return { content: '{"ok":true}' };
+    },
+  });
+  assert.deepEqual(executed, ['confirm_character_anchor', 'confirm_character_anchor', 'create_canvas_nodes']);
+  assert.equal(reviewed.stopReason, 'run', '只提交审批，不执行付费工具');
+  await runLiveReactEngine(reviewDeps()); // 同一批已无 pending_ai，口头总结直接结束。
 
   // 2) Mock runLiveReactEngine 场景 A：第 1 轮返回预告句且 calls=[] → 自动追推第 2 轮执行 get_node_details
   let stepA = 0;
