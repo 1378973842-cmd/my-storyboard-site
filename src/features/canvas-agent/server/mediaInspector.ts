@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
+import { isTextNodeType, nodePromptForRead } from '../core/referencePrompt.js';
 import { skillAssistant } from '../core/skillAssistant.js';
 import { recallFromMemoryItems } from './agentMemoryStore.js';
 import { runFfmpegTask } from './mediaTaskQueue.js';
@@ -823,7 +824,7 @@ export async function executeInspectionTool(
     return {
       id: n.id, type: n.type, title: nodeText(n.title, 160), model: nodeText(n.model, 120), duration: n.duration,
       ratio: n.ratio, resolution: n.resolution, runStatus: n.runStatus,
-      ...(includePrompt ? { prompt: nodeText(n.prompt, details ? 6000 : 240) } : {}),
+      ...(includePrompt ? { prompt: nodeText(nodePromptForRead(n), details ? 6000 : 240) } : {}),
       agentLastError: nodeText(n.agentLastError, 400), url: sanitizeToolUrl(summaryUrl),
       agentParamClamped: Array.isArray(n.agentParamClamped) ? n.agentParamClamped.slice(0, 8).map(item => ({
         key: nodeText(item?.key, 64), from: nodeText(item?.from, 80), to: nodeText(item?.to, 80), reason: nodeText(item?.reason, 120),
@@ -936,7 +937,8 @@ export async function executeInspectionTool(
       return { n, deprecated, mediaUrl, state };
     }).filter(({ n, deprecated, state }) => {
       if (deprecated && !includeDeprecated) return false;
-      return (!query || `${n.id || ''} ${n.title || ''} ${n.prompt || ''}`.toLowerCase().includes(query))
+      return (!query || `${n.id || ''} ${n.title || ''} ${n.prompt || ''}`.toLowerCase().includes(query)
+        || (isTextNodeType(n.type) && typeof n.text === 'string' && n.text.toLowerCase().includes(query)))
         && (!nodeType || String(n.type || '') === nodeType) && (!lifecycle || state === lifecycle);
     }).sort((a, b) => Number(a.deprecated) - Number(b.deprecated))
       .map(({ n, deprecated, mediaUrl, state }) => ({
@@ -1003,7 +1005,8 @@ export async function executeInspectionTool(
     const limitRequested = args.limit !== undefined;
     const requestedOffset = Math.max(0, Math.floor(Number(args.offset) || 0));
     const requestedLimit = Math.max(1, Math.min(20_000, Math.floor(Number(args.limit) || 6_000)));
-    const text = String(nodeText(selected[0]?.prompt ?? selected[0]?.text, Infinity) ?? '');
+    const first = selected[0];
+    const text = String(nodeText(nodePromptForRead(first, first?.text), Infinity) ?? '');
     if (offsetRequested || limitRequested || text.length > requestedLimit || JSON.stringify(text).length > 20_000) {
       const totalChars = text.length;
       const offset = Math.min(requestedOffset, totalChars);

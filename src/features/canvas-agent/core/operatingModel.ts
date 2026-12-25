@@ -2,7 +2,7 @@ import { VIDEO_MODELS } from '../../../lib/videoModelCapabilities.js';
 import type { CanvasAction, CanvasNodeSnapshot, CanvasSnapshot } from '../types';
 import { downstreamImpactPaths, nodeHasGeneratedOutput } from './invalidation';
 import { isNodeExplicitlyDeprecated, shouldDeprecateReplacedNode } from './canvasLayout';
-import { referenceCapsuleLabel } from './referencePrompt';
+import { nodePromptForRead, referenceCapsuleLabel } from './referencePrompt';
 
 export const MAX_REBUILDS = 3;
 
@@ -104,8 +104,8 @@ export function rebuildCount(node: CanvasNodeSnapshot | undefined): number {
 }
 
 export function nodeLabel(node: CanvasNodeSnapshot): string {
-  for (const key of ['name', 'title', 'prompt', 'text'] as const) {
-    const value = String(node[key] || '').trim();
+  for (const field of [node.name, node.title, nodePromptForRead(node), node.text]) {
+    const value = String(field || '').trim();
     if (value) return value.slice(0, 24);
   }
   return node.type;

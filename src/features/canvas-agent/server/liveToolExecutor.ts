@@ -1,3 +1,4 @@
+import { skipTextAutoEdge } from '../core/referencePrompt.js';
 import { assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../core/operatingModel.js';
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
@@ -637,12 +638,12 @@ function appendAutoReferenceEdges(
   idMap: Record<string, string>,
   persisted = nodes,
 ): Array<Record<string, unknown>> {
-  const nodeIds = new Set(nodes.map((node) => String(node.id || '')));
-  if (!nodeIds.has(targetId)) throw missingNode(targetId, persisted);
+  const nodeTypes = new Map(nodes.map(node => [String(node.id || ''), node.type]));
+  if (!nodeTypes.has(targetId)) throw missingNode(targetId, persisted);
   const newEdges: Array<Record<string, unknown>> = [];
   for (const sourceId of collectReferencedNodeIds(params, idMap)) {
-    if (!nodeIds.has(sourceId)) throw missingNode(sourceId, persisted);
-    if (sourceId === targetId) continue;
+    if (!nodeTypes.has(sourceId)) throw missingNode(sourceId, persisted);
+    if (sourceId === targetId || skipTextAutoEdge(nodeTypes.get(sourceId), nodeTypes.get(targetId))) continue;
     if (connections.some((edge) => String(edge.from || '') === sourceId && String(edge.to || '') === targetId)) {
       continue;
     }
@@ -974,6 +975,12 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
     const unknownKeys = Object.keys(patch).filter((key) => !UPDATE_PARAM_KEY_SET.has(key));
     if (unknownKeys.length) {
       throw new Error(`update_node_config 的 patch 里有未知键：${unknownKeys.join('、')}。参数键直接放顶层，不要包一层。`);
+    }
+    if (target.type === 'prompt' && ('text' in patch || 'prompt' in patch)) {
+      // 整体替换正文时清除旧富文本，显式空字符串也要同步。
+      const body = 'text' in patch ? patch.text : patch.prompt;
+      if (typeof body !== 'string') throw new Error('文本节点正文必须是字符串。');
+      Object.assign(patch, { text: body, prompt: body, html: '' });
     }
     if (String(target.type || '') === 'video') {
       syncVideoRatioFields(target, patch);

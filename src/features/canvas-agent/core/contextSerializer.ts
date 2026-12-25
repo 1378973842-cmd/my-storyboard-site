@@ -5,7 +5,7 @@ import type {
 } from '../types';
 import { downstreamImpactPaths } from './invalidation';
 import { mentionCandidates, nodeLifecycle, rebuildCount } from './operatingModel';
-import { citationsInUserMessage } from './referencePrompt';
+import { citationsInUserMessage, isTextNodeType, nodePromptForRead } from './referencePrompt';
 
 const ASSET_LIST_CAP = 20;
 // ponytail: 与 Mx-Shell 的参考图上限相同。再多要改成按步骤挑，不是把上限加大。
@@ -153,8 +153,10 @@ function compactNode(node: CanvasNodeSnapshot, textMax = MAX_TEXT): Record<strin
   if (node.type === 'video' && node.duration != null) output.duration = node.duration;
   if (node.locked === true) output.locked = true;
   if (node.chatUpload === true) output.imageOrigin = '聊天上传，先辨用途，说明截图仅读取';
+  const textNode = isTextNodeType(node.type);
   for (const key of TEXT_KEYS) {
-    const value = node[key];
+    if (textNode && key === 'prompt') continue;
+    const value = textNode && key === 'text' ? nodePromptForRead(node) : node[key];
     if (typeof value === 'string' && value.trim()) output[key] = compactText(value, textMax);
     else if (typeof value === 'number' || typeof value === 'boolean') output[key] = value;
   }

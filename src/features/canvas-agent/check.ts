@@ -9118,6 +9118,88 @@ for (const count of [2, 3, 4]) {
 }
 console.log('[U1.4] 批量创建 2–4 张混合画幅、换行留空及下游视频避让通过');
 
+async function checkTextNodeTruth() {
+  const nodes: CanvasNodeSnapshot[] = [
+    { id: 'prompt_1', type: 'prompt', text: '新稿\n雨后书店', prompt: '旧稿火车站', html: '<b>旧稿</b>' },
+    { id: 'manual', type: 'prompt', text: '手写短句' },
+    { id: 'out', type: 'textOutput', text: '分镜新版', prompt: '旧分镜' },
+    { id: 'note', type: 'text', text: '白板随记', prompt: '旧笔记' },
+    { id: 'legacy', type: 'prompt', text: '  ', prompt: '历史脚本' },
+    { id: 'pg', type: 'promptGroup' },
+    { id: 'img_1', type: 'image', prompt: '图片提示词', text: '非图片正文' },
+    { id: 'rev', type: 'videoReverse' },
+    { id: 'chat', type: 'llm' },
+  ];
+  const connections: Record<string, unknown>[] = [];
+  const ctx = {
+    ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+    turnIdMap: {}, liveCreatedNodeIds: [],
+    readCanvasNodes: () => nodes,
+    readCanvasDoc: () => ({ nodes, connections }),
+    patchCanvas(ops: CanvasPatchOp[]) {
+      for (const op of ops) {
+        if (op.op === 'upsert_node') nodes.push(op.node as CanvasNodeSnapshot);
+        if (op.op === 'patch_node') Object.assign(nodes.find(n => n.id === op.nodeId)!, op.patch);
+        if (op.op === 'add_edges') connections.push(...op.edges);
+      }
+      return { updated_at: 1, nodes, connections };
+    },
+  };
+  const run = async (name: string, args: Record<string, unknown>) => JSON.parse((await executeLiveTool({
+    id: name, type: 'function', function: { name, arguments: JSON.stringify(args) },
+  }, ctx as unknown as Parameters<typeof executeLiveTool>[1])).content);
+
+  for (const [nodeId, body] of [
+    ['prompt_1', '新稿\n雨后书店'], ['manual', '手写短句'], ['out', '分镜新版'],
+    ['note', '白板随记'], ['legacy', '历史脚本'], ['img_1', '图片提示词'],
+  ]) {
+    const details = await run('get_node_details', { nodeId, includeImages: false });
+    assert.equal(details.nodes[0].prompt, body);
+    const page = await run('get_node_details', { nodeId, offset: 1, limit: 3, includeImages: false });
+    assert.equal(page.prompt, body.slice(1, 4));
+    assert.equal(page.totalChars, body.length);
+    assert.equal((await run('search_canvas_nodes', { query: body })).results[0].id, nodeId);
+  }
+  assert.equal((await run('search_canvas_nodes', { query: '旧稿火车站' })).total, 1);
+  assert.equal((await run('search_canvas_nodes', { query: '非图片正文' })).total, 0);
+  const context = collectCanvasContext({ ...snapshot, nodes, connections: [], selectedNodeIds: ['prompt_1'] });
+  assert.equal(context.activeSelectedNodes[0].text, '新稿 雨后书店');
+  assert.doesNotMatch(JSON.stringify(context), /旧稿火车站/);
+
+  const update = (nodeId: string, patch: Record<string, unknown>) => run('update_node_config', { updates: [{ nodeId, patch }] });
+  await update('prompt_1', { title: '改名' });
+  assert.equal(nodes[0].html, '<b>旧稿</b>');
+  for (const patch of [{ text: '正文改写' }, { prompt: '兼容改写' }, { text: '' }]) {
+    await update('prompt_1', patch);
+    assert.equal(nodes[0].text, patch.text ?? patch.prompt);
+    assert.equal(nodes[0].prompt, nodes[0].text);
+    assert.equal(nodes[0].html, '');
+  }
+
+  const prompt = '参考 {{img_1}} 与 {{prompt_1}}';
+  const created = await run('create_canvas_nodes', { nodes: [{ tempId: 'shot', nodeType: 'video', initialParams: { prompt } }] });
+  const shot = created.idMap.shot;
+  assert.deepEqual(created.autoConnectedEdges, [{ from: 'img_1', to: shot }]);
+  assert.equal(nodes.find(n => n.id === shot)?.prompt, prompt);
+  await update(shot, { prompt: '{{out}} {{note}} {{pg}} {{prompt_1}}' });
+  assert.deepEqual(connections.map(e => [e.from, e.to]), [['img_1', shot]]);
+  await assert.rejects(update(shot, { prompt: '{{missing}}' }), /节点不存在/);
+  await run('connect_workflow_edges', { edges: [{ sourceNodeId: 'prompt_1', targetNodeId: shot }] });
+  await update('rev', { prompt: '{{prompt_1}}' });
+  await update('chat', { prompt: '{{manual}}' });
+  assert.deepEqual(connections.slice(1).map(e => [e.from, e.to]), [['prompt_1', shot], ['prompt_1', 'rev'], ['manual', 'chat']]);
+
+  const settled = settleReferenceActions([
+    { type: 'create_node', tempId: 'still', nodeType: 'generator', initialParams: { prompt: prompt + ' {{draft}}' } },
+    { type: 'create_node', tempId: 'draft', nodeType: 'prompt', initialParams: { text: '同批手稿' } },
+  ], nodes, GENERATOR_TYPES, null);
+  assert.deepEqual(settled.filter(a => a.type === 'connect_nodes'), [
+    { type: 'connect_nodes', sourceNodeId: 'img_1', targetNodeId: 'still' },
+  ]);
+}
+await checkTextNodeTruth();
+console.log('[U6.1] 文本详情、分页、搜索、改稿同步与媒体自动连线隔离通过');
+
 // Batch 1：走真实工具入口，使用内存画布。
 async function checkBatchOneGuards() {
   const source = { id: 'gen_abc_584', title: '苏烬', type: 'generator' };

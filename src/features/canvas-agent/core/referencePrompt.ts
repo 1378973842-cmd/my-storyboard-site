@@ -4,6 +4,25 @@ function plain(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+export function isTextNodeType(type: unknown): boolean {
+  return type === 'prompt' || type === 'textOutput' || type === 'text';
+}
+
+// 画布编辑器只回写 text。保留原文和换行，分页偏移仍以原始字符计算。
+export function nodePromptForRead(node: Record<string, unknown> | undefined, fallback?: unknown): unknown {
+  if (node && isTextNodeType(node.type)) return plain(node.text) ? node.text : node.prompt;
+  return node?.prompt ?? fallback;
+}
+
+const MEDIA_REFERENCE_TARGETS = new Set([
+  'generator', 'video', 'image', 'msgen', 'rh', 'replicaAgent', 'imageRepairAgent', 'nineGridAgent', 'batchPosterAgent',
+]);
+
+// 文档引用保留在正文中，不能隐式把整篇正文接进媒体生成。显式连线不经过此判断。
+export function skipTextAutoEdge(fromType: unknown, toType: unknown): boolean {
+  return (isTextNodeType(fromType) || fromType === 'promptGroup') && MEDIA_REFERENCE_TARGETS.has(String(toType));
+}
+
 function readableName(value: unknown): string {
   const text = plain(value);
   if (!text || /\.(jpe?g|png|webp|gif|bmp|mp4|webm|mov|m4v|mkv)$/i.test(text)) return '';
@@ -372,14 +391,16 @@ export function settleReferenceActions(
       || sessionCreatedSource(action.sourceNodeId, nodes, conversationId)
     ))
     : actions;
-  const batchTempIds = kept.flatMap((action) => (
-    action.type === 'create_node' && String(action.tempId || '').trim()
-      ? [String(action.tempId).trim()]
-      : []
-  ));
-  const batchTempIdSet = new Set(batchTempIds);
   const canvasIds = nodes.map((node) => node.id);
-  const canvasIdSet = new Set(canvasIds);
+  const nodeTypes = new Map(nodes.map(node => [node.id, node.type]));
+  const batchTempIds: string[] = [];
+  for (const action of kept) {
+    if (action.type !== 'create_node') continue;
+    const id = String(action.tempId || '').trim();
+    if (!id) continue;
+    batchTempIds.push(id);
+    nodeTypes.set(id, action.nodeType);
+  }
   const shownCanvasIds = canvasIds.slice(0, 20);
   const hiddenCanvasCount = canvasIds.length - shownCanvasIds.length;
   const occupied = new Set(
@@ -423,8 +444,7 @@ export function settleReferenceActions(
     const label = tempId || action.nodeType;
     for (const name of edgeNames) {
       if (name === tempId) throw new Error(`节点 ${tempId} 不能引用自己。`);
-      const source = batchTempIdSet.has(name) ? name : canvasIdSet.has(name) ? name : '';
-      if (!source) {
+      if (!nodeTypes.has(name)) {
         const hidden = hiddenCanvasCount > 0 ? `。还有 ${hiddenCanvasCount} 个未列出` : '';
         throw new Error([
           `节点 ${label} 引用了 ${name}，但它不存在。`,
@@ -432,10 +452,11 @@ export function settleReferenceActions(
           `画布可引用：${shownCanvasIds.join(', ')}${hidden}。`,
         ].join('\n'));
       }
-      const key = `${source}\0${tempId}`;
+      if (skipTextAutoEdge(nodeTypes.get(name), action.nodeType)) continue;
+      const key = `${name}\0${tempId}`;
       if (occupied.has(key)) continue;
       occupied.add(key);
-      edges.push({ type: 'connect_nodes', sourceNodeId: source, targetNodeId: tempId });
+      edges.push({ type: 'connect_nodes', sourceNodeId: name, targetNodeId: tempId });
     }
     const named = withFidelityNames(params, prompt, kept, nodes);
     if (!hadReferences && !hasReferenceToken(prompt)) return { ...action, initialParams: named };
