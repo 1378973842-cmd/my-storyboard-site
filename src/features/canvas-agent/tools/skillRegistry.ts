@@ -275,14 +275,16 @@ export const coreCanvasTools: AIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'ask_user',
-      description: 'For single/multiple, provide question and options with text choices and one input each. For prerequisite generation or separate video segments, send one plan card alone with no other tool calls. Put the plan in context (150–250 Chinese characters), omit node_key/node_keys, question and options. Skip plans for standalone images and single text-to-video nodes. Never repeat the card in chat or approve a run.',
+      description: 'For single/multiple, provide question and options with text choices and one input each. Use upload with question, placeholder and required=true for a missing reference image. For prerequisite generation or separate video segments, send one plan card alone with no other tool calls. Put the plan in context (150–250 Chinese characters), omit node_key/node_keys, question and options. Skip plans for standalone images and single text-to-video nodes. Never repeat the card in chat or approve a run.',
       parameters: objectSchema(
         {
           cards: {
             type: 'array',
             items: objectSchema(
               {
-                mode: { type: 'string', enum: ['single', 'multiple', 'plan'] },
+                mode: { type: 'string', enum: ['single', 'multiple', 'upload', 'plan'] },
+                required: { type: 'boolean', description: 'upload 专用，true 时必须上传图片，不能跳过。' },
+                placeholder: { type: 'string', description: 'upload 输入区的提示文案，可补充文字说明。' },
                 question: { type: 'string' },
                 context: { type: 'string', description: 'Required Markdown summary for plan (1–4000 characters), optional lead-in otherwise.' },
                 spec: {

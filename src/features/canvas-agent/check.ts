@@ -39,7 +39,7 @@ import { assertNoExecutionCycle, sortBatchExecutions } from './core/executionOrd
 import { buildChronologicalHistory, streamCanvasAgent } from './core/agentService';
 import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
-import { ASK_MODES, type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseAskAnswers, parseInlineAskCards, withRunApproval } from './core/askCard';
+import { ASK_MODES, askUploadReferences, type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseAskAnswers, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
 import { actionsReleasedForApproval, approvedSubset, expectedApprovalEdit, matchesApprovalEdit, runScopeDigest, runScopeMatches } from './core/runApproval';
 import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettlement';
@@ -82,7 +82,7 @@ import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
 import { buildCompositeFilterGraph, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
-import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
+import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, groupedCreationOps, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, reasoningTokenCount, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
@@ -545,7 +545,7 @@ async function checkPlanApproval() {
   const [card] = normalizeAskCards({ cards: [plan] });
   assert.ok(ASK_MODES.includes('plan'));
   const schema = allCanvasAITools.find(t => t.function.name === 'ask_user')!.function.parameters;
-  assert.deepEqual(JSON.parse(JSON.stringify(schema)).properties.cards.items.properties.mode.enum, ['single', 'multiple', 'plan']);
+  assert.deepEqual(JSON.parse(JSON.stringify(schema)).properties.cards.items.properties.mode.enum, ['single', 'multiple', 'upload', 'plan']);
   assert.deepEqual(schema.properties?.cards.items?.required, ['mode']);
   const askDescription = allCanvasAITools.find(t => t.function.name === 'ask_user')!.function.description;
   assert.match(askDescription, /single\/multiple.*question and options.*plan.*context.*omit node_key\/node_keys/);
@@ -622,6 +622,36 @@ async function checkPlanApproval() {
   const ask = (cards: unknown[]) => ({ id: 'ask-plan', type: 'function' as const,
     function: { name: 'ask_user', arguments: JSON.stringify({ cards }) } });
   assert.equal(toolEnumsIssue(ask([plan])), '');
+  // U5.10：提问卡复用聊天落板引用，不借用审批 node_keys。
+  const [upload] = normalizeAskCards({ mode: 'upload', question: '请上传群像图', required: true, placeholder: '补充角色说明' });
+  assert.equal(toolEnumsIssue(ask([upload])), '');
+  assert.equal(upload.required, true);
+  assert.deepEqual(upload.options, [{ type: 'input', placeholder: '补充角色说明' }]);
+  assert.throws(() => defaultAskAnswer(upload));
+  assert.equal(pendingAskDock([{ id: 'u', asks: [upload] }], {}).questions[0], upload);
+  const uploadHtml = renderToStaticMarkup(createElement(AskPager, {
+    cards: [upload], onSubmit() {}, onUpload: async () => [],
+  }));
+  assert.match(uploadHtml, /上传图片/);
+  assert.match(uploadHtml, /图片必填/);
+  assert.doesNotMatch(uploadHtml, /跳过/);
+  const picture = { id: 'img_416304c4086c28_1798198751766', title: '四龟群像站位参考图.png' };
+  for (const mode of ['upload', 'single', 'multiple', 'multi']) {
+    const selected = mode === 'upload' ? [] : ['上传群像图'];
+    const [answer] = parseAskAnswers([{ mode, cardId: 'u', selected, uploads: [{ ...picture, url: 'blob:local' }] }]);
+    assert.deepEqual(answer.uploads, [picture]);
+    assert.deepEqual(answer.selected, selected);
+    assert.equal(answer.mode, mode === 'multi' ? 'multiple' : mode);
+    const refs = askUploadReferences([answer]);
+    assert.equal(refs, '{{' + picture.id + '}}');
+    assert.ok(formatAskAnswerForLlm(answer).includes(refs) && formatAskAnswerForLlm(answer).includes(picture.title));
+    assert.deepEqual(visionImageUrlsForTurn({ ...visionSnap, selectedNodeIds: [],
+      nodes: [{ ...picture, type: 'image', url: '/uploads/ref.png' }] }, refs), ['/uploads/ref.png']);
+    assert.equal(isRunApproved(answer), false);
+  }
+  assert.equal(parseAskAnswer({ cardId: 'u', mode: 'upload', uploads: [{ id: 'img_x}}{{vid_1' }] }), null);
+  assert.equal(parseAskAnswer({ cardId: 'u', mode: 'upload', selected: ['批准'] }), null);
+  assert.equal(parseAskAnswer({ cardId: 'u', mode: 'upload', input: '文字描述' })?.input, '文字描述');
   assert.ok(toolEnumsIssue(ask([{ mode: 'approve_run_node' }])));
   let executions = 0;
   const response = (calls: LiveToolCallShape[]) => ({
@@ -738,6 +768,42 @@ const readSkillTrace = sanitizeTurnToolMessages([
   { role: 'tool', tool_call_id: 'rs', content: 'R'.repeat(5000) },
 ]);
 assert.equal(readSkillTrace[1]?.content, 'R'.repeat(5000));
+// U5.10：778e89e1 的 T2 以规格卡结束。T3 的历史只剩用户消息，工具和验图正文仍应在正确位置。
+function checkCardReplayAndContext() {
+  const prior = formatAskAnswerForLlm({ cardId: 'source', mode: 'single', selected: ['上传单张群像图'] });
+  const history = [{ role: 'user', content: '制作群像动画' }, { role: 'user', content: prior }];
+  const calls = ['load_skill', 'get_node_details', 'view_image', 'ask_user'].flatMap(name => [
+    { role: 'assistant', tool_calls: [{ id: name, function: { name, arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: name, content: name === 'view_image' ? 'img_group' : 'ok' },
+  ]);
+  const text = '参考图已核验：四位角色都清晰，武器道具与左右站位明确。';
+  const empty = storedTurnToolGroup('', calls, [{ type: 'tools' }, { type: 'text', text },
+    { type: 'thinking', text: '不回放' }], prior);
+  const result = replayTurnToolHistory(history, [empty]);
+  assert.deepEqual(result.slice(0, 2), history);
+  assert.deepEqual(result.slice(2, -1), sanitizeTurnToolMessages(calls));
+  assert.ok(isTurnToolMessagesPaired(result.slice(2, -1)));
+  assert.deepEqual(result.at(-1), { role: 'assistant', content: text });
+  assert.deepEqual(replayTurnToolHistory(history, [empty], 10), history);
+  assert.deepEqual(replayTurnToolHistory(history.slice(0, 1), [empty]), history.slice(0, 1));
+  assert.deepEqual(replayTurnToolHistory(history, [storedTurnToolGroup('', [], [{ type: 'text', text }], prior)]), history);
+  const fallback = storedTurnToolGroup(' ', calls, [], prior);
+  assert.equal(replayTurnToolHistory(history, [fallback]).at(-1)?.content, '本轮工具调用已结束。');
+  for (const workflow of [true, false]) {
+    assert.match(buildClosingPrompt(workflow, true), /审批卡.*确认运行/);
+    assert.doesNotMatch(buildClosingPrompt(workflow, true), /盲区|音轨|未核验|最终交付/);
+    assert.match(buildClosingPrompt(workflow, false), /保留必要的验收盲区说明/);
+  }
+  const rows = [{ id: 'girl', status: 'pending_ai' }];
+  const videoAction = '生成8秒林荫道与12秒旧唱片店两段视频';
+  const confirmed = { taskId: 'plan-1', mode: 'light' as const, revision: 1, updatedAt: 1, vetoes: [],
+    model: 'hailuo-h3', duration: 20, resolution: '768P', ratio: '16:9',
+    steps: [{ id: 'video' as const, label: '分段生成', action: videoAction }] };
+  const firstReview = referenceReviewRules(rows, [], { spec: confirmed, videoAction: confirmed.steps[0].action });
+  assert.match(firstReview, /hailuo-h3.*20s.*768P.*16:9.*8秒.*12秒.*除非用户明确修改.*每段时长/);
+  assert.doesNotMatch(referenceReviewRules(rows, []), /已确认视频规格/);
+}
+checkCardReplayAndContext();
 const replayGroup = storedTurnToolGroup('最终正文', cleanToolMessages);
 const replayed = replayTurnToolHistory([
   { role: 'user', content: '第一轮' },
@@ -11989,6 +12055,21 @@ function checkAssetGrouping() {
     assert.equal(group.floatTitle, group.name);
     assert.deepEqual(group.agentGroup, { kind: assetKind, key: assetKind, label: group.name, managed: true });
   }
+  // U5.10：上传图与唯一交付视频成组，兼容提示词引用和已解析连线。
+  const ref = make('img_ref', { type: 'image', chatUpload: true });
+  const video = make('vid_1', { type: 'video', title: '四龟集结制作动画', prompt: '{{img_ref}}' });
+  const edge = { from: ref.id, to: video.id };
+  const groups = (board: AssetNode[], videos = [video], edges?: typeof edge[]) =>
+    groupedCreationOps(board, videos, videos.map(() => ({ assetKind: 'delivery' })), edges)
+      .flatMap(op => op.op === 'upsert_node' && op.node.type === 'group' ? [[op.node.name, op.node.items]] : []);
+  assert.deepEqual(groups([ref]), [['四龟集结制作', [ref.id, video.id]]]);
+  assert.deepEqual(groups([ref], [{ ...video, prompt: '' }], [edge]), groups([ref]));
+  const owned = make('roles', { type: 'group', name: '角色资产', items: [ref.id] });
+  assert.deepEqual(groups([ref, owned]), []);
+  assert.deepEqual(groups([ref], [video, { ...video, id: 'vid_2' }]), [['成片交付', ['vid_1', 'vid_2']]]);
+  assert.deepEqual(groups([{ ...ref, locked: true }]), []);
+  assert.deepEqual(groups([ref, make('other')], [video], [edge, { ...edge, from: 'other' }]), []);
+
   const shot = { type: 'video', groupLabel: '  第1场  \n ·   雨夜门口  ' };
   const firstShot = planAssetGroups([], [make('s1', shot)]);
   const scenes = planAssetGroups(firstShot, [make('s2', shot), make('s3', { type: 'video' }),
@@ -14929,7 +15010,7 @@ function runBatchP23Regression(): void {
   assert.match(llmClientSrc, /tool_choice:\s*'none'/);
 
   const routesSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/registerCanvasAgentRoutes.ts'), 'utf8');
-  assert.match(routesSrc, /closingPromptMessage = \{\s*role: 'user',\s*content: buildClosingPrompt\(isProductionWorkflow\(\)\)/);
+  assert.match(routesSrc, /closingPromptMessage = \{\s*role: 'user',\s*content: buildClosingPrompt\(isProductionWorkflow\(\), runApprovalIds.length > 0\)/);
   for (const workflow of [true, false]) {
     assert.match(buildClosingPrompt(workflow), /用中文汇报，不调用工具.*待审批事项/);
   }

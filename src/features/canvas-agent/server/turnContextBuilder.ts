@@ -76,10 +76,17 @@ If native tool calling is unavailable, return strict JSON shaped as {"actions":[
 补充·情绪词先看像素再诊断：遇「太假/不够燃/不对劲/太满/太闷/重来」时，先看像素取证再映射维度（不凭猜）、一次只改一个变量；「重来」不等于判废授权，必须先确认重做范围。
 补充·跨画布资产、个人记忆与防膨胀：1) 跨画布复用先 search_asset 再 import_library_asset_node 落为 {{nodeId}}（多图/三视图先合展示板再 save_asset）；2) 长期口味与硬雷区写 remember_project_fact(scope="user")，新画布按需 recall_memory(scope="user")；3) 遇 bloatWarning(>=15KB) 按场拆表或归档已推翻历史，禁删否决雷区。`;
 
-export function referenceReviewRules(rows: readonly { id: string; status: string }[], failed: readonly string[]) {
+export function referenceReviewRules(
+  rows: readonly { id: string; status: string }[], failed: readonly string[],
+  confirmed?: { spec?: TaskSpec; videoAction?: string },
+) {
   if (!rows.length && !failed.length) return '';
   const states = rows.map(r => r.id + '=' + r.status).join('、');
+  const spec = confirmed?.spec;
+  const video = !confirmed?.videoAction && !spec?.duration ? '' : [spec?.model, spec?.duration && `总长${spec.duration}s`, spec?.resolution, spec?.ratio,
+    confirmed?.videoAction].filter(Boolean).join('｜');
   return '\n\n[参考图联合验收] ' + states
+    + (video ? '\n已确认视频规格：' + video + '。全部通过后建视频节点，除非用户明确修改，严格沿用已确认的模型、分段数量和每段时长、分辨率与画幅，不自行换模型或均分时长。' : '')
     + (failed.length ? '\n生成失败：' + failed.join('、') + '。只报告失败节点与真实原因，等待用户决定，绝不自动重试。' : '')
     + '\n按真实 ID 逐张核对身份、花纹、背景、手脚道具及跨图风格。已实际送达的附图直接看，缺图同轮并发 view_image（共最多 6 张，detail=normal；仅局部争议再 high + crop）。未送达不得判通过。'
     + '\n看过像素后同批逐 ID 调 confirm_character_anchor(nodeId,kind=three-view,role,review)，主体用 protagonist，场景用 scene。合格填 ok，明确违规填 rework。pending_ai 不等于通过；全部通过才继续既定计划，完整制片再完成 anchor_runs。'
@@ -160,7 +167,10 @@ export function buildStaticSystemPrefix(input: {
   return `${SYSTEM_PROMPT}\n${operatingPrompt('', '')}\n\n${pacing}\n${CHANNEL_RULES}${skillBlock}`;
 }
 
-export function buildClosingPrompt(isProductionWorkflow: boolean): string {
+export function buildClosingPrompt(isProductionWorkflow: boolean, waitingApproval = false): string {
+  if (waitingApproval) {
+    return '用中文简短回复，不调用工具。当前只在等待运行审批，尚未交付。仅说明已准备好的节点，引导用户查看下方审批卡并确认运行，不提前汇报成片或验收情况。';
+  }
   const delivery = '用中文汇报，不调用工具。最终交付限 100 字以内（不含链接 URL），不复述过程与规格清单，保留必要的验收盲区说明。';
   return delivery + (isProductionWorkflow
     ? '仅在制作中且用户要求导演级完整汇报时附节点状态或分镜摘要表。否则只说当前结果、实际问题与待审批事项，涉及计费须明确。'

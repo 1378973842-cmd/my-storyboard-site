@@ -22,7 +22,7 @@ import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
 
 
 
-import { collectAskCards, containsPlan, formatAskAnswerForLlm, normalizeAskCards, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
+import { askUploadReferences, collectAskCards, containsPlan, formatAskAnswerForLlm, normalizeAskCards, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
 import { actionReasonText, interpretCanvasProposalText, normalizeCanvasActions, recoverCanvasProposalSummary, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
 import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { mediaRunState, parseRunStates } from '../core/effectLedger.js';
@@ -622,6 +622,7 @@ export function registerCanvasAgentRoutes(
     const body = (req.body || {}) as ChatBody;
     const askBatch = parseAskAnswers(body.askAnswers);
     const askAnswer = askBatch.length ? null : parseAskAnswer(body.askAnswer);
+    const uploadRefs = askUploadReferences(askAnswer ? [askAnswer] : askBatch);
     const message = askBatch.length || askAnswer ? '' : String(body.message || '').trim();
     const continueJobId = String(body.continueJobId || '').trim();
     const regenerate = body.regenerate === true;
@@ -639,7 +640,7 @@ export function registerCanvasAgentRoutes(
       return res.status(400).json({ error: '缺少消息内容' });
     }
     // 继续下一步：这一轮没有用户原话，给模型一句明确的续跑指令。
-    const turnMessage = message
+    const turnMessage = message || uploadRefs
       || (continueJobId
         ? '（继续）上一批结构已经落板。如果还差结构步骤就继续提交；不要提交运行；没有可做的就只回复完成。'
         : '');
@@ -698,7 +699,7 @@ export function registerCanvasAgentRoutes(
           db,
           req.authUser?.id || '',
           conversation.id,
-          message,
+          message || uploadRefs,
         );
         effectedNodes = readConversationEffected(db, req.authUser?.id || '', conversation.id);
         // 继续下一步：沿用同一份作业，只把它推回 running，步数 +1。
@@ -881,22 +882,23 @@ export function registerCanvasAgentRoutes(
       return;
     }
 
+    const historyMessage = (item: NonNullable<typeof body.messages>[number]) => {
+      const earlierBatch = parseAskAnswers(item.askAnswers);
+      if (earlierBatch.length) return { role: 'user' as const, content: earlierBatch.map(formatAskAnswerForLlm).join('\n') };
+      const earlier = parseAskAnswer(item.askAnswer);
+      if (earlier) return { role: 'user' as const, content: formatAskAnswerForLlm(earlier) };
+      const text = String(item.content || '').slice(0, 6000);
+      // 自动生成通知不是用户发言，转成 system，避免模型把它当成修改要求。
+      if (item.role !== 'assistant' && text.startsWith('[[自动]]')) {
+        return { role: 'system' as const, content: `[系统通知] 生成状态更新（不是用户发言，不代表用户提出修改）：${text.slice(6)}` };
+      }
+      return {
+        role: item.role === 'assistant' ? 'assistant' as const : 'user' as const,
+        content: text,
+      };
+    };
     const mappedHistory = (Array.isArray(body.messages) ? body.messages : [])
-      .map((item) => {
-        const earlierBatch = parseAskAnswers(item.askAnswers);
-        if (earlierBatch.length) return { role: 'user' as const, content: earlierBatch.map(formatAskAnswerForLlm).join('\n') };
-        const earlier = parseAskAnswer(item.askAnswer);
-        if (earlier) return { role: 'user' as const, content: formatAskAnswerForLlm(earlier) };
-        const text = String(item.content || '').slice(0, 6000);
-        // 自动生成通知不是用户发言，转成 system，避免模型把它当成修改要求。
-        if (item.role !== 'assistant' && text.startsWith('[[自动]]')) {
-          return { role: 'system' as const, content: `[系统通知] 生成状态更新（不是用户发言，不代表用户提出修改）：${text.slice(6)}` };
-        }
-        return {
-          role: item.role === 'assistant' ? 'assistant' as const : 'user' as const,
-          content: text,
-        };
-      })
+      .map(historyMessage)
       .filter((item) => item.content.trim());
     // storyboard_runs 已进入成片阶段：历史只留最近 6 条，参数与产物在账本里。
     const stageBeforeHistory = conversation ? String(readTaskState(conversation.id)?.current || '') : '';
@@ -2420,13 +2422,15 @@ export function registerCanvasAgentRoutes(
           );
           if (Number.isFinite(pct)) lastStoredRemainingPercent = pct;
         }
-        const storedGroups = storedMessages
-          .filter((message) => message.role === 'assistant' && Array.isArray((message.metadata as { turnToolMessages?: unknown }).turnToolMessages))
-          .map((message) => storedTurnToolGroup(
-            String(message.content || ''),
-            ((message.metadata as { turnToolMessages?: TurnToolMessage[] }).turnToolMessages || []),
-          ))
-          .filter((group) => group.messages.length > 0);
+        const storedGroups = storedMessages.flatMap((message, index) => {
+          const { turnToolMessages, traceBlocks } = message.metadata;
+          if (message.role !== 'assistant' || !Array.isArray(turnToolMessages)) return [];
+          const prior = storedMessages[index - 1];
+          const anchor = prior?.role === 'user' && !message.content.trim()
+            ? historyMessage({ ...prior.metadata, role: prior.role, content: prior.content }).content : '';
+          return [storedTurnToolGroup(message.content, turnToolMessages, traceBlocks,
+            isStoryboardRunsStage ? anchor.slice(0, 1500) : anchor)];
+        });
         historyForReplay = replayTurnToolHistory(historyForPrompt, storedGroups);
       } catch (error) {
         console.warn('[canvas-agent] turn tool replay skipped:', error instanceof Error ? error.message : String(error));
@@ -2523,12 +2527,18 @@ export function registerCanvasAgentRoutes(
       ...recoveryJobs,
     });
     const spec = activeTaskSpec(stageData.taskSpec, snapshot, liveCanvasForVideoEdit);
+    const autoReview = automatic && reviewTurn ? {
+      spec,
+      videoAction: spec?.steps?.find(step => step.id === 'video')?.action
+        || (snapshot?.directNodes ? snapshot.progress.steps.find(step => step.id === 'video')?.action : undefined),
+    } : undefined;
     const lightTask = !taskBefore && !autoTask && Boolean(spec || ((snapshot?.directNodes || single) && snapshot.progress.status !== 'completed'));
     const earlierText = buildCompactSummaryReminder(compacted.digest, workflowActiveForPrompt, lightTask);
     const taskStateForPrompt = taskStatePrompt(taskForTurn).slice(0, 5000)
       + formatPendingProgressContext(snapshot?.progress, single ? [single.node] : snapshot?.directNodes, recoveryJobs)
       + formatTaskSpecContext(spec)
-      + referenceReviewRules(reviewTurn || reviews.some(r => r.status !== 'ok') ? reviews : [], [...failedIds]);
+      + referenceReviewRules(reviewTurn || reviews.some(r => r.status !== 'ok') ? reviews : [], [...failedIds],
+        pendingIds.length ? autoReview : undefined);
     // 计划回执、参考图自动唤醒通常没有视频关键词，仍需沿用已确认的轻量视频策略。
     const pendingPlanVideo = snapshot?.directNodes && snapshot.progress.steps.some(step => step.id === 'video' && !step.done);
     const activeMediaIds = new Set([...(single?.ready ? [single.node.id] : []), ...wakeIds]);
@@ -2553,7 +2563,7 @@ export function registerCanvasAgentRoutes(
     // 上轮普通询问的答复可以交付；拒审、取消、跳过或要求重做均不代表接受成品。
     const answers = askAnswer ? [askAnswer] : askBatch;
     const answerText = answers.flatMap(a => [...a.selected, a.input || '']).join(' ');
-    const accepting = answers.length > 0 && !single?.versionChanged
+    const accepting = answers.length > 0 && !uploadRefs && !single?.versionChanged
       && answers.every(a => !a.skipped && (a.mode === 'single' || a.mode === 'multiple'))
       && !deliveryBlocked(answerText, true);
     const eligible = single?.ready && snapshot.progress.status !== 'completed' && !cancelMarker
@@ -3112,11 +3122,7 @@ export function registerCanvasAgentRoutes(
           messages,
           contextRemaining: () => contextRemaining,
           canRequestTools: () => !terminalToolSeen && usedToolCalls < MAX_TURN_TOOL_CALLS,
-          autoReferenceReview: automatic && reviewTurn ? {
-            rows: reviews,
-            videoAction: spec?.steps?.find(step => step.id === 'video')?.action
-              || (snapshot?.directNodes ? snapshot.progress.steps.find(step => step.id === 'video')?.action : undefined),
-          } : undefined,
+          autoReferenceReview: autoReview ? { rows: reviews, videoAction: autoReview.videoAction } : undefined,
           callTurnModel: (nextMessages, useTools, signal, includeThinking, feedback) =>
             callTurnModel(model, nextMessages, useTools, signal, false, includeThinking, feedback),
           parseToolCalls,
@@ -3227,7 +3233,7 @@ export function registerCanvasAgentRoutes(
             sendEvent(res, { type: 'tool', log });
           },
           isProductionWorkflow: () => isProductionWorkflow(),
-          closingPrompt: () => buildClosingPrompt(isProductionWorkflow()),
+          closingPrompt: waiting => buildClosingPrompt(isProductionWorkflow(), waiting),
           pendingRunCount: () => pendingLiveRuns().length,
           signal: controller.signal,
         });
@@ -5292,7 +5298,7 @@ export function registerCanvasAgentRoutes(
           });
           const closingPromptMessage = {
             role: 'user',
-            content: buildClosingPrompt(isProductionWorkflow()),
+            content: buildClosingPrompt(isProductionWorkflow(), runApprovalIds.length > 0),
           };
           const firstMessage = Array.isArray((first as { choices?: unknown }).choices)
             ? ((first as { choices: Array<{ message?: Record<string, unknown> }> }).choices[0]?.message)

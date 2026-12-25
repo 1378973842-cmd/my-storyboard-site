@@ -97,7 +97,7 @@ export type LiveReactDeps = {
     messages: Array<Record<string, unknown>>,
     images: VisionInput[],
   ) => Promise<void>;
-  closingPrompt: string | (() => string);
+  closingPrompt: string | ((waitingApproval: boolean) => string);
   pendingRunCount?: () => number;
   isProductionWorkflow?: boolean | (() => boolean);
   guardUnexecutedClaims?: boolean;
@@ -572,11 +572,11 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   deps.stripTransientVision?.();
   const finalText = deps.visibleText(first).trim();
   if (stopReason === 'budget' || (executedToolThisTurn && !finalText && stopReason === 'none' && !isReactBreakTool(deps.parseToolCalls(first)[0]?.function.name || ''))) {
-    const resolvedClosingPrompt = typeof deps.closingPrompt === 'function'
-      ? deps.closingPrompt()
-      : deps.closingPrompt;
     const hasAsk = deps.parseToolCalls(first).some(call => call.function.name === 'ask_user');
     const count = hasAsk ? 0 : deps.pendingRunCount?.() || 0;
+    const resolvedClosingPrompt = typeof deps.closingPrompt === 'function'
+      ? deps.closingPrompt(count > 0)
+      : deps.closingPrompt;
     const notice = count > 0
       ? `\n系统将在本轮结束后自动为这 ${count} 个新建节点弹出运行审批卡，请引导用户在下方审批卡确认，不要声称审批卡未发出，也不要声称已批准或已运行。` : '';
     const prompt = stopReason === 'budget'

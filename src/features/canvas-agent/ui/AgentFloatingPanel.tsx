@@ -54,7 +54,7 @@ import { isInfiniteCanvasEditorOpen, applyServerCanvasMutation, observeCanvasMut
 import { CANVAS_GENERATOR_TYPES, approvalNodePreviews, editApprovalParameter, type ApprovalControl, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
 import { referenceClampLabels } from '../core/referencePrompt';
-import { approveRunCard, parseAskAnswer, parseAskAnswers } from '../core/askCard';
+import { approveRunCard, askUploadReferences, parseAskAnswer, parseAskAnswers } from '../core/askCard';
 import { pendingExecutionFeedback, proposalWaitsForClick } from '../core/proposal';
 import {
   deliverProposalDone,
@@ -3006,7 +3006,7 @@ export function AgentFloatingPanel({
     const history = buildChronologicalHistory(messages, prior);
     const { controller, current, onEvent, release } = beginAgentStream(assistantMessage.id, answers[0].mode === 'plan');
     void streamCanvasAgent({
-      message: '',
+      message: askUploadReferences(answers),
       model: agentModel,
       askAnswers: answers,
       messages: history,
@@ -4615,7 +4615,7 @@ export function AgentFloatingPanel({
                               return (
                                 <div key={card.id}>
                                   <span>{card.question}</span>
-                                  <strong>{answer?.skipped ? '已跳过' : answer?.input || answer?.selected.join('、') || '已忽略'}</strong>
+                                  <strong>{answer?.skipped ? '已跳过' : [...(answer?.selected || []), answer?.input, ...(answer?.uploads || []).map(n => n.title)].filter(Boolean).join('、') || '已忽略'}</strong>
                                 </div>
                               );
                             })}
@@ -4973,7 +4973,7 @@ export function AgentFloatingPanel({
                 </div>
               ) : questions.length ? (
                 <div className="canvas-agent-ask-dock">
-                  <AskPager key={questionId} cards={questions} onSubmit={(answers) => submitAsks(questionId, answers)} />
+                  <AskPager key={questionId} cards={questions} onUpload={importMediaFilesForAgent} onSubmit={(answers) => submitAsks(questionId, answers)} />
                 </div>
               ) : null}
               {!plan && approvals.length ? (

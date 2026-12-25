@@ -100,7 +100,8 @@ html.canvas-image-edit-open .canvas-agent-layer {
 
 .canvas-agent-header {
   position: relative;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
   align-items: center;
   gap: 8px;
   min-width: 0;
@@ -205,17 +206,16 @@ html.canvas-image-edit-open .canvas-agent-layer {
   height: 15px;
 }
 
-.canvas-agent-session {
-  display: inline-flex;
-  flex: 0 1 auto;
+.canvas-agent-header > .canvas-agent-session {
+  justify-self: start;
+  box-sizing: border-box;
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
   align-items: center;
   justify-content: flex-start;
   gap: 5px;
-  padding: 4px 8px;
-  margin-left: -8px;
+  padding: 4px 0;
   border-radius: 8px;
   color: #e5e2e1;
   font-size: 13.5px;
@@ -235,6 +235,8 @@ html.canvas-image-edit-open .canvas-agent-layer {
 }
 
 .canvas-agent-session span {
+  min-width: 0;
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1856,6 +1858,22 @@ html.canvas-image-edit-open .canvas-agent-layer {
 .canvas-agent-ask-list .is-picked i {
   background: #ffb866;
   color: #131313;
+}
+
+.canvas-agent-ask-entry {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.canvas-agent-ask-entry label {
+  min-width: 0;
+  flex: 1;
+}
+
+.canvas-agent-ask-entry button {
+  width: auto;
+  flex: none;
 }
 
 .canvas-agent-ask-list input {

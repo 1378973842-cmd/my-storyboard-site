@@ -653,11 +653,12 @@ function appendAutoReferenceEdges(
   return newEdges;
 }
 
-// 两条落板路径共用同一份节点差量。分组只参与布局，不接收连线，也不增加运行目标。
+// 分组只读本批引用，不改写连线或增加运行目标。
 export function groupedCreationOps(
   existing: Record<string, unknown>[],
   created: Record<string, unknown>[],
   hints: (Record<string, unknown> | undefined)[],
+  autoEdges?: readonly Record<string, unknown>[],
 ): CanvasPatchOp[] {
   if (!created.length) return [];
   const assets = created.map((node, i) => {
@@ -674,7 +675,11 @@ export function groupedCreationOps(
   });
   const before = new Map(existing.map(node => [node.id, node]));
   const ops: CanvasPatchOp[] = [];
-  for (const node of planAssetGroups(existing as AssetNode[], assets)) {
+  // 实时路径已有真实连线；兼容路径的连线已插桩到提示词，只在副本上解析。
+  const sourcesOf = (video: AssetNode) => autoEdges
+    ? autoEdges.filter(edge => edge.to === video.id).map(edge => String(edge.from))
+    : collectReferencedNodeIds({ ...video }, {});
+  for (const node of planAssetGroups(existing as AssetNode[], assets, sourcesOf)) {
     const old = before.get(node.id);
     if (!old) {
       ops.push({ op: 'upsert_node', node });
@@ -788,7 +793,7 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     const deprecated = markReplacedNodeDeprecated(nodes, replacedId, String(created[index].id));
     if (deprecated) updated.push(deprecated);
   });
-  const ops = groupedCreationOps(nodes.slice(0, doc.nodes.length), created, requests.map(r => r.raw));
+  const ops = groupedCreationOps(nodes.slice(0, doc.nodes.length), created, requests.map(r => r.raw), autoEdges);
   for (const node of updated) {
     ops.push({
       op: 'patch_node',

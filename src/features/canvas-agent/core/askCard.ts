@@ -1,7 +1,7 @@
 // 提问走卡片。答案是结构化字段，不进用户消息正文。
 // 审批卡只在跑节点前出现，选项固定两个，一次批准只放行列出的节点各一次。
 
-export const ASK_MODES = ['single', 'multiple', 'plan', 'approve_run_node'] as const;
+export const ASK_MODES = ['single', 'multiple', 'upload', 'plan', 'approve_run_node'] as const;
 const PLAN_CHOICES = ['同意开始', '修改意见', '取消'];
 export type AskMode = (typeof ASK_MODES)[number];
 
@@ -29,6 +29,7 @@ export type AskCard = {
   node_keys?: string[];
   context?: string;
   spec?: PlanSpec;
+  required?: boolean;
 };
 
 export type AskAnswer = {
@@ -37,6 +38,7 @@ export type AskAnswer = {
   question?: string;
   selected: string[];
   input?: string;
+  uploads?: Array<{ id: string; title: string }>;
   /** 用户主动跳过卡片：未回答，不等于同意、默认或拒绝。 */
   skipped?: boolean;
 };
@@ -159,13 +161,21 @@ export function readPlanCard(input: unknown): { plan?: AskCard; issue?: string }
 
 function oneCard(value: unknown, index: number): AskCard | null {
   const raw = record(value);
-  const mode = String(raw.mode || '').trim();
+  const mode = raw.mode === 'multi' ? 'multiple' : String(raw.mode || '').trim();
   if (mode === 'plan') return readPlanCard(raw).plan ?? null;
-  if (mode !== 'single' && mode !== 'multiple' && mode !== 'approve_run_node') return null;
+  if (mode !== 'single' && mode !== 'multiple' && mode !== 'upload' && mode !== 'approve_run_node') return null;
   // 有的模型把问题写在 title 而不是 question。
   const question = String(raw.question || raw.title || '').trim()
     // 方案/方向/分镜在卡片上方，模型常误写成「以下方案」。
     .replace(/以下(?=[^。！？]*(?:方案|方向|分镜))/, '以上');
+  if (mode === 'upload') {
+    const placeholder = String(raw.placeholder || raw.hint || '可补充说明或粘贴图片').trim();
+    return {
+      id: String(raw.id || '').trim() || `ask-${index}`, mode,
+      question: question || '请上传参考图', required: raw.required === true,
+      options: [{ type: 'input', placeholder }],
+    };
+  }
   if (!question) return null;
   const nodeKey = String(raw.node_key || '').trim();
   const context = String(raw.context || raw.lead || raw.导语 || '').trim();
@@ -404,6 +414,7 @@ export function collectAskCards(toolAsks: unknown[], prose: string, executeNodeI
 }
 
 export function defaultAskAnswer(card: AskCard): AskAnswer {
+  if (card.mode === 'upload' && card.required) throw new Error('请先上传图片。');
   if (card.mode === 'plan') throw new Error('执行计划需要明确选择，不能跳过。');
   return {
     cardId: card.id,
@@ -423,10 +434,15 @@ export function parseAskAnswers(value: unknown): AskAnswer[] {
   });
 }
 
+/** 答复仅保存已落板节点，不把本地文件、临时 URL 或授权字段带入会话。 */
+export function askUploadReferences(answers: readonly AskAnswer[]): string {
+  return answers.flatMap(answer => answer.uploads || []).map(node => `{{${node.id}}}`).join(' ');
+}
+
 export function parseAskAnswer(value: unknown): AskAnswer | null {
   const raw = record(value);
   const cardId = String(raw.cardId || '').trim();
-  const mode = String(raw.mode || '').trim();
+  const mode = raw.mode === 'multi' ? 'multiple' : String(raw.mode || '').trim();
   if (!cardId) return null;
   if (mode === 'plan') {
     if (raw.skipped || raw.node_keys != null || raw.node_key != null
@@ -436,7 +452,7 @@ export function parseAskAnswer(value: unknown): AskAnswer | null {
     if (choice === '修改意见' ? !input : raw.input !== undefined) return null;
     return { cardId, mode, selected: [choice], ...(input ? { input } : {}) };
   }
-  if (mode !== 'single' && mode !== 'multiple' && mode !== 'approve_run_node') return null;
+  if (mode !== 'single' && mode !== 'multiple' && mode !== 'upload' && mode !== 'approve_run_node') return null;
   const selected = Array.isArray(raw.selected)
     ? raw.selected.map((item) => String(item || '').trim()).filter(Boolean)
     : [];
@@ -453,8 +469,15 @@ export function parseAskAnswer(value: unknown): AskAnswer | null {
     return { cardId, mode, selected, ...(question ? { question } : {}) };
   }
   if (mode === 'single' && selected.length > 1) return null;
-  if (!selected.length && !input) return null;
-  return { cardId, mode, selected, ...(question ? { question } : {}), ...(input ? { input } : {}) };
+  if (mode === 'upload' && selected.length) return null;
+  const uploads = Array.isArray(raw.uploads) ? raw.uploads.flatMap(item => {
+    const { id, title } = record(item);
+    if (typeof id !== 'string' || !/^img_[\w-]+$/.test(id)) return [];
+    return [{ id, title: displayText(title, 120) || '上传图片' }];
+  }) : [];
+  if (!selected.length && !input && !uploads.length) return null;
+  return { cardId, mode, selected, ...(question ? { question } : {}), ...(input ? { input } : {}),
+    ...(uploads.length ? { uploads } : {}) };
 }
 
 export function isRunApproved(answer: AskAnswer | null | undefined): boolean {
@@ -475,7 +498,10 @@ export function formatAskAnswerForLlm(answer: AskAnswer): string {
     }
     return '[问题已跳过] 用户跳过了该问题（skipped_by_user，未回答 ≠ 同意/默认；该待决项暂缓推进，不要立刻重发同一张卡，可继续推进不依赖该项的其他工作并在正文保留为开放问题）。';
   }
-  if (answer.mode !== 'approve_run_node') return `askAnswer:${JSON.stringify(answer)}`;
+  if (answer.mode !== 'approve_run_node') {
+    const refs = askUploadReferences([answer]);
+    return `askAnswer:${JSON.stringify(answer)}` + (refs ? '\n本次已上传到画布：' + refs : '');
+  }
   const selected = String(answer.selected[0] || '');
   if (selected === RUN_EXPIRED) {
     return '[运行审批已失效] 上一张运行审批卡已过期作废（节点参数或上游在批准前已变更，或页面已刷新）。本次并未提交运行、未扣费，严禁声称「已批准运行」；请先核对节点当前最新参数，如需运行请直接重新发起运行审批。';

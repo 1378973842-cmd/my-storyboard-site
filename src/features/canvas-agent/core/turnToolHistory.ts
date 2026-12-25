@@ -2,6 +2,8 @@ export type TurnToolMessage = Record<string, unknown>;
 
 export type StoredTurnToolGroup = {
   assistantText: string;
+  /** 空正文不会进入压缩后的历史，改用同轮用户消息定位。 */
+  afterUser?: string;
   messages: TurnToolMessage[];
   hasLoadSkill: boolean;
   chars: number;
@@ -119,16 +121,25 @@ export function isTurnToolMessagesPaired(messages: readonly TurnToolMessage[]): 
   return true;
 }
 
-export function storedTurnToolGroup(assistantText: string, messages: readonly TurnToolMessage[]): StoredTurnToolGroup {
+export function storedTurnToolGroup(
+  assistantText: string, messages: readonly TurnToolMessage[], traceBlocks?: unknown, afterUser?: string,
+): StoredTurnToolGroup {
   const clean = sanitizeTurnToolMessages(messages);
+  const needsText = !assistantText.trim() && clean.length > 0;
+  if (needsText) {
+    const visible = Array.isArray(traceBlocks) ? traceBlocks.flatMap(block =>
+      block?.type === 'text' && typeof block.text === 'string' ? [stripImages(block.text).trim()] : []) : [];
+    assistantText = visible.filter(Boolean).join('\n').slice(0, 6000) || '本轮工具调用已结束。';
+  }
   return {
     assistantText: String(assistantText || '').trim(),
+    ...(needsText ? { afterUser: afterUser?.trim() || '' } : {}),
     messages: clean,
     hasLoadSkill: clean.some((message) => {
       const calls = toolCallsOf(message);
       return calls.some((call) => isSkill(String((call.function as Record<string, unknown> | undefined)?.name || '')));
     }),
-    chars: JSON.stringify(clean).length,
+    chars: JSON.stringify(clean).length + (needsText ? JSON.stringify(assistantText).length : 0),
   };
 }
 
@@ -149,7 +160,7 @@ function compactSkillGroup(group: StoredTurnToolGroup): StoredTurnToolGroup {
     const content = JSON.stringify({ tool, chars, truncated: true, hint: '历史技能正文已省略，按需用原参数重读。' });
     return content.length < chars ? { ...message, content } : message;
   });
-  return { ...group, messages, chars: JSON.stringify(messages).length };
+  return { ...group, messages, chars: group.chars - JSON.stringify(group.messages).length + JSON.stringify(messages).length };
 }
 
 /** 最近 3 组共用同一预算，精简后仍放不下的组整组跳过。 */
@@ -158,7 +169,7 @@ export function replayTurnToolHistory(
   groups: readonly StoredTurnToolGroup[],
   maxChars = 60_000,
 ): TurnToolMessage[] {
-  const candidates = groups.filter((group) => group.messages.length > 0 && group.assistantText);
+  const candidates = groups.filter((group) => group.messages.length > 0);
   const selected = new Set<StoredTurnToolGroup>();
   let used = 0;
   for (let index = candidates.length - 1; index >= 0 && selected.size < 3; index -= 1) {
@@ -170,13 +181,27 @@ export function replayTurnToolHistory(
   }
   if (!selected.size) return [...history];
   const byText = new Map<string, StoredTurnToolGroup>();
+  const after = new Map<number, StoredTurnToolGroup>();
+  let before = history.length;
   for (const group of selected) {
+    if (group.afterUser !== undefined) {
+      // 从新到旧匹配仍在窗口内的用户答复。不能把压缩边界外的旧工具追加到当前轮。
+      for (let i = before - 1; i >= 0; i--) {
+        const item = history[i];
+        if ((item.role !== 'user' && item.role !== 'system') || String(item.content || '').trim() !== group.afterUser) continue;
+        if (history[i + 1]?.role === 'assistant') continue;
+        after.set(i, group);
+        before = i;
+        break;
+      }
+      continue;
+    }
     byText.set(group.assistantText, group);
     byText.set(group.assistantText.slice(0, 120), group);
   }
   const usedGroups = new Set<StoredTurnToolGroup>();
   const output: TurnToolMessage[] = [];
-  for (const message of history) {
+  for (const [index, message] of history.entries()) {
     const role = String(message.role || '');
     const text = String(message.content || '').trim();
     const group = role === 'assistant'
@@ -187,6 +212,8 @@ export function replayTurnToolHistory(
       usedGroups.add(group);
     }
     output.push(message);
+    const missing = after.get(index);
+    if (missing) output.push(...missing.messages, { role: 'assistant', content: missing.assistantText });
   }
   return output;
 }

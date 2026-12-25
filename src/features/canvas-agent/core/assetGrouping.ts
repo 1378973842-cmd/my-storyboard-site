@@ -112,13 +112,18 @@ function layoutFrame(board: Map<string, AssetNode>, frame: AssetNode, members: A
   const { positions, ...bounds } = assetFrameGeometry(board, frame, members);
   members.forEach((node, i) => board.set(node.id, {
     ...node, ...positions[i],
-    agentAssetKind: frame.agentGroup.kind, agentGroupKey: frame.agentGroup.key,
+    // 混合组只共享布局，参考图不能被改成 delivery。
+    agentAssetKind: frame.agentGroup.key.startsWith('production:') ? node.agentAssetKind : frame.agentGroup.kind,
+    agentGroupKey: frame.agentGroup.key,
   }));
   board.set(frame.id, { ...frame, ...bounds, items: members.map(node => node.id) });
 }
 
 /** 输入为已分配真实 ID 的节点。返回完整节点列表，仅整理本批触及的类别，不接收或改写连线。 */
-export function planAssetGroups(existing: readonly AssetNode[], created: readonly CreatedAsset[]): AssetNode[] {
+export function planAssetGroups(
+  existing: readonly AssetNode[], created: readonly CreatedAsset[],
+  sourcesOf?: (video: AssetNode) => readonly string[],
+): AssetNode[] {
   const board = new Map(existing.map(n => [n.id, n]));
   const containers = [...existing, ...created].filter(isContainer);
   const owners = new Map<string, string>();
@@ -128,6 +133,8 @@ export function planAssetGroups(existing: readonly AssetNode[], created: readonl
     for (const id of group.items) owners.set(id, owners.has(id) ? '' : group.id);
   }
   const touched = new Map<string, GroupSpec>();
+  const candidates = new Map<string, AssetNode[]>();
+  const singleVideo = created.filter(n => n.type === 'video').length === 1;
   for (const input of created) {
     if (!input.id || board.has(input.id)) continue;
     const { assetKind, groupLabel, ...node } = input;
@@ -135,11 +142,25 @@ export function planAssetGroups(existing: readonly AssetNode[], created: readonl
     if (spec) {
       node.agentAssetKind = spec.kind;
       node.agentGroupKey = spec.key;
-      touched.set(spec.key, spec);
+      if (sourcesOf && singleVideo && node.type === 'video' && spec.kind === 'delivery') {
+        const sources = new Set(sourcesOf(node));
+        const images = [...existing, ...created].filter(n =>
+          sources.has(n.id) && ['image', 'generator', 'imageRepairAgent'].includes(n.type));
+        const ref = images[0];
+        if (images.length === 1 && existing.includes(ref) && movable(ref) && !owners.has(ref.id)) {
+          const key = `production:${node.id}`;
+          const title = [...cleanLabel(node.title || node.floatTitle || node.name)].slice(0, 18).join('')
+            .replace(/(?:[\s·_-]*(?:制作|动画|视频|成片|短片))+$/, '');
+          touched.set(key, { kind: 'delivery', key, label: (title || '视频') + '制作' });
+          candidates.set(key, [ref, node]);
+          owners.set(ref.id, key);
+          owners.set(node.id, key);
+        }
+      }
+      if (!owners.has(node.id)) touched.set(spec.key, spec);
     }
     board.set(node.id, node);
   }
-  const candidates = new Map<string, AssetNode[]>();
   for (const node of board.values()) {
     if (isContainer(node) || !movable(node) || owners.has(node.id)) continue;
     const key = groupSpec(node)?.key;
