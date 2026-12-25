@@ -2521,9 +2521,14 @@ export function registerCanvasAgentRoutes(
       + referenceReviewRules(reviewTurn || reviews.some(r => r.status !== 'ok') ? reviews : [], [...failedIds]);
     // 计划回执、参考图自动唤醒通常没有视频关键词，仍需沿用已确认的轻量视频策略。
     const pendingPlanVideo = snapshot?.directNodes && snapshot.progress.steps.some(step => step.id === 'video' && !step.done);
-    const videoIds = new Set([...(single?.ready ? [single.node.id] : []), ...wakeIds, ...currentTurnCitedIds, ...selectedNodeIds, ...taskNodes.map(n => n.id)]);
-    const deliveryVideos = [...videoIds].map(id => observedById.get(id))
-      .filter((node): node is CanvasNodeSnapshot => node?.type === 'video' && currentMediaReady(node));
+    const activeMediaIds = new Set([...(single?.ready ? [single.node.id] : []), ...wakeIds]);
+    const mediaIds = new Set([...activeMediaIds, ...currentTurnCitedIds, ...selectedNodeIds, ...taskNodes.map(n => n.id)]);
+    const deliveryMedia = [...mediaIds].flatMap(id => {
+      const node = observedById.get(id) as CanvasNodeSnapshot | undefined;
+      if (!node || failedIds.has(id) || editedOutputs.has(id) || !currentMediaReady(node) || hasChangedRunConfig(node)) return [];
+      if (node.type === 'video') return [node];
+      return activeMediaIds.has(id) && ['generator', 'image', 'imageRepairAgent', 'audio'].includes(node.type) ? [node] : [];
+    });
     let videoRules = videoStrategyRules(
       turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected || pendingPlanVideo || spec?.duration),
       askAnswer ? [askAnswer] : askBatch, history,
@@ -2548,7 +2553,7 @@ export function registerCanvasAgentRoutes(
         : accepting || /交付|发给我|给我看|查看成[片品]|保留(?:当前|这)(?:版本|版)/.test(turnMessage) && !/别|不|暂缓|取消|是否|能否|[?？吗]/.test(turnMessage)
           && currentTurnCitedIds.every(id => id === single.node.id))
       ? `canvas://${activityCanvasId}/${single.node.id}` : '';
-    videoRules += mediaTurnContext(activityCanvasId, deliveryVideos.slice(0, 12),
+    videoRules += mediaTurnContext(activityCanvasId, deliveryMedia.slice(0, 12),
       Boolean(turnMessage && !automatic && !continueJobId && !answers.length),
       handoff && single.reviewed && !automatic ? single.node.id : undefined);
     if (handoff) videoRules += `\n正式交付时在最终正文中附一次 [作品标题](${handoff})，标题用实际作品名。只检查、待修或失败时不要附交付链接。`;

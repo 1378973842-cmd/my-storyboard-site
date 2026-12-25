@@ -4802,13 +4802,21 @@ function checkAgentVideoCapabilities() {
   assert.match(delivery, /不重复开场/);
   assert.ok(delivery.includes('canvas://board/vid_1') && delivery.includes('"generateAudio":false'));
   assert.doesNotMatch(delivery, /private.mp4/);
-  const h3 = { type: 'video', id: 'vid_h3', model: 'hailuo-h3', generateAudio: false };
+  const h3 = { type: 'video', id: 'vid_h3', model: 'hailuo-h3', duration: 5, resolution: '768P',
+    aspectRatio: '16:9', ratio: '9:16', generateAudio: false };
   assert.equal(videoCapability(h3.model)?.audio, false);
   const keep = mediaTurnContext('board', [h3], false, h3.id);
   assert.match(keep, /可能有声.*播放确认/);
   assert.doesNotMatch(keep, /"generateAudio":false/);
   assert.match(keep, /当前版本.*不要重复调用 view_video.*canvas:\/\//);
   assert.doesNotMatch(mediaTurnContext('board', [h3], false, 'other'), /不要重复调用 view_video/);
+  const wake = mediaTurnContext('board', [h3, { id: 'img', type: 'generator', aspectRatio: ' ', ratio: '3:4',
+    duration: null, model: undefined, resolution: '' }], false);
+  assert.match(wake, /"model":"hailuo-h3","duration":5,"resolution":"768P","ratio":"16:9","audioMayBePresent":true/);
+  assert.match(wake, /"id":"img".*?"ratio":"3:4"/);
+  assert.doesNotMatch(wake, /9:16|undefined|null|":""|15 秒/);
+  assert.match(wake, /用户批准或手动修改.*验收与交付文案以节点当前实际规格为准.*旧时长.*明显偏离.*明显缺陷/);
+  assert.doesNotMatch(opening, /最终执行规格/);
   assert.match(rules, /4\. 单条长视频仅在.*固定角色.*≥3 个空间.*画布无参考图.*询问卡.*不擅自建图.*扣除已有可用参考图.*不立项不强拆.*HappyWan 45s 支持单段就不拆/);
   assert.match(rules, /纯文生直出（0 张，最省，有漂移风险）.*基础一致性（1 张角色图）.*主体与空间折中（推荐，最多 3 张.*2 张主体 \+ 1 张核心场景.*1 张主体 \+ 2 张关键空间/);
   assert.match(rules, /情绪\/类型词.*≥30s.*1 轮 ask_user.*故事方向与画风.*自由输入.*具体画面或短片\/单图直接推进/);
