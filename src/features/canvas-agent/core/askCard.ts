@@ -128,20 +128,39 @@ export function normalizePlanSpec(input: unknown): PlanSpec {
   return spec;
 }
 
+function hasRunTarget(raw: Record<string, unknown>): boolean {
+  const specified = (key: unknown) => key != null && (typeof key !== 'string' || key.trim() !== '');
+  return specified(raw.node_key)
+    || (Array.isArray(raw.node_keys) ? raw.node_keys.some(specified) : specified(raw.node_keys));
+}
+
+/** 与批次预检共享同一套校验。issue 只描述字段，不带模型原文或节点 ID。 */
+export function readPlanCard(input: unknown): { plan?: AskCard; issue?: string } {
+  const list = cardList(input);
+  const raw = record(list[0]);
+  if (list.length !== 1 || String(raw.mode || '').trim() !== 'plan') {
+    return { issue: 'cards 必须且只能包含一张 mode=plan 的卡片' };
+  }
+  if (hasRunTarget(raw) || hasRunTarget(record(input))) {
+    return { issue: '计划卡不能传非空 node_key 或 node_keys' };
+  }
+  const context = [raw.context, raw.content, raw.question]
+    .find((text): text is string => typeof text === 'string' && !!text.trim())?.trim();
+  if (!context) return { issue: '计划正文 context 不能为空' };
+  if (context.length > 4000) return { issue: '计划正文 context 超过 4000 字符' };
+  const spec = normalizePlanSpec(raw.spec);
+  return { plan: {
+    ...(Object.keys(spec).length ? { spec } : {}),
+    id: String(raw.id || 'plan').trim() || 'plan',
+    mode: 'plan', question: '执行计划', context,
+    options: PLAN_CHOICES.map(label => ({ type: 'text', label })),
+  } };
+}
+
 function oneCard(value: unknown, index: number): AskCard | null {
   const raw = record(value);
   const mode = String(raw.mode || '').trim();
-  if (mode === 'plan') {
-    const context = typeof raw.context === 'string' ? raw.context.trim() : '';
-    if (!context || context.length > 4000 || raw.node_keys != null || raw.node_key != null) return null;
-    const spec = normalizePlanSpec(raw.spec);
-    return {
-      ...(Object.keys(spec).length ? { spec } : {}),
-      id: String(raw.id || 'plan').trim() || 'plan',
-      mode, question: '执行计划', context,
-      options: PLAN_CHOICES.map(label => ({ type: 'text', label })),
-    };
-  }
+  if (mode === 'plan') return readPlanCard(raw).plan ?? null;
   if (mode !== 'single' && mode !== 'multiple' && mode !== 'approve_run_node') return null;
   // 有的模型把问题写在 title 而不是 question。
   const question = String(raw.question || raw.title || '').trim()
@@ -191,9 +210,9 @@ export function containsPlan(input: unknown): boolean {
     || (Array.isArray(raw.asks) && raw.asks.some(containsPlan));
 }
 
-export function normalizeAskCards(input: unknown): AskCard[] {
+function cardList(input: unknown): unknown[] {
   const raw = record(input);
-  const list = Array.isArray(input)
+  return Array.isArray(input)
     ? input
     : Array.isArray(raw.cards)
       ? raw.cards
@@ -202,9 +221,15 @@ export function normalizeAskCards(input: unknown): AskCard[] {
         : input && typeof input === 'object'
           ? [input]
           : [];
-  if (list.length !== 1 && containsPlan(list)) return [];
+}
+
+export function normalizeAskCards(input: unknown): AskCard[] {
+  if (containsPlan(input)) {
+    const { plan } = readPlanCard(input);
+    return plan ? [plan] : [];
+  }
   const cards: AskCard[] = [];
-  list.forEach((item, index) => {
+  cardList(input).forEach((item, index) => {
     const card = oneCard(item, index);
     if (card) cards.push(card);
   });

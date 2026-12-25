@@ -9,7 +9,7 @@ import { CONTEXT_NOTICE } from './llmClient.js';
 import { PreflightLimit, type VisionInput } from './visionPreflight.js';
 import { sanitizeErrorForModel } from './mediaInspector.js';
 import type { AgentToolMedia } from '../types.js';
-import { containsPlan, normalizeAskCards } from '../core/askCard.js';
+import { containsPlan, readPlanCard } from '../core/askCard.js';
 
 export type LiveToolCall = {
   id: string;
@@ -42,7 +42,7 @@ function failureCategory(message: string): string {
     .replace(/\s+/g, ' ').trim();
 }
 
-export type RoundFeedback = { hasImages: boolean; failed: boolean };
+export type RoundFeedback = { hasImages: boolean; failed: boolean; repairPlan?: boolean };
 
 /** 只按本次请求的新证据选档，避免历史附图或已修复的工具错误让后续轮一直高耗。 */
 export function resolveTurnReasoningEffort(input: {
@@ -103,6 +103,7 @@ export type LiveReactDeps = {
   guardUnexecutedClaims?: boolean;
   guardUnfulfilledNarration?: boolean;
   signal: AbortSignal;
+  onBatchChecked?: (calls: LiveToolCall[], issue?: string) => void;
   onToolStart?: (call: LiveToolCall) => void;
   onToolLog?: (call: LiveToolCall, outcome: LiveToolOutcome) => void;
   maxToolRounds?: number;
@@ -126,17 +127,15 @@ export type LiveReactResult = {
 export const LIVE_STOP_TOOL_NAMES = new Set(['ask_user', 'trigger_skill_execution']);
 
 /** 在并发读取、画布落板和运行审批分流之前检查整个调用批次。 */
-export function checkPlanBatch(calls: readonly Pick<LiveToolCall, 'function'>[]) {
+export function checkPlanBatch(calls: readonly Pick<LiveToolCall, 'function'>[]): ReturnType<typeof readPlanCard> {
   for (const call of calls) {
     if (call.function.name !== 'ask_user') continue;
     const args = JSON.parse(call.function.arguments);
     if (!containsPlan(args)) continue;
-    const [plan] = normalizeAskCards(args);
-    if (calls.length !== 1 || plan?.mode !== 'plan') {
-      throw new Error('执行计划必须单卡独占一轮，正文需为 1–4000 字符，不能指定运行节点。本批工具未执行。');
-    }
-    return plan;
+    if (calls.length !== 1) return { issue: '执行计划不能与其他工具调用混批' };
+    return readPlanCard(args);
   }
+  return {};
 }
 
 /** 当前注册的 38 个工具必须全部在这张派发表中有明确归属。 */
@@ -282,14 +281,18 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   let truncatedRetried = false;
   let unexecutedClaimRetried = false;
   let unfulfilledNarrationNudgeCount = 0;
+  let rejectedPlans = 0;
+  let closingCorrection: Record<string, unknown>[] = [];
   const failures = new Map<string, { category: string; count: number }>();
   let budgetReason = '本轮工具调用已达上限。';
   let warned = false;
-  const requestNext = async (feedback?: RoundFeedback) => {
+  const requestNext = async (feedback?: RoundFeedback, correction?: Record<string, unknown>[]) => {
     const warn = !warned && (deps.contextRemaining?.() ?? 1) <= 0.25;
     if (warn) warned = true;
     try {
-      first = await deps.callTurnModel(warn ? [...deps.messages, CONTEXT_NOTICE] : deps.messages, true, deps.signal, true, feedback);
+      // 被拒批次只用于当次纠偏，不把原始参数写入跨轮工具历史。
+      const history = correction ? [...deps.messages, ...correction] : deps.messages;
+      first = await deps.callTurnModel(warn ? [...history, CONTEXT_NOTICE] : history, true, deps.signal, true, feedback);
       deps.captureThinking(first);
       return true;
     } catch (error) {
@@ -308,7 +311,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     deps.stripTransientVision?.();
     const choice = (first.choices as Array<{
       finish_reason?: string;
-      message?: { tool_calls?: unknown[] };
+      message?: { tool_calls?: unknown[]; reasoning_content?: unknown };
     }> | undefined)?.[0];
     const finishReason = choice?.finish_reason;
     const calls = deps.parseToolCalls(first);
@@ -328,9 +331,40 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     })) {
       throw new Error('模型工具调用参数不完整，本批工具未执行，请重试。');
     }
-    const plan = checkPlanBatch(calls);
-    if (deps.revisingPlan && !plan) throw new Error('修改意见后仅可重新提交执行计划，本批工具未执行。');
     const hardLimit = (deps.contextRemaining?.() ?? 1) <= 0.10;
+    const assistantToolMessage = () => {
+      const reasoning = choice?.message?.reasoning_content;
+      return {
+        role: 'assistant',
+        content: deps.visibleText(first),
+        ...(typeof reasoning === 'string' && reasoning.trim() ? { reasoning_content: reasoning } : {}),
+        tool_calls: calls.map(call => ({ id: call.id, type: 'function', function: call.function })),
+      };
+    };
+    const { plan, issue } = checkPlanBatch(calls);
+    const planIssue = issue || (rejectedPlans > 0 && !plan && calls.length ? '纠正计划时只能重新提交执行计划' : undefined);
+    if (planIssue) {
+      // 先挡住整批，连只读工具也不派发。每个调用都要有对应的 tool 结果。
+      deps.onBatchChecked?.(calls, planIssue);
+      console.warn('[canvas-agent] plan batch rejected', { round: round + 1, calls: calls.length, issue: planIssue });
+      const content = JSON.stringify({
+        status: 'error', code: 'INVALID_PLAN_BATCH',
+        error: planIssue + '。本批工具均未执行。只重提一次 ask_user，cards 仅放一张 mode=plan 卡，正文写在 context（1–4000 字符），省略 node_key 和 node_keys。',
+      });
+      const correction = [assistantToolMessage(), ...calls.map(call => ({ role: 'tool', tool_call_id: call.id, content }))];
+      rejectedPlans += 1;
+      usedActionRounds += 1;
+      if (hardLimit || rejectedPlans >= 3 || usedActionRounds >= 5 || round === maxRounds - 1) {
+        if (!hardLimit) closingCorrection = correction;
+        budgetReason = '执行计划未能提交，已停止重试，被拦截的整批工具均未执行。';
+        stopReason = 'budget';
+        break;
+      }
+      if (!await requestNext({ hasImages: false, failed: true, repairPlan: true }, correction)) break;
+      continue;
+    }
+    if (deps.revisingPlan && !plan && !rejectedPlans) throw new Error('修改意见后仅可重新提交执行计划，本批工具未执行。');
+    if (calls.length) deps.onBatchChecked?.(calls);
     if (!calls.length) {
       if (hardLimit) {
         // 已有完整正文时直接结束，不再启动纠偏重试或重复输出。
@@ -432,22 +466,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       break;
     }
 
-    const firstMessage = Array.isArray((first as { choices?: unknown }).choices)
-      ? ((first as { choices: Array<{ message?: Record<string, unknown> }> }).choices[0]?.message)
-      : undefined;
-    const reasoningContent = typeof firstMessage?.reasoning_content === 'string' && firstMessage.reasoning_content.trim()
-      ? firstMessage.reasoning_content
-      : '';
-    const assistantToolMessage: Record<string, unknown> = {
-      role: 'assistant',
-      content: deps.visibleText(first),
-      ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
-      tool_calls: calls.map((call) => ({
-        id: call.id,
-        type: 'function',
-        function: { name: call.function.name, arguments: call.function.arguments },
-      })),
-    };
+    const assistantMessage = assistantToolMessage();
     const results: Array<Record<string, unknown>> = [];
     const images: VisionInput[] = [];
     const runSingleTool = async (call: LiveToolCall): Promise<LiveToolOutcome> => {
@@ -511,7 +530,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         });
       }
     }
-    deps.messages.push(assistantToolMessage, ...results);
+    deps.messages.push(assistantMessage, ...results);
     executedToolThisTurn = true;
     if (!allReadOnly) usedActionRounds += 1;
     // 按原调用顺序回填整批后收口，不再追加临时视觉输入。
@@ -551,7 +570,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       ? budgetReason + '仅依据实际工具结果汇报已完成的进度、未完成事项和下一步，不再发起工具调用。'
       : resolvedClosingPrompt;
     const closing = await deps.callTurnModel(
-      [...deps.messages, { role: 'user', content: prompt + notice }],
+      [...deps.messages, ...closingCorrection, { role: 'user', content: prompt + notice }],
       false,
       deps.signal,
       false,

@@ -1990,7 +1990,7 @@ export function registerCanvasAgentRoutes(
       const postNames = new Set(postProductionTools.map((tool) => tool.function.name));
       const postToolsEnabled = !process.argv.some((arg) => arg.includes('check.ts'));
       const allTurnTools = [...allCanvasAITools, ...runtimeInspectionTools, ...(postToolsEnabled ? postProductionTools : [])];
-      const turnTools = splitPlanFirst
+      const turnTools = splitPlanFirst || feedback?.repairPlan
         ? allCanvasAITools.filter(tool => tool.function.name === 'ask_user')
         : !isSelfCheckRuntime
         ? allTurnTools
@@ -2172,7 +2172,9 @@ export function registerCanvasAgentRoutes(
         const readOnlyRound = kept.length > 0
           && kept.every((call) => READ_ONLY_TOOL_NAMES.has(call.function.name));
         if (!readOnlyRound) usedToolCalls += 1;
-        if (kept.some((call) => TERMINAL_TOOL_NAMES.has(call.function.name))) terminalToolSeen = true;
+        // 实际 ReAct 请求等整批预检通过后再收口，避免错误计划卡封死纠偏轮。
+        if (isSelfCheckRuntime && kept.some(call => TERMINAL_TOOL_NAMES.has(call.function.name))
+          && !checkPlanBatch(kept).issue) terminalToolSeen = true;
         if (kept.length < calls.length) {
           const choices = (result as { choices?: Array<{ message?: Record<string, unknown> }> }).choices;
           if (choices?.[0]?.message) choices[0].message.tool_calls = kept;
@@ -3114,6 +3116,16 @@ export function registerCanvasAgentRoutes(
           parseToolCalls,
           visibleText: (result) => extractTextLlmMessageContent(model, result),
           captureThinking,
+          onBatchChecked: (calls, issue) => {
+            if (issue) {
+              // 流式参数阶段可能已发出 running，仅撤回占位，不显示失败或留下未结束的工具。
+              for (const call of calls) {
+                sendEvent(res, { type: 'tool', log: { id: call.id, name: call.function.name, label: '', state: 'dismissed' } });
+              }
+              return;
+            }
+            if (calls.some(call => TERMINAL_TOOL_NAMES.has(call.function.name))) terminalToolSeen = true;
+          },
           executeTool: async (call, context) => {
             const startedAt = Date.now();
             try {
@@ -3241,11 +3253,12 @@ export function registerCanvasAgentRoutes(
           // 重试失败就保留原响应，后面还有 safeFirstText 兜底，不会显示 JSON。
         }
       }
-      let toolArgNotice = '';
-      const parsedCalls = liveEngineHandled
+      const decisionCalls = liveEngineHandled
         ? liveDecisionCalls(parseToolCalls(first), terminalToolSeen)
         : parseToolCalls(first);
-      const planCard = checkPlanBatch(parsedCalls);
+      const { plan: planCard, issue: planIssue } = checkPlanBatch(decisionCalls);
+      let toolArgNotice = planIssue || '';
+      const parsedCalls = planIssue ? [] : decisionCalls;
       const knownNodeIds = new Set(effectedNodes.map((node) => node.id));
       try {
         for (const node of readCanvasNodes()) {

@@ -275,7 +275,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'ask_user',
-    description: 'Ask ordinary questions with text choices and one input each. For prerequisite generation or separate video segments, send one plan card (150–250 Chinese characters in context, options: []). Skip plans for standalone images and single text-to-video nodes. Never repeat the card in chat or approve a run.',
+      description: 'For single/multiple, provide question and options with text choices and one input each. For prerequisite generation or separate video segments, send one plan card alone with no other tool calls. Put the plan in context (150–250 Chinese characters), omit node_key/node_keys, question and options. Skip plans for standalone images and single text-to-video nodes. Never repeat the card in chat or approve a run.',
       parameters: objectSchema(
         {
           cards: {
@@ -318,7 +318,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
                 },
                 node_key: { type: 'string' },
               },
-              ['mode', 'question', 'options'],
+              ['mode'],
             ),
           },
         },

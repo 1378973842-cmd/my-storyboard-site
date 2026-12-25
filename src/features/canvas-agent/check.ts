@@ -546,9 +546,23 @@ async function checkPlanApproval() {
   assert.ok(ASK_MODES.includes('plan'));
   const schema = allCanvasAITools.find(t => t.function.name === 'ask_user')!.function.parameters;
   assert.deepEqual(JSON.parse(JSON.stringify(schema)).properties.cards.items.properties.mode.enum, ['single', 'multiple', 'plan']);
+  assert.deepEqual(schema.properties?.cards.items?.required, ['mode']);
+  const askDescription = allCanvasAITools.find(t => t.function.name === 'ask_user')!.function.description;
+  assert.match(askDescription, /single\/multiple.*question and options.*plan.*context.*omit node_key\/node_keys/);
   assert.deepEqual(card.options, ['同意开始', '修改意见', '取消'].map(label => ({ type: 'text', label })));
   for (const context of ['', '  ', null, {}, 'a'.repeat(4001)]) assert.deepEqual(normalizeAskCards({ ...plan, context }), []);
   assert.deepEqual(normalizeAskCards({ ...plan, node_keys: ['n1'] }), []);
+  for (const empty of [{ node_keys: [] }, { node_key: '' }, { node_key: '  ', node_keys: [' ', ''] }]) {
+    assert.deepEqual(normalizeAskCards({ cards: [{ ...plan, ...empty }] }), [card]);
+  }
+  for (const fields of [{ content: plan.context }, { question: plan.context },
+    { context: ' ', content: plan.context, question: '标题' }, { ...plan, content: '备用' }]) {
+    assert.equal(normalizeAskCards({ cards: [{ mode: 'plan', ...fields }] })[0]?.context, plan.context);
+  }
+  assert.equal(normalizeAskCards({ mode: 'plan', content: '字'.repeat(4000) })[0].context?.length, 4000);
+  assert.deepEqual(normalizeAskCards({ mode: 'plan', content: '字'.repeat(4001), question: '短标题' }), []);
+  assert.deepEqual(normalizeAskCards({ ...plan, context: '字'.repeat(4001), content: '短标题' }), []);
+  assert.deepEqual(normalizeAskCards({ cards: [plan], node_key: 'vid_1' }), []);
   assert.ok(schema.properties?.cards.items?.properties?.spec?.properties?.styleSentence);
   assert.equal(card.spec, undefined);
   const fields = schema.properties?.cards.items?.properties?.spec?.properties;
@@ -610,22 +624,71 @@ async function checkPlanApproval() {
   assert.equal(toolEnumsIssue(ask([plan])), '');
   assert.ok(toolEnumsIssue(ask([{ mode: 'approve_run_node' }])));
   let executions = 0;
-  const run = (calls: LiveToolCallShape[], revisingPlan = false) => runLiveReactEngine({
-    first: { choices: [{ message: { role: 'assistant', tool_calls: calls } }] },
-    messages: [], parseToolCalls, revisingPlan, signal: new AbortController().signal,
-    captureThinking: () => {}, visibleText: () => '', closingPrompt: '', hadToolExecution: () => false,
-    callTurnModel: async () => assert.fail('计划必须独占本轮'),
-    executeTool: async () => { executions++; return { content: '{}' }; },
+  const response = (calls: LiveToolCallShape[]) => ({
+    choices: [{ message: { role: 'assistant', reasoning_content: 'plan reasoning', tool_calls: calls } }],
   });
+  const run = async (calls: LiveToolCallShape[], issue?: RegExp, repeat = false, revisingPlan = false) => {
+    let terminalToolSeen = false;
+    let retries = 0;
+    const result = await runLiveReactEngine({
+      first: response(calls), messages: [], parseToolCalls, revisingPlan, signal: new AbortController().signal,
+      captureThinking: () => {}, visibleText: () => '', closingPrompt: '', hadToolExecution: () => false,
+      onBatchChecked(batch, reason) {
+        if (reason) assert.match(reason, issue!);
+        else if (batch.some(c => c.function.name === 'ask_user')) terminalToolSeen = true;
+      },
+      async callTurnModel(history, useTools, _signal, _thinking, feedback) {
+        assert.equal(terminalToolSeen, false);
+        if (!useTools) {
+          assert.ok(repeat);
+          assert.ok(isTurnToolMessagesPaired(history.slice(0, -1)));
+          return response([]);
+        }
+        assert.ok(issue && feedback?.failed && feedback.repairPlan);
+        assert.equal(history[0].reasoning_content, 'plan reasoning');
+        assert.ok(isTurnToolMessagesPaired(history));
+        assert.deepEqual(history.slice(1).map(m => m.tool_call_id), calls.map(call => call.id));
+        for (const message of history.slice(1)) {
+          assert.equal(message.role, 'tool');
+          const error = JSON.parse(String(message.content));
+          assert.equal(error.status, 'error');
+          assert.equal(error.code, 'INVALID_PLAN_BATCH');
+          assert.match(error.error, issue);
+          assert.match(error.error, /本批工具均未执行.*ask_user.*context/);
+          assert.doesNotMatch(error.error, /vid_1|角色定妆/);
+        }
+        retries++;
+        return response(repeat ? calls : [ask([plan])]);
+      },
+      onToolStart: () => assert.fail('被拦截批次不得启动工具'),
+      executeTool: async () => { executions++; return { content: '{}' }; },
+    });
+    assert.equal(result.executedToolThisTurn, false);
+    assert.equal(result.messages.length, 0, '不持久化被拒批次的原始参数');
+    assert.equal(retries, repeat ? 2 : issue ? 1 : 0);
+    assert.equal(terminalToolSeen, !repeat);
+    assert.equal(result.stopReason, repeat ? 'budget' : 'ask');
+    if (!repeat) assert.deepEqual(parseToolCalls(result.first), [ask([plan])]);
+  };
   const create = { id: 'c', function: { name: 'create_canvas_nodes', arguments: '{}' } };
   const trigger = { id: 't', function: { name: 'trigger_skill_execution', arguments: '{}' } };
   for (const batch of [[create, ask([plan])], [ask([plan]), trigger], [create, trigger, ask([plan])],
-    [ask([plan, { mode: 'single', question: '混排' }])], [ask([plan]), ask([plan])]]) {
-    await assert.rejects(run(batch), /执行计划必须单卡/);
+    [ask([plan]), { ...ask([plan]), id: 'ask-plan-2' }]]) {
+    await run(batch, /混批/);
   }
-  await assert.rejects(run([create], true), /修改意见/);
-  assert.equal((await run([ask([plan])])).stopReason, 'ask');
+  await run([ask([plan, { mode: 'single', question: '混排' }])], /一张/);
+  await run([ask([{ ...plan, node_keys: [' ', 'vid_1'] }])], /node_keys/);
+  await run([ask([{ ...plan, node_key: 'vid_1' }])], /node_key/, false, true);
+  await run([ask([{ mode: 'plan' }])], /不能为空/);
+  await run([ask([{ ...plan, context: '字'.repeat(4001) }])], /超过 4000/);
+  await run([create, ask([plan])], /混批/, true);
+  await assert.rejects(run([create], undefined, false, true), /修改意见/);
+  await run([ask([plan])]);
   assert.equal(executions, 0);
+  const route = readFileSync('src/features/canvas-agent/server/registerCanvasAgentRoutes.ts', 'utf8');
+  assert.match(route, /splitPlanFirst \|\| feedback\?\.repairPlan\s*\? allCanvasAITools\.filter\(tool => tool\.function\.name === 'ask_user'\)/);
+  assert.match(route, /onBatchChecked:[^]*?if \(issue\)[^]*?state: 'dismissed'[^]*?return;\s*\}\s*if \(calls\.some[^\n]*terminalToolSeen = true/);
+  assert.doesNotMatch(route, /if \(kept\.some[^\n]*terminalToolSeen = true/);
   assert.match(readFileSync('src/features/canvas-agent/server/liveReactEngine.ts', 'utf8'), /deps\.maxToolRounds \?\? 12/);
   assert.equal(formatFailedToolLabel('create_canvas_nodes', { nodes: [{ nodeType: 'video' }] }), '视频节点创建失败');
   for (const name of allRegisteredTools) assert.doesNotMatch(formatFailedToolLabel(name), /已完成|已直接|已提交/);
