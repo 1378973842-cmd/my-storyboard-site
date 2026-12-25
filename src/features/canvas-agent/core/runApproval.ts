@@ -84,13 +84,20 @@ export function approvedSubset(
   return result.length === chosen.size ? result : [];
 }
 
-/** 用编辑桥在写入前算出的期望差异重建基准，不能直接信任写入后的现场。 */
+/** 只保存旧快照加编辑桥补丁的预期指纹。重绘滞后时也不能继续批准旧值。 */
+export function expectedApprovalEdit(
+  before: ApprovalSnapshot, ids: string[], nodeId: string, patch: Record<string, unknown>,
+): RunScope {
+  const expected = before.nodes.map(node => node.id === nodeId ? { ...node, ...patch } : node);
+  return { nodeIds: [...ids], digest: runScopeDigest(expected, ids, before.connections) };
+}
+
 export function matchesApprovalEdit(
   before: ApprovalSnapshot, after: ApprovalSnapshot, ids: string[], nodeId: string, patch: Record<string, unknown>,
 ): boolean {
-  if (!ids.includes(nodeId)) return false;
-  const expected = before.nodes.map(node => node.id === nodeId ? { ...node, ...patch } : node);
-  return runScopeDigest(expected, ids, before.connections) === runScopeDigest(after.nodes, ids, after.connections);
+  return ids.includes(nodeId) && runScopeMatches(
+    expectedApprovalEdit(before, ids, nodeId, patch), after.nodes, ids, after.connections,
+  );
 }
 
 /** 没有放行就只留结构动作；有放行也只跑卡上列出的那些节点。 */

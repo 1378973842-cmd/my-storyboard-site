@@ -41,7 +41,7 @@ import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, execut
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
 import { ASK_MODES, type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseAskAnswers, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
-import { actionsReleasedForApproval, approvedSubset, matchesApprovalEdit, runScopeDigest, runScopeMatches } from './core/runApproval';
+import { actionsReleasedForApproval, approvedSubset, expectedApprovalEdit, matchesApprovalEdit, runScopeDigest, runScopeMatches } from './core/runApproval';
 import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettlement';
 import { turnStatePrefix } from './core/turnState';
 import { checkStoryboardAgainstDraft } from './core/planCheck';
@@ -6188,7 +6188,26 @@ function checkApprovalSubset() {
     ids, 'b', { ratio: 'wide' }), false);
   const refreshed = { nodeIds: ids, digest: runScopeDigest(after.nodes, ids) };
   assert.deepEqual(approvedSubset(refreshed, after, ids, selected), selected);
-  assert.match(askCardViewSource, /disabled=\{!count \|\| !!promptDraft\}/);
+  assert.match(askCardViewSource, /disabled=\{!allowApprove \|\| !count \|\| !!promptDraft\}/);
+  assert.match(askCardViewSource, /<textarea ref=\{promptRef\}/);
+  // 运行实际布局回调，覆盖异步回填、滚动后保存和已聚焦的首次输入。
+  const layout = new Function('promptRef', 'initialized', 'draft',
+    engineSlice(askCardViewSource, '    const area = promptRef.current;', '  }, [node?.rawPrompt'));
+  const area = { value: '', scrollTop: 200, ownerDocument: { activeElement: null as unknown },
+    setSelectionRange(start: number, end: number) { assert.deepEqual([start, end], [0, 0]); } };
+  const initialized = { current: false };
+  layout({ current: area }, initialized);
+  assert.equal(initialized.current, false);
+  area.value = '雨夜'.repeat(260);
+  layout({ current: area }, initialized);
+  assert.equal(area.scrollTop, 0);
+  area.scrollTop = 80;
+  layout({ current: area }, initialized, '新草稿');
+  layout({ current: area }, initialized);
+  assert.equal(area.scrollTop, 80);
+  area.ownerDocument.activeElement = area;
+  layout({ current: area }, { current: false });
+  assert.equal(area.scrollTop, 80);
   assert.doesNotMatch(approvalPanelSource, /\.\.\.cardNodeKeys, \.\.\.proposalRunIds/);
   // 使用真实选项和写入桥，桩替换 DOM 与保存，验证不能绕过白名单或付费保护。
   const video = { id: 'v', type: 'video', model: 'seedance-2.5-global', resolution: '480p',
@@ -6265,6 +6284,74 @@ function checkApprovalSubset() {
   assert.equal(runScopeMatches(editedScope, [{ ...image, prompt: '外部变更' }], ['g']), false);
   assert.deepEqual(bridge.edit('v', 'prompt', '新的视频提示词'), { prompt: '新的视频提示词' });
   assert.equal(video.resolution, '720p');
+  // U5.1：真实编辑桥 + 面板保存门禁，替换 React 调度与付费派发。旧快照不可在重绘期间放行。
+  const issue = engineSlice(approvalPanelSource, 'const editRunParameter =', 'const approvalCollapsed =');
+  const saveEffect = engineSlice(approvalPanelSource, '    if (!savingEdit || waitingForEditSave)', '  }, [savingEdit,');
+  const click = engineSlice(approvalPanelSource, 'if (canQueueApproval) {', '                        }}');
+  const replay = new Function('bridge', 'runScopeMatches', 'expectedApprovalEdit', 'approvedSubset', 'runApprovalBusy', `
+    const card={id:'run',node_keys:['v']}, approvals=[card], approvalId='msg', localId='', activeCanvasId='board';
+    const sessionEpochRef={current:1}, askedRef={current:new Set()}, runScopeRef={current:new Map()};
+    const streaming=false, agentRunning=false, applyingCount=0, setNotice=()=>{}, released=[];
+    let pending, snapshot;
+    const getCanvasSnapshot=()=>structuredClone(snapshot);
+    const editApprovalParameter=bridge.edit;
+    function render(saveState) {
+      const savingEdit=pending, setSavingEdit=value=>{ pending=typeof value==='function'?value(pending):value; };
+      ${engineSlice(approvalPanelSource, 'const editingCard =', 'const progressRunning =')}
+      const approvalBlocked=()=>runApprovalBusy(false,0,saveState);
+      const submitAsk=(id,answer,ids)=>{
+        if (approvalBlocked()) throw Error('未保存就派发');
+        released.push(approvedSubset(runScopeRef.current.get('msg:run'),snapshot,card.node_keys,ids));
+      };
+      const edit=(card,nodeId,key,value)=>{ ${engineSlice(issue, 'const scopeKey =', '\n  };')} };
+      const approve=(answer,selectedIds)=>{ ${click} };
+      const settle=()=>{ ${saveEffect} };
+      settle();
+      return {edit:()=>edit(card,'v','model','hailuo-h3'), approve:()=>approve({selected:['批准']},['v']), approvalBusy};
+    }
+    return {render,released,scopes:runScopeRef.current,show:s=>{snapshot=s;}};
+  `);
+  assert.doesNotMatch(engineSlice(approvalPanelSource, 'const showConversation =', 'const refreshConversations ='), /rememberRunScope\(/);
+  for (const scenario of ['early', 'late', 'prompt', 'model', 'upstream', 'refresh', 'conflict', 'error', 'replace']) {
+    const clip = { id: 'v', type: 'video', prompt: '雨夜', model: 'happywan-standard', duration: 15,
+      aspectRatio: '16:9', ratio: '16:9', resolution: '720p', generateAudio: true };
+    const ref = { id: 'ref', type: 'image', url: '/original.png' };
+    const live = { canvasId: 'board', nodes: [clip, ref], connections: [{ id: 'ev', from: 'ref', to: 'v' }] };
+    const before = structuredClone(live);
+    bridge.reset(live.nodes);
+    const ui = replay(bridge, runScopeMatches, expectedApprovalEdit, approvedSubset, runApprovalBusy);
+    const originalScope = { nodeIds: ['v'], digest: runScopeDigest(before.nodes, ['v'], before.connections) };
+    ui.scopes.set('msg:run', originalScope);
+    ui.show(before);
+    ui.render('clean').edit();
+    const linked = { model: 'hailuo-h3', resolution: '768P', generateAudio: false, useFrameRoles: false };
+    assert.deepEqual(clip, { ...before.nodes[0], ...linked });
+    assert.deepEqual(approvedSubset(ui.scopes.get('msg:run'), before, ['v'], ['v']), []);
+    bridge.mount(clip);
+    ui.show(live);
+    assert.ok(matchesApprovalEdit(before, live, ['v'], 'v', linked));
+    const dirty = ui.render('dirty');
+    assert.equal(dirty.approvalBusy, false);
+    if (scenario !== 'late') {
+      dirty.approve();
+      dirty.approve();
+      assert.equal(ui.render('saving').approvalBusy, true);
+      assert.deepEqual(ui.released, []);
+    }
+    if (scenario === 'prompt') clip.prompt = '外部改动';
+    if (scenario === 'model') clip.model = 'happywan-standard';
+    if (scenario === 'upstream') ref.url = '/changed.png';
+    if (scenario === 'refresh') ui.scopes.clear();
+    if (scenario === 'replace') ui.scopes.set('msg:run', originalScope);
+    if (scenario === 'conflict' || scenario === 'error') ui.render(scenario);
+    const saved = ui.render('clean');
+    if (scenario === 'late' || scenario === 'refresh') saved.approve();
+    ui.render('clean');
+    if (['early', 'late'].includes(scenario)) assert.deepEqual(ui.released, [['v']]);
+    else if (['conflict', 'error', 'replace'].includes(scenario)) assert.deepEqual(ui.released, []);
+    else assert.deepEqual(ui.released, [[]], scenario);
+  }
+  console.log('[U5.1] 卡内切模型、保存前后一次批准、外部漂移/刷新/冲突拦截与提示词置顶通过');
   // 用真实的 dock 绑定、编辑桥、全卡指纹及结算函数回放，缺省值不能变成隐式改参。
   for (const when of ['before', 'closed', 'after']) {
     for (const [id, key, value] of [['g','prompt','新图'], ['g','ratio','16:9'], ['g','resolution','2k'],

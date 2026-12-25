@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Film, Image as ImageIcon, Music2 } from 'lucide-react';
 import { AssistantMarkdown } from './assistantMarkdown';
 import { ASK_DEFAULT, RUN_EDIT_FIRST, type AskAnswer, type AskCard } from '../core/askCard';
@@ -24,7 +24,8 @@ function ReferenceButton({ item, inline, onLocate }: {
   );
 }
 
-function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit, draft, onDraft }: {
+function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit, draft, onDraft, saving }: {
+  saving: boolean;
   draft?: string;
   onDraft: (value?: string) => void;
   id: string;
@@ -35,6 +36,16 @@ function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit,
   onLocate?: (id: string) => void;
   onEdit?: EditParameter;
 }) {
+  const promptRef = useRef<HTMLTextAreaElement>(null);
+  const initialized = useRef(false);
+  useLayoutEffect(() => {
+    const area = promptRef.current;
+    if (!area || initialized.current || !area.value) return;
+    initialized.current = true;
+    if (area === area.ownerDocument.activeElement || draft !== undefined) return;
+    area.setSelectionRange(0, 0);
+    area.scrollTop = 0;
+  }, [node?.rawPrompt, node?.editablePrompt, draft]);
   const params = node ? [
     node.model, node.aspectRatio, node.resolution, node.duration,
     node.generateAudio === undefined ? '' : node.generateAudio ? '声音开' : '声音关',
@@ -42,7 +53,7 @@ function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit,
   return (
     <article className={`canvas-agent-run-preview${checked ? '' : ' is-unchecked'}`}>
       <div className="canvas-agent-run-preview-head">
-        <input type="checkbox" aria-label={`选择「${title}」`} checked={checked} onChange={onToggle} />
+        <input type="checkbox" aria-label={`选择「${title}」`} checked={checked} disabled={saving} onChange={onToggle} />
         <button type="button" title={`定位到「${title}」`} onClick={() => onLocate?.(id)}>{title}</button>
         {node?.prompt && <button type="button" onClick={() => onLocate?.(id)}>查看提示词</button>}
       </div>
@@ -54,7 +65,7 @@ function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit,
         </div>
       ) : null}
       {node?.editablePrompt && onEdit ? (
-        <textarea className="canvas-agent-run-prompt" rows={4} aria-label={`${title} · 提示词`}
+        <textarea ref={promptRef} readOnly={saving} className="canvas-agent-run-prompt" rows={4} aria-label={`${title} · 提示词`}
           placeholder="输入提示词" aria-describedby={`prompt-save-${id}`}
           value={draft ?? node.rawPrompt ?? ''}
           onChange={event => onDraft(event.target.value)}
@@ -89,7 +100,7 @@ function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit,
             return (
               <label key={key} title={node.readOnly ? '锁定或运行中，暂不可编辑' : `${label} · ${text}`}>
                 <span>{text}</span>
-                <select aria-label={`${title} · ${label}`} value={value} disabled={node.readOnly}
+                <select aria-label={`${title} · ${label}`} value={value} disabled={saving || node.readOnly}
                   onChange={event => onEdit(id, key, event.target.value)}>
                   {!current && <option disabled value={value}>{text}</option>}
                   {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
@@ -105,6 +116,8 @@ function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit,
 
 export function AskCardView({
   card,
+  saving = false,
+  allowApprove = true,
   answer,
   nodeLabels,
   previews,
@@ -113,6 +126,8 @@ export function AskCardView({
   onLocateNode,
 }: {
   card: AskCard;
+  saving?: boolean;
+  allowApprove?: boolean;
   answer?: AskAnswer;
   nodeLabels?: Record<string, string>;
   previews?: ReadonlyMap<string, ApprovalNodePreview>;
@@ -182,7 +197,7 @@ export function AskCardView({
       {card.mode === 'approve_run_node' && card.node_keys?.length ? (
         <div className="canvas-agent-run-previews" data-scrollable={ids.length > 2 || undefined}>
           {ids.map(id => (
-            <ApprovalPreview key={id} id={id} node={previews?.get(id)} onEdit={onEdit}
+            <ApprovalPreview key={id} id={id} node={previews?.get(id)} onEdit={onEdit} saving={saving}
               title={previews?.get(id)?.title || nodeLabels?.[id] || '暂无节点预览'}
               draft={promptDraft?.id === id ? promptDraft.value : undefined}
               onDraft={value => setPromptDraft(value === undefined || value === previews?.get(id)?.rawPrompt ? null : { id, value })}
@@ -219,13 +234,13 @@ export function AskCardView({
           <div className="canvas-agent-run-secondary">
             <span>已选择 {count}{ids.length > 1 ? `/${ids.length}` : ''} 个节点</span>
             <div>
-              <button type="button" onClick={() => send([RUN_EDIT_FIRST])}>{RUN_EDIT_FIRST}</button>
-              <button type="button" onClick={skip}>跳过</button>
+              <button type="button" disabled={saving} onClick={() => send([RUN_EDIT_FIRST])}>{RUN_EDIT_FIRST}</button>
+              <button type="button" disabled={saving} onClick={skip}>跳过</button>
             </div>
           </div>
           <div className="canvas-agent-run-actions">
-            <button type="button" onClick={() => send(['拒绝'])}>拒绝</button>
-            <button type="button" className="is-approve" disabled={!count || !!promptDraft} onClick={() => send(['批准'])}>
+            <button type="button" disabled={saving} onClick={() => send(['拒绝'])}>拒绝</button>
+            <button type="button" className="is-approve" disabled={!allowApprove || !count || !!promptDraft} onClick={() => send(['批准'])}>
               {count && count < ids.length ? '批准所选' : '批准'}
             </button>
           </div>

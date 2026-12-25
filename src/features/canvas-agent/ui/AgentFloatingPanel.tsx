@@ -113,7 +113,7 @@ import type {
   PromptIndex,
 } from '../types';
 import type { AskAnswer, AskCard } from '../core/askCard';
-import { approvedSubset, matchesApprovalEdit, runScopeDigest, runScopeMatches, actionsReleasedForApproval, type RunScope } from '../core/runApproval';
+import { approvedSubset, expectedApprovalEdit, runScopeDigest, runScopeMatches, actionsReleasedForApproval, type RunScope } from '../core/runApproval';
 import { settleRunCardAnswer } from '../core/runCardSettlement';
 import { AGENT_MODEL_OPTIONS, readStoredAgentModel, writeStoredAgentModel, type AgentModelId } from '../core/agentModelOptions';
 import { DgSelect } from '../../../components/DgSelect';
@@ -991,6 +991,10 @@ export function AgentFloatingPanel({
   ), []);
   /** 审批卡发出时记下的节点集与内容。只在这一次会话的内存里，刷新即失效。 */
   const runScopeRef = useRef<Map<string, RunScope>>(new Map());
+  const [savingEdit, setSavingEdit] = useState<{
+    key: string; canvasId: string; epoch: number; expected: RunScope;
+    request?: { answer: AskAnswer; selectedIds: string[] };
+  }>();
   const lastIdMapRef = useRef<Record<string, string>>({});
   const askHistoryRef = useRef<ChatTurn[]>([]);
   const historySeqRef = useRef(0);
@@ -1660,14 +1664,7 @@ export function AgentFloatingPanel({
     );
     const lastUsage = [...data.messages].reverse().find((message) => message.role === 'assistant' && message.metadata?.contextUsage)?.metadata?.contextUsage;
     setContextUsage(lastUsage || null);
-    data.messages.forEach((message) => {
-      if (message.role !== 'assistant' || !Array.isArray(message.metadata?.asks)) return;
-      message.metadata.asks.forEach((card) => {
-        if (card.mode === 'approve_run_node' && !restoredAnswers[`${message.id}:${card.id}`]) {
-          rememberRunScope(message.id, card);
-        }
-      });
-    });
+    // 历史记录没有签发时的指纹。不能拿刷新后的画布给旧卡重新授权。
     const latestError = latestActiveConversationError(data.messages);
     setError(latestError);
     setNotice('');
@@ -2143,7 +2140,13 @@ export function AgentFloatingPanel({
   const saveState = useCanvasBridgeStore((state) => state.saveState);
   const agentRunning = !activityExpired && agentActivity?.status === 'running'
     && agentActivity.canvasId === activeCanvasId && agentActivity.conversationId === conversationId;
-  const approvalBusy = runApprovalBusy(streaming || agentRunning, applyingCount, saveState);
+  const editingCard = savingEdit && savingEdit.canvasId === activeCanvasId
+    && savingEdit.epoch === sessionEpochRef.current && runScopeRef.current.get(savingEdit.key) === savingEdit.expected
+    && approvals.find(card => `${approvalId}:${card.id}` === savingEdit.key);
+  const waitingForEditSave = editingCard && !streaming && !agentRunning && !applyingCount
+    && (saveState === 'dirty' || saveState === 'saving');
+  const canQueueApproval = waitingForEditSave && !savingEdit.request;
+  const approvalBusy = runApprovalBusy(streaming || agentRunning, applyingCount, saveState) && !canQueueApproval;
   const progressRunning = useMemo(() => {
     if (!taskProgress) return false;
     if (autoWatchRef.current.size && getCanvasSnapshot().nodes.some(node =>
@@ -3895,6 +3898,23 @@ export function AgentFloatingPanel({
     [expanded, floating, floatingHeight, floatingPosition, portalRoot, width],
   );
 
+  // 防抖期间只接收一次批准意图。实际派发仍走原来的保存门禁、全卡指纹和所选子集校验。
+  useLayoutEffect(() => {
+    if (!savingEdit || waitingForEditSave) return;
+    setSavingEdit(undefined);
+    if (!editingCard || approvalBlocked() || askedRef.current.has(savingEdit.key)) return;
+    const live = getCanvasSnapshot();
+    if (live.canvasId !== savingEdit.canvasId) return;
+    if (savingEdit.request) {
+      const { answer, selectedIds } = savingEdit.request;
+      if (localId) answerLocalRun(localId, answer, selectedIds);
+      else submitAsk(approvalId, answer, selectedIds);
+    } else if (!runScopeMatches(savingEdit.expected, live.nodes, editingCard.node_keys || [], live.connections)) {
+      setNotice('保存后检测到预期外的节点或上游变化，请核对画布并重新发起运行。');
+    }
+  }, [savingEdit, editingCard, waitingForEditSave, approvalBlocked,
+    localId, approvalId, answerLocalRun, submitAsk]);
+
   const editRunParameter = (card: AskCard, nodeId: string, key: ApprovalControl['key'], value: string) => {
     const scopeKey = `${approvalId}:${card.id}`;
     if (approvalBlocked() || askedRef.current.has(scopeKey) || !approvals.includes(card)) {
@@ -3910,12 +3930,11 @@ export function AgentFloatingPanel({
     }
     try {
       const patch = editApprovalParameter(nodeId, key, value);
-      const after = getCanvasSnapshot();
-      if (after.canvasId !== before.canvasId || !matchesApprovalEdit(before, after, ids, nodeId, patch)) {
-        setNotice('编辑后检测到预期外的节点或上游变化，本卡审批已失效。请核对画布并重新发起运行。');
-        return;
-      }
-      rememberRunScope(approvalId, card, after);
+      if (!Object.keys(patch).length) return;
+      // 立即替换比对目标，不从重绘中的现场取值。保存结束和批准时都必须命中这份预期。
+      const expected = expectedApprovalEdit(before, ids, nodeId, patch);
+      runScopeRef.current.set(scopeKey, expected);
+      setSavingEdit({ key: scopeKey, canvasId: before.canvasId, epoch: sessionEpochRef.current, expected });
     } catch (error) {
       setNotice(error instanceof Error ? error.message : '参数修改失败。');
     }
@@ -4976,9 +4995,21 @@ export function AgentFloatingPanel({
                         previews={previews}
                         onLocateNode={id => locateCanvasNode(id, true)}
                         onEdit={(id, key, value) => editRunParameter(card, id, key, value)}
-                        onSubmit={(answer, selectedIds) => localId
-                          ? answerLocalRun(localId, answer, selectedIds)
-                          : submitAsk(approvalId, answer, selectedIds)}
+                        saving={canQueueApproval}
+                        allowApprove={!canQueueApproval || card === editingCard}
+                        onSubmit={(answer, selectedIds) => {
+                          if (canQueueApproval) {
+                            if (card !== editingCard || answer.selected[0] !== '批准' || answer.skipped) return;
+                            const live = getCanvasSnapshot();
+                            if (live.canvasId !== savingEdit.canvasId ||
+                                !approvedSubset(savingEdit.expected, live, card.node_keys || [], selectedIds).length) {
+                              setNotice('审批内容与本次修改不一致，请核对画布。');
+                              return;
+                            }
+                            setSavingEdit(current => current === savingEdit ? { ...current, request: { answer, selectedIds } } : current);
+                          } else if (localId) answerLocalRun(localId, answer, selectedIds);
+                          else submitAsk(approvalId, answer, selectedIds);
+                        }}
                       />
                     ))}
                   </fieldset>
