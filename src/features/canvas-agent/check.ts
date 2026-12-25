@@ -46,7 +46,7 @@ import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettl
 import { turnStatePrefix } from './core/turnState';
 import { checkStoryboardAgainstDraft } from './core/planCheck';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from './core/knowledgeContext';
-import { completeTaskStep, ensureTask, listTaskArtifacts, readRefsArtifactStats, readTaskArtifact, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
+import { completeTaskStep, ensureTask, listTaskArtifacts, saveUploadedScript, readRefsArtifactStats, readTaskArtifact, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
 import { validateLibraryAssetId, validateLibraryAssetSource } from './core/assetImport';
 import { buildAutoWakeSuffix, evaluateAutoWake, referenceBatchIds, watchManualApprovalTarget } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
@@ -82,7 +82,7 @@ import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
 import { buildCompositeFilterGraph, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
-import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, groupedCreationOps, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
+import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, groupedCreationOps, projectWorkspaceBody, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, reasoningTokenCount, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
@@ -1201,7 +1201,8 @@ assert.equal(draftSlice.nextOffset, 3);
 assert.throws(() => readTaskArtifactSlice(taskConversation, 'nope'), /kind 不合法.*draft、index、anchors、storyboard/);
 assert.throws(() => readTaskArtifactSlice(taskConversation, 'draft', -1, 2), /offset 必须是 >=0 的整数/);
 assert.throws(() => readTaskArtifactSlice(taskConversation, 'draft', 0, 0), /length 必须是 1\.\.20000 的整数/);
-assert.throws(() => readTaskArtifactSlice('no-such-task', 'draft'), /还没有账本/);
+assert.throws(() => readTaskArtifactSlice('no-such-task', 'draft'), /还没有 draft\.md/);
+assert.throws(() => readTaskArtifactSlice('no-such-task', 'index'), /还没有账本/);
 ensureTask('empty-task-test', { title: '空账本' });
 const prepTask = ensureTask('prep-task-test', { title: '准备态', preparing: true });
 assert.match(taskStatePrompt(prepTask), /当前位置：准备阶段（尚未进入定稿/);
@@ -11347,7 +11348,7 @@ try {
       assert.deepEqual(semantic.createdNodes.map((n: { title: string }) => n.title), ['江南小女孩角色定妆', '红鲤鱼纸灯笼道具']);
       assert.equal(readTaskState(thread.id), null);
       await run('write_task_artifact', { kind: 'refs', content: '参考素材索引' });
-      for (const kind of ['draft', 'index', 'anchors', 'storyboard'] as const) {
+      for (const kind of ['index', 'anchors'] as const) {
         await assert.rejects(run('write_task_artifact', { kind, content: '不得写入' }), /没有制作账本/);
         assert.equal(readTaskArtifact(thread.id, kind, light.id), '');
       }
@@ -11365,6 +11366,36 @@ try {
       assert.equal(readTaskState(heavy.id)?.todos[0].done, true);
     }
     await checkLightProduction();
+
+    // 上传走隔离 HTTP 路由和临时工作区，核对落板节点与原稿，不读取用户文件。
+    async function checkUploadedScript() {
+      const userId = 'user-guard-1';
+      const canvasId = createCanvas({ title: '上传原稿' }, { userId }).id;
+      const upload = (text: string) => {
+        const form = new FormData();
+        form.append('canvasId', canvasId);
+        form.append('file', new Blob([text]), 'script.md');
+        return fetch(baseUrl + '/api/canvas-agent/upload-script', { method: 'POST', body: form });
+      };
+      const text = '# 夜车\n站台灯亮。';
+      const res = await upload(text);
+      assert.equal(res.status, 200);
+      const { nodeId, node } = await res.json();
+      assert.equal(node.type, 'prompt');
+      assert.equal(node.text, text);
+      assert.equal(node.prompt, text);
+      assert.equal(node.scriptMeta.projectedFromWorkspace, true);
+      assert.equal(node.scriptMeta.workspaceDocPath, `uploads/${nodeId}.md`);
+      const stored = getCanvas(canvasId, true, { userId }).nodes as CanvasNodeSnapshot[];
+      assert.deepEqual(stored[0].scriptMeta, node.scriptMeta);
+      assert.throws(() => saveUploadedScript(canvasId, nodeId, '不可覆盖'), /EEXIST/);
+      assert.throws(() => saveUploadedScript(canvasId, 'prompt_../escape', text), /不合法/);
+      assert.throws(() => saveUploadedScript('../escape', nodeId, text), /不合法/);
+      assert.equal((await upload('字'.repeat(200_001))).status, 400);
+      const files = listTaskArtifacts('upload-check', canvasId);
+      assert.deepEqual(files.map(f => [f.path, f.content]), [[node.scriptMeta.workspaceDocPath, text]]);
+    }
+    await checkUploadedScript();
 
     // U4.2：经真实回执入口验证激活时点，所有数据均在临时画布和内存库。
     async function checkTaskSpecActivation() {
@@ -13226,6 +13257,80 @@ function runBatchK3Regression() {
   assert.match(svgEditorSrc, /textAnchor/);
 }
 
+// U6.2：画布与回执全在内存，工作区文件复用下方隔离目录。
+async function checkWorkspaceProjections() {
+  const nodes: CanvasNodeSnapshot[] = [];
+  const facts: Record<string, unknown> = {};
+  const ctx = {
+    ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+    canvasId: 'u62-workspace', conversationId: 'u62-writer',
+    readCanvasDoc: () => ({ nodes, connections: [] }),
+    resolveCleanNodePosition: () => ({ x: 30, y: nodes.length * 300 }),
+    persistFacts: (patch: Record<string, unknown>) => Object.assign(facts, patch),
+    patchCanvas(ops: CanvasPatchOp[]) {
+      assertAgentCanvasWrite(nodes, ops);
+      for (const op of ops) {
+        if (op.op === 'upsert_node') nodes.push(op.node as CanvasNodeSnapshot);
+        else if (op.op === 'patch_node') Object.assign(nodes.find(n => n.id === op.nodeId)!, op.patch);
+        else assert.fail('文档投影禁止建边或删除节点');
+      }
+      return { updated_at: 1, nodes, connections: [] };
+    },
+  } as unknown as Parameters<typeof executeLiveTool>[1];
+
+  // 纯内存检查同一画布键的稳定性、富文本失效和锁保护。
+  const first = projectWorkspaceBody(ctx, 'draft', '初稿', 1);
+  assert.equal(first.projectedNodeId, nodes[0].id);
+  Object.assign(nodes[0], { html: '<b>初稿</b>', title: '自定义标题' });
+  const next = projectWorkspaceBody(ctx, 'draft', '改稿', 2);
+  assert.equal(next.projectedNodeId, first.projectedNodeId);
+  assert.deepEqual([nodes.length, nodes[0].text, nodes[0].prompt, nodes[0].html, nodes[0].title],
+    [1, '改稿', '改稿', '', '自定义标题']);
+  nodes[0].locked = true;
+  assert.equal(projectWorkspaceBody(ctx, 'draft', '锁后改稿', 3).projectionSkipped, 'locked');
+  assert.equal(nodes[0].text, '改稿');
+  nodes.length = 0;
+
+  const write = async (kind: string, content: string, extra = {}) => JSON.parse((await executeLiveTool({
+    id: kind, function: { name: 'write_task_artifact', arguments: JSON.stringify({ kind, content, ...extra }) },
+  }, ctx)).content);
+  for (const kind of ['draft', 'storyboard'] as const) {
+    const created = await write(kind, '第一幕');
+    const node = nodes.find(n => n.workspaceDocKey === 'artifact:' + kind)!;
+    assert.equal(created.projectedNodeId, node.id);
+    assert.equal(created.projectionAction, 'created');
+    assert.equal(node.projectedFromWorkspace, true);
+    assert.equal(node.type, 'prompt');
+    assert.equal(node.x, 30);
+    node.html = '旧格式';
+    const updated = await write(kind, '第二幕', { mode: 'append', expectedVersion: 1 });
+    assert.equal(updated.projectedNodeId, node.id);
+    assert.equal(updated.projectionAction, 'updated');
+    assert.equal(updated.content, undefined);
+    assert.deepEqual([node.text, node.prompt, node.html], ['第一幕\n第二幕', '第一幕\n第二幕', '']);
+    assert.equal((await write(kind, '冲突', { expectedVersion: 1 })).conflict, true);
+    assert.equal(node.text, '第一幕\n第二幕');
+    node.locked = true;
+    const before = { ...node };
+    const skipped = await write(kind, '锁后新版');
+    assert.equal(skipped.ok, true);
+    assert.equal(skipped.projectionSkipped, 'locked');
+    assert.deepEqual(node, before);
+    assert.equal(readTaskArtifact(ctx.conversationId, kind, ctx.canvasId), '锁后新版');
+  }
+  assert.equal(facts.storyboard_written, true);
+  assert.equal(nodes.length, 2);
+  assert.equal(readTaskState(ctx.conversationId), null);
+  ensureTask(ctx.conversationId, { canvasId: ctx.canvasId });
+  for (const kind of ['index', 'anchors', 'refs']) {
+    const result = await write(kind, '内部记录');
+    assert.equal(result.ok, true);
+    assert.equal(result.projectedNodeId, undefined);
+  }
+  assert.equal(nodes.length, 2);
+  console.log('[U6.2] 轻量文档、唯一投影、全文追加、冲突、锁定、分镜事实与内部账本隔离通过');
+}
+
 /** 批次 M1 回归：验证首页带图启动节点化、get_node_details 默认返图、search_canvas_nodes effective 修复、refs.md 闭环与提示词纪律 */
 async function runBatchM1Regression(): Promise<void> {
   // 1) 工具 Schema 与工具数量不变量
@@ -13253,6 +13358,7 @@ async function runBatchM1Regression(): Promise<void> {
   process.env.CANVAS_AGENT_TASK_DIR = path.join(m1TempDir, 'tasks');
   process.env.CANVAS_AGENT_WORKSPACE_DIR = path.join(m1TempDir, 'workspaces');
   try {
+    await checkWorkspaceProjections();
     const directConv = 'm1-direct-conv-1';
     const sharedCanvas = 'm1-shared-canvas-1';
     const refsContent = '| 可读别名 | 节点ID | 可核对视觉特征 |\n|---|---|---|\n| 机甲主角 | {{img_1}} | 银白重甲、蓝光面罩、无字、角色正面 |';

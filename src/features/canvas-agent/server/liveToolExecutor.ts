@@ -33,6 +33,8 @@ import {
   TASK_STAGE,
   completeTaskStep,
   ensureTask,
+  isWorkspaceBody,
+  readTaskArtifact,
   readTaskArtifactSlice,
   readTaskState,
   setTaskNextAction,
@@ -422,6 +424,36 @@ async function recallMemoryHandler(ctx: LiveToolContext, args: Record<string, un
   };
 }
 
+export function projectWorkspaceBody(ctx: LiveToolContext, kind: 'draft' | 'storyboard', text: string, version: number) {
+  if (!ctx.patchCanvas || !ctx.readCanvasDoc) return { projectionSkipped: 'unavailable' };
+  const { nodes, connections } = ctx.readCanvasDoc();
+  const workspaceDocKey = `artifact:${kind}`;
+  const current = nodes.find(n => n.type === 'prompt' && n.workspaceDocKey === workspaceDocKey);
+  if (current?.locked === true) {
+    return { projectionSkipped: 'locked', hint: '文档已保存，画布显示节点已锁定，未覆盖。请勿重复建节点。' };
+  }
+
+  const id = current ? String(current.id) : nextRuntimeId('prompt');
+  const body = {
+    workspaceDocKey, workspaceDocPath: `${kind}.md`, workspaceDocVersion: version,
+    projectedFromWorkspace: true, text, prompt: text, html: '',
+  };
+  let op: CanvasPatchOp;
+  if (current) {
+    op = { op: 'patch_node', nodeId: id, patch: body };
+  } else {
+    const node = { id, type: 'prompt', title: kind === 'draft' ? '剧本正文' : '分镜脚本文档', ...body };
+    Object.assign(node, ctx.resolveCleanNodePosition(node, nodes, connections));
+    op = { op: 'upsert_node', node };
+  }
+  const patched = ctx.patchCanvas([op]);
+  ctx.notifyCanvasMutation(patched.nodes, patched.connections, patched.updated_at);
+  return {
+    projectedNodeId: id, projectionAction: current ? 'updated' : 'created',
+    hint: '文档已同步到画布，请勿重复创建文本节点。',
+  };
+}
+
 async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const kind = args.kind as TaskArtifactKind;
   const expectedVersion = args.expectedVersion !== undefined && args.expectedVersion !== null && args.expectedVersion !== ''
@@ -451,6 +483,17 @@ async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<strin
       }),
     };
   }
+  let projection: ReturnType<typeof projectWorkspaceBody> | undefined;
+  if (isWorkspaceBody(kind)) {
+    // 追加也投影完整文件。落盘后投影失败不能让模型重试追加同一段。
+    const text = readTaskArtifact(ctx.conversationId, kind, ctx.canvasId);
+    if (kind === 'storyboard') ctx.persistFacts({ storyboard_written: Boolean(text.trim()) });
+    try {
+      projection = projectWorkspaceBody(ctx, kind, text, written.version);
+    } catch {
+      projection = { projectionSkipped: 'failed', hint: '文档已保存，画布同步失败。请勿重复追加正文。' };
+    }
+  }
   ctx.notifyArtifactsUpdated();
   const bloatWarning = 'bloatWarning' in written ? written.bloatWarning : undefined;
   return {
@@ -464,6 +507,7 @@ async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<strin
       ...(bloatWarning ? { bloatWarning } : {}),
       version: written.version,
       shared: written.shared,
+      ...projection,
     }),
   };
 }
@@ -1322,12 +1366,12 @@ function normalizeLiveCall(call: LiveToolCall, ctx: LiveToolContext) {
   return { args, normalized };
 }
 
-/** 账本底层写操作会 ensureTask。只允许显式立项，refs 独立于制作账本。 */
+/** 只有显式立项后才允许维护内部账本和推进阶段，正文和 refs 可独立写入。 */
 export function assertLedgerWriteAllowed(conversationId: string, name: string, kind: unknown): void {
   if (name !== 'complete_task_step' && name !== 'set_next_action'
-    && !(name === 'write_task_artifact' && kind !== 'refs')) return;
+    && !(name === 'write_task_artifact' && kind !== 'refs' && !isWorkspaceBody(kind))) return;
   if (!readTaskState(conversationId)) {
-    throw new Error('当前没有制作账本。轻量制作直接使用画布节点参数，仅可维护 refs；只有完整制片才先调用 start_production_task。');
+    throw new Error('当前没有制作账本。轻量制作可直接写入 draft、storyboard 和 refs；只有完整制片才先调用 start_production_task。');
   }
 }
 

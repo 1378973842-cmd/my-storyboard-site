@@ -115,7 +115,12 @@ const ARTIFACT_FILES: Record<TaskArtifactKind, string> = {
   refs: 'refs.md',
 };
 
-const ARTIFACT_MAX_CHARS = 200_000;
+export const ARTIFACT_MAX_CHARS = 200_000;
+
+export function isWorkspaceBody(kind: unknown): kind is 'draft' | 'storyboard' {
+  return kind === 'draft' || kind === 'storyboard';
+}
+
 const ARTIFACT_BLOAT_WARNING_BYTES = 15_360;
 
 function artifactBloatWarning(relName: string, bytes: number): string | undefined {
@@ -156,6 +161,16 @@ function workspaceDir(canvasId: string): string {
   const safeCid = safeCanvasId(canvasId);
   if (!safeCid) throw new Error('画布 id 不合法');
   return path.join(workspaceRoot(), safeCid);
+}
+
+/** 上传原稿按服务端节点 ID 留存，不使用用户文件名，也不允许覆盖或追加。 */
+export function saveUploadedScript(canvasId: string, nodeId: string, text: string): string {
+  if (!/^prompt_[a-zA-Z0-9_-]{1,100}$/.test(nodeId)) throw new Error('脚本节点 id 不合法');
+  if (!text.trim() || text.length > ARTIFACT_MAX_CHARS) throw new Error('脚本文档为空或超出字数上限');
+  const dir = path.join(workspaceDir(canvasId), 'uploads');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, `${nodeId}.md`), text, { encoding: 'utf8', flag: 'wx' });
+  return `uploads/${nodeId}.md`;
 }
 
 function statePath(conversationId: string): string {
@@ -412,7 +427,8 @@ export function writeTaskArtifact(
     : maybeOptions;
   const resolvedCid = safeCanvasId(options?.canvasId);
   const isRefs = kind === 'refs';
-  const state = isRefs
+  // 写工作区正文不立项。已有制作账本仍同步版本和进度。
+  const state = isRefs || isWorkspaceBody(kind)
     ? readTaskState(conversationId)
     : ensureTask(conversationId, resolvedCid ? { canvasId: resolvedCid } : {});
   const targetCid = safeCanvasId(resolvedCid || state?.canvasId || '');
@@ -472,6 +488,7 @@ export function writeTaskArtifact(
     updatedByConversationId: safeConversationId(conversationId),
   });
   if (state) {
+    if (!isRefs && resolvedCid && !state.canvasId) state.canvasId = resolvedCid;
     state.artifacts[kind] = {
       path: relName,
       chars: clipped.length,
@@ -643,7 +660,7 @@ export function readTaskArtifactSlice(
   }
   const state = readTaskState(conversationId);
   const loc = resolveArtifactLocation(conversationId, relName, canvasId || state?.canvasId);
-  if (kind !== 'refs' && !state && !existsSync(loc.file)) {
+  if (kind !== 'refs' && !isWorkspaceBody(kind) && !state && !existsSync(loc.file)) {
     throw new Error('当前会话还没有账本。先调用 start_production_task 建账本，再读产物。');
   }
   if (!existsSync(loc.file)) {

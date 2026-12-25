@@ -93,7 +93,7 @@ const CORE_CONTRACTS: ToolContract[] = [
   {
     name: 'write_task_artifact',
     scope: 'meta',
-    mutatesCanvas: false,
+    mutatesCanvas: true, // draft / storyboard 同步到画布文本节点
     requiresApproval: false,
     idempotent: false,
     resultStatus: 'stored',

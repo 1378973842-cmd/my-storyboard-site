@@ -3635,7 +3635,7 @@ export function registerCanvasAgentRoutes(
               }
               const appendMode = args.mode === 'append' || Boolean(args.append);
               const rawContent = String(args.content || '');
-              const appendContent = appendMode && readTaskArtifact(conversation.id, kind).trim()
+              const appendContent = appendMode && readTaskArtifact(conversation.id, kind, conversation.canvas_id).trim()
                 ? `\n\n## 修订记录 v${new Date().toISOString().slice(0, 10)} · ${new Date().toISOString().slice(11, 16)}\n\n触发原因：用户在对话中要求修订。\n\n${rawContent}`
                 : rawContent;
               const written = writeTaskArtifact(
@@ -3643,9 +3643,11 @@ export function registerCanvasAgentRoutes(
                 kind,
                 appendContent,
                 appendMode,
+                { canvasId: conversation.canvas_id },
               );
+              if (written.ok && kind === 'storyboard') persistFacts({ storyboard_written: Boolean(appendContent.trim()) });
               lastSafeAction = kind;
-              if (args.cursor_last_line !== undefined || args.cursor_registered !== undefined) {
+              if (written.state && (args.cursor_last_line !== undefined || args.cursor_registered !== undefined)) {
                 setTaskCursor(conversation.id, {
                   lastLine: String(args.cursor_last_line || ''),
                   registered: Number(args.cursor_registered || 0),
@@ -5130,7 +5132,7 @@ export function registerCanvasAgentRoutes(
         });
         batchNotice = '';
       }
-      // 分镜还没写进节点就来问「是否满意」：拦下这个提问，先让模型把分镜落板。
+      // 同轮文档写入由工具登记事实，历史恢复也识别已有的分镜投影。
       const storyboardNode = actions.some((action) => (
         action.type === 'create_node'
         && action.nodeType === 'prompt'
@@ -5140,7 +5142,10 @@ export function registerCanvasAgentRoutes(
         persistFacts({ storyboard_written: true });
       }
       const asksAboutStoryboard = asks.some((card) => /分镜|剧本|满意/.test(card.question));
-      const storyboardWritten = Boolean(gateFacts.storyboard_written) || storyboardNode;
+      const storyboardWritten = Boolean(gateFacts.storyboard_written) || storyboardNode
+        || (asksAboutStoryboard && gateFacts.storyboard_written === undefined && [...observedById.values()].some(node =>
+          node.type === 'prompt' && node.workspaceDocKey === 'artifact:storyboard'
+          && node.projectedFromWorkspace === true && Boolean(String(node.text || node.prompt || '').trim())));
       // 只有真的到分镜阶段（或参数已齐、该进分镜）才拦；方案阶段拦会把方案确认卡也吞掉。
       const storyboardReady = gateStage === 'storyboard'
         || (gateStage === 'params' && hasAnchor && hasOpponentAnchor && hasSceneAnchor);

@@ -23,7 +23,7 @@ import { decodeUploadFilename } from '../../../lib/decodeUploadFilename.js';
 
 import { parseEffectedNodes } from '../core/effectLedger.js';
 
-import { listTaskArtifacts, readTaskState, restoreTaskStateFromBackup, setTaskNextAction, updateTaskFacts, writeTaskArtifact } from './taskLedger.js';
+import { ARTIFACT_MAX_CHARS, saveUploadedScript, listTaskArtifacts, readTaskState, restoreTaskStateFromBackup, setTaskNextAction, updateTaskFacts, writeTaskArtifact } from './taskLedger.js';
 
 
 
@@ -172,13 +172,18 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
             text = file.buffer.toString('utf8').replace(/^\uFEFF/, '').trim();
           }
           if (!text) return res.status(400).json({ error: '文件解析结果为空，请检查文档内容。' });
+          if (text.length > ARTIFACT_MAX_CHARS) {
+            return res.status(400).json({ error: `脚本文档超过 ${ARTIFACT_MAX_CHARS} 字上限，请拆分后上传。` });
+          }
           const longScript = text.length > 15_000;
           const doc = getCanvas(canvasId, true, { userId: req.authUser?.id || '' });
           const nodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
           const connections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
           const title = originalName.trim().slice(0, 80) || '脚本文档';
+          const id = `prompt_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
+          const workspaceDocPath = saveUploadedScript(canvasId, id, text);
           const node: Record<string, unknown> = {
-            id: `prompt_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`,
+            id,
             type: 'prompt',
             title,
             text,
@@ -186,6 +191,8 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
             html: '',
             messages: [],
             scriptMeta: {
+              workspaceDocPath,
+              projectedFromWorkspace: true,
               fileName: originalName,
               chars: text.length,
               lineCount: text.split(/\r?\n/).length,
