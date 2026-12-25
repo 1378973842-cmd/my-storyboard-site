@@ -475,6 +475,13 @@ export function rejectedRunReply(visible: string, modelText: string): string {
     || '已取消运行这批节点（节点已保留在画布上）。您可以直接告诉我需要调整哪个节点的提示词、设定或参数，我为您更新节点配置后再重新提请运行。';
 }
 
+function formalDelivery(text: string, button: string): boolean {
+  // 普通节点引用、代码示例或检查中的预览都不是交付动作。
+  const visible = text.replace(/`[^`]*`/g, '');
+  return visible.includes(button) && /(?:制作|视频|成片|图片|修图|作品|生成)(?:已|已经)?(?:完成|做好|生成完毕)|已交付/.test(visible)
+    && !/未交付|无法交付|生成失败|已取消|已提交|等待批准|正在生成|需要返修|暂不交付/.test(visible);
+}
+
 export function filterPersistedRuns(actions: CanvasAction[], nodes: readonly CanvasNodeLike[]): CanvasAction[] {
   const ids = new Set(nodes.map(node => String(node.id || '')).filter(Boolean));
   return actions.filter(action => action.type !== 'execute_node_skill' || ids.has(action.nodeId));
@@ -1779,7 +1786,8 @@ export function registerCanvasAgentRoutes(
     const taskNodes = snapshot?.directNodes || snapshot?.productionNodes || [];
     const taskImages = taskNodes.filter(n => ['generator', 'image'].includes(n.type)
       && !['shot', 'delivery'].includes(String(n.agentAssetKind)) && !n.chatUpload);
-    const reviewTask = taskForTurn?.id || snapshot?.progress.taskId || stageData.taskSpec?.taskId;
+    const single = snapshot?.singleMedia;
+    const reviewTask = taskForTurn?.id || (!single && snapshot?.progress.taskId) || stageData.taskSpec?.taskId;
     const priorBatch = stageData.facts.referenceBatch as { taskId?: string; rows?: ReferenceReview[] } | undefined;
     const savedRows = reviewTask && priorBatch?.taskId === reviewTask && Array.isArray(priorBatch.rows)
       ? priorBatch.rows.filter(row => typeof row?.id === 'string') : [];
@@ -2480,10 +2488,10 @@ export function registerCanvasAgentRoutes(
       ...recoveryJobs,
     });
     const spec = activeTaskSpec(stageData.taskSpec, snapshot, liveCanvasForVideoEdit);
-    const lightTask = !taskBefore && !autoTask && Boolean(spec || (snapshot?.directNodes && snapshot.progress.status !== 'completed'));
+    const lightTask = !taskBefore && !autoTask && Boolean(spec || ((snapshot?.directNodes || single) && snapshot.progress.status !== 'completed'));
     const earlierText = buildCompactSummaryReminder(compacted.digest, workflowActiveForPrompt, lightTask);
     const taskStateForPrompt = taskStatePrompt(taskForTurn).slice(0, 5000)
-      + formatPendingProgressContext(snapshot?.progress, snapshot?.directNodes, recoveryJobs)
+      + formatPendingProgressContext(snapshot?.progress, single ? [single.node] : snapshot?.directNodes, recoveryJobs)
       + formatTaskSpecContext(spec)
       + referenceReviewRules(reviewTurn || reviews.some(r => r.status !== 'ok') ? reviews : [], [...failedIds]);
     // 计划回执、参考图自动唤醒通常没有视频关键词，仍需沿用已确认的轻量视频策略。
@@ -2503,6 +2511,16 @@ export function registerCanvasAgentRoutes(
     }
     videoRules += mediaTurnContext(activityCanvasId, deliveryVideos.slice(0, 12),
       Boolean(turnMessage && !automatic && !continueJobId && !askAnswer && !askBatch.length));
+    // 交付动作限本会话的成功唤醒，或用户明确索取成品。普通点评、工具查看和运行回执不交付。
+    const handoff = single?.ready && snapshot.progress.status !== 'completed' && !cancelMarker && !askAnswer && !askBatch.length
+      && !editedOutputs.has(single.node.id) && !failedIds.size && (!runStates[single.node.id] || runStates[single.node.id] === 'generated')
+      && (automatic
+        ? (single.manual || (watch && watch.watching_started_at >= single.since && watchedIds.includes(single.node.id)))
+          && wakeResults.some(m => m[1] === '已生成' && m[3] === single.node.id)
+        : /交付|发给我|给我看|查看成[片品]/.test(turnMessage) && !/别|不|暂缓|取消|是否|能否|[?？吗]/.test(turnMessage)
+          && currentTurnCitedIds.every(id => id === single.node.id))
+      ? `[查看${single.node.type === 'video' ? '成片' : '成品'}](canvas://${activityCanvasId}/${single.node.id})` : '';
+    if (handoff) videoRules += `\n本次单件作品确认可以交付时，请在最终正文中原样写「制作完成。${handoff}」，不重复附链接。只检查、待修或失败时不要附交付按钮。`;
     const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(model);
     const anthropicCacheControl = {
@@ -5587,6 +5605,23 @@ export function registerCanvasAgentRoutes(
         if (persistedProposal?.actions.some((action) => action.type === 'execute_node_skill')) {
           discardPendingRunProposals(db, req.authUser?.id || '', conversation.id);
         }
+        // 核验前后同一版本才记产物摘要，且仅在正式交付的消息上记回执。
+        let receipt = {};
+        if (handoff && !controller.signal.aborted && !persistedProposal && !persistedAsks.length
+          && !toolArgNotice && !guardNotice && !liveCreatedNodeIds.length && !compositeIds.size
+          && !persistedToolLogs.some(log => log.state === 'failed')
+          && !completed.toolLogs?.some(log => log.state === 'failed')) {
+          const userId = req.authUser?.id || '';
+          const fresh = readProgressSnapshot(db, userId, conversation, false)?.singleMedia;
+          if (fresh?.ready && fresh.seq === single.seq && fresh.node.id === single.node.id
+            && fresh.output === single.output && fresh.config === single.config
+            && getAgentJob(db, userId, jobId)?.status === 'running') {
+            receipt = {
+              mediaVersion: { id: fresh.node.id, output: fresh.output, config: fresh.config },
+              ...(formalDelivery(persistedText, handoff) ? { deliveredMediaIds: [fresh.node.id] } : {}),
+            };
+          }
+        }
         appendCanvasAgentMessage(
           db,
           req.authUser?.id || '',
@@ -5597,7 +5632,8 @@ export function registerCanvasAgentRoutes(
             ...(persistedProposal ? { proposal: persistedProposal } : {}),
             ...(persistedThinking ? { thinking: persistedThinking } : {}),
             ...(persistedTurnToolMessages.length ? { turnToolMessages: persistedTurnToolMessages } : {}),
-          ...(liveCreatedNodeIds.length || compositeIds.size ? { createdMediaIds: [...liveCreatedNodeIds, ...compositeIds] } : {}),
+            ...(liveCreatedNodeIds.length || compositeIds.size ? { createdMediaIds: [...liveCreatedNodeIds, ...compositeIds] } : {}),
+            ...receipt,
             ...(persistedContextUsage ? { contextUsage: persistedContextUsage } : {}),
             ...(persistedAsks.length ? { asks: persistedAsks } : {}),
             ...(persistedPromptIndex ? { promptIndex: persistedPromptIndex } : {}),

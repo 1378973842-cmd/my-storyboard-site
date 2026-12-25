@@ -10779,6 +10779,115 @@ try {
     }
     await checkProgressHistory();
 
+    // U5.3：走真实审批、自动唤醒、SSE 和历史接口。仅替换本测试的离线模型回复。
+    async function checkSingleMediaProgress(type: 'video' | 'generator') {
+      const userId = 'user-guard-1';
+      const canvas = createCanvas({ title: '单件制作' }, { userId });
+      const thread = createCanvasAgentConversation(guardDb, userId, canvas.id, '雨夜橱窗');
+      const video = type === 'video';
+      const id = video ? 'vid_rain' : 'gen_rain';
+      const node: CanvasNodeSnapshot = { id, type, title: video ? '雨中追车' : '图片节点', prompt: '窗外下雨' };
+      const unrelated = { id: 'other', type: 'video', runStatus: 'done', url: '/old.mp4' };
+      const save = (patch: Record<string, unknown>) => {
+        Object.assign(node, patch);
+        saveCanvas(canvas.id, { nodes: [unrelated, node], connections: [] }, { userId });
+      };
+      const read = () => readProgressSnapshot(guardDb, userId, thread, false)?.progress;
+      const history = async () => {
+        const response = await fetch(`${baseUrl}/api/canvas-agent/conversations/${thread.id}/messages`);
+        assert.equal(response.status, 200);
+        return (await response.json() as { taskProgress?: import('./types').TaskProgress }).taskProgress;
+      };
+      const chat = async (body: Record<string, unknown>, fixture = '') => {
+        const original = globalThis.Response;
+        try {
+          if (fixture) globalThis.Response = class extends original {
+            constructor(data?: BodyInit | null, init?: ResponseInit) {
+              super(typeof data === 'string' ? data.replace('"Fixture provider response."', JSON.stringify(fixture)) : data, init);
+            }
+          };
+          const response = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ canvasId: canvas.id, conversationId: thread.id, ...body }),
+          });
+          assert.equal(response.status, 200);
+          const events = (await response.text()).split('\n').filter(line => line.startsWith('data: '))
+            .map(line => JSON.parse(line.slice(6)));
+          assert.ok(!events.some(event => event.type === 'error'));
+          return (name: string) => events.find(event => event.type === name)?.taskProgress;
+        } finally { globalThis.Response = original; }
+      };
+      save({});
+      appendCanvasAgentMessage(guardDb, userId, thread.id, 'user', '请点评旧视频');
+      appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '画面明亮', { toolLogs: [{ name: 'view_video' }] });
+      assert.equal(await history(), undefined);
+      const card = approveRunCard([id])!;
+      const offer = () => appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', { asks: [card] });
+      if (video) appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', { createdMediaIds: [id] });
+      else offer();
+      const initial = read()!;
+      assert.equal(initial.title, video ? '雨中追车' : '雨夜橱窗');
+      assert.deepEqual(initial.steps.map(step => step.id), video ? ['prep', 'video', 'deliver'] : ['generator', 'deliver']);
+      assert.deepEqual(initial.steps.map(step => step.done), video ? [true, false, false] : [false, false]);
+      if (video) {
+        save({ prompt: '  ' });
+        assert.equal(read()!.steps[0].done, false);
+        offer();
+        appendCanvasAgentMessage(guardDb, userId, thread.id, 'user', '', {
+          askAnswer: { cardId: card.id, mode: card.mode, selected: ['拒绝'] },
+        });
+        save({ prompt: '雨中追车', runStatus: 'done', url: '/old.mp4' });
+        assert.deepEqual(read()!.steps.map(s => s.done), [true, false, false]);
+        save({ model: 'hailuo-h3', prompt: '雨中追车，车辆停下', runStatus: 'idle', url: '' });
+        offer();
+        assert.equal(read()!.taskId, initial.taskId);
+      }
+      const approved = await chat({
+        askAnswer: { cardId: card.id, mode: card.mode, selected: ['批准'] }, watchingNodeIds: [id],
+      });
+      assert.deepEqual(approved('done'), await history());
+      assert.equal(approved('done').status, 'pending');
+      const url = '/uploads/canvas/' + id + (video ? '.mp4' : '.png');
+      for (const runStatus of ['failed', 'running', 'cancelled', 'stale', 'changed']) {
+        save({ runStatus, url });
+        assert.deepEqual(read()!.steps.map(s => s.done), initial.steps.map(s => s.done));
+      }
+      save({ runStatus: 'done', url: '', history: [{ url }] });
+      assert.equal(read()!.steps.at(-2)?.done, false);
+      save({ url, lastCompletedTaskId: 'first', lastCompletedTaskAt: Date.now() });
+      assert.deepEqual(read()!.steps.map(s => s.done), video ? [true, true, false] : [true, false]);
+      const label = video ? '查看成片' : '查看成品';
+      const handoff = `[${label}](canvas://${canvas.id}/${id})`;
+      const wake = { message: `[[自动]] 已生成：雨夜（id=${id}，type=${type}）`, runStates: { [id]: 'generated' } };
+      const inspection = await chat(wake, '正在检查，' + url);
+      assert.equal(inspection('done').status, 'pending');
+      save({ prompt: '出片后手改' });
+      assert.equal(read()!.steps.at(-2)?.done, false);
+      save({ prompt: video ? '雨中追车，车辆停下' : '窗外下雨' });
+      const final = '制作完成。' + handoff;
+      assert.equal((await chat(wake, handoff))('done').status, 'pending');
+      assert.equal((await chat({ message: '点评构图' }, final))('done').status, 'pending');
+      assert.equal((await chat({ message: '不要交付' }, final))('done').status, 'pending');
+      const delivered = await chat(wake, final);
+      assert.equal(delivered('meta').steps.at(-1).done, false);
+      assert.equal(delivered('done').status, 'completed');
+      assert.deepEqual(delivered('done'), await history());
+      assert.deepEqual(listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)?.metadata.deliveredMediaIds, [id]);
+      save({ prompt: '手动改词' });
+      assert.deepEqual(read()!.steps.slice(-2).map(s => s.done), [false, false]);
+      offer();
+      assert.equal(read()!.taskId, initial.taskId);
+      assert.deepEqual(read()!.steps.slice(-2).map(s => s.done), [false, false]);
+      save({ lastCompletedTaskId: 'second', lastCompletedTaskAt: Date.now() });
+      assert.deepEqual(read()!.steps.slice(-2).map(s => s.done), [true, false]);
+      save({ agentStale: true });
+      assert.equal(read()!.steps.at(-2)?.done, false);
+      assert.equal(readTaskState(thread.id), null);
+    }
+    await checkSingleMediaProgress('video');
+    await checkSingleMediaProgress('generator');
+    console.log('[U5.3] 无计划视频、单图、重审与版本化交付，实时进度和历史恢复一致');
+
     // U4.1：旧的制片技能标记、计划确认和锚点事实本身都不是立项授权。
     async function checkLightProduction() {
       const userId = 'user-guard-1';

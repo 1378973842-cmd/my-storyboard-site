@@ -1,7 +1,9 @@
 import type Database from 'better-sqlite3';
+import { createHash } from 'node:crypto';
 import type { CanvasNodeSnapshot, TaskProgress, TaskProgressStep } from '../types.js';
 import { mediaOutputUrls, mediaRunState } from '../core/effectLedger.js';
-import { normalizePlanSpec, planDisplayTitle, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
+import { runScopeDigest } from '../core/runApproval.js';
+import { isRunApproved, normalizePlanSpec, planDisplayTitle, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
 import { VIDEO_MODELS } from '../../../lib/videoModelCapabilities.js';
 import type { TaskSpec, TaskSpecInput } from './conversationStore.js';
 import { readCanvasSnapshot } from '../../../services/infiniteCanvasStore.js';
@@ -178,7 +180,85 @@ type ProgressSnapshot = {
   progress: TaskProgress;
   directNodes?: CanvasNodeSnapshot[];
   productionNodes?: CanvasNodeSnapshot[];
+  // 单图不是计划中的参考图，不混入联合验收或七步账本。
+  singleMedia?: { node: CanvasNodeSnapshot; seq: number; since: number; output: string; config: string; ready: boolean; manual: boolean };
 };
+
+function stamp(value: unknown) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+/** 只取最近一次落板/送审的范围。rowid 区分同毫秒的重提和旧交付；不从全画布猜目标。 */
+function singleMediaProgress(
+  db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean, after: number,
+): ProgressSnapshot | undefined {
+  const batch = db.prepare(`
+    SELECT rowid AS seq, created_at, json_extract(metadata_json,'$.createdMediaIds') AS created,
+      json_extract(metadata_json,'$.asks') AS asks, json_extract(metadata_json,'$.proposal.idMap') AS mapping,
+      json_extract(metadata_json,'$.proposal.status') AS status, json_extract(metadata_json,'$.proposal.reason') AS reason
+    FROM canvas_agent_messages WHERE user_id=? AND conversation_id=? AND role='assistant' AND rowid>?
+      AND (json_array_length(metadata_json,'$.createdMediaIds')>0 OR EXISTS (
+        SELECT 1 FROM json_each(metadata_json,'$.asks') WHERE json_extract(value,'$.mode')='approve_run_node'))
+    ORDER BY rowid DESC LIMIT 1
+  `).get(userId, thread.id, after) as {
+    seq: number; created_at: number; created: string; asks: string; mapping: string; status: string; reason: string;
+  } | undefined;
+  if (!batch) return;
+  const cards = (JSON.parse(batch.asks || '[]') as AskCard[]).filter(card => card.mode === 'approve_run_node');
+  const idMap = JSON.parse(batch.mapping || '{}');
+  const ids = new Set<string>([...JSON.parse(batch.created || '[]'), ...cards.flatMap(card => card.node_keys || [])]
+    .map(id => idMap[id] || id));
+  if (ids.size !== 1) return;
+  const [id] = ids;
+  const canvas = readCanvasSnapshot(thread.canvas_id, false, { userId });
+  const node = (canvas.nodes as CanvasNodeSnapshot[]).find(n => n.id === id);
+  if (!node || !['video', 'generator', 'image', 'imageRepairAgent'].includes(node.type)
+    || node.deprecated || node.agentDeprecated || node.supersededBy || node.chatUpload) return;
+
+  const reply = cards.length ? db.prepare(`
+    SELECT a.value AS answer, m.created_at FROM canvas_agent_messages m,
+      json_each(coalesce(json_extract(m.metadata_json,'$.askAnswers'),json_array(json_extract(m.metadata_json,'$.askAnswer')))) a
+    WHERE m.user_id=? AND m.conversation_id=? AND m.rowid>? AND m.role='user'
+      AND json_extract(a.value,'$.mode')='approve_run_node'
+      AND json_extract(a.value,'$.cardId') IN (SELECT value FROM json_each(?))
+    ORDER BY m.rowid DESC LIMIT 1
+  `).get(userId, thread.id, batch.seq, JSON.stringify(cards.map(c => c.id))) as { answer: string; created_at: number } | undefined : undefined;
+  // 用户直接在画布运行时，前端仅关闭旧卡；不能把这种 discarded 当作拒审。
+  const manual = batch.status === 'discarded' && batch.reason === '已手动运行';
+  const rejected = (!manual && ['discarded', 'expired', 'exec_failed', 'failed', 'cancelled'].includes(batch.status))
+    || (reply && !isRunApproved(parseAskAnswer(JSON.parse(reply.answer))));
+
+  // 已看到产物和已交付是两件事。核验后手改参数仍挂旧图时，两步都不能勾选。
+  const seen = db.prepare(`
+    SELECT rowid AS seq, created_at, json_extract(metadata_json,'$.mediaVersion.output') AS output,
+      json_extract(metadata_json,'$.mediaVersion.config') AS config, json_extract(metadata_json,'$.deliveredMediaIds[0]') AS delivered
+    FROM canvas_agent_messages WHERE user_id=? AND conversation_id=? AND role='assistant'
+      AND json_extract(metadata_json,'$.mediaVersion.id')=? ORDER BY rowid DESC LIMIT 1
+  `).get(userId, thread.id, id) as { seq: number; created_at: number; output: string; config: string; delivered?: string } | undefined;
+  const output = stamp([node.lastCompletedTaskId, node.lastCompletedTaskAt, mediaOutputUrls({ ...node, history: undefined })]);
+  const config = stamp(runScopeDigest([node], [id]));
+  const sameOutput = seen?.output === output;
+  const video = node.type === 'video';
+  const prepared = typeof node.prompt === 'string' && !!node.prompt.trim();
+  const ready = !rejected && (!video || prepared) && !node.pending && hasProduct(node)
+    && /^(done|completed|success|generated)$/i.test(String(node.runStatus || ''))
+    && (!node.lastCompletedTaskAt || Number(node.lastCompletedTaskAt) >= batch.created_at)
+    && !(sameOutput && (seen.seq < batch.seq || seen.config !== config));
+  const delivered = ready && sameOutput && seen.seq > batch.seq && seen.delivered === id;
+  const title = [node.floatTitle, node.title, node.name, thread.title].map(v => progressText(String(v || '')))
+    .find(v => v && v !== id && !/^(视频|图片|生图|生成|修图)(节点)?$|^未命名/.test(v)) || (video ? '单段视频' : '图片制作');
+  const steps: TaskProgressStep[] = [];
+  if (video) steps.push({ id: 'prep', label: '分镜与提示词', action: '编写「' + title + '」的画面与动作', done: prepared });
+  steps.push({ id: video ? 'video' : 'generator', label: video ? '生成视频' : '生成图片', action: '生成「' + title + '」', done: ready });
+  steps.push({ id: 'deliver', label: video ? '交付成片' : '交付成品', action: '把「' + title + '」发到对话中', done: delivered });
+  return {
+    progress: {
+      taskId: 'direct:' + id, title, steps, status: delivered ? 'completed' : running && !rejected ? 'running' : 'pending',
+      updatedAt: Math.max(canvas.updated_at, batch.created_at, reply?.created_at || 0, seen?.created_at || 0),
+    },
+    singleMedia: { node, seq: batch.seq, since: batch.created_at, output, config, ready, manual },
+  };
+}
 
 /** 节点仅供动态上下文使用，不传入 SSE 或历史进度。 */
 export function readProgressSnapshot(
@@ -208,15 +288,16 @@ export function readProgressSnapshot(
       "WHERE user_id=? AND conversation_id=? AND role='assistant' AND json_extract(metadata_json,'$.asks[0].mode')='plan' " +
       "ORDER BY rowid DESC LIMIT 1",
     ).get(userId, thread.id) as StoredPlan | undefined;
-    if (!plan?.id || !plan.context) return;
+    const direct = () => singleMediaProgress(db, userId, thread, running, plan?.seq || 0);
+    if (!plan?.id || !plan.context) return direct();
     const reply = db.prepare(
       "SELECT rowid AS seq, metadata_json, created_at FROM canvas_agent_messages " +
       "WHERE user_id=? AND conversation_id=? AND role='user' AND rowid>? ORDER BY rowid LIMIT 1",
     ).get(userId, thread.id, plan.seq) as { seq: number; metadata_json: string; created_at: number } | undefined;
-    if (!reply) return;
+    if (!reply) return direct();
     const meta = JSON.parse(reply.metadata_json);
     const answer = parseAskAnswer(meta.askAnswer) || parseAskAnswers(meta.askAnswers)[0];
-    if (answer?.mode !== 'plan' || answer.cardId !== plan.id || answer.selected[0] !== '同意开始') return;
+    if (answer?.mode !== 'plan' || answer.cardId !== plan.id || answer.selected[0] !== '同意开始') return direct();
 
     const { nodes, updatedAt } = taskMedia(db, userId, thread, reply.created_at);
     const progress = projectPlanProgress({
