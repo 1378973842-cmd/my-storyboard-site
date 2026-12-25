@@ -67,6 +67,7 @@ import {
   formatTaskSpecContext,
   mediaTurnContext,
   referenceReviewRules,
+  splitPlanInstruction,
   videoStrategyRules,
 } from './turnContextBuilder.js';
 import { buildCleanAnchorPrompts, formatDirectorOverviewMarkdown } from './legacyStageCompat.js';
@@ -1956,6 +1957,11 @@ export function registerCanvasAgentRoutes(
     const currentVideoContext = isVideoPromptEditTurn
       ? `\n\n[current_video_node]\nid=${String(existingVideoNode?.id || '')}\nprompt=${String(existingVideoNode?.prompt || '')}`
       : '';
+    const confirmedSplit = Boolean(snapshot?.directNodes && snapshot.progress.status !== 'completed'
+      && snapshot.progress.steps.some(step => step.id === 'composite'));
+    const splitInstruction = confirmedSplit || automatic || firstAnswer || continueJobId || taskForTurn
+      || requestedPlaybookId || directIntent || pendingAsks.length ? '' : splitPlanInstruction(turnMessage, videoPlan);
+    const splitPlanFirst = Boolean(splitInstruction);
     const MAX_TURN_TOOL_CALLS = 5;
     const READ_ONLY_TOOL_NAMES = new Set([
       'read_task_artifact', 'read_skill_file', 'load_skill', 'get_node_details', 'view_image',
@@ -1984,7 +1990,9 @@ export function registerCanvasAgentRoutes(
       const postNames = new Set(postProductionTools.map((tool) => tool.function.name));
       const postToolsEnabled = !process.argv.some((arg) => arg.includes('check.ts'));
       const allTurnTools = [...allCanvasAITools, ...runtimeInspectionTools, ...(postToolsEnabled ? postProductionTools : [])];
-      const turnTools = !isSelfCheckRuntime
+      const turnTools = splitPlanFirst
+        ? allCanvasAITools.filter(tool => tool.function.name === 'ask_user')
+        : !isSelfCheckRuntime
         ? allTurnTools
         : ask
           ? allCanvasAITools.filter((tool) => tool.function.name === 'ask_user' || tool.function.name === 'remember_project_fact')
@@ -2035,7 +2043,7 @@ export function registerCanvasAgentRoutes(
       const budget = resolveTurnReasoningEffort({
         useTools: useTools && !closing, includeThinking,
         message: opening && !automatic ? turnMessage : '',
-        planning: opening && (revising || explicitProductionSkill),
+        planning: opening && (revising || explicitProductionSkill || splitPlanFirst),
         confirmed: !opening || automatic || Boolean(continueJobId || (!revising && (askAnswer || askBatch.length))),
         reviewTurn: opening && reviewTurn,
         hasImages: feedback?.hasImages || (opening && visionInputs.length > 0
@@ -2530,12 +2538,13 @@ export function registerCanvasAgentRoutes(
       return activeMediaIds.has(id) && ['generator', 'image', 'imageRepairAgent', 'audio'].includes(node.type) ? [node] : [];
     });
     let videoRules = videoStrategyRules(
-      turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected || pendingPlanVideo || spec?.duration),
+      turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected || pendingPlanVideo || spec?.duration || splitPlanFirst || confirmedSplit),
       askAnswer ? [askAnswer] : askBatch, history,
     );
     if (videoRules) {
-      videoRules += '\n已确认拆段时默认在动作停顿处切分，共享已验收锚点的独立镜头同轮建齐、同卡并行。仅连续动作局部接力，先等上游真产物，必要时 extract_video_frames 抽尾帧图再绑定，后继另提审批。'
-        + '目标为完整成片且多段全部完成，按分镜顺序直接调用本地免费 composite_video，保留源片、不覆盖锁定成片。单段不拼，额外付费另审。';
+      videoRules += '\n目标为完整成片且多段全部完成，按分镜顺序直接调用本地免费 composite_video，保留源片、不覆盖锁定成片。单段不拼，额外付费另审。';
+      videoRules += splitInstruction;
+      if (confirmedSplit) videoRules += '\n已确认分段拼接，按计划推进，不重复发计划卡，不合并为单个生成节点。';
       if (wakeSignature && wave.deferred.length) videoRules += '\n已建待接力节点（勿重复创建，只续接就绪项）：'
         + wave.deferred.map(row => row.id).join('、');
     }
@@ -2799,7 +2808,7 @@ export function registerCanvasAgentRoutes(
         res.end();
         return;
       }
-      // 准备阶段强制走提问卡：只在自检保持原行为；live 完全交给模型按 Skill 决定。
+      // 默认长片先确认分段；专项准备阶段沿用原自检行为。
       const forceAsk = isSelfCheckRuntime && combatSession
         && !hasAnchor
         && !hasDetailedBrief
@@ -2812,7 +2821,7 @@ export function registerCanvasAgentRoutes(
       );
       try {
         const deferAskForSkillLoad = !isSelfCheckRuntime && (!effectivePlaybookId || Boolean(requestedPlaybookId));
-        first = await callTurnModel(model, messages, true, controller.signal, forceAsk && !deferAskForSkillLoad);
+        first = await callTurnModel(model, messages, true, controller.signal, splitPlanFirst || (forceAsk && !deferAskForSkillLoad));
       } catch (toolCallError) {
         if (shouldStopRetrying(toolCallError)) throw toolCallError;
         const cause = (toolCallError as { cause?: { code?: unknown; message?: unknown } } | null)?.cause;
@@ -4537,8 +4546,8 @@ export function registerCanvasAgentRoutes(
       const assetGuardNotice = blockedAssetTitles.length
         ? `我没有把素材库文件直接搬进画布（${blockedAssetTitles.join('、')}）。要使用请先在消息里 @ 对应素材；要新图请让我用生成节点。`
         : '';
-      // 成片只允许一个视频节点；剧情动画是多段形态，按 skill 的结构声明放行。
-      const allowMultiVideo = Boolean(agentPlaybooks.find((item) => item.id === effectivePlaybookId)?.videoShape === 'multi'
+      // 自动唤醒没有原计划正文，按已确认的合成阶段恢复多段权限。
+      const allowMultiVideo = Boolean(confirmedSplit || agentPlaybooks.find((item) => item.id === effectivePlaybookId)?.videoShape === 'multi'
         || /多视频节点|拆成多个视频|每镜一个视频|分段视频节点/.test(turnMessage));
       const multiVideo = collapseMultiVideoProposal(actions, (automatic ? '' : turnMessage) + '\n' + planContext, allowMultiVideo);
       actions = multiVideo.actions;

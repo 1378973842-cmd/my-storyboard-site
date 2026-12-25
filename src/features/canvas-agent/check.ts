@@ -90,6 +90,7 @@ import { CONTEXT_NOTICE, ModelConnectTimeoutError, parseToolCalls } from './serv
 import {
   CHANNEL_RULES,
   mediaTurnContext,
+  splitPlanInstruction,
   videoStrategyRules,
   SYSTEM_PROMPT,
   buildCanvasChangelogPrompt,
@@ -4781,7 +4782,50 @@ function checkAgentVideoCapabilities() {
   }
   assert.equal(storyboardVideoPlan(text, '', '换成 HappyWan Prime 做 45 秒').model.id, 'happywan-prime');
   assert.equal(storyboardVideoPlan('', '模型：seedance-2.6-global').duration, 30);
-  assert.match(storyboardVideoPlan(text, '', '45秒').issue, /30s.*换长时长模型或拆段尾帧接力/);
+  assert.match(storyboardVideoPlan(text, '', '45秒').issue, /30s.*确认分段.*换场并行/);
+  // U5.6：故意把长档排在前面，不能按整片时长或供应商顺序误选单段。
+  const available = (video: string[]) => serializeCanvasContext({
+    ...snapshot, availableModels: { ...models, video }, selectedNodeIds: [], nodes: [],
+  });
+  const mixed = available(['happywan-standard', 'seedance-2.5-global', 'hailuo-h3', 'seedance-2.0']);
+  const short = storyboardVideoPlan(mixed, '', '15秒单场景短片，小猫从书架跳下');
+  assert.equal(short.model.id, 'hailuo-h3');
+  assert.equal(short.duration, 15);
+  assert.equal(short.defaultSplit, false);
+  assert.equal(short.issue, '');
+  const crossScene = '做一条30秒跨场景短片，女孩带黄伞从车站走进书店';
+  const instruction = (message: string) => splitPlanInstruction(message, storyboardVideoPlan(mixed, '', message));
+  assert.match(instruction(crossScene), /30s.*ask_user\(mode=plan\).*分段、跨段资产与本地拼接.*hailuo-h3.*同意前不建节点/);
+  assert.equal(instruction('做一条15秒单场景短片'), '');
+  assert.equal(instruction('如何做一条30秒短片？'), '');
+  assert.equal(instruction('为30秒短片生成提示词'), '');
+  assert.match(instruction(crossScene + '，不要用 HappyWan 一次生成'), /建议 hailuo-h3/);
+  for (const [brief, seconds] of [[crossScene, 30], ['20s短片', 20], ['45秒视频，不要一镜到底', 45],
+    ['1分钟短片', 60], ['每段15秒，总时长30秒', 30]] as const) {
+    const plan = storyboardVideoPlan(mixed, '', brief);
+    assert.equal(plan.model.max, 15);
+    assert.equal(plan.duration, seconds);
+    assert.equal(plan.defaultSplit, true);
+    assert.match(plan.issue, /先发执行计划确认分段与规格.*本地拼接/);
+  }
+  assert.equal(storyboardVideoPlan(available(['happywan-standard']), '', crossScene).defaultSplit, true);
+  assert.equal(storyboardVideoPlan(mixed, '', '用 HappyWan 做一条30秒短片').defaultSplit, true);
+  for (const mode of ['一镜到底', '单段不拆', '用 HappyWan 一次生成']) {
+    const plan = storyboardVideoPlan(mixed, '', crossScene + '，' + mode);
+    assert.equal(splitPlanInstruction(crossScene + '，' + mode, plan), '');
+    assert.equal(plan.model.id, 'happywan-standard');
+    assert.equal(plan.defaultSplit, false);
+    assert.equal(plan.issue, '');
+  }
+  assert.match(storyboardVideoPlan(mixed, '', '60秒一镜到底').issue, /上限 45s/);
+  assert.match(storyboardVideoPlan(available(['seedance-2.0']), '', '30秒一镜到底').issue, /不可用/);
+  const strategy = videoStrategyRules(crossScene, false);
+  assert.match(strategy, /优先 15 秒档.*≤15 秒单场景连贯动作直接单段送审，不发计划卡、不画参考图/);
+  assert.match(strategy, />15 秒先发 ask_user\(mode=plan\) 确认分段与规格.*每段≤15 秒/);
+  assert.match(strategy, /换场或硬切共享同批已验收参考图.*同卡并行，不等尾帧.*仅同一镜头连续动作接续才局部串行/);
+  assert.match(fixedPromptSource, /多段全部完成.*本地免费 composite_video/);
+  assert.doesNotMatch(strategy, /≥3 个空间|支持单段就不拆|单段能完成就直接一条/);
+  console.log('[U5.6] 15 秒直出、跨场景计划与并行拼接、显式长单段及模型上限通过');
   assert.equal(videoStrategyRules('你好', false), '');
   const answers = [{ cardId: 'ask-0', mode: 'single' as const, selected: ['治愈森林冒险'] }];
   assert.match(videoStrategyRules('', false, answers, [
@@ -4817,13 +4861,12 @@ function checkAgentVideoCapabilities() {
   assert.doesNotMatch(wake, /9:16|undefined|null|":""|15 秒/);
   assert.match(wake, /用户批准或手动修改.*验收与交付文案以节点当前实际规格为准.*旧时长.*明显偏离.*明显缺陷/);
   assert.doesNotMatch(opening, /最终执行规格/);
-  assert.match(rules, /4\. 单条长视频仅在.*固定角色.*≥3 个空间.*画布无参考图.*询问卡.*不擅自建图.*扣除已有可用参考图.*不立项不强拆.*HappyWan 45s 支持单段就不拆/);
-  assert.match(rules, /纯文生直出（0 张，最省，有漂移风险）.*基础一致性（1 张角色图）.*主体与空间折中（推荐，最多 3 张.*2 张主体 \+ 1 张核心场景.*1 张主体 \+ 2 张关键空间/);
-  assert.match(rules, /情绪\/类型词.*≥30s.*1 轮 ask_user.*故事方向与画风.*自由输入.*具体画面或短片\/单图直接推进/);
+  assert.match(rules, /仅用户明确要求一镜到底、单段不拆或用 HappyWan 一次生成.*30–45 秒单段.*跨场景固定人物或标志性道具.*核心参考图/);
+  assert.match(rules, /情绪\/类型词.*≥30s.*1 轮 ask_user.*故事方向与画风.*自由输入.*具体画面按上述时长分流/);
   assert.match(rules, /HappyWan 用 Standard.*默认 720p.*横屏 16:9.*Prime\/1080p\/4K\/HDR 仅在用户明确要求时启用/);
   assert.match(rules, /HappyWan.*输入参考视频按秒计费/);
   assert.match(rules, /16:9 仅指成片与场景画幅.*不适用于人物、动物或道具/);
-  assert.match(rules, /跨 2 个及以上镜头或有状态变化.*关键道具（如雨伞）.*独立建参考图.*1 镜.*不出图/);
+  assert.match(rules, /跨段人物、标志性道具.*跨段场景.*贯穿全片的风格色调.*独立建参考图.*仅一段出现.*不出图.*镜头描述/);
   assert.match(rules, /人物 3:4，空手.*自然站姿.*动物与独立道具 1:1.*空镜无人物无动物.*只取质感配色不取内容/);
   assert.match(rules, /发计划卡前先用 1 句自然承接.*150–250 字.*画面动作.*剧情节拍.*视觉连续性锚点.*角色毛色.*冷暖光对比/);
   assert.match(rules, /视频计划与提示词默认不加背景音乐.*原生环境音.*除非用户明确要求配乐/);
