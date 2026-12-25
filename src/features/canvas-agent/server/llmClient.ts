@@ -779,7 +779,8 @@ export async function callModel(
         tools: outboundTools,
         // Google 系（RunningHub）对 tool_choice=对象/required 支持不好：
         // 会变成 length 截断 + 用正文描述调用。这里只给它 auto，靠提示词约束。
-        tool_choice: forceAsk && !/^google\//i.test(routedModel)
+        // Kimi 思考模式不接受指定函数；分段首轮仍只有 ask_user 可选。
+        tool_choice: forceAsk && !(isMoonshot && includeThinking) && !/^google\//i.test(routedModel)
           ? { type: 'function', function: { name: 'ask_user' } }
           : 'auto',
       }

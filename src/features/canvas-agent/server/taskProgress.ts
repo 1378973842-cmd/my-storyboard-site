@@ -80,7 +80,7 @@ function hasProduct(node: CanvasNodeSnapshot) {
 }
 
 /** Markdown 只提供展示文案，列表勾选标记和任务提交记录都不能证明产物完成。 */
-export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], running: boolean): TaskProgress {
+export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], running: boolean, delivered?: MediaVersion): TaskProgress {
   const lines = plan.context.split(/\r?\n/);
   const spec = normalizePlanSpec(plan.spec);
   const heading = lines.filter(line => /^#{1,4}\s+/.test(line.trim()))
@@ -93,7 +93,6 @@ export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], run
   const active = nodes.filter(node => !node.deprecated && !node.agentDeprecated && !node.supersededBy
     && ['generator', 'video'].includes(node.type));
   const composite = spec.steps?.some(step => step.id === 'composite') || needsComposite(plan.context);
-  const outputs = active.filter(node => node.type === 'video' && node.model === 'ffmpeg');
   const steps: TaskProgressStep[] = [];
   // 同类步骤缺少一一绑定时合并为一个批次，避免一张图勾完多个步骤。
   const image = /(?<![构意蓝])图|角色定妆|场景设计|参考素材/;
@@ -126,7 +125,7 @@ export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], run
   }
   if (composite) {
     steps.push({ id: 'composite', label: '合成成片', action: '按剧情顺序拼接分段视频并交付成片',
-      done: outputs.some(node => node.runStatus === 'done' && hasProduct(node)) });
+      done: sameMediaVersion(latestComposite(nodes), delivered) });
   }
   if (!steps.length) {
     steps.push({ id: 'output', label: '制作', action: '生成计划所需素材', done: active.length > 0 && active.every(hasProduct) });
@@ -151,22 +150,38 @@ type StoredPlan = { seq: number; id: string; context: string; specJson: string |
 /** 仅查询当前任务范围内的落板和审批记录，不读全会话工具参数或历史正文。 */
 function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Thread, since: number) {
   const rows = db.prepare(`
-    SELECT json_extract(metadata_json,'$.createdMediaIds') AS created, json_extract(metadata_json,'$.asks') AS asks
+    SELECT json_extract(metadata_json,'$.createdMediaIds') AS created, json_extract(metadata_json,'$.asks') AS asks,
+      json_extract(metadata_json,'$.mediaVersion') AS version, json_extract(metadata_json,'$.deliveredMediaIds[0]') AS delivered
     FROM canvas_agent_messages WHERE user_id=? AND conversation_id=? AND role='assistant' AND created_at>=?
-  `).all(userId, thread.id, since) as Array<{ created?: string; asks?: string }>;
+    ORDER BY rowid
+  `).all(userId, thread.id, since) as Array<{ created?: string; asks?: string; version?: string; delivered?: string }>;
   const ids = new Set<string>();
+  const deliveries = new Map<string, MediaVersion>();
   for (const row of rows) {
-    for (const id of JSON.parse(row.created || '[]')) ids.add(id);
-    for (const card of JSON.parse(row.asks || '[]')) {
+    // 合成可复用旧节点。以最近一次落板顺序为准，旧回执不能跨越重新合成。
+    for (const id of JSON.parse(row.created || '[]')) {
+      ids.delete(id);
+      ids.add(id);
+      deliveries.delete(id);
+    }
+    const cards: AskCard[] = JSON.parse(row.asks || '[]');
+    for (const card of cards) {
       if (card.mode === 'approve_run_node') for (const id of card.node_keys || []) ids.add(id);
+    }
+    if (row.version && row.delivered && !cards.length && ids.has(row.delivered)) {
+      const version = JSON.parse(row.version);
+      if (version?.id === row.delivered) deliveries.set(row.delivered, version);
     }
   }
   if (!ids.size) return { nodes: [], updatedAt: since };
   const snapshot = readCanvasSnapshot(thread.canvas_id, false, { userId });
-  const nodes = (snapshot.nodes as CanvasNodeSnapshot[]).filter(node => ids.has(node.id) && !node.deprecated)
+  const byId = new Map((snapshot.nodes as CanvasNodeSnapshot[]).map(node => [node.id, node]));
+  const nodes = [...ids].map(id => byId.get(id)).filter((node): node is CanvasNodeSnapshot => !!node && !node.deprecated)
     .map(node => Number(node.lastCompletedTaskAt) < since && node.lastCompletedTaskAt
       ? { ...node, agentStale: true } : node);
-  return { nodes, updatedAt: Math.max(since, snapshot.updated_at) };
+  const composite = latestComposite(nodes);
+  return { nodes, updatedAt: Math.max(since, snapshot.updated_at), composite,
+    delivered: composite && deliveries.get(composite.id) };
 }
 
 /** 会话已由入口校验归属。历史与 SSE 共用同一只读投影，不调用恢复或建账本操作。 */
@@ -187,10 +202,35 @@ type ProgressSnapshot = {
   productionNodes?: CanvasNodeSnapshot[];
   // 单图不是计划中的参考图，不混入联合验收或七步账本。
   singleMedia?: SingleMedia;
+  composite?: MediaVersion;
 };
 
 function stamp(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+type MediaVersion = { id: string; output: string; config: string };
+
+function mediaVersion(node: CanvasNodeSnapshot): MediaVersion {
+  return {
+    id: node.id,
+    output: stamp([node.lastCompletedTaskId, node.lastCompletedTaskAt, mediaOutputUrls({ ...node, history: undefined })]),
+    config: stamp(runScopeDigest([node], [node.id])),
+  };
+}
+
+export function sameMediaVersion(a?: MediaVersion, b?: MediaVersion) {
+  return !!a && !!b && a.id === b.id && a.output === b.output && a.config === b.config;
+}
+
+export function compositeVersion(node?: CanvasNodeSnapshot) {
+  if (!node || node.type !== 'video' || node.model !== 'ffmpeg' || node.runStatus !== 'done'
+    || node.pending || node.deprecated || node.agentDeprecated || node.supersededBy || !hasProduct(node)) return;
+  return mediaVersion(node);
+}
+
+function latestComposite(nodes: CanvasNodeSnapshot[]) {
+  return compositeVersion(nodes.filter(n => n.type === 'video' && n.model === 'ffmpeg').at(-1));
 }
 
 /** 只取最近一次落板/送审的范围。rowid 区分同毫秒的重提和旧交付；不从全画布猜目标。 */
@@ -241,8 +281,7 @@ function singleMediaProgress(
     FROM canvas_agent_messages WHERE user_id=? AND conversation_id=? AND role='assistant'
       AND json_extract(metadata_json,'$.mediaVersion.id')=? ORDER BY rowid DESC LIMIT 1
   `).get(userId, thread.id, id) as { seq: number; created_at: number; output: string; config: string; delivered?: string; reviewed?: number } | undefined;
-  const output = stamp([node.lastCompletedTaskId, node.lastCompletedTaskAt, mediaOutputUrls({ ...node, history: undefined })]);
-  const config = stamp(runScopeDigest([node], [id]));
+  const { output, config } = mediaVersion(node);
   const sameOutput = seen?.output === output;
   const video = node.type === 'video';
   const prepared = typeof node.prompt === 'string' && !!node.prompt.trim();
@@ -309,12 +348,12 @@ export function readProgressSnapshot(
     const answer = parseAskAnswer(meta.askAnswer) || parseAskAnswers(meta.askAnswers)[0];
     if (answer?.mode !== 'plan' || answer.cardId !== plan.id || answer.selected[0] !== '同意开始') return direct();
 
-    const { nodes, updatedAt } = taskMedia(db, userId, thread, reply.created_at);
+    const { nodes, updatedAt, composite, delivered } = taskMedia(db, userId, thread, reply.created_at);
     const progress = projectPlanProgress({
       id: plan.id, context: plan.context, title: thread.title, updatedAt,
       spec: plan.specJson ? JSON.parse(plan.specJson) : undefined,
-    }, nodes, running);
-    return { progress, directNodes: nodes };
+    }, nodes, running, delivered);
+    return { progress, directNodes: nodes, composite };
   } catch {
     // 损坏或暂不可读的账本/画布不应中断聊天，也不能将服务端路径透传给客户端。
     return undefined;

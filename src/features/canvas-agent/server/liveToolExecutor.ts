@@ -691,6 +691,23 @@ export function groupedCreationOps(
 
 export class AssetSpecError extends Error {}
 
+/** 节点浮标会忽略默认编号。两条落板路径都优先保留作者命名，再从资产主语提取短标题。 */
+export function creationTitle(type: string, params: Record<string, unknown>, assetKind: unknown, tempId: unknown) {
+  if (type !== 'generator' && type !== 'video') return String(params.title || params.name || '生成节点');
+  const key = String(tempId || '');
+  const named = [params.title, params.name].find((v): v is string => typeof v === 'string' && !!v.trim()
+    && v.trim() !== key && !/^(?:生成|图片|视频)节点\s*\d*$/.test(v.trim()) && !v.includes('{{'));
+  if (named) return named.trim();
+  const role = type === 'video' ? '分镜视频' : assetKind === 'character' ? '角色定妆'
+    : assetKind === 'prop' ? '道具' : assetKind === 'scene' ? '场景空镜' : '参考图';
+  const prompt = String(params.prompt || '').replace(/\{\{[^}]+\}\}/g, '').trim();
+  const subject = prompt.match(/(?:主[体角]|角色|场景|道具)\s*[：:]\s*([\p{Script=Han}]{1,12})/u)?.[1]
+    || prompt.match(/一[名个位只盏把座条件辆匹扇朵栋](?:约?[零一二三四五六七八九十\d]+岁的?)?(?:传统)?([\p{Script=Han}]{1,12})/u)?.[1]
+    || key.match(/[\p{Script=Han}]{2,12}/u)?.[0]
+    || prompt.match(/^([\p{Script=Han}]{1,10})(?:[，。、：\s]|$)/u)?.[1];
+  return subject ? (subject.endsWith(role) ? subject : subject + role) : role + (key.match(/\d{1,3}$/)?.[0] || '');
+}
+
 /** 仅检查新建媒体的确定性约束。持物、背景等画面语义留给视觉验收。 */
 export function assertCreationSpec(
   type: string, params: Record<string, unknown>, assetKind: unknown, styleSentence?: string,
@@ -744,7 +761,7 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     if (String(params.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
     const type = String(raw.nodeType || 'image');
     const id = `${type === 'video' ? 'vid' : type === 'generator' ? 'gen' : 'img'}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
-    const node: Record<string, unknown> = { ...params, id, type, title: String(params.title || params.name || '生成节点'), w: Number(params.w) || 260 };
+    const node: Record<string, unknown> = { ...params, id, type, title: creationTitle(type, params, raw.assetKind, raw.tempId), w: Number(params.w) || 260 };
     if (type === 'video') syncVideoRatioFields(node);
     const normalizedModel = normalizeCreatedNodeModel(type, params.model);
     node.model = normalizedModel.model;
@@ -1137,7 +1154,7 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
   const node: Record<string, unknown> = {
     id: nextRuntimeId('vid'),
     type: 'video',
-    title: '成片拼接 · FFmpeg',
+    title: '成片拼接',
     runStatus: 'done',
     model: 'ffmpeg',
     ...media,

@@ -28,7 +28,7 @@ import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertCanvasVideoS
 import { mediaRunState, parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
 import { completeTaskStep as completeStep, ensureTask as ensureLedger, nextActionForStep, readRefsArtifactStats, readTaskArtifact, readTaskState, reopenTaskStep as reopenStep, setTaskCursor, setTaskNextAction as saveNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
-import { activeTaskSpec, confirmedPlanSpec, readConversationProgress, readProgressSnapshot, type SingleMedia } from './taskProgress.js';
+import { activeTaskSpec, compositeVersion, confirmedPlanSpec, readConversationProgress, readProgressSnapshot, sameMediaVersion, type SingleMedia } from './taskProgress.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
 import { videoCapability } from '../../../lib/videoModelCapabilities.js';
 import { deriveStoryboardFromDraft, storyboardVideoPlan, videoDurationIssue } from '../core/storyboardDerive.js';
@@ -42,7 +42,7 @@ import { turnStatePrefix } from '../core/turnState.js';
 import type { ActionProposal, CanvasAction, CanvasNodeSnapshot } from '../types.js';
 import { appendCanvasAgentMessage, discardPendingRunProposals, getOwnedCanvasAgentConversation, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, setAutoCanvasAgentConversationTitle, type CanvasAgentConversation } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
-import { AssetSpecError, assertCreationSpec, assertAgentCanvasWrite, assertLedgerWriteAllowed, executeLiveTool, groupedCreationOps, hasChangedRunConfig, type LiveToolContext } from './liveToolExecutor.js';
+import { AssetSpecError, assertCreationSpec, assertAgentCanvasWrite, assertLedgerWriteAllowed, creationTitle, executeLiveTool, groupedCreationOps, hasChangedRunConfig, type LiveToolContext } from './liveToolExecutor.js';
 import { initCanvasAgentTraceSchema, recordAgentTrace, type AgentTraceInput } from './agentTraceStore.js';
 import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
 import { countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
@@ -479,7 +479,7 @@ export function rejectedRunReply(visible: string, modelText: string): string {
 function deliveryBlocked(text: string, answer = false) {
   const intent = text.replace(/(?:无需|不需要|不用|不要)(?:重做|重跑|重生成|重新生成|返修)/g, '');
   return /(?:暂缓|暂不|先不|无法|不能|拒绝|请勿|还没|尚未|未|不|待)(?:按(?:最终)?成[片品]|正式|直接|进行|立即|作为成[片品]){0,2}交付/.test(text)
-    || /未(?:完成|生成)|生成失败|取消|已提交|等待批准|正在生成/.test(text)
+    || /未(?:完成|生成)|生成失败|拼接失败|合成失败|取消|已提交|等待批准|正在生成/.test(text)
     || /(?:需要?|待|要|必须|建议)(?:先)?(?:重做|重跑|重生成|重新生成|返修)/.test(intent)
     || (answer && /拒绝|暂缓|重做|重跑|重新生成|返修/.test(intent));
 }
@@ -2898,6 +2898,14 @@ export function registerCanvasAgentRoutes(
       const liveCreatedNodeIds: string[] = [];
       // 本地合成只关联会话进度，不进入新建节点的付费审批队列。
       const compositeIds = new Set<string>();
+      // 拼接可在本轮直接交付，此时 createdMediaIds 尚未落库。先锁定工具实际返回的版本。
+      let compositeBefore = snapshot?.composite;
+      const recordComposite = (id: string, url: string) => {
+        compositeIds.delete(id);
+        compositeIds.add(id);
+        const node = (readCanvasNodes() as CanvasNodeSnapshot[]).find(n => n.id === id);
+        compositeBefore = node?.url === url ? compositeVersion(node) : undefined;
+      };
       const assertShotsReady = (step: string) => {
         if (!['storyboard_runs', 'compose'].includes(step)) return;
         const shots = (readCanvasNodes() as CanvasNodeSnapshot[]).filter(n => shotIds.has(n.id) || liveCreatedNodeIds.includes(n.id));
@@ -3069,7 +3077,7 @@ export function registerCanvasAgentRoutes(
         const outcome = await executeLiveTool(call as unknown as Parameters<typeof executeLiveTool>[0], liveToolContext);
         if (name === 'composite_video') {
           const result = JSON.parse(outcome.content);
-          if (result.ok && result.nodeId && result.videoUrl) compositeIds.add(result.nodeId);
+          if (result.ok && result.nodeId && result.videoUrl) recordComposite(result.nodeId, result.videoUrl);
         }
         // 同轮后续工具也必须等待刚落板的参考图，不能等下轮从消息历史恢复才拦。
         if (reviewTask && creates.some(n => n.nodeType === 'generator') && !liveToolFailure(outcome.content)) {
@@ -3765,7 +3773,7 @@ export function registerCanvasAgentRoutes(
               });
               result = { videoUrl: composite.videoUrl, durationSec: composite.durationSec, width: composite.width, height: composite.height };
               nodeType = 'video';
-              title = '成片拼接 · FFmpeg';
+              title = '成片拼接';
               sourcePath = String(rawVideos[0].sourceVideoPath || '');
             }
             const sourceNode = liveNodes.find((node) => String(node.url || node.previewUrl || '') === sourcePath)
@@ -3806,7 +3814,7 @@ export function registerCanvasAgentRoutes(
               connections: patched.connections,
               updated_at: patched.updated_at,
             });
-            if (nodeType === 'video') compositeIds.add(realId);
+            if (nodeType === 'video') recordComposite(realId, String(result.videoUrl));
             const content = JSON.stringify({ ok: true, applied: true, reused: Boolean(reuseNode), nodeId: realId, ...result });
             const log = {
               id: `post-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -4824,7 +4832,7 @@ export function registerCanvasAgentRoutes(
               type,
               tempId: String(action.tempId || ''),
               w: Number(params.w) || 260,
-              title: String(params.title || params.name || (type === 'video' ? '成片视频' : '生成节点')),
+              title: creationTitle(type, params, hints.get(String(action.tempId || ''))?.assetKind, action.tempId),
             };
             delete node.locked;
             const oldId = String(params.replacesNodeId || '').split(':').pop() || '';
@@ -5652,17 +5660,30 @@ export function registerCanvasAgentRoutes(
         }
         // 核验前后同一版本才记产物摘要，且仅在正式交付的消息上记回执。
         let receipt = {};
-        if (eligible && (handoff || completed.toolLogs?.some(log => log.name === 'view_video'))
-          && !controller.signal.aborted && !persistedProposal && !runCardPending
-          && !toolArgNotice && !guardNotice && !liveCreatedNodeIds.length && !compositeIds.size
-          && !persistedToolLogs.some(log => log.state === 'failed')) {
-          const userId = req.authUser?.id || '';
+        const userId = req.authUser?.id || '';
+        const waiting = Boolean(persistedAsks.length || pendingAsks.length);
+        const cleanTurn = !controller.signal.aborted && !persistedProposal && !runCardPending
+          && !toolArgNotice && !guardNotice && !liveCreatedNodeIds.length
+          && !persistedToolLogs.some(log => log.state === 'failed') && !completed.toolLogs?.some(log => log.state === 'failed');
+        // 自动唤醒只返回孤立预览链接时，仍等正式交付正文。
+        const finalText = automatic && !persistedText.replace(/\[[^\]\n]+\]\([^)]+\)/g, '').trim() ? '' : persistedText;
+        if (cleanTurn && eligible && !compositeIds.size && (handoff || completed.toolLogs?.some(log => log.name === 'view_video'))) {
           const fresh = readProgressSnapshot(db, userId, conversation, false);
           if (fresh?.progress.status !== 'completed' && getAgentJob(db, userId, jobId)?.status === 'running') {
-            // 自动唤醒只返回孤立预览链接时，仍等正式交付正文。
-            const finalText = automatic && !persistedText.replace(/\[[^\]\n]+\]\([^)]+\)/g, '').trim() ? '' : persistedText;
-            receipt = singleMediaReceipt(single, fresh?.singleMedia, handoff, finalText, completed.toolLogs,
-              Boolean(persistedAsks.length || pendingAsks.length));
+            receipt = singleMediaReceipt(single, fresh?.singleMedia, handoff, finalText, completed.toolLogs, waiting);
+          }
+        } else if (cleanTurn && !waiting && !cancelMarker && !failedIds.size && !rejectedRunCard
+          && (!answers.length || accepting) && compositeBefore && snapshot?.directNodes
+          && snapshot.progress.steps.some(step => step.id === 'composite')
+          && formalDelivery(finalText, `canvas://${conversation.canvas_id}/${compositeBefore.id}`)
+          && getAgentJob(db, userId, jobId)?.status === 'running') {
+          const target = compositeBefore;
+          const fresh = readProgressSnapshot(db, userId, conversation, false);
+          const current = compositeIds.size
+            ? compositeVersion((readCanvasNodes() as CanvasNodeSnapshot[]).find(node => node.id === target.id))
+            : fresh?.composite;
+          if (fresh?.progress.taskId === snapshot.progress.taskId && sameMediaVersion(target, current)) {
+            receipt = { mediaVersion: target, deliveredMediaIds: [target.id] };
           }
         }
         appendCanvasAgentMessage(

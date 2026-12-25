@@ -173,7 +173,8 @@ const EDIT_POLICY = '未锁节点已生成成功、无下游引用且仅修改 p
 const CREATE_NODES_TAIL = '不填 model 时使用该 provider 的默认模型。同一批新建的节点如果不指定 model，会全部落到同一个默认值。可选值见上下文的 availableModels。';
 
 export function describeCreateCanvasNodes(keys: readonly string[]): string {
-  return `${CREATE_NODES_LEAD} Accepted initialParams keys: ${keys.join(', ')}. ${CREATE_NODES_TAIL} ${EDIT_POLICY}`;
+  return `${CREATE_NODES_LEAD} Accepted initialParams keys: ${keys.join(', ')}. ${CREATE_NODES_TAIL} ${EDIT_POLICY}`
+    + ' 每个 generator 和 video 节点必须在 initialParams.title 填写简短清晰的中文语义标题，如「小女孩角色定妆」「红鲤鱼纸灯笼道具」，不用节点类型或编号代替。';
 }
 
 export function describeUpdateNodeConfig(keys: readonly string[]): string {

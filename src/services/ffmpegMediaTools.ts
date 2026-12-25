@@ -195,8 +195,15 @@ export function buildCompositeFilterGraph(input: CompositeFilterGraphInput): Com
       ? (Number(item.startPosition) < 0 ? Math.max(0, info.duration + Number(item.startPosition)) : Number(item.startPosition))
       : 0;
     const end = Number.isFinite(Number(item.endPosition))
-      ? Math.max(start, Number(item.endPosition))
+      ? Math.min(info.duration, Math.max(start, Number(item.endPosition)))
       : info.duration;
+    // 普通拼接由 timelineCursor 自动排段。容纳源片帧率造成的标称秒数偏差。
+    const timelineOffset = index > 0 && item.endPosition == null
+      && Math.abs(start - timelineCursor) <= 0.25 && videoTrimArgs.every(clip => clip.start === 0);
+    if (Number(item.startPosition) > 0 && (end - start < 0.5 || start >= info.duration - 0.5 || timelineOffset)) {
+      throw new Error(`第 ${index + 1} 段源片长 ${info.duration}s，startPosition=${start} 会截掉源片内容。`
+        + 'startPosition 是源片内部裁入点，不是成片时间轴位置。完整顺序拼接请每段省略 startPosition 或设为 0 后重试；有意裁剪请明确源片起止秒数。');
+    }
     const dur = Math.max(0.1, end - start);
     videoTrimArgs.push({ start, dur });
     videoTimeline.push({ timelineStart: timelineCursor, dur });
@@ -410,8 +417,8 @@ export const postProductionTools = [
               type: 'object',
               properties: {
                 sourceVideoPath: { type: 'string' },
-                startPosition: { type: 'number' },
-                endPosition: { type: 'number' },
+                startPosition: { type: 'number', description: '单条源视频内部的裁入起点秒数（FFmpeg -ss），不是成片时间轴位置；完整顺序拼接每段必须省略或填 0。' },
+                endPosition: { type: 'number', description: '单条源视频内部的裁出终点秒数，省略表示到源片结尾。' },
                 volume: { type: 'number', description: '线性音量倍数（0 为静音，1 为原声）' },
                 decibel: { type: 'number', description: '音量 dB 增益（范围 -60 到 20，优先于默认 volume）' },
                 audioOffsetSec: { type: 'number', description: '该段原声相对画面时间轴的偏移秒（正延后 / 负提前，用于 J/L-cut）' },
