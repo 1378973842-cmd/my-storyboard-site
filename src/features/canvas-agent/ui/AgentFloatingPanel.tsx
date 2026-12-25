@@ -102,7 +102,7 @@ import { AskPager } from './AskPager';
 import { EffectLabels, SparkleGlyph, ThinkingFold } from './TurnLabels';
 import { TurnTimeline } from './TurnTimeline';
 import { ProposalPreviewCard } from './ProposalPreviewCard';
-import { AssistantMarkdown } from './assistantMarkdown';
+import { AssistantMarkdown, mediaNodeResolver } from './assistantMarkdown';
 import { proposalDefaultOpen, proposalDisplayTier, proposalTimeLabel, sortProposalsForDisplay } from './proposalOrder';
 import type {
   ActionProposal,
@@ -2370,7 +2370,29 @@ export function AgentFloatingPanel({
     [finishTurn, refreshActiveJob, refreshArtifacts, rememberRunScope, replaceProposals, replaceRunApproval, updateProposal],
   );
 
-  // 流结束后，如果只是状态行、没有卡/提案，自动再推一步；最多两次，避免死循环。
+  // done/error 立即结束忙碌态。没有终帧的 EOF、断流也由本次请求的 finally 兜底。
+  const beginAgentStream = useCallback((assistantId: string, planReply = false) => {
+    const streamId = ++activeStreamIdRef.current;
+    const epoch = sessionEpochRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    streamingRef.current = true;
+    setStreaming(true);
+    startedAt.current = Date.now();
+    const current = () => activeStreamIdRef.current === streamId && sessionEpochRef.current === epoch;
+    const onEvent = (event: CanvasAgentStreamEvent) => {
+      if (current()) handleAgentEvent(assistantId, event, streamId, planReply);
+    };
+    const release = () => {
+      if (!current() || abortRef.current !== controller) return;
+      abortRef.current = null;
+      streamingRef.current = false;
+      setStreaming(false);
+      void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* 保留当前对话 */ });
+    };
+    return { controller, current, onEvent, release };
+  }, [handleAgentEvent, refreshConversations]);
+
   const sendText = useCallback(
     async (
       raw: string,
@@ -2456,12 +2478,6 @@ export function AgentFloatingPanel({
       setNotice('');
       setMenu('');
       manualStopRef.current = false;
-      streamingRef.current = true;
-      setStreaming(true);
-      startedAt.current = Date.now();
-      const streamId = ++activeStreamIdRef.current;
-      const controller = new AbortController();
-      abortRef.current = controller;
       // 执行反馈只在同一会话内、刷新前有效。重开会话时 proposal 变为 expired 且 error 被删，失败信息不可恢复。这是已知边界，不是遗漏。
       const feedback = pendingExecutionFeedback(proposals);
       const requestMessages = buildChronologicalHistory(
@@ -2477,6 +2493,7 @@ export function AgentFloatingPanel({
       pendingFeedbackIdRef.current = feedback ? feedback.id : '';
       const pendingCancelMarker = pendingCancelMarkerRef.current;
       pendingCancelMarkerRef.current = false;
+      const { controller, current, onEvent, release } = beginAgentStream(assistantMessage.id);
       try {
         await streamCanvasAgent({
           message: text,
@@ -2494,9 +2511,9 @@ export function AgentFloatingPanel({
           ...(regenerate ? { regenerate: true } : {}),
           ...(pendingCancelMarker ? { cancelMarker: { reason: 'user' } } : {}),
           signal: controller.signal,
-          onEvent: (event) => handleAgentEvent(assistantMessage.id, event, streamId),
+          onEvent,
         });
-        if (activeStreamIdRef.current === streamId && !controller.signal.aborted && sentAttachments.length) {
+        if (current() && !controller.signal.aborted && sentAttachments.length) {
           revokeAttachmentUrls(sentAttachments);
           if (!isFromQueue) {
             const sentIds = new Set(sentAttachments.map((file) => file.id));
@@ -2504,7 +2521,7 @@ export function AgentFloatingPanel({
           }
         }
       } catch (streamError) {
-        if (activeStreamIdRef.current === streamId) {
+        if (current()) {
           pendingFeedbackIdRef.current = '';
           if (isFromQueue && sentAttachments.length) revokeAttachmentUrls(sentAttachments);
           if (!controller.signal.aborted) {
@@ -2513,12 +2530,7 @@ export function AgentFloatingPanel({
           finishTurn(assistantMessage.id);
         }
       } finally {
-        if (activeStreamIdRef.current === streamId) {
-          if (abortRef.current === controller) abortRef.current = null;
-          streamingRef.current = false;
-          setStreaming(false);
-          void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* keep current chat visible */ });
-        }
+        release();
       }
     },
     [
@@ -2526,12 +2538,11 @@ export function AgentFloatingPanel({
       approvalMode,
       conversationId,
       finishTurn,
-      handleAgentEvent,
+      beginAgentStream,
       jobIdOfProposal,
       playbookId,
       preferredModel,
       proposals,
-      refreshConversations,
       streaming,
       title,
     ],
@@ -2856,12 +2867,8 @@ export function AgentFloatingPanel({
       historySeq: historySeqRef.current++,
     };
     setMessages((items) => [...items, assistantMessage]);
-    setStreaming(true);
     setError('');
-    startedAt.current = Date.now();
-    const streamId = ++activeStreamIdRef.current;
-    const controller = new AbortController();
-    abortRef.current = controller;
+    const { controller, current, onEvent, release } = beginAgentStream(assistantMessage.id);
     let nodesDispatched = false;
     void (async () => {
       let watchingNodeIds: string[] | undefined;
@@ -2892,7 +2899,7 @@ export function AgentFloatingPanel({
           // 整批前置拒绝时不会进入 runner，也必须解除等待。
           void execution.then(() => submitted([]), reject);
         });
-        if (activeStreamIdRef.current !== streamId) return;
+        if (!current()) return;
         manualWatchRef.current.clear();
         autoWatchRef.current = new Set(watchingNodeIds);
         anchorWatchRef.current = false;
@@ -2921,10 +2928,10 @@ export function AgentFloatingPanel({
         ...(preferredModel ? { preferredModel } : {}),
         citedNodeIds: citedNodesRef.current,
         signal: controller.signal,
-        onEvent: (event) => handleAgentEvent(assistantMessage.id, event, streamId),
+        onEvent,
       });
     })().catch((streamError) => {
-      if (activeStreamIdRef.current === streamId) {
+      if (current()) {
         if (!controller.signal.aborted) {
           setError(streamError instanceof Error ? streamError.message : String(streamError));
           if (!nodesDispatched) {
@@ -2942,13 +2949,7 @@ export function AgentFloatingPanel({
         }
         finishTurn(assistantMessage.id);
       }
-    }).finally(() => {
-      if (activeStreamIdRef.current === streamId) {
-        if (abortRef.current === controller) abortRef.current = null;
-        setStreaming(false);
-        void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* keep current chat visible */ });
-      }
-    });
+    }).finally(release);
   }, [
     agentModel,
     approvalBlocked,
@@ -2957,19 +2958,18 @@ export function AgentFloatingPanel({
     conversationId,
     discardProposal,
     finishTurn,
-    handleAgentEvent,
+    beginAgentStream,
     jobIdOfProposal,
     messages,
     playbookId,
     preferredModel,
-    refreshConversations,
     settleManualRunApproval,
     streaming,
   ]);
 
   const submitAsks = useCallback((messageId: string, answers: AskAnswer[]) => {
     const keys = answers.map((answer) => `${messageId}:${answer.cardId}`);
-    if (streaming || !answers.length || keys.some((key) => askedRef.current.has(key))) return;
+    if (streaming || streamingRef.current || !answers.length || keys.some((key) => askedRef.current.has(key))) return;
     keys.forEach((key) => askedRef.current.add(key));
     setAskAnswers((current) => {
       const next = { ...current };
@@ -3001,18 +3001,15 @@ export function AgentFloatingPanel({
       historySeq: historySeqRef.current++,
     };
     setMessages((items) => [...items, assistantMessage]);
-    setStreaming(true);
     setError('');
-    startedAt.current = Date.now();
-    const streamId = ++activeStreamIdRef.current;
-    const controller = new AbortController();
-    abortRef.current = controller;
     const snapshot = getCanvasSnapshot();
+    const history = buildChronologicalHistory(messages, prior);
+    const { controller, current, onEvent, release } = beginAgentStream(assistantMessage.id, answers[0].mode === 'plan');
     void streamCanvasAgent({
       message: '',
       model: agentModel,
       askAnswers: answers,
-      messages: buildChronologicalHistory(messages, prior),
+      messages: history,
       snapshot,
       conversationId: conversationId || undefined,
       playbookId: sessionPlaybookRef.current || playbookId || undefined,
@@ -3021,9 +3018,9 @@ export function AgentFloatingPanel({
       ...(preferredModel ? { preferredModel } : {}),
       citedNodeIds: citedNodesRef.current,
       signal: controller.signal,
-      onEvent: (event) => handleAgentEvent(assistantMessage.id, event, streamId, answers[0].mode === 'plan'),
+      onEvent,
     }).catch((streamError) => {
-      if (activeStreamIdRef.current === streamId) {
+      if (current()) {
         if (!controller.signal.aborted) {
           setError(streamError instanceof Error ? streamError.message : String(streamError));
           keys.forEach((key) => askedRef.current.delete(key));
@@ -3039,23 +3036,16 @@ export function AgentFloatingPanel({
         }
         finishTurn(assistantMessage.id);
       }
-    }).finally(() => {
-      if (activeStreamIdRef.current === streamId) {
-        if (abortRef.current === controller) abortRef.current = null;
-        setStreaming(false);
-        void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* keep current chat visible */ });
-      }
-    });
+    }).finally(release);
   }, [
     agentModel,
     approvalMode,
     conversationId,
     finishTurn,
-    handleAgentEvent,
+    beginAgentStream,
     messages,
     playbookId,
     preferredModel,
-    refreshConversations,
     streaming,
   ]);
 
@@ -3510,7 +3500,9 @@ export function AgentFloatingPanel({
    * 关页面不会丢进度——下一次打开读的是同一份作业。
    */
   const resumeJobRun = useCallback(async (job: AgentJobView, nodes: string[]) => {
-    if (!nodes.length || streaming) return;
+    if (!nodes.length || streaming || streamingRef.current) return;
+    const streamId = ++activeStreamIdRef.current;
+    streamingRef.current = true;
     setJobNoticeHidden(true);
     setStreaming(true);
     setError('');
@@ -3533,14 +3525,18 @@ export function AgentFloatingPanel({
             }).catch(() => { /* 观察写不上不阻断 */ });
           },
         );
+        if (streamId !== activeStreamIdRef.current) return;
         if (result.failedExecution) break;
       }
       void ackAgentJob(job.id, 'finish', { result: { resumed: true } }).catch(() => { /* 账本失败不阻断 */ });
       setActiveJob(null);
     } catch (resumeError) {
-      setError(resumeError instanceof Error ? resumeError.message : String(resumeError));
+      if (streamId === activeStreamIdRef.current) setError(resumeError instanceof Error ? resumeError.message : String(resumeError));
     } finally {
-      setStreaming(false);
+      if (streamId === activeStreamIdRef.current) {
+        streamingRef.current = false;
+        setStreaming(false);
+      }
     }
   }, [streaming]);
 
@@ -3999,6 +3995,11 @@ export function AgentFloatingPanel({
   if (!portalRoot || !visible) return null;
   const renderSnapshot = getCanvasSnapshot();
   const renderNodes = renderSnapshot.nodes;
+  const assistantLinks = {
+    canvasId: renderSnapshot.canvasId,
+    onLocateNode: locateNodeOnCanvas,
+    resolveMediaNodeId: mediaNodeResolver(renderNodes),
+  };
   const mentionQueryText = (mentionQuery || '').toLowerCase();
   const mentionMatches = (label: string, id: string) => (
     !mentionQueryText || label.toLowerCase().includes(mentionQueryText) || id.toLowerCase().includes(mentionQueryText)
@@ -4550,24 +4551,24 @@ export function AgentFloatingPanel({
                     <>
                       {firstGroup < 0 && message.thinking ? (
                         <ThinkingFold text={message.thinking} isStreaming={waiting && !blocks.length}>
-                          <AssistantMarkdown text={replaceNodeTokens(message.thinking, renderNodes)} />
+                          <AssistantMarkdown text={replaceNodeTokens(message.thinking, renderNodes)} {...assistantLinks} />
                         </ThinkingFold>
                       ) : null}
                       {blocks.map((block, index) => {
                         if (block.type === 'text') return (
-                          <AssistantMarkdown key={`lead-${index}`} text={replaceNodeTokens(block.text, renderNodes)} />
+                          <AssistantMarkdown key={`lead-${index}`} text={replaceNodeTokens(block.text, renderNodes)} {...assistantLinks} />
                         );
                         const thinking = index === firstGroup ? message.thinking : '';
                         return (
                           <ThinkingFold key={`round-${block.round}`} text={thinking || ''}
                             isStreaming={isActiveStreamingMessage && !message.asks?.length && index === blocks.length - 1}
                             steps={block.toolLogs} onLocateNode={locateNodeOnCanvas}>
-                            {thinking ? <AssistantMarkdown text={replaceNodeTokens(thinking, renderNodes)} /> : null}
+                            {thinking ? <AssistantMarkdown text={replaceNodeTokens(thinking, renderNodes)} {...assistantLinks} /> : null}
                           </ThinkingFold>
                         );
                       })}
                       {message.content ? (
-                        <AssistantMarkdown text={replaceNodeTokens(message.content, renderNodes)} />
+                        <AssistantMarkdown text={replaceNodeTokens(message.content, renderNodes)} {...assistantLinks} />
                       ) : null}
                       {waiting && (blocks.length > 0 || !message.thinking) ? (
                         <div className="canvas-agent-live-status" role="status" aria-live="polite">
@@ -4587,7 +4588,7 @@ export function AgentFloatingPanel({
                         <details className="canvas-agent-plan-history" open>
                           <summary>执行计划 · {result.selected[0]}</summary>
                           <div className="canvas-agent-plan-body">
-                            <AssistantMarkdown text={cards[0].context || ''} />
+                            <AssistantMarkdown text={cards[0].context || ''} {...assistantLinks} />
                           </div>
                           {result.input && <p className="canvas-agent-plan-result">修改意见：{result.input}</p>}
                         </details>
@@ -5498,7 +5499,7 @@ export function AgentFloatingPanel({
                             </div>
                           </div>
                         ) : null}
-                        <AssistantMarkdown text={selected?.content || ''} />
+                        <AssistantMarkdown text={selected?.content || ''} {...assistantLinks} />
                       </article>
                     </div>
                   ) : (

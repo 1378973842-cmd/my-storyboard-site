@@ -1,13 +1,73 @@
 import type { ReactNode } from 'react';
+import { mediaOutputUrls } from '../core/effectLedger';
+import type { CanvasNodeSnapshot } from '../types';
 
-function inlineNodes(text: string, key: string): ReactNode[] {
-  return text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g).filter(Boolean).map((part, index) => {
-    const bold = part.match(/^\*\*([^*\n]+)\*\*$/);
-    if (bold) return <strong key={`${key}-${index}`}>{bold[1]}</strong>;
-    const code = part.match(/^`([^`\n]+)`$/);
-    if (code) return <code key={`${key}-${index}`}>{code[1]}</code>;
-    return part;
-  });
+type LinkContext = {
+  canvasId?: string;
+  onLocateNode?: (id: string) => void;
+  resolveMediaNodeId?: (href: string) => string | undefined;
+};
+
+/** 同一次面板渲染共用索引，只有遇到历史媒体链接才遍历产物。重复 URL 不猜归属。 */
+export function mediaNodeResolver(nodes: readonly CanvasNodeSnapshot[]) {
+  let index: Map<string, string> | undefined;
+  return (href: string) => {
+    if (!index) {
+      index = new Map();
+      for (const node of nodes) {
+        for (const url of mediaOutputUrls(node)) {
+          if (url.startsWith('/uploads/')) index.set(url, index.has(url) ? '' : node.id);
+        }
+      }
+    }
+    return index.get(href) || undefined;
+  };
+}
+
+function renderLink(label: string, href: string, key: string, links: LinkContext): ReactNode {
+  if (/[\u0000-\u0020\u007f\\]/.test(href)) return label;
+  const canvas = /^canvas:\/\/([\w.-]+)\/([\w.:-]+)$/.exec(href);
+  if (canvas && canvas[1] !== 'node' && canvas[1] !== links.canvasId) return label;
+  const id = canvas?.[2] || (href.startsWith('/uploads/') && links.resolveMediaNodeId?.(href));
+  if (id && links.onLocateNode) {
+    return <button key={key} type="button" className="canvas-agent-user-inline-pill"
+      title={`定位到「${label}」`} onClick={event => { event.stopPropagation(); links.onLocateNode?.(id); }}>
+      <span className="canvas-agent-user-inline-pill-label">{label}</span>
+    </button>;
+  }
+  if (!/^\/(?!\/)/.test(href) && !/^https:\/\/[^/]/i.test(href)) return label;
+  try {
+    const url = new URL(href, 'https://canvas.invalid');
+    if (url.username || url.password) return label;
+  } catch { return label; }
+  return <a key={key} href={href} target="_blank" rel="noopener noreferrer">{label}</a>;
+}
+
+function renderInline(text: string, key: string, links: LinkContext): ReactNode[] {
+  // 允许路径内成对的括号。流式正文尚未收齐链接时先显示标题，不露出半截路径。
+  const tokens = /\*\*([^*\n]+)\*\*|`([^`\n]+)`|\[([^\[\]\n]+)\]\(/g;
+  const result: ReactNode[] = [];
+  let cursor = 0;
+  for (let match; (match = tokens.exec(text)); ) {
+    if (match.index > cursor) result.push(text.slice(cursor, match.index));
+    const partKey = `${key}-${match.index}`;
+    if (match[1]) result.push(<strong key={partKey}>{renderInline(match[1], partKey, links)}</strong>);
+    else if (match[2]) result.push(<code key={partKey}>{match[2]}</code>);
+    else {
+      const start = tokens.lastIndex;
+      let end = start, depth = 1;
+      while (end < text.length && text[end] !== '\n' && depth) {
+        if (text[end] === '(') depth++;
+        if (text[end] === ')') depth--;
+        end++;
+      }
+      result.push(depth ? match[3] : renderLink(match[3], text.slice(start, end - 1).trim(), partKey, links));
+      tokens.lastIndex = end;
+    }
+    cursor = tokens.lastIndex;
+  }
+  if (cursor < text.length) result.push(text.slice(cursor));
+  return result;
 }
 
 function isHr(line: string): boolean {
@@ -35,15 +95,15 @@ function listItem(line: string): { ordered: boolean; text: string } | null {
   return { ordered: /^\d/.test(line.trim()), text: match[1] };
 }
 
-function Heading({ level, text, index }: { level: 1 | 2 | 3 | 4; text: string; index: number }) {
-  const body = inlineNodes(text, `h${index}`);
+function Heading({ level, body }: { level: number; body: ReactNode }) {
   if (level === 1) return <h2>{body}</h2>;
   if (level === 2) return <h3>{body}</h3>;
   return <h4>{body}</h4>;
 }
 
-// 存储仍是原文。这里只把 #、加粗、列表、引用、表格、代码块、分隔线画成排版。
-export function AssistantMarkdown({ text }: { text: string }) {
+// 存储仍是原文，链接只在展示时解析。
+export function AssistantMarkdown({ text, ...links }: { text: string } & LinkContext) {
+  const inlineNodes = (value: string, key: string) => renderInline(value, key, links);
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   const blocks: ReactNode[] = [];
   let index = 0;
@@ -70,7 +130,7 @@ export function AssistantMarkdown({ text }: { text: string }) {
     }
     const heading = headingOf(line);
     if (heading) {
-      push(<Heading key={index} level={heading.level} text={heading.text} index={index} />);
+      push(<Heading key={index} level={heading.level} body={inlineNodes(heading.text, `h${index}`)} />);
       continue;
     }
     if (line.includes('|') && isTableSep(lines[cursor + 1] ?? '')) {

@@ -65,6 +65,7 @@ import {
   buildStaticSystemPrefix,
   formatPendingProgressContext,
   formatTaskSpecContext,
+  mediaTurnContext,
   referenceReviewRules,
   videoStrategyRules,
 } from './turnContextBuilder.js';
@@ -837,7 +838,7 @@ export function registerCanvasAgentRoutes(
         ? '没有节点成功提交，请检查画布或提案上的错误。'
         : !watchingNodeIds.length && Array.isArray(body.watchingNodeIds)
           ? '任务已提交，但未匹配到审批卡，重新打开后请手动核验结果。'
-          : '已提交节点生成任务（生成过程异步执行，完成后将自动进行视觉核验，期间可继续调整其他节点）。';
+          : '已开始生成，完成后我会第一时间检查画面。';
       streamText(res, text);
       if (db && conversation) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, {});
       if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'finish', { result: { approved: true } });
@@ -2014,6 +2015,7 @@ export function registerCanvasAgentRoutes(
         startedAt: number,
         round: number,
         useToolsFlag: boolean,
+        firstTextMs: number | null,
         result?: Record<string, unknown>,
         error?: unknown,
       ) => {
@@ -2034,7 +2036,7 @@ export function registerCanvasAgentRoutes(
           durationMs: Date.now() - startedAt,
           argsJson: JSON.stringify({
             messageCount: turnMessages.length, tools: useToolsFlag, phase: budget.phase,
-            reasoningEffort, reasoningTokens: reasoningTokenCount(usage),
+            reasoningEffort, reasoningTokens: reasoningTokenCount(usage), firstTextMs,
           }),
           resultSummary,
           error: error instanceof Error ? error.message : error ? String(error) : '',
@@ -2050,6 +2052,7 @@ export function registerCanvasAgentRoutes(
         const round = ++llmTraceRound;
         execution.round = round;
         let receivedTextDelta = false;
+        let firstTextMs: number | null = null;
         const streamFilter = createStreamTextFilter({
           onThinking(text) {
             if (!text) return;
@@ -2058,6 +2061,7 @@ export function registerCanvasAgentRoutes(
           },
           onText(text) {
             if (!text) return;
+            if (firstTextMs === null && text.trim()) firstTextMs = Math.max(0, Date.now() - startedAt);
             (res.locals as Record<string, unknown>).__agentTextStreamed = true;
             sendEvent(res, { type: 'delta', round, text });
           },
@@ -2098,7 +2102,12 @@ export function registerCanvasAgentRoutes(
             if (!receivedTextDelta && parseToolCalls(result).length) {
               streamFilter.push(extractTextLlmMessageContent(modelArg, result));
             }
-            recordLlmTrace(startedAt, round, useToolsFlag, result);
+            return result;
+          })
+          // 以过滤后的首个可见 delta 为准，包含以 [ 开头、到 flush 才能排除 JSON 的正文。
+          .finally(() => { streamFilter.flush(); })
+          .then((result) => {
+            recordLlmTrace(startedAt, round, useToolsFlag, firstTextMs, result);
             // 只记录本次实际发送的预检消息。工具图片在进入下一次推理前不能算已看。
             const visual = turnMessages.at(-1);
             if (visual === initial || visual === supplement) {
@@ -2106,12 +2115,10 @@ export function registerCanvasAgentRoutes(
             }
             contextUsageReporter?.(result);
             return result;
-          })
-          .catch((error) => {
-            recordLlmTrace(startedAt, round, useToolsFlag, undefined, error);
+          }, (error) => {
+            recordLlmTrace(startedAt, round, useToolsFlag, firstTextMs, undefined, error);
             throw error;
-          })
-          .finally(() => { streamFilter.flush(); });
+          });
       };
       if (closing) {
         console.log('[canvas-agent] react budget', { used: usedToolCalls, max: MAX_TURN_TOOL_CALLS, tools: 0, mode: terminalToolSeen ? 'terminal-tool' : 'final-text' });
@@ -2481,6 +2488,9 @@ export function registerCanvasAgentRoutes(
       + referenceReviewRules(reviewTurn || reviews.some(r => r.status !== 'ok') ? reviews : [], [...failedIds]);
     // 计划回执、参考图自动唤醒通常没有视频关键词，仍需沿用已确认的轻量视频策略。
     const pendingPlanVideo = snapshot?.directNodes && snapshot.progress.steps.some(step => step.id === 'video' && !step.done);
+    const videoIds = new Set([...wakeIds, ...currentTurnCitedIds, ...selectedNodeIds, ...taskNodes.map(n => n.id)]);
+    const deliveryVideos = [...videoIds].map(id => observedById.get(id))
+      .filter((node): node is CanvasNodeSnapshot => node?.type === 'video' && currentMediaReady(node));
     let videoRules = videoStrategyRules(
       turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected || pendingPlanVideo || spec?.duration),
       askAnswer ? [askAnswer] : askBatch, history,
@@ -2491,6 +2501,8 @@ export function registerCanvasAgentRoutes(
       if (wakeSignature && wave.deferred.length) videoRules += '\n已建待接力节点（勿重复创建，只续接就绪项）：'
         + wave.deferred.map(row => row.id).join('、');
     }
+    videoRules += mediaTurnContext(activityCanvasId, deliveryVideos.slice(0, 12),
+      Boolean(turnMessage && !automatic && !continueJobId && !askAnswer && !askBatch.length));
     const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(model);
     const anthropicCacheControl = {

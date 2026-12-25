@@ -89,6 +89,7 @@ import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
 import { CONTEXT_NOTICE, ModelConnectTimeoutError, parseToolCalls } from './server/llmClient';
 import {
   CHANNEL_RULES,
+  mediaTurnContext,
   videoStrategyRules,
   SYSTEM_PROMPT,
   buildCanvasChangelogPrompt,
@@ -216,7 +217,7 @@ import { initCanvasMediaUsageSchema } from './server/llmUsageStore';
 import { initCanvasAgentLlmUsageSchema, recordLlmUsage } from './server/llmUsageStore';
 import { createMediaTaskQueue, ffmpegQueueSnapshot } from './server/mediaTaskQueue';
 import { ProposalPreviewCard } from './ui/ProposalPreviewCard';
-import { AssistantMarkdown } from './ui/assistantMarkdown';
+import { AssistantMarkdown, mediaNodeResolver } from './ui/assistantMarkdown';
 import { proposalDefaultOpen, PROPOSAL_OPEN_CAP, sortProposalsForDisplay } from './ui/proposalOrder';
 import { agentPlaybooks, convertSkillToAITool, canvasSkillRegistry, coreCanvasTools, CREATE_PARAM_KEYS, UPDATE_PARAM_KEYS, describeCreateCanvasNodes, describeUpdateNodeConfig, isCombatPlaybookId, isProductionPlaybook, rejectUnknownCanvasParamKeys } from './tools/skillRegistry';
 import { readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText } from '../../services/infiniteCanvasRoutes';
@@ -2286,6 +2287,36 @@ assert.match(markdownSample, /<code>\{\{img_a\}\}<\/code>/);
 const h4Sample = renderToStaticMarkup(createElement(AssistantMarkdown, { text: '#### 四级标题' }));
 assert.match(h4Sample, /<h4>四级标题<\/h4>/);
 assert.doesNotMatch(h4Sample, /####/);
+function checkDeliveryLinks() {
+  const located: string[] = [];
+  const links = {
+    canvasId: 'board-1', onLocateNode: (id: string) => located.push(id),
+    resolveMediaNodeId: mediaNodeResolver([
+      { id: 'film', type: 'video', url: '/uploads/canvas/rain(1).mp4', history: ['/uploads/duplicate.mp4'] },
+      { id: 'film2', type: 'video', videoUrl: '/uploads/duplicate.mp4' },
+    ]),
+  };
+  const render = (text: string) => renderToStaticMarkup(createElement(AssistantMarkdown, { text, ...links }));
+  for (const href of ['canvas://board-1/film', 'canvas://node/film', '/uploads/canvas/rain(1).mp4']) {
+    const text = `[查看成片](${href})`;
+    assert.match(render(text), /<button .*canvas-agent-user-inline-pill.*查看成片.*<\/button>/);
+    assert.doesNotMatch(render(text), /canvas:\/\/|\/uploads\/|\]\(/);
+    const button = AssistantMarkdown({ text, ...links }).props.children[0].props.children[0];
+    button.props.onClick({ stopPropagation() {} });
+  }
+  assert.deepEqual(located, ['film', 'film', 'film']);
+  for (const href of ['/uploads/duplicate.mp4', '/uploads/missing.mp4', 'https://example.com/clip']) {
+    assert.ok(render(`[成片](${href})`).includes(`<a href="${href}"`));
+  }
+  for (const href of ['javascript:alert(String(1))', 'DATA:text/html,<svg>', '//example.com', '/\\example.com',
+    'http://example.com', 'canvas://other/film', 'https://user@example.com']) {
+    assert.equal(render(`看[成片](${href})。`), '<div class="canvas-agent-md"><p>看成片。</p></div>');
+  }
+  assert.doesNotMatch(render('看[成片](/uploads/canvas/x'), /uploads/);
+  assert.match(render('**[成片](canvas://node/film)**'), /<strong><button/);
+  assert.match(render('`[示例](canvas://node/film)`'), /<code>\[示例\]/);
+}
+checkDeliveryLinks();
 // 聊天正文里的 {{节点}} 显示成可读名字
 assert.equal(
   replaceNodeTokens('主角 {{img_a}} 与 {{img_missing}}', [
@@ -3980,6 +4011,76 @@ metaDb.close();
 
 
 const approvalPanelSource = readFileSync(new URL('./ui/AgentFloatingPanel.tsx', import.meta.url), 'utf8');
+async function checkTurnStreaming() {
+  // 自检路由不写生产 Trace。执行实际调用与过滤代码，只替换供应商、时钟和 Trace 接收端。
+  const traceCode = esbuildTransformSync(engineSlice(liveRouteSource, 'const recordLlmTrace = (', '      if (closing) {'),
+    { loader: 'ts' }).code;
+  const run = new Function('createStreamTextFilter', 'reasoningTokenCount', `
+    const modelArg='fake', requestModel=modelArg, turnMessages=[{}], budget={phase:'execute'}, res={locals:{}};
+    const signal={}, ask=false, turnTools=[], stage='', onUsage=null, preflight=null, execution={};
+    const initial=null, supplement=null, contextUsageReporter=null, reasoningEffort='low';
+    const traces=[], appendTrace=row=>traces.push(row), sendEvent=()=>{}, parseToolCalls=()=>[];
+    let now=0, llmTraceRound=0, liveThinkingStreamed=false, chunks;
+    const Date={now:()=>now};
+    const callModel=async (...args)=>{
+      for(const [delay,text] of chunks) {
+        now+=delay;
+        if(text===null) throw Error('中断');
+        args[9](text);
+      }
+      now+=10;
+      return {};
+    };
+    ${traceCode}
+    return async input=>{
+      chunks=input;
+      await invokeModel(true,true).catch(e=>{if(e.message!=='中断') throw e;});
+      return JSON.parse(traces.at(-1).argsJson).firstTextMs;
+    };
+  `)(createStreamTextFilter, reasoningTokenCount);
+  assert.equal(await run([[2, ' '], [5, '<think>内部</think>'], [11, '收到'], [30, '了']]), 18);
+  assert.equal(await run([[1, '<think>内部</think>']]), null);
+  assert.equal(await run([[8, '[观看](canvas://node/v)']]), 18); // flush 才送达
+  assert.equal(await run([[0, '首字'], [5, null]]), 0);
+  assert.equal(await run([[5, null]]), null);
+
+  // 三种入口共用请求归属检查，模拟终帧、无终帧 EOF、异常及旧流晚到的 finally。
+  const streamCode = esbuildTransformSync(engineSlice(approvalPanelSource, 'const beginAgentStream =', 'const sendText ='),
+    { loader: 'ts' }).code;
+  const panel = new Function(`
+    const activeStreamIdRef={current:0}, sessionEpochRef={current:0}, abortRef={}, streamingRef={}, startedAt={};
+    const useCallback=fn=>fn, refreshConversations=async()=>{}, getCanvasSnapshot=()=>({}), events=[];
+    const handleAgentEvent=(_,e)=>events.push(e.type);
+    let busy=false;
+    const setStreaming=v=>{busy=v};
+    ${streamCode}
+    return {begin:beginAgentStream, busy:()=>busy||streamingRef.current, events, sessionEpochRef};
+  `)();
+  for (const end of ['done', 'error', 'EOF', 'abort']) {
+    const stream = panel.begin('msg');
+    stream.onEvent({ type: 'delta', text: '[成片](canvas://node/film)' });
+    assert.equal(panel.busy(), true);
+    if (end === 'abort') stream.controller.abort();
+    if (end === 'done' || end === 'error') stream.onEvent({ type: end });
+    stream.release();
+    assert.equal(panel.busy(), false);
+  }
+  const old = panel.begin('old');
+  const active = panel.begin('active');
+  old.onEvent({ type: 'done' });
+  old.release();
+  assert.equal(panel.busy(), true);
+  panel.sessionEpochRef.current++;
+  active.onEvent({ type: 'error' });
+  active.release();
+  assert.equal(panel.busy(), true);
+  assert.deepEqual(panel.events, ['delta', 'done', 'delta', 'error', 'delta', 'delta']);
+  assert.equal(approvalPanelSource.match(/\.finally\(release\)/g)?.length, 2);
+  assert.match(approvalPanelSource, /finally \{\s*release\(\);/);
+  assert.match(approvalPanelSource, /event.type === 'error'\) \{[^}]*streamingRef.current = false;\s*setStreaming\(false\)/);
+  console.log('[U5.2] 成片胶囊、过滤后首字计时与流结束归属保护通过');
+}
+await checkTurnStreaming();
 function checkApprovalComposer() {
   const run = approveRunCard(['a', 'b'])!;
   const batch = { id: 'first', asks: [run] };
@@ -4692,6 +4793,15 @@ function checkAgentVideoCapabilities() {
     { role: 'user', content: '写一篇童话' }, { role: 'assistant', content: '需要视频吗？' },
   ]), '');
   const rules = videoStrategyRules('HappyWan 参考视频', false);
+  assert.match(rules, /单段连续动作.*因果动作流.*不硬切秒数.*HappyWan \/ HappyWan-Prime >10s.*单节点多镜头.*整数秒数.*先列素材行.*统一风格与声音/);
+  assert.ok(rules.includes('[节点标题](canvas://<画布ID>/<节点ID>)'));
+  assert.match(rules, /禁止输出原始 \/uploads\/.*画面已抽检.*有音轨.*无音轨或声音关时不要求听审/);
+  const opening = mediaTurnContext('board', [], true);
+  assert.match(opening, /首轮工具调用前.*1 句.*核心交付物.*中间工具轮保持静默/);
+  const delivery = mediaTurnContext('board', [{ type: 'video', id: 'vid_1', generateAudio: false, url: '/private.mp4' }], false);
+  assert.match(delivery, /不重复开场/);
+  assert.ok(delivery.includes('canvas://board/vid_1') && delivery.includes('"generateAudio":false'));
+  assert.doesNotMatch(delivery, /private.mp4/);
   assert.match(rules, /4\. 单条长视频仅在.*固定角色.*≥3 个空间.*画布无参考图.*询问卡.*不擅自建图.*扣除已有可用参考图.*不立项不强拆.*HappyWan 45s 支持单段就不拆/);
   assert.match(rules, /纯文生直出（0 张，最省，有漂移风险）.*基础一致性（1 张角色图）.*主体与空间折中（推荐，最多 3 张.*2 张主体 \+ 1 张核心场景.*1 张主体 \+ 2 张关键空间/);
   assert.match(rules, /情绪\/类型词.*≥30s.*1 轮 ask_user.*故事方向与画风.*自由输入.*具体画面或短片\/单图直接推进/);
@@ -10968,7 +11078,9 @@ try {
           }),
         });
         assert.equal(res.status, 200);
-        assert.match(await res.text(), /已提交节点生成任务/);
+        const events = (await res.text()).split(/\r?\n/).filter(line => line.startsWith('data:'))
+          .map(line => JSON.parse(line.slice(5)));
+        assert.equal(events.filter(e => e.type === 'delta').map(e => e.text).join(''), '已开始生成，完成后我会第一时间检查画面。');
         const jobs = listAgentJobs(guardDb, userId, { conversationId: batchConv.id });
         assert.deepEqual(jobs[0].watching_node_ids, ids);
         const waiting = await (await fetch(wakeUrl)).json() as { needsWakeup: boolean; watchingNodeIds: string[] };

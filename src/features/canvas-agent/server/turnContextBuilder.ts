@@ -109,7 +109,22 @@ export function videoStrategyRules(message: string, videoTask: boolean, answers:
 11. 从计划卡到建图：跨 2 个及以上镜头或有状态变化的角色、关键道具（如雨伞）、场景各自独立建参考图；只出现 1 镜的局部物品不出图。先在计划中列清所需资产，复用已有图，按确认范围补图，不擅自加图。
 12. 人物 3:4，空手、中性表情、自然站姿，纯色或浅灰底；动物与独立道具 1:1，中性姿态、纯色底；场景跟随成片比例，空镜无人物无动物。画风复杂可选 1 张风格板，引用时声明只取质感配色不取内容。
 13. 视频计划与提示词默认不加背景音乐，仅保留雨声、脚步声等原生环境音，除非用户明确要求配乐。计划卡交付规格可提示：如需配乐或台词请在确认时提出。
-14. 发计划卡前先用 1 句自然承接用户的创作需求。卡片正文 150–250 字，优先写具体画面动作、剧情节拍与视觉连续性锚点（角色毛色、关键道具颜色、冷暖光对比），少写抽象流程套话。`;
+14. 发计划卡前先用 1 句自然承接用户的创作需求，已有开场不重复。卡片正文 150–250 字，优先写具体画面动作、剧情节拍与视觉连续性锚点（角色毛色、关键道具颜色、冷暖光对比），少写抽象流程套话。
+15. 单段连续动作优先写因果动作流，不硬切秒数。例外：HappyWan / HappyWan-Prime >10s 或任何模型单节点多镜头，按镜头列整数秒数，合计等于总时长。有参考图先列素材行，末尾写统一风格与声音。
+16. 交付成片用 [节点标题](canvas://<画布ID>/<节点ID>)，只引用真实成片，禁止输出原始 /uploads/ 路径。抽检后自然说明“画面已抽检”；有音轨时提醒用户播一遍听听声音效果，无音轨或声音关时不要求听审。音轨未知不猜测，不用“导演耳审”等称谓。`;
+}
+
+export function mediaTurnContext(canvasId: string, videos: readonly CanvasNodeSnapshot[], newRequest: boolean) {
+  const opening = newRequest
+    ? '收到新的创作或媒体交付请求时，首轮工具调用前先输出 1 句自然正文，确认收到、点明核心交付物并说明开始准备。'
+    : '续跑、答卡或自动核验不重复开场。';
+  const refs = videos.map(node => ({
+    id: node.id, href: `canvas://${canvasId}/${node.id}`,
+    ...(node.generateAudio === false ? { generateAudio: false } : {}),
+  }));
+  return '\n\n[对话节奏] ' + opening + '中间工具轮保持静默直到交付，需要用户确认或报告失败时除外。'
+    + (canvasId ? '\n当前 canvasId=' + JSON.stringify(canvasId) : '')
+    + (canvasId && refs.length ? '\n本轮已有视频产物（按真实 ID 取链接）：' + JSON.stringify(refs) : '');
 }
 
 export function buildStaticSystemPrefix(input: {
@@ -121,7 +136,7 @@ export function buildStaticSystemPrefix(input: {
     ? `\n\n<active_user_skill id="${input.effectivePlaybookId}">\n【LibTV 并段原则】1. 底层编排负责 task 账本（anchors.md / storyboard.md）、节点引用插桩 {{nodeId}} 与每批运行审批卡（中间产物不减、审批底线不破）；2. 业务阶段规则（需求挖掘 4 维提问、6 项门控阻塞、参考图四维评估、按所选模型单段时长编排分镜、10/15/60/15 四层提示词）由本 Skill 并段接管，冲突时以本 Skill 为准；请在思考（thinking）时显式引用本 Skill 的步骤进行推理。\n【显式思考要求】在每一轮回复或调用工具前，请先在 <think>...</think> 标签内用中文写出你的导演思考过程（明确写出当前处于哪个 Skill 的哪一步、用户已确认了哪些参数、按 Skill 规则本轮该提问还是该建哪些节点）。\n\n${input.activePlaybookText}\n</active_user_skill>`
     : '';
   const pacing = `多图或多节点优先在同一轮并行检查，除非存在先后依赖。
-进入新的检查或执行阶段前，用用户的语言自然简短地说一句下一步要做什么，不提内部工具名，同一阶段内无需重复说明。`;
+用用户的语言简短回应，不提内部工具名，同一阶段内无需重复说明。`;
   return `${SYSTEM_PROMPT}\n${operatingPrompt('', '')}\n\n${pacing}\n${CHANNEL_RULES}${skillBlock}`;
 }
 
