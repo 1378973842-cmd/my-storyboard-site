@@ -69,7 +69,7 @@ import {
   videoStrategyRules,
 } from './turnContextBuilder.js';
 import { buildCleanAnchorPrompts, formatDirectorOverviewMarkdown } from './legacyStageCompat.js';
-import { advanceExecutionTrace, artifactTitle, finalTraceContent } from '../core/conversationUiState.js';
+import { advanceExecutionTrace, artifactTitle, finalTraceContent, type ExecutionTrace } from '../core/conversationUiState.js';
 import { actionsForTool, extractStreamingToolLabel, formatCompletedToolLabel, formatFailedToolLabel, latestRunApprovalNodeIds, normalizeArtifactKind, normalizeTaskStep, proposalFor, resolveCleanNodePosition, sendEvent as writeEvent, SILENT_RETRY_SAFE_TOOLS, startTurnTrace, streamText, toolLogLabel } from './routeHelpers.js';
 import { splitPromptSections, type PromptIndex } from '../core/promptIndex.js';
 import { extractReasoningText } from '../core/reasoning.js';
@@ -458,6 +458,15 @@ export function approvalRunTail(ids: readonly string[], nodes: readonly CanvasNo
   }
   if (ids.every(id => types.get(id) === 'video')) return (count === 1 ? '视频' : `${count} 条视频`) + suffix;
   return `${count} 个节点已准备好，点击下方「批准」开始运行。`;
+}
+
+export function planOpeningText(state: ExecutionTrace, modelText: string): string {
+  // 工具开始时，已流出的开场白可能已移至工具前的文本块。轮末会统一去重。
+  const last = state.traceBlocks?.at(-1);
+  const lead = last?.type === 'tools' && last.toolLogs.some(log => log.name === 'ask_user')
+    ? state.traceBlocks?.at(-2) : undefined;
+  return state.content.trim() || modelText.trim() || (lead?.type === 'text' && lead.text.trim())
+    || '制作方案已整理好，请你过目确认后再开始建节点。';
 }
 
 export function rejectedRunReply(visible: string, modelText: string): string {
@@ -1830,7 +1839,7 @@ export function registerCanvasAgentRoutes(
         }
       }
     }
-    const shotIds = new Set(taskNodes.filter(n => n.type === 'video').map(n => n.id));
+    const shotIds = new Set(taskNodes.filter(n => n.type === 'video' && n.model !== 'ffmpeg').map(n => n.id));
     for (const row of wave.deferred) shotIds.add(row.id);
     if (!shotIds.size && taskForTurn) {
       for (const n of effectedNodes) if (n.nodeType === 'video') shotIds.add(String(n.id));
@@ -2812,6 +2821,8 @@ export function registerCanvasAgentRoutes(
       let lastNonEmptyContent = extractTextLlmMessageContent(model, first).trim();
       const turnIdMap: Record<string, string> = {};
       const liveCreatedNodeIds: string[] = [];
+      // 本地合成只关联会话进度，不进入新建节点的付费审批队列。
+      const compositeIds = new Set<string>();
       const assertShotsReady = (step: string) => {
         if (!['storyboard_runs', 'compose'].includes(step)) return;
         const shots = (readCanvasNodes() as CanvasNodeSnapshot[]).filter(n => shotIds.has(n.id) || liveCreatedNodeIds.includes(n.id));
@@ -2981,6 +2992,10 @@ export function registerCanvasAgentRoutes(
           }
         }
         const outcome = await executeLiveTool(call as unknown as Parameters<typeof executeLiveTool>[0], liveToolContext);
+        if (name === 'composite_video') {
+          const result = JSON.parse(outcome.content);
+          if (result.ok && result.nodeId && result.videoUrl) compositeIds.add(result.nodeId);
+        }
         // 同轮后续工具也必须等待刚落板的参考图，不能等下轮从消息历史恢复才拦。
         if (reviewTask && creates.some(n => n.nodeType === 'generator') && !liveToolFailure(outcome.content)) {
           const fresh = (readCanvasNodes() as CanvasNodeSnapshot[]).filter(n => liveCreatedNodeIds.includes(n.id)
@@ -3716,6 +3731,7 @@ export function registerCanvasAgentRoutes(
               connections: patched.connections,
               updated_at: patched.updated_at,
             });
+            if (nodeType === 'video') compositeIds.add(realId);
             const content = JSON.stringify({ ok: true, applied: true, reused: Boolean(reuseNode), nodeId: realId, ...result });
             const log = {
               id: `post-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -5071,7 +5087,7 @@ export function registerCanvasAgentRoutes(
       if (planCard) {
         // 不采用模型生成的卡 ID，也不把 Markdown 摘要再次拼入聊天正文。
         asks = [{ ...planCard, id: `plan-${turnId || crypto.randomUUID()}` }];
-        persistedText = '请确认执行计划。';
+        persistedText = planOpeningText(execution.state, safeFirstText);
         streamText(res, persistedText);
         publishAsks();
       } else if (rejectedRunCard && !actions.length && !asks.length) {
@@ -5569,7 +5585,7 @@ export function registerCanvasAgentRoutes(
             ...(persistedProposal ? { proposal: persistedProposal } : {}),
             ...(persistedThinking ? { thinking: persistedThinking } : {}),
             ...(persistedTurnToolMessages.length ? { turnToolMessages: persistedTurnToolMessages } : {}),
-          ...(liveCreatedNodeIds.length ? { createdMediaIds: liveCreatedNodeIds } : {}),
+          ...(liveCreatedNodeIds.length || compositeIds.size ? { createdMediaIds: [...liveCreatedNodeIds, ...compositeIds] } : {}),
             ...(persistedContextUsage ? { contextUsage: persistedContextUsage } : {}),
             ...(persistedAsks.length ? { asks: persistedAsks } : {}),
             ...(persistedPromptIndex ? { promptIndex: persistedPromptIndex } : {}),

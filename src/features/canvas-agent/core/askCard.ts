@@ -11,7 +11,7 @@ export type AskOption =
 
 export type PlanSpec = {
   title?: string;
-  steps?: Array<{ id: 'scope' | 'generator' | 'video'; label: string; action: string }>;
+  steps?: Array<{ id: 'generator' | 'video' | 'composite'; label: string; action: string }>;
   model?: string;
   duration?: number;
   ratio?: string;
@@ -108,7 +108,7 @@ export function normalizePlanSpec(input: unknown): PlanSpec {
     for (const item of raw.steps) {
       const row = record(item);
       const id = row.id;
-      if (id !== 'scope' && id !== 'generator' && id !== 'video') continue;
+      if (id !== 'generator' && id !== 'video' && id !== 'composite') continue;
       const label = displayText(row.label, 4);
       const action = displayText(row.action, 48);
       if (label && action && !steps.some(step => step.id === id)) steps.push({ id, label, action });

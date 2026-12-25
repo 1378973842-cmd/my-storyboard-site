@@ -104,7 +104,7 @@ import {
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
-import { allShotsReady, approvalRunTail, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, deliveredReferenceIds, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
+import { allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, deliveredReferenceIds, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames } from './server/registerCanvasAgentRoutes';
 import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -551,7 +551,9 @@ async function checkPlanApproval() {
   assert.equal(card.spec, undefined);
   const fields = schema.properties?.cards.items?.properties?.spec?.properties;
   assert.ok(fields?.title && fields.steps);
-  assert.deepEqual(fields.steps.items?.properties?.id.enum, ['scope', 'generator', 'video']);
+  assert.deepEqual(fields.steps.items?.properties?.id.enum, ['generator', 'video', 'composite']);
+  assert.match(fields.steps.description || '', /只列实际产物.*不列方案确认.*单段带参考图列 2 步.*多段拼接列 3 步.*纯文生单段只列视频成片/);
+  assert.match(fields.steps.items?.properties?.action.description || '', /资产名称与数量.*剧情节拍.*女孩、小橘猫、黄伞/);
   const [named] = normalizeAskCards({ ...plan, spec: { title: '猫'.repeat(30), steps: [
     { id: 'generator', label: '独立参考图', action: '绘制橘猫', done: true },
     { id: 'generator', label: '重复', action: '重复' }, { id: 'run', label: '运行', action: '越权' },
@@ -819,6 +821,18 @@ function checkAssetCreationAndApproval() {
   }
   assertCreationSpec('prompt', {}, undefined, style);
   assert.match(liveRouteSource, /assertCreationSpec\(type, params, hints\.get.*spec\?\.styleSentence/);
+  const opening = '我想把黄伞撑开的瞬间，留给小橘猫第一次抬头。';
+  assert.equal(planOpeningText({ content: '' }, opening), opening);
+  assert.equal(planOpeningText({ content: ' ' }, ''), '制作方案已整理好，请你过目确认后再开始建节点。');
+  assert.match(liveRouteSource, /persistedText = planOpeningText\(execution.state, safeFirstText\)/);
+  assert.doesNotMatch(liveRouteSource, /请确认执行计划。/);
+  // 工具前的开场白已转入 traceBlocks，实时与历史合并后都只出现一遍。
+  const lead = advanceExecutionTrace({ content: opening }, { type: 'tool', round: 1,
+    log: { id: 'plan', name: 'ask_user', label: '询问', state: 'running' } });
+  const savedLead = planOpeningText(lead, '');
+  assert.equal(savedLead, opening);
+  assert.equal(finalTraceContent(savedLead, lead.traceBlocks), '');
+  assert.equal(planOpeningText({ content: opening }, '其他文本'), opening);
   const reply = '好，先不生成。三个节点都保留了。';
   for (const [visible, model] of [[reply, '另一份文案'], ['', reply], ['', '']]) {
     const deltas: string[] = [];
@@ -914,8 +928,10 @@ function checkTaskProgress() {
   const projected = projectPlanProgress(rich, [image, { ...video, runStatus: 'failed' }], false);
   assert.equal(projected.title, '雨夜橘猫');
   assert.deepEqual(projected.steps.map(s => [s.label, s.action, s.done]), [
-    ['确认', '确定雨夜故事', true], ['定妆', '绘制橘猫', true], ['成片', '制作 45 秒短片', false],
+    ['定妆', '绘制橘猫', true], ['成片', '制作 45 秒短片', false],
   ]);
+  assert.deepEqual(structured.spec?.steps?.map(step => step.id), ['video', 'generator'], '旧 scope 安静忽略');
+  assert.deepEqual(projectPlanProgress(rich, [], false).steps.map(s => s.done), [false, false]);
   assert.equal(projectPlanProgress(rich, [], false).status, 'pending');
   assert.equal(projectPlanProgress(rich, [image, video], false).status, 'completed');
   const idle = { id: 'gen_1', type: 'generator', runStatus: 'idle' };
@@ -923,27 +939,51 @@ function checkTaskProgress() {
     idle, image, { ...idle, id: 'old', deprecated: true }, { ...idle, id: 'queued', runStatus: 'queued' },
     { ...idle, id: 'busy' }, { ...idle, id: 'clip', type: 'video', runStatus: 'not_run' },
   ], { media: [{ nodeId: 'busy', taskId: 'job', status: 'running' }] });
-  assert.match(context, /\[当前任务进度\] 动画 · 待执行 1\/3\n\[x\] 方案确认 \[ \] 图片生成 \[ \] 视频生成/);
+  assert.match(context, /\[当前任务进度\] 动画 · 待执行 0\/2\n\[ \] 参考素材 \[ \] 视频成片/);
   assert.match(context, /\n未运行节点：gen_1,clip\n用户仅说「继续」不构成付费运行授权.*重新发起运行审批卡。$/);
   const many = formatPendingProgressContext(pending, Array.from({ length: 60 }, (_, i) => ({ ...idle, id: 'gen_' + i })));
   assert.ok(many.length <= 300 && many.endsWith('重新发起运行审批卡。'));
   for (const node of [{ ...video, runStatus: 'failed' }, { ...video, running: true },
     { ...video, runStatus: 'submitted' }, { ...video, url: '', runStatus: 'done' }]) {
     const progress = projectPlanProgress(plan, [image, node], false);
-    assert.deepEqual(progress.steps.map(s => s.done), [true, true, false]);
+    assert.deepEqual(progress.steps.map(s => s.done), [true, false]);
     assert.equal(progress.status, 'pending');
   }
   assert.equal(projectPlanProgress(plan, [image, video], false).status, 'completed');
   for (const context of ['先生成 1 张角色锚点图，再生成 1 条 45 秒视频', '1. 角色锚点图 + 45 秒视频',
     '1. 生成 45 秒视频\n2. 角色参考图', '1. 生成角色图\n2. 用参考图制作视频']) {
     const mixed = projectPlanProgress({ ...plan, context }, [image], false);
-    assert.deepEqual(mixed.steps.map(s => s.label), ['方案确认', '图片生成', '视频生成']);
-    assert.deepEqual(mixed.steps.map(s => s.done), [true, true, false]);
+    assert.deepEqual(mixed.steps.map(s => s.label), ['参考素材', '视频成片']);
+    assert.deepEqual(mixed.steps.map(s => s.done), [true, false]);
   }
   const twoClips = projectPlanProgress({ ...plan, context: '1. 角色图 + 开场视频\n2. 结尾视频' }, [image, video], false);
-  assert.deepEqual(twoClips.steps.map(s => s.done), [true, true, false]);
+  assert.deepEqual(twoClips.steps.map(s => s.done), [true, false]);
+  const single = { ...plan, context: '无需参考图，纯文生单段视频，无需拼接。' };
+  assert.deepEqual(projectPlanProgress(single, [video], false).steps.map(s => s.id), ['video']);
+  const framed = { ...plan, context: '1. 纯文生单段，保持对称构图' };
+  assert.deepEqual(projectPlanProgress(framed, [], false).steps.map(s => s.id), ['video']);
+  const combined = { ...plan, context: '1. 绘制橘猫参考图\n2. 多段视频拼接交付' };
+  assert.deepEqual(projectPlanProgress(combined, [], false).steps.map(s => s.id), ['generator', 'video', 'composite']);
+  assert.deepEqual(projectPlanProgress({ ...plan, context: '按约定交付' }, [video], false).steps.map(s => s.id), ['output']);
+  const multi = { ...plan, context: '1. 生成橘猫参考图\n2. 分段生成视频\n3. 拼接成片' };
+  const cut = { id: 'cut', type: 'video', model: 'ffmpeg', runStatus: 'done', videoUrl: '/uploads/canvas/composite.mp4' };
+  const clips = [image, video, { ...video, id: 'v2', title: '合成成片' }];
+  const stages = projectPlanProgress(multi, clips, false).steps;
+  assert.deepEqual(stages.map(s => s.id), ['generator', 'video', 'composite']);
+  assert.deepEqual(stages.map(s => s.done), [true, true, false]);
+  for (const invalid of [{ ...cut, runStatus: 'failed' }, { ...cut, deprecated: true }, { ...cut, agentStale: true },
+    { ...cut, videoUrl: '', history: [{ url: '/old.mp4' }] }]) {
+    assert.equal(projectPlanProgress(multi, [...clips, invalid], false).status, 'pending');
+  }
+  assert.deepEqual(projectPlanProgress(multi, [image, cut], false).steps.map(s => s.done), [true, false, true]);
+  assert.equal(projectPlanProgress(multi, [...clips, cut], false).status, 'completed');
+  const [namedCut] = normalizeAskCards({ mode: 'plan', context: plan.context, spec: { steps: [
+    { id: 'composite', label: '合片', action: '交付从相遇到回家的雨夜短片', done: true },
+  ] } });
+  const finish = projectPlanProgress({ ...plan, spec: namedCut.spec }, clips, false);
+  assert.deepEqual(finish.steps.at(-1), { id: 'composite', label: '合片', action: '交付从相遇到回家的雨夜短片', done: false });
   const panel = readFileSync('src/features/canvas-agent/ui/AgentFloatingPanel.tsx', 'utf8');
-  assert.match(panel, /<details className="canvas-agent-plan-history">\s*<summary>执行计划 · \{result\.selected\[0\]\}<\/summary>[\s\S]*?<AssistantMarkdown text=\{cards\[0\]\.context/);
+  assert.match(panel, /<details className="canvas-agent-plan-history" open>\s*<summary>执行计划 · \{result\.selected\[0\]\}<\/summary>[\s\S]*?<AssistantMarkdown text=\{cards\[0\]\.context/);
   assert.equal(panel.match(/<TaskProgressCard\b/g)?.length, 1);
   assert.doesNotMatch(panel, /server\/(taskProgress|taskLedger)/);
 }
@@ -4660,6 +4700,7 @@ function checkAgentVideoCapabilities() {
   assert.match(rules, /16:9 仅指成片与场景画幅.*不适用于人物、动物或道具/);
   assert.match(rules, /跨 2 个及以上镜头或有状态变化.*关键道具（如雨伞）.*独立建参考图.*1 镜.*不出图/);
   assert.match(rules, /人物 3:4，空手.*自然站姿.*动物与独立道具 1:1.*空镜无人物无动物.*只取质感配色不取内容/);
+  assert.match(rules, /发计划卡前先用 1 句自然承接.*150–250 字.*画面动作.*剧情节拍.*视觉连续性锚点.*角色毛色.*冷暖光对比/);
   assert.match(rules, /视频计划与提示词默认不加背景音乐.*原生环境音.*除非用户明确要求配乐/);
   assert.match(rules, /7\. HappyWan 已挂角色.*\{\{真实节点ID\}\}.*重复外观描写.*未挂参考图时保留必要外观描述/);
   const bindingRule = rules.split('\n').find(line => line.startsWith('8. ')) || '';
@@ -10489,11 +10530,11 @@ try {
         });
         const task = await history();
         assert.equal(task?.status, 'pending');
-        assert.deepEqual(task?.steps.map(step => step.done), [true, false, false]);
+        assert.deepEqual(task?.steps.map(step => step.done), [false, false]);
       }
       assert.equal(readTaskState(thread.id), null);
       appendCanvasAgentMessage(guardDb, owner, thread.id, 'assistant', '', { createdMediaIds: [glassNodeId] });
-      assert.deepEqual((await history())?.steps.map(step => step.done), [true, true, false]);
+      assert.deepEqual((await history())?.steps.map(step => step.done), [true, false]);
       appendCanvasAgentMessage(guardDb, owner, thread.id, 'assistant', '', {
         asks: normalizeAskCards({ id: 'named', mode: 'plan', context: '### 成片目标\n1. 参考图\n2. 视频',
           spec: { title: '雨夜相遇', steps: [{ id: 'generator', label: '锚点', action: '绘制便利店空景' }] } }),
@@ -10504,7 +10545,26 @@ try {
       });
       const restored = await history();
       assert.equal(restored?.title, '雨夜相遇');
-      assert.equal(restored?.steps[1].action, '绘制便利店空景');
+      assert.equal(restored?.steps[0].action, '绘制便利店空景');
+
+      const film = createCanvas({ title: '拼接恢复' }, { userId: owner });
+      const series = createCanvasAgentConversation(guardDb, owner, film.id, '雨夜两段');
+      const segments = [{ id: 'a', type: 'video', url: '/uploads/a.mp4' }, { id: 'b', type: 'video', url: '/uploads/b.mp4' }];
+      const output = { id: 'merged', type: 'video', model: 'ffmpeg', runStatus: 'done', url: '/uploads/canvas/composite.mp4' };
+      saveCanvas(film.id, { nodes: [...segments, output], connections: [] }, { userId: owner });
+      appendCanvasAgentMessage(guardDb, owner, series.id, 'assistant', '', {
+        asks: normalizeAskCards({ id: 'cut', mode: 'plan', context: '1. 生成两段视频\n2. 拼接成片' }),
+      });
+      appendCanvasAgentMessage(guardDb, owner, series.id, 'user', '', {
+        askAnswer: { cardId: 'cut', mode: 'plan', selected: ['同意开始'] },
+      });
+      const read = () => readProgressSnapshot(guardDb, owner, series, false)?.progress;
+      appendCanvasAgentMessage(guardDb, owner, series.id, 'assistant', '', { createdMediaIds: ['a', 'b'] });
+      assert.deepEqual(read()?.steps.map(step => step.done), [true, false], '同画布无关成片不能代替本任务交付');
+      appendCanvasAgentMessage(guardDb, owner, series.id, 'assistant', '', { createdMediaIds: [output.id] });
+      assert.equal(read()?.status, 'completed');
+      assert.match(liveRouteSource, /createdMediaIds: \[\.\.\.liveCreatedNodeIds, \.\.\.compositeIds\]/);
+      assert.doesNotMatch(liveRouteSource, /liveCreatedNodeIds\.push\(.*composite/);
       const ledger = ensureTask(thread.id, { title: '制作账本' });
       assert.equal((await history())?.taskId, ledger.id);
       const receipt = await fetch(`${baseUrl}/api/canvas-agent/chat`, {

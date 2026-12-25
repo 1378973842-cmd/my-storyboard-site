@@ -288,11 +288,11 @@ export const coreCanvasTools: AIToolDefinition[] = [
                   ...objectSchema({
                     title: { type: 'string', description: '项目短名，最多 24 字，不用成片目标、主要步骤、交付规格、执行计划等小节名。' },
                     steps: {
-                      type: 'array', description: '按实际需要填写计划确认、参考图、视频各阶段，每类至多一条，不填写完成状态。',
+                      type: 'array', description: '只列实际产物阶段，不列方案确认，不填完成状态。单段带参考图列 2 步（参考素材、视频成片），多段拼接列 3 步（参考素材、分段生成、合成成片），纯文生单段只列视频成片。每类至多一条。',
                       items: objectSchema({
-                        id: { type: 'string', enum: ['scope', 'generator', 'video'] },
+                        id: { type: 'string', enum: ['generator', 'video', 'composite'] },
                         label: { type: 'string', description: '1–4 字短标题' },
-                        action: { type: 'string', description: '本项目具体可核验的产物或动作，最多 48 字，如生成女孩、橘猫与便利店空景。' },
+                        action: { type: 'string', description: '最多 48 字，点名具体资产名称与数量或剧情节拍及交付物。如生成女孩、小橘猫、黄伞、便利店门口与温馨室内五张参考图，避免“两处场景”“全部图片”等泛称。' },
                       }, ['id', 'label', 'action']),
                     },
                     model: { type: 'string', description: 'Delivery model ID' },

@@ -38,7 +38,7 @@ export function activeTaskSpec(
   if (!snapshot) return spec.mode === 'light' ? spec : undefined;
   if (snapshot.progress.taskId !== spec.taskId) return;
   const active = (snapshot.directNodes || snapshot.productionNodes || []).filter(n => !n.deprecated && !n.supersededBy && !n.disabled);
-  const videos = active.filter(n => n.type === 'video');
+  const videos = active.filter(n => n.type === 'video' && n.model !== 'ffmpeg');
   const target = videos.length === 1 ? videos[0] : undefined;
   const current = target ? normalizePlanSpec({
     model: target.model, duration: Number(target.duration),
@@ -63,7 +63,13 @@ export function activeTaskSpec(
 }
 
 type Plan = { id: string; context: string; title: string; updatedAt: number; spec?: AskCard['spec'] };
-type MediaKind = 'generator' | 'video';
+
+// 仅识别明确的交付动作，避免把“单段无需拼接”或普通成片目标当作合成任务。
+function needsComposite(text: string): boolean {
+  return text.split(/[，,。；;\n]/).some(part =>
+    /拼接|合成(?:为|出|一条|完整|最终|一部){0,3}(?:成片|视频|短片)|合并成片|composite_video/i.test(part)
+    && !/(?:无需|不必|不需|不做|不要|不用|不再|不|免|取消).{0,6}(?:拼接|合成|合并|composite_video)/i.test(part));
+}
 
 function hasProduct(node: CanvasNodeSnapshot) {
   return !node.running && !node.agentStale && !node.disabled && !hasChangedRunConfig(node)
@@ -82,13 +88,24 @@ export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], run
     const action = match && progressText(match[1]);
     return action ? [action] : [];
   });
-  const active = nodes.filter(node => !node.deprecated && ['generator', 'video'].includes(node.type));
-  const steps: TaskProgressStep[] = [{ id: 'scope', label: '方案确认', action: '确认执行范围与制作计划', done: true }];
+  const active = nodes.filter(node => !node.deprecated && !node.agentDeprecated && !node.supersededBy
+    && ['generator', 'video'].includes(node.type));
+  const composite = spec.steps?.some(step => step.id === 'composite') || needsComposite(plan.context);
+  const outputs = active.filter(node => node.type === 'video' && node.model === 'ffmpeg');
+  const steps: TaskProgressStep[] = [];
   // 同类步骤缺少一一绑定时合并为一个批次，避免一张图勾完多个步骤。
-  const image = /图|角色定妆|场景设计/;
-  const video = /视频|动画|成片|影片/;
-  const content = actions.length ? actions : [progressText(plan.context)];
-  const media = new Set<MediaKind>();
+  const image = /(?<![构意蓝])图|角色定妆|场景设计|参考素材/;
+  const video = /视频|动画|成片|影片|短片|纯文生单段|分段生成|生成.{0,4}段/;
+  // 合成说明中的“成片”不能再算一段待生成的视频。
+  const content = (actions.length ? actions : [lines.filter(line => !/^\s*#/.test(line)).join('，')])
+    .map(line => line.replace(/(?:无需|不用|没有|无|不含|不需要|不生成|不建|已有)参考图/g, '')
+      .replace(/成片目标[：:]/g, '')
+      .split(/[，,；;。]/).filter(part => !needsComposite(part) || /生成|拍摄/.test(part)).join('，'));
+  // 旧计划可把分段和拼接合写一行，只补缺失的阶段，不重复计算片段数。
+  if (composite && !content.some(line => video.test(line)) && /(?:多|两|[二三四五六七八九十]|\d+)段(?:视频|分镜)?(?:拼接|合成)/.test(plan.context)) {
+    content.push('分段生成视频');
+  }
+  const hasPlan = composite || spec.steps?.length || content.some(line => image.test(line) || video.test(line));
   const hasImageStep = content.some(line => image.test(line) && !video.test(line));
   for (const [kind, pattern] of [['generator', image], ['video', video]] as const) {
     const descriptions = content.filter(line => pattern.test(line)).flatMap(line => {
@@ -98,18 +115,19 @@ export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], run
       if (kind === 'generator' && hasImageStep && /(?:用|基于|借助|挂载)参考图/.test(part)) return [];
       return [part];
     });
-    if (!descriptions.length && !spec.steps?.some(step => step.id === kind)) continue;
-    media.add(kind);
-    const label = kind === 'video' ? '视频生成' : '图片生成';
-    const action = descriptions.length === 1 ? descriptions[0] : '完成计划中的全部' + label;
-    const batch = active.filter(n => n.type === kind);
+    const batch = active.filter(n => n.type === kind && n.model !== 'ffmpeg');
+    if (!descriptions.length && !spec.steps?.some(step => step.id === kind) && !(hasPlan && batch.length)) continue;
+    const label = kind === 'generator' ? '参考素材' : composite ? '分段生成' : '视频成片';
+    const names = batch.map(node => progressText(String(node.title || node.name || ''))).filter(Boolean);
+    const action = progressText(names.length ? '生成' + names.join('、') : descriptions.join('、')) || '生成' + label;
     steps.push({ id: kind, label, action, done: batch.length >= Math.max(1, descriptions.length) && batch.every(hasProduct) });
   }
-  if (steps.length === 1) {
+  if (composite) {
+    steps.push({ id: 'composite', label: '合成成片', action: '按剧情顺序拼接分段视频并交付成片',
+      done: outputs.some(node => node.runStatus === 'done' && hasProduct(node)) });
+  }
+  if (!steps.length) {
     steps.push({ id: 'output', label: '制作', action: '生成计划所需素材', done: active.length > 0 && active.every(hasProduct) });
-  } else if (active.some(node => !media.has(node.type as MediaKind))) {
-    const others = active.filter(node => !media.has(node.type as MediaKind));
-    steps.push({ id: 'other', label: '配套素材', action: '完成其余关联素材', done: others.every(hasProduct) });
   }
   // 计划卡只能命名阶段，不能指定顺序、勾选状态或替代真实产物。
   for (const step of steps) {

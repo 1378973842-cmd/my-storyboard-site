@@ -4565,7 +4565,7 @@ export function AgentFloatingPanel({
                     if (cards[0]?.mode === 'plan') {
                       const result = askAnswers[`${message.id}:${cards[0].id}`];
                       return result ? (
-                        <details className="canvas-agent-plan-history">
+                        <details className="canvas-agent-plan-history" open>
                           <summary>执行计划 · {result.selected[0]}</summary>
                           <div className="canvas-agent-plan-body">
                             <AssistantMarkdown text={cards[0].context || ''} />
