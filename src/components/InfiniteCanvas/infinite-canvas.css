@@ -3257,7 +3257,7 @@ html[data-theme="light"] .nine-grid-shot-inspector-btn {
 .blank-image { height:190px; border:none; outline:1px dashed rgba(148,163,184,.48); outline-offset:-1px; border-radius:16px; background:#f8fafc; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; color:#94a3b8; cursor:pointer; transition:all .2s var(--ease); }
 .node.sized .blank-image { height:100%; min-height:72px; }
 .blank-image:hover,.blank-image.drag-over { border-color:#111827; color:#111827; background:#fff; }
-/* 文本节点：对齐图片生成——透明壳 + 方形图台（展示宽由 JS=CANVAS_MEDIA_MIN_EDGE） */
+/* 文本节点：保留媒体台默认宽度，纵向阅读文档。 */
 .prompt-node {
   width:496px; --generator-ui-scale:1; overflow:visible; background:transparent !important;
   outline:none !important; box-shadow:none !important; min-width:0;
@@ -3284,20 +3284,24 @@ html[data-theme="light"] .nine-grid-shot-inspector-btn {
 }
 .text-stage-slot { width:100%; }
 .text-stage { display:flex; flex-direction:column; gap:8px; align-items:stretch; }
-.text-stage-frame {
-  position:relative; width:100%; aspect-ratio:1;
-  border-radius:12px; background:#2a2928; outline:none; overflow:hidden;
-  box-shadow:none;
+.prompt-node .canvas-float-title { top:-34px; gap:8px; font-size:18px; }
+.prompt-node .float-title-text-glyph { width:22px; height:22px; padding:5px 4px; gap:3px; }
+.prompt-node .float-title-label { min-width:0; white-space:nowrap; }
+.infinite-canvas-root:not(.theme-dark) .prompt-node .canvas-float-title { color:#606772; }
+.prompt-node .text-stage-frame {
+  position:relative; width:100%; aspect-ratio:var(--text-stage-ratio, 4 / 5);
+  border-radius:12px; background:#2a2928; color:#e5e2e1;
+  outline:none; overflow:hidden; box-shadow:none;
+  --doc-line:rgba(255,255,255,.16);
+  --doc-fill:rgba(255,255,255,.075);
+  --doc-outline:rgba(255,255,255,.55);
 }
-/* 选中描边对齐空生图台 */
-.prompt-node.selected .gen-stage.is-empty .gen-stage-frame,
-.prompt-node.selected .text-stage-frame {
-  position:relative;
-  overflow:hidden;
-  outline:none;
-  box-shadow:none;
+.infinite-canvas-root:not(.theme-dark) .text-stage-frame:not(.is-tinted) {
+  background:#fff; color:#30343b;
+  --doc-line:rgba(31,41,55,.17);
+  --doc-fill:rgba(31,41,55,.055);
+  --doc-outline:rgba(64,75,93,.62);
 }
-.prompt-node.selected .gen-stage.is-empty .gen-stage-frame::after,
 .prompt-node.selected .text-stage-frame::after {
   content:"";
   position:absolute;
@@ -3305,14 +3309,14 @@ html[data-theme="light"] .nine-grid-shot-inspector-btn {
   border-radius:inherit;
   pointer-events:none;
   z-index:3;
-  border:var(--canvas-select-stroke, 1.5px) solid rgba(255,255,255,.92);
+  border:1.5px solid var(--doc-outline);
 }
 .text-node-editor {
   position:absolute; inset:0; width:100%; height:100%;
   overflow-y:auto; scrollbar-width:thin;
-  border:none; outline:none; border-radius:inherit; padding:14px 16px;
-  background:transparent; color:#e5e2e1; font-size:20px; line-height:1.65;
-  white-space:pre-wrap; word-break:break-word; caret-color:#ffb866;
+  border:none; outline:none; border-radius:inherit; padding:18px 20px;
+  background:transparent; color:inherit; font-size:14px; line-height:1.6;
+  white-space:pre-wrap; overflow-wrap:anywhere; caret-color:currentColor;
   cursor:grab; user-select:none;
   box-sizing:border-box;
 }
@@ -3321,16 +3325,32 @@ html[data-theme="light"] .nine-grid-shot-inspector-btn {
 }
 .text-node-editor:empty::before {
   content:attr(data-placeholder);
-  color:rgba(229,226,225,.38);
+  color:inherit; opacity:.45;
   pointer-events:none;
 }
 .text-node-editor:focus { outline:none; }
 .prompt-node:active .text-node-editor:not(.is-editing) { cursor:grabbing; }
-.text-node-editor h1 { font-size:1.55em; font-weight:800; margin:0 0 .35em; line-height:1.25; }
-.text-node-editor h2 { font-size:1.28em; font-weight:750; margin:0 0 .3em; line-height:1.3; }
-.text-node-editor h3 { font-size:1.1em; font-weight:700; margin:0 0 .25em; line-height:1.35; }
+.text-node-editor h1 { font-size:1.45em; font-weight:700; margin:0 0 .4em; line-height:1.3; }
+.text-node-editor h2 { font-size:1.25em; font-weight:700; margin:0 0 .35em; line-height:1.35; }
+.text-node-editor h3 { font-size:1.1em; font-weight:650; margin:0 0 .3em; line-height:1.4; }
+.text-node-editor :is(h1,h2,h3):not(:first-child) { margin-top:.55em; }
 .text-node-editor p { margin:0 0 .45em; }
-.text-node-editor ul, .text-node-editor ol { margin:0 0 .45em; padding-left:1.25em; }
+.text-node-editor ul, .text-node-editor ol { margin:.3em 0; padding-left:1.65em; }
+.text-node-editor ul { list-style:disc; }
+.text-node-editor ol { list-style:decimal; }
+.text-node-editor code {
+  padding:.1em .32em; border-radius:4px; background:var(--doc-fill);
+  font:.92em/1.5 ui-monospace, Consolas, monospace;
+}
+.text-node-editor table {
+  width:100%; table-layout:fixed; border-collapse:collapse;
+  margin:.6em 0; font-size:12.5px; line-height:1.5;
+}
+.text-node-editor th, .text-node-editor td {
+  padding:6px 8px; border:1px solid var(--doc-line); text-align:left;
+  vertical-align:top; white-space:normal; overflow-wrap:anywhere;
+}
+.text-node-editor th { background:var(--doc-fill); font-weight:650; }
 .prompt-counter { display:none; }
 .prompt-counter.over { color:#dc2626; }
 /* 文本格式工具栏（节点上方，对齐图片动作条） */
@@ -3359,7 +3379,7 @@ html[data-theme="light"] .nine-grid-shot-inspector-btn {
 .text-node-editor hr,
 .text-expand-editor hr {
   border:none; height:1px; margin:.7em 0;
-  background:rgba(229,226,225,.22);
+  background:var(--doc-line, rgba(229,226,225,.22));
 }
 .text-format-bg-btn { min-width:34px; padding:0; }
 .text-format-bg-swatch {
@@ -3420,9 +3440,6 @@ html[data-theme="light"] .nine-grid-shot-inspector-btn {
 .text-expand-editor p { margin:0 0 .45em; }
 .text-expand-editor ul, .text-expand-editor ol { margin:0 0 .45em; padding-left:1.25em; }
 html.canvas-text-expand-open { overflow:hidden; }
-.text-card-h1 { font-size:1.45em; }
-.text-card-h2 { font-size:1.25em; }
-.text-card-h3 { font-size:1.1em; }
 .text-card-expand {
   position:absolute; right:10px; top:10px; z-index:4; width:32px; height:32px;
   display:grid; place-items:center; color:white; background:rgba(30,30,32,.85);
@@ -15089,8 +15106,6 @@ html[data-theme="light"] .agent-advanced-fold-body { border-top-color:rgba(15,23
 }
 .infinite-canvas-root:not(.theme-dark) .image-node.selected .image-preview-wrap,
 .infinite-canvas-root:not(.theme-dark) .image-node.selected .media-card,
-.infinite-canvas-root:not(.theme-dark) .prompt-node.selected .gen-stage.is-empty .gen-stage-frame,
-.infinite-canvas-root:not(.theme-dark) .prompt-node.selected .text-stage-frame,
 .infinite-canvas-root:not(.theme-dark) .generator-node.selected .gen-stage.has-images .gen-stage-hero,
 .infinite-canvas-root:not(.theme-dark) .generator-node.selected .gen-stage.has-images .gen-stage-stack-hero,
 .infinite-canvas-root:not(.theme-dark) .generator-node.selected .gen-stage.is-empty .gen-stage-frame,
@@ -15108,8 +15123,6 @@ html[data-theme="light"] .agent-advanced-fold-body { border-top-color:rgba(15,23
 }
 .infinite-canvas-root:not(.theme-dark) .image-node.selected .image-preview-wrap::after,
 .infinite-canvas-root:not(.theme-dark) .image-node.selected .media-card::after,
-.infinite-canvas-root:not(.theme-dark) .prompt-node.selected .gen-stage.is-empty .gen-stage-frame::after,
-.infinite-canvas-root:not(.theme-dark) .prompt-node.selected .text-stage-frame::after,
 .infinite-canvas-root:not(.theme-dark) .generator-node.selected .gen-stage.has-images .gen-stage-hero::after,
 .infinite-canvas-root:not(.theme-dark) .generator-node.selected .gen-stage.has-images .gen-stage-stack-hero::after,
 .infinite-canvas-root:not(.theme-dark) .generator-node.selected .gen-stage.is-empty .gen-stage-frame::after,
@@ -15139,8 +15152,6 @@ html[data-theme="light"] .agent-advanced-fold-body { border-top-color:rgba(15,23
 /* 夜间：图台选中环也加一层外发光（白芯 + 琥珀晕） */
 .infinite-canvas-root.theme-dark .image-node.selected .image-preview-wrap,
 .infinite-canvas-root.theme-dark .image-node.selected .media-card,
-.infinite-canvas-root.theme-dark .prompt-node.selected .gen-stage.is-empty .gen-stage-frame,
-.infinite-canvas-root.theme-dark .prompt-node.selected .text-stage-frame,
 .infinite-canvas-root.theme-dark .generator-node.selected .gen-stage.has-images .gen-stage-hero,
 .infinite-canvas-root.theme-dark .generator-node.selected .gen-stage.has-images .gen-stage-stack-hero,
 .infinite-canvas-root.theme-dark .generator-node.selected .gen-stage.is-empty .gen-stage-frame,

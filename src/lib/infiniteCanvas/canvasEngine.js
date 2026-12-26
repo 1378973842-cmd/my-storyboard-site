@@ -8963,7 +8963,7 @@ function ensureTextNodeDefaults(node){
     }
     return node;
 }
-/** 文本图台展示尺寸对齐空生图台（1:1 → CANVAS_MEDIA_MIN_EDGE） */
+/** 默认 4:5 纵向阅读，连线锚点使用与卡片相同的展示尺寸。 */
 function syncTextNodeFrame(node, el){
     if(!node || node.type !== 'prompt' || !el) return;
     if(node._userSized){
@@ -8971,6 +8971,7 @@ function syncTextNodeFrame(node, el){
         node.w = w;
         node._displayW = w;
         node._displayH = Number(node.h) > 0 ? Math.round(Number(node.h)) : w;
+        el.style.setProperty('--text-stage-ratio', w + ' / ' + node._displayH);
         el.style.width = `${w}px`;
         if(Number(node.h) > 0) el.style.height = `${node.h}px`;
         else el.style.height = '';
@@ -8978,19 +8979,19 @@ function syncTextNodeFrame(node, el){
     }
     node.w = GENERATOR_BASE_W;
     delete node.h;
-    const displayW = canvasFitFromAspect('1 / 1', CANVAS_MEDIA_MIN_EDGE).w;
-    node._displayW = displayW;
-    node._displayH = displayW;
-    el.style.width = `${displayW}px`;
+    const {w, h} = canvasFitFromAspect('4 / 5', CANVAS_MEDIA_MIN_EDGE);
+    node._displayW = w;
+    node._displayH = h;
+    el.style.width = `${w}px`;
     el.style.height = '';
     el.classList.remove('sized');
 }
 function syncTextNodePlainFromEditor(node, editor){
     if(!node || !editor) return '';
-    const plain = String(editor.innerText || '')
-        .replace(/\u00a0/g, ' ')
-        .replace(/\r\n/g, '\n')
-        .replace(/\n{3,}/g, '\n\n');
+    if(editor.dataset.markdownPreview) return node.text;
+    const normalize = text => String(text || '').replace(/\u00a0/g, ' ').replace(/\r\n/g, '\n');
+    const plain = normalize(editor.innerText);
+    if(!editor.childElementCount && !textNodeRichHtml(node) && plain === normalize(node.text)) return node.text;
     node.text = plain;
     if(node.projectedFromWorkspace || node.scriptMeta?.projectedFromWorkspace) node.prompt = plain;
     node.html = editor.innerHTML || '';
@@ -9002,9 +9003,8 @@ function applyTextNodeStageContent(node, plainText){
     node.text = text;
     node.html = text ? escapeHtml(text).replace(/\n/g, '<br>') : '';
     const editor = nodesEl?.querySelector?.(`.node[data-id="${CSS.escape(node.id)}"] .text-node-editor`);
-    if(editor){
-        editor.innerHTML = node.html;
-    }
+    if(editor && !editor.isContentEditable) paintTextPreview(node, editor);
+    else if(editor) editor.textContent = text;
 }
 function addPromptNode(point){
     const p = point || defaultPoint(0, 0);
@@ -16224,6 +16224,7 @@ function imageEditOriginLabel(kind){
 /** 用户双击浮标改过的显示名（优先于默认「图片节点 N」等） */
 function nodeFloatTitleCustom(node){
     const ft = String(node?.floatTitle || '').trim();
+    if(node?.type === 'prompt') return String(node.title || '').trim() || ft;
     if((node?.type === 'generator' || node?.type === 'video') && !floatTitleKindMeta(node.floatTitleKind)){
         return [ft, node.title, node.name].map(value => String(value || '').trim())
             .find(value => value && value !== node.id && !value.includes('{{')
@@ -16238,6 +16239,7 @@ function nodeFloatTitleCustom(node){
 function applyNodeFloatTitleCustom(node, next){
     if(!node) return;
     const v = String(next || '').trim().slice(0, 80);
+    if(node.type === 'prompt') node.title = v;
     if(node.type === 'group' && node.agentGroup) node.agentGroup = { ...node.agentGroup, managed: false };
     if(!v){
         delete node.floatTitle;
@@ -18380,16 +18382,18 @@ function renderNode(node){
             delete node.h;
             el.style.removeProperty('height');
         }
-        const html = String(node.html || '').trim()
-            ? node.html
-            : (node.text ? escapeHtml(node.text).replace(/\n/g, '<br>') : '');
         const editing = textNodeEditingId === node.id;
         const stageBg = String(node.stageBg || TEXT_NODE_DEFAULT_BG);
         body.className = 'node-body';
         // 复用 gen-stage 结构/圆角，图台视觉与空生图台一致
-        body.innerHTML = `<div class="prompt-editor text-stage-only generator-body gen-stage-only">${nodeFloatTitleHtml(node)}<div class="gen-stage-slot text-stage-slot"><div class="gen-stage text-stage is-empty"><div class="gen-stage-frame text-stage-frame" style="background:${escapeAttr(stageBg)}"><div class="text-node-editor ${editing ? 'is-editing' : ''}" contenteditable="${editing ? 'true' : 'false'}" spellcheck="true" data-placeholder="${escapeAttr(tr('canvas.textNodePlaceholder'))}" role="textbox" aria-multiline="true">${html}</div></div></div></div></div>`;
+        body.innerHTML = `<div class="prompt-editor text-stage-only generator-body gen-stage-only">${nodeFloatTitleHtml(node)}<div class="gen-stage-slot text-stage-slot"><div class="gen-stage text-stage is-empty"><div class="gen-stage-frame text-stage-frame"><div class="text-node-editor ${editing ? 'is-editing' : ''}" contenteditable="${editing ? 'true' : 'false'}" spellcheck="true" data-placeholder="${escapeAttr(tr('canvas.textNodePlaceholder'))}" role="textbox" aria-multiline="true"></div></div></div></div></div>`;
         const editor = body.querySelector('.text-node-editor');
-        if(!editing) paintTextPreview(node, editor);
+        if(stageBg !== TEXT_NODE_DEFAULT_BG){
+            editor.parentElement.classList.add('is-tinted');
+            editor.parentElement.style.backgroundColor = stageBg;
+        }
+        if(editing) editor.innerHTML = textNodeRichHtml(node) || escapeHtml(node.text);
+        else paintTextPreview(node, editor);
         const expand = document.createElement('button');
         expand.type = 'button';
         expand.className = 'text-card-expand';
@@ -18638,7 +18642,7 @@ function renderNode(node){
         if(!isNodeDragSurface(e.target)) return;
         startNodeDrag(e, node);
     };
-    const canInput = ['generator','output','llm','prompt','msgen','video','rh','replicaAgent','imageRepairAgent','batchPosterAgent','nineGridAgent','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','deepWhiteShotAgent','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','textOutput','videoReverse','frameStack','loop','imageBatch','layerGroup'].includes(node.type);
+    const canInput = ['generator','output','llm','msgen','video','rh','replicaAgent','imageRepairAgent','batchPosterAgent','nineGridAgent','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','deepWhiteShotAgent','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','textOutput','videoReverse','frameStack','loop','imageBatch','layerGroup'].includes(node.type);
     // 框组只做视觉框选，无左右端口；连线走框内节点自身
     const canOutput = ['image','prompt','loop','promptGroup','generator','llm','msgen','video','rh','replicaAgent','imageRepairAgent','videoReverse','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','textOutput','mxShellPromptView','deepWhiteShotAgent','deepWhiteShotView','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','frameStack','imageBatch','layerGroup'].includes(node.type);
     // 图片组内子图：连线走组节点，子图两侧不显示端口圆点
@@ -35166,15 +35170,58 @@ function syncImageActionBar(){
 function isTextConsoleNode(node){
     return Boolean(node && node.type === 'prompt');
 }
-// 轻量 Markdown 预览只作用于已转义的纯文本。进入编辑时恢复原文，避免格式回写到正文。
+// 普通换行也可能由浏览器存成 div/br。仅保留展开编辑器的富文本标签，纯文本始终以 text 为准。
+function textNodeRichHtml(node){
+    const html = String(node.html || '');
+    if(node.text && !/<(?:h[1-3]|b|strong|i|em|u|s|ul|ol|hr)\b/i.test(html)) return '';
+    return /<(?!\/?(?:div|p|br|h[1-3]|b|strong|i|em|u|s|ul|ol|li|hr)\s*\/?>)/i.test(html) ? '' : html;
+}
+// 先转义整份文档，之后仅生成固定的结构标签，预览 DOM 不参与保存。
 function paintTextPreview(node, editor){
-    if(!editor || !node.text || (node.html && /<(?!br\b)[a-z]/i.test(node.html))) return;
-    const plain = escapeHtml(node.text);
-    const preview = plain.replace(/^(#{1,3})[ \t]+(.+)$/gm, (_, marks, title) =>
-        '<strong class="text-card-h' + marks.length + '">' + title + '</strong>')
-        .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-    if(preview === plain) return;
-    editor.innerHTML = preview;
+    if(!editor) return;
+    const rich = textNodeRichHtml(node);
+    if(rich || !node.text){
+        delete editor.dataset.markdownPreview;
+        editor.innerHTML = rich;
+        return;
+    }
+    const lines = escapeHtml(node.text).split(/\r\n?|\n/);
+    const inline = text => text.replace(/`([^`]+)`|\*\*([^*]+)\*\*/g, (_, code, bold) =>
+        code ? '<code>' + code + '</code>' : '<strong>' + bold + '</strong>');
+    const row = (line, tag) => '<tr>' + parseMarkdownTableCells(line)
+        .map(cell => '<' + tag + '>' + inline(cell) + '</' + tag + '>').join('') + '</tr>';
+    const blocks = [];
+    let list = '';
+    for(let i = 0; i < lines.length; i++){
+        const line = lines[i];
+        const item = /^\s*([-*]|\d+\.)\s+(.+)$/.exec(line);
+        const next = item ? (item[1].endsWith('.') ? 'ol' : 'ul') : '';
+        if(list !== next){
+            if(list) blocks.push('</' + list + '>');
+            if(next) blocks.push('<' + next + '>');
+            list = next;
+        }
+        if(item){
+            blocks.push('<li>' + inline(item[2]) + '</li>');
+        } else if(isMarkdownTableRow(line) && isMarkdownTableSeparator(lines[i + 1])){
+            blocks.push('<table><thead>', row(line, 'th'), '</thead><tbody>');
+            i++;
+            while(isMarkdownTableRow(lines[i + 1])) blocks.push(row(lines[++i], 'td'));
+            blocks.push('</tbody></table>');
+        } else if(/^\s*(?:-{3,}|\*{3,})\s*$/.test(line)){
+            blocks.push('<hr>');
+        } else {
+            const heading = /^(#{1,3})[ \t]+(.+)$/.exec(line);
+            if(heading){
+                const tag = 'h' + heading[1].length;
+                blocks.push('<' + tag + '>' + inline(heading[2]) + '</' + tag + '>');
+            } else {
+                blocks.push(line ? '<div>' + inline(line) + '</div>' : '<br>');
+            }
+        }
+    }
+    if(list) blocks.push('</' + list + '>');
+    editor.innerHTML = blocks.join('');
     editor.dataset.markdownPreview = '1';
 }
 function enterTextNodeEdit(node){
@@ -35263,8 +35310,8 @@ function closeTextNodeExpand(){
         syncTextNodePlainFromEditor(node, expandEd);
         const stageEd = textNodeEditorEl(node.id);
         if(stageEd){
-            stageEd.innerHTML = node.html || '';
-            delete stageEd.dataset.markdownPreview;
+            stageEd.contentEditable = 'false';
+            stageEd.classList.remove('is-editing');
             paintTextPreview(node, stageEd);
         }
         scheduleSave();
@@ -35285,9 +35332,7 @@ function openTextNodeExpand(node){
     const stageEd = textNodeEditorEl(node.id);
     if(stageEd?.isContentEditable) syncTextNodePlainFromEditor(node, stageEd);
     const en = langIsEn();
-    const html = String(node.html || '').trim()
-        ? node.html
-        : (node.text ? escapeHtml(node.text).replace(/\n/g, '<br>') : '');
+    const html = textNodeRichHtml(node) || escapeHtml(node.text);
     const host = document.createElement('div');
     host.className = 'text-expand-modal';
     host.innerHTML = `
@@ -35323,8 +35368,7 @@ function openTextNodeExpand(node){
     bindScrollableText(expandEd);
     expandEd.oninput = () => {
         syncTextNodePlainFromEditor(node, expandEd);
-        const live = textNodeEditorEl(node.id);
-        if(live) live.innerHTML = node.html || '';
+        // 关闭展开编辑器时再重绘卡片，避免每次按键都重新解析长文档。
         scheduleSave();
     };
     host.querySelectorAll('[data-cmd]').forEach(btn => {
@@ -35384,10 +35428,6 @@ function runTextFormatCommand(node, cmd, value=''){
         }
     } catch(_){ /* ignore */ }
     syncTextNodePlainFromEditor(node, editor);
-    if(textExpandNodeId === node.id){
-        const stageEd = textNodeEditorEl(node.id);
-        if(stageEd) stageEd.innerHTML = node.html || '';
-    }
     scheduleSave();
     syncGeneratorInputs();
     refreshGeneratorInputViews();
@@ -47164,7 +47204,9 @@ function finishTempLink(e){
     // 先结束拖拽监听，菜单打开期间保留预览线
     endLinkDragListeners();
     const targetKind = originKind === 'out' ? 'in' : 'out';
-    const targetPort = nearestPort(clientX, clientY, targetKind);
+    const hit = document.elementFromPoint(clientX, clientY);
+    if(targetKind === 'in' && hit?.closest('.prompt-node')) return cancelTempLink();
+    const targetPort = nearestPort(clientX, clientY, targetKind, hit);
     const target = targetPort?.closest('.node');
     let needsRender = false;
     if(target){
@@ -47273,15 +47315,16 @@ function startLink(e, originId, originKind){
         window.removeEventListener('blur', onCancel);
     };
 }
-function nearestPort(clientX, clientY, kind){
+function nearestPort(clientX, clientY, kind, hit = document.elementFromPoint(clientX, clientY)){
     ensureLiveCanvasDom();
     if(!nodesEl) return null;
     const selector = `.port.${kind}`;
-    const hit = document.elementFromPoint(clientX, clientY);
     const direct = hit?.closest?.(selector);
     if(direct) return direct;
     const hoverNode = hit?.closest?.('.node');
     if(hoverNode){
+        // 文本卡没有手动输入端口，落在卡上也不能吸附到邻居的输入端口。
+        if(kind === 'in' && hoverNode.classList.contains('prompt-node')) return null;
         const port = hoverNode.querySelector(selector);
         if(port) return port;
     }
@@ -47561,7 +47604,7 @@ function canConnect(fromId, toId){
         return allowImage || allowPrompt;
     }
     if(to.type === 'llm') return ['prompt','loop','promptGroup','llm','image','group','output','frameStack','imageBatch'].includes(from.type);
-    // 文本节点可接参考图/文件源（控制台 + 上传或从画布点选）
+    // 保留历史文本入边和内部派生关系（如图层识别文字），手动输入由 renderNode 的端口控制。
     if(to.type === 'prompt') return ['image','group','output','frameStack','imageBatch'].includes(from.type);
     if(from.type === 'llm') return CANVAS_GENERATOR_TYPES.includes(to.type);
     return CANVAS_GENERATOR_TYPES.includes(to.type) && ['image','prompt','loop','group','promptGroup','output','llm','frameStack','imageBatch'].includes(from.type);

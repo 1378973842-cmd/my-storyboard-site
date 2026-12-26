@@ -23,17 +23,16 @@ const checks = [
   [eng.includes("addEventListener('dblclick'"), 'dblclick listener fallback'],
   [eng.includes('paintTextPreview(node, editor)') && eng.includes('aria-label="Markdown"'), 'Markdown preview'],
   [eng.includes('text/markdown;charset=utf-8') && eng.includes('downloadTextMarkdown(node)'), 'Markdown download'],
-  [eng.includes("to.type === 'prompt'") && eng.includes("['image','group','output','frameStack','imageBatch']"), 'prompt accepts image inputs'],
+  [!eng.match(/const canInput = \[[^\]]*'prompt'/) && /const canOutput = \[[^\]]*'prompt'/.test(eng), 'text card is output-only'],
   [eng.includes('text-stage-only'), 'stage-only body class'],
   [eng.includes('text-node-editor'), 'text editor stage'],
   [eng.includes('contenteditable="${editing ? \'true\' : \'false\'}"') || eng.includes("contenteditable=\"${editing ? 'true' : 'false'}\""), 'edit only when editing'],
   [eng.includes("tr('canvas.textNode')"), 'Text title i18n'],
   [eng.includes('syncTextNodeChrome()'), 'hooked from gen dock sync'],
   [eng.includes("if(type === 'prompt') return {w:260, h:0}"), 'default size matches generator width'],
-  [eng.includes('function syncTextNodeFrame'), 'sync text frame like empty gen'],
-  [eng.includes('CANVAS_MEDIA_MIN_EDGE') && eng.includes('syncTextNodeFrame'), 'text stage uses media min edge'],
-  [css.includes('.text-stage-frame'), 'square stage frame CSS'],
-  [css.includes('aspect-ratio:1'), '1:1 stage like empty gen'],
+  [eng.includes("canvasFitFromAspect('4 / 5', CANVAS_MEDIA_MIN_EDGE)") && css.includes('var(--text-stage-ratio, 4 / 5)'), 'portrait text frame'],
+  [/\.text-node-editor \{[^}]*font-size:14px; line-height:1\.6/.test(css), 'document body typography'],
+  [/\.text-node-editor table \{[^}]*font-size:12\.5px/.test(css), 'compact Markdown table'],
   [css.includes('.prompt-node .node-head') && css.includes('display:none'), 'hide head like generator'],
   [css.includes('width:496px') && css.includes('.prompt-node'), 'prompt-node CSS matches 496 media edge'],
   [css.includes('.text-node-editor') && css.includes('.text-card-expand'), 'card edit and expand'],
@@ -68,6 +67,62 @@ function section(start, end) {
   assert.ok(a >= 0 && b > a, start);
   return eng.slice(a, b);
 }
+// U6.3.1 同一份原稿在预览、进入编辑、退出及再次保存时不得混入渲染标签。
+const card = new Function(`
+  const nodes = [], editor = {dataset:{}, classList:{add(){},remove(){}}, focus(){}, blur(){}};
+  let textNodeEditingId = '';
+  const textNodeEditorEl = () => editor, isNodeDisabled = () => false, langIsEn = () => false;
+  const window = {}, scheduleSave = () => {}, syncGeneratorInputs = () => {},
+    refreshGeneratorInputViews = () => {}, scheduleLinkGeometryRefresh = () => {};
+  ${section('function escapeHtml(str)', '\n')}
+  ${section('function escapeAttr(str)', '\n')}
+  ${section('function isMarkdownTableRow(', 'function splitTextOutputDocSections(')}
+  ${section('function syncTextNodePlainFromEditor(', 'function applyTextNodeStageContent(')}
+  ${section('function textNodeRichHtml(', 'function removeTextFormatBar(')}
+  ${section('function nodeFloatTitleCustom(', 'function imageEditOriginBadgeHtml(')}
+  ${section('function floatTitleKindMeta(', 'function imageMediaFloatTitleHtml(')}
+  ${section('function ensureNodeFloatIndex(', 'function groupShellFloatTitleHtml(').replace('export ', '')}
+  return {nodes, editor, paintTextPreview, enterTextNodeEdit, exitTextNodeEdit,
+    syncTextNodePlainFromEditor, nodeFloatTitleHtml, applyNodeFloatTitleCustom};
+`)();
+const manuscript = ['# 秋日', '## 分镜', '### 镜头', '| 场景 | 说明 |', '|---|:---:|',
+  '| **书店** | `**保留**` |', '| <img src=x onerror=alert(1)> | & |',
+  '---', '- 夕阳', '* 唱片', '1. 推镜', '2. 定格', '***', '', '', '`<script>`'].join('\r\n');
+const page = {type:'prompt', id:'page', title:'seedance-group-character-reveal.md',
+  floatTitle:'文本节点 1', floatTitleIndex:1, text:manuscript, html:''};
+card.nodes.push(page);
+const {editor} = card;
+card.paintTextPreview(page, editor);
+const preview = editor.innerHTML;
+assert.match(preview, /<h1>秋日<\/h1><h2>分镜<\/h2><h3>镜头<\/h3>/);
+assert.ok(preview.includes('<table><thead><tr><th>场景</th><th>说明</th></tr></thead><tbody>'));
+assert.ok(preview.includes('<td><strong>书店</strong></td><td><code>**保留**</code></td>'));
+assert.ok(preview.includes('<hr><ul><li>夕阳</li><li>唱片</li></ul><ol><li>推镜</li><li>定格</li></ol><hr>'));
+assert.ok(preview.includes('&lt;img') && preview.includes('<code>&lt;script&gt;</code>'));
+assert.doesNotMatch(preview, /<img|<script/i);
+card.syncTextNodePlainFromEditor(page, editor);
+card.enterTextNodeEdit(page);
+assert.equal(editor.textContent, manuscript);
+editor.innerText = manuscript.replace(/\r\n/g, '\n');
+card.exitTextNodeEdit(page.id);
+assert.equal(page.text, manuscript);
+assert.equal(page.html, '');
+assert.equal(editor.innerHTML, preview);
+card.enterTextNodeEdit(page);
+Object.assign(editor, {innerText:'第一行\n- 新稿', innerHTML:'第一行<div>- 新稿</div>', childElementCount:1});
+card.exitTextNodeEdit(page.id);
+assert.equal(page.text, '第一行\n- 新稿');
+assert.match(editor.innerHTML, /<ul><li>新稿<\/li><\/ul>/);
+card.paintTextPreview({text:'原稿', html:'<b>原稿</b>'}, editor);
+assert.equal(editor.innerHTML, '<b>原稿</b>');
+card.paintTextPreview({text:'**原稿**', html:'<b onclick="fail()">旧稿</b>'}, editor);
+assert.ok(!editor.innerHTML.includes('onclick') && editor.innerHTML.includes('<strong>原稿</strong>'));
+assert.ok(card.nodeFloatTitleHtml(page).includes('>seedance-group-character-reveal.md</span>'));
+card.applyNodeFloatTitleCustom(page, '新稿 <1>');
+assert.ok(card.nodeFloatTitleHtml(page).includes('>新稿 &lt;1&gt;</span>'));
+card.applyNodeFloatTitleCustom(page, '');
+assert.ok(card.nodeFloatTitleHtml(page).includes('>文本节点 1</span>'));
+
 const toolbar = section('function remountTextFormatBar(', 'function syncTextNodeChrome(');
 assert.equal(toolbar.match(/class="text-format-bar-btn"/g).length, 3);
 assert.deepEqual([...toolbar.matchAll(/data-subject="([^"]*)"/g)].map(m => m[1]), ['', '角色', '场景', '道具']);

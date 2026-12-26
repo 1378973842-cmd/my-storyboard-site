@@ -63,8 +63,27 @@ const targets = ['generator', 'video', 'llm', 'videoReverse'];
 const edges = targets.map(to => ({ from: 'prompt-1', to }));
 assert.deepEqual(keepLinks([...nodes, ...targets.map(type => ({id:type, type}))],
   [...edges, {from:'ghost', to:'video'}], ['generator','video'], () => false), edges);
+// U6.3.1 只收起手动输入端口。识别文字、历史入边与手动出边都要能通过 sanitizeConnections。
+const inputs = [{id:'layers',type:'layerGroup'}, {id:'photo',type:'image'}];
+const history = inputs.map(n => ({from:n.id, to:'prompt-1'}));
+assert.deepEqual(keepLinks([...nodes, ...inputs], history, ['generator','video'], () => false), history);
+const drawPorts = new Function('node', 'el', 'tr',
+  source.slice(source.indexOf('const canInput = ['), source.indexOf('// 生成类节点（生图/生视频 Gen Console')));
+const ports = [];
+drawPorts(nodes.find(n => n.type === 'prompt'), {insertAdjacentHTML:(_, html) => ports.push(html)}, key => key);
+assert.equal(ports.length, 1);
+assert.match(ports[0], /class="port out"/);
+const nearest = new Function('document', 'nodesEl', 'ensureLiveCanvasDom',
+  source.slice(source.indexOf('function nearestPort('), source.indexOf('function wouldCreateGeneratorCycle(')) +
+  '\nreturn nearestPort;');
+const prompt = {classList:{contains:name=>name==='prompt-node'}, querySelector:sel=>sel==='.port.out' ? 'out' : null};
+const hit = {closest:sel=>sel==='.node' ? prompt : null};
+const pick = nearest({elementFromPoint:()=>hit}, {querySelectorAll:()=>assert.fail('不应吸附邻近输入端口')}, ()=>{});
+assert.equal(pick(0, 0, 'in'), null);
+assert.equal(pick(0, 0, 'out'), 'out');
 // 同时检查新增守卫所在的函数和端点，避免其他调用恰好抵消缺失的守卫。
 for (const [name, endpoints] of [
+  ['createTextNodeFromLayerText', ['group.id, created.id']],
   ['spawnImagesFromUrls', ['anchorNode.id, imageNode.id']],
   ['spawnImageFromImageUrl', ['anchorNode.id, imageNode.id']],
   ['spawnVideoFromImageUrl', ['anchorNode.id, imageNode.id', 'imageNode.id, videoNode.id']],
