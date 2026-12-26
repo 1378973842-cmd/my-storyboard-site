@@ -4,7 +4,7 @@ import { resolveAgentTextModel } from '../core/agentModelOptions.js';
 import { augmentChatCompletionsBody, isAnthropicTextModel, isApimartTextModel, isMoonshotTextModel, isSub2ApiTextModel, normalizeTextLlmModel, parseTextLlmResponseBody, postApimartResponses, postTextLlm, resolveSub2ApiReasoningEffort, resolveTextLlmEnv, textLlmConfigError } from '../../../services/canvasTextLlmBridge.js';
 import { modelContextProfile, PreflightLimit, type TurnPreflight } from './visionPreflight.js';
 import { toAnthropicRequest } from '../../../services/anthropicMessagesAdapter.js';
-import { normalizeResponsesUsage, readResponsesSseBody } from './providers/openaiResponsesStream.js';
+import { normalizeResponsesUsage, readModelSseLines, readResponsesSseBody } from './providers/openaiResponsesStream.js';
 export type ToolCall = {
   id: string;
   type: 'function';
@@ -19,22 +19,22 @@ export type ToolCallDelta = {
   argumentsAccumulated: string;
 };
 
+// Chat Completions 与 Responses 都按模型进展计时，SSE 注释和空包不续期。
+const MODEL_IDLE_MS = 60_000;
+
 export async function readLlmResponseBody(
   response: Awaited<ReturnType<typeof postTextLlm>>,
-  onChunk?: () => void,
+  onProgress?: () => void,
   onTextDelta?: (text: string) => void,
   onThinkingDelta?: (text: string) => void,
   onToolCallDelta?: (delta: ToolCallDelta) => void,
+  signal?: AbortSignal,
 ): Promise<{ raw: string; data: Record<string, unknown> }> {
   const contentType = String(response.headers.get('content-type') || '');
   if (!response.ok || !contentType.includes('text/event-stream') || !response.body) {
     const raw = await response.text();
-    onChunk?.();
     return { raw, data: parseTextLlmResponseBody(raw) };
   }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
   let content = '';
   let reasoning = '';
   let finishReason: unknown = '';
@@ -52,31 +52,44 @@ export async function readLlmResponseBody(
     }
     let chunk: Record<string, unknown>;
     try { chunk = JSON.parse(payload) as Record<string, unknown>; } catch { return; }
-    if (chunk.usage) usage = chunk.usage;
+    if (!chunk || typeof chunk !== 'object') return;
+    let progressed = false;
+    if (chunk.usage && typeof chunk.usage === 'object' && Object.keys(chunk.usage).length) {
+      progressed = JSON.stringify(chunk.usage) !== JSON.stringify(usage);
+      usage = chunk.usage;
+    }
     const nativeType = String(chunk.type || '');
     if (nativeType === 'message_stop') receivedDone = true;
     if (nativeType === 'content_block_delta') {
       const nativeDelta = (chunk.delta || {}) as Record<string, unknown>;
       if (nativeDelta.type === 'text_delta' && typeof nativeDelta.text === 'string') {
+        if (nativeDelta.text) progressed = true;
         content += nativeDelta.text;
         onTextDelta?.(nativeDelta.text);
       } else if (nativeDelta.type === 'thinking_delta' && typeof nativeDelta.thinking === 'string') {
+        if (nativeDelta.thinking) progressed = true;
         reasoning += nativeDelta.thinking;
         onThinkingDelta?.(nativeDelta.thinking);
       }
+      if (progressed) onProgress?.();
       return;
     }
     const choices = Array.isArray(chunk.choices) ? chunk.choices as Array<Record<string, unknown>> : [];
-    const choice = choices[0];
-    if (!choice) return;
-    if (choice.finish_reason) finishReason = choice.finish_reason;
+    // usage 可以独占一帧，不能在 finish_reason 处提前收口。
+    const choice = choices[0] || {};
+    if (typeof choice.finish_reason === 'string' && choice.finish_reason && choice.finish_reason !== finishReason) {
+      finishReason = choice.finish_reason;
+      progressed = true;
+    }
     const delta = (choice.delta || choice.message || {}) as Record<string, unknown>;
     if (typeof delta.content === 'string') {
+      if (delta.content) progressed = true;
       content += delta.content;
       onTextDelta?.(delta.content);
     }
     const reasoningDelta = delta.reasoning_content ?? delta.reasoning;
     if (typeof reasoningDelta === 'string') {
+      if (reasoningDelta) progressed = true;
       reasoning += reasoningDelta;
       onThinkingDelta?.(reasoningDelta);
     }
@@ -85,11 +98,20 @@ export async function readLlmResponseBody(
       const index = Number(rawCall.index ?? 0);
       const current = toolCalls.get(index) || { function: { arguments: '' } };
       const fn = (rawCall.function || {}) as Record<string, unknown>;
-      if (typeof rawCall.id === 'string' && rawCall.id) current.id = rawCall.id;
+      if (typeof rawCall.id === 'string' && rawCall.id && rawCall.id !== current.id) {
+        current.id = rawCall.id;
+        progressed = true;
+      }
       if (typeof rawCall.type === 'string' && rawCall.type) current.type = rawCall.type;
-      if (typeof fn.name === 'string' && fn.name) current.function.name = fn.name;
+      if (typeof fn.name === 'string' && fn.name && fn.name !== current.function.name) {
+        current.function.name = fn.name;
+        progressed = true;
+      }
       const argsDelta = typeof fn.arguments === 'string' ? fn.arguments : '';
-      if (argsDelta) current.function.arguments += argsDelta;
+      if (argsDelta) {
+        current.function.arguments += argsDelta;
+        progressed = true;
+      }
       toolCalls.set(index, current);
       if ((current.function.name || argsDelta) && onToolCallDelta) {
         onToolCallDelta({
@@ -101,27 +123,12 @@ export async function readLlmResponseBody(
         });
       }
     }
+    if (progressed) onProgress?.();
   };
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      onChunk?.();
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() || '';
-      for (const line of lines) processLine(line);
-    }
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      for (const tail of buffer.split(/\r?\n/)) processLine(tail);
-    }
-  } catch (error) {
-    await reader.cancel().catch(() => {});
-    throw error;
-  } finally {
-    reader.releaseLock();
-  }
+  await readModelSseLines(response.body, {
+    signal, processLine, isDone: () => receivedDone,
+    snapshot: () => ({ receivedDone, finishReason, calls: [...toolCalls.values()].map(call => call.function) }),
+  });
   const message: Record<string, unknown> = { role: 'assistant', content };
   if (reasoning) message.reasoning_content = reasoning;
   if (toolCalls.size) message.tool_calls = [...toolCalls.entries()].sort((a, b) => a[0] - b[0]).map(([, call]) => ({
@@ -542,7 +549,7 @@ export async function callModelViaResponses(
     signal.addEventListener('abort', onAbort, { once: true });
     const resetIdle = () => {
       if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => { timedOut = true; timeoutKind = 'idle'; attemptCtrl.abort(); }, 120_000);
+      idleTimer = setTimeout(() => { timedOut = true; timeoutKind = 'idle'; attemptCtrl.abort(); }, MODEL_IDLE_MS);
     };
     const totalTimer = setTimeout(() => { timedOut = true; timeoutKind = 'total'; attemptCtrl.abort(); }, 240_000);
     resetIdle();
@@ -572,6 +579,7 @@ export async function callModelViaResponses(
       const contentType = String(response.headers.get('content-type') || '').toLowerCase();
       if (response.ok && contentType.includes('text/event-stream') && response.body) {
         const parsedSse = await readResponsesSseBody(response, {
+          signal: attemptCtrl.signal,
           onChunk: resetIdle,
           onTextDelta: attemptOnTextDelta,
           onThinkingDelta: attemptOnThinkingDelta,
@@ -581,7 +589,6 @@ export async function callModelViaResponses(
         return allowTools ? parsedSse.data : textOnlyResult(parsedSse.data);
       }
       const raw = await response.text();
-      resetIdle();
       if (attempt < 2 && retryWithoutTools(body, response.status, raw, label + '/responses')) continue;
       let parsed: Record<string, unknown>;
       try {
@@ -622,7 +629,7 @@ export async function callModelViaResponses(
           await abortableSleep(attempt === 0 ? 800 : 1800, signal);
           continue;
         }
-        throw new Error(`${label} responses 请求超时（120s 无数据 / 240s 总时长）。`);
+        throw new Error(`${label} responses 请求超时（60s 无有效进展 / 240s 总时长）。`);
       }
       const errMeta = extractFetchErrorMeta(error);
       const retryable = isRetryableResponsesError(error);
@@ -846,13 +853,14 @@ export async function callModel(
     signal.addEventListener('abort', onAbort, { once: true });
     const resetIdle = () => {
       if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => { timedOut = true; timeoutKind = 'idle'; attemptCtrl.abort(); }, 120_000);
+      idleTimer = setTimeout(() => { timedOut = true; timeoutKind = 'idle'; attemptCtrl.abort(); }, MODEL_IDLE_MS);
     };
     const totalTimer = setTimeout(() => { timedOut = true; timeoutKind = 'total'; attemptCtrl.abort(); }, 240_000);
     resetIdle();
     try {
       response = await postTextLlm(routedModel, apiBase, apiKey, body, { signal: attemptCtrl.signal });
-      const parsedResponse = await readLlmResponseBody(response, resetIdle, attemptOnTextDelta, attemptOnThinkingDelta, tools ? onToolCallDelta : undefined);
+      const parsedResponse = await readLlmResponseBody(response, resetIdle, attemptOnTextDelta, attemptOnThinkingDelta,
+        tools ? onToolCallDelta : undefined, attemptCtrl.signal);
       raw = parsedResponse.raw;
       data = parsedResponse.data;
     } catch (error) {
@@ -891,7 +899,7 @@ export async function callModel(
           await abortableSleep(800, signal);
           continue;
         }
-        throw new Error('模型请求超时（120s 无数据 / 240s 总时长）。');
+        throw new Error('模型请求超时（60s 无有效进展 / 240s 总时长）。');
       }
       const errMeta = extractFetchErrorMeta(error);
       const willRetry = !emittedText && attempt < 2;

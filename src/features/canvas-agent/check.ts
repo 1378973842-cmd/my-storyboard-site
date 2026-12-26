@@ -16049,6 +16049,117 @@ function checkTurnReasoning() {
 }
 checkTurnReasoning();
 
+async function checkSseCompletionAndTimeout(model: string): Promise<void> {
+  const encode = (s: string) => new TextEncoder().encode(s);
+  const frame = (data: unknown) => 'data: ' + JSON.stringify(data) + '\n\n';
+  const headers = { 'Content-Type': 'text/event-stream' };
+  const nextTick = () => new Promise<void>(resolve => setImmediate(resolve));
+  const beforeNextTick = <T,>(promise: Promise<T>) => Promise.race([
+    promise, nextTick().then(() => assert.fail('终帧或中止后仍在等待 HTTP EOF')),
+  ]);
+
+  // 永不 close，连 cancel 的清理 Promise 也不完成。不能丢失终帧前的 usage 或消费终帧后的数据。
+  for (const responses of [false, true]) {
+    let cancelled = false;
+    let progress = 0;
+    const args = JSON.stringify({ cards: [{ mode: 'upload', question: '参考图' }] });
+    const call = { index: 0, id: 'ask-1', function: { name: 'ask_user', arguments: args.slice(0, 8) } };
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encode(': keep-alive\n\ndata: {}\n\n'));
+        if (responses) {
+          controller.enqueue(encode(frame({ type: 'response.output_item.added', output_index: 0,
+            item: { type: 'function_call', call_id: call.id, name: call.function.name, arguments: args } })));
+          controller.enqueue(encode(frame({ type: 'response.completed', response: { usage: { total_tokens: 42 } } })));
+        } else {
+          controller.enqueue(encode(frame({ choices: [{ delta: { tool_calls: [call] } }] })));
+          controller.enqueue(encode(frame({ choices: [{ delta: { tool_calls: [
+            { index: 0, function: { arguments: args.slice(8) } },
+          ] }, finish_reason: 'tool_calls' }] })));
+          controller.enqueue(encode(frame({ choices: [], usage: { total_tokens: 42 } }) + 'data: [DO'));
+          controller.enqueue(encode('NE]\r\n\r\n' + frame({ choices: [{ delta: { content: '应忽略' } }] })));
+        }
+      },
+      cancel() { cancelled = true; return new Promise<void>(() => {}); },
+    });
+    const response = new Response(stream, { headers });
+    const onProgress = () => { progress++; };
+    const { data } = await beforeNextTick(responses
+      ? readResponsesSseBody(response, { onChunk: onProgress })
+      : readLlmResponseBody(response, onProgress));
+    assert.ok(cancelled && !stream.locked);
+    assert.equal(progress, responses ? 2 : 3);
+    assert.deepEqual(parseToolCalls(data), [{ id: call.id, type: 'function', function: { name: 'ask_user', arguments: args } }]);
+    const [choice] = data.choices as Array<{ finish_reason: string; message: { content: string } }>;
+    assert.equal(choice.finish_reason, 'tool_calls');
+    assert.equal(choice.message.content, '');
+    assert.equal((data.usage as { total_tokens: number }).total_tokens, 42);
+  }
+
+  // 用虚拟时钟走真实 callModel 超时路径。模拟流故意不监听 fetch signal，读取层必须主动释放它。
+  const { mock } = await import('node:test');
+  const originalFetch = globalThis.fetch;
+  const originalWarn = console.warn;
+  const warnings: string[] = [];
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    console.warn = (...args) => { warnings.push(args.map(String).join(' ')); };
+    for (const reasoning of [false, true]) {
+      let writer!: ReadableStreamDefaultController<Uint8Array>;
+      let cancelled = false;
+      globalThis.fetch = async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) { writer = controller; },
+        cancel() { cancelled = true; },
+      }), { headers });
+      const pending = assert.rejects(callModel(model, [{ role: 'user', content: '离线测试' }], true,
+        new AbortController().signal), /60s 无有效进展.*240s/);
+      await nextTick();
+      const step = reasoning ? 48_000 : 12_000;
+      for (let i = 1; i < 5; i++) {
+        mock.timers.tick(step);
+        assert.equal(cancelled, false);
+        const delta = i === 4
+          ? { tool_calls: [{ index: 0, id: 'ask-1', function: { name: 'ask_user', arguments: 'private-args' } }] }
+          : { reasoning_content: 'private-thought' };
+        writer.enqueue(encode(reasoning ? frame({ choices: [{ delta }] })
+          : ': keep-alive\n\n' + frame({ choices: [{ delta: {} }] })));
+        await nextTick();
+      }
+      mock.timers.tick(step - 1);
+      assert.equal(cancelled, false);
+      mock.timers.tick(1);
+      await beforeNextTick(pending);
+      assert.ok(cancelled);
+    }
+    // 工具参数已到，finish_reason 后仍在等 usage / [DONE] 时，用户也应能立即中止。
+    const stop = new AbortController();
+    const partial = new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encode(frame({ choices: [{ finish_reason: 'tool_calls', delta: {
+          tool_calls: [{ index: 0, function: { name: 'ask_user', arguments: 'private-args' } }],
+        } }] })));
+      },
+    }), { headers });
+    const aborted = assert.rejects(readLlmResponseBody(partial, undefined, undefined, undefined, undefined, stop.signal),
+      { name: 'AbortError' });
+    await nextTick();
+    stop.abort();
+    await beforeNextTick(aborted);
+    assert.equal(partial.body?.locked, false);
+    const diagnostics = warnings.filter(line => line.includes('SSE interrupted'));
+    assert.equal(diagnostics.length, 3);
+    assert.match(diagnostics[0], /"receivedDone":false,"finishReason":"","toolCalls":\[\]/);
+    assert.match(diagnostics[1], /"name":"ask_user","argumentsLength":12/);
+    assert.match(diagnostics[2], /"receivedDone":false,"finishReason":"tool_calls".*ask_user.*"argumentsLength":12/);
+    assert.doesNotMatch(warnings.join('\n'), /private-args|private-thought/);
+  } finally {
+    mock.timers.reset();
+    globalThis.fetch = originalFetch;
+    console.warn = originalWarn;
+  }
+  console.log('[U7.3.2] SSE 终帧即时释放、心跳 60s 超时、慢思考续期、240s 总限及诊断脱敏通过');
+}
+
 async function runSub2ApiRegression(): Promise<void> {
   const env = process.env;
   const fetchBefore = globalThis.fetch;
@@ -16279,6 +16390,7 @@ async function runSub2ApiRegression(): Promise<void> {
       assert.equal(attempts, 1);
     }
     console.log('[连接超时] Sub2API 与 Kimi 均只发起一次请求，提示切换模型');
+    await checkSseCompletionAndTimeout(defaultModel);
   } finally {
     globalThis.fetch = fetchBefore;
     process.env = env;

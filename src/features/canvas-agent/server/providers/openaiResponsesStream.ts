@@ -145,9 +145,69 @@ export type ResponsesToolCallDelta = {
   argumentsAccumulated: string;
 };
 
+/** 两种模型 SSE 共用逐行读取。终帧后立即取消，不等待 EOF 或上游异步清理。 */
+export async function readModelSseLines(body: ReadableStream<Uint8Array>, options: {
+  signal?: AbortSignal;
+  processLine: (line: string) => void;
+  isDone: () => boolean;
+  snapshot: () => {
+    receivedDone: boolean;
+    finishReason: unknown;
+    calls: Array<{ name?: string; arguments: string }>;
+  };
+}): Promise<void> {
+  const { signal, processLine, isDone } = options;
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  const reportInterrupted = () => {
+    const { receivedDone, finishReason, calls } = options.snapshot();
+    const identifier = (s: unknown) => typeof s === 'string' && /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(s) ? s : '';
+    console.warn('[canvas-agent] SSE interrupted', JSON.stringify({
+      receivedDone, finishReason: identifier(finishReason),
+      toolCalls: calls.map(call => ({ name: identifier(call.name), argumentsLength: call.arguments.length })),
+    }));
+  };
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    if (signal?.aborted) {
+      cancel();
+      signal.throwIfAborted();
+    }
+    while (true) {
+      const { done, value } = await reader.read();
+      // cancel 也会让挂起的 read 返回 done，不能把中止当作成功收口。
+      signal?.throwIfAborted();
+      buffer += decoder.decode(value, { stream: !done });
+      const lines = buffer.split(/\r?\n/);
+      buffer = done ? '' : lines.pop() || '';
+      for (const line of lines) {
+        processLine(line);
+        if (isDone()) {
+          cancel();
+          return;
+        }
+      }
+      if (done) {
+        const { finishReason } = options.snapshot();
+        if (!finishReason || finishReason === 'interrupted') reportInterrupted();
+        break;
+      }
+    }
+  } catch (error) {
+    if (!signal?.aborted) cancel();
+    reportInterrupted();
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
+}
+
 export async function readResponsesSseBody(
   response: Response,
-  callbacks: LlmStreamCallbacks & { onToolCallDelta?: (delta: ResponsesToolCallDelta) => void } = {},
+  callbacks: LlmStreamCallbacks & { signal?: AbortSignal; onToolCallDelta?: (delta: ResponsesToolCallDelta) => void } = {},
 ): Promise<{
   raw: string;
   data: Record<string, unknown>;
@@ -157,9 +217,6 @@ export async function readResponsesSseBody(
   if (!response.body) {
     throw new Error('Responses SSE 响应缺少 body');
   }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
   let currentEvent = '';
   let content = '';
   let reasoning = '';
@@ -169,7 +226,6 @@ export async function readResponsesSseBody(
   let receivedDone = false;
   let completedResponse: Record<string, unknown> | undefined;
   let usage: LlmUsageSnapshot | undefined;
-  let streamError: string | null = null;
   let nextToolSeq = 0;
 
   const toolCalls = new Map<number, PendingToolCall>();
@@ -205,6 +261,7 @@ export async function readResponsesSseBody(
 
   const emitThinking = (delta: string) => {
     if (!delta) return;
+    callbacks.onChunk?.();
     reasoning += delta;
     streamedThinking = true;
     callbacks.onThinkingDelta?.(delta);
@@ -213,6 +270,7 @@ export async function readResponsesSseBody(
 
   const emitText = (delta: string) => {
     if (!delta) return;
+    callbacks.onChunk?.();
     content += delta;
     streamedText = true;
     callbacks.onTextDelta?.(delta);
@@ -269,13 +327,14 @@ export async function readResponsesSseBody(
         const outputIndex = asNumber(chunk.output_index);
         const itemId = asNonEmptyString(item.id);
         const callId = asNonEmptyString(item.call_id) || itemId;
+        const firstCallId = callId && !callIdToIndex.has(callId);
         const entry = ensureToolEntry({ outputIndex, itemId, callId });
-        if (callId) entry.id = callId;
         const name = asNonEmptyString(item.name);
+        const args = asNonEmptyString(item.arguments);
+        if (firstCallId || (name && name !== entry.name) || (args && args !== entry.arguments)) callbacks.onChunk?.();
+        if (callId) entry.id = callId;
         if (name) entry.name = name;
-        if (typeof item.arguments === 'string' && item.arguments) {
-          entry.arguments = item.arguments;
-        }
+        if (args) entry.arguments = args;
         callbacks.onEvent?.({
           type: 'tool_call_delta',
           index: entry.index,
@@ -304,6 +363,7 @@ export async function readResponsesSseBody(
       const delta = typeof chunk.delta === 'string' ? chunk.delta : '';
       if (delta) {
         entry.arguments += delta;
+        callbacks.onChunk?.();
         callbacks.onEvent?.({
           type: 'tool_call_delta',
           index: entry.index,
@@ -330,6 +390,7 @@ export async function readResponsesSseBody(
       const name = asNonEmptyString(chunk.name);
       if (name) entry.name = name;
       if (typeof chunk.arguments === 'string') {
+        if (chunk.arguments !== entry.arguments) callbacks.onChunk?.();
         entry.arguments = chunk.arguments;
         callbacks.onEvent?.({
           type: 'tool_call_delta',
@@ -359,6 +420,7 @@ export async function readResponsesSseBody(
         const name = asNonEmptyString(item.name);
         if (name) entry.name = name;
         if (typeof item.arguments === 'string') {
+          if (item.arguments !== entry.arguments) callbacks.onChunk?.();
           entry.arguments = item.arguments;
         }
       }
@@ -368,6 +430,7 @@ export async function readResponsesSseBody(
     if (eventType === 'response.completed' || eventType === 'response.incomplete') {
       const resp = asRecord(chunk.response) ?? chunk;
       completedResponse = resp;
+      callbacks.onChunk?.();
       const rawUsage = asRecord(resp.usage) ?? asRecord(chunk.usage);
       const normalizedUsage = normalizeResponsesUsage(rawUsage);
       if (normalizedUsage) {
@@ -381,36 +444,15 @@ export async function readResponsesSseBody(
     }
 
     if (eventType === 'response.failed' || eventType === 'error') {
-      streamError = extractStreamErrorMessage(chunk);
+      throw new Error(extractStreamErrorMessage(chunk));
     }
   };
 
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      callbacks.onChunk?.();
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() || '';
-      for (const line of lines) {
-        processLine(line);
-        if (streamError) throw new Error(streamError);
-      }
-    }
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      for (const tail of buffer.split(/\r?\n/)) {
-        processLine(tail);
-        if (streamError) throw new Error(streamError);
-      }
-    }
-  } catch (error) {
-    await reader.cancel().catch(() => {});
-    throw error;
-  } finally {
-    reader.releaseLock();
-  }
+  await readModelSseLines(response.body, {
+    signal: callbacks.signal, processLine,
+    isDone: () => receivedDone || !!completedResponse,
+    snapshot: () => ({ receivedDone, finishReason, calls: [...toolCalls.values()] }),
+  });
 
   // 若某个分片字段完全没有收到 delta（例如部分中转站只在 completed 里下发），用最终 response.output 安全兜底，绝不重复叠加。
   if (completedResponse) {
