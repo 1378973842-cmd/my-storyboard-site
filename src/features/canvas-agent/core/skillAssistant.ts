@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import type { AgentPlaybook } from '../tools/skillRegistry';
 
@@ -6,6 +7,7 @@ export type SkillAssistantNode = Record<string, unknown>;
 
 export type SkillAssistantContext = {
   projectRoot: string;
+  userId?: string;
   canvasNodes: SkillAssistantNode[];
   taskSummary?: string;
 };
@@ -15,11 +17,17 @@ export type SkillAssistantResult =
   | { status: 'completed'; skillId: string; path: string; draft: string; msg: string };
 
 /** 扫描 skill_assistant 生成的自定义技能；只读目录。 */
-export function loadCustomAgentPlaybooks(projectRoot: string): AgentPlaybook[] {
-  const dir = join(projectRoot, 'prompts', 'custom-skills');
-  if (!existsSync(dir)) return [];
+function privateSkillFolder(userId: string) {
+  return 'data/agent-skills/' + createHash('sha256').update(userId).digest('hex');
+}
+
+export function loadCustomAgentPlaybooks(projectRoot: string, userId?: string): AgentPlaybook[] {
+  if (!userId) return [];
+  const folder = privateSkillFolder(userId);
+  const dir = join(projectRoot, folder);
+  if (!existsSync(dir) || lstatSync(dir).isSymbolicLink()) return [];
   return readdirSync(dir)
-    .filter((file) => file.endsWith('.md') && !file.startsWith('.'))
+    .filter((file) => /^[a-z0-9-]+\.md$/.test(file) && lstatSync(join(dir, file)).isFile())
     .sort()
     .map((file) => {
       const slug = file.replace(/\.md$/, '');
@@ -30,7 +38,7 @@ export function loadCustomAgentPlaybooks(projectRoot: string): AgentPlaybook[] {
         id: `custom-${slug}`,
         title,
         when: '用户自定义技能；仅在用户点名或请求明确匹配时按需加载',
-        path: `prompts/custom-skills/${file}`,
+        path: `${folder}/${file}`,
         videoShape: 'single',
         knowledgeFiles: [],
       };
@@ -130,16 +138,19 @@ export function skillAssistant(
   }
   const slug = safeSkillSlug(turnInput.replace(/^[#\s]+/, '').slice(0, 48));
   const skillId = `custom-${slug}`;
-  const dir = resolve(context.projectRoot, 'prompts', 'custom-skills');
+  if (!context.userId) throw new Error('未登录，无法保存私有技能');
+  const folder = privateSkillFolder(context.userId);
+  const dir = resolve(context.projectRoot, folder);
   const file = resolve(dir, `${slug}.md`);
   if (!file.startsWith(`${dir}${sep}`)) throw new Error('技能路径越界，已拒绝写入。');
   mkdirSync(dir, { recursive: true });
+  if (lstatSync(dir).isSymbolicLink() || (existsSync(file) && !lstatSync(file).isFile())) throw new Error('技能路径不合法');
   const draft = buildDraft(turnInput, active, context.taskSummary || '');
   writeFileSync(file, draft, 'utf8');
   return {
     status: 'completed',
     skillId,
-    path: `prompts/custom-skills/${slug}.md`,
+    path: `${folder}/${slug}.md`,
     draft,
     msg: `已从 ${active.length} 个活跃节点归纳并保存技能「${skillId}」。本轮不再调用其他工具。`,
   };

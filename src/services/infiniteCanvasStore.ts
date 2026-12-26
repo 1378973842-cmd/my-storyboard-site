@@ -235,7 +235,7 @@ function nowMs() {
 
 function sanitizeCanvasId(id: string) {
   const cleaned = String(id || "").replace(/[^a-zA-Z0-9_-]/g, "");
-  if (!cleaned) throw new Error("无效的画布 ID");
+  if (!cleaned || cleaned !== id || cleaned.length > 120) throw new Error("无效的画布 ID");
   return cleaned;
 }
 

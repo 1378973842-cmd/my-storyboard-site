@@ -1,5 +1,6 @@
 import path from "path";
 import sharp from "sharp";
+import { readMediaBytes } from "./mediaSafety.js";
 import { readUploadsBytes } from "./ossStore.js";
 
 export type StoryboardImageEnv = {
@@ -297,7 +298,7 @@ async function readImageBytes(input: string, projectRoot: string): Promise<{ buf
     const resp = await fetch(trimmed);
     if (!resp.ok) throw new Error(`拉取图片失败 (${resp.status})`);
     const mime = (resp.headers.get("content-type") || "image/png").split(";")[0];
-    const buf = Buffer.from(await resp.arrayBuffer());
+    const buf = await readMediaBytes(resp);
     return { buffer: buf, mime, filename: "remote.jpg" };
   }
   if (/^[a-z0-9+/=\r\n]+$/i.test(trimmed) && trimmed.length > 200) {
@@ -995,7 +996,7 @@ async function uploadMediaBinaryToRunningHub(
     }
     const r = await fetch(trimmed);
     if (!r.ok) throw new Error(`拉取参考媒体失败 (${r.status})`);
-    buf = Buffer.from(await r.arrayBuffer());
+    buf = await readMediaBytes(r);
     const ct = r.headers.get("content-type")?.split(";")[0]?.trim();
     if (ct) mime = ct;
   } else {
@@ -1039,7 +1040,7 @@ export async function readMediaBufferForInput(
   if (/^https?:\/\//i.test(trimmed)) {
     const res = await fetch(trimmed);
     if (!res.ok) return null;
-    const buf = Buffer.from(await res.arrayBuffer());
+    const buf = await readMediaBytes(res);
     const mime = (res.headers.get("content-type") || "image/png").split(";")[0].trim() || "image/png";
     return { buf, mime };
   }

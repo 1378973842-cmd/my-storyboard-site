@@ -9,8 +9,10 @@ import path from "path";
 import type { Express, NextFunction, Request, Response } from "express";
 import type Database from "better-sqlite3";
 import multer from "multer";
+import { boundedImageStorage, uploadErrorStatus } from "./mediaSafety.js";
 import { v4 as uuidv4 } from "uuid";
 import { parseCookieHeader } from "./siteAccessGate.js";
+import { resourceGuard } from "./resourceAccess.js";
 import { recordFileOwnership } from "./canvasGenerations.js";
 
 export const AUTH_COOKIE_NAME = "sb_session_v1";
@@ -53,13 +55,13 @@ const imageUploadFilter = (
   cb(new Error("仅支持 JPG / PNG / WebP / GIF"));
 };
 const avatarUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: AVATAR_MAX_BYTES },
+  storage: boundedImageStorage,
+  limits: { fields: 32, fieldSize: 65536, fileSize: AVATAR_MAX_BYTES },
   fileFilter: imageUploadFilter,
 });
 const coverUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: COVER_MAX_BYTES },
+  storage: boundedImageStorage,
+  limits: { fields: 32, fieldSize: 65536, fileSize: COVER_MAX_BYTES },
   fileFilter: imageUploadFilter,
 });
 
@@ -549,7 +551,7 @@ export function createRequireAuth(db: InstanceType<typeof Database>) {
       res.status(401).json({ error: "请先登录后再使用此功能" });
       return;
     }
-    next();
+    resourceGuard(db)(req, res, next);
   };
 }
 
@@ -636,7 +638,7 @@ export function registerUserAuthRoutes(
     avatarUpload.single("avatar")(req, res, (err) => {
       if (err) {
         const message = err instanceof Error ? err.message : "上传头像失败";
-        return res.status(400).json({ error: message });
+        return res.status(uploadErrorStatus(err)).json({ error: message });
       }
 
       try {
@@ -671,7 +673,7 @@ export function registerUserAuthRoutes(
     coverUpload.single("cover")(req, res, (err) => {
       if (err) {
         const message = err instanceof Error ? err.message : "上传背景失败";
-        return res.status(400).json({ error: message });
+        return res.status(uploadErrorStatus(err)).json({ error: message });
       }
 
       try {

@@ -4,6 +4,10 @@ import path from "path";
 import { v4 as uuidv4 } from "uuid";
 import { formatRhApiError } from "../lib/runningHubAdmin.js";
 import { parseUploadsPath, readUploadsBytes } from "./ossStore.js";
+import { admitMedia, MediaTaskRegistry, type MediaDb } from "./mediaTaskRegistry.js";
+import { recordFileOwnership } from "./canvasGenerations.js";
+import { detectMedia, readMediaBytes } from "./mediaSafety.js";
+import { assertMediaRead } from "./resourceAccess.js";
 
 /**
  * RunningHub 自定义工作流 / AI 应用：从旧版 Python 服务（canvas_source/main.py）1:1 移植的
@@ -51,6 +55,7 @@ export type RhAppConfig = {
 };
 
 export type RunningHubWorkflowDeps = {
+  db?: MediaDb;
   projectRoot: string;
   /** 与生图/画布共用的登录 Cookie 校验中间件；缺省不校验（仅独立画布服务） */
   requireGate?: RequestHandler;
@@ -426,91 +431,39 @@ function extractOutputs(data: unknown): string[] {
   return extractOutputRefs(data).map((item) => item.url);
 }
 
-const OUTPUT_EXT_BY_CONTENT_TYPE: Array<[RegExp, string]> = [
-  [/mp4/, "mp4"],
-  [/webm/, "webm"],
-  [/quicktime/, "mov"],
-  [/x-matroska|matroska/, "mkv"],
-  [/^video\//, "mp4"],
-  [/mpeg/, "mp3"],
-  [/wav/, "wav"],
-  [/ogg/, "ogg"],
-  [/^audio\//, "mp3"],
-  [/webp/, "webp"],
-  [/jpeg/, "jpg"],
-  [/png/, "png"],
-  [/gif/, "gif"],
-];
-const ALLOWED_OUTPUT_EXT = new Set([
-  "png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "webm", "mov", "m4v", "mkv", "mp3", "wav", "ogg", "m4a", "flac", "aac",
-]);
-const EXT_BY_KIND: Record<string, string> = { video: "mp4", audio: "mp3", image: "png" };
-
-function sniffMediaExt(buf: Buffer): string {
-  if (!buf || buf.length < 12) return "";
-  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "png";
-  if (buf[0] === 0xff && buf[1] === 0xd8) return "jpg";
-  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return "gif";
-  if (buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") return "webp";
-  // ISO BMFF: ....ftyp → mp4/mov
-  if (buf.toString("ascii", 4, 8) === "ftyp") return "mp4";
-  // EBML → webm/mkv
-  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return "webm";
-  if (buf.toString("ascii", 0, 3) === "ID3") return "mp3";
-  if (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) return "mp3";
-  return "";
-}
-
-function outputExt(remote: string, contentType: string, hintExt = "", kind: RhOutputRef["kind"] | "" = ""): string {
-  const fromHint = String(hintExt || "").replace(/^\./, "").toLowerCase();
-  if (ALLOWED_OUTPUT_EXT.has(fromHint)) return fromHint === "jpeg" ? "jpg" : fromHint;
-  const tail = String(remote || "").split("?")[0].split("#")[0];
-  const fromUrl = path.extname(tail).replace(/^\./, "").toLowerCase();
-  if (ALLOWED_OUTPUT_EXT.has(fromUrl)) return fromUrl === "jpeg" ? "jpg" : fromUrl;
-  const ct = String(contentType || "").toLowerCase();
-  for (const [re, mapped] of OUTPUT_EXT_BY_CONTENT_TYPE) {
-    if (re.test(ct)) return mapped;
-  }
-  if (kind && EXT_BY_KIND[kind]) return EXT_BY_KIND[kind];
-  return "png";
-}
-
-function kindFromExt(ext: string): RhOutputRef["kind"] | "" {
-  const e = String(ext || "").toLowerCase();
-  if (["mp4", "webm", "mov", "m4v", "mkv"].includes(e)) return "video";
-  if (["mp3", "wav", "ogg", "m4a", "flac", "aac"].includes(e)) return "audio";
-  if (["png", "jpg", "jpeg", "webp", "gif", "bmp"].includes(e)) return "image";
-  return "";
+/** 以文件内容决定落盘扩展名，含 ftyp 品牌识别，不接受上游 URL 或类型提示覆盖。 */
+function sniffMediaExt(buf: Buffer) {
+  const media = detectMedia(buf);
+  if (!media) throw httpError(415, "上游输出并非受支持的媒体格式");
+  return { kind: media.kind, ext: media.ext.slice(1) };
 }
 
 async function storeRemoteOutput(
   remote: string,
   projectRoot: string,
-  opts: { fileType?: string; kind?: RhOutputRef["kind"] } = {}
+  opts: { fileType?: string; kind?: RhOutputRef["kind"]; db?: MediaDb; userId: string }
 ): Promise<RhOutputRef> {
   const remoteUrl = String(remote || "").trim();
   if (!/^https?:\/\//.test(remoteUrl)) {
     const kind = opts.kind || inferKindFromFileType(opts.fileType) || inferKindFromUrl(remoteUrl) || undefined;
     return kind ? { url: remoteUrl, kind, fileType: opts.fileType } : { url: remoteUrl, fileType: opts.fileType };
   }
-  const resp = await fetch(remoteUrl);
+  const resp = await fetch(remoteUrl, { signal: AbortSignal.timeout(90_000) });
   if (!resp.ok) {
     const kind = opts.kind || inferKindFromFileType(opts.fileType) || inferKindFromUrl(remoteUrl) || undefined;
     return kind ? { url: remoteUrl, kind, fileType: opts.fileType } : { url: remoteUrl, fileType: opts.fileType };
   }
-  const buf = Buffer.from(await resp.arrayBuffer());
-  const sniffed = sniffMediaExt(buf);
-  const hintFromType = String(opts.fileType || "").split("/").pop()?.replace(/^\./, "") || "";
-  const ext = sniffed || outputExt(remoteUrl, resp.headers.get("content-type") || "", hintFromType, opts.kind || "");
-  const kind = opts.kind || kindFromExt(ext) || inferKindFromFileType(opts.fileType) || inferKindFromUrl(remoteUrl) || undefined;
+  const buf = await readMediaBytes(resp, 256 * 1024 * 1024);
+  const { kind, ext } = sniffMediaExt(buf);
   const filename = `rh_${uuidv4().replace(/-/g, "").slice(0, 12)}.${ext}`;
   const dir = path.join(projectRoot, "public", "uploads", "runninghub");
   mkdirSync(dir, { recursive: true });
+  if (opts.db) recordFileOwnership(opts.db, `/uploads/runninghub/${filename}`, opts.userId);
   writeFileSync(path.join(dir, filename), buf);
   return {
     url: `/uploads/runninghub/${filename}`,
     kind,
-    fileType: opts.fileType || (kind ? EXT_BY_KIND[kind] || ext : ext),
+    fileType: opts.fileType || ext,
   };
 }
 
@@ -686,14 +639,15 @@ async function readAssetBytes(
   const trimmed = url.trim();
   const internal = parseUploadsPath(trimmed);
   if (internal) {
+    assertMediaRead(internal);
     const got = await readUploadsBytes(projectRoot, internal);
     if (!got?.buffer?.length) throw httpError(400, `素材不存在：${trimmed}`);
     return { buffer: got.buffer, mime: got.mime, filename: got.filename };
   }
   if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-    const resp = await fetch(trimmed);
+    const resp = await fetch(trimmed, { signal: AbortSignal.timeout(45_000), redirect: "error" });
     if (!resp.ok) throw httpError(400, `下载素材失败 HTTP ${resp.status}`);
-    const buffer = Buffer.from(await resp.arrayBuffer());
+    const buffer = await readMediaBytes(resp);
     const mime = resp.headers.get("content-type") || "application/octet-stream";
     let filename = "asset.bin";
     try {
@@ -824,6 +778,9 @@ async function queryRunningHubWorkflow(
 
 export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubWorkflowDeps) {
   initRunningHubWorkflowsStore(deps.projectRoot);
+  const tasks = new MediaTaskRegistry<{
+    userId: string; version: 1 | 2; final?: Record<string, unknown>;
+  }>("rh-workflow");
   const mw: RequestHandler[] = deps.requireGate ? [deps.requireGate] : [];
   const adminMw: RequestHandler[] = deps.requireAdmin ? [...mw, deps.requireAdmin] : mw;
   console.log("[runninghub-workflows] routes ready: /api/runninghub/* (submit/query/upload-asset/workflows/apps)");
@@ -857,6 +814,8 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
   });
 
   app.post("/api/runninghub/submit", ...mw, async (req: Request, res) => {
+    const slot = admitMedia(req.authUser?.id, res);
+    if (!slot) return;
     try {
       const body = req.body || {};
       const webappId = String(body.webappId || "").trim();
@@ -877,6 +836,7 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
       const resp = await fetch(rhUrl("/task/openapi/ai-app/run"), {
         method: "POST",
         headers: rhHeaders(true, apiKey),
+        signal: AbortSignal.timeout(60_000),
         body: JSON.stringify(payload),
       });
       const raw = (await rhJson(resp)) as Record<string, unknown>;
@@ -884,16 +844,19 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
       if (isSuccessCode(raw.code)) {
         const taskId = (raw.data as Record<string, unknown>)?.taskId;
         if (!taskId) throw httpError(502, `RunningHub 未返回 taskId：${JSON.stringify(raw).slice(0, 300)}`);
+        tasks.start(String(taskId), {userId: slot.userId, version: 1}, slot, deps.db);
         return res.json({ success: true, data: { taskId, raw } });
       }
       throw httpError(400, formatRhApiError(raw.msg, `RunningHub 提交失败：${JSON.stringify(raw).slice(0, 300)}`));
     } catch (err) {
       sendError(res, err, "提交任务失败");
-    }
+    } finally { slot.close(); }
   });
 
   // ---- 运行时：AI 应用一键跑（RunningHub v2：POST /openapi/v2/run/ai-app/:appId）----
   app.post("/api/runninghub/v2/run-ai-app", ...mw, async (req: Request, res) => {
+    const slot = admitMedia(req.authUser?.id, res);
+    if (!slot) return;
     try {
       const body = req.body || {};
       const appId = String(body.appId || "").trim();
@@ -912,6 +875,7 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
       const resp = await fetch(rhUrl(`/openapi/v2/run/ai-app/${encodeURIComponent(appId)}`), {
         method: "POST",
         headers: rhHeaders(true, apiKey),
+        signal: AbortSignal.timeout(60_000),
         body: JSON.stringify(payload),
       });
       const raw = (await rhJson(resp)) as Record<string, unknown>;
@@ -926,13 +890,16 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
       }
       const taskId = extractRhTaskId(raw);
       if (!taskId) throw httpError(502, `RunningHub v2 未返回 taskId：${JSON.stringify(raw).slice(0, 300)}`);
-      res.json({ success: true, data: { taskId, raw } });
+      tasks.start(String(taskId), {userId: slot.userId, version: 2}, slot, deps.db);
+      return res.json({ success: true, data: { taskId, raw } });
     } catch (err) {
       sendError(res, err, "提交高清放大任务失败");
-    }
+    } finally { slot.close(); }
   });
 
   app.post("/api/runninghub/v2/run-workflow", ...mw, async (req: Request, res) => {
+    const slot = admitMedia(req.authUser?.id, res);
+    if (!slot) return;
     try {
       const body = req.body || {};
       const workflowId = String(body.workflowId || "").trim();
@@ -952,6 +919,7 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
       const resp = await fetch(rhUrl(`/openapi/v2/run/workflow/${encodeURIComponent(workflowId)}`), {
         method: "POST",
         headers: rhHeaders(true, apiKey),
+        signal: AbortSignal.timeout(60_000),
         body: JSON.stringify(payload),
       });
       const raw = (await rhJson(resp)) as Record<string, unknown>;
@@ -966,14 +934,17 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
       }
       const taskId = extractRhTaskId(raw);
       if (!taskId) throw httpError(502, `RunningHub v2 未返回 taskId：${JSON.stringify(raw).slice(0, 300)}`);
-      res.json({ success: true, data: { taskId, raw } });
+      tasks.start(String(taskId), {userId: slot.userId, version: 2}, slot, deps.db);
+      return res.json({ success: true, data: { taskId, raw } });
     } catch (err) {
       sendError(res, err, "提交高清放大工作流失败");
-    }
+    } finally { slot.close(); }
   });
 
   // ---- 运行时：高清放大（RunningHub 标准模型 API，扁平参数 + slug 路径）----
   app.post("/api/runninghub/v2/run-topaz-upscale", ...mw, async (req: Request, res) => {
+    const slot = admitMedia(req.authUser?.id, res);
+    if (!slot) return;
     try {
       const body = req.body || {};
       const imageUrl = String(body.imageUrl || "").trim();
@@ -1006,6 +977,7 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
       const resp = await fetch(rhUrl("/openapi/v2/topazlabs/image-gigapixel-art-and-cgi"), {
         method: "POST",
         headers: rhHeaders(true, apiKey),
+        signal: AbortSignal.timeout(60_000),
         body: JSON.stringify(payload),
       });
       const raw = (await rhJson(resp)) as Record<string, unknown>;
@@ -1018,13 +990,16 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
       }
       const taskId = extractRhTaskId(raw);
       if (!taskId) throw httpError(502, `RunningHub 未返回 taskId：${JSON.stringify(raw).slice(0, 300)}`);
-      res.json({ success: true, data: { taskId, raw } });
+      tasks.start(String(taskId), {userId: slot.userId, version: 2}, slot, deps.db);
+      return res.json({ success: true, data: { taskId, raw } });
     } catch (err) {
       sendError(res, err, "提交高清放大任务失败");
-    }
+    } finally { slot.close(); }
   });
 
   app.post("/api/runninghub/workflow-submit", ...mw, async (req: Request, res) => {
+    const slot = admitMedia(req.authUser?.id, res);
+    if (!slot) return;
     try {
       const body = req.body || {};
       const workflowId = String(body.workflowId || "").trim();
@@ -1045,6 +1020,7 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
       const resp = await fetch(rhUrl("/task/openapi/create"), {
         method: "POST",
         headers: rhHeaders(true, apiKey),
+        signal: AbortSignal.timeout(60_000),
         body: JSON.stringify(payload),
       });
       const raw = (await rhJson(resp)) as Record<string, unknown>;
@@ -1052,18 +1028,28 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
       if (isSuccessCode(raw.code)) {
         const taskId = (raw.data as Record<string, unknown>)?.taskId;
         if (!taskId) throw httpError(502, `RunningHub 工作流未返回 taskId：${JSON.stringify(raw).slice(0, 300)}`);
+        tasks.start(String(taskId), {userId: slot.userId, version: 1}, slot, deps.db);
         return res.json({ success: true, data: { taskId, raw } });
       }
       throw httpError(400, formatRhApiError(raw.msg, `RunningHub 工作流提交失败：${JSON.stringify(raw).slice(0, 300)}`));
     } catch (err) {
       sendError(res, err, "提交工作流失败");
-    }
+    } finally { slot.close(); }
   });
 
   app.get("/api/runninghub/query", ...mw, async (req: Request, res) => {
     try {
       const taskId = String(req.query.taskId || "").trim();
       if (!taskId) throw httpError(400, "taskId 必填");
+      const task = tasks.owned(deps.db, taskId, req.authUser?.id);
+      if (!task) throw httpError(404, "任务不存在或无权查询");
+      if (task.final) return res.json({success: true, data: task.final});
+      const settle = (status: string, outputs: RhOutputRef[], reason: string, code: unknown) => {
+        if (status !== "SUCCESS" && status !== "FAILED") return;
+        // 缓存对外回执，避免写入原始上游报文、请求参数或凭据。
+        task.final = {status, outputs, urls: outputs.map(item => item.url), failReason: reason, code};
+        tasks.finish(taskId, deps.db, status === "FAILED");
+      };
       const useWallet =
         String(req.query.useWallet || "").trim() === "1" ||
         String(req.query.useWallet || "").toLowerCase() === "true";
@@ -1072,7 +1058,7 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
         apiKey: req.query.apiKey,
         useWallet,
       });
-      const version = String(req.query.version || "").trim();
+      const version = String(task.version);
       // RunningHub v2（/openapi/v2/run/ai-app 提交的任务）：用 /openapi/v2/query 查询
       if (version === "2") {
         const raw = await queryRunningHubWorkflow(res, "/openapi/v2/query", apiKey, { taskId });
@@ -1083,6 +1069,7 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
           for (const remote of extractOutputRefs(raw)) {
             try {
               outputs.push(await storeRemoteOutput(remote.url, deps.projectRoot, {
+                db: deps.db, userId: task.userId,
                 fileType: remote.fileType,
                 kind: remote.kind,
               }));
@@ -1091,6 +1078,7 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
             }
           }
         }
+        settle(status, outputs, failReason(raw), raw.code);
         console.log(`[runninghub] v2 query taskId=${taskId} status=${status} outputs=${outputs.length}`);
         if (status === "FAILED") {
           // 失败时把 promptTips / failedReason 落一条短日志，便于定位工作流真实报错（勿 dump 全 raw）
@@ -1120,6 +1108,7 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
         for (const remote of extractOutputRefs(raw.data)) {
           try {
             outputs.push(await storeRemoteOutput(remote.url, deps.projectRoot, {
+              db: deps.db, userId: task.userId,
               fileType: remote.fileType,
               kind: remote.kind,
             }));
@@ -1131,6 +1120,7 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
       else if (code === 813 || code === "813") status = "QUEUED";
       else if (code === 805 || code === "805") status = "FAILED";
       else status = "UNKNOWN";
+      settle(status, outputs, failReason(raw), code);
       // 便于排查「一直运行中却无结果」：落一条短日志（勿 dump 全 raw）
       console.log(
         `[runninghub] query taskId=${taskId} code=${String(code)} status=${status} outputs=${outputs.length}`

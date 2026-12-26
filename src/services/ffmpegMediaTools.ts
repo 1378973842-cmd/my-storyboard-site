@@ -1,11 +1,12 @@
-import { execFile as execFileCb } from 'node:child_process';
-import { promisify } from 'node:util';
-import { existsSync, mkdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, realpathSync, statSync, rmSync } from 'node:fs';
+import type Database from 'better-sqlite3';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { runFfmpegTask } from '../features/canvas-agent/server/mediaTaskQueue.js';
+import { mediaDeadline, runFfmpegTask, runMediaProcess } from '../features/canvas-agent/server/mediaTaskQueue.js';
+import { canAccessUploadPath, recordFileOwnership } from './canvasGenerations.js';
+import { assertMediaRead } from './resourceAccess.js';
 
-const execFile = promisify(execFileCb);
 const require = createRequire(import.meta.url);
 const ffmpegStatic = require('ffmpeg-static') as string | null;
 const ffprobeStatic = require('ffprobe-static') as { path?: string };
@@ -70,47 +71,85 @@ export function resolveAudioGain(volume?: number, decibel?: number): number {
   return 1;
 }
 
-function uploadsRoot(projectRoot: string): string {
-  return path.join(projectRoot, 'public', 'uploads');
+export type MediaAccess = {
+  db?: InstanceType<typeof Database>;
+  userId: string;
+  signal?: AbortSignal;
+};
+
+export function scopedPostProduction(projectRoot: string, access: MediaAccess) {
+  return { projectRoot, access };
 }
 
-export function resolveUploadsMediaPath(projectRoot: string, input: string): string {
-  const text = String(input || '').trim();
-  if (!text) throw new Error('媒体路径为空');
-  if (text.startsWith('/uploads/')) {
-    const abs = path.join(uploadsRoot(projectRoot), text.slice('/uploads/'.length));
-    if (!existsSync(abs)) throw new Error(`本地媒体不存在：${text}`);
-    return abs;
-  }
-  if (path.isAbsolute(text)) {
-    if (!existsSync(text)) throw new Error(`本地媒体不存在：${text}`);
-    return text;
-  }
-  throw new Error(`不支持的媒体路径：${text}`);
+function accessDenied(): never {
+  throw Object.assign(new Error('无权使用该媒体文件'), { status: 403 });
 }
 
-async function checkBinary(bin: string, label: string): Promise<void> {
+/** 绝对 URL 的 /uploads 路径与相对地址按同一归属校验。拒绝盘符、编码嵌套及路径别名。 */
+export function checkedUploadPath(input: string, access?: MediaAccess): string {
+  const raw = String(input || '').trim();
+  let webPath: string;
   try {
-    await execFile(bin, ['-version'], { timeout: 10_000, windowsHide: true });
+    webPath = decodeURIComponent(/^https?:\/\//i.test(raw) ? new URL(raw).pathname : raw.split(/[?#]/)[0]);
+  } catch { return accessDenied(); }
+  if (!webPath.startsWith('/uploads/') || /[\\\0%:?#]/.test(webPath)
+    || webPath.slice(9).split('/').some(p => !p || /[. ]$/.test(p))) return accessDenied();
+  if (!access) assertMediaRead(webPath);
+  else if (!access.db || !access.userId || !canAccessUploadPath(access.db, webPath, access.userId)) return accessDenied();
+  return webPath;
+}
+
+export function resolveUploadsMediaPath(projectRoot: string, input: string, access?: MediaAccess): string {
+  const webPath = checkedUploadPath(input, access);
+  const root = path.resolve(projectRoot);
+  // 独立工具可以指定自身根目录。服务端只使用正式的 public/uploads。
+  const roots = access ? [path.join(root, 'public')] : [path.join(root, 'public'), root];
+  for (const base of roots) {
+    const abs = path.resolve(base, webPath.slice(1));
+    if (!existsSync(abs)) continue;
+    if (path.relative(realpathSync(base), realpathSync(abs)) !== webPath.slice(1).split('/').join(path.sep)) {
+      return accessDenied();
+    }
+    if (statSync(abs).isFile()) return abs;
+  }
+  throw Object.assign(new Error('本地媒体不存在'), { status: 404 });
+}
+
+export function registerDerivedFile(webPath: string, access: MediaAccess) {
+  access.signal?.throwIfAborted();
+  if (!access.db || !access.userId) return accessDenied();
+  recordFileOwnership(access.db, webPath, access.userId);
+}
+
+async function checkBinary(bin: string, label: string, signal?: AbortSignal): Promise<void> {
+  try {
+    await runMediaProcess(bin, ['-version'], 10_000, signal);
   } catch {
-    throw new Error(`${label} 不可用。请安装 FFmpeg（winget install Gyan.FFmpeg）或设置 FFMPEG_PATH / FFPROBE_PATH；当前路径：${bin}`);
+    signal?.throwIfAborted();
+    throw new Error(label + ' 不可用，请安装 FFmpeg 或设置 FFMPEG_PATH / FFPROBE_PATH。');
   }
 }
 
-export async function assertFfmpegAvailable(): Promise<{ ffmpeg: string; ffprobe: string }> {
-  await checkBinary(FFMPEG, 'ffmpeg');
-  await checkBinary(FFPROBE, 'ffprobe');
+export async function assertFfmpegAvailable(signal?: AbortSignal): Promise<{ ffmpeg: string; ffprobe: string }> {
+  await checkBinary(FFMPEG, 'ffmpeg', signal);
+  await checkBinary(FFPROBE, 'ffprobe', signal);
   return { ffmpeg: FFMPEG, ffprobe: FFPROBE };
 }
 
-async function probe(input: string): Promise<{ duration: number; width: number; height: number; hasAudio: boolean }> {
-  const { stdout } = await execFile(FFPROBE, [
+// 不允许把上传的播放列表或拼接脚本当成独立媒体，再次打开未授权的路径。
+export const LOCAL_MEDIA_ARGS = [
+  '-protocol_whitelist', 'file',
+  '-format_whitelist', 'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mp3,wav,aac,flac,ogg',
+];
+
+async function probe(input: string, signal?: AbortSignal): Promise<ProbedVideoInfo> {
+  const stdout = await runMediaProcess(FFPROBE, [
     '-v', 'error',
     '-print_format', 'json',
     '-show_format',
     '-show_streams',
-    input,
-  ], { maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+    ...LOCAL_MEDIA_ARGS, input,
+  ], 30_000, signal);
   const data = JSON.parse(stdout) as {
     format?: { duration?: string };
     streams?: Array<{ codec_type?: string; width?: number; height?: number }>;
@@ -134,33 +173,32 @@ function outDir(projectRoot: string): string {
 }
 
 function outputName(prefix: string, ext: string): string {
-  return `${prefix}_${Math.random().toString(16).slice(2, 12)}_${Date.now()}.${ext}`;
+  return `${prefix}_${randomUUID()}.${ext}`;
 }
 
-export async function extractVideoFrame(params: {
+type ExtractOptions = {
   projectRoot: string;
+  access: MediaAccess;
   sourceVideoPath: string;
   frames?: 'last' | 'first' | 'index';
   frameIndex?: number;
-}): Promise<{ imageUrl: string; width: number; height: number; filePath: string }> {
-  return runFfmpegTask(() => extractVideoFrameUnlocked(params));
+};
+
+export function extractVideoFrame(params: ExtractOptions) {
+  const signal = mediaDeadline(params.access.signal, 180_000);
+  return runFfmpegTask(() => extractVideoFrameUnlocked(params, signal), { signal });
 }
 
-async function extractVideoFrameUnlocked(params: {
-  projectRoot: string;
-  sourceVideoPath: string;
-  frames?: 'last' | 'first' | 'index';
-  frameIndex?: number;
-}): Promise<{ imageUrl: string; width: number; height: number; filePath: string }> {
-  await assertFfmpegAvailable();
-  const input = resolveUploadsMediaPath(params.projectRoot, params.sourceVideoPath);
-  const info = await probe(input);
+async function extractVideoFrameUnlocked(params: ExtractOptions, signal: AbortSignal) {
+  const input = resolveUploadsMediaPath(params.projectRoot, params.sourceVideoPath, params.access);
+  await assertFfmpegAvailable(signal);
+  const info = await probe(input, signal);
   const mode = params.frames || 'last';
   const index = Math.max(0, Math.floor(Number(params.frameIndex) || 0));
   const ext = 'png';
   const filename = outputName('frame', ext);
   const output = path.join(outDir(params.projectRoot), filename);
-  const args = ['-y'];
+  const args = ['-y', ...LOCAL_MEDIA_ARGS];
   if (mode === 'last') {
     args.push('-sseof', '-0.1', '-i', input, '-frames:v', '1', '-q:v', '2');
   } else if (mode === 'first') {
@@ -169,13 +207,17 @@ async function extractVideoFrameUnlocked(params: {
     args.push('-i', input, '-vf', `select=eq(n\\,${index})`, '-vsync', '0', '-frames:v', '1', '-q:v', '2');
   }
   args.push(output);
-  await execFile(FFMPEG, args, { timeout: 180_000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
-  return {
-    imageUrl: `/uploads/canvas/${filename}`,
-    width: info.width,
-    height: info.height,
-    filePath: output,
-  };
+  const imageUrl = `/uploads/canvas/${filename}`;
+  try {
+    await runMediaProcess(FFMPEG, args, 180_000, signal);
+    signal.throwIfAborted();
+    if (!statSync(output).size) throw new Error('未提取到可用帧');
+    registerDerivedFile(imageUrl, params.access);
+    return { imageUrl, width: info.width, height: info.height, filePath: output };
+  } catch (error) {
+    rmSync(output, { force: true });
+    throw error;
+  }
 }
 
 /** 构造视频拼接与多轨音频混音（含 J/L-cut 错位、dB 增益、淡入淡出）的 FFmpeg filter_complex。 */
@@ -311,37 +353,35 @@ export function buildCompositeFilterGraph(input: CompositeFilterGraphInput): Com
   };
 }
 
-export async function compositeVideos(params: {
+type CompositeOptions = {
   projectRoot: string;
+  access: MediaAccess;
   videoList: VideoSegment[];
   audioList?: AudioSegment[];
   width?: number;
   height?: number;
   fps?: number;
   keepVideoAudio?: boolean;
-}): Promise<{ videoUrl: string; durationSec: number; width: number; height: number; filePath: string }> {
-  return runFfmpegTask(() => compositeVideosUnlocked(params));
+};
+
+export function compositeVideos(params: CompositeOptions) {
+  const signal = mediaDeadline(params.access.signal, 1_800_000);
+  return runFfmpegTask(() => compositeVideosUnlocked(params, signal), { signal, lane: 'compose' });
 }
 
-async function compositeVideosUnlocked(params: {
-  projectRoot: string;
-  videoList: VideoSegment[];
-  audioList?: AudioSegment[];
-  width?: number;
-  height?: number;
-  fps?: number;
-  keepVideoAudio?: boolean;
-}): Promise<{ videoUrl: string; durationSec: number; width: number; height: number; filePath: string }> {
-  await assertFfmpegAvailable();
+async function compositeVideosUnlocked(params: CompositeOptions, signal: AbortSignal) {
   const videos = (params.videoList || []).filter((item) => item?.sourceVideoPath);
   if (!videos.length) throw new Error('videoList 不能为空');
-  const videoPaths = videos.map((item) => resolveUploadsMediaPath(params.projectRoot, item.sourceVideoPath));
-  const infos = await Promise.all(videoPaths.map((p) => probe(p)));
+  const audios = (params.audioList || []).filter((item) => item?.sourceAudioPath);
+  const videoPaths = videos.map(item => resolveUploadsMediaPath(params.projectRoot, item.sourceVideoPath, params.access));
+  const audioPaths = audios.map(item => resolveUploadsMediaPath(params.projectRoot, item.sourceAudioPath, params.access));
+  await assertFfmpegAvailable(signal);
+  const infos: ProbedVideoInfo[] = [];
+  for (const input of videoPaths) infos.push(await probe(input, signal));
   const width = Math.max(2, Math.round(Number(params.width) || infos[0].width));
   const height = Math.max(2, Math.round(Number(params.height) || infos[0].height));
   const fps = Math.max(1, Math.round(Number(params.fps) || 30));
 
-  const audios = (params.audioList || []).filter((item) => item?.sourceAudioPath);
   const graph = buildCompositeFilterGraph({
     videoList: videos,
     videoInfos: infos,
@@ -355,11 +395,9 @@ async function compositeVideosUnlocked(params: {
   const inputArgs: string[] = [];
   videos.forEach((_, index) => {
     const trim = graph.videoTrimArgs[index];
-    inputArgs.push('-ss', String(trim.start), '-t', String(trim.dur), '-i', videoPaths[index]);
+    inputArgs.push(...LOCAL_MEDIA_ARGS, '-ss', String(trim.start), '-t', String(trim.dur), '-i', videoPaths[index]);
   });
-  for (const audio of audios) {
-    inputArgs.push('-i', resolveUploadsMediaPath(params.projectRoot, audio.sourceAudioPath));
-  }
+  for (const input of audioPaths) inputArgs.push(...LOCAL_MEDIA_ARGS, '-i', input);
 
   const filename = outputName('composite', 'mp4');
   const output = path.join(outDir(params.projectRoot), filename);
@@ -375,15 +413,17 @@ async function compositeVideosUnlocked(params: {
     '-movflags', '+faststart',
     output,
   ];
-  await execFile(FFMPEG, args, { timeout: 1_800_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
-  const outInfo = await probe(output);
-  return {
-    videoUrl: `/uploads/canvas/${filename}`,
-    durationSec: outInfo.duration,
-    width: outInfo.width,
-    height: outInfo.height,
-    filePath: output,
-  };
+  const videoUrl = `/uploads/canvas/${filename}`;
+  try {
+    await runMediaProcess(FFMPEG, args, 1_800_000, signal);
+    const outInfo = await probe(output, signal);
+    signal.throwIfAborted();
+    registerDerivedFile(videoUrl, params.access);
+    return { videoUrl, durationSec: outInfo.duration, width: outInfo.width, height: outInfo.height, filePath: output };
+  } catch (error) {
+    rmSync(output, { force: true });
+    throw error;
+  }
 }
 
 export const postProductionTools = [

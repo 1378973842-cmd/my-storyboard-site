@@ -113,7 +113,10 @@ export function mountCanvasCustomSelect(selectEl) {
         for(let parent = host; parent; parent = parent.parentElement){
             detachObserver.observe(parent, { childList: true });
         }
-        unbind = bindSelectMenu(trigger, menu, close);
+        // Initial positioning can synchronously close a hidden or detached trigger.
+        const release = bindSelectMenu(trigger, menu, close);
+        if(openInstance === api) unbind = release;
+        else release();
     }
 
     trigger.onmousedown = e => e.stopPropagation();

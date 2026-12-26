@@ -6,6 +6,7 @@
  */
 import type { Express, Request, RequestHandler, Response } from "express";
 import { v4 as uuidv4 } from "uuid";
+import { admitMedia, MediaTaskRegistry, type MediaDb } from "./mediaTaskRegistry.js";
 import {
   getStoryboardImageEnv,
   normalizeNb3AspectRatio,
@@ -17,6 +18,7 @@ import {
 export type SlotsRouteDeps = {
   projectRoot: string;
   requireGate?: RequestHandler;
+  db?: MediaDb;
   persistImage: (input: string, userId?: string) => Promise<string>;
 };
 
@@ -43,15 +45,7 @@ type SlotsNb3Task = {
   error?: string;
 };
 
-const TASK_TTL_MS = 30 * 60 * 1000;
-const tasks = new Map<string, SlotsNb3Task>();
-
-function pruneTasks(): void {
-  const cutoff = Date.now() - TASK_TTL_MS;
-  for (const [id, task] of tasks) {
-    if (task.updatedAt < cutoff) tasks.delete(id);
-  }
-}
+const tasks = new MediaTaskRegistry<SlotsNb3Task>("slots-nb3");
 
 function normalizeThinkingLevel(raw: unknown): SlotsNb3ThinkingLevel {
   const s = String(raw || "").trim().toLowerCase();
@@ -151,18 +145,19 @@ export function registerSlotsRoutes(app: Express, deps: SlotsRouteDeps): void {
       if (!env.apiKey) {
         return res.status(500).json({ error: "未配置 STORYBOARD_IMAGE_API_KEY / RUNNINGHUB_API_KEY" });
       }
-      pruneTasks();
+      const slot = admitMedia(req.authUser?.id, res);
+      if (!slot) return;
       const taskId = `slots_nb3_${uuidv4().replace(/-/g, "")}`;
       const now = Date.now();
       const task: SlotsNb3Task = {
         taskId,
-        userId: req.authUser?.id || "",
+        userId: slot.userId,
         status: "RUNNING",
         createdAt: now,
         updatedAt: now,
       };
-      tasks.set(taskId, task);
-      void runSlotsNb3TaskAsync(task, input, deps);
+      tasks.start(taskId, task, slot);
+      void runSlotsNb3TaskAsync(task, input, deps).finally(() => tasks.finish(taskId, deps.db, task.status === "FAILED"));
       return res.json({ success: true, taskId, status: "RUNNING" });
     } catch (err) {
       const status = Number((err as { status?: unknown }).status) || 400;
@@ -171,14 +166,12 @@ export function registerSlotsRoutes(app: Express, deps: SlotsRouteDeps): void {
   });
 
   app.get("/api/slots/nb3/status", ...(gate ? [gate] : []), (req: Request, res: Response) => {
-    pruneTasks();
     const taskId = String(req.query.taskId || "").trim();
     if (!taskId) {
       return res.status(400).json({ error: "缺少 taskId" });
     }
-    const task = tasks.get(taskId);
-    const user = req.authUser;
-    if (!task || (user && task.userId && task.userId !== user.id && user.role !== "admin")) {
+    const task = tasks.owned(deps.db, taskId, req.authUser?.id);
+    if (!task) {
       return res.status(404).json({ error: "任务不存在或已过期", status: "FAILED" });
     }
     return res.json({

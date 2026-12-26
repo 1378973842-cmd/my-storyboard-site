@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync, copyFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { assertOwnedCanvas, assertOwnedConversation } from '../../../services/resourceAccess.js';
 import { checkStoryboardAgainstDraft } from '../core/planCheck.js';
 import type { TaskProgress, TaskProgressStep } from '../types.js';
 
@@ -154,12 +155,15 @@ function safeCanvasId(value: unknown): string {
 }
 
 function taskDir(conversationId: string): string {
-  return path.join(tasksRoot(), safeConversationId(conversationId));
+  const id = safeConversationId(conversationId);
+  assertOwnedConversation(id);
+  return path.join(tasksRoot(), id);
 }
 
 function workspaceDir(canvasId: string): string {
   const safeCid = safeCanvasId(canvasId);
   if (!safeCid) throw new Error('画布 id 不合法');
+  assertOwnedCanvas(safeCid);
   return path.join(workspaceRoot(), safeCid);
 }
 

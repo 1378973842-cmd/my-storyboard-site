@@ -1,3 +1,4 @@
+import type { MediaAccess } from '../../../services/ffmpegMediaTools.js';
 import { isAnthropicTextModel, parseTextLlmModel } from '../../../services/canvasTextLlmBridge.js';
 import { VISION_IMAGE_CAP } from '../core/contextSerializer.js';
 import { compressImageForGeminiVision } from '../../../services/canvasReplicaAgentBridge.js';
@@ -74,7 +75,7 @@ export class TurnPreflight {
   private lastInput = 0;
   visionMs = 0;
   constructor(private root: string, private profileFor = modelContextProfile,
-    private compress = compressedVisionUrls) {}
+    private compress = compressedVisionUrls, private access?: MediaAccess) {}
 
   attach(message: Message, text: string, images: VisionInput[], temporary = true) {
     this.batch = { message, text, images: batchImages(images), temporary };
@@ -130,7 +131,7 @@ export class TurnPreflight {
       }
       const batchResults = await Promise.all(priority.slice(i, i + slots).map(async image => {
         const edge = image.high ? 1536 : 1024;
-        const [data] = await this.compress(this.root, [image.url], edge);
+        const [data] = await this.compress(this.root, [image.url], edge, this.access);
         return { image, data, edge };
       }));
       for (const item of batchResults) {

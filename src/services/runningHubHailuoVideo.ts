@@ -3,6 +3,7 @@ import { videoCapability } from '../lib/videoModelCapabilities.js';
  * RunningHub MiniMax 海螺 H3：multimodal-to-video
  * POST /openapi/v2/minimax/hailuo-h3/multimodal-to-video
  */
+import { readMediaBytes as readBoundedMedia } from "./mediaSafety.js";
 import { readUploadsBytes } from "./ossStore.js";
 import { compressImageForGeminiVision } from "./canvasReplicaAgentBridge.js";
 import {
@@ -120,7 +121,7 @@ async function readMediaBytes(
     const resp = await fetch(trimmed);
     if (!resp.ok) throw new Error(`拉取媒体失败 (${resp.status})`);
     const mime = (resp.headers.get("content-type") || "application/octet-stream").split(";")[0];
-    const buf = Buffer.from(await resp.arrayBuffer());
+    const buf = await readBoundedMedia(resp);
     return { buffer: buf, mime, filename: "remote.bin" };
   }
   throw new Error("不支持的媒体输入（需要 data URL、/uploads/ 路径或 http(s) URL）");

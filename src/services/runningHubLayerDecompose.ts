@@ -8,6 +8,7 @@
  *
  * 结果链接只有 24 小时有效，调用方必须把 results[].url 转存到站内/OSS 后再给前端。
  */
+import { readMediaBytes } from "./mediaSafety.js";
 import { readUploadsBytes } from "./ossStore.js";
 import { isPublicRunningHubImageUrl, queryRunningHubResult } from "./runningHubStoryboardImage.js";
 
@@ -253,7 +254,7 @@ async function readImageBytes(
     if (!resp.ok) throw new Error(`拉取待拆分图片失败 (${resp.status})`);
     const mime = (resp.headers.get("content-type") || "image/png").split(";")[0];
     return {
-      buffer: Buffer.from(await resp.arrayBuffer()),
+      buffer: await readMediaBytes(resp),
       mime,
       filename: `layer_input.${mime.includes("png") ? "png" : "jpg"}`,
     };

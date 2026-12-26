@@ -3,6 +3,7 @@ import path from "path";
 import type { Express, Request, Response } from "express";
 import type Database from "better-sqlite3";
 import multer from "multer";
+import { boundedImageStorage, uploadErrorStatus } from "./mediaSafety.js";
 import { v4 as uuidv4 } from "uuid";
 import {
   isGalleryWorkCategory,
@@ -10,6 +11,7 @@ import {
 } from "../lib/galleryCategories.js";
 import {
   normalizeUploadPath,
+  ownsUpload,
   recordFileOwnership,
   resolveFullUploadPath,
 } from "./canvasGenerations.js";
@@ -73,8 +75,8 @@ export type GalleryWorkDto = {
 };
 
 const imageUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: IMAGE_MAX_BYTES, files: MAX_IMAGES + MAX_PROCESS_STEPS * MAX_IMAGES_PER_STEP },
+  storage: boundedImageStorage,
+  limits: { fields: 32, fieldSize: 65536, fileSize: IMAGE_MAX_BYTES, files: MAX_IMAGES + MAX_PROCESS_STEPS * MAX_IMAGES_PER_STEP },
   fileFilter: (_req, file, cb) => {
     const mime = (file.mimetype || "").toLowerCase();
     if (["image/jpeg", "image/png", "image/webp", "image/gif"].includes(mime)) {
@@ -578,7 +580,7 @@ export function registerGalleryWorksRoutes(
     ])(req, res, (err) => {
       if (err) {
         const message = err instanceof Error ? err.message : "上传失败";
-        return res.status(400).json({ error: message });
+        return res.status(uploadErrorStatus(err)).json({ error: message });
       }
 
       try {
@@ -770,6 +772,10 @@ export function registerGalleryWorksRoutes(
           });
         }
 
+        const references = [...imagePaths, ...processSteps.flatMap(stepImagePaths)];
+        if (references.some(p => !ownsUpload(db, p, userId))) {
+          return res.status(403).json({error:"作品只能使用自己上传或保存的图片"});
+        }
         const processStepsJson = JSON.stringify(processSteps);
 
         const imagePath = imagePaths[0];
@@ -791,7 +797,7 @@ export function registerGalleryWorksRoutes(
               !stillUsed.has(oldPath) &&
               String(oldPath).startsWith("/uploads/gallery-works/")
             ) {
-              removeLocalUpload(projectRoot, oldPath);
+              if (ownsUpload(db, oldPath, userId)) removeLocalUpload(projectRoot, oldPath);
             }
           }
         }
@@ -900,7 +906,7 @@ export function registerGalleryWorksRoutes(
       db.prepare(`DELETE FROM gallery_works WHERE id = ?`).run(row.id);
       for (const p of paths) {
         if (String(p).startsWith("/uploads/gallery-works/")) {
-          removeLocalUpload(projectRoot, p);
+          if (ownsUpload(db, p, req.authUser!.id)) removeLocalUpload(projectRoot, p);
         }
       }
       return res.json({ ok: true });

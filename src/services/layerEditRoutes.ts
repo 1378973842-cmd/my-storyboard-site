@@ -27,6 +27,8 @@ import {
 } from "./runningHubLayerEdit.js";
 import { isOssEnabled, mapUploadsPathToKey, uploadBufferToOss } from "./ossStore.js";
 import { recordFileOwnership } from "./canvasGenerations.js";
+import { admitMedia, MediaTaskRegistry } from "./mediaTaskRegistry.js";
+import { detectMedia, readMediaBytes } from "./mediaSafety.js";
 
 export type LayerEditRouteDeps = {
   projectRoot: string;
@@ -36,6 +38,7 @@ export type LayerEditRouteDeps = {
 
 type LayerEditTask = {
   id: string;
+  userId: string;
   createdAt: number;
   status: string;
   imageUrl?: string;
@@ -45,24 +48,10 @@ type LayerEditTask = {
   persistError?: string;
 };
 
-const TASK_TTL_MS = 30 * 60 * 1000;
-const MAX_TASKS = 120;
 const MAX_RESULT_BYTES = 40 * 1024 * 1024;
 const LAYER_EDIT_SUBDIR = "layers";
 
-const tasks = new Map<string, LayerEditTask>();
-
-function pruneTasks(): void {
-  const now = Date.now();
-  for (const [id, task] of tasks) {
-    if (now - task.createdAt > TASK_TTL_MS) tasks.delete(id);
-  }
-  while (tasks.size > MAX_TASKS) {
-    const oldest = tasks.keys().next().value;
-    if (!oldest) break;
-    tasks.delete(oldest);
-  }
-}
+const tasks = new MediaTaskRegistry<LayerEditTask>("layer-edit");
 
 function fileName(taskId: string): string {
   return `layer_edit_${taskId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32)}_${randomUUID().slice(0, 8)}.png`;
@@ -74,13 +63,10 @@ async function downloadBinary(url: string): Promise<{ buffer: Buffer; mime: stri
   try {
     const res = await fetch(url, { signal: ctrl.signal });
     if (!res.ok) throw new Error(`下载失败 (${res.status})`);
-    const arr = await res.arrayBuffer();
-    if (!arr.byteLength) throw new Error("下载内容为空");
-    if (arr.byteLength > MAX_RESULT_BYTES) {
-      throw new Error(`结果图超过 ${Math.round(MAX_RESULT_BYTES / (1024 * 1024))}MB`);
-    }
-    const mime = (res.headers.get("content-type") || "image/png").split(";")[0].trim();
-    return { buffer: Buffer.from(arr), mime: mime.startsWith("image/") ? mime : "image/png" };
+    const buffer = await readMediaBytes(res, MAX_RESULT_BYTES);
+    const media = detectMedia(buffer);
+    if (media?.kind !== "image" || media.ext === ".svg") throw new Error("上游未返回受支持的位图");
+    return { buffer, mime: media.mime };
   } finally {
     clearTimeout(timer);
   }
@@ -120,14 +106,8 @@ async function persistEditResult(
       console.warn("[ai/layer-edit] OSS 上传失败，保留本地", (err as Error)?.message);
     }
   }
+  if (deps.db && userId) recordFileOwnership(deps.db, webPath, userId);
   writeFileSync(abs, buffer);
-  if (deps.db && userId) {
-    try {
-      recordFileOwnership(deps.db, webPath, userId);
-    } catch (err) {
-      console.warn("[ai/layer-edit] 归属登记失败", (err as Error)?.message);
-    }
-  }
   return { imageUrl: webPath, imgW, imgH };
 }
 
@@ -151,19 +131,21 @@ export function registerLayerEditRoutes(app: Express, deps: LayerEditRouteDeps):
       res.status(400).json({ error: (err as Error)?.message || "请求体非法", code: "bad_request" });
       return;
     }
-    const userId = String((req as unknown as { authUser?: { id?: string } }).authUser?.id || "");
+    const slot = admitMedia(req.authUser?.id, res);
+    if (!slot) return;
+    const { userId } = slot;
     try {
       const rawUrls = (body.imageUrls as string[]) || [];
       const resolved = await resolveLayerEditImageUrls(rawUrls, deps.projectRoot, env);
       body.imageUrls = resolved;
       const submitted = await submitLayerEditTask(env, body);
-      pruneTasks();
       const task: LayerEditTask = {
+        userId,
         id: submitted.taskId,
         createdAt: Date.now(),
         status: submitted.status || "QUEUED",
       };
-      tasks.set(task.id, task);
+      tasks.start(task.id, task, slot, deps.db);
       console.info("[ai/layer-edit] submitted", {
         taskId: task.id,
         imageCount: resolved.length,
@@ -181,7 +163,7 @@ export function registerLayerEditRoutes(app: Express, deps: LayerEditRouteDeps):
     } catch (err) {
       console.error("[ai/layer-edit] submit failed", (err as Error)?.message);
       res.status(502).json({ error: (err as Error)?.message || "改图提交失败", code: "submit_failed" });
-    }
+    } finally { slot.close(); }
   });
 
   app.get("/api/ai/layer-edit/status", gate, async (req, res) => {
@@ -190,11 +172,17 @@ export function registerLayerEditRoutes(app: Express, deps: LayerEditRouteDeps):
       res.status(400).json({ error: "缺少 taskId", code: "bad_request" });
       return;
     }
-    const task = tasks.get(taskId);
-    if (!task || Date.now() - task.createdAt > TASK_TTL_MS) {
+    let task: LayerEditTask | undefined;
+    try {
+      task = tasks.owned(deps.db, taskId, req.authUser?.id);
+    } catch (error) {
+      return res.status((error as {status?: number}).status || 500).json({ error: "任务暂时无法接管，请稍后刷新" });
+    }
+    if (!task) {
       res.status(404).json({ error: "任务不存在或已过期", code: "expired", expired: true });
       return;
     }
+    if (task.error) return res.json({taskId, status: "FAILED", error: task.error});
     if (isLayerEditSuccess(task.status) && task.imageUrl) {
       res.json({
         taskId,
@@ -203,6 +191,7 @@ export function registerLayerEditRoutes(app: Express, deps: LayerEditRouteDeps):
         imgW: task.imgW || 0,
         imgH: task.imgH || 0,
         cached: true,
+        temporary: task.persistError ? true : undefined,
       });
       return;
     }
@@ -216,6 +205,7 @@ export function registerLayerEditRoutes(app: Express, deps: LayerEditRouteDeps):
       task.status = result.status || task.status;
       if (isLayerEditFailed(task.status)) {
         task.error = result.error || "改图任务失败";
+        tasks.finish(taskId, deps.db, true);
         res.json({ taskId, status: "FAILED", error: task.error, errorCode: "layer_edit_failed" });
         return;
       }
@@ -224,6 +214,9 @@ export function registerLayerEditRoutes(app: Express, deps: LayerEditRouteDeps):
         return;
       }
       if (!result.resultUrl) {
+        task.status = "FAILED";
+        task.error = "上游返回 SUCCESS 但没有结果图";
+        tasks.finish(taskId, deps.db, true);
         res.json({
           taskId,
           status: "FAILED",
@@ -232,13 +225,14 @@ export function registerLayerEditRoutes(app: Express, deps: LayerEditRouteDeps):
         });
         return;
       }
-      const userId = String((req as unknown as { authUser?: { id?: string } }).authUser?.id || "");
+      const { userId } = task;
       try {
         const persisted = await persistEditResult(deps, taskId, result.resultUrl, userId);
         task.imageUrl = persisted.imageUrl;
         task.imgW = persisted.imgW;
         task.imgH = persisted.imgH;
         task.status = "SUCCESS";
+        tasks.finish(taskId, deps.db);
         console.info("[ai/layer-edit] success", {
           taskId,
           imageUrl: persisted.imageUrl,
@@ -259,6 +253,7 @@ export function registerLayerEditRoutes(app: Express, deps: LayerEditRouteDeps):
         task.imgH = 0;
         task.persistError = (err as Error)?.message || "转存失败";
         task.status = "SUCCESS";
+        tasks.finish(taskId, deps.db);
         console.warn("[ai/layer-edit] persist failed, fallback to upstream url", task.persistError);
         res.json({
           taskId,

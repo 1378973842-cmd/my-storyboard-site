@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import { mkdirSync, writeFileSync } from "fs";
 import path from "path";
 import multer from "multer";
+import { boundedImageStorage, uploadErrorStatus } from "./mediaSafety.js";
 import { v4 as uuidv4 } from "uuid";
 import { recordFileOwnership } from "./canvasGenerations.js";
 
@@ -41,8 +42,8 @@ type CommentRow = {
 };
 
 const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 12 * 1024 * 1024, files: IMAGES_MAX },
+  storage: boundedImageStorage,
+  limits: { fields: 32, fieldSize: 65536, fileSize: 12 * 1024 * 1024, files: IMAGES_MAX },
   fileFilter: (_req, file, cb) => {
     const mime = String(file.mimetype || "").toLowerCase();
     if (!mime.startsWith("image/")) {
@@ -226,14 +227,14 @@ export function registerStudioVoiceBoardRoutes(
 
   app.post("/api/voice-posts/upload", requireAuth, (req, res) => {
     upload.array("files", IMAGES_MAX)(req, res, (err) => {
-      if (err) return res.status(400).json({ error: err instanceof Error ? err.message : "上传失败" });
+      if (err) return res.status(uploadErrorStatus(err)).json({ error: err instanceof Error ? err.message : "上传失败" });
       try {
         const files = (req.files as Express.Multer.File[]) || [];
         const uploaded: { url: string }[] = [];
         for (const file of files) {
           if (!file?.buffer?.length) continue;
           const mime = String(file.mimetype || "").toLowerCase();
-          const ext = mime.includes("png") ? ".png" : mime.includes("webp") ? ".webp" : ".jpg";
+          const ext = mime.includes("png") ? ".png" : mime.includes("webp") ? ".webp" : mime.includes("gif") ? ".gif" : ".jpg";
           const filename = `voice_${uuidv4().replace(/-/g, "").slice(0, 12)}${ext}`;
           writeFileSync(path.join(uploadsDir, filename), file.buffer);
           const url = `/uploads/voice/${filename}`;

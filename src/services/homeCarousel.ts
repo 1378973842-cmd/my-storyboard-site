@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import { mkdirSync, writeFileSync } from "fs";
 import path from "path";
 import multer from "multer";
+import { boundedImageStorage, uploadErrorStatus } from "./mediaSafety.js";
 import { v4 as uuidv4 } from "uuid";
 import { recordFileOwnership } from "./canvasGenerations.js";
 
@@ -14,8 +15,8 @@ export type HomeCarouselRow = {
 };
 
 const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 12 * 1024 * 1024, files: 24 },
+  storage: boundedImageStorage,
+  limits: { fields: 32, fieldSize: 65536, fileSize: 12 * 1024 * 1024, files: 24 },
   fileFilter: (_req, file, cb) => {
     const mime = String(file.mimetype || "").toLowerCase();
     if (!mime.startsWith("image/")) {
@@ -90,7 +91,7 @@ export function registerHomeCarouselRoutes(
   app.post("/api/admin/home-carousel/upload", requireAdmin, (req, res) => {
     upload.array("images", 24)(req, res, (err) => {
       if (err) {
-        return res.status(400).json({ error: err instanceof Error ? err.message : "上传失败" });
+        return res.status(uploadErrorStatus(err)).json({ error: err instanceof Error ? err.message : "上传失败" });
       }
       try {
         const files = Array.isArray(req.files) ? req.files : [];

@@ -3,6 +3,7 @@
  * 灯箱对比必须用 compareUrl（底图 PNG），不能用原 JPEG——否则框外也会因解码路径不同看起来像像素偏移。
  */
 import sharp from "sharp";
+import { readMediaBytes } from "./mediaSafety.js";
 import { readUploadsBytes } from "./ossStore.js";
 
 export type BoxRepaintBox = { x: number; y: number; w: number; h: number };
@@ -38,7 +39,7 @@ async function loadSourceBuffer(projectRoot: string, sourceUrl: string): Promise
   if (/^https?:\/\//i.test(sourceUrl)) {
     const r = await fetch(sourceUrl);
     if (!r.ok) throw new Error(`下载原图失败 (${r.status})`);
-    return Buffer.from(await r.arrayBuffer());
+    return await readMediaBytes(r);
   }
   if (sourceUrl.startsWith("data:")) {
     const m = /^data:image\/[^;]+;base64,(.+)$/is.exec(sourceUrl);

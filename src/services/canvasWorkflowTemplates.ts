@@ -11,6 +11,7 @@ export type WorkflowTemplateRecord = {
   /** 可选封面图 URL；列表卡优先显示 */
   cover?: string;
   builtin: boolean;
+  owner_id?: string;
   created_at: number;
   updated_at: number;
   nodes: unknown[];
@@ -303,7 +304,7 @@ export function initCanvasWorkflowTemplatesStore(projectRoot: string) {
 
 function sanitizeTemplateId(id: string) {
   const cleaned = String(id || "").replace(/[^a-zA-Z0-9_-]/g, "");
-  if (!cleaned) throw new Error("无效的模板 ID");
+  if (!cleaned || cleaned !== id) throw new Error("无效的模板 ID");
   return cleaned;
 }
 
@@ -341,24 +342,24 @@ function toListItem(doc: WorkflowTemplateRecord) {
   };
 }
 
-export function listWorkflowTemplates() {
+export function listWorkflowTemplates(userId: string) {
   const builtin = BUILTIN_TEMPLATES.map(toListItem);
   const user: ReturnType<typeof toListItem>[] = [];
   if (!templatesDir || !existsSync(templatesDir)) return [...builtin, ...user];
   for (const name of readdirSync(templatesDir)) {
     if (!name.endsWith(".json")) continue;
     const doc = readUserTemplate(name.replace(/\.json$/, ""));
-    if (!doc || doc.builtin) continue;
+    if (!doc || doc.builtin || !userId || doc.owner_id !== userId) continue;
     user.push(toListItem(doc));
   }
   return [...builtin, ...user.sort((a, b) => b.updated_at - a.updated_at)];
 }
 
-export function getWorkflowTemplate(id: string): WorkflowTemplateRecord {
+export function getWorkflowTemplate(id: string, userId: string): WorkflowTemplateRecord {
   const builtin = BUILTIN_TEMPLATES.find((t) => t.id === id);
   if (builtin) return JSON.parse(JSON.stringify(builtin)) as WorkflowTemplateRecord;
   const user = readUserTemplate(id);
-  if (!user) throw new Error("工作流模板不存在");
+  if (!user || !userId || user.owner_id !== userId) throw new Error("工作流模板不存在");
   return user;
 }
 
@@ -369,7 +370,8 @@ export function saveUserWorkflowTemplate(payload: {
   nodes?: unknown[];
   connections?: Array<{ from: string; to: string }>;
   roleTemplate?: Record<string, "background" | "character">;
-}) {
+}, userId: string) {
+  if (!userId) throw new Error("请先登录");
   const now = Date.now();
   const id = `wf_${uuidv4().replace(/-/g, "").slice(0, 12)}`;
   const doc: WorkflowTemplateRecord = {
@@ -378,7 +380,7 @@ export function saveUserWorkflowTemplate(payload: {
     description: String(payload.description || "").slice(0, 240),
     icon: String(payload.icon || "workflow").slice(0, 32),
     category: "custom",
-    builtin: false,
+    builtin: false, owner_id: userId,
     created_at: now,
     updated_at: now,
     nodes: Array.isArray(payload.nodes) ? payload.nodes : [],
@@ -389,10 +391,10 @@ export function saveUserWorkflowTemplate(payload: {
   return doc;
 }
 
-export function deleteUserWorkflowTemplate(id: string) {
+export function deleteUserWorkflowTemplate(id: string, userId: string) {
   if (BUILTIN_TEMPLATES.some((t) => t.id === id)) throw new Error("内置模板不可删除");
   const fp = templatePath(id);
-  if (!existsSync(fp)) throw new Error("工作流模板不存在");
+  getWorkflowTemplate(id, userId);
   unlinkSync(fp);
   return { ok: true as const };
 }

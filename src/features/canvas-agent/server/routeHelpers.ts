@@ -1,4 +1,7 @@
 import type { Response } from 'express';
+import { createHash } from 'node:crypto';
+import type { MediaAccess } from '../../../services/ffmpegMediaTools.js';
+import { authorizedMediaSource, downloadVisionMedia } from './mediaInspector.js';
 import { advanceExecutionTrace, finalTraceContent, type ExecutionTrace } from '../core/conversationUiState.js';
 import type Database from 'better-sqlite3';
 import { VISION_IMAGE_CAP } from '../core/contextSerializer.js';
@@ -417,7 +420,7 @@ export function streamText(
   chunks.forEach((chunk) => sendEvent(res, { type: 'delta', text: chunk }));
 }
 
-export async function compressedVisionUrls(root: string, listed: unknown, maxEdge = 1024): Promise<string[]> {
+export async function compressedVisionUrls(root: string, listed: unknown, maxEdge = 1024, access?: MediaAccess): Promise<string[]> {
   if (!root || !Array.isArray(listed)) return [];
   const out: string[] = [];
   const cache = visionCompressedCache;
@@ -425,11 +428,16 @@ export async function compressedVisionUrls(root: string, listed: unknown, maxEdg
     if (out.length >= VISION_IMAGE_CAP) break;
     const url = String(item || '').trim();
     if (!url || url.startsWith('blob:')) continue;
-    const cacheKey = `${url}#${maxEdge}`;
-    const cached = cache.get(cacheKey);
-    if (cached) { out.push(cached); continue; }
+    access?.signal?.throwIfAborted();
     try {
-      const raw = await readImageBufferForGemini(root, url);
+      const source = authorizedMediaSource(url, access);
+      const cacheKey = JSON.stringify([root, access?.userId, maxEdge, createHash('sha256').update(source).digest('hex')]);
+      const cached = cache.get(cacheKey);
+      if (cached) { out.push(cached); continue; }
+      const raw = /^https?:\/\//i.test(source)
+        ? await downloadVisionMedia(source, access?.signal)
+        : await readImageBufferForGemini(root, source);
+      access?.signal?.throwIfAborted();
       const jpeg = await compressImageForGeminiVision(raw, maxEdge);
       const dataUrl = `data:image/jpeg;base64,${jpeg.toString('base64')}`;
       cache.set(cacheKey, dataUrl);
@@ -440,6 +448,7 @@ export async function compressedVisionUrls(root: string, listed: unknown, maxEdg
         jpegKB: Math.round(jpeg.length / 1024),
       });
     } catch (err) {
+      access?.signal?.throwIfAborted();
       console.warn(
         '[canvas-agent] vision image skipped',
         err instanceof Error ? err.message : String(err),

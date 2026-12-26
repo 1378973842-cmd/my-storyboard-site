@@ -4,6 +4,7 @@
 import path from "path";
 import { mkdirSync } from "fs";
 import sharp from "sharp";
+import { readMediaBytes } from "./mediaSafety.js";
 import { readUploadsBytes } from "./ossStore.js";
 import {
   NOVEL_VIEW_DEPTH_INFER_MAX,
@@ -59,7 +60,7 @@ async function loadSourceBuffer(projectRoot: string, sourceUrl: string): Promise
   if (/^https?:\/\//i.test(sourceUrl)) {
     const r = await fetch(sourceUrl);
     if (!r.ok) throw new Error(`下载原图失败 (${r.status})`);
-    return Buffer.from(await r.arrayBuffer());
+    return await readMediaBytes(r);
   }
   throw new Error("不支持的原图地址");
 }

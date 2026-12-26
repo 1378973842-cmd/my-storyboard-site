@@ -207,7 +207,11 @@ export async function readModelSseLines(body: ReadableStream<Uint8Array>, option
 
 export async function readResponsesSseBody(
   response: Response,
-  callbacks: LlmStreamCallbacks & { signal?: AbortSignal; onToolCallDelta?: (delta: ResponsesToolCallDelta) => void } = {},
+  callbacks: LlmStreamCallbacks & {
+    signal?: AbortSignal;
+    onToolCallDelta?: (delta: ResponsesToolCallDelta) => void;
+    onToolOutput?: () => void;
+  } = {},
 ): Promise<{
   raw: string;
   data: Record<string, unknown>;
@@ -248,6 +252,8 @@ export async function readResponsesSseBody(
     }
     let entry = toolCalls.get(idx);
     if (!entry) {
+      // 有的网关只发 output_item.done。收到第一段工具输出即禁止重放，即使没有 UI 订阅。
+      callbacks.onToolOutput?.();
       entry = { index: idx, arguments: '' };
       toolCalls.set(idx, entry);
     }

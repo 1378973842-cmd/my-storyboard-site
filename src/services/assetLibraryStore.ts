@@ -1,3 +1,4 @@
+import { assertMediaRead, ownDerivedMedia } from './resourceAccess.js';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "fs";
 import path from "path";
 import { v4 as uuidv4 } from "uuid";
@@ -123,7 +124,7 @@ function writeLibrary(ownerId: string, lib: AssetLibraryDoc) {
 
 function sanitizeName(raw: unknown, fallback: string): string {
   return String(raw || "")
-    .replace(/[\\/:*?"<>|]+/g, "_")
+    .replace(/[\\/:*?"<>|%#\x00-\x1f]+|\.{2,}/g, "_")
     .trim()
     .slice(0, 120) || fallback;
 }
@@ -152,14 +153,17 @@ function resolveSourcePath(url: string): string | null {
   const text = String(url || "").trim();
   if (!text.startsWith("/uploads/")) return null;
   const rel = text.replace(/^\/+uploads\/+/, "").replace(/\\/g, "/");
+  if (rel.split('/').some(part => !part || part === '.' || part.includes('..'))) return null;
+  assertMediaRead(text);
   const abs = path.join(projectRoot, "public", "uploads", rel);
   if (!existsSync(abs)) return null;
   return abs;
 }
 
-const ASSET_IMAGE_EXTS = [".png", ".jpg", ".jpeg", ".webp", ".gif"] as const;
+const ASSET_IMAGE_EXTS = [".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif"] as const;
 const ASSET_VIDEO_EXTS = [".mp4", ".webm", ".mov", ".m4v"] as const;
-const ASSET_MEDIA_EXTS = [...ASSET_IMAGE_EXTS, ...ASSET_VIDEO_EXTS] as const;
+const ASSET_MEDIA_EXTS = [...ASSET_IMAGE_EXTS, ...ASSET_VIDEO_EXTS, ".bmp", ".avif", ".mkv", ".avi",
+  ".wav", ".ogg", ".flac", ".m4a", ".aac", ".mp3"] as const;
 
 function guessExtFromPath(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
@@ -171,6 +175,7 @@ function guessExtFromMime(mime: string, filename = ""): string {
   const fromName = path.extname(filename || "").toLowerCase();
   if ((ASSET_MEDIA_EXTS as readonly string[]).includes(fromName)) return fromName;
   const m = String(mime || "").toLowerCase();
+  if (m.includes("svg")) return ".svg";
   if (m.includes("jpeg")) return ".jpg";
   if (m.includes("webp")) return ".webp";
   if (m.includes("gif")) return ".gif";
@@ -312,6 +317,7 @@ export async function addAssetItem(
     url: `/uploads/asset-library/${ownerId.replace(/[^a-zA-Z0-9_-]/g, "")}/${destName}`,
     created_at: nowMs(),
   };
+  ownDerivedMedia(item.url);
   cat.items.unshift(item);
   writeLibrary(ownerId, lib);
   return { library: lib, item };
@@ -350,6 +356,7 @@ export async function addAssetItemFromBuffer(
     url: `/uploads/asset-library/${ownerId.replace(/[^a-zA-Z0-9_-]/g, "")}/${destName}`,
     created_at: nowMs(),
   };
+  ownDerivedMedia(item.url);
   cat.items.unshift(item);
   writeLibrary(ownerId, lib);
   return { library: lib, item };

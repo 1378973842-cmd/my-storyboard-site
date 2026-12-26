@@ -64,7 +64,9 @@ import {
   RUNNINGHUB_NB3_T2I_PATH,
   RUNNINGHUB_NB3_UPSAMPLE_PATH,
 } from '../../services/runningHubStoryboardImage';
-import { guessExtFromMime } from '../../services/canvasGenerations';
+import { canAccessUploadPath, guessExtFromMime, initCanvasGenerationsSchema, recordFileOwnership } from '../../services/canvasGenerations';
+import { mediaUpload, readMediaBytes, validateMediaFile } from '../../services/mediaSafety';
+import { resourceGuard, assertMediaRead } from '../../services/resourceAccess';
 import {
   buildNb3CutoutPrompt,
   selectAutoNb3Resolution,
@@ -84,7 +86,7 @@ import { buildCompositeFilterGraph, postProductionTools, resolveAudioGain } from
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace, turnLatency, updateVisibleTimings } from './server/agentTraceStore';
 import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, groupedCreationOps, productionDisplaySteps, projectWorkspaceBody, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, reasoningTokenCount, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
-import { decodeUploadWebPath, uploadsAbsPath } from '../../services/protectedUploads';
+import { decodeUploadWebPath, registerProtectedUploadRoutes, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
 import { CONTEXT_NOTICE, ModelConnectTimeoutError, parseToolCalls } from './server/llmClient';
 import {
@@ -943,44 +945,54 @@ assert.equal(compactedReplay.some((message) => message.tool_call_id === 'recent-
 assert.equal(isTurnToolMessagesPaired(compactedReplay.filter((message) => (
   message.role === 'tool' || (message.role === 'assistant' && Array.isArray(message.tool_calls))
 ))), true);
-const emptySkillRoot = mkdtempSync(path.join(tmpdir(), 'skill-assistant-empty-'));
-const emptySkill = skillAssistant({ turn_input: '把当前画布总结成技能', summarize_from_canvas: true }, {
-  projectRoot: emptySkillRoot,
-  canvasNodes: [],
-});
-assert.equal(emptySkill.status, 'needs_user_input');
-assert.ok(!('path' in emptySkill));
-rmSync(emptySkillRoot, { recursive: true, force: true });
-const skillRoot = mkdtempSync(path.join(tmpdir(), 'skill-assistant-active-'));
-mkdirSync(path.join(skillRoot, 'prompts', 'custom-skills'), { recursive: true });
-const completedSkill = skillAssistant({ turn_input: '归纳战斗特效技能', summarize_from_canvas: true }, {
-  projectRoot: skillRoot,
-  taskSummary: '当前阶段：storyboard',
-  canvasNodes: [
-    { id: 'gen_active', type: 'generator', title: '主角锚点', model: 'nano-banana-pro', ratio: '16:9', prompt: '冷色，低机位，雨夜' },
-    { id: 'gen_deprecated', type: 'generator', title: '废弃锚点', deprecated: true, prompt: '不应出现' },
-  ],
-});
-assert.equal(completedSkill.status, 'completed');
-if (completedSkill.status === 'completed') {
-  assert.match(completedSkill.draft, /适用边界/);
-  assert.match(completedSkill.draft, /创作规则/);
-  assert.match(completedSkill.draft, /主角锚点/);
-  assert.doesNotMatch(completedSkill.draft, /废弃锚点/);
-  assert.match(readFileSync(path.join(skillRoot, completedSkill.path), 'utf8'), /阶段作用域/);
+function checkPrivateSkills() {
+  const emptySkillRoot = mkdtempSync(path.join(tmpdir(), 'skill-assistant-empty-'));
+  const emptySkill = skillAssistant({ turn_input: '把当前画布总结成技能', summarize_from_canvas: true }, {
+    projectRoot: emptySkillRoot,
+    canvasNodes: [],
+  });
+  assert.equal(emptySkill.status, 'needs_user_input');
+  assert.ok(!('path' in emptySkill));
+  rmSync(emptySkillRoot, { recursive: true, force: true });
+  const skillRoot = mkdtempSync(path.join(tmpdir(), 'skill-assistant-active-'));
+  mkdirSync(path.join(skillRoot, 'prompts', 'custom-skills'), { recursive: true });
+  const completedSkill = skillAssistant({ turn_input: '归纳战斗特效技能', summarize_from_canvas: true }, {
+    projectRoot: skillRoot, userId: 'skill-a',
+    taskSummary: '当前阶段：storyboard',
+    canvasNodes: [
+      { id: 'gen_active', type: 'generator', title: '主角锚点', model: 'nano-banana-pro', ratio: '16:9', prompt: '冷色，低机位，雨夜' },
+      { id: 'gen_deprecated', type: 'generator', title: '废弃锚点', deprecated: true, prompt: '不应出现' },
+    ],
+  });
+  assert.equal(completedSkill.status, 'completed');
+  if (completedSkill.status === 'completed') {
+    assert.match(completedSkill.draft, /适用边界/);
+    assert.match(completedSkill.draft, /创作规则/);
+    assert.match(completedSkill.draft, /主角锚点/);
+    assert.doesNotMatch(completedSkill.draft, /废弃锚点/);
+    assert.match(readFileSync(path.join(skillRoot, completedSkill.path), 'utf8'), /阶段作用域/);
+  }
+  assert.throws(() => safeSkillSlug('../evil'), /路径穿越/);
+  const discovered = skillAssistant({ turn_input: 'test-custom-skill-discovery', summarize_from_canvas: true }, {
+    projectRoot: skillRoot, userId: 'skill-a',
+    canvasNodes: [{ id: 'gen_discovery', type: 'generator', title: '发现测试锚点', model: 'nano-banana-pro', ratio: '16:9', prompt: '测试' }],
+  });
+  assert.equal(discovered.status, 'completed');
+  if (discovered.status === 'completed') {
+    assert.ok(loadCustomAgentPlaybooks(skillRoot, 'skill-a').some((item) => item.id === discovered.skillId));
+    assert.match(readCustomSkillText(skillRoot, discovered.skillId, 'skill-a'), /适用边界/);
+    assert.deepEqual(loadCustomAgentPlaybooks(skillRoot, 'skill-b'), []);
+    assert.equal(readCustomSkillText(skillRoot, discovered.skillId, 'skill-b'), '');
+    const other = skillAssistant({turn_input:'test-custom-skill-discovery'}, {
+      projectRoot:skillRoot, userId:'skill-b', canvasNodes:[{id:'other', title:'独立私有技能'}],
+    });
+    assert.equal(other.status, 'completed');
+    assert.match(readCustomSkillText(skillRoot, discovered.skillId, 'skill-b'), /独立私有技能/);
+    assert.doesNotMatch(readCustomSkillText(skillRoot, discovered.skillId, 'skill-a'), /独立私有技能/);
+  }
+  rmSync(skillRoot, { recursive: true, force: true });
 }
-assert.throws(() => safeSkillSlug('../evil'), /路径穿越/);
-const discovered = skillAssistant({ turn_input: 'test-custom-skill-discovery', summarize_from_canvas: true }, {
-  projectRoot: process.cwd(),
-  canvasNodes: [{ id: 'gen_discovery', type: 'generator', title: '发现测试锚点', model: 'nano-banana-pro', ratio: '16:9', prompt: '测试' }],
-});
-assert.equal(discovered.status, 'completed');
-if (discovered.status === 'completed') {
-  assert.ok(loadCustomAgentPlaybooks(process.cwd()).some((item) => item.id === discovered.skillId));
-  assert.match(readCustomSkillText(process.cwd(), discovered.skillId), /适用边界/);
-  rmSync(path.join(process.cwd(), discovered.path), { force: true });
-}
-rmSync(skillRoot, { recursive: true, force: true });
+checkPrivateSkills();
 const layoutNodes = [
   { id: 'anchor-old', type: 'generator', x: 120, y: 220, ratio: '16:9' },
   { id: 'scene-old', type: 'generator', x: 120, y: 796, ratio: '16:9' },
@@ -11645,6 +11657,14 @@ try {
     next();
   };
   guardApp.use(guardGate);
+  guardDb.exec("CREATE TABLE users (id TEXT PRIMARY KEY); INSERT INTO users VALUES ('user-guard-1'), ('user-guard-2');");
+  initCanvasGenerationsSchema(guardDb);
+  registerProtectedUploadRoutes(guardApp, guardDb, guardRoot, guardGate);
+  guardApp.post('/probe-limit', mediaUpload('files', false, 100, 10), (_req, res) => { res.sendStatus(204); });
+  guardApp.post('/probe-media', resourceGuard(guardDb), (req, res) => {
+    try { assertMediaRead(req.body.source); res.sendStatus(204); }
+    catch { res.sendStatus(403); }
+  });
   guardApp.post('/api/ai/upload', ...canvasMediaUpload, (_req, res) => { res.sendStatus(204); });
   registerCanvasAgentRoutes(guardApp, guardGate, guardDb);
   const guardServer = createServer(guardApp);
@@ -11690,13 +11710,90 @@ try {
 
     for (const [name, mime, expected] of [
       ['script.md', 'image/png', 400], ['script.TXT', 'application/octet-stream', 400],
-      ['script.png', 'text/plain', 400], ['frame.png', 'image/png', 204],
+      ['script.png', 'text/plain', 400], ['fake.png', 'image/png', 400], ['frame.png', 'image/png', 204],
+      ['fake.mp4', 'video/mp4', 400], ['active.svg', 'image/svg+xml', 400],
     ] as const) {
       const form = new FormData();
-      form.append('files', new Blob(['test'], { type: mime }), name);
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+      form.append('files', new Blob([name === 'frame.png' || name === 'fake.mp4' ? png : 'test'], { type: mime }), name);
       const response = await fetch(baseUrl + '/api/ai/upload', { method: 'POST', body: form });
       assert.equal(response.status, expected, name);
     }
+
+    async function checkResourceIsolation() {
+      const owner = 'user-guard-1', other = 'user-guard-2';
+      const privateBoard = createCanvas({ title:'私有画布' }, { userId:other });
+      const thread = createCanvasAgentConversation(guardDb, other, privateBoard.id, '私有会话');
+      const post = (url: string, body: unknown) => fetch(baseUrl + url, {
+        method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(body),
+      });
+      const count = () => guardDb.prepare('SELECT COUNT(*) AS total FROM canvas_agent_conversations').get();
+      const before = count();
+      assert.equal((await post('/api/canvas-agent/conversations', { canvasId:privateBoard.id })).status, 403);
+      assert.equal((await post('/api/canvas-agent/chat', { canvasId:privateBoard.id, message:'测试' })).status, 403);
+      assert.equal((await post('/api/canvas-agent/chat', { canvasId:board.id, conversationId:thread.id, message:'测试' })).status, 403);
+      for (const endpoint of ['artifacts', 'messages']) {
+        const resp = await fetch(baseUrl + '/api/canvas-agent/conversations/' + thread.id + '/' + endpoint);
+        assert.ok([403, 404].includes(resp.status));
+      }
+      assert.deepEqual(count(), before);
+      const script = new FormData();
+      script.append('canvasId', privateBoard.id);
+      script.append('file', new Blob(['test']), 'script.md');
+      const denied = await fetch(baseUrl + '/api/canvas-agent/upload-script', {method:'POST', body:script});
+      assert.equal(denied.status, 403);
+      assert.deepEqual(getCanvas(privateBoard.id, true, { userId:other }).nodes, []);
+      const legacyThumb = '/uploads/gallery/old_canvas-1_thumb.webp';
+      recordFileOwnership(guardDb, '/uploads/canvas/oldXcanvas-1.png', other);
+      assert.equal(canAccessUploadPath(guardDb, legacyThumb, other), false);
+      recordFileOwnership(guardDb, '/uploads/canvas/old_canvas-1.png', owner);
+      assert.equal(canAccessUploadPath(guardDb, legacyThumb, owner), true);
+      assert.equal(canAccessUploadPath(guardDb, legacyThumb, other), false);
+      const otherFile = '/uploads/canvas/other.png';
+      recordFileOwnership(guardDb, otherFile, other);
+      recordFileOwnership(guardDb, otherFile, owner);
+      assert.ok(canAccessUploadPath(guardDb, otherFile, other));
+      assert.equal((await fetch(baseUrl + otherFile)).status, 403);
+      assert.equal((await fetch(baseUrl + '/api/uploads/signed?path=' + encodeURIComponent(otherFile))).status, 403);
+      assert.equal((await fetch(baseUrl + '/public' + otherFile)).status, 404);
+      assert.equal((await fetch(baseUrl + '/data/agent-workspace/' + board.id + '/draft.md')).status, 404);
+      const graphic = '/uploads/canvas/vector.svg';
+      const uploadDir = path.join(guardRoot, 'public', 'uploads', 'canvas');
+      mkdirSync(uploadDir, {recursive:true});
+      writeFileSync(path.join(uploadDir, 'vector.svg'), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+      recordFileOwnership(guardDb, graphic, owner);
+      const ownGraphic = await fetch(baseUrl + graphic);
+      assert.equal(ownGraphic.status, 200);
+      assert.match(ownGraphic.headers.get('content-security-policy') || '', /sandbox/);
+      assert.equal(ownGraphic.headers.get('x-content-type-options'), 'nosniff');
+      assert.ok((await ownGraphic.text()).startsWith('<svg'));
+      for (const source of [otherFile, '/uploads/no-owner.jpg', '/uploads/../secret.png']) {
+        assert.equal((await post('/probe-media', { source })).status, 403);
+      }
+      const source = '/uploads/canvas/mine.png';
+      recordFileOwnership(guardDb, source, owner);
+      const links = await post('/api/uploads/signed-batch', { paths:[source, graphic, otherFile] });
+      assert.deepEqual((await links.json()).urls, { [source]:source, [graphic]:graphic });
+      assert.equal((await post('/probe-media', { source })).status, 204);
+      assert.equal((await post('/probe-media', { source, refs:[{ url:'https://example.invalid/uploads/canvas/other.png?size=1' }] })).status, 403);
+      const batch = new FormData();
+      for (let i = 0; i < 2; i++) batch.append('files', new Blob(['GIF89a1234'], {type:'image/gif'}), i + '.gif');
+      assert.equal((await fetch(baseUrl + '/probe-limit', {method:'POST', body:batch})).status, 413);
+      const many = new FormData();
+      for (let i = 0; i < 25; i++) many.append('files', new Blob(['x']), i + '.png');
+      assert.equal((await fetch(baseUrl + '/api/ai/upload', { method:'POST', body:many })).status, 413);
+      for (const length of ['1', '123']) {
+        let cancelled = false;
+        const response = new Response(new ReadableStream({
+          pull(c) { c.enqueue(new Uint8Array(3)); }, cancel() { cancelled = true; },
+        }), { headers:{ 'content-length':length } });
+        await assert.rejects(readMediaBytes(response, 4), { status:413 });
+        assert.ok(cancelled);
+      }
+      assert.equal((await readMediaBytes(new Response('1234'), 4)).length, 4);
+      console.log('[U7.4c] canvas, conversation, document, private media, SVG sandbox and upload/download limits: ok');
+    }
+    await checkResourceIsolation();
 
     async function checkProgressHistory() {
       const owner = 'user-guard-1';
@@ -11816,7 +11913,7 @@ try {
           assert.equal(response.status, 200);
           const events = (await response.text()).split('\n').filter(line => line.startsWith('data: '))
             .map(line => JSON.parse(line.slice(6)));
-          assert.ok(!events.some(event => event.type === 'error'));
+          assert.deepEqual(events.filter(event => event.type === 'error'), []);
           return (name: string) => events.find(event => event.type === name)?.taskProgress;
         } finally { globalThis.Response = original; }
       }
@@ -14243,8 +14340,14 @@ function runBatchK3Regression() {
   assert.match(puSrc, /mime\.includes\("svg"\)/);
 
   const icRoutesSrc = readFileSync(new URL('../../services/infiniteCanvasRoutes.ts', import.meta.url), 'utf8');
-  assert.match(icRoutesSrc, /"\.svg"/);
-  assert.match(icRoutesSrc, /mime\.includes\("svg"\)/);
+  assert.match(icRoutesSrc, /mediaUpload\("files"\)/);
+  assert.match(icRoutesSrc, /validateMediaFile\(file.buffer/);
+  assert.match(puSrc, /Content-Security-Policy", "sandbox/);
+  assert.match(puSrc, /\\\.svg\$\/i\.test\(webPath\) \|\| !isPublishedUpload/);
+  const svg = (body: string) => validateMediaFile(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg">' + body + '</svg>'), 'a.svg', 'image/svg+xml');
+  assert.equal(svg('<text>Hello</text>')?.ext, '.svg');
+  assert.equal(svg('<script>evil()</script>'), null);
+  assert.equal(svg('<path onload="run()"/>'), null);
 
   const dirtySvg = [
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 400" onload="alert(1)">',

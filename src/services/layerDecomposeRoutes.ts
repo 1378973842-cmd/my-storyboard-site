@@ -6,7 +6,7 @@
  *                                         - QUEUED / RUNNING 原样透传
  *                                         - 首次 SUCCESS：打印原始 query JSON、并发转存、返回图层数据（之后走缓存）
  * POST /api/ai/layer-image-tickets        为跨域图签发同源代理签名（<img> 无法带自定义 Header）
- * GET  /api/ai/layer-image-proxy          同源图片代理：登录 Cookie 或签名二选一，保留内网地址防护
+ * GET  /api/ai/layer-image-proxy          同源图片代理：校验登录用户及可选的用户签名，保留内网地址防护
  */
 import type { Express, Request, RequestHandler, Response } from "express";
 import type Database from "better-sqlite3";
@@ -28,6 +28,8 @@ import {
 } from "./runningHubLayerDecompose.js";
 import { isOssEnabled, mapUploadsPathToKey, uploadBufferToOss } from "./ossStore.js";
 import { recordFileOwnership } from "./canvasGenerations.js";
+import { admitMedia, MediaTaskRegistry } from "./mediaTaskRegistry.js";
+import { detectMedia, readMediaBytes } from "./mediaSafety.js";
 import {
   getStoryboardImageEnv,
   isPublicRunningHubImageUrl,
@@ -89,17 +91,14 @@ type LayerTask = {
   inflight?: Promise<LayerDecomposeFinal>;
 };
 
-/** 任务只在内存里保留 30 分钟：够前端轮询 + 拿结果，重启后由前端提示重试 */
-const TASK_TTL_MS = Math.max(
-  60_000,
-  Number(process.env.LAYER_DECOMPOSE_TASK_TTL_MS || 30 * 60 * 1000)
-);
 /** 代理签名有效期（<img> URL 里带） */
 const PROXY_TICKET_TTL_MS = Math.max(
   60_000,
   Number(process.env.LAYER_PROXY_TICKET_TTL_MS || 10 * 60 * 1000)
 );
-const tasks = new Map<string, LayerTask>();
+const tasks = new MediaTaskRegistry<LayerTask>("layer-decompose", task => ({
+  ...task, options: { textRecognition: task.options?.textRecognition }, upstreamImageUrl: "", inflight: undefined,
+}));
 
 const LAYER_UPLOAD_SUBDIR = "layers";
 const MAX_LAYER_IMAGE_BYTES = Number(process.env.LAYER_DECOMPOSE_MAX_BYTES || 60 * 1024 * 1024);
@@ -130,21 +129,6 @@ function responseError(res: Response, error: unknown, fallback = "图层拆分�
   });
 }
 
-function pruneTasks(): void {
-  const cutoff = Date.now() - TASK_TTL_MS;
-  for (const [taskId, task] of tasks) {
-    if (task.updatedAt < cutoff) tasks.delete(taskId);
-  }
-}
-
-function taskForUser(taskId: string, req: Request): LayerTask | null {
-  const task = tasks.get(taskId);
-  if (!task) return null;
-  const user = req.authUser;
-  if (user && task.userId && task.userId !== user.id && user.role !== "admin") return null;
-  return task;
-}
-
 function layerFileName(taskId: string, index: number): string {
   const task = String(taskId || "").replace(/[^a-zA-Z0-9]/g, "").slice(-10) || "task";
   const rand = uuidv4().replace(/-/g, "").slice(0, 6);
@@ -157,13 +141,10 @@ async function downloadLayerImage(url: string): Promise<{ buffer: Buffer; mime: 
   try {
     const res = await fetch(url, { signal: ctrl.signal });
     if (!res.ok) throw new Error(`下载失败 (${res.status})`);
-    const arr = await res.arrayBuffer();
-    if (!arr.byteLength) throw new Error("下载内容为空");
-    if (arr.byteLength > MAX_LAYER_IMAGE_BYTES) {
-      throw new Error(`单图层超过 ${Math.round(MAX_LAYER_IMAGE_BYTES / (1024 * 1024))}MB`);
-    }
-    const mime = (res.headers.get("content-type") || "image/png").split(";")[0].trim();
-    return { buffer: Buffer.from(arr), mime: mime.startsWith("image/") ? mime : "image/png" };
+    const buffer = await readMediaBytes(res, MAX_LAYER_IMAGE_BYTES);
+    const media = detectMedia(buffer);
+    if (media?.kind !== "image" || media.ext === ".svg") throw new Error("上游未返回受支持的位图");
+    return { buffer, mime: media.mime };
   } finally {
     clearTimeout(timer);
   }
@@ -205,14 +186,8 @@ async function persistLayerBuffer(
       console.warn("[ai/layer-decompose] OSS 上传失败，保留本地", (e as Error)?.message);
     }
   }
+  if (db && userId) recordFileOwnership(db, webPath, userId);
   writeFileSync(abs, buffer);
-  if (db && userId) {
-    try {
-      recordFileOwnership(db, webPath, userId);
-    } catch (e) {
-      console.warn("[ai/layer-decompose] 归属登记失败", (e as Error)?.message);
-    }
-  }
   return { url: webPath, width, height };
 }
 
@@ -449,7 +424,8 @@ async function runNb3LayerDecomposeJob(
 async function handleSubmit(
   req: Request,
   res: Response,
-  deps: LayerDecomposeRouteDeps
+  deps: LayerDecomposeRouteDeps,
+  slot: NonNullable<ReturnType<typeof admitMedia>>
 ): Promise<void> {
   const payload = (req.body || {}) as Record<string, unknown>;
   const imageUrl = String(payload.imageUrl ?? "").trim();
@@ -469,7 +445,6 @@ async function handleSubmit(
       res.status(500).json({ error: "未配置 STORYBOARD_IMAGE_API_KEY / RUNNINGHUB_API_KEY" });
       return;
     }
-    pruneTasks();
     let origW = 0;
     let origH = 0;
     try {
@@ -494,14 +469,14 @@ async function handleSubmit(
       userId: req.authUser?.id || "",
       createdAt: now,
       updatedAt: now,
-      upstreamImageUrl: imageUrl,
+      upstreamImageUrl: "",
       inputUploaded: false,
-      options: { ...payload, engine: "nano-banana-3", preserveOriginalSize },
+      options: { engine: "nano-banana-3", preserveOriginalSize },
       lastStatus: "RUNNING",
       rawLogged: false,
       engine: "nano-banana-3",
     };
-    tasks.set(taskId, task);
+    tasks.start(taskId, task, slot);
     console.log("[ai/layer-decompose:nb3] submit", {
       taskId,
       resolution: nb3Resolution,
@@ -519,7 +494,7 @@ async function handleSubmit(
       preserveOriginalSize,
       nb3ThinkingLevel,
       deps
-    );
+    ).finally(() => tasks.finish(taskId, deps.db, task.lastStatus === "FAILED"));
     res.json({
       taskId,
       status: "RUNNING",
@@ -534,7 +509,6 @@ async function handleSubmit(
     res.status(500).json({ error: "未配置 RUNNINGHUB_API_KEY（企业级共享 Key）" });
     return;
   }
-  pruneTasks();
   console.log("[ai/layer-decompose] submit", {
     source: imageUrl.slice(0, 160),
     promptChars: String(payload.prompt ?? "").trim().length,
@@ -553,17 +527,17 @@ async function handleSubmit(
   const body = buildLayerDecomposeBody(payload as unknown as LayerDecomposeInput, resolved.imageUrl);
   const submitted = await submitLayerDecomposeTask(env, body);
   const now = Date.now();
-  tasks.set(submitted.taskId, {
+  tasks.start(submitted.taskId, {
     taskId: submitted.taskId,
     userId: req.authUser?.id || "",
     createdAt: now,
     updatedAt: now,
-    upstreamImageUrl: resolved.imageUrl,
+    upstreamImageUrl: "",
     inputUploaded: resolved.uploaded,
-    options: payload,
+    options: { textRecognition: payload.textRecognition },
     lastStatus: submitted.status || "QUEUED",
     rawLogged: false,
-  });
+  }, slot, deps.db);
   console.log("[ai/layer-decompose] taskId=", submitted.taskId, "status=", submitted.status);
   res.json({
     taskId: submitted.taskId,
@@ -584,8 +558,7 @@ async function handleStatus(
     res.status(400).json({ error: "缺少 taskId" });
     return;
   }
-  pruneTasks();
-  const task = taskForUser(taskId, req);
+  const task = tasks.owned(deps.db, taskId, req.authUser?.id);
   if (!task) {
     res.status(404).json({
       error: "任务不存在或已过期（服务可能已重启），请重新拆分",
@@ -593,21 +566,15 @@ async function handleStatus(
     });
     return;
   }
+  if (task.final) {
+    res.json({ ...task.final, upstreamStatus: "SUCCESS", cached: true });
+    return;
+  }
+  if (task.lastStatus === "FAILED") {
+    res.json({taskId, status: "FAILED", error: task.nb3Error, errorMessage: task.nb3Error});
+    return;
+  }
   if (task.engine === "nano-banana-3") {
-    if (task.final) {
-      res.json({ ...task.final, upstreamStatus: "SUCCESS", cached: true });
-      return;
-    }
-    if (task.lastStatus === "FAILED") {
-      tasks.delete(taskId);
-      res.json({
-        taskId,
-        status: "FAILED",
-        error: task.nb3Error || "Nano Banana 3 图层拆分失败",
-        errorMessage: task.nb3Error || "Nano Banana 3 图层拆分失败",
-      });
-      return;
-    }
     res.json({
       taskId,
       status: "RUNNING",
@@ -621,11 +588,6 @@ async function handleStatus(
     res.status(500).json({ error: "未配置 RUNNINGHUB_API_KEY" });
     return;
   }
-  // 已转过存：直接回缓存，不再打扰上游（上游 24h 链接过期也不影响）
-  if (task.final) {
-    res.json({ ...task.final, upstreamStatus: "SUCCESS", cached: true });
-    return;
-  }
   const result = await queryLayerDecomposeTask(env, taskId);
   task.lastStatus = (result.status || task.lastStatus).toUpperCase();
   task.updatedAt = Date.now();
@@ -634,7 +596,9 @@ async function handleStatus(
     task.lastStatus.startsWith(prefix)
   );
   if (failed) {
-    tasks.delete(taskId);
+    task.lastStatus = "FAILED";
+    task.nb3Error = result.errorMessage || "上游任务失败";
+    tasks.finish(taskId, deps.db, true);
     res.json({
       taskId,
       status: "FAILED",
@@ -651,6 +615,7 @@ async function handleStatus(
   );
   if (succeeded) {
     const final = await ensureFinal(task, result, deps);
+    tasks.finish(taskId, deps.db);
     res.json({ ...final, upstreamStatus: result.status });
     return;
   }
@@ -664,7 +629,7 @@ async function handleStatus(
 }
 
 /* ------------------------------------------------------------------ */
-/* 同源图片代理：<img> 无法带 Authorization Header，改用 Cookie 或签名  */
+/* 同源图片代理：签名仅在当前用户的 Cookie 登录态下有效  */
 /* ------------------------------------------------------------------ */
 
 function proxySecret(): string {
@@ -675,16 +640,16 @@ function proxySecret(): string {
   );
 }
 
-function signProxyUrl(url: string, exp: number): string {
-  return createHmac("sha256", proxySecret()).update(`${url}\n${exp}`).digest("hex");
+function signProxyUrl(userId: string, url: string, exp: number): string {
+  return createHmac("sha256", proxySecret()).update(`${userId}\n${url}\n${exp}`).digest("hex");
 }
 
-function verifyProxySig(url: string, expRaw: unknown, sigRaw: unknown): boolean {
+function verifyProxySig(userId: string, url: string, expRaw: unknown, sigRaw: unknown): boolean {
   const exp = Number(expRaw);
   const sig = String(sigRaw ?? "").trim();
   if (!Number.isFinite(exp) || !sig) return false;
   if (exp < Date.now()) return false;
-  const expected = signProxyUrl(url, exp);
+  const expected = signProxyUrl(userId, url, exp);
   if (sig.length !== expected.length) return false;
   try {
     return timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
@@ -697,10 +662,11 @@ function handleTicket(req: Request, res: Response): void {
   const urls = Array.isArray(req.body?.urls) ? req.body.urls : [];
   const exp = Date.now() + PROXY_TICKET_TTL_MS;
   const tickets: Record<string, string> = {};
+  if (!req.authUser?.id) { res.sendStatus(401); return; }
   for (const raw of urls.slice(0, 80)) {
     const url = String(raw ?? "").trim();
     if (!url || !isPublicRunningHubImageUrl(url)) continue;
-    tickets[url] = signProxyUrl(url, exp);
+    tickets[url] = signProxyUrl(req.authUser.id, url, exp);
   }
   res.json({ exp, tickets });
 }
@@ -715,31 +681,24 @@ async function handleImageProxy(req: Request, res: Response): Promise<void> {
     res.status(403).json({ error: "仅允许公网 http(s) 图片地址" });
     return;
   }
-  // 登录 Cookie（同源 <img> 自动携带）或同源签名，二者其一即可；绝不放行内网地址
-  const sigOk = verifyProxySig(raw, req.query.exp, req.query.sig);
-  if (!req.authUser && !sigOk) {
-    res.status(401).json({ error: "需要登录（Cookie）或有效的同源签名" });
+  if (!req.authUser?.id) { res.sendStatus(401); return; }
+  if (req.query.sig && !verifyProxySig(req.authUser.id, raw, req.query.exp, req.query.sig)) {
+    res.sendStatus(403);
     return;
   }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LAYER_DOWNLOAD_TIMEOUT_MS);
   try {
-    const upstream = await fetch(raw, { signal: ctrl.signal });
+    const upstream = await fetch(raw, { signal: ctrl.signal, redirect: "error" });
     if (!upstream.ok) {
       res.status(502).json({ error: `上游图片不可用 (${upstream.status})` });
       return;
     }
-    const buffer = Buffer.from(await upstream.arrayBuffer());
-    if (!buffer.length) {
-      res.status(502).json({ error: "上游图片为空" });
-      return;
-    }
-    if (buffer.length > MAX_LAYER_IMAGE_BYTES) {
-      res.status(413).json({ error: "上游图片过大" });
-      return;
-    }
-    const mime = (upstream.headers.get("content-type") || "image/png").split(";")[0].trim();
-    res.setHeader("Content-Type", mime.startsWith("image/") ? mime : "image/png");
+    const buffer = await readMediaBytes(upstream, MAX_LAYER_IMAGE_BYTES);
+    const media = detectMedia(buffer);
+    if (media?.kind !== "image" || media.ext === ".svg") { res.sendStatus(415); return; }
+    res.setHeader("Content-Type", media.mime);
+    res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Cache-Control", "private, max-age=3600");
     res.send(buffer);
   } finally {
@@ -752,7 +711,9 @@ export function registerLayerDecomposeRoutes(app: Express, deps: LayerDecomposeR
   const attachUser = deps.attachUser;
 
   app.post("/api/ai/layer-decompose", ...(gate ? [gate] : []), (req, res) => {
-    void handleSubmit(req, res, deps).catch((error) => responseError(res, error));
+    const slot = admitMedia(req.authUser?.id, res);
+    if (!slot) return;
+    void handleSubmit(req, res, deps, slot).catch((error) => responseError(res, error)).finally(slot.close);
   });
 
   app.get("/api/ai/layer-decompose/status", ...(gate ? [gate] : []), (req, res) => {
@@ -763,10 +724,10 @@ export function registerLayerDecomposeRoutes(app: Express, deps: LayerDecomposeR
     handleTicket(req, res);
   });
 
-  // <img src> 带不了自定义 Header：只挂 attachUser（失败不拦），再由 Cookie / 签名自行裁决
+  // <img src> 带不了自定义 Header：由 attachUser 解析 Cookie，签名必须与登录用户一致
   app.get("/api/ai/layer-image-proxy", ...(attachUser ? [attachUser] : []), (req, res) => {
     void handleImageProxy(req, res).catch((error) => {
-      if (!res.headersSent) res.status(502).json({ error: errorText(error) });
+      if (!res.headersSent) res.status((error as {status?: number}).status || 502).json({ error: errorText(error) });
     });
   });
 }

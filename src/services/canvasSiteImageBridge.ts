@@ -1,5 +1,6 @@
 import type { Express, Request, Response, RequestHandler } from "express";
 import type Database from "better-sqlite3";
+import { admitMedia, mediaBudget, MediaTaskRegistry } from "./mediaTaskRegistry.js";
 import { v4 as uuidv4 } from "uuid";
 import { augmentImagePromptWithReferenceCostumeLock } from "../lib/nineGrid/nineGridCore.js";
 import {
@@ -120,7 +121,7 @@ type CanvasImageTask = {
   queryPath?: string;
 };
 
-const tasks = new Map<string, CanvasImageTask>();
+const tasks = new MediaTaskRegistry<CanvasImageTask>("canvas-image");
 
 const CANVAS_RATIO_TO_ASPECT: Record<string, string> = {
   square: "1:1",
@@ -861,12 +862,12 @@ async function resumeCanvasImage(task: CanvasImageTask, deps: CanvasImageBridgeD
 
 async function runCanvasImageTask(task: CanvasImageTask, deps: CanvasImageBridgeDeps, req?: Request) {
   const { payload } = task;
+  tasks.setWaiting(task.id, false);
   delete task.retryPollAt;
   task.status = "running";
   task.updated_at = Date.now();
-  persistImageTask(task, deps);
-
   try {
+    persistImageTask(task, deps);
     const result = req
       ? await executeCanvasGeneration(req, payload, deps, task)
       : await resumeCanvasImage(task, deps);
@@ -891,6 +892,7 @@ async function runCanvasImageTask(task: CanvasImageTask, deps: CanvasImageBridge
   } catch (e) {
     if (e instanceof RunningHubPollDeferred && task.upstreamTaskId) {
       task.retryPollAt = Date.now() + 30_000;
+      if (deps.db) tasks.setWaiting(task.id, true);
       return;
     }
     task.status = "failed";
@@ -907,6 +909,12 @@ async function runCanvasImageTask(task: CanvasImageTask, deps: CanvasImageBridge
     }, deps.db);
     task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistImageTask(task, deps);
+  } finally {
+    if (task.status === "succeeded" || task.status === "failed") {
+      tasks.finish(task.id);
+      // 大图与参考素材已经入账，轮询回执只需结果。
+      task.payload = {};
+    }
   }
 }
 
@@ -918,13 +926,13 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
     const userId = req.authUser?.id || "";
     try {
       const { task: record, replay } = reserveCanvasSubmission(deps.db, userId, "canvas-image", payload,
-        `canvas_img_${uuidv4().replace(/-/g, "")}`);
+        `canvas_img_${uuidv4().replace(/-/g, "")}`, owner => mediaBudget.check(owner));
       const active = tasks.get(record.id);
       if (replay || active) return res.json({ task_id: record.id, status: active?.status ?? record.status });
       const task: CanvasImageTask = {
         ...record, payload, result: null, created_at: record.createdAt, updated_at: record.updatedAt,
       };
-      tasks.set(task.id, task);
+      tasks.start(task.id, task);
       void runCanvasImageTask(task, deps, req);
       res.json({ task_id: task.id, status: "queued" });
     } catch (err) {
@@ -945,7 +953,14 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
         status: "failed",
       });
     }
-    if ("retryPollAt" in task && task.retryPollAt && Date.now() >= task.retryPollAt) {
+    if (!memoryTask && "taskType" in task && task.upstreamTaskId && ["queued", "running"].includes(task.status)) {
+      const slot = admitMedia(userId, res);
+      if (!slot) return;
+      const recovered: CanvasImageTask = { ...task, payload: task.payload as CanvasOnlineImagePayload,
+        created_at: task.createdAt, updated_at: task.updatedAt };
+      tasks.start(task.id, recovered, slot);
+      void runCanvasImageTask(recovered, deps);
+    } else if ("retryPollAt" in task && task.retryPollAt && Date.now() >= task.retryPollAt) {
       void runCanvasImageTask(task, deps);
     }
     return res.json({
@@ -959,6 +974,8 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
   });
 
   app.post("/api/online-image", ...(gate ? [gate] : []), async (req, res) => {
+    const slot = admitMedia(req.authUser?.id, res);
+    if (!slot) return;
     try {
       const payload = (req.body || {}) as CanvasOnlineImagePayload;
       const result = await executeCanvasGeneration(req, payload, deps);
@@ -971,7 +988,7 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
     } catch (e) {
       const status = Number((e as { status?: unknown }).status) || 500;
       return res.status(status).json({ error: e instanceof Error ? e.message : "生图失败" });
-    }
+    } finally { slot.close(); }
   });
 
   return async () => {
@@ -983,10 +1000,12 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
     await Promise.all(rows.map(async row => {
       if (tasks.has(row.task_id)) return;
       const saved = readCanvasTask<CanvasImageTask["result"]>(db, row.task_id, row.user_id);
-      if (!saved) return;
+      if (!saved || !["queued", "running"].includes(saved.status)) return;
+      // 启动时避免全量抢占，未放行的付费记录在用户下一次 GET 继续接管。
+      if (saved.upstreamTaskId && !mediaBudget.available(saved.userId)) return;
       const task = { ...saved, payload: saved.payload as CanvasOnlineImagePayload,
         queryPath: row.upstream_query_path, created_at: saved.createdAt, updated_at: saved.updatedAt };
-      tasks.set(task.id, task);
+      tasks.start(task.id, task);
       await runCanvasImageTask(task, deps);
     }));
   };

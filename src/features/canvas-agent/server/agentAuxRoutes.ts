@@ -51,6 +51,7 @@ import { generatorAnchorRole } from './mediaInspector.js';
 
 
 import { rollbackCanvasPlan } from '../core/rollbackPlan.js';
+import { assertOwnedCanvas } from '../../../services/resourceAccess.js';
 import { copyCanvasDocumentTo, getCanvas, patchCanvas, pruneCanvasSnapshots, readCanvasDocumentFile, saveCanvas, type CanvasPatchOp } from '../../../services/infiniteCanvasStore.js';
 
 import { createAgentApiKey, listAgentApiKeys, revokeAgentApiKey } from './agentApiKeyStore.js';
@@ -65,7 +66,7 @@ export function registerCanvasAgentAuxRoutes(
 ): void {
     const snapshotRoot = path.join(path.dirname(String(db.name || '.')), 'data', 'canvas-snapshots');
     const safePathPart = (value: string) => String(value || '').replace(/[^a-zA-Z0-9_-]/g, '');
-  const uploadScript = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+  const uploadScript = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 8, fieldSize: 65536 } });
   const conversationHasActiveWorkflow = (userId: string, conversationId: string): boolean => {
     const stageRow = readConversationStage(db, userId, conversationId);
     const stageData = readConversationStageData(db, userId, conversationId);
@@ -155,6 +156,8 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           if (!file) return res.status(400).json({ error: '请选择要上传的脚本文档。' });
           const canvasId = String((req.body as { canvasId?: unknown }).canvasId || '').trim();
           if (!canvasId) return res.status(400).json({ error: '缺少 canvasId。' });
+          try { assertOwnedCanvas(canvasId, { db, userId: req.authUser?.id || '' }); }
+          catch { return res.status(403).json({ error: '画布不存在或无权访问' }); }
           const originalName = decodeUploadFilename(file.originalname);
           const ext = (originalName.match(/\.([^.]+)$/)?.[1] || '').toLowerCase();
           if (!['txt', 'md', 'docx', 'pdf'].includes(ext)) {
@@ -238,6 +241,8 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
         const proposalId = String(req.params.id || '').trim();
         const context = readProposalRollbackContext(db, req.authUser?.id || '', proposalId);
         if (!context) return res.status(404).json({ error: '提案不存在' });
+        try { assertOwnedCanvas(context.canvasId); }
+        catch { return res.status(404).json({ error: '画布不存在' }); }
         const target = path.join(
           snapshotRoot,
           safePathPart(context.canvasId),
@@ -381,6 +386,7 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           try {
             const rollbackContext = readProposalRollbackContext(db, req.authUser?.id || '', proposalId);
             if (rollbackContext) {
+              assertOwnedCanvas(rollbackContext.canvasId);
               const target = path.join(
                 snapshotRoot,
                 safePathPart(rollbackContext.canvasId),

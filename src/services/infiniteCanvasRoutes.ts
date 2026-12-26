@@ -1,5 +1,6 @@
 import type { Express, Request, Response, RequestHandler } from "express";
-import multer from "multer";
+import { mediaUpload, validateMediaFile } from "./mediaSafety.js";
+import { resourceGuard } from "./resourceAccess.js";
 import path from "path";
 import { mkdirSync, readFileSync, writeFileSync } from "fs";
 import { v4 as uuidv4 } from "uuid";
@@ -84,18 +85,7 @@ import {
 import type Database from "better-sqlite3";
 import { registerCanvasTaskLedgerRoutes } from "./canvasTaskLedger.js";
 
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 80 * 1024 * 1024 } });
-
-// 先校验整批，再落盘。文本附件不能走媒体上传的 PNG 兜底。
-export const canvasMediaUpload: RequestHandler[] = [upload.array("files"), (req, res, next) => {
-  const files = (req.files || []) as Express.Multer.File[];
-  if (files.some(file => /^text\//i.test(file.mimetype)
-    || /\.(md|markdown|txt|pdf|docx?|json|csv)$/i.test(decodeUploadFilename(file.originalname).trim()))) {
-    res.status(400).json({ error: "文本文档请通过 Agent 的上传脚本入口导入。" });
-    return;
-  }
-  next();
-}];
+export const canvasMediaUpload: RequestHandler[] = [mediaUpload("files")];
 
 function canvasError(res: Response, err: unknown, fallback = "操作失败") {
   const e = err as Error & { status?: number; canvas?: unknown; updated_at?: number };
@@ -148,8 +138,8 @@ export function readRegisteredPlaybookText(projectRoot: string, playbookId: stri
 }
 
 /** 自定义技能由 skill_assistant 落盘，只在 load_skill 时读正文。 */
-export function readCustomSkillText(projectRoot: string, skillId: string): string {
-  const item = loadCustomAgentPlaybooks(projectRoot).find((entry) => entry.id === String(skillId || '').trim());
+export function readCustomSkillText(projectRoot: string, skillId: string, userId?: string): string {
+  const item = loadCustomAgentPlaybooks(projectRoot, userId).find((entry) => entry.id === String(skillId || '').trim());
   return item ? readPromptFile(item.path, projectRoot).trim() : '';
 }
 
@@ -223,7 +213,13 @@ export function registerInfiniteCanvasRoutes(
   initCanvasWorkflowTemplatesStore(projectRoot);
   initCanvasCollectionsStore(projectRoot);
   initAssetLibraryStore(projectRoot);
-  const gate = deps?.requireGate ?? requireSiteGate;
+  const auth = deps?.requireGate ?? requireSiteGate;
+  const gate: RequestHandler = (req, res, next) => auth(req, res, (error) => {
+    if (error || !deps?.db) return next(error);
+    return resourceGuard(deps.db)(req, res, next);
+  });
+  // multipart 的字段在上传中间件完成后才可见。
+  const checkForm: RequestHandler = (req, res, next) => deps?.db ? resourceGuard(deps.db)(req, res, next) : next();
   if (deps?.db) registerCanvasTaskLedgerRoutes(app, deps.db, gate);
   console.log(
     "[infinite-canvas] routes ready: /api/canvases, /api/canvas-collections, /api/asset-library, /api/canvas-workflow-templates, /api/config (login required)"
@@ -533,7 +529,7 @@ export function registerInfiniteCanvasRoutes(
     }
   });
 
-  app.post("/api/asset-library/upload", gate, upload.single("file"), async (req, res) => {
+  app.post("/api/asset-library/upload", gate, mediaUpload("file", true), async (req, res) => {
     try {
       const file = req.file;
       if (!file?.buffer?.length) return res.status(400).json({ error: "缺少文件" });
@@ -576,12 +572,12 @@ export function registerInfiniteCanvasRoutes(
   });
 
   app.get("/api/canvas-workflow-templates", gate, (_req, res) => {
-    res.json({ templates: listWorkflowTemplates() });
+    res.json({ templates: listWorkflowTemplates(_req.authUser?.id || '') });
   });
 
   app.get("/api/canvas-workflow-templates/:id", gate, (req, res) => {
     try {
-      res.json({ template: getWorkflowTemplate(req.params.id) });
+      res.json({ template: getWorkflowTemplate(req.params.id, req.authUser?.id || '') });
     } catch (err) {
       canvasError(res, err);
     }
@@ -589,7 +585,7 @@ export function registerInfiniteCanvasRoutes(
 
   app.post("/api/canvas-workflow-templates", gate, (req, res) => {
     try {
-      const template = saveUserWorkflowTemplate(req.body || {});
+      const template = saveUserWorkflowTemplate(req.body || {}, req.authUser?.id || '');
       res.json({ template });
     } catch (err) {
       canvasError(res, err, "保存工作流模板失败");
@@ -598,7 +594,7 @@ export function registerInfiniteCanvasRoutes(
 
   app.delete("/api/canvas-workflow-templates/:id", gate, (req, res) => {
     try {
-      res.json(deleteUserWorkflowTemplate(req.params.id));
+      res.json(deleteUserWorkflowTemplate(req.params.id, req.authUser?.id || ''));
     } catch (err) {
       canvasError(res, err);
     }
@@ -643,26 +639,14 @@ export function registerInfiniteCanvasRoutes(
   registerCanvasViewpointAgentRoutes(app, projectRoot, gate);
   registerCanvasPixarAdScriptRoutes(app, projectRoot, gate);
   registerRunningHubWorkflowRoutes(app, {
-    projectRoot,
+    projectRoot, db: deps?.db,
     requireGate: gate,
     requireAdmin: deps?.requireAdmin,
   });
 
-  if (deps?.persistImage) {
-    registerCanvasReplicaAgentRoutes(app, { projectRoot, persistImage: deps.persistImage, requireGate: gate });
-    registerCanvasImageRepairAgentRoutes(app, { projectRoot, persistImage: deps.persistImage, requireGate: gate });
-  } else {
-    registerCanvasReplicaAgentRoutes(app, {
-      projectRoot,
-      persistImage: async (url) => url,
-      requireGate: gate,
-    });
-    registerCanvasImageRepairAgentRoutes(app, {
-      projectRoot,
-      persistImage: async (url) => url,
-      requireGate: gate,
-    });
-  }
+  const agentMedia = { projectRoot, db: deps?.db, persistImage: deps?.persistImage ?? (async (url: string) => url), requireGate: gate };
+  registerCanvasReplicaAgentRoutes(app, agentMedia);
+  registerCanvasImageRepairAgentRoutes(app, agentMedia);
 
   /** 画布前端 loadConfig（模型列表与 .env 一致） */
   app.get("/api/config", gate, (_req, res) => {
@@ -749,21 +733,8 @@ export function registerInfiniteCanvasRoutes(
     const userId = req.authUser?.id;
     for (const file of files) {
       if (!file?.buffer?.length) continue;
-      const mime = (file.mimetype || "").toLowerCase();
-      let kind = "image";
       const displayName = decodeUploadFilename(file.originalname) || "";
-      let ext = path.extname(displayName || file.originalname || "").toLowerCase();
-      if (mime.startsWith("video/") || [".mp4", ".webm", ".mov", ".m4v"].includes(ext)) {
-        kind = "video";
-        if (!ext) ext = ".mp4";
-      } else if (mime.startsWith("audio/") || [".mp3", ".wav", ".m4a", ".aac", ".ogg"].includes(ext)) {
-        kind = "audio";
-        if (!ext) ext = ".mp3";
-      } else if (mime.includes("svg") || ext === ".svg") {
-        ext = ".svg";
-      } else {
-        if (!ext || ![".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"].includes(ext)) ext = ".png";
-      }
+      const { kind, ext, mime } = validateMediaFile(file.buffer, file.originalname, file.mimetype)!;
       const filename = `canvas_${uuidv4().replace(/-/g, "").slice(0, 12)}${ext}`;
       const url = `/uploads/canvas/${filename}`;
       const abs = path.join(uploadsDir, filename);
@@ -784,7 +755,9 @@ export function registerInfiniteCanvasRoutes(
         });
       }
       if (kind === "image") {
-        void ensureGalleryThumbnail(projectRoot, url).catch((e) => {
+        void ensureGalleryThumbnail(projectRoot, url).then(thumb => {
+          if (userId && deps?.db) recordFileOwnership(deps.db, thumb, userId);
+        }).catch((e) => {
           console.warn("[ai/upload] thumb 失败", (e as Error)?.message);
         });
       }
@@ -798,14 +771,10 @@ export function registerInfiniteCanvasRoutes(
   });
 
   /** 框选重绘：仅贴选区 + 同管道对比底图（避免 JPEG vs canvas-PNG 框外假偏移） */
-  const boxRepaintUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: 40 * 1024 * 1024, files: 1 },
-  });
   app.post(
     "/api/canvas/box-repaint-composite",
     gate,
-    boxRepaintUpload.single("patch"),
+    mediaUpload("patch", true, 40 * 1024 * 1024), checkForm,
     async (req, res) => {
       try {
         if (!deps?.persistImage) {
@@ -895,9 +864,9 @@ export function registerInfiniteCanvasRoutes(
 
   app.post("/api/canvas/novel-view-depth", gate, (req, res, next) => {
     const ct = String(req.headers["content-type"] || "");
-    if (ct.includes("multipart/form-data")) return upload.single("image")(req, res, next);
+    if (ct.includes("multipart/form-data")) return mediaUpload("image", true)(req, res, next);
     next();
-  }, async (req, res) => {
+  }, checkForm, async (req, res) => {
     try {
       const sourceUrl = String(req.body?.sourceUrl || "").trim();
       const fileBuf = req.file?.buffer;

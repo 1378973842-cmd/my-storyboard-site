@@ -21,6 +21,13 @@ export type ToolCallDelta = {
 
 // Chat Completions 与 Responses 都按模型进展计时，SSE 注释和空包不续期。
 const MODEL_IDLE_MS = 60_000;
+// 一次逻辑推理共用三个请求名额，协议降级和切换供应商都消耗同一预算。
+const MODEL_ATTEMPTS = 3;
+
+function retryDelay(attempt: number, status?: number): number {
+  const base = attempt === 0 ? 800 : 1800;
+  return status === 429 ? base + Math.floor(Math.random() * base * 0.5) : base;
+}
 
 export async function readLlmResponseBody(
   response: Awaited<ReturnType<typeof postTextLlm>>,
@@ -113,7 +120,7 @@ export async function readLlmResponseBody(
         progressed = true;
       }
       toolCalls.set(index, current);
-      if ((current.function.name || argsDelta) && onToolCallDelta) {
+      if (onToolCallDelta) {
         onToolCallDelta({
           index,
           ...(current.id ? { id: current.id } : {}),
@@ -331,6 +338,7 @@ export function shouldStreamResponsesApi(): boolean {
 }
 
 type ResponsesOptions = {
+  attemptsUsed?: number;
   disableTools?: boolean;
   preflight?: TurnPreflight;
   reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -494,8 +502,14 @@ function textOnlyResult(data: Record<string, unknown>) {
 }
 
 function retryWithoutTools(body: Record<string, unknown>, status: number, raw: string, channel: string) {
-  if (body.tool_choice !== 'none' || ![400, 422].includes(status)
-    || !/tool[_ -]?choice|\btools?\b|unsupported[_ ]parameter|parameters are not supported/i.test(raw)) return false;
+  if (!body.tools || ![400, 422].includes(status)
+    || !(/tool[_ -]?choice|\btools?\b/i.test(raw)
+      || (body.tool_choice === 'none' && /unsupported[_ ]parameter|parameters are not supported/i.test(raw)))) return false;
+  // 仅上游明确拒绝工具协议时才降级。强制调用先退到 auto，再考虑纯文本。
+  if (typeof body.tool_choice === 'object') {
+    body.tool_choice = 'auto';
+    return true;
+  }
   delete body.tools;
   delete body.tool_choice;
   console.warn('[canvas-agent] retryWithoutTools', JSON.stringify({ channel, status }));
@@ -518,7 +532,6 @@ export async function callModelViaResponses(
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
   const fallbackModel = configuredFallbackModel();
-  const hasFallback = Boolean(fallbackModel && model !== fallbackModel);
   const allowTools = tools.length > 0 && !options.disableTools;
   const build = () => buildResponsesToolRequest(model, messages, tools, forceAsk, options);
   const body = options.preflight
@@ -529,16 +542,18 @@ export async function callModelViaResponses(
   const label = isSub2ApiTextModel(model) ? 'Sub2API' : 'GPT-6.1';
   const streamEnabled = Boolean(body.stream);
   let lastError: unknown = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = options.attemptsUsed ?? 0; attempt < MODEL_ATTEMPTS; attempt += 1) {
+    const remaining = MODEL_ATTEMPTS - attempt - 1;
+    const hasFallback = remaining > 0 && Boolean(fallbackModel && model !== fallbackModel);
     if (signal.aborted) throw new Error('请求已中止');
     const attemptCtrl = new AbortController();
     let timedOut = false;
     let timeoutKind = '';
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
-    let emittedText = false;
+    let emittedOutput = false;
     let emittedThinking = false;
     const attemptOnTextDelta = (text: string) => {
-      if (text) emittedText = true;
+      if (text) emittedOutput = true;
       onTextDelta?.(text);
     };
     const attemptOnThinkingDelta = (text: string) => {
@@ -567,12 +582,13 @@ export async function callModelViaResponses(
       if ([429, 500, 502, 503, 504].includes(response.status)) {
         await response.body?.cancel().catch(() => {});
         lastError = new Error(`${label} responses HTTP ${response.status}`);
-        if (!emittedText && attempt < 2) {
-          await abortableSleep(attempt === 0 ? 800 : 1800, signal);
+        const canSwitch = hasFallback && [502, 503, 504].includes(response.status);
+        if (remaining > (canSwitch ? 1 : 0)) {
+          await abortableSleep(retryDelay(attempt, response.status), signal);
           continue;
         }
-        if (!emittedText && [502, 503, 504].includes(response.status) && hasFallback) {
-          return callModel(fallbackModel, messages, allowTools, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, options);
+        if (canSwitch) {
+          return callModel(fallbackModel, messages, allowTools, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, { ...options, attemptsUsed: attempt + 1 });
         }
         throw lastError;
       }
@@ -583,13 +599,14 @@ export async function callModelViaResponses(
           onChunk: resetIdle,
           onTextDelta: attemptOnTextDelta,
           onThinkingDelta: attemptOnThinkingDelta,
-          onToolCallDelta: allowTools ? onToolCallDelta : undefined,
+          onToolOutput() { emittedOutput = true; },
+          onToolCallDelta: allowTools && body.tools ? onToolCallDelta : undefined,
         });
         if (parsedSse.data.usage) onUsage?.(model, parsedSse.data.usage as Record<string, unknown>);
-        return allowTools ? parsedSse.data : textOnlyResult(parsedSse.data);
+        return allowTools && body.tools ? parsedSse.data : textOnlyResult(parsedSse.data);
       }
       const raw = await response.text();
-      if (attempt < 2 && retryWithoutTools(body, response.status, raw, label + '/responses')) continue;
+      if (remaining > 0 && retryWithoutTools(body, response.status, raw, label + '/responses')) continue;
       let parsed: Record<string, unknown>;
       try {
         parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -605,7 +622,7 @@ export async function callModelViaResponses(
       if (typeof message?.content === 'string' && message.content) attemptOnTextDelta(message.content);
       if (typeof message?.reasoning_content === 'string' && message.reasoning_content) attemptOnThinkingDelta(message.reasoning_content);
       if (data.usage) onUsage?.(model, data.usage as Record<string, unknown>);
-      return allowTools ? data : textOnlyResult(data);
+      return allowTools && body.tools ? data : textOnlyResult(data);
     } catch (error) {
       lastError = error;
       if (signal.aborted || (error instanceof Error && error.message === '请求已中止')) {
@@ -617,29 +634,29 @@ export async function callModelViaResponses(
           model,
           timeoutKind,
           receivedThinking: emittedThinking,
-          emittedText,
+          emittedOutput,
         });
-        if (emittedText) {
-          throw new Error('模型请求超时（已接收部分输出，已停止重试以避免正文重复）。');
+        if (emittedOutput) {
+          throw new Error('模型请求超时（60s 无有效进展 / 240s 总时长），已接收部分正文或工具调用，停止重试。');
         }
         if (hasFallback) {
-          return callModel(fallbackModel, messages, allowTools, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, options);
+          return callModel(fallbackModel, messages, allowTools, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, { ...options, attemptsUsed: attempt + 1 });
         }
-        if (attempt < 2) {
-          await abortableSleep(attempt === 0 ? 800 : 1800, signal);
+        if (remaining > 0) {
+          await abortableSleep(retryDelay(attempt), signal);
           continue;
         }
         throw new Error(`${label} responses 请求超时（60s 无有效进展 / 240s 总时长）。`);
       }
       const errMeta = extractFetchErrorMeta(error);
       const retryable = isRetryableResponsesError(error);
-      const willRetry = !emittedText && attempt < 2 && retryable;
-      const failover = !emittedText && !willRetry && hasFallback && retryable ? fallbackModel : 'none';
+      const willRetry = !emittedOutput && remaining > (hasFallback ? 1 : 0) && retryable;
+      const failover = !emittedOutput && !willRetry && hasFallback && retryable ? fallbackModel : 'none';
       console.warn('[canvas-agent] responses llm network error', {
         model,
         attempt: attempt + 1,
-        maxAttempts: 3,
-        emittedText,
+        maxAttempts: MODEL_ATTEMPTS,
+        emittedOutput,
         name: errMeta.name,
         message: errMeta.message,
         causeCode: errMeta.causeCode,
@@ -648,15 +665,15 @@ export async function callModelViaResponses(
         willRetry,
         failover,
       });
-      if (emittedText) {
-        throw new Error(`${label} responses 流式中断（已接收部分输出，已停止重试以避免正文重复）：${formatFetchErrorDetail(error)}`);
+      if (emittedOutput) {
+        throw new Error(`${label} responses 流式中断（已接收部分正文或工具调用，停止重试）：${formatFetchErrorDetail(error)}`);
       }
       if (willRetry) {
-        await abortableSleep(attempt === 0 ? 800 : 1800, signal);
+        await abortableSleep(retryDelay(attempt), signal);
         continue;
       }
       if (failover !== 'none') {
-        return callModel(fallbackModel, messages, allowTools, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, options);
+        return callModel(fallbackModel, messages, allowTools, signal, forceAsk, tools, stage, onUsage, true, onTextDelta, onThinkingDelta, onToolCallDelta, { ...options, attemptsUsed: attempt + 1 });
       }
       throw new Error(`${label} responses 请求失败：${formatFetchErrorDetail(error)}`);
     } finally {
@@ -829,7 +846,9 @@ export async function callModel(
     reasoning_effort: (body as { reasoning_effort?: unknown }).reasoning_effort,
     stream: (body as { stream?: unknown }).stream,
   });
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = responsesOptions.attemptsUsed ?? 0; attempt < MODEL_ATTEMPTS; attempt += 1) {
+    const remaining = MODEL_ATTEMPTS - attempt - 1;
+    const hasFallback = remaining > 0 && Boolean(fallbackModel && model !== fallbackModel);
     if (signal.aborted) throw new Error('请求已中止');
     const attemptCtrl = new AbortController();
     if (attempt && responsesOptions.preflight && Buffer.byteLength(JSON.stringify(wire(body))) > profile.maxBytes) {
@@ -839,10 +858,10 @@ export async function callModel(
     let timedOut = false;
     let timeoutKind = '';
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
-    let emittedText = false;
+    let emittedOutput = false;
     let emittedThinking = false;
     const attemptOnTextDelta = (text: string) => {
-      if (text) emittedText = true;
+      if (text) emittedOutput = true;
       onTextDelta?.(text);
     };
     const attemptOnThinkingDelta = (text: string) => {
@@ -860,7 +879,10 @@ export async function callModel(
     try {
       response = await postTextLlm(routedModel, apiBase, apiKey, body, { signal: attemptCtrl.signal });
       const parsedResponse = await readLlmResponseBody(response, resetIdle, attemptOnTextDelta, attemptOnThinkingDelta,
-        tools ? onToolCallDelta : undefined, attemptCtrl.signal);
+        (delta) => {
+          emittedOutput = true;
+          if (tools && body.tools) onToolCallDelta?.(delta);
+        }, attemptCtrl.signal);
       raw = parsedResponse.raw;
       data = parsedResponse.data;
     } catch (error) {
@@ -868,20 +890,19 @@ export async function callModel(
         throw new Error('请求已中止');
       }
       failFastOnConnectTimeout(error);
-      const hasFallback = Boolean(fallbackModel && model !== fallbackModel);
       if (timedOut) {
         console.warn('[canvas-agent] llm timeout', {
           model,
           timeoutKind,
           waitedSec: Math.round((Date.now() - attemptStartedAt) / 1000),
           receivedThinking: emittedThinking || /thinking|reasoning/i.test(raw),
-          failover: hasFallback && !emittedText ? fallbackModel : 'none',
+          failover: hasFallback && !emittedOutput ? fallbackModel : 'none',
         });
-        if (emittedText) {
-          throw new Error('模型请求超时（已接收部分输出，已停止重试以避免正文重复）。');
+        if (emittedOutput) {
+          throw new Error('模型请求超时（60s 无有效进展 / 240s 总时长），已接收部分正文或工具调用，停止重试。');
         }
         if (hasFallback) {
-          return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta, responsesOptions);
+          return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta, { ...responsesOptions, attemptsUsed: attempt + 1 });
         }
         if (attempt < 1 && ['storyboard_runs', 'compose'].includes(String(stage || ''))) {
           delete (body as Record<string, unknown>).tools;
@@ -902,14 +923,14 @@ export async function callModel(
         throw new Error('模型请求超时（60s 无有效进展 / 240s 总时长）。');
       }
       const errMeta = extractFetchErrorMeta(error);
-      const willRetry = !emittedText && attempt < 2;
-      const failover = !emittedText && attempt === 2 && hasFallback ? fallbackModel : 'none';
+      const willRetry = !emittedOutput && remaining > (hasFallback ? 1 : 0);
+      const failover = !emittedOutput && !willRetry && hasFallback ? fallbackModel : 'none';
       console.warn('[canvas-agent] llm network error', {
         model,
         attempt: attempt + 1,
-        maxAttempts: 3,
+        maxAttempts: MODEL_ATTEMPTS,
         waitedSec: Math.round((Date.now() - attemptStartedAt) / 1000),
-        emittedText,
+        emittedOutput,
         name: errMeta.name,
         message: errMeta.message,
         causeCode: errMeta.causeCode,
@@ -918,15 +939,15 @@ export async function callModel(
         willRetry,
         failover,
       });
-      if (emittedText) {
-        throw new Error(`模型流式中断（已接收部分输出，已停止重试以避免正文重复）：${formatFetchErrorDetail(error)}`);
+      if (emittedOutput) {
+        throw new Error(`模型流式中断（已接收部分正文或工具调用，停止重试）：${formatFetchErrorDetail(error)}`);
       }
       if (willRetry) {
-        await abortableSleep(attempt === 0 ? 800 : 1800, signal);
+        await abortableSleep(retryDelay(attempt), signal);
         continue;
       }
       if (failover !== 'none') {
-        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta, responsesOptions);
+        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta, { ...responsesOptions, attemptsUsed: attempt + 1 });
       }
       throw new Error(formatFetchErrorDetail(error));
     } finally {
@@ -934,7 +955,7 @@ export async function callModel(
       clearTimeout(totalTimer);
       signal.removeEventListener('abort', onAbort);
     }
-    if (isMoonshot && !emittedText && attempt < 2 && retryWithoutTools(body, response.status, raw, 'Moonshot/chat')) continue;
+    if (!emittedOutput && remaining > 0 && retryWithoutTools(body, response.status, raw, 'chat')) continue;
     const attemptFinish = String((Array.isArray(data.choices) ? (data.choices[0] as { finish_reason?: unknown })?.finish_reason : '') || '');
     const refusalText = `${raw}\n${String((data.error as { message?: unknown } | undefined)?.message || '')}`;
     const refused = attemptFinish === 'refusal'
@@ -942,19 +963,19 @@ export async function callModel(
     const malformed = attemptFinish === 'malformed_function_call'
       || /request parameters are not supported by this model/i.test(raw);
     const transient = !response.ok && (
-      [429, 502, 503, 504].includes(response.status)
+      [429, 500, 502, 503, 504].includes(response.status)
       || /temporarily unavailable|overloaded|rate limit/i.test(raw)
     );
-    if (!emittedText && !response.ok && fallbackModel && model !== fallbackModel && [502, 503, 504].includes(response.status)) {
-      return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta, responsesOptions);
+    if (!emittedOutput && !response.ok && hasFallback && [502, 503, 504].includes(response.status)) {
+      return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta, { ...responsesOptions, attemptsUsed: attempt + 1 });
     }
     if (refused) {
-      if (!emittedText && fallbackModel && model !== fallbackModel) {
-        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta, responsesOptions);
+      if (!emittedOutput && hasFallback) {
+        return callModel(fallbackModel, messages, tools, signal, forceAsk, allowedTools, stage, onUsage, includeThinking, onTextDelta, onThinkingDelta, onToolCallDelta, { ...responsesOptions, attemptsUsed: attempt + 1 });
       }
       throw new Error('模型拒绝生成，请调整描述后重试。');
     }
-    if (!emittedText && ((malformed && (tools || !isMoonshot)) || transient) && attempt < 2) {
+    if (!emittedOutput && ((malformed && (tools || !isMoonshot)) || transient) && remaining > 0) {
       if (malformed) {
         delete (body as Record<string, unknown>).tools;
         delete (body as Record<string, unknown>).tool_choice;
@@ -969,7 +990,7 @@ export async function callModel(
           },
         ];
       }
-      await abortableSleep(attempt === 0 ? 800 : 1800, signal);
+      await abortableSleep(retryDelay(attempt, response.status), signal);
       continue;
     }
     break;
@@ -1009,5 +1030,5 @@ export async function callModel(
     const rawDetail = raw.slice(0, 200).trim();
     throw new Error(String(error?.message || `上游接口错误 (${response.status})${rawDetail ? `：${rawDetail}` : ''}`));
   }
-  return tools ? data : textOnlyResult(data);
+  return tools && body.tools ? data : textOnlyResult(data);
 }

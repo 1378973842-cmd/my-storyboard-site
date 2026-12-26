@@ -59,10 +59,10 @@ export type CanvasGenerationRow = {
 
 export function createPersistImageHandler(
   db: InstanceType<typeof Database>,
-  basePersist: (url: string) => Promise<string>
+  basePersist: (url: string, owner?: string) => Promise<string>
 ): (url: string, meta?: PersistImageMeta) => Promise<string> {
   return async (url, meta) => {
-    const saved = await basePersist(url);
+    const saved = await basePersist(url, meta?.userId);
     if (!meta?.userId) return saved;
     recordFileOwnership(db, saved, meta.userId);
     if (meta.recordGeneration === false) return saved;
@@ -133,7 +133,7 @@ export function recordFileOwnership(
   if (!p || !userId) return;
   db.prepare(
     `INSERT INTO file_ownership (relative_path, user_id) VALUES (?, ?)
-     ON CONFLICT(relative_path) DO UPDATE SET user_id = excluded.user_id`
+     ON CONFLICT(relative_path) DO NOTHING`
   ).run(p, userId);
 }
 
@@ -183,7 +183,7 @@ export function normalizeUploadPath(raw: string): string {
   const text = String(raw || "").trim().replace(/\\/g, "/");
   if (!text.startsWith("/uploads/")) return "";
   const rel = text.slice("/uploads/".length);
-  if (!rel || rel.includes("..")) return "";
+  if (!rel || rel.split('/').some(part => !part || part === '.' || part.includes('..') || /[:%?#\x00-\x1f]|[. ]$/.test(part))) return "";
   return `/uploads/${rel}`;
 }
 
@@ -270,7 +270,7 @@ export function toggleCanvasFavorite(
   const thumb = normalizeUploadPath(input.thumbnailPath);
   if (!thumb || !userId) throw new Error("无效图片路径");
 
-  recordFileOwnership(db, thumb, userId);
+  if (!canAccessUploadPath(db, thumb, userId)) throw Object.assign(new Error("素材不存在或无权访问"), { status: 403 });
 
   const existing = db
     .prepare(
@@ -338,6 +338,12 @@ export function recordCanvasGeneration(
   return id;
 }
 
+/** 写入或删除只接受直接归属，已公开的只读路径不能作为所有权凭证。 */
+export function ownsUpload(db: InstanceType<typeof Database>, p: string, userId: string) {
+  return !!userId && !!db.prepare("SELECT 1 FROM file_ownership WHERE relative_path=? AND user_id=?")
+    .get(normalizeUploadPath(p), userId);
+}
+
 export function canAccessUploadPath(
   db: InstanceType<typeof Database>,
   relativePath: string,
@@ -347,54 +353,53 @@ export function canAccessUploadPath(
   if (!p) return false;
   if (!userId) return false;
 
-  // 头像 / 封面 / 发声贴图：任一已登录用户可读
-  if (
-    p.startsWith("/uploads/avatars/") ||
-    p.startsWith("/uploads/covers/") ||
-    p.startsWith("/uploads/voice/")
-  )
-    return true;
-
-  const owner = db
-    .prepare("SELECT user_id FROM file_ownership WHERE relative_path = ?")
+  const owner = db.prepare("SELECT user_id FROM file_ownership WHERE relative_path = ?")
     .get(p) as { user_id: string } | undefined;
-  // 尚无归属记录：登录体系上线前的团队共享文件，任一已登录用户可读
-  if (!owner) return true;
+  // 历史缩略图未单独登记。只按可能的原图主键回查，避免文件名中的下划线被当作通配符。
+  const legacyThumb = !owner && p.match(/^\/uploads\/gallery\/([\w-]+)_thumb\.webp$/i);
+  if (legacyThumb) {
+    const candidates = ["/uploads/", "/uploads/canvas/"].flatMap(dir =>
+      ["png", "jpg", "jpeg", "webp", "gif"].map(ext => dir + legacyThumb[1] + "." + ext));
+    const src = db.prepare("SELECT user_id FROM file_ownership WHERE relative_path IN (?,?,?,?,?,?,?,?,?,?)")
+      .get(...candidates) as { user_id: string } | undefined;
+    return !!src && (src.user_id === userId || isPublishedUpload(db, p, src));
+  }
+  // 旧素材库按登录用户隔离，兼容已入库但尚未登记归属的文件。
+  if (!owner) return /^[a-zA-Z0-9_-]+$/.test(userId) && p.startsWith('/uploads/asset-library/' + userId + '/');
   if (owner.user_id === userId) return true;
+  return isPublishedUpload(db, p, owner);
+}
 
-  const shared = db
-    .prepare(
-      `SELECT id FROM canvas_generations
-       WHERE thumbnail_path = ? AND shared_at IS NOT NULL LIMIT 1`
-    )
-    .get(p);
-  if (shared) return true;
-
-  const galleryThumb = p.replace("/uploads/gallery/", "/uploads/");
-  if (galleryThumb !== p) {
-    const linked = db
-      .prepare(
-        `SELECT id FROM canvas_generations
-         WHERE thumbnail_path = ? AND shared_at IS NOT NULL LIMIT 1`
-      )
-      .get(galleryThumb);
-    if (linked) return true;
-  }
-
-  // 已发布的公共画廊作品：任一已登录用户可读
+export function isPublishedUpload(db: InstanceType<typeof Database>, p: string, owner?: {user_id:string}): boolean {
+  owner ??= db.prepare("SELECT user_id FROM file_ownership WHERE relative_path=?").get(p) as {user_id:string} | undefined;
+  if (!owner) return false;
+  // 仅已发布的共享资源可跨账号读取，上传目录本身不构成授权。
   try {
-    const work = db
-      .prepare(
-        `SELECT id FROM gallery_works
-         WHERE published = 1 AND (image_path = ? OR images_json LIKE ? OR process_steps_json LIKE ?)
-         LIMIT 1`
-      )
-      .get(p, `%${p}%`, `%${p}%`);
-    if (work) return true;
-  } catch {
-    /* schema 尚未初始化时忽略 */
-  }
-
+    if (/^\/uploads\/(avatars|covers)\//.test(p))
+      return !!db.prepare("SELECT 1 FROM users WHERE id=? AND (avatar_url=? OR cover_url=?)").get(owner.user_id, p, p);
+    if (p.startsWith("/uploads/voice/"))
+      return !!db.prepare("SELECT 1 FROM studio_voice_posts WHERE author_id=? AND EXISTS (SELECT 1 FROM json_each(images_json) WHERE value=?) LIMIT 1").get(owner.user_id, p);
+    if (p.startsWith("/uploads/home-carousel/"))
+      return !!db.prepare("SELECT 1 FROM home_carousel WHERE image_url=?").get(p);
+  } catch { return false; }
+  const shared = db.prepare(
+    'SELECT 1 FROM canvas_generations WHERE user_id = ? AND thumbnail_path = ? AND shared_at IS NOT NULL LIMIT 1'
+  ).get(owner.user_id, p);
+  if (shared) return true;
+  // 历史成片库会把主图路径改存为同一作者的缩略图。
+  const original = p.match(/^\/uploads\/(?:canvas\/)?([\w-]+)\.(?:jpe?g|png|gif|webp)$/i);
+  if (original && db.prepare(`SELECT 1 FROM canvas_generations AS g
+    JOIN file_ownership AS f ON f.relative_path=g.thumbnail_path AND f.user_id=g.user_id
+    WHERE g.user_id=? AND g.thumbnail_path=? AND g.shared_at IS NOT NULL LIMIT 1`)
+    .get(owner.user_id, '/uploads/gallery/' + original[1] + '_thumb.webp')) return true;
+  // 仅接受归属者明确发布的完整路径，不匹配正文子串或 SQL 通配符。
+  try {
+    if (db.prepare(`SELECT 1 FROM gallery_works AS w
+      WHERE w.user_id=? AND w.published=1 AND (w.image_path=?
+        OR EXISTS (SELECT 1 FROM json_tree(w.images_json) WHERE atom=?)
+        OR EXISTS (SELECT 1 FROM json_tree(w.process_steps_json) WHERE atom=?))
+      LIMIT 1`).get(owner.user_id, p, p, p)) return true;
+  } catch { /* 尚未启用公共画廊 */ }
   return false;
 }
 
@@ -530,6 +535,7 @@ export function registerCanvasGenerationsRoutes(
       if (!normalizeUploadPath(thumbnailPath)) {
         return res.status(400).json({ error: "无效的本地素材路径" });
       }
+      if (!ownsUpload(db, thumbnailPath, req.authUser!.id)) return res.status(403).json({error:"无权登记该文件"});
       const params = (body.params && typeof body.params === "object"
         ? (body.params as CanvasGenerationParams)
         : {}) as CanvasGenerationParams;
@@ -566,6 +572,7 @@ export function registerCanvasGenerationsRoutes(
     try {
       const row = getOwnedFavorite(db, req.params.id, req.authUser!.id);
       if (!row) return res.status(404).json({ error: "收藏不存在" });
+      if (!ownsUpload(db, row.thumbnail_path, req.authUser!.id)) return res.status(403).json({error:"无权分享该文件"});
       const thumb = await ensureGalleryThumbnail(projectRoot, row.thumbnail_path);
       if (thumb !== row.thumbnail_path) {
         recordFileOwnership(db, thumb, req.authUser!.id);

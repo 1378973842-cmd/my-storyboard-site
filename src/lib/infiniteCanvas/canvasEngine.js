@@ -20068,7 +20068,7 @@ function renderLLMChatPane(container, node){
         };
     });
 }
-function bindScrollableText(el){
+function bindScrollableText(el, signal){
     if(!el) return;
     const stop = e => e.stopPropagation();
     const beginSelection = e => {
@@ -20134,7 +20134,7 @@ function bindScrollableText(el){
     el.addEventListener('wheel', e => {
         e.stopPropagation();
         if(textSelectionGuard?.el === el) textSelectionGuard.wheelUntil = Date.now() + 180;
-    }, {passive:true});
+    }, {passive:true, signal});
 }
 function startLLMPaneResize(e, node){
     e.preventDefault();
@@ -28408,6 +28408,21 @@ function playCanvasChromeExit(el, dir='up'){
     void el.offsetWidth;
     el.classList.add(dir === 'down' ? 'is-exit-down' : 'is-exit-up');
 }
+function cleanupImageGenDock(el, exiting=false){
+    if(!el) return;
+    el.__dockEvents?.abort();
+    if(textSelectionGuard?.el && el.contains(textSelectionGuard.el)) textSelectionGuard = null;
+    if(el.__sizeOutsideClose){
+        document.removeEventListener('pointerdown', el.__sizeOutsideClose, true);
+        el.__sizeOutsideClose = null;
+    }
+    el.querySelectorAll('.gen-dock-count-input').forEach(input => { input.onwheel = null; });
+    // Close portals now, but keep the styled select shell intact during the exit animation.
+    el.querySelectorAll('select').forEach(select => {
+        if(exiting) select.__canvasCustomSelect?.close();
+        else select.__canvasCustomSelect?.destroy();
+    });
+}
 function purgeOrphanImageGenDocks(keepEl=null){
     const roots = [canvasRoot, board, nodesEl, document].filter(Boolean);
     const seen = new Set();
@@ -28415,6 +28430,7 @@ function purgeOrphanImageGenDocks(keepEl=null){
         root.querySelectorAll?.('.image-gen-dock-host, .gen-dock-size-panel.is-ported').forEach(el => {
             if(seen.has(el) || el === keepEl || el === imageGenDockEl) return;
             seen.add(el);
+            cleanupImageGenDock(el);
             el.remove();
         });
     });
@@ -28425,10 +28441,6 @@ function resetApprovalDockScale(){
 function removeImageGenDock(opts={}){
     resetApprovalDockScale();
     closeSparkAtPicker();
-    if(imageGenDockEl?.__sizeOutsideClose){
-        document.removeEventListener('pointerdown', imageGenDockEl.__sizeOutsideClose, true);
-        imageGenDockEl.__sizeOutsideClose = null;
-    }
     const el = imageGenDockEl;
     const soft = Boolean(
         opts.animate
@@ -28436,6 +28448,7 @@ function removeImageGenDock(opts={}){
         && !el.hidden
         && !(typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches)
     );
+    cleanupImageGenDock(el, soft);
     imageGenDockEl = null;
     imageGenDockNodeId = null;
     if(soft){
@@ -28444,6 +28457,7 @@ function removeImageGenDock(opts={}){
         delete el.dataset.stageCollapseExit;
         if(!alreadyExiting) playCanvasChromeExit(el, 'up');
         setTimeout(() => {
+            cleanupImageGenDock(el);
             el.remove();
             purgeOrphanImageGenDocks();
         }, alreadyExiting ? 300 : 320);
@@ -28941,13 +28955,14 @@ function remountImageGenDock(node){
     host.onmousedown = e => e.stopPropagation();
     host.onclick = e => e.stopPropagation();
     // 普通滚轮：留给控制台内部滚动，不平移画布；Ctrl+滚轮由 board capture 统一缩画布
-    on(host, 'wheel', e => {
+    host.__dockEvents = new AbortController();
+    host.addEventListener('wheel', e => {
         if(e.ctrlKey || e.metaKey){
             e.preventDefault();
             return;
         }
         e.stopPropagation();
-    }, { passive: false });
+    }, { passive: false, signal: host.__dockEvents.signal });
     if(node.type === 'msgen'){
         const shell = document.createElement('div');
         shell.className = 'gen-dock is-floating msgen-dock';
@@ -36332,7 +36347,7 @@ function bindVideoDockControls(wrap, node){
     const localPrompt = wrap.querySelector('.gen-dock-prompt');
     if(localPrompt){
         mountPromptCapsules(localPrompt, node);
-        bindScrollableText(localPrompt);
+        bindScrollableText(localPrompt, wrap.__dockEvents?.signal);
         localPrompt.oninput = (event) => {
             node.prompt = promptEditorValue(localPrompt);
             updateVideoPromptCounter(localPrompt, node.prompt);
@@ -50807,6 +50822,7 @@ export function disposeInfiniteCanvasEngine({ preserveEditor = false } = {}) {
   viewportSaveTimer = null;
   clearTimeout(remoteSyncTimer);
   remoteSyncTimer = null;
+  removeImageGenDock();
   disposers.forEach((d) => {
     try { d(); } catch (_) {}
   });

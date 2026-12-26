@@ -1,5 +1,6 @@
 import type { Express, Request, RequestHandler, Response } from "express";
 import type Database from "better-sqlite3";
+import { admitMedia, mediaBudget, MediaTaskRegistry } from "./mediaTaskRegistry.js";
 import { videoCapability, videoIssue, type VideoOptions } from "../lib/videoModelCapabilities.js";
 import { initVideoSources, lookupVideoPreviews, prepareVideoUpgrade, recordVideoSource } from "./videoArtifactSources.js";
 import { runVideoAdapter, upgradeVideo } from "./runningHubVideoAdapter.js";
@@ -96,7 +97,7 @@ type CanvasVideoTask = {
   queryPath?: string;
 };
 
-const tasks = new Map<string, CanvasVideoTask>();
+const tasks = new MediaTaskRegistry<CanvasVideoTask>("canvas-video");
 
 function persistVideoTask(task: CanvasVideoTask, deps: CanvasVideoBridgeDeps): void {
   saveCanvasTask(deps.db, {
@@ -284,11 +285,12 @@ async function runCanvasVideoTask(
   execute: () => Promise<CanvasVideoResult>,
 ): Promise<void> {
   const { payload } = task;
+  tasks.setWaiting(task.id, false);
   delete task.retryPollAt;
   task.status = "running";
   task.updated_at = Date.now();
-  persistVideoTask(task, deps);
   try {
+    persistVideoTask(task, deps);
     const result = await execute();
     task.status = "succeeded";
     task.result = result;
@@ -314,6 +316,7 @@ async function runCanvasVideoTask(
   } catch (e) {
     if (e instanceof RunningHubPollDeferred && task.upstreamTaskId) {
       task.retryPollAt = Date.now() + 30_000;
+      if (deps.db) tasks.setWaiting(task.id, true);
       return;
     }
     task.status = "failed";
@@ -336,6 +339,12 @@ async function runCanvasVideoTask(
     task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistVideoTask(task, deps);
     console.error("[canvas-video-task] failed:", task.id, task.error);
+  } finally {
+    if (task.status === "succeeded" || task.status === "failed") {
+      tasks.finish(task.id);
+      // 大图与参考素材已经入账，轮询回执只需结果。
+      task.payload = {};
+    }
   }
 }
 
@@ -364,11 +373,13 @@ export async function recoverInterruptedCanvasTasks(deps: CanvasVideoBridgeDeps)
       if (tasks.has(row.task_id)) return;
       const saved = readCanvasTask<CanvasVideoResult>(db, row.task_id, row.user_id);
       if (!saved || !["queued", "running"].includes(saved.status)) return;
+      // 启动时避免全量抢占，未放行的付费记录在用户下一次 GET 继续接管。
+      if (saved.upstreamTaskId && !mediaBudget.available(saved.userId)) return;
       const task: CanvasVideoTask = {
         ...saved, payload: (saved.payload || {}) as CanvasVideoPayload,
         created_at: saved.createdAt, updated_at: saved.updatedAt,
       };
-      tasks.set(task.id, task);
+      if (saved.upstreamTaskId) tasks.start(task.id, task);
       task.queryPath = row.upstream_query_path;
       await resumeCanvasVideo(task, deps);
     } catch {
@@ -383,6 +394,8 @@ async function handleCanvasVideoSync(
   deps: CanvasVideoBridgeDeps
 ): Promise<void> {
   const payload = (req.body || {}) as CanvasVideoPayload;
+  const slot = admitMedia(req.authUser?.id, res);
+  if (!slot) return;
   try {
     validateVideoPayload(payload);
     const result = await executeCanvasVideoJob(req.authUser?.id || "", payload, deps);
@@ -396,7 +409,7 @@ async function handleCanvasVideoSync(
       error: msg,
       ...(err.fidelityIssues ? { fidelity_issues: err.fidelityIssues } : {}),
     });
-  }
+  } finally { slot.close(); }
 }
 
 export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeDeps) {
@@ -427,7 +440,7 @@ export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeD
       let reservation;
       try {
         reservation = reserveCanvasSubmission(deps.db, req.authUser?.id || "", "canvas-video", payload,
-          `canvas_vid_${uuidv4().replace(/-/g, "")}`);
+          `canvas_vid_${uuidv4().replace(/-/g, "")}`, owner => mediaBudget.check(owner));
       } catch (err) {
         if (upgrade && (err as {code?: string}).code === 'SQLITE_CONSTRAINT_UNIQUE')
           return res.status(409).json({ error: '该样片的同规格正片正在升级，请勿重复提交' });
@@ -441,7 +454,7 @@ export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeD
       const task: CanvasVideoTask = {
         ...record, payload, result: null, created_at: now, updated_at: now,
       };
-      tasks.set(taskId, task);
+      tasks.start(taskId, task);
       void runCanvasVideoTask(task, deps, () => executeCanvasVideoJob(task.userId, payload, deps, {
         taskId, createdAt: now, sourceId: upgrade?.upstreamId,
         onUpstreamTaskId(upstreamId) {
@@ -472,7 +485,14 @@ export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeD
         status: "failed",
       });
     }
-    if ("retryPollAt" in task && task.retryPollAt && Date.now() >= task.retryPollAt) {
+    if (!memoryTask && "taskType" in task && task.upstreamTaskId && ["queued", "running"].includes(task.status)) {
+      const slot = admitMedia(userId, res);
+      if (!slot) return;
+      const recovered: CanvasVideoTask = { ...task, payload: task.payload as CanvasVideoPayload,
+        created_at: task.createdAt, updated_at: task.updatedAt };
+      tasks.start(task.id, recovered, slot);
+      void resumeCanvasVideo(recovered, deps);
+    } else if ("retryPollAt" in task && task.retryPollAt && Date.now() >= task.retryPollAt) {
       void resumeCanvasVideo(task, deps);
     }
     // Whitelist public fields even for legacy task results stored before upgrade support.

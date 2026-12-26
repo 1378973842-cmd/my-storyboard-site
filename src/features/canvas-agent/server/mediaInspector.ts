@@ -1,9 +1,9 @@
-import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 import { createRequire } from 'node:module';
-import { mkdirSync, mkdtempSync, readFileSync, existsSync, statSync, writeFileSync, readdirSync, unlinkSync, rmSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, existsSync, statSync, writeFileSync, readdirSync, rmSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { promisify } from 'node:util';
 import sharp from 'sharp';
 import { isTextNodeType, nodePromptForRead } from '../core/referencePrompt.js';
 import { buildGroupMembershipIndex } from '../core/canvasSelection.js';
@@ -11,7 +11,9 @@ import { workspaceDifference } from '../core/contextSerializer.js';
 import { workspaceBodyReader } from './taskLedger.js';
 import { skillAssistant } from '../core/skillAssistant.js';
 import { recallFromMemoryItems } from './agentMemoryStore.js';
-import { runFfmpegTask } from './mediaTaskQueue.js';
+import { mediaDeadline, runFfmpegTask, runMediaProcess } from './mediaTaskQueue.js';
+import { checkedUploadPath, LOCAL_MEDIA_ARGS, registerDerivedFile, resolveUploadsMediaPath, type MediaAccess } from '../../../services/ffmpegMediaTools.js';
+import { MAX_MEDIA_BYTES, readMediaBytes } from '../../../services/mediaSafety.js';
 import type { AgentToolMedia, AIToolDefinition } from '../types.js';
 
 type NodeLike = Record<string, unknown>;
@@ -43,7 +45,6 @@ function recordMedia(media: AgentToolMedia[] | undefined, node: NodeLike, item: 
 const require = createRequire(import.meta.url);
 const ffmpegStatic = require('ffmpeg-static') as string | null;
 const FFMPEG = process.env.FFMPEG_PATH || ffmpegStatic || 'ffmpeg';
-const execFileAsync = promisify(execFile);
 
 const idOf = (value: unknown) => String(value || '').replace(/^(?:three-view|reference):/, '');
 
@@ -160,6 +161,7 @@ export type VideoFrameResult = {
 };
 
 type VideoFrameOptions = {
+  access?: MediaAccess;
   media?: AgentToolMedia[];
   startSec?: number;
   endSec?: number;
@@ -221,7 +223,7 @@ function agentFramesDir(visionRoot: string): string {
   return dir;
 }
 
-async function writeContactSheets(framePaths: string[], outDir: string): Promise<string[]> {
+async function writeContactSheets(framePaths: string[], outDir: string, signal: AbortSignal): Promise<string[]> {
   const cellW = 480;
   const cellH = 270;
   const sheets: string[] = [];
@@ -229,10 +231,11 @@ async function writeContactSheets(framePaths: string[], outDir: string): Promise
     const chunk = framePaths.slice(start, start + 16);
     const composites: Array<{ input: Buffer; left: number; top: number }> = [];
     for (let i = 0; i < chunk.length; i += 1) {
+      signal.throwIfAborted();
       const input = await sharp(chunk[i]).resize(cellW, cellH, { fit: 'cover' }).jpeg({ quality: 86 }).toBuffer();
       composites.push({ input, left: (i % 4) * cellW, top: Math.floor(i / 4) * cellH });
     }
-    const name = `sheet-${Date.now()}-${start / 16}.jpg`;
+    const name = 'sheet-' + randomUUID() + '.jpg';
     await sharp({
       create: { width: cellW * 4, height: cellH * 4, channels: 3, background: { r: 8, g: 8, b: 8 } },
     }).composite(composites).jpeg({ quality: 88 }).toFile(join(outDir, name));
@@ -241,38 +244,20 @@ async function writeContactSheets(framePaths: string[], outDir: string): Promise
   return sheets;
 }
 
-async function downloadRemoteVideo(url: string): Promise<{ path: string; cleanup: () => void }> {
-  const dir = mkdtempSync(join(tmpdir(), 'canvas-agent-video-'));
-  const ext = /\.(mp4|webm|mov|m4v)(?:[?#]|$)/i.exec(url)?.[1]?.toLowerCase() || 'mp4';
-  const target = join(dir, `input.${ext}`);
-  const cleanup = () => {
-    try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
-  };
-  try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (!buffer.length) throw new Error('远程视频为空');
-    writeFileSync(target, buffer);
-    return { path: target, cleanup };
-  } catch (error) {
-    cleanup();
-    throw error;
-  }
-}
-
 export function extractVideoFramesForVision(
   visionRoot: string,
   canvasNodes: NodeLike[],
   options: VideoFrameOptions = {},
 ): Promise<VideoFrameResult> {
-  return runFfmpegTask(() => extractVideoFramesForVisionUnlocked(visionRoot, canvasNodes, options));
+  const signal = mediaDeadline(options.access?.signal, 120_000);
+  return runFfmpegTask(() => extractVideoFramesForVisionUnlocked(visionRoot, canvasNodes, options, signal), { signal });
 }
 
 async function extractVideoFramesForVisionUnlocked(
   visionRoot: string,
   canvasNodes: NodeLike[],
-  options: VideoFrameOptions = {},
+  options: VideoFrameOptions,
+  signal: AbortSignal,
 ): Promise<VideoFrameResult> {
   const videos = canvasNodes.filter((n) => String(n.type || '') === 'video');
   const videoCandidates = videos.reverse().filter((n) => Boolean(videoNodeUrl(n)));
@@ -280,26 +265,32 @@ async function extractVideoFramesForVisionUnlocked(
   if (!latest) {
     return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: '当前画布没有可读取的视频节点（需要真实 mp4/webm/mov 产物）。' };
   }
-  const rawUrl = videoNodeUrl(latest);
-  let file = resolveLocalMediaPath(rawUrl, visionRoot);
-  let cleanupRemote = () => {};
-  if (!file && /^https?:\/\//i.test(rawUrl)) {
-    try {
-      const remote = await downloadRemoteVideo(rawUrl);
-      file = remote.path;
-      cleanupRemote = remote.cleanup;
-    } catch (error) {
-      return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: `远程视频下载失败：${sanitizeErrorForModel(error)}` };
+  const source = authorizedMediaSource(videoNodeUrl(latest), options.access);
+  const scratch = mkdtempSync(join(tmpdir(), 'canvas-agent-frames-'));
+  try {
+    let file: string;
+    if (/^https?:\/\//i.test(source)) {
+      const buffer = await downloadVisionMedia(source, signal);
+      if (!buffer.length) throw new Error('远程视频为空');
+      file = join(scratch, 'input.mp4');
+      writeFileSync(file, buffer);
+    } else {
+      file = resolveUploadsMediaPath(visionRoot, source, options.access);
     }
+    return await extractFramesFromFile(file, latest, visionRoot, scratch, options, signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    if ([403, 413].includes(Number((error as { status?: number }).status))) throw error;
+    return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0,
+      mode: options.mode === 'grid' ? 'grid' : 'overview', error: sanitizeErrorForModel(error) };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
-  if (!file) {
-    return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: `找不到本地视频文件：${rawUrl}` };
-  }
-  let outDir = '';
-  try { outDir = agentFramesDir(visionRoot); } catch (error) {
-    cleanupRemote();
-    return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode: options.mode === 'grid' ? 'grid' : 'overview', error: `无法创建抽帧目录：${sanitizeErrorForModel(error)}` };
-  }
+}
+
+async function extractFramesFromFile(
+  file: string, latest: NodeLike, visionRoot: string, outDir: string, options: VideoFrameOptions, signal: AbortSignal,
+): Promise<VideoFrameResult> {
   const duration = Number(latest.duration) > 0 ? Number(latest.duration) : 10;
   const atSec = Array.isArray(options.atSec)
     ? [...new Set(options.atSec.map(Number).filter((value) => Number.isFinite(value) && value >= 0))].slice(0, 8)
@@ -339,17 +330,18 @@ async function extractVideoFramesForVisionUnlocked(
       ? Math.max(0.04, Math.min(duration, startSec + 4, rawEnd > startSec ? rawEnd : startSec + 4) - startSec)
       : duration;
     const fps = mode === 'every_frame' ? 14 : 1 / everySec;
-    const prefix = `seq-${Date.now()}-`;
+    const prefix = 'seq-' + randomUUID() + '-';
     try {
-      await execFileAsync(FFMPEG, [
-        '-y', '-ss', String(start), '-i', file, '-t', String(span),
+      await runMediaProcess(FFMPEG, [
+        '-y', '-ss', String(start), ...LOCAL_MEDIA_ARGS, '-i', file, '-t', String(span),
         '-vf', `fps=${Number(fps.toFixed(6))}`, '-frames:v', '64', '-q:v', '3',
         join(outDir, `${prefix}%03d.jpg`),
-      ], { timeout: 30000, maxBuffer: 10 * 1024 * 1024 });
+      ], 30_000, signal);
     } catch (error) {
+      signal.throwIfAborted();
       firstError = `ffmpeg 序列抽帧失败：${sanitizeErrorForModel(error)}`;
     }
-    const names = readdirSync(outDir).filter((name) => name.startsWith(prefix) && /\.jpg$/i.test(name)).sort();
+    const names = firstError ? [] : readdirSync(outDir).filter((name) => name.startsWith(prefix) && /\.jpg$/i.test(name)).sort();
     for (let i = 0; i < names.length; i += 1) {
       const target = join(outDir, names[i]);
       if (!existsSync(target) || statSync(target).size <= 0) continue;
@@ -361,18 +353,20 @@ async function extractVideoFramesForVisionUnlocked(
     if (!names.length && !firstError) firstError = 'ffmpeg 未生成任何序列帧。';
   } else {
     for (const sec of times) {
-      const target = join(outDir, `frame-${Date.now()}-${extracted.length}.jpg`);
+      const target = join(outDir, 'frame-' + randomUUID() + '.jpg');
       try {
-        await execFileAsync(FFMPEG, ['-y', '-ss', String(sec), '-i', file, '-frames:v', '1', '-q:v', '3', target], { timeout: 8000 });
+        await runMediaProcess(FFMPEG, [
+          '-y', '-ss', String(sec), ...LOCAL_MEDIA_ARGS, '-i', file, '-frames:v', '1', '-q:v', '3', target,
+        ], 8_000, signal);
         if (existsSync(target) && statSync(target).size > 0) extracted.push({ path: target, time: sec });
         else if (!firstError) firstError = `ffmpeg 未生成有效帧 @ ${sec.toFixed(2)}s`;
       } catch (error) {
+        signal.throwIfAborted();
         if (!firstError) firstError = `ffmpeg 抽帧失败 @ ${sec.toFixed(2)}s：${sanitizeErrorForModel(error)}`;
       }
     }
   }
   if (!extracted.length) {
-    cleanupRemote();
     return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0, mode, error: firstError || 'ffmpeg 未生成任何帧。' };
   }
   const framePaths = extracted.map((item) => item.path);
@@ -380,30 +374,42 @@ async function extractVideoFramesForVisionUnlocked(
   let frames = framePaths.map((item) => `/uploads/agent-frames/${item.split(/[\\/]/).pop()}`);
   if (framePaths.length > 8) {
     try {
-      const sheets = await writeContactSheets(framePaths, outDir);
+      const sheets = await writeContactSheets(framePaths, outDir, signal);
       if (sheets.length) {
         frames = sheets;
         sheetCount = sheets.length;
-        for (const item of framePaths) {
-          try { unlinkSync(item); } catch { /* 清理失败不覆盖已生成的接触表 */ }
-        }
       }
     } catch (error) {
-      if (!firstError) firstError = `接触表生成失败：${sanitizeErrorForModel(error)}`;
+      signal.throwIfAborted();
+      if (!firstError) firstError = '接触表生成失败：' + sanitizeErrorForModel(error);
       frames = frames.slice(0, 8);
-      for (const item of framePaths.slice(8)) {
-        try { unlinkSync(item); } catch { /* ignore */ }
-      }
     }
   }
-  // 接触表合成会删除原单帧，只登记最终保留的文件。
+  // 只有最终保留的帧或接触表离开私有临时目录。先登记再把路径交给模型和用户。
+  signal.throwIfAborted();
+  const destination = agentFramesDir(visionRoot);
+  const published: string[] = [];
+  try {
+    for (const url of frames) {
+      const target = join(destination, basename(url));
+      copyFileSync(join(outDir, basename(url)), target);
+      published.push(target);
+    }
+    const access = options.access;
+    if (access) {
+      if (!access.db || !access.userId) throw Object.assign(new Error('缺少媒体归属信息'), { status: 403 });
+      access.db.transaction(() => frames.forEach(url => registerDerivedFile(url, access)))();
+    }
+  } catch (error) {
+    for (const target of published) rmSync(target, { force: true });
+    throw error;
+  }
   frames.forEach((url, index) => {
-    if (!resolveLocalMediaPath(url, visionRoot)) return;
     recordMedia(options.media, latest, sheetCount
       ? { kind: 'contact_sheet', url }
       : { kind: 'video_frame', url, timestampSec: extracted[index].time });
   });
-  const result = {
+  return {
     frames,
     frameTimestamps: extracted.map((item) => `${item.time.toFixed(2)}s`),
     frameCount: extracted.length,
@@ -411,8 +417,6 @@ async function extractVideoFramesForVisionUnlocked(
     mode,
     ...(firstError ? { error: firstError } : {}),
   };
-  cleanupRemote();
-  return result;
 }
 
 function findImageUrl(value: unknown, depth = 0): string {
@@ -479,68 +483,74 @@ export function extractNodeImageUrl(node: Record<string, unknown> | undefined): 
   return findImageUrl(node);
 }
 
-export function resolveNodeImageForVision(node: Record<string, unknown> | undefined): string {
-  const url = extractNodeImageUrl(node);
-  if (!url || url.startsWith('data:image/')) return url;
-  if (/^https?:\/\//.test(url) && !/localhost|127\.0\.0\.1/.test(url)) return url;
-  const rel = url.replace(/^https?:\/\/[^/]+/, '').replace(/^\//, '');
-  const candidates = [rel, `public/${rel}`, `data/${rel}`, join(process.cwd(), 'public', rel), join(process.cwd(), 'data', rel)];
-  for (const candidate of candidates) {
-    try {
-      if (!existsSync(candidate)) continue;
-      const buf = readFileSync(candidate);
-      const mime = /\.png$/i.test(candidate) ? 'image/png' : /\.webp$/i.test(candidate) ? 'image/webp' : 'image/jpeg';
-      return `data:${mime};base64,${buf.toString('base64')}`;
-    } catch { /* try next */ }
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((part) => Number(part));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function isPrivateIpOrHost(rawHostname: string): boolean {
+  const host = rawHostname.replace(/^\[|\]$/g, '').trim().toLowerCase();
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
   }
-  return url;
-}
-
-function isInsideRoot(root: string, candidate: string): boolean {
-  const rel = relative(resolve(root), resolve(candidate));
-  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
-}
-
-/**
- * 站内 /uploads 的实际文件可能在 project/uploads、project/public/uploads，
- * 也可能在 visionRoot 的上一级。视频与图片共用同一套边界校验。
- */
-export function resolveLocalMediaPath(url: string, visionRoot: string): string {
-  const raw = String(url || '').trim();
-  if (!raw || /^data:/i.test(raw)) return '';
-  const localOrigin = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(\/.*)$/i.exec(raw);
-  if (localOrigin) return resolveLocalMediaPath(localOrigin[1], visionRoot);
-  if (/^https?:\/\//i.test(raw)) return '';
-  const clean = raw.split(/[?#]/)[0].replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!clean || clean.includes('\0') || clean.split('/').includes('..') || isAbsolute(clean)) return '';
-  const roots = [...new Set([
-    visionRoot,
-    process.cwd(),
-    join(visionRoot, 'public'),
-    join(process.cwd(), 'public'),
-    resolve(visionRoot, '..'),
-  ].map((root) => resolve(root)))];
-  for (const root of roots) {
-    const candidate = resolve(root, clean);
-    if (!isInsideRoot(root, candidate)) continue;
-    try {
-      if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
-    } catch { /* try next root */ }
+  const ipVersion = isIP(host);
+  if (ipVersion === 4) return isPrivateIpv4(host);
+  if (ipVersion === 6) {
+    if (host === '::1' || host === '::') return true;
+    if (/^(?:fc|fd|fe8|fe9|fea|feb)/i.test(host)) return true;
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(host);
+    if (mapped) return isPrivateIpv4(mapped[1]);
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+    }
   }
-  return '';
+  return false;
 }
 
-/**
- * 站内 /uploads 的实际文件可能在 project/uploads，也可能在 project/public/uploads。
- * 按真实存在性依次解析，并做根目录边界校验，避免 ../ 越界。
- */
-export function resolveLocalImagePath(url: string, visionRoot: string): string {
-  return resolveLocalMediaPath(url, visionRoot);
+// 内部地址在任何读取、缓存命中或转存前先验归属，外部地址禁用自动跳转。
+export function authorizedMediaSource(input: string, access?: MediaAccess): string {
+  const raw = String(input || '').trim();
+  if (/^data:image\//i.test(raw)) return raw;
+  if (/^https?:\/\//i.test(raw)) {
+    const parsed = new URL(raw);
+    if (!parsed.pathname.startsWith('/uploads/')) {
+      if (isPrivateIpOrHost(parsed.hostname) || parsed.username || parsed.password) {
+        throw Object.assign(new Error('拒绝访问内网或本地地址'), { status: 403 });
+      }
+      return raw;
+    }
+  }
+  return checkedUploadPath(raw, access);
 }
 
-function cropOutputDir(localPath: string): string {
-  if (localPath && /(?:^|[\\/])uploads[\\/]canvas[\\/]/i.test(localPath)) return dirname(localPath);
-  return join(process.cwd(), 'public', 'uploads', 'canvas');
+function visibleUrl(raw: string, access?: MediaAccess) {
+  if (!raw || !access) return raw;
+  try { authorizedMediaSource(raw, access); return raw; } catch { return ''; }
+}
+
+export async function downloadVisionMedia(url: string, signal?: AbortSignal, maxBytes?: number) {
+  const response = await fetch(url, { signal: mediaDeadline(signal, 30_000), redirect: 'error' });
+  if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
+    throw new Error('读取媒体失败：HTTP ' + response.status);
+  }
+  return readMediaBytes(response, maxBytes);
+}
+
+export function resolveLocalMediaPath(url: string, visionRoot: string, access?: MediaAccess): string {
+  try { return resolveUploadsMediaPath(visionRoot, url, access); }
+  catch { return ''; }
 }
 
 export const runtimeInspectionTools: AIToolDefinition[] = [
@@ -798,7 +808,7 @@ export async function executeInspectionTool(
   visionInputs: string[],
   visionRoot: string,
   memoryItems: Array<{ kind: string; key: string; value: string; source?: string; scope?: 'project' | 'user'; updated_at?: number }> = [],
-  context: { root?: string; canvasId?: string; taskSummary?: string; media?: AgentToolMedia[];
+  context: { access?: MediaAccess; root?: string; canvasId?: string; taskSummary?: string; media?: AgentToolMedia[];
     onImage?: (url: string, source: string, nodeId: string, crop: number[] | null) => void } = {},
 ): Promise<string> {
   let args: Record<string, unknown> = {};
@@ -807,6 +817,7 @@ export async function executeInspectionTool(
     try {
       return JSON.stringify(skillAssistant(args, {
         projectRoot: context.root || process.cwd(),
+        userId: context.access?.userId,
         canvasNodes,
         taskSummary: context.taskSummary || '',
       }));
@@ -825,14 +836,14 @@ export async function executeInspectionTool(
   const summary = (includePrompt = true) => selected.slice(0, 100).map((n) => {
     const summaryUrl = n.type === 'video'
       ? videoNodeUrl(n)
-      : (String(n.url || '') || resolveNodeImageForVision(n));
+      : (String(n.url || '') || extractNodeImageUrl(n));
     return {
       id: n.id, type: n.type, title: nodeText(n.title, 160), model: nodeText(n.model, 120), duration: n.duration,
       ratio: n.ratio, resolution: n.resolution, runStatus: n.runStatus,
       ...membership.fields(String(n.id)),
       ...workspaceDifference(n, readBody),
       ...(includePrompt ? { prompt: nodeText(nodePromptForRead(n), details ? 6000 : 240) } : {}),
-      agentLastError: nodeText(n.agentLastError, 400), url: sanitizeToolUrl(summaryUrl),
+      agentLastError: nodeText(n.agentLastError, 400), url: sanitizeToolUrl(visibleUrl(summaryUrl, context.access)),
       agentParamClamped: Array.isArray(n.agentParamClamped) ? n.agentParamClamped.slice(0, 8).map(item => ({
         key: nodeText(item?.key, 64), from: nodeText(item?.from, 80), to: nodeText(item?.to, 80), reason: nodeText(item?.reason, 120),
       })) : undefined,
@@ -843,13 +854,13 @@ export async function executeInspectionTool(
     const crop = validateImageCrop(args.crop);
     const imageMeta: Array<Record<string, unknown>> = [];
     for (const n of selected) {
-      const url = resolveNodeImageForVision(n);
+      const url = extractNodeImageUrl(n);
       if (!url) {
         imageMeta.push({ nodeId: n.id, url: '', error: '节点没有可用的图片 URL' });
         continue;
       }
+      const source = authorizedMediaSource(url, context.access);
       let outUrl = url;
-      let localPath = '';
       let metadataWidth = 0;
       let metadataHeight = 0;
       try {
@@ -857,11 +868,11 @@ export async function executeInspectionTool(
         if (/^data:image\//i.test(url)) {
           const encoded = url.split(',')[1] || '';
           buffer = Buffer.from(encoded, 'base64');
-        } else if (/^https?:\/\//i.test(url)) {
-          buffer = Buffer.from(await (await fetch(url)).arrayBuffer());
+        } else if (/^https?:\/\//i.test(source)) {
+          buffer = await downloadVisionMedia(source, context.access?.signal);
         } else {
-          localPath = resolveLocalImagePath(url, visionRoot);
-          if (!localPath) throw new Error(`本地图片不存在或路径越界：${url}`);
+          const localPath = resolveUploadsMediaPath(visionRoot, source, context.access);
+          if (statSync(localPath).size > MAX_MEDIA_BYTES) throw Object.assign(new Error('媒体超过大小上限'), { status: 413 });
           buffer = readFileSync(localPath);
         }
         const metadata = await sharp(buffer).metadata();
@@ -874,11 +885,18 @@ export async function executeInspectionTool(
           const top = Math.max(0, Math.floor(crop[1] * height));
           const cropWidth = Math.max(1, Math.min(width - left, Math.floor((crop[2] - crop[0]) * width)));
           const cropHeight = Math.max(1, Math.min(height - top, Math.floor((crop[3] - crop[1]) * height)));
-          const dir = cropOutputDir(localPath);
+          const dir = join(visionRoot, 'public', 'uploads', 'canvas');
           mkdirSync(dir, { recursive: true });
-          const filename = `vision-crop-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.jpg`;
-          await sharp(buffer).extract({ left, top, width: cropWidth, height: cropHeight }).jpeg({ quality: 95 }).toFile(join(dir, filename));
-          outUrl = `/uploads/canvas/${filename}`;
+          const filename = 'vision-crop-' + randomUUID() + '.jpg';
+          const output = join(dir, filename);
+          outUrl = '/uploads/canvas/' + filename;
+          try {
+            await sharp(buffer).extract({ left, top, width: cropWidth, height: cropHeight }).jpeg({ quality: 95 }).toFile(output);
+            if (context.access) registerDerivedFile(outUrl, context.access);
+          } catch (error) {
+            rmSync(output, { force: true });
+            throw error;
+          }
         }
         if (!visionInputs.includes(outUrl)) visionInputs.push(outUrl);
         context.onImage?.(outUrl, url, String(n.id), crop);
@@ -892,6 +910,8 @@ export async function executeInspectionTool(
           ...(crop ? { crop } : {}),
         });
       } catch (error) {
+        context.access?.signal?.throwIfAborted();
+        if ([403, 413].includes(Number((error as { status?: number }).status))) throw error;
         // 无法读取的图像仍交给后续视觉层处理，不阻断工具循环。
         // 保底：即使 sharp 读取/裁切失败，也把原始 URL 交给视觉层，绝不静默丢图。
         if (!visionInputs.includes(url)) visionInputs.push(url);
@@ -918,6 +938,7 @@ export async function executeInspectionTool(
       : undefined;
     const everyFrame = args.everyFrame === true || args.every_frame === true;
     const videoResult = await extractVideoFramesForVision(visionRoot, selected, {
+      access: context.access,
       media: context.media,
       startSec: Number(args.startSec ?? args.start_sec),
       endSec: Number(args.endSec ?? args.end_sec),
@@ -956,7 +977,7 @@ export async function executeInspectionTool(
         lifecycle: state,
         deprecated,
         supersededBy: String(n.supersededBy || ''),
-        url: sanitizeToolUrl(mediaUrl),
+        url: sanitizeToolUrl(visibleUrl(mediaUrl, context.access)),
       }));
     const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
     const page = fitRows(results.slice(offset), 23_000);
@@ -998,7 +1019,7 @@ export async function executeInspectionTool(
         if (nodeType === 'video' || nodeType === 'audio') continue;
         const nodeKey = String(n.id || '').trim();
         if (nodeKey && seenNodeIds.has(nodeKey)) continue;
-        const candidateUrl = extractNodeImageUrl(n);
+        const candidateUrl = visibleUrl(extractNodeImageUrl(n), context.access);
         if (!candidateUrl || /^data:/i.test(candidateUrl) || isVideoLikeUrl(candidateUrl) || candidateUrl.startsWith('blob:')) continue;
         if (seenImageUrls.has(candidateUrl)) continue;
         if (nodeKey) seenNodeIds.add(nodeKey);

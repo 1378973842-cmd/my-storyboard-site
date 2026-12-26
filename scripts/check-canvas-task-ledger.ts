@@ -14,6 +14,17 @@ import type { Express } from "express";
 import { initCanvasMediaUsageSchema, recordMediaUsage } from "../src/features/canvas-agent/server/llmUsageStore.js";
 import { registerCanvasSiteImageRoutes } from "../src/services/canvasSiteImageBridge.js";
 import { queryRunningHubResult, RunningHubPollDeferred } from "../src/services/runningHubStoryboardImage.js";
+import { MediaBudget, mediaBudget, MediaTaskRegistry } from "../src/services/mediaTaskRegistry.js";
+import { registerCanvasImageRepairAgentRoutes } from "../src/services/canvasImageRepairAgentBridge.js";
+import { registerCanvasReplicaAgentRoutes } from "../src/services/canvasReplicaAgentBridge.js";
+import { registerLayerDecomposeRoutes } from "../src/services/layerDecomposeRoutes.js";
+import { registerLayerEditRoutes } from "../src/services/layerEditRoutes.js";
+import { registerSlotsRoutes } from "../src/services/slotsRoutes.js";
+import { registerRunningHubNb3ToolRoutes } from "../src/services/runningHubNb3Tools.js";
+import { registerRunningHubWorkflowRoutes } from "../src/services/runningHubWorkflows.js";
+import { mkdtempSync, rmdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 const db = new Database(":memory:");
 initCanvasTaskLedger(db);
@@ -86,13 +97,15 @@ for (const kind of ["image", "video"] as const) {
 assert.equal(db.prepare("SELECT count(*) FROM canvas_media_usage").pluck().get(), 4);
 
 const originalFetch = globalThis.fetch;
+const scratch = tmpdir();
 const originalEnv = process.env;
 try {
   process.env = { STORYBOARD_IMAGE_API_KEY: "mock-only", STORYBOARD_IMAGE_API_BASE: "https://mock.invalid",
     STORYBOARD_IMAGE_POLL_MS: "1", STORYBOARD_IMAGE_TIMEOUT_MS: "500" };
   let polls = 0, submits = 0;
   const calls = new Map<string, (req: any, res: any) => void>();
-  const app = Object.fromEntries(["post", "get", "delete"].map(method => [method, (url: string, fn: any) => calls.set(method + url, fn)])) as unknown as Express;
+  const app = Object.fromEntries(["post", "get", "delete", "put"].map(method => [method,
+    (url: string, ...handlers: any[]) => calls.set(method + url, handlers.at(-1))])) as unknown as Express;
   const invoke = (route: string, req: unknown) => new Promise<any>(resolve => calls.get(route)!(req, { json: resolve }));
   // 未落绑定的图片任务在重启后仍可仅靠持久化的 upstream_task_id 继续查询。
   saveCanvasTask(db, { ...a.task, id: "recover-image", nodeId: "", payload: { model: "gpt-image-2" }, status: "running" });
@@ -143,6 +156,111 @@ try {
   await assert.rejects(queryRunningHubResult("mock", {}, "task", Date.now() + 80, 1, 5000), RunningHubPollDeferred);
   assert.ok(aborted);
   console.log("[U7.4b] scoped slot and usage dedup, unbound recovery, transient query retry, upstream id and deadline: ok");
+
+  // U7.4c: 休眠任务恢复时只查已存地址，不重复提交。
+  saveCanvasTask(db, { ...a.task, id: "sleep-image", nodeId: "", payload: { model: "gpt-image-2" }, status: "running" });
+  saveCanvasTaskUpstreamId(db, "sleep-image", "remote-id", "/saved/query");
+  let adopted = 0;
+  globalThis.fetch = async (url, init) => {
+    assert.equal(String(url), "https://mock.invalid/saved/query");
+    assert.equal(JSON.parse(String(init?.body)).taskId, "remote-id");
+    adopted++;
+    return Response.json({ status: "SUCCESS", results: [{url: "https://mock.invalid/sleep.png"}] });
+  };
+  const takeover = {authUser:{id:"u"}, params:{taskId:"sleep-image"}};
+  await invoke("get/api/canvas-image-tasks/:taskId", takeover);
+  const sleepRead = () => readCanvasTask(db, "sleep-image", "u");
+  for (let i = 0; i < 50 && sleepRead()?.status === "running"; i++) await new Promise(resolve => setTimeout(resolve, 2));
+  assert.equal(sleepRead()?.status, "succeeded");
+  assert.equal(adopted, 1);
+
+  // TTL 和容量只淘汰终态与停止轮询的任务，过期后按用户和类型回读回执。
+  globalThis.fetch = async () => assert.fail("授权和配额拒绝必须先于任何上游请求");
+  const tiny = new MediaBudget(2, 3);
+  const free = [tiny.acquire("u"), tiny.acquire("u")];
+  assert.throws(() => tiny.acquire("u"), { status: 429 });
+  free.push(tiny.acquire("second"));
+  assert.throws(() => tiny.acquire("third"), { status: 429 });
+  free.forEach(release => { release(); release(); });
+  tiny.acquire("u")();
+
+  const cache = new MediaTaskRegistry<{userId:string; value:number}>("test-cache", undefined, 1, 5000);
+  cache.start("active", {userId:"u", value:0});
+  for (const id of ["older","newer"]) {
+    cache.start(id, {userId:"u", value:1});
+    cache.finish(id, db);
+  }
+  assert.ok(cache.has("newer") && !cache.has("older") && cache.has("active"));
+  assert.equal(cache.owned(db, "older", "u")?.value, 1);
+  assert.equal(cache.owned(db, "older", "other"), undefined);
+  cache.sweep(Date.now() + 5001);
+  assert.ok(!cache.has("newer") && cache.has("active"));
+  cache.start("sleep", {userId:"u", value:2});
+  cache.setWaiting("sleep", true);
+  cache.sweep(Date.now() + 30*60_000 + 1);
+  assert.ok(!cache.has("sleep") && cache.has("active"));
+  cache.finish("active", db, true);
+  assert.equal(readCanvasTask(db, "test-cache:active", "u")?.status, "failed");
+
+  const probe = (route: string, req: unknown) => new Promise<{status:number, body:any}>(resolve => {
+    let status = 200;
+    calls.get(route)!(req, {status(n:number) { status = n; return this; }, json(body:unknown) { resolve({status, body}); }});
+  });
+  const bind = (user: string, task: string, canvas = "canvas-a") => probe("post/api/canvas-task-ledger", {
+    authUser: { id: user }, body: { task_id: task, canvas_id: canvas, info: { genNodeId: "n" } },
+  });
+  assert.equal((await bind("u", pending.task.id)).status, 200);
+  assert.equal((await bind("other", pending.task.id, "canvas-b")).status, 404);
+  assert.equal((await bind("u", pending.task.id, "canvas-b")).status, 409);
+  assert.deepEqual(db.prepare("SELECT user_id, canvas_id FROM canvas_task_bindings WHERE task_id = ?").all(pending.task.id),
+    [{ user_id: "u", canvas_id: "canvas-a" }]);
+  // 仅在内存中运行且尚无 SQLite 回执的旧任务依然允许保存绑定。
+  assert.equal((await bind("u", "replica_legacy")).status, 200);
+  const slots = Array.from({length:mediaBudget.perUser}, () => mediaBudget.acquire("u"));
+  try {
+    const create = (body: unknown) => probe("post/api/canvas-image-tasks", {authUser:{id:"u"}, body});
+    assert.equal((await create(slot)).body.task_id, a.task.id); // 幂等回放不消费新配额
+    const before = db.prepare("SELECT count(*) FROM canvas_tasks").pluck().get();
+    assert.equal((await create({...slot, idempotencyKey:"over-limit"})).status, 429);
+    assert.equal(db.prepare("SELECT count(*) FROM canvas_tasks").pluck().get(), before);
+    assert.equal((await probe("post/api/online-image",{authUser:{id:"u"}})).status,429);
+    const retry = {authUser:{id:"u"}, params:{taskId:pending.task.id}};
+    assert.equal((await probe("get/api/canvas-image-tasks/:taskId", retry)).status, 429);
+    assert.equal(readCanvasTask(db, pending.task.id, "u")?.status, "queued");
+  } finally {
+    slots.forEach(release => release());
+  }
+  const projectRoot = mkdtempSync(path.join(scratch, "media-scope-"));
+  const deps = {db, projectRoot, persistImage: async () => assert.fail("读回执不可触发转存")};
+  registerCanvasReplicaAgentRoutes(app, deps);
+  registerCanvasImageRepairAgentRoutes(app, deps);
+  registerLayerDecomposeRoutes(app, deps);
+  registerLayerEditRoutes(app, deps);
+  registerSlotsRoutes(app, deps);
+  registerRunningHubNb3ToolRoutes(app, deps);
+  registerRunningHubWorkflowRoutes(app, deps);
+  rmdirSync(path.join(projectRoot, "data"));
+  rmdirSync(projectRoot);
+  for (const [kind, route] of [
+    ["replica-agent", "/api/canvas/replica-agent-tasks/:taskId"],
+    ["repair-agent", "/api/canvas/image-repair-agent-tasks/:taskId"],
+    ["layer-decompose", "/api/ai/layer-decompose/status"],
+    ["layer-edit", "/api/ai/layer-edit/status"],
+    ["slots-nb3", "/api/slots/nb3/status"],
+    ["nb3-tool", "/api/runninghub/v2/nb3-tool/status"],
+    ["rh-workflow", "/api/runninghub/query"],
+  ]) {
+    const taskId = "known-" + kind;
+    const result = { userId:"owner", id:taskId, status:"SUCCESS", imageUrl:"/ok", final:{status:"SUCCESS"} };
+    saveCanvasTask(db, {...a.task, id:kind+":"+taskId, taskType:kind, userId:"owner", result, status:"succeeded"});
+    assert.equal((await bind("stranger", taskId)).status, 404, kind);
+    assert.equal((await bind("owner", taskId)).status, 200, kind);
+    const req = {query:{taskId}, params:{taskId}, authUser:{id:"stranger", role:"admin"}};
+    assert.equal((await probe("get"+route, req)).status, 404, route);
+    if (route.endsWith(":taskId")) assert.equal((await probe("post"+route+"/cancel",req)).status,404);
+    assert.equal((await probe("get"+route, {...req,authUser:{id:"owner"}})).status,200,route);
+  }
+  console.log("[U7.4c] media TTL, capacity, SQLite fallback, scoped bindings/reads/cancel and shared 429 quota: ok");
 } finally {
   process.env = originalEnv;
   globalThis.fetch = originalFetch;

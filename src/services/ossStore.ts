@@ -1,6 +1,8 @@
 import path from "path";
 import { existsSync, readFileSync, statSync } from "fs";
 import OSS from "ali-oss";
+import { assertMediaRead } from './resourceAccess.js';
+import { MAX_MEDIA_BYTES } from './mediaSafety.js';
 
 type OssClient = OSS;
 
@@ -53,21 +55,31 @@ export async function readUploadsBytes(
 ): Promise<{ buffer: Buffer; mime: string; filename: string } | null> {
   const normalized = normalizeInternalPath(internalPath);
   if (!normalized) return null;
+  assertMediaRead(normalized);
   const rel = normalized.slice("/uploads/".length);
   const abs = path.join(projectRoot, "public", "uploads", rel);
   const root = path.join(projectRoot, "public", "uploads");
   if (!abs.startsWith(root)) return null;
   if (existsSync(abs)) {
+    if (statSync(abs).size > MAX_MEDIA_BYTES) throw Object.assign(new Error("媒体超过大小上限"), {status:413});
     return { buffer: readFileSync(abs), mime: mimeFromUploadsRel(rel), filename: path.basename(abs) };
   }
   if (!isOssEnabled()) return null;
   try {
-    const r = await getClient().get(mapUploadsPathToKey(normalized));
-    const raw = r.content;
-    const buffer = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as Uint8Array);
+    const result = await streamUploadsObject(normalized);
+    if (!result) return null;
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const part of result.stream) {
+      size += part.length;
+      if (size > MAX_MEDIA_BYTES) throw Object.assign(new Error("媒体超过大小上限"), {status:413});
+      chunks.push(Buffer.from(part));
+    }
+    const buffer = Buffer.concat(chunks, size);
     if (!buffer.length) return null;
     return { buffer, mime: mimeFromUploadsRel(rel), filename: path.basename(rel) };
-  } catch {
+  } catch (error) {
+    if ((error as { status?: number })?.status === 413) throw error;
     return null;
   }
 }
@@ -177,6 +189,7 @@ export function signUploadsUrl(
   if (!isOssEnabled()) {
     return internalPath;
   }
+  assertMediaRead(internalPath);
   const key = mapUploadsPathToKey(internalPath);
   const ttl = Number(opts.ttlSeconds || process.env.OSS_SIGN_TTL_SECONDS || 3600);
   const now = Math.floor(Date.now() / 1000);
@@ -214,6 +227,11 @@ function ossCorsOrigins(): string[] {
     "http://127.0.0.1:3005",
     ...extra,
   ];
+}
+
+export async function removePendingUpload(path: string) {
+  if (!/^\/uploads\/pending\/[a-f0-9]{64}\/[a-f0-9]{32}$/.test(path)) return;
+  await getClient().delete(mapUploadsPathToKey(path));
 }
 
 /** 允许浏览器 GET 签名图 / PUT 直传。无 PutBucketCORS 权限时只打日志，不挡启动。 */

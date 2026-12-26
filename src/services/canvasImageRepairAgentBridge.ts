@@ -2,6 +2,8 @@ import type { Express, Request, RequestHandler } from "express";
 import sharp from "sharp";
 import { v4 as uuidv4 } from "uuid";
 import { readUploadsBytes } from "./ossStore.js";
+import { admitMedia, MediaTaskRegistry, type MediaDb } from "./mediaTaskRegistry.js";
+import { readMediaBytes } from "./mediaSafety.js";
 import {
   augmentChatCompletionsBody,
   extractTextLlmMessageContent,
@@ -54,6 +56,7 @@ type ImageRepairTaskStatus =
 
 type ImageRepairTask = {
   id: string;
+  userId: string;
   status: ImageRepairTaskStatus;
   stage_label: string;
   created_at: number;
@@ -85,9 +88,10 @@ export type ImageRepairAgentBridgeDeps = {
   projectRoot: string;
   persistImage: (url: string, meta?: { userId?: string }) => Promise<string>;
   requireGate?: RequestHandler;
+  db?: MediaDb;
 };
 
-const tasks = new Map<string, ImageRepairTask>();
+const tasks = new MediaTaskRegistry<ImageRepairTask>("repair-agent");
 
 const VISION_MAX_EDGE = Math.max(512, Number(process.env.GEMINI_VISION_MAX_EDGE || 1536) || 1536);
 const VISION_JPEG_QUALITY = Math.min(95, Math.max(50, Number(process.env.GEMINI_VISION_JPEG_QUALITY || 82) || 82));
@@ -148,9 +152,9 @@ async function readImageBuffer(projectRoot: string, input: string): Promise<Buff
     return got.buffer;
   }
   if (/^https?:\/\//i.test(normalized) && isPublicRunningHubImageUrl(normalized)) {
-    const resp = await fetch(normalized);
+    const resp = await fetch(normalized, { signal: AbortSignal.timeout(45_000), redirect: "error" });
     if (!resp.ok) throw new Error(`拉取图片失败 (${resp.status})`);
-    return Buffer.from(await resp.arrayBuffer());
+    return readMediaBytes(resp);
   }
   throw new Error("无法读取图片");
 }
@@ -362,6 +366,7 @@ async function runImageRepairTask(
     });
     if (isImageRepairTaskCancelled(task)) return;
     task.lineart_image_url = await persistOwned(lineartUpstream);
+    if (isImageRepairTaskCancelled(task)) return;
 
     task.status = "processing_blur";
     task.stage_label = "正在生成模糊固有色参考…";
@@ -375,6 +380,7 @@ async function runImageRepairTask(
     });
     if (isImageRepairTaskCancelled(task)) return;
     task.blur_image_url = await persistOwned(blurUpstream);
+    if (isImageRepairTaskCancelled(task)) return;
 
     task.status = "processing_composite";
     task.stage_label = "正在合成修复画面…";
@@ -390,6 +396,7 @@ async function runImageRepairTask(
     });
     if (isImageRepairTaskCancelled(task)) return;
     task.final_image_url = await persistOwned(compositeUpstream);
+    if (isImageRepairTaskCancelled(task)) return;
 
     task.status = "completed";
     task.stage_label = "完成";
@@ -417,8 +424,11 @@ export function registerCanvasImageRepairAgentRoutes(app: Express, deps: ImageRe
 
     const taskId = `repair_${uuidv4().replace(/-/g, "")}`;
     const now = Date.now();
-    tasks.set(taskId, {
+    const slot = admitMedia(req.authUser?.id, res);
+    if (!slot) return;
+    const task: ImageRepairTask = {
       id: taskId,
+      userId: slot.userId,
       status: "processing_reverse",
       stage_label: "正在反推生成逻辑…",
       created_at: now,
@@ -428,14 +438,20 @@ export function registerCanvasImageRepairAgentRoutes(app: Express, deps: ImageRe
       blur_image_url: "",
       final_image_url: "",
       error: "",
-    });
-
-    void runImageRepairTask(taskId, req, body, deps);
+    };
+    tasks.start(taskId, task, slot);
+    void runImageRepairTask(taskId, req, body, deps).catch(() => {
+      if (isImageRepairTaskCancelled(task)) return;
+      task.status = "failed";
+      task.error = "任务初始化失败";
+      task.stage_label = "失败";
+      task.updated_at = Date.now();
+    }).finally(() => tasks.finish(taskId, deps.db, task.status !== "completed"));
     return res.json({ task_id: taskId, status: "processing_reverse" });
   });
 
   app.get("/api/canvas/image-repair-agent-tasks/:taskId", ...(gate ? [gate] : []), (req, res) => {
-    const task = tasks.get(req.params.taskId);
+    const task = tasks.owned(deps.db, req.params.taskId, req.authUser?.id);
     if (!task) {
       return res.status(404).json({
         error: "修图 Agent 任务不存在，可能服务已重启或任务已过期",
@@ -455,7 +471,7 @@ export function registerCanvasImageRepairAgentRoutes(app: Express, deps: ImageRe
   });
 
   app.post("/api/canvas/image-repair-agent-tasks/:taskId/cancel", ...(gate ? [gate] : []), (req, res) => {
-    const task = tasks.get(req.params.taskId);
+    const task = tasks.owned(deps.db, req.params.taskId, req.authUser?.id);
     if (!task) {
       return res.status(404).json({ error: "修图 Agent 任务不存在", status: "failed" });
     }

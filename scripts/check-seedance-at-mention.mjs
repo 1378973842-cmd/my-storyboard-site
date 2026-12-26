@@ -21,6 +21,7 @@ function section(start, end) {
   return engine.slice(i, j);
 }
 
+assert(engine.slice(engine.indexOf('export function disposeInfiniteCanvasEngine(')).includes('removeImageGenDock();'));
 function exerciseEditor() {
   let checks = 0;
   function check(value, label) {
@@ -180,6 +181,48 @@ function exerciseEditor() {
   check(find('[data-video-toggle="draft"]'), 'preview mode');
   find('.video-spec').dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',bubbles:true}));
   check(find('.video-spec-panel').hidden, 'Escape');
+
+  // Exercise the real remount and teardown paths, including the document-level select portal.
+  const menuSignals = new Set();
+  const add = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function(type, fn, options) {
+    if ((this === document || this === window) && options?.signal) menuSignals.add(options.signal);
+    return add.call(this, type, fn, options);
+  };
+  const zoom = host => host.dispatchEvent(new WheelEvent('wheel', {ctrlKey:true, cancelable:true}));
+  try {
+    for (let i = 0; i < 12; i++) {
+      const old = imageGenDockEl;
+      old.style.cssText = 'position:fixed;left:0;top:0';
+      const model = find('.video-model');
+      const quantity = find('.gen-dock-count-input');
+      const editor = find('.gen-dock-prompt');
+      editor.dispatchEvent(new MouseEvent('mousedown'));
+      check(textSelectionGuard?.el === editor && !zoom(old), 'active dock wheel and selection');
+      click('.gen-dock-chip-model button');
+      check(document.querySelector('.canvas-custom-select-menu-portal') && menuSignals.size === i+1, 'one menu signal per open');
+      if (i % 3 === 1) removeImageGenDock({animate:true});
+      if (i % 3 === 2) {
+        imageGenDockEl = null;
+        purgeOrphanImageGenDocks();
+      }
+      remountImageGenDock(preset);
+      check(!textSelectionGuard && !old.isConnected && zoom(old) && !quantity.onwheel, 'stale host released');
+      check(!model.__canvasCustomSelect && !document.querySelector('.canvas-custom-select-menu-portal')
+        && [...menuSignals].every(signal => signal.aborted), 'menu and global bindings released');
+      check(disposers.length === 0 && board.querySelectorAll('.image-gen-dock-host').length === 1, 'no disposal backlog');
+    }
+    // The first position() can synchronously close a zero-sized trigger before bind returns.
+    const hiddenTrigger = find('.gen-dock-chip-model button');
+    hiddenTrigger.style.display = 'none';
+    hiddenTrigger.click();
+    check(menuSignals.size === 13 && [...menuSignals].every(signal => signal.aborted)
+      && !hiddenTrigger.hasAttribute('aria-activedescendant'), 'synchronous select close releases listeners');
+    removeImageGenDock();
+    check(!board.querySelector('.image-gen-dock-host'), 'final dock removed');
+  } finally {
+    EventTarget.prototype.addEventListener = add;
+  }
   return checks;
 }
 
@@ -190,7 +233,7 @@ import { buildVideoReferenceIndex, bindLegacyVideoPrompt, videoPromptParts, comp
 import { referenceCapsuleLabel, referenceConnectionOrder } from './src/features/canvas-agent/core/referencePrompt.ts';
 const nodes=[], connections=[], canvas={id:'sample'}, loopContext=null, missingAssetUrls=new Set();
 let saves=0, sparkAtPickerState=null;
-const scheduleSave=()=>saves++, touchBoardInteraction=()=>{}, bindScrollableText=()=>{};
+const scheduleSave=()=>saves++, touchBoardInteraction=()=>{};
 const langIsEn=()=>false, tr=s=>s, escapeHtml=s=>s, escapeAttr=s=>s;
 const canvasThumbUrl=()=> 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=';
 const resolveVideoProviderId=s=>s, providerVideoModels=()=>DEFAULT_VIDEO_MODELS, uniqueModels=ids=>[...new Set(ids)];
@@ -199,16 +242,13 @@ const agentGenRunActionsHtml=noop, cascadeBtnHtml=()=>'', retryBarHtml=()=>'';
 const videoProviderOptions=()=>'<option>RunningHub</option>';
 const renderGenDockImageInputs=noop, annotateVideoDockFrameRoles=noop, bindCascadeButtons=noop;
 const morphEmptyGenStageToConsoleRatio=noop;
-let imageGenDockNodeId='', imageGenDockEl;
-function remountImageGenDock(node) {
-  imageGenDockEl?.remove();
-  imageGenDockNodeId=node.id;
-  imageGenDockEl=document.createElement('div');
-  imageGenDockEl.innerHTML=videoDockShellHtml(node);
-  document.body.append(imageGenDockEl);
-  bindVideoDockControls(imageGenDockEl,node);
-  mountCanvasCustomSelects(imageGenDockEl);
-}
+let imageGenDockNodeId='', imageGenDockEl, textSelectionGuard=null;
+const board=document.body, canvasRoot=board, nodesEl=null, disposers=[];
+const scheduleImageGenDockFollow=noop, refreshIcons=noop;
+${section('function on(target, type, handler, opts)', '// ---- Custom tooltip')}
+${section('function bindScrollableText(', 'function startLLMPaneResize(')}
+${section('function playCanvasChromeEnter(', 'function positionImageGenDock(')}
+${section('function remountImageGenDock(', 'function syncImageGenDock(')}
 const CANVAS_MEDIA_OUTPUT_TYPES=['video'], isGenConsoleNode=()=>true, generatorPreviewUrls=n=>n.previews;
 const outputImageName=s=>s, outputUrlValue=s=>s, isImageStackNode=n=>n.type==='stack', isMxShellFamilyAgent=()=>false;
 ${section('const DEFAULT_VIDEO_MODELS', 'const AGENT_VIDEO_PARAM_CLAMP_REASONS')}
@@ -242,7 +282,7 @@ try {
   assert.equal(result.status, 0, result.error?.message);
   const output = result.stdout.match(/<body>([^<]*)<\/body>/)?.[1];
   assert.match(output || '', /^PASS \d+$/, output || 'Browser harness did not finish');
-  console.log('check-seedance-at-mention:', output, 'DOM checks (picker, capsules, reorder, lazy migration, stale inputs, presets, counter)');
+  console.log('check-seedance-at-mention:', output, 'DOM checks (picker, capsules, reorder, lazy migration, stale inputs, presets, counter, dock teardown)');
 } finally {
   fs.rmSync(dir, { recursive:true, force:true, maxRetries:4 });
 }

@@ -7,6 +7,8 @@
 import type { Express, Request, RequestHandler, Response } from "express";
 import sharp from "sharp";
 import { v4 as uuidv4 } from "uuid";
+import { admitMedia, MediaTaskRegistry, type MediaDb } from "./mediaTaskRegistry.js";
+import { readMediaBytes } from "./mediaSafety.js";
 import {
   assertNb3Upsample8kMinEdge,
   getStoryboardImageEnv,
@@ -30,6 +32,7 @@ export type Nb3ToolSubmitInput = {
 export type RunningHubNb3ToolRouteDeps = {
   projectRoot: string;
   requireGate?: RequestHandler;
+  db?: MediaDb;
   persistImage: (input: string, userId?: string) => Promise<string>;
 };
 
@@ -46,15 +49,7 @@ type Nb3ToolTask = {
   error?: string;
 };
 
-const TASK_TTL_MS = 30 * 60 * 1000;
-const tasks = new Map<string, Nb3ToolTask>();
-
-function pruneTasks(): void {
-  const cutoff = Date.now() - TASK_TTL_MS;
-  for (const [id, task] of tasks) {
-    if (task.updatedAt < cutoff) tasks.delete(id);
-  }
-}
+const tasks = new MediaTaskRegistry<Nb3ToolTask>("nb3-tool");
 
 export function selectAutoNb3Resolution(origW: number, origH: number): "1K" | "2K" | "4K" {
   const maxEdge = Math.max(Number(origW || 0), Number(origH || 0));
@@ -123,11 +118,11 @@ export function validateNb3ToolSubmitPayload(raw: Record<string, unknown>): Nb3T
 }
 
 async function downloadRemoteBuffer(url: string): Promise<Buffer> {
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(45_000) });
   if (!res.ok) throw new Error(`下载上游生成结果失败 (${res.status})`);
-  const arr = await res.arrayBuffer();
+  const arr = await readMediaBytes(res);
   if (!arr.byteLength) throw new Error("上游生成结果为空");
-  return Buffer.from(arr);
+  return arr;
 }
 
 async function runNb3ToolAsync(
@@ -295,19 +290,20 @@ export function registerRunningHubNb3ToolRoutes(
           return res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
         }
       }
-      pruneTasks();
+      const slot = admitMedia(req.authUser?.id, res);
+      if (!slot) return;
       const taskId = `nb3_tool_${uuidv4().replace(/-/g, "")}`;
       const now = Date.now();
       const task: Nb3ToolTask = {
         taskId,
-        userId: req.authUser?.id || "",
+        userId: slot.userId,
         tool: input.tool,
         status: "RUNNING",
         createdAt: now,
         updatedAt: now,
       };
-      tasks.set(taskId, task);
-      void runNb3ToolAsync(task, input, deps);
+      tasks.start(taskId, task, slot);
+      void runNb3ToolAsync(task, input, deps).finally(() => tasks.finish(taskId, deps.db, task.status === "FAILED"));
       return res.json({ success: true, taskId, status: "RUNNING" });
     } catch (err) {
       const status = Number((err as { status?: unknown }).status) || 400;
@@ -316,14 +312,12 @@ export function registerRunningHubNb3ToolRoutes(
   });
 
   app.get("/api/runninghub/v2/nb3-tool/status", ...(gate ? [gate] : []), (req: Request, res: Response) => {
-    pruneTasks();
     const taskId = String(req.query.taskId || "").trim();
     if (!taskId) {
       return res.status(400).json({ error: "缺少 taskId" });
     }
-    const task = tasks.get(taskId);
-    const user = req.authUser;
-    if (!task || (user && task.userId && task.userId !== user.id && user.role !== "admin")) {
+    const task = tasks.owned(deps.db, taskId, req.authUser?.id);
+    if (!task) {
       return res.status(404).json({ error: "任务不存在或已过期", status: "FAILED" });
     }
     return res.json({

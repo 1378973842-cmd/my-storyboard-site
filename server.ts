@@ -13,9 +13,10 @@ import { fileURLToPath } from "url";
 import {
   registerInfiniteCanvasRoutes,
 } from "./src/services/infiniteCanvasRoutes.js";
+import { detectMedia, readMediaBytes } from "./src/services/mediaSafety.js";
 import { isIntegratedMediaModel } from "./src/features/canvas-agent/core/mediaPricing.js";
 import { recordMediaUsage } from "./src/features/canvas-agent/server/llmUsageStore.js";
-import { readUploadsBytes } from "./src/services/ossStore.js";
+import { ensureOssBucketCors, readUploadsBytes } from "./src/services/ossStore.js";
 import {
   analyzeNineGridReferenceLooks,
   formatNineGridRefLooksForPhaseA,
@@ -60,6 +61,7 @@ import {
 } from "./src/services/studioVoiceBoard.js";
 import {
   initCanvasGenerationsSchema,
+  canAccessUploadPath,
   registerCanvasGenerationsRoutes,
   createPersistImageHandler,
   backfillLegacyGeneratedImageOwnership,
@@ -373,6 +375,9 @@ async function persistAiImageToLocalStorage(
   if (!input) throw new Error("空图片内容");
 
   if (input.startsWith("/uploads/")) {
+    if (!ownerUserId || !canAccessUploadPath(db, input.split("?")[0], ownerUserId)) {
+      throw Object.assign(new Error("素材不存在或无权访问"), { status: 403 });
+    }
     const relFile = input.slice("/uploads/".length).replace(/\\/g, "/");
     if (!relFile || relFile.includes("..")) throw new Error("非法图片路径");
     const uploadsRoot = path.join(projectRoot, "public", "uploads");
@@ -425,7 +430,7 @@ async function persistAiImageToLocalStorage(
         } else if (ct.includes("svg") || /\.svg(?:[?#].*)?$/i.test(input)) {
           mime = "image/svg+xml";
         }
-        const arr = await r.arrayBuffer();
+        const arr = await readMediaBytes(r, maxBytes);
         const byteLength = arr.byteLength;
         if (byteLength <= 0) {
           throw new Error("__PERSIST_EMPTY_BODY__");
@@ -439,7 +444,6 @@ async function persistAiImageToLocalStorage(
           console.warn("[persist-image] unexpected content-type", {
             contentType: ct,
             bytes: byteLength,
-            url: input.slice(0, 160),
           });
         }
         downloaded = Buffer.from(arr);
@@ -454,6 +458,7 @@ async function persistAiImageToLocalStorage(
         lastErr = null;
         break;
       } catch (e) {
+        if ((e as { status?: number })?.status === 413) throw e;
         lastErr = e instanceof Error ? e : new Error(String(e));
         if (attempt < maxAttempts) {
           const delay = retryDelays[attempt - 1] || 4000;
@@ -462,7 +467,6 @@ async function persistAiImageToLocalStorage(
             maxAttempts,
             delay,
             error: lastErr.message,
-            url: input.slice(0, 160),
           });
           await new Promise((resolve) => setTimeout(resolve, delay));
           continue;
@@ -485,7 +489,10 @@ async function persistAiImageToLocalStorage(
     throw new Error("不支持的图片格式（需要 http(s) / data URL / base64）");
   }
 
-  const ext = guessExtFromMime(mime);
+  const actual = detectMedia(buffer);
+  if (actual?.kind !== "image") throw new Error("无法识别图片内容或 SVG 含活动内容");
+  mime = actual.mime;
+  const ext = actual.ext.slice(1);
   const id = uuidv4();
   const filename = `${id}.${ext}`;
   const relativeWebPath = `/uploads/${filename}`;
@@ -506,10 +513,12 @@ async function persistAiImageToLocalStorage(
     console.warn("[persist-image] OSS 上传失败，保留本地", (e as Error)?.message);
   }
   await writeFile(absPath, buffer);
+  if (ownerUserId) recordFileOwnership(db, relativeWebPath, ownerUserId);
 
   // 落盘后同步生成画布渲染用的 WebP 缩略图；SVG 原生矢量跳过转码
   if (ext !== "svg") {
-    await ensureGalleryThumbnail(projectRoot, relativeWebPath);
+    const thumb = await ensureGalleryThumbnail(projectRoot, relativeWebPath);
+    if (ownerUserId && thumb !== relativeWebPath) recordFileOwnership(db, thumb, ownerUserId);
   }
 
   try {
@@ -519,8 +528,6 @@ async function persistAiImageToLocalStorage(
   } catch (e) {
     console.warn("[persist-image] generated_images insert skipped:", e);
   }
-
-  if (ownerUserId) recordFileOwnership(db, relativeWebPath, ownerUserId);
 
   return relativeWebPath;
 }
@@ -563,7 +570,7 @@ async function imageInputToBlob(
     const resp = await fetch(trimmed);
     if (!resp.ok) throw new Error(`拉取图片失败 (${resp.status})`);
     const mime = resp.headers.get("content-type") || "image/png";
-    const ab = await resp.arrayBuffer();
+    const ab = new Uint8Array(await readMediaBytes(resp));
     const blob = new Blob([ab], { type: mime });
     return { blob, filename: `remote.${guessExtFromMime(mime)}` };
   }
@@ -786,10 +793,11 @@ async function startServer() {
   app.use(compression());
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));
+  void ensureOssBucketCors();
   registerProtectedUploadRoutes(app, db, projectRoot, requireAuth);
   app.use(publicStaticExceptUploads(projectRoot));
 
-  const basePersistImage = (url: string) => persistAiImageToLocalStorage(url, projectRoot, db);
+  const basePersistImage = (url: string, owner?: string) => persistAiImageToLocalStorage(url, projectRoot, db, owner);
   const persistImageWithOwner = createPersistImageHandler(db, basePersistImage);
   const persistImageWithBilling = async (
     url: string,
@@ -847,12 +855,12 @@ async function startServer() {
   registerLayerEditRoutes(app, { projectRoot, db, requireGate: requireAuth });
   // 单图工具栏 Nano Banana 3（蒙版重绘 / 高清超分 / 一键抠图）异步路由
   registerRunningHubNb3ToolRoutes(app, {
-    projectRoot,
+    projectRoot, db,
     requireGate: requireAuth,
     persistImage: (input, userId) => persistAiImageToLocalStorage(input, projectRoot, db, userId),
   });
   registerSlotsRoutes(app, {
-    projectRoot,
+    projectRoot, db,
     requireGate: requireAuth,
     persistImage: (input, userId) => persistAiImageToLocalStorage(input, projectRoot, db, userId),
   });
@@ -2361,7 +2369,7 @@ ${pixarInstruction}
         if (key === "transfer-encoding" || key === "connection") return;
         res.setHeader(key, val);
       });
-      const buf = Buffer.from(await upstream.arrayBuffer());
+      const buf = await readMediaBytes(upstream);
       res.send(buf);
     } catch (err) {
       console.error("[canvas-proxy]", err);
@@ -2376,6 +2384,8 @@ ${pixarInstruction}
       root: projectRoot,
       server: {
         middlewareMode: true,
+        fs: { deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/data/**", "**/projects.db*",
+          "**/public/uploads/**", "**/dist/uploads/**", "**/prompts/custom-skills/**", "**/*.diff"] },
         watch: {
           ignored: [
             "**/data/**",

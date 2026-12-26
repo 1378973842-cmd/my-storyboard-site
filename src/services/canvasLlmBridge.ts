@@ -122,10 +122,19 @@ export function registerCanvasLlmRoutes(app: Express, projectRoot: string, gate?
       content: contentParts.length > 1 ? contentParts : message,
     });
 
-    const timeoutMs = Number(process.env.TEXT_API_TIMEOUT_MS || 300000);
+    const configured = Number(process.env.TEXT_API_TIMEOUT_MS || 300000);
+    const timeoutMs = Number.isFinite(configured) && configured > 0 ? Math.min(configured, 2_147_483_647) : 300000;
     const temperatureRaw = Number(payload.temperature);
     const temperature = Number.isFinite(temperatureRaw) ? Math.max(0, Math.min(2, temperatureRaw)) : undefined;
 
+    if (res.destroyed) return;
+    const ctrl = new AbortController();
+    let cancel!: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      cancel = () => { ctrl.abort(); reject(ctrl.signal.reason); };
+    });
+    res.once("close", cancel);
+    const timer = setTimeout(cancel, timeoutMs);
     try {
       console.log("[canvas-llm]", {
         model,
@@ -135,8 +144,6 @@ export function registerCanvasLlmRoutes(app: Express, projectRoot: string, gate?
         temperature,
       });
 
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       const upstreamBody = augmentChatCompletionsBody(model, {
         model,
         messages: upstreamMessages,
@@ -144,10 +151,18 @@ export function registerCanvasLlmRoutes(app: Express, projectRoot: string, gate?
         stream: false,
         ...(temperature !== undefined ? { temperature } : {}),
       });
-      const response = await postTextLlm(model, apiBase, apiKey, upstreamBody, { signal: ctrl.signal });
-      clearTimeout(timer);
-
-      const rawText = await response.text();
+      // 计时持续到响应体读完。部分适配器使用自定义流，不一定响应 fetch 的取消信号。
+      const request = async () => {
+        const response = await postTextLlm(model, apiBase, apiKey, upstreamBody, { signal: ctrl.signal });
+        if (ctrl.signal.aborted) {
+          void response.body?.cancel().catch(() => {});
+          ctrl.signal.throwIfAborted();
+        }
+        const body = response.body?.pipeThrough(new TransformStream(), { signal: ctrl.signal });
+        return { response, rawText: body ? await new Response(body).text() : "" };
+      };
+      const { response, rawText } = await Promise.race([request(), aborted]);
+      ctrl.signal.throwIfAborted();
       let data: Record<string, unknown> = {};
       try {
         data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
@@ -171,9 +186,14 @@ export function registerCanvasLlmRoutes(app: Express, projectRoot: string, gate?
         raw_usage: (data.usage as Record<string, unknown>) || {},
       });
     } catch (err) {
+      if (res.destroyed || res.writableEnded) return;
+      if (ctrl.signal.aborted) return res.status(504).json({ error: "模型请求超时，请稍后重试。" });
       const msg = err instanceof Error ? err.message : String(err);
       console.error("[canvas-llm] failed:", msg);
       return res.status(502).json({ error: `请求上游 LLM 失败：${msg}` });
+    } finally {
+      clearTimeout(timer);
+      res.off("close", cancel);
     }
   });
 }

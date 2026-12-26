@@ -11,6 +11,8 @@ import {
 import { v4 as uuidv4 } from "uuid";
 import sharp from "sharp";
 import { readUploadsBytes } from "./ossStore.js";
+import { admitMedia, MediaTaskRegistry, type MediaDb } from "./mediaTaskRegistry.js";
+import { readMediaBytes } from "./mediaSafety.js";
 import {
   getStoryboardImageEnv,
   isPublicRunningHubImageUrl,
@@ -192,6 +194,7 @@ type GeminiReplicaAnalysis = {
 
 type ReplicaAgentTask = {
   id: string;
+  userId: string;
   status: ReplicaAgentTaskStatus;
   stage_label: string;
   route: ReplicaAgentRoute;
@@ -207,12 +210,13 @@ type ReplicaAgentTask = {
   error: string;
 };
 
-const tasks = new Map<string, ReplicaAgentTask>();
+const tasks = new MediaTaskRegistry<ReplicaAgentTask>("replica-agent");
 
 export type ReplicaAgentBridgeDeps = {
   projectRoot: string;
   persistImage: (url: string, meta?: { userId?: string }) => Promise<string>;
   requireGate?: RequestHandler;
+  db?: MediaDb;
 };
 
 const GEMINI_VISION_MAX_EDGE = Math.max(
@@ -252,9 +256,9 @@ export async function readImageBufferForGemini(projectRoot: string, input: strin
     return got.buffer;
   }
   if (/^https?:\/\//i.test(normalized) && isPublicRunningHubImageUrl(normalized)) {
-    const resp = await fetch(normalized);
+    const resp = await fetch(normalized, { signal: AbortSignal.timeout(45_000), redirect: "error" });
     if (!resp.ok) throw new Error(`拉取图片失败 (${resp.status})`);
-    return Buffer.from(await resp.arrayBuffer());
+    return readMediaBytes(resp);
   }
   throw new Error("无法读取 Gemini 分析用图片");
 }
@@ -789,6 +793,7 @@ async function runReplicaAgentTask(
     });
     if (isReplicaTaskCancelled(task)) return;
     task.washed_image_url = await persistOwned(washedUpstream);
+    if (isReplicaTaskCancelled(task)) return;
 
     if (!runStage2) {
       task.final_image_url = task.washed_image_url;
@@ -829,6 +834,7 @@ async function runReplicaAgentTask(
     });
     if (isReplicaTaskCancelled(task)) return;
     task.final_image_url = await persistOwned(finalUpstream);
+    if (isReplicaTaskCancelled(task)) return;
 
     task.status = "completed";
     task.stage_label = stageLabelForStatus("completed", task);
@@ -856,8 +862,11 @@ export function registerCanvasReplicaAgentRoutes(app: Express, deps: ReplicaAgen
 
     const taskId = `replica_${uuidv4().replace(/-/g, "")}`;
     const now = Date.now();
-    tasks.set(taskId, {
+    const slot = admitMedia(req.authUser?.id, res);
+    if (!slot) return;
+    const task: ReplicaAgentTask = {
       id: taskId,
+      userId: slot.userId,
       status: "processing_stage1",
       stage_label: "正在分析画面…",
       route: "wash_only",
@@ -871,14 +880,20 @@ export function registerCanvasReplicaAgentRoutes(app: Express, deps: ReplicaAgen
       washed_image_url: "",
       final_image_url: "",
       error: "",
-    });
-
-    void runReplicaAgentTask(taskId, req, body, deps);
+    };
+    tasks.start(taskId, task, slot);
+    void runReplicaAgentTask(taskId, req, body, deps).catch(() => {
+      if (isReplicaTaskCancelled(task)) return;
+      task.status = "failed";
+      task.error = "任务初始化失败";
+      task.stage_label = "失败";
+      task.updated_at = Date.now();
+    }).finally(() => tasks.finish(taskId, deps.db, task.status !== "completed"));
     return res.json({ task_id: taskId, status: "processing_stage1" });
   });
 
   app.get("/api/canvas/replica-agent-tasks/:taskId", ...(gate ? [gate] : []), (req, res) => {
-    const task = tasks.get(req.params.taskId);
+    const task = tasks.owned(deps.db, req.params.taskId, req.authUser?.id);
     if (!task) {
       return res.status(404).json({
         error: "复刻 Agent 任务不存在，可能服务已重启或任务已过期",
@@ -903,7 +918,7 @@ export function registerCanvasReplicaAgentRoutes(app: Express, deps: ReplicaAgen
   });
 
   app.post("/api/canvas/replica-agent-tasks/:taskId/cancel", ...(gate ? [gate] : []), (req, res) => {
-    const task = tasks.get(req.params.taskId);
+    const task = tasks.owned(deps.db, req.params.taskId, req.authUser?.id);
     if (!task) {
       return res.status(404).json({ error: "复刻 Agent 任务不存在", status: "failed" });
     }

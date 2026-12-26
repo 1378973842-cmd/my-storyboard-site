@@ -2,13 +2,13 @@ import { displaySteps, resolveTaskTitle, STEP_GUIDE, type DisplayStep } from '..
 import { skipTextAutoEdge } from '../core/referencePrompt.js';
 import { assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../core/operatingModel.js';
 import { createHash } from 'node:crypto';
-import { isIP } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
+import { detectMedia } from '../../../services/mediaSafety.js';
 import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
 import type { CanvasPatchOp } from '../../../services/infiniteCanvasStore.js';
 import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
-import { extractVideoFrame, compositeVideos } from '../../../services/ffmpegMediaTools.js';
+import { extractVideoFrame, compositeVideos, registerDerivedFile, scopedPostProduction } from '../../../services/ffmpegMediaTools.js';
 import { videoCapability, videoIssue } from '../../../lib/videoModelCapabilities.js';
 import { groundedSearch } from '../core/groundedSearch.js';
 import { computeCanvasAutoLayout, markReplacedNodeDeprecated, positionCreatedNodes } from '../core/canvasLayout.js';
@@ -20,7 +20,7 @@ import type { LiveToolCall, LiveToolOutcome } from './liveReactEngine.js';
 import type { VisionInput } from './visionPreflight.js';
 import { safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
 import type { AgentToolMedia } from '../types.js';
-import { executeInspectionTool, validateImageCrop, validateSaveAssetNode } from './mediaInspector.js';
+import { authorizedMediaSource, downloadVisionMedia, executeInspectionTool, validateImageCrop, validateSaveAssetNode } from './mediaInspector.js';
 import {
   upsertAgentMemory,
   deleteAgentMemory,
@@ -60,6 +60,7 @@ export type LiveToolContext = {
   visionInputs: string[];
   liveCreatedNodeIds: string[];
   visionRoot: string;
+  signal?: AbortSignal;
   taskSummary: string;
   memoryItems: Array<{ kind: string; key: string; value: string; source?: string; scope?: 'project' | 'user'; updated_at?: number }>;
   gateFacts: Record<string, unknown>;
@@ -93,97 +94,12 @@ type Handler = {
 const REFERENCE_LISTS = ['referenceImageNodeIds', 'imageNodeIds', 'referenceNodeIds'] as const;
 const UPDATE_PARAM_KEY_SET = new Set<string>([...UPDATE_PARAM_KEYS, 'referenceImageNodeIds', 'imageNodeIds']);
 const IMMUTABLE_MEDIA_FIELD_SET = new Set<string>(IMMUTABLE_NODE_MEDIA_FIELDS);
-const SAVE_ASSET_TIMEOUT_MS = 30_000;
 const SAVE_ASSET_MAX_BYTES = 32 * 1024 * 1024;
 let runtimeIdSeq = 0;
 
 function nextRuntimeId(prefix: string): string {
   runtimeIdSeq = (runtimeIdSeq + 1) % 1_000_000;
   return `${prefix}_${Date.now()}_${runtimeIdSeq.toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split('.').map((part) => Number(part));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  return false;
-}
-
-function isPrivateIpOrHost(rawHostname: string): boolean {
-  const host = rawHostname.replace(/^\[|\]$/g, '').trim().toLowerCase();
-  if (!host) return true;
-  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
-    return true;
-  }
-  const ipVersion = isIP(host);
-  if (ipVersion === 4) return isPrivateIpv4(host);
-  if (ipVersion === 6) {
-    if (host === '::1' || host === '::') return true;
-    if (/^(?:fc|fd|fe8|fe9|fea|feb)/i.test(host)) return true;
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(host);
-    if (mapped) return isPrivateIpv4(mapped[1]);
-    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
-    if (mappedHex) {
-      const hi = parseInt(mappedHex[1], 16);
-      const lo = parseInt(mappedHex[2], 16);
-      return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
-    }
-  }
-  return false;
-}
-
-function assertSafeExternalMediaUrl(rawUrl: string): URL {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new Error(`save_asset 媒体 URL 非法：${rawUrl.slice(0, 120)}`);
-  }
-  if (!['http:', 'https:'].includes(parsed.protocol)) {
-    throw new Error(`save_asset 不支持的协议：${parsed.protocol}`);
-  }
-  if (isPrivateIpOrHost(parsed.hostname)) {
-    throw new Error(`save_asset 拒绝访问内网或本地地址：${parsed.hostname}`);
-  }
-  return parsed;
-}
-
-async function readResponseBufferWithLimit(response: Response, maxBytes: number): Promise<Buffer> {
-  const declared = Number(response.headers.get('content-length') || 0);
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    throw new Error(`save_asset 媒体体积超过 ${Math.round(maxBytes / (1024 * 1024))}MB 上限`);
-  }
-  if (!response.body) {
-    const buf = Buffer.from(await response.arrayBuffer());
-    if (buf.byteLength > maxBytes) {
-      throw new Error(`save_asset 媒体体积超过 ${Math.round(maxBytes / (1024 * 1024))}MB 上限`);
-    }
-    return buf;
-  }
-  const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`save_asset 媒体体积超过 ${Math.round(maxBytes / (1024 * 1024))}MB 上限`);
-      }
-      chunks.push(Buffer.from(value));
-    }
-    return Buffer.concat(chunks, total);
-  } finally {
-    reader.releaseLock();
-  }
 }
 
 function objectArgs(args: Record<string, unknown>, key: string): Array<Record<string, unknown>> {
@@ -243,7 +159,7 @@ async function saveAssetHandler(ctx: LiveToolContext, args: Record<string, unkno
   const rawNodeId = String(args.nodeId || args.node_key || '').trim();
   const nodeId = ctx.turnIdMap[rawNodeId] || rawNodeId;
   const node = ctx.readCanvasNodes().find((item) => String(item.id || '') === nodeId) as Record<string, unknown> | undefined;
-  const url = validateSaveAssetNode(node);
+  const url = authorizedMediaSource(validateSaveAssetNode(node), ctx.db || ctx.signal ? ctx : undefined);
   const library = getAssetLibrary({ userId: ctx.userId });
   const targetCatId = ASSET_TYPE_TO_CATEGORY_ID[assetType] || '';
   const matchedCat = library.categories.find((cat) => (
@@ -256,21 +172,15 @@ async function saveAssetHandler(ctx: LiveToolContext, args: Record<string, unkno
   if (/^\/uploads\//i.test(url)) {
     item = (await addAssetItem({ category_id: categoryId, url, name }, { userId: ctx.userId })).item;
   } else {
-    const safeUrl = assertSafeExternalMediaUrl(url);
-    const response = await fetch(safeUrl.toString(), {
-      signal: AbortSignal.timeout(SAVE_ASSET_TIMEOUT_MS),
-      redirect: 'follow',
-    });
-    if (response.url) assertSafeExternalMediaUrl(response.url);
-    if (!response.ok) throw new Error(`save_asset 读取媒体失败：HTTP ${response.status}`);
-    const buffer = await readResponseBufferWithLimit(response, SAVE_ASSET_MAX_BYTES);
+    if (!/^https?:\/\//i.test(url)) throw new Error('save_asset 仅支持有效的媒体地址');
+    const buffer = await downloadVisionMedia(url, ctx.signal, SAVE_ASSET_MAX_BYTES);
+    const media = detectMedia(buffer);
+    if (!media) throw new Error('save_asset 不支持的媒体格式');
     item = (await addAssetItemFromBuffer({
-      category_id: categoryId,
-      buffer,
-      filename: `${name || 'asset'}.${String(response.headers.get('content-type') || '').includes('png') ? 'png' : 'jpg'}`,
-      mime: response.headers.get('content-type') || 'image/jpeg',
+      category_id: categoryId, buffer, filename: name + media.ext, mime: media.mime,
     }, { userId: ctx.userId })).item;
   }
+  if (ctx.db) registerDerivedFile(item.url, { db: ctx.db, userId: ctx.userId });
   return { content: JSON.stringify({ ok: true, assetId: item.id, name: item.name, assetType, categoryId, url: item.url }) };
 }
 
@@ -319,7 +229,7 @@ async function searchAssetHandler(ctx: LiveToolContext, args: Record<string, unk
 
 async function loadSkillHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const skill = ctx.runtimePlaybooks.find((item) => item.id === String(args.name || ''));
-  const customText = skill?.id.startsWith('custom-') ? readCustomSkillText(process.cwd(), skill.id) : '';
+  const customText = skill?.id.startsWith('custom-') ? readCustomSkillText(process.cwd(), skill.id, ctx.userId) : '';
   const content = skill
     ? JSON.stringify({ status: 'ok', skill: skill.id, content: customText || (ctx.readPlaybookText ? ctx.readPlaybookText(skill.id) : '') })
     : JSON.stringify({ status: 'error', error: `未知 skill：${String(args.name || '')}` });
@@ -1160,11 +1070,11 @@ async function arrangeCanvasLayoutHandler(ctx: LiveToolContext, args: Record<str
 async function extractVideoFramesHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const { nodes, connections } = readCanvasDoc(ctx);
   const frame = await extractVideoFrame({
-    ['project' + 'Root']: process.cwd(),
+    ...scopedPostProduction(ctx.visionRoot, ctx),
     sourceVideoPath: String(args.sourceVideoPath || ''),
     frames: args.frames === 'first' || args.frames === 'index' ? args.frames : 'last',
     frameIndex: Number(args.frameIndex) || 0,
-  } as Parameters<typeof extractVideoFrame>[0]);
+  });
   const media = { imageUrl: frame.imageUrl, url: frame.imageUrl, width: frame.width, height: frame.height };
   const node: Record<string, unknown> = {
     id: nextRuntimeId('img'),
@@ -1190,7 +1100,7 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
   const rawVideos = objectArgs(args, 'videoList');
   if (!rawVideos.length) throw new Error('composite_video 需要 videoList');
   const composite = await compositeVideos({
-    ['project' + 'Root']: process.cwd(),
+    ...scopedPostProduction(ctx.visionRoot, ctx),
     keepVideoAudio: args.keepVideoAudio === undefined ? true : Boolean(args.keepVideoAudio),
     videoList: rawVideos.map((item) => ({
       sourceVideoPath: String(item.sourceVideoPath || ''),
@@ -1213,7 +1123,7 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
       ...(item.fadeInSec === undefined ? {} : { fadeInSec: Number(item.fadeInSec) }),
       ...(item.fadeOutSec === undefined ? {} : { fadeOutSec: Number(item.fadeOutSec) }),
     })),
-  } as unknown as Parameters<typeof compositeVideos>[0]);
+  });
   const media = {
     url: composite.videoUrl,
     videoUrl: composite.videoUrl,
@@ -1262,7 +1172,7 @@ async function inspectionFallback(ctx: LiveToolContext, args: Record<string, unk
     inputs,
     ctx.visionRoot,
     ctx.memoryItems,
-    { root: process.cwd(), canvasId: ctx.canvasId, taskSummary: ctx.taskSummary, media,
+    { root: process.cwd(), access: ctx.db || ctx.signal ? ctx : undefined, canvasId: ctx.canvasId, taskSummary: ctx.taskSummary, media,
       onImage(url, source, nodeId, crop) {
         images.push({ url, source, crop, high: args.detail === 'high',
           label: nodeId + (crop ? ' 裁剪 ' + JSON.stringify(crop) : '') });

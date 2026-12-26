@@ -2,9 +2,8 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import type Database from "better-sqlite3";
 import { existsSync } from "fs";
 import path from "path";
-import { canAccessUploadPath, ensureGalleryThumbnail, recordFileOwnership } from "./canvasGenerations.js";
+import { canAccessUploadPath, isPublishedUpload, ensureGalleryThumbnail, recordFileOwnership } from "./canvasGenerations.js";
 import {
-  ensureOssBucketCors,
   headUploadsObject,
   isOssEnabled,
   signUploadsPutUrl,
@@ -12,7 +11,10 @@ import {
   signedReadExpiryMs,
   streamUploadsObject,
 } from "./ossStore.js";
-import { randomUUID } from "crypto";
+import { randomUUID, createHash } from "crypto";
+import { Readable } from "node:stream";
+import { readMediaBytes, validateMediaFile } from "./mediaSafety.js";
+import { mapUploadsPathToKey, removePendingUpload, uploadBufferToOss } from "./ossStore.js";
 
 export function decodeUploadWebPath(rawPath: string): string {
   const input = String(rawPath || "");
@@ -88,6 +90,9 @@ function serveProtectedUpload(
   }
   // 必须同源输出：302 到 OSS 签名 URL 会让 <img>/<video> 跨域，canvas toBlob/画笔/截帧全部失败。
   // 本地有文件走 sendFile（支持 Range）；否则把 OSS 流经本站发出（同样支持 Range）。
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'");
+  res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
   const abs = uploadsAbsPath(projectRoot, webPath);
   if (abs && existsSync(abs)) {
     serveLocalFallback(res, projectRoot, webPath);
@@ -164,16 +169,14 @@ function serveLocalFallback(
   res.sendFile(abs);
 }
 
-/** 缩略图文件名稳定，可以缓存一周；其它素材仍 1 小时。 */
-function cacheControlForUpload(webPath: string): string {
-  if (webPath.includes("/gallery/") && webPath.endsWith("_thumb.webp")) {
-    return "private, max-age=604800";
-  }
-  return "private, max-age=3600";
+/** 命中本地缓存也要重新校验当前账号，避免同一浏览器切换账号后复用私有响应。 */
+function cacheControlForUpload(_webPath: string): string {
+  return "private, no-cache";
 }
 
-function signedReadForPath(webPath: string): { url: string; via: "oss" | "local"; exp: number } {
-  if (!isOssEnabled()) {
+// 私有媒体必须经过登录态复核，避免可转发的签名 URL 绕过账号权限。
+function signedReadForPath(db: InstanceType<typeof Database>, webPath: string): { url: string; via: "oss" | "local"; exp: number } {
+  if (/\.svg$/i.test(webPath) || !isPublishedUpload(db, webPath) || !isOssEnabled()) {
     return { url: webPath, via: "local", exp: Date.now() + 8 * 1000 };
   }
   try {
@@ -194,9 +197,7 @@ export function registerProtectedUploadRoutes(
   projectRoot: string,
   requireAuth: (req: Request, res: Response, next: NextFunction) => void
 ): void {
-  void ensureOssBucketCors();
-
-  /** 灯箱/预览用：签名直链让浏览器打阿里云，避免 2G ECS 转发整图。画笔/裁剪仍走同源 /uploads。 */
+  /** 灯箱/预览：只允许已公开的素材使用 OSS 直链。 */
   app.get("/api/uploads/signed", requireAuth, (req, res) => {
     const raw = String(req.query.path || req.query.url || "").trim().split("?")[0];
     let webPath = raw;
@@ -215,7 +216,7 @@ export function registerProtectedUploadRoutes(
       res.status(403).json({ error: "无权访问该文件" });
       return;
     }
-    const signed = signedReadForPath(webPath);
+    const signed = signedReadForPath(db, webPath);
     res.json({ url: signed.url, via: signed.via, exp: signed.exp });
   });
 
@@ -237,7 +238,7 @@ export function registerProtectedUploadRoutes(
       webPath = webPath.replace(/\\/g, "/");
       if (!webPath.startsWith("/uploads/") || webPath.includes("..")) continue;
       if (!canAccessUploadPath(db, webPath, userId)) continue;
-      const signed = signedReadForPath(webPath);
+      const signed = signedReadForPath(db, webPath);
       urls[webPath] = signed.url;
       via = signed.via;
       exp = signed.exp;
@@ -249,15 +250,16 @@ export function registerProtectedUploadRoutes(
     const name = String(req.body?.name || "file").slice(0, 180);
     const mime = String(req.body?.mime || "application/octet-stream").slice(0, 120);
     const size = Number(req.body?.size || 0);
-    if (size > PRESIGN_MAX_BYTES) {
+    if (!Number.isSafeInteger(size) || size <= 0 || size > PRESIGN_MAX_BYTES) {
       res.status(413).json({ error: "file too large" });
       return;
     }
-    const { kind, ext } = canvasUploadKind(mime, name);
-    const filename = `canvas_${randomUUID().replace(/-/g, "").slice(0, 12)}${ext}`;
-    const webPath = `/uploads/canvas/${filename}`;
+    const { kind } = canvasUploadKind(mime, name);
     const userId = req.authUser?.id;
-    if (userId) recordFileOwnership(db, webPath, userId);
+    if (!userId) return res.sendStatus(401);
+    // PUT 凭据只授予临时对象，不能覆盖校验后已发布的文件。
+    const folder = createHash("sha256").update(userId).digest("hex");
+    const webPath = '/uploads/pending/' + folder + '/' + randomUUID().replace(/-/g, '');
     if (!isOssEnabled()) {
       res.json({ via: "local", path: webPath, kind });
       return;
@@ -277,30 +279,47 @@ export function registerProtectedUploadRoutes(
     }
   });
 
-  app.post("/api/uploads/complete", requireAuth, (req, res) => {
-    const webPath = String(req.body?.path || "").split("?")[0];
-    const name = String(req.body?.name || "").slice(0, 180);
-    if (!webPath.startsWith("/uploads/canvas/") || webPath.includes("..")) {
-      res.status(400).json({ error: "bad path" });
-      return;
+  app.post("/api/uploads/complete", requireAuth, async (req, res) => {
+    const userId = req.authUser?.id;
+    if (!userId) return res.sendStatus(401);
+    const temp = String(req.body?.path || '');
+    const name = String(req.body?.name || '').slice(0, 180);
+    const folder = createHash("sha256").update(userId).digest("hex");
+    if (!/^\/uploads\/pending\/[a-f0-9]{64}\/[a-f0-9]{32}$/.test(temp) || !temp.startsWith('/uploads/pending/' + folder + '/')) {
+      return res.status(403).json({error:'无权完成该上传'});
     }
-    const userId = req.authUser?.id ?? null;
-    if (!canAccessUploadPath(db, webPath, userId)) {
-      res.status(403).json({ error: "无权访问该文件" });
-      return;
+    try {
+      const obj = await streamUploadsObject(temp);
+      if (!obj) return res.sendStatus(404);
+      const stream = Readable.toWeb(obj.stream as Readable);
+      const data = await readMediaBytes(new Response(stream as ReadableStream<Uint8Array>), PRESIGN_MAX_BYTES);
+      const media = validateMediaFile(data, name, obj.headers['content-type'] || '');
+      if (!media) return res.status(400).json({error:'文件内容与类型不匹配'});
+      const url = '/uploads/canvas/canvas_' + randomUUID().replace(/-/g, '') + media.ext;
+      await uploadBufferToOss({ key:mapUploadsPathToKey(url), buffer:data, mime:media.mime, meta:{ owner:userId } });
+      recordFileOwnership(db, url, userId);
+      if (media.kind === 'image') {
+        void ensureGalleryThumbnail(projectRoot, url).then(thumb => recordFileOwnership(db, thumb, userId)).catch(() => {});
+      }
+      return res.json({url, name, kind:media.kind});
+    } catch (err) {
+      return res.status((err as {status?:number}).status === 413 ? 413 : 502).json({error:'媒体校验或转存失败'});
+    } finally {
+      void removePendingUpload(temp).catch(() => {});
     }
-    const { kind } = canvasUploadKind("", webPath);
-    if (kind === "image") {
-      void ensureGalleryThumbnail(projectRoot, webPath).catch((e) => {
-        console.warn("[uploads/complete] thumb", (e as Error)?.message);
-      });
-    }
-    res.json({ url: webPath, name: name || path.basename(webPath), kind });
   });
 
   app.use((req, res, next) => {
     if (req.method !== "GET" && req.method !== "HEAD") return next();
-    if (req.path !== "/uploads" && !req.path.startsWith("/uploads/")) return next();
+    // public、Vite 与 dist 共用入口，禁止通过别名绕过归属检查。
+    let decoded: string;
+    try { decoded = decodeURIComponent(req.path).replace(/\\/g, '/'); }
+    catch { return res.sendStatus(400); }
+    const clean = path.posix.normalize(decoded);
+    if (/^\/(?:data|prompts\/custom-skills|projects\.db[^/]*|@fs\/.*\/(?:data|public\/uploads|prompts\/custom-skills)|(?:public|dist)\/uploads)(?:\/|$)/i.test(clean))
+      return res.sendStatus(404);
+    if (!/^\/uploads(?:\/|$)/i.test(clean)) return next();
+    if (!req.path.startsWith('/uploads/') || decoded !== clean || clean.startsWith('/uploads/pending/')) return res.sendStatus(404);
     return requireAuth(req, res, () => serveProtectedUpload(db, projectRoot, req, res));
   });
 }
