@@ -86,6 +86,17 @@ import { registerCanvasTaskLedgerRoutes } from "./canvasTaskLedger.js";
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 80 * 1024 * 1024 } });
 
+// 先校验整批，再落盘。文本附件不能走媒体上传的 PNG 兜底。
+export const canvasMediaUpload: RequestHandler[] = [upload.array("files"), (req, res, next) => {
+  const files = (req.files || []) as Express.Multer.File[];
+  if (files.some(file => /^text\//i.test(file.mimetype)
+    || /\.(md|markdown|txt|pdf|docx?|json|csv)$/i.test(decodeUploadFilename(file.originalname).trim()))) {
+    res.status(400).json({ error: "文本文档请通过 Agent 的上传脚本入口导入。" });
+    return;
+  }
+  next();
+}];
+
 function canvasError(res: Response, err: unknown, fallback = "操作失败") {
   const e = err as Error & { status?: number; canvas?: unknown; updated_at?: number };
   if (e.status === 409) {
@@ -743,7 +754,7 @@ export function registerInfiniteCanvasRoutes(
     res.json({ exists });
   });
 
-  app.post("/api/ai/upload", gate, upload.array("files"), async (req, res) => {
+  app.post("/api/ai/upload", gate, ...canvasMediaUpload, async (req, res) => {
     const files = (req.files as Express.Multer.File[]) || [];
     const uploaded: { url: string; name: string; kind: string }[] = [];
     const userId = req.authUser?.id;

@@ -90,6 +90,10 @@ function exerciseEditor() {
   paint();
   check(submit().prompt === '@Image2 @Video1 @Audio1 @Image1 @Image2', 'reordered');
   check(submit().refs.length === 4 && node.prompt === legacy && saves === count, 'no write on paint or run');
+  const ordered = orderedSources({...node}, generatorSources(node));
+  const documents = ['prompt', 'promptGroup', 'groupPrompt'].map(type => ({ id:type, type, prompt:'文档 {{missing}}', refs:[] }));
+  const withDocs = videoSubmission(node, [...documents, ...ordered], modelProfile(node.model).mentionSyntax);
+  check(withDocs.prompt === submit().prompt && withDocs.signature === submit().signature, 'document links preserve video reference order');
   el.focus();
   el.append('!');
   el.dispatchEvent(new InputEvent('input'));
@@ -154,6 +158,7 @@ ${section('function isAudioUrl(', 'function nodeTitleForMedia(')}
 ${section('function isVideoUrl(', '/**')}
 ${section('function imageStackGeneratorSources(', '/**')}
 ${section('function mediaRefsFromNode(', 'function imageSourceIdsFor(')}
+${section('const mediaPromptSources =', 'function isGenConsoleNode(')}
 ${section('const legacyVideoBindings', 'const gearBtn = wrap.querySelector(\'.gen-dock-gear\')')}
 }
 try { document.body.textContent = 'PASS ' + (${exerciseEditor.toString()})(); }

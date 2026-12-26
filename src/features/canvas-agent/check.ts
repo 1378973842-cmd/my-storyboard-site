@@ -30,7 +30,7 @@ import {
   refreshCanvasAgentAssets,
 } from './core/assetLibraryCache';
 import { logoutSession } from '../../lib/authSession';
-import { collectCanvasContext, serializeCanvasContext, visionImageUrlsForTurn } from './core/contextSerializer';
+import { collectCanvasContext, serializeCanvasContext, serializeWorkspaceDifferences, workspaceDifference, visionImageUrlsForTurn } from './core/contextSerializer';
 import { buildNineGridImagePrompt } from '../../lib/nineGrid/nineGridCore.js';
 import { initAssetLibraryStore } from '../../services/assetLibraryStore';
 import { formatNineGridRefLooksForPhaseA } from '../../services/canvasNineGridBridge';
@@ -46,7 +46,7 @@ import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettl
 import { turnStatePrefix } from './core/turnState';
 import { checkStoryboardAgainstDraft } from './core/planCheck';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from './core/knowledgeContext';
-import { completeTaskStep, ensureTask, listTaskArtifacts, saveUploadedScript, readRefsArtifactStats, readTaskArtifact, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
+import { completeTaskStep, ensureTask, listTaskArtifacts, saveUploadedScript, workspaceBodyReader, readRefsArtifactStats, readTaskArtifact, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
 import { validateLibraryAssetId, validateLibraryAssetSource } from './core/assetImport';
 import { buildAutoWakeSuffix, evaluateAutoWake, referenceBatchIds, watchManualApprovalTarget } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
@@ -221,7 +221,7 @@ import { ProposalPreviewCard } from './ui/ProposalPreviewCard';
 import { AssistantMarkdown, mediaNodeResolver } from './ui/assistantMarkdown';
 import { proposalDefaultOpen, PROPOSAL_OPEN_CAP, sortProposalsForDisplay } from './ui/proposalOrder';
 import { agentPlaybooks, convertSkillToAITool, canvasSkillRegistry, coreCanvasTools, CREATE_PARAM_KEYS, UPDATE_PARAM_KEYS, describeCreateCanvasNodes, describeUpdateNodeConfig, isCombatPlaybookId, isProductionPlaybook, rejectUnknownCanvasParamKeys } from './tools/skillRegistry';
-import { readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText } from '../../services/infiniteCanvasRoutes';
+import { canvasMediaUpload, readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText } from '../../services/infiniteCanvasRoutes';
 import { downstreamImpactPaths, invalidationActions, nodeHasGeneratedOutput, upstreamDigest } from './core/invalidation';
 import {
   applyRebuildGuards,
@@ -6532,6 +6532,7 @@ function checkApprovalSubset() {
     ${engineSlice(engineSource, 'const LEGACY_RATIO_TO_ASPECT', 'const RES_LONG_SIDE')}
     ${engineSlice(engineSource, 'const GENERATOR_ALL_RATIO_KEYS', 'function generatorNanoBananaProModel(')}
     ${engineSlice(engineSource, 'function resolveRatioForCaps(', 'function displayedImageDimensions(')}
+    ${engineSlice(engineSource, 'const mediaPromptSources =', 'function isGenConsoleNode(')}
     ${engineSlice(engineSource, 'function bindImageGenDockControls(', 'function remountImageGenDock(')}
     ${engineSlice(engineSource, 'function videoDockSizePanelHtml(', 'const legacyVideoBindings')}
     ${engineSlice(engineSource, 'function resetVideoModelOptions(', 'function bindVideoDockControls(')}
@@ -7217,7 +7218,7 @@ ${engineSlice(engineSource, 'function mediaKindForNode(node){', 'function nodeTi
 ${engineSlice(engineSource, 'const CANVAS_MEDIA_OUTPUT_TYPES', 'function agentResultPreviewUrls')}
 ${engineSlice(engineSource, 'function llmInputText(node){', '/** 上传视频')}
 ${engineSlice(engineSource, 'function rejectCanvasAgentPrecondition(node, message, opts, recordStatus){', 'function renderLLMBody')}
-${engineSlice(engineSource, 'async function runVideoReverseNode(nodeId, opts={}){', '/** 上游 Prompt 节点')}
+${engineSlice(engineSource, 'async function runVideoReverseNode(nodeId, opts={}){', 'function composeGeneratorPrompt(')}
 ${engineSlice(engineSource, 'function runCascadeNodeByType(node, opts={}){', 'function runCascadeNodeWithLoopContext')}
 ${engineSlice(engineSource, 'function canvasRunTypes(){', 'const CANVAS_AGENT_PROTECTED_NODE_KEYS')}
 ${engineSlice(engineSource, 'function generatorSources(gen, ctx=loopContext){', 'function orderedSources')}
@@ -10949,6 +10950,7 @@ try {
     next();
   };
   guardApp.use(guardGate);
+  guardApp.post('/api/ai/upload', ...canvasMediaUpload, (_req, res) => { res.sendStatus(204); });
   registerCanvasAgentRoutes(guardApp, guardGate, guardDb);
   const guardServer = createServer(guardApp);
 
@@ -10990,6 +10992,16 @@ try {
     const addr = guardServer.address();
     assert.ok(addr && typeof addr === 'object');
     const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    for (const [name, mime, expected] of [
+      ['script.md', 'image/png', 400], ['script.TXT', 'application/octet-stream', 400],
+      ['script.png', 'text/plain', 400], ['frame.png', 'image/png', 204],
+    ] as const) {
+      const form = new FormData();
+      form.append('files', new Blob(['test'], { type: mime }), name);
+      const response = await fetch(baseUrl + '/api/ai/upload', { method: 'POST', body: form });
+      assert.equal(response.status, expected, name);
+    }
 
     async function checkProgressHistory() {
       const owner = 'user-guard-1';
@@ -13302,6 +13314,26 @@ async function checkWorkspaceProjections() {
     assert.equal(node.projectedFromWorkspace, true);
     assert.equal(node.type, 'prompt');
     assert.equal(node.x, 30);
+    const reader = workspaceBodyReader(ctx.canvasId);
+    assert.equal(serializeWorkspaceDifferences([node], reader), '');
+    assert.equal(workspaceDifference({ ...node, text: ' 第一幕\n' }, reader), undefined);
+    const edited = { ...node, text: '画布改稿' };
+    const signals = serializeWorkspaceDifferences([edited], reader);
+    assert.match(signals, /"divergedFromWorkspace":true/);
+    assert.match(signals, /以画布为准/);
+    assert.equal(workspaceDifference({ ...edited, text: '' }, reader)?.divergedFromWorkspace, true);
+    for (const unbound of [
+      { type: 'prompt', text: '普通文档' }, { ...edited, workspaceDocPath: '../other.md' },
+      { ...edited, workspaceDocKey: 'artifact:refs' }, { ...edited, type: 'video' },
+    ]) assert.equal(workspaceDifference(unbound, () => assert.fail('非绑定或非法路径不得读盘')), undefined);
+    for (const page of [{}, { offset: 0, limit: 2 }]) {
+      const details = JSON.parse(await executeInspectionTool({
+        function: { name: 'get_node_details', arguments: JSON.stringify({ nodeId: node.id, ...page }) },
+      }, [edited], [], '.', [], { canvasId: ctx.canvasId }));
+      assert.equal(details.nodes[0].divergedFromWorkspace, true);
+      assert.match(details.nodes[0].hint, /以画布为准/);
+    }
+    assert.equal(readTaskArtifact(ctx.conversationId, kind, ctx.canvasId), '第一幕');
     node.html = '旧格式';
     const updated = await write(kind, '第二幕', { mode: 'append', expectedVersion: 1 });
     assert.equal(updated.projectedNodeId, node.id);

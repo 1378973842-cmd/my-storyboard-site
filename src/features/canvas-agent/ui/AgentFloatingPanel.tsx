@@ -50,7 +50,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { isInfiniteCanvasEditorOpen, applyServerCanvasMutation, observeCanvasMutation, getDeprecatedView, subscribeDeprecatedView, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
+import { isInfiniteCanvasEditorOpen, waitForSavedTextNode, applyServerCanvasMutation, observeCanvasMutation, getDeprecatedView, subscribeDeprecatedView, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
 import { CANVAS_GENERATOR_TYPES, approvalNodePreviews, editApprovalParameter, type ApprovalControl, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
 import { referenceClampLabels } from '../core/referencePrompt';
@@ -1157,7 +1157,7 @@ export function AgentFloatingPanel({
   const dragDepthRef = useRef(0);
   const dropRangeRef = useRef<Range | null>(null);
   const [pendingAttach, setPendingAttach] = useState<{
-    ids: string[]; epoch: number; context?: VideoFrameContext;
+    ids: string[]; epoch: number; context?: VideoFrameContext; quickPrompt?: string;
   } | null>(null);
   const [frameBindings, setFrameBindings] = useState<FrameBinding[]>([]);
   const [pendingGuide, setPendingGuide] = useState<{ skillId: string; prompt: string } | null>(null);
@@ -3197,7 +3197,7 @@ export function AgentFloatingPanel({
   useEffect(() => {
     const onAttach = (event: Event) => {
       const detail = (event as CustomEvent<{
-        nodeIds?: unknown; sourceContexts?: Record<string, VideoFrameContext>;
+        nodeIds?: unknown; sourceContexts?: Record<string, VideoFrameContext>; prompt?: unknown; autoSend?: boolean;
       }>).detail;
       const ids = Array.isArray(detail?.nodeIds)
         ? [...new Set(detail.nodeIds.map((id) => String(id || '').trim()).filter(Boolean))]
@@ -3206,7 +3206,9 @@ export function AgentFloatingPanel({
       setMenu('');
       setOpen(true);
       const context = ids.length === 2 ? detail.sourceContexts?.[ids[1]] ?? detail.sourceContexts?.[ids[0]] : undefined;
-      setPendingAttach({ ids, epoch: sessionEpochRef.current, context });
+      const quickPrompt = detail.autoSend === true && ids.length === 1 && typeof detail.prompt === 'string'
+        && detail.prompt.includes(`{{${ids[0]}}}`) ? detail.prompt.trim() : undefined;
+      setPendingAttach({ ids, epoch: sessionEpochRef.current, context, quickPrompt });
     };
     const onTryGuide = (event: Event) => {
       const detail = (event as CustomEvent<{ skillId?: unknown; prompt?: unknown }>).detail;
@@ -3237,7 +3239,32 @@ export function AgentFloatingPanel({
   }, []);
 
   useEffect(() => {
-    if (!open || !pendingAttach || !composerRef.current || pendingAttach.epoch !== sessionEpochRef.current) return;
+    if (!open || !pendingAttach?.quickPrompt || pendingAttach.epoch !== sessionEpochRef.current) return;
+    const { ids, epoch, quickPrompt } = pendingAttach;
+    const canvasId = loadedCanvasIdRef.current;
+    const stream = activeStreamIdRef.current;
+    const busy = () => streamingRef.current || proposalsRef.current.some(p => p.status === 'pending'
+      && p.actions.some(a => a.type === 'execute_node_skill'));
+    if (busy()) {
+      setPendingAttach(null);
+      setNotice('请先完成当前回复或处理运行审批，再使用创作快捷操作。');
+      return;
+    }
+    let cancelled = false;
+    void waitForSavedTextNode(canvasId, ids[0]).catch(() => false).then(saved => {
+      if (cancelled || epoch !== sessionEpochRef.current || canvasId !== loadedCanvasIdRef.current) return;
+      setPendingAttach(null);
+      if (!saved) return setNotice('正文尚未保存成功，请检查画布保存状态后重试。');
+      if (stream !== activeStreamIdRef.current || busy()) return setNotice('当前任务已变化，请重新选择创作操作。');
+      void sendText(quickPrompt, messagesRef.current, undefined, false, {
+        preserveComposer: true, attachments: [], playbookId: '',
+      });
+    });
+    return () => { cancelled = true; };
+  }, [open, pendingAttach, sendText]);
+
+  useEffect(() => {
+    if (!open || !pendingAttach || pendingAttach.quickPrompt || !composerRef.current || pendingAttach.epoch !== sessionEpochRef.current) return;
     const { ids, epoch, context } = pendingAttach;
     const root = composerRef.current;
     const snapshot = getCanvasSnapshot();

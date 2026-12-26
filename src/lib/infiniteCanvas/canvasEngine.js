@@ -340,6 +340,9 @@ async function uploadOneDirectOss(blob, name){
 /** 优先浏览器直传 OSS；CORS/未配 OSS 时回退 /api/ai/upload。 */
 async function uploadFilesToCanvas(files){
     const items = [...(files || [])].map(item => ({ blob: uploadItemBlob(item), name: uploadItemName(item) })).filter(i => i.blob);
+    if(items.some(item => mediaKindForUpload({name:item.name, type:item.blob.type}) === 'document')){
+        throw new Error('文本文档请通过 Agent 的上传脚本入口导入。');
+    }
     if(!items.length) return [];
     const out = [];
     for(const item of items){
@@ -431,11 +434,8 @@ function editingFocusContext(){
             || null;
         return dockId ? { nodeId: dockId, inDock: true } : { nodeId: null, inDock: true };
     }
-    if(textNodeDockEl?.contains?.(el) || el.closest?.('.text-node-dock-host, .text-format-bar-host')){
-        const dockId = textNodeDockNodeId
-            || el.closest?.('[data-text-dock-for]')?.dataset?.textDockFor
-            || textFormatBarNodeId
-            || null;
+    if(el.closest?.('.text-format-bar-host')){
+        const dockId = textFormatBarNodeId;
         return dockId ? { nodeId: dockId, inDock: true } : { nodeId: null, inDock: true };
     }
     if(el.closest?.('.asset-lib-save-modal, .canvas-custom-select-menu, .canvas-custom-select-panel')){
@@ -461,7 +461,7 @@ function wireCanvasTextEditGuards(){
     const mark = (event) => {
         const t = event?.target;
         if(!t || !isEditableTarget(t)) return;
-        if(!t.closest?.('.infinite-canvas-root, #shell, .image-gen-dock-host, .gen-dock, .text-node-dock-host, .text-format-bar-host, .text-expand-modal, .asset-lib-save-modal, .canvas-custom-select-menu')) return;
+        if(!t.closest?.('.infinite-canvas-root, #shell, .image-gen-dock-host, .gen-dock, .text-format-bar-host, .text-expand-modal, .asset-lib-save-modal, .canvas-custom-select-menu')) return;
         touchBoardInteraction();
     };
     const flushPendingEditRefreshes = () => {
@@ -770,7 +770,6 @@ function unmountNodeDom(id){
     nodesEl.querySelector(`.node[data-id="${CSS.escape(id)}"]`)?.remove();
     if(imageGenDockNodeId === id) removeImageGenDock();
     if(textNodeEditingId === id) textNodeEditingId = '';
-    if(textNodeDockNodeId === id) removeTextNodeDock();
     if(textFormatBarNodeId === id) removeTextFormatBar();
     if(imageActionBarNodeId === id) removeImageActionBar();
 }
@@ -3467,8 +3466,6 @@ let videoTrimStripBusy = 0;
 /** 文本节点：上方格式栏 + 底栏 LLM 控制台 + 展开编辑面板 */
 let textFormatBarEl = null;
 let textFormatBarNodeId = null;
-let textNodeDockEl = null;
-let textNodeDockNodeId = null;
 /** 双击进入编辑；单击只选中出控制台 */
 let textNodeEditingId = '';
 let textExpandModalEl = null;
@@ -3538,8 +3535,6 @@ function clearGenRefPick(opts={}){
     if(opts.refresh && id){
         refreshNodes([id]);
         syncImageGenDock();
-        const n = nodes.find(x => x.id === id);
-        if(n?.type === 'prompt') remountTextNodeDock(n);
     }
 }
 function syncGenRefPickBanner(){
@@ -3622,10 +3617,6 @@ function completeGenRefPick(sourceId){
     scheduleLinkGeometryRefresh(new Set([genId, sourceId]));
     scheduleSave();
     syncImageGenDock();
-    {
-        const target = nodes.find(n => n.id === genId);
-        if(target?.type === 'prompt') remountTextNodeDock(target);
-    }
     setStatus(langIsEn() ? 'Reference linked' : '已连接参考图');
     setTimeout(() => { if(canvas) setStatus('Ready'); }, 1400);
     return true;
@@ -4883,10 +4874,6 @@ function applyViewport(){
         const tBar = nodes.find(n => n.id === textFormatBarNodeId);
         if(tBar) positionTextFormatBar(tBar);
     }
-    if(textNodeDockNodeId && textNodeDockEl && !textNodeDockEl.hidden){
-        const tDock = nodes.find(n => n.id === textNodeDockNodeId);
-        if(tDock) positionTextNodeDock(tDock);
-    }
     if(cropState && imageEditMode === 'crop') positionImageEditCropDock();
     if(cropState && imageEditMode === 'brush') positionImageEditBrushDock();
     if(cropState && imageEditMode === 'rotate') positionImageEditRotateDock();
@@ -4997,7 +4984,6 @@ const PORT_MAGNET_CHROME_SEL = [
     '.image-batch-bg-rail',
     '.canvas-bg-rail',
     '.text-format-bar-host',
-    '.text-node-dock-host',
     '.gen-dock',
     '.gen-dock-size-panel',
     '.gen-history-panel',
@@ -5684,6 +5670,7 @@ function pinNodeThumbHtml(node){
 }
 function pinNodePlainText(node){
     if(node?.type !== 'prompt') return '';
+    if(typeof node.text === 'string' && node.text.length) return node.text;
     const tmp = document.createElement('div');
     tmp.innerHTML = String(node.html || '');
     return String(tmp.textContent || '').trim();
@@ -6249,6 +6236,7 @@ function pullFocusedEditableIntoModel(){
     const node = nodeId ? nodes.find(n => n.id === nodeId) : null;
     if(!node) return;
     if(el.classList?.contains('prompt-group-prefix')) node.prefixPrompt = value;
+    else if(node.type === 'prompt' && el.classList.contains('text-node-editor')) syncTextNodePlainFromEditor(node, el);
     else if(el.closest?.('.prompt-editor') || (node.type === 'prompt' && el.tagName === 'TEXTAREA')) node.text = value;
     else if(el.classList?.contains('llm-system')) node.systemPrompt = value;
     else if(el.classList?.contains('llm-chat-input')) node.chatInput = value;
@@ -8937,7 +8925,7 @@ function canStartBoardPanFromTarget(target){
     if(!board || !target) return false;
     if(isEditableTarget(target)) return false;
     if(target.closest?.(
-        '.node, .selection-box, #selectionBox, .minimap, .create-menu, #createMenu, #linkCreateMenu, #nodeInputMenu, #nodeOutputMenu, #imageNodeMenu, .link-delete, .link-hit, .link-controls, .image-gen-dock-host, .image-action-bar-host, .image-repaint-menu, .image-expand-host, .selection-action-bar-host, .selection-group-type-menu, .frame-group-action-bar-host, .frame-group-bg-menu, .image-batch-action-bar-host, .image-batch-bg-rail, .canvas-bg-rail, .canvas-pin-hub, .text-format-bar-host, .text-node-dock-host, .text-expand-modal, .asset-lib-save-modal, .gen-dock, .gen-batch-pick-bar, .canvas-custom-select-panel, .canvas-custom-select-menu, .canvas-empty-guide'
+        '.node, .selection-box, #selectionBox, .minimap, .create-menu, #createMenu, #linkCreateMenu, #nodeInputMenu, #nodeOutputMenu, #imageNodeMenu, .link-delete, .link-hit, .link-controls, .image-gen-dock-host, .image-action-bar-host, .image-repaint-menu, .image-expand-host, .selection-action-bar-host, .selection-group-type-menu, .frame-group-action-bar-host, .frame-group-bg-menu, .image-batch-action-bar-host, .image-batch-bg-rail, .canvas-bg-rail, .canvas-pin-hub, .text-format-bar-host, .text-expand-modal, .asset-lib-save-modal, .gen-dock, .gen-batch-pick-bar, .canvas-custom-select-panel, .canvas-custom-select-menu, .canvas-empty-guide'
     )) return false;
     return board.contains(target);
 }
@@ -8946,7 +8934,7 @@ function canStartForcedPanFromTarget(target){
     if(!board || !target) return false;
     if(isEditableTarget(target)) return false;
     if(target.closest?.(
-        'button, select, textarea, input, .port, .resize-handle, .minimap, .create-menu, #createMenu, #linkCreateMenu, #nodeInputMenu, #nodeOutputMenu, #imageNodeMenu, .link-delete, .link-hit, .link-controls, .canvas-custom-select, .image-gen-dock-host, .image-action-bar-host, .image-repaint-menu, .image-expand-host, .selection-action-bar-host, .selection-group-type-menu, .frame-group-action-bar-host, .frame-group-bg-menu, .image-batch-action-bar-host, .image-batch-bg-rail, .canvas-bg-rail, .canvas-pin-hub, .text-format-bar-host, .text-node-dock-host, .text-expand-modal, .asset-lib-save-modal, .gen-dock, .gen-batch-pick-bar, .canvas-custom-select-panel, .canvas-custom-select-menu, .canvas-empty-guide'
+        'button, select, textarea, input, .port, .resize-handle, .minimap, .create-menu, #createMenu, #linkCreateMenu, #nodeInputMenu, #nodeOutputMenu, #imageNodeMenu, .link-delete, .link-hit, .link-controls, .canvas-custom-select, .image-gen-dock-host, .image-action-bar-host, .image-repaint-menu, .image-expand-host, .selection-action-bar-host, .selection-group-type-menu, .frame-group-action-bar-host, .frame-group-bg-menu, .image-batch-action-bar-host, .image-batch-bg-rail, .canvas-bg-rail, .canvas-pin-hub, .text-format-bar-host, .text-expand-modal, .asset-lib-save-modal, .gen-dock, .gen-batch-pick-bar, .canvas-custom-select-panel, .canvas-custom-select-menu, .canvas-empty-guide'
     )) return false;
     return board.contains(target);
 }
@@ -8968,17 +8956,6 @@ function ensureTextNodeDefaults(node){
     if(node.html == null) node.html = '';
     if(node.text == null) node.text = '';
     if(!node.stageBg) node.stageBg = TEXT_NODE_DEFAULT_BG;
-    if(!node.llmProvider) node.llmProvider = chatApiProviders()[0]?.id || 'comfly';
-    node.llmProvider = resolveChatProviderId(node.llmProvider);
-    if(!node.model) node.model = resolveChatModel('', node.llmProvider);
-    if(!Array.isArray(node.messages)) node.messages = [];
-    if(!Array.isArray(node.attachments)) node.attachments = [];
-    if(node.chatInput == null) node.chatInput = '';
-    if(node.systemPrompt == null){
-        node.systemPrompt = langIsEn()
-            ? 'You are a helpful writing assistant. Reply with clean text suitable as an image/video prompt.'
-            : '你是写作助手。请输出可直接用作图片/视频生成提示词的干净文本。';
-    }
     // 数据层与生图同记 GENERATOR_BASE_W；展示边长由 syncTextNodeFrame → CANVAS_MEDIA_MIN_EDGE
     if(!node._userSized){
         node.w = GENERATOR_BASE_W;
@@ -9015,6 +8992,7 @@ function syncTextNodePlainFromEditor(node, editor){
         .replace(/\r\n/g, '\n')
         .replace(/\n{3,}/g, '\n\n');
     node.text = plain;
+    if(node.projectedFromWorkspace || node.scriptMeta?.projectedFromWorkspace) node.prompt = plain;
     node.html = editor.innerHTML || '';
     return plain;
 }
@@ -9030,7 +9008,6 @@ function applyTextNodeStageContent(node, plainText){
 }
 function addPromptNode(point){
     const p = point || defaultPoint(0, 0);
-    const providerId = chatApiProviders()[0]?.id || 'comfly';
     const node = addNode({
         id:uid('prompt'),
         type:'prompt',
@@ -9039,14 +9016,6 @@ function addPromptNode(point){
         w:GENERATOR_BASE_W,
         text:'',
         html:'',
-        llmProvider:providerId,
-        model:resolveChatModel('', providerId),
-        chatInput:'',
-        messages:[],
-        systemPrompt: langIsEn()
-            ? 'You are a helpful writing assistant. Reply with clean text suitable as an image/video prompt.'
-            : '你是写作助手。请输出可直接用作图片/视频生成提示词的干净文本。',
-        running:false,
         floatTitleIndex:0,
     });
     ensureNodeFloatIndex(node, 'prompt');
@@ -10217,7 +10186,7 @@ function buildMsGenDockContent(node){
     const inputSources = generatorSources(node);
     const ordered = orderedSources(node, inputSources);
     const imageInputs = ordered.filter(src => src.refs?.length);
-    const promptInputs = ordered.filter(src => src.prompt && !src.refs?.length);
+    const promptInputs = ordered.filter(hasPromptReference);
     const referenceImages = ordered.flatMap(src => src.refs || []);
     const isCustomMs = modelKey === 'custom';
     const msUsesImages = Boolean(msModel.supportsImage || msModel.acceptsImage);
@@ -11977,7 +11946,8 @@ function mediaKindForUpload(file){
     const name = String(file?.name || '').toLowerCase();
     if(type.startsWith('video/') || /\.(mp4|webm|mov|m4v|avi|mkv)(\?|$)/.test(name)) return 'video';
     if(type.startsWith('audio/') || /\.(mp3|wav|m4a|aac|ogg|flac)(\?|$)/.test(name)) return 'audio';
-    return 'image';
+    if(type.startsWith('text/') || /\.(txt|md|markdown|docx?|pdf|csv|json)$/.test(name)) return 'document';
+    return type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif|svg|psd)$/.test(name) ? 'image' : 'unknown';
 }
 function isSupportedUploadFile(file){
     const type = String(file?.type || '').toLowerCase();
@@ -18419,6 +18389,15 @@ function renderNode(node){
         // 复用 gen-stage 结构/圆角，图台视觉与空生图台一致
         body.innerHTML = `<div class="prompt-editor text-stage-only generator-body gen-stage-only">${nodeFloatTitleHtml(node)}<div class="gen-stage-slot text-stage-slot"><div class="gen-stage text-stage is-empty"><div class="gen-stage-frame text-stage-frame" style="background:${escapeAttr(stageBg)}"><div class="text-node-editor ${editing ? 'is-editing' : ''}" contenteditable="${editing ? 'true' : 'false'}" spellcheck="true" data-placeholder="${escapeAttr(tr('canvas.textNodePlaceholder'))}" role="textbox" aria-multiline="true">${html}</div></div></div></div></div>`;
         const editor = body.querySelector('.text-node-editor');
+        if(!editing) paintTextPreview(node, editor);
+        const expand = document.createElement('button');
+        expand.type = 'button';
+        expand.className = 'text-card-expand';
+        expand.title = langIsEn() ? 'Expand editor' : '展开编辑';
+        expand.innerHTML = '<i data-lucide="maximize-2"></i>';
+        expand.onmousedown = e => e.stopPropagation();
+        expand.onclick = e => { e.stopPropagation(); openTextNodeExpand(node); };
+        editor.after(expand);
         bindScrollableText(editor);
         const syncFromEditor = () => {
             syncTextNodePlainFromEditor(node, editor);
@@ -25224,7 +25203,7 @@ async function runVideoReverseNode(nodeId, opts={}){
         if(opts.cascade) throw err;
     }
 }
-/** 上游 Prompt 节点 + 节点内 textarea 合并为同一条生图 prompt。
+/** 显式处理结果和节点自身提示词参与生成，文档连线仅供查阅。
  *  {{id}} 只在送出时换成语义名。存储不改，胶囊仍靠记号画。
  *  语义名按 title、floatTitle、name，文件名不算。没有就删掉记号，句子留下。 */
 function composeGeneratorPrompt(gen, sources){
@@ -25237,11 +25216,15 @@ function composeGeneratorPrompt(gen, sources){
         return label || '';
     }).replace(/[ \t]{2,}/g, ' ').trim();
     const parts = [
-        ...(sources || []).map(s => outbound(s?.prompt)).filter(Boolean),
+        ...mediaPromptSources(sources).map(s => outbound(s.prompt)).filter(Boolean),
         outbound(gen?.prompt)
     ].filter(Boolean);
     return parts.join('\n\n');
 }
+// 文档连线供参考区和 Agent 阅读。只在媒体提交时排除正文，保留 loop、反推等显式处理结果。
+const mediaPromptSources = sources => (sources || []).filter(s => s && !isDocumentSource(s));
+const isDocumentSource = s => ['prompt','promptGroup','groupPrompt'].includes(s.type);
+const hasPromptReference = s => !s.refs?.length && (isDocumentSource(s) || Boolean(s.prompt?.trim()));
 function isGenConsoleNode(node){
     // generator / video 完整 Gen Console；msgen 旧画布兼容但菜单隐藏；rh 保持节点内原 UI
     return node && (node.type === 'generator' || node.type === 'msgen' || node.type === 'video');
@@ -28621,7 +28604,7 @@ function bindImageGenDockControls(wrap, node){
                 : imageRefsOnly(src.refs || [])
         }))
         .filter(src => src.refs?.length);
-    const promptInputs = sources.filter(src => src.prompt && !src.refs?.length);
+    const promptInputs = sources.filter(hasPromptReference);
     // 上游文本进 + 条芯片；旧 prompt-list 若仍存在则清空
     const upstreamList = wrap.querySelector('.prompt-list');
     if(upstreamList) upstreamList.innerHTML = '';
@@ -29216,11 +29199,11 @@ async function openAssetLibrarySaveModal(url, name='', items=null){
 function isVideoActionBarKind(kind){
     return kind === 'video-image' || kind === 'video-gen';
 }
-function attachNodesToAgent(nodeIds, sourceContexts){
+function attachNodesToAgent(nodeIds, sourceContexts, prompt = ''){
     const ids = [...new Set((Array.isArray(nodeIds) ? nodeIds : [nodeIds]).map(id => String(id || '').trim()).filter(Boolean))];
     if(!ids.length || typeof window === 'undefined') return false;
     window.dispatchEvent(new CustomEvent('canvas-agent:attach-nodes', {
-        detail: { nodeIds: ids, ...(sourceContexts ? {sourceContexts} : {}) }
+        detail: { nodeIds: ids, ...(sourceContexts ? {sourceContexts} : {}), ...(prompt ? {prompt, autoSend:true} : {}) }
     }));
     setStatus(langIsEn() ? `Sent ${ids.length} node(s) to Agent` : `已发给 Agent：${ids.length} 个节点`);
     return true;
@@ -35183,12 +35166,27 @@ function syncImageActionBar(){
 function isTextConsoleNode(node){
     return Boolean(node && node.type === 'prompt');
 }
+// 轻量 Markdown 预览只作用于已转义的纯文本。进入编辑时恢复原文，避免格式回写到正文。
+function paintTextPreview(node, editor){
+    if(!editor || !node.text || (node.html && /<(?!br\b)[a-z]/i.test(node.html))) return;
+    const plain = escapeHtml(node.text);
+    const preview = plain.replace(/^(#{1,3})[ \t]+(.+)$/gm, (_, marks, title) =>
+        '<strong class="text-card-h' + marks.length + '">' + title + '</strong>')
+        .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    if(preview === plain) return;
+    editor.innerHTML = preview;
+    editor.dataset.markdownPreview = '1';
+}
 function enterTextNodeEdit(node){
     if(!node || node.type !== 'prompt' || isNodeDisabled(node)) return;
     if(textNodeEditingId && textNodeEditingId !== node.id) exitTextNodeEdit(textNodeEditingId);
     textNodeEditingId = node.id;
     const editor = textNodeEditorEl(node.id);
     if(!editor) return;
+    if(editor.dataset.markdownPreview){
+        editor.textContent = node.text || '';
+        delete editor.dataset.markdownPreview;
+    }
     editor.contentEditable = 'true';
     editor.classList.add('is-editing');
     editor.focus();
@@ -35209,9 +35207,10 @@ function exitTextNodeEdit(nodeId){
     const editor = textNodeEditorEl(id);
     const node = nodes.find(n => n.id === id);
     if(editor){
-        if(node) syncTextNodePlainFromEditor(node, editor);
+        if(node && !editor.dataset.markdownPreview) syncTextNodePlainFromEditor(node, editor);
         editor.classList.remove('is-editing');
         editor.contentEditable = 'false';
+        if(node) paintTextPreview(node, editor);
         try { editor.blur(); } catch(_){ /* ignore */ }
     }
     if(textNodeEditingId === id) textNodeEditingId = '';
@@ -35229,11 +35228,6 @@ function removeTextFormatBar(){
     textFormatBarEl = null;
     textFormatBarNodeId = null;
 }
-function removeTextNodeDock(){
-    textNodeDockEl?.remove();
-    textNodeDockEl = null;
-    textNodeDockNodeId = null;
-}
 function positionTextFormatBar(node){
     if(!textFormatBarEl || !node || !board) return;
     const nodeEl = nodesEl?.querySelector(`.node[data-id="${CSS.escape(node.id)}"]`);
@@ -35250,189 +35244,6 @@ function positionTextFormatBar(node){
     textFormatBarEl.style.zIndex = '83';
     textFormatBarEl.style.pointerEvents = 'auto';
 }
-function positionTextNodeDock(node){
-    if(!textNodeDockEl || !node || !board) return;
-    const nodeEl = nodesEl?.querySelector(`.node[data-id="${CSS.escape(node.id)}"]`);
-    if(!nodeEl) return;
-    if(textNodeDockEl.parentElement !== board) board.appendChild(textNodeDockEl);
-    const nodeRect = nodeEl.getBoundingClientRect();
-    const boardRect = board.getBoundingClientRect();
-    const gap = 16;
-    // 与生图控制台同屏定位；宽度跟图台展示宽对齐（空台 = CANVAS_MEDIA_MIN_EDGE）
-    const stageW = Math.max(
-        CANVAS_MEDIA_MIN_EDGE,
-        Math.round(nodeRect.width || node._displayW || CANVAS_MEDIA_MIN_EDGE)
-    );
-    textNodeDockEl.style.position = 'absolute';
-    textNodeDockEl.style.left = `${nodeRect.left - boardRect.left + nodeRect.width / 2}px`;
-    textNodeDockEl.style.top = `${nodeRect.bottom - boardRect.top + gap}px`;
-    textNodeDockEl.style.transform = 'translateX(-50%)';
-    textNodeDockEl.style.transformOrigin = 'top center';
-    textNodeDockEl.style.width = `${stageW}px`;
-    textNodeDockEl.style.minWidth = `${stageW}px`;
-    textNodeDockEl.style.maxWidth = 'none';
-    textNodeDockEl.style.zIndex = '80';
-    textNodeDockEl.style.pointerEvents = 'auto';
-}
-function textNodeRefSources(node){
-    if(!node) return [];
-    const out = [];
-    connections.filter(c => c.to === node.id).forEach(c => {
-        const n = nodes.find(x => x.id === c.from);
-        if(!n) return;
-        if(n.type === 'image' && n.url && !isMissingAssetUrl(n.url) && mediaKindForNode(n) === 'image'){
-            out.push({id:n.id, preview:n.url, label:n.name || 'Image', refs:[{url:n.url}]});
-            return;
-        }
-        if(n.type === 'group' || n.type === 'imageBatch'){
-            (n.items || []).map(id => nodes.find(x => x.id === id))
-                .filter(x => x?.type === 'image' && x.url && mediaKindForNode(x) === 'image')
-                .forEach(img => out.push({id:img.id, preview:img.url, label:img.name || 'Image', refs:[{url:img.url}]}));
-            return;
-        }
-        if(n.type === 'output' || isImageStackNode(n)){
-            const urls = (n.images || []).map(outputUrlValue).filter(u => u && !isVideoUrl(u) && !isAudioUrl(u));
-            const last = urls[urls.length - 1];
-            if(last) out.push({id:n.id, preview:last, label:n.name || 'Output', refs:[{url:last}]});
-        }
-    });
-    (node.attachments || []).forEach(a => {
-        if(a?.url && (a.kind === 'image' || a.kind === 'video')){
-            out.push({id:`att:${a.id}`, preview:a.url, label:a.name || 'File', refs:[{url:a.url}]});
-        } else if(a?.id){
-            out.push({id:`att:${a.id}`, preview:'', label:a.name || 'File', refs:[]});
-        }
-    });
-    return out;
-}
-function textNodeAttachmentContext(node){
-    return (node.attachments || [])
-        .filter(a => String(a.text || '').trim())
-        .map(a => `[${a.name || 'file'}]\n${String(a.text || '').trim()}`)
-        .join('\n\n');
-}
-function appendTextNodeRefAdd(list, node){
-    if(!list || !node) return;
-    const wrap = document.createElement('div');
-    wrap.className = 'text-node-ref-add-wrap';
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'gen-dock-ref-add';
-    btn.title = langIsEn() ? 'Upload or pick from canvas' : '上传或从画布选择';
-    btn.setAttribute('aria-label', btn.title);
-    btn.innerHTML = `<i data-lucide="plus"></i>`;
-    const menu = document.createElement('div');
-    menu.className = 'text-node-ref-add-menu';
-    menu.hidden = true;
-    menu.innerHTML = `
-        <button type="button" data-act="upload">${langIsEn() ? 'Upload image / file' : '上传图片 / 文件'}</button>
-        <button type="button" data-act="canvas">${langIsEn() ? 'Pick from canvas' : '从画布选择'}</button>
-    `;
-    const closeMenu = () => { menu.hidden = true; };
-    btn.onmousedown = e => e.stopPropagation();
-    btn.onclick = e => {
-        e.preventDefault();
-        e.stopPropagation();
-        menu.hidden = !menu.hidden;
-    };
-    menu.querySelectorAll('[data-act]').forEach(item => {
-        item.onmousedown = e => e.stopPropagation();
-        item.onclick = e => {
-            e.preventDefault();
-            e.stopPropagation();
-            closeMenu();
-            if(item.dataset.act === 'canvas') startGenRefPick(node.id);
-            else pickTextNodeUploads(node);
-        };
-    });
-    wrap.appendChild(btn);
-    wrap.appendChild(menu);
-    list.appendChild(wrap);
-    refreshIcons(btn);
-}
-function pickTextNodeUploads(node){
-    if(!node || node.type !== 'prompt') return;
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = 'image/*,.txt,.md,.markdown,.json,.csv,.pdf,text/plain';
-    input.multiple = true;
-    input.onchange = () => {
-        if(input.files?.length) void attachFilesToTextNode(node, input.files);
-    };
-    input.click();
-}
-async function attachFilesToTextNode(node, fileList){
-    if(!node || !fileList?.length) return;
-    ensureTextNodeDefaults(node);
-    pushUndo();
-    let linked = 0;
-    for(const file of [...fileList]){
-        const mediaKind = mediaKindForUpload(file);
-        if(mediaKind === 'image' || mediaKind === 'video'){
-            try {
-                const form = new FormData();
-                form.append('files', file);
-                const data = await apiFetch('/api/ai/upload', {method:'POST', body:form}).then(async r => {
-                    if(!r.ok) throw new Error(await responseErrorMessage(r, langIsEn() ? 'Upload failed' : '上传失败'));
-                    return r.json();
-                });
-                const uploaded = data.files?.[0];
-                if(!uploaded?.url) continue;
-                const img = addNode({
-                    id:uid('img'),
-                    type:'image',
-                    x:Number(node.x || 0) - 320,
-                    y:Number(node.y || 0) + linked * 40,
-                    w:GENERATOR_BASE_W,
-                    url:uploaded.url,
-                    name:uploaded.name || file.name,
-                    mediaKind:uploaded.kind || mediaKind,
-                });
-                if(img && canConnect(img.id, node.id) && !connections.some(c => c.from === img.id && c.to === node.id)){
-                    connections.push({id:uid('c'), from:img.id, to:node.id});
-                    linked += 1;
-                }
-            } catch(err) {
-                softAlert(err?.message || (langIsEn() ? 'Upload failed' : '上传失败'));
-            }
-            continue;
-        }
-        // 文本类文件：读入附件，随聊天一并送给 LLM
-        try {
-            const text = await file.text();
-            node.attachments.push({
-                id:uid('att'),
-                name:file.name || 'file',
-                kind:'file',
-                text:String(text || '').slice(0, 24000),
-            });
-        } catch(_){
-            node.attachments.push({id:uid('att'), name:file.name || 'file', kind:'file', text:''});
-        }
-    }
-    scheduleSave();
-    refreshNodes([node.id]);
-    scheduleLinkGeometryRefresh(new Set([node.id]));
-    remountTextNodeDock(node);
-}
-function renderTextNodeDockRefs(container, node){
-    if(!container || !node) return;
-    container.innerHTML = `<div class="input-list gen-dock-refs-list"></div>`;
-    const list = container.querySelector('.input-list');
-    const inputs = textNodeRefSources(node);
-    renderImageInputList(list, node, inputs, null, {allowEmpty:true, hideIndex:true, showUnlink:true});
-    // 非图片附件：用文件图标
-    list.querySelectorAll('.input-item').forEach(item => {
-        const id = item.dataset.sourceId || '';
-        if(!id.startsWith('att:')) return;
-        const att = (node.attachments || []).find(a => `att:${a.id}` === id);
-        if(att?.url) return;
-        const thumb = item.querySelector('img, i[data-lucide]');
-        if(thumb) thumb.outerHTML = `<i data-lucide="file-text" class="w-6 h-6 text-slate-400"></i>`;
-    });
-    appendTextNodeRefAdd(list, node);
-    refreshIcons(list);
-}
 function textNodeEditorEl(nodeId){
     return nodesEl?.querySelector?.(`.node[data-id="${CSS.escape(nodeId)}"] .text-node-editor`) || null;
 }
@@ -35443,19 +35254,6 @@ function textNodeActiveEditor(nodeId){
     }
     return textNodeEditorEl(nodeId);
 }
-function applyTextNodeStageBg(node, color){
-    if(!node || node.type !== 'prompt') return;
-    const hex = String(color || TEXT_NODE_DEFAULT_BG).trim() || TEXT_NODE_DEFAULT_BG;
-    node.stageBg = hex;
-    const frame = nodesEl?.querySelector?.(`.node[data-id="${CSS.escape(node.id)}"] .text-stage-frame`);
-    if(frame) frame.style.background = hex;
-    const swatch = textFormatBarEl?.querySelector?.('.text-format-bg-swatch, .canvas-bg-chip');
-    if(swatch && textFormatBarNodeId === node.id){
-        swatch.style.background = canvasBgChipCss(hex, 'text');
-        swatch.classList.toggle('is-default', hex.toLowerCase() === TEXT_NODE_DEFAULT_BG);
-    }
-    scheduleSave();
-}
 function closeTextNodeExpand(){
     if(!textExpandModalEl && !textExpandNodeId) return;
     const id = textExpandNodeId;
@@ -35464,11 +35262,16 @@ function closeTextNodeExpand(){
     if(node && expandEd){
         syncTextNodePlainFromEditor(node, expandEd);
         const stageEd = textNodeEditorEl(node.id);
-        if(stageEd) stageEd.innerHTML = node.html || '';
+        if(stageEd){
+            stageEd.innerHTML = node.html || '';
+            delete stageEd.dataset.markdownPreview;
+            paintTextPreview(node, stageEd);
+        }
         scheduleSave();
         syncGeneratorInputs();
         refreshGeneratorInputViews();
     }
+    if(textNodeEditingId === id) textNodeEditingId = '';
     textExpandModalEl?.remove();
     textExpandModalEl = null;
     textExpandNodeId = '';
@@ -35480,7 +35283,7 @@ function openTextNodeExpand(node){
     closeTextNodeExpand();
     // 先把舞台内容同步进节点
     const stageEd = textNodeEditorEl(node.id);
-    if(stageEd) syncTextNodePlainFromEditor(node, stageEd);
+    if(stageEd?.isContentEditable) syncTextNodePlainFromEditor(node, stageEd);
     const en = langIsEn();
     const html = String(node.html || '').trim()
         ? node.html
@@ -35542,70 +35345,20 @@ function openTextNodeExpand(node){
         expandEd?.focus();
     });
 }
-async function saveTextNodeToAssetLibrary(node){
-    if(!node || node.type !== 'prompt') return;
-    ensureTextNodeDefaults(node);
-    const stageEd = textNodeEditorEl(node.id);
-    if(stageEd) syncTextNodePlainFromEditor(node, stageEd);
-    const plain = String(node.text || '').trim();
-    if(!plain){
-        softAlert(langIsEn() ? 'No text to save' : '没有可保存的文本');
-        return;
-    }
-    const size = 768;
-    const canvasEl = document.createElement('canvas');
-    canvasEl.width = size;
-    canvasEl.height = size;
-    const ctx = canvasEl.getContext('2d');
-    ctx.fillStyle = String(node.stageBg || TEXT_NODE_DEFAULT_BG);
-    ctx.fillRect(0, 0, size, size);
-    ctx.fillStyle = '#e5e2e1';
-    ctx.textBaseline = 'top';
-    const pad = 48;
-    const maxW = size - pad * 2;
-    let fontPx = 42;
-    const lines = [];
-    const fit = () => {
-        lines.length = 0;
-        ctx.font = `600 ${fontPx}px Inter, "PingFang SC", "Segoe UI", sans-serif`;
-        const paragraphs = plain.split(/\n/);
-        for(const para of paragraphs){
-            if(!para){ lines.push(''); continue; }
-            const words = para.split('');
-            let row = '';
-            for(const ch of words){
-                const next = row + ch;
-                if(ctx.measureText(next).width > maxW && row){
-                    lines.push(row);
-                    row = ch;
-                } else row = next;
-            }
-            if(row) lines.push(row);
-        }
-        return lines.length * fontPx * 1.45;
-    };
-    while(fontPx > 18 && fit() > size - pad * 2) fontPx -= 2;
-    fit();
-    ctx.font = `600 ${fontPx}px Inter, "PingFang SC", "Segoe UI", sans-serif`;
-    const lineH = fontPx * 1.45;
-    let y = pad;
-    for(const line of lines){
-        if(y > size - pad) break;
-        ctx.fillText(line, pad, y);
-        y += lineH;
-    }
-    try {
-        const blob = await canvasToPngBlob(canvasEl);
-        const base = `text_${String(node.id || 'node').slice(0, 8)}`;
-        const file = await uploadCroppedBlob(blob, `${base}.png`);
-        if(!file?.url){
-            softAlert(langIsEn() ? 'Upload failed' : '上传失败');
-            return;
-        }
-        await openAssetLibrarySaveModal(file.url, base);
-    } catch(err){
-        softAlert(err?.message || (langIsEn() ? 'Save failed' : '保存失败'));
-    }
+function downloadTextMarkdown(node){
+    const text = pinNodePlainText(node);
+    if(!text) return;
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([text], {type:'text/markdown;charset=utf-8'}));
+    const title = String(node.title || node.floatTitle || node.name || '文档')
+        .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/\.(txt|md|markdown|docx|pdf)$/i, '');
+    link.download = (title || '文档') + '.md';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+function attachTextCardToAgent(nodeId, subject){
+    const prompt = subject ? '请读取 {{' + nodeId + '}} 的完整正文，提取其中的' + subject + '并生成' + subject + '参考图。' : '';
+    return attachNodesToAgent([nodeId], null, prompt);
 }
 function runTextFormatCommand(node, cmd, value=''){
     if(!node) return;
@@ -35616,15 +35369,7 @@ function runTextFormatCommand(node, cmd, value=''){
         setStatus(langIsEn() ? 'Copied' : '已复制');
         return;
     }
-    if(cmd === 'stageBg') return;
-    if(cmd === 'expand'){
-        openTextNodeExpand(node);
-        return;
-    }
-    if(cmd === 'saveLibrary'){
-        void saveTextNodeToAssetLibrary(node);
-        return;
-    }
+    if(cmd === 'download') return downloadTextMarkdown(node);
     // 格式化需先进入编辑态（展开面板内已可编）
     if(textExpandNodeId !== node.id && textNodeEditingId !== node.id) enterTextNodeEdit(node);
     const editor = textNodeActiveEditor(node.id);
@@ -35653,7 +35398,6 @@ function remountTextFormatBar(node){
     if(!node || !board || !isTextConsoleNode(node) || isNodeDisabled(node)) return;
     ensureTextNodeDefaults(node);
     const en = langIsEn();
-    const bg = String(node.stageBg || TEXT_NODE_DEFAULT_BG);
     const host = document.createElement('div');
     host.className = 'text-format-bar-host';
     host.dataset.formatBarFor = node.id;
@@ -35661,50 +35405,27 @@ function remountTextFormatBar(node){
     host.onmousedown = e => e.stopPropagation();
     host.onclick = e => e.stopPropagation();
     host.innerHTML = `
-        ${canvasPinSwatchRailHtml(node.pinColor)}
-        <div class="text-format-bar" role="toolbar" aria-label="${escapeAttr(en ? 'Text format' : '文本格式')}">
-            <button type="button" class="canvas-bg-chip-btn text-format-bg-btn" data-cmd="stageBg" title="${escapeAttr(en ? 'Background color' : '背景颜色')}" aria-label="background">
-                <span class="canvas-bg-chip text-format-bg-swatch ${bg.toLowerCase() === TEXT_NODE_DEFAULT_BG ? 'is-default' : ''}" style="background:${escapeAttr(canvasBgChipCss(bg, 'text'))}"></span>
-            </button>
-            <button type="button" class="text-format-bar-btn" data-cmd="formatBlock" data-val="h1" title="H1">H1</button>
-            <button type="button" class="text-format-bar-btn" data-cmd="formatBlock" data-val="h2" title="H2">H2</button>
-            <button type="button" class="text-format-bar-btn" data-cmd="formatBlock" data-val="h3" title="H3">H3</button>
-            <button type="button" class="text-format-bar-btn" data-cmd="formatBlock" data-val="p" title="${escapeAttr(en ? 'Body' : '正文')}"><i data-lucide="pilcrow"></i></button>
-            <button type="button" class="text-format-bar-btn" data-cmd="bold" title="Bold"><b>B</b></button>
-            <button type="button" class="text-format-bar-btn" data-cmd="italic" title="Italic"><i>I</i></button>
-            <button type="button" class="text-format-bar-btn" data-cmd="insertUnorderedList" title="${escapeAttr(en ? 'Bullet list' : '无序列表')}"><i data-lucide="list"></i></button>
-            <button type="button" class="text-format-bar-btn" data-cmd="insertOrderedList" title="${escapeAttr(en ? 'Numbered list' : '有序列表')}"><i data-lucide="list-ordered"></i></button>
-            <button type="button" class="text-format-bar-btn" data-cmd="insertHorizontalRule" title="${escapeAttr(en ? 'Divider' : '分割线')}"><i data-lucide="minus"></i></button>
-            <span class="text-format-bar-sep" aria-hidden="true"></span>
-            ${canvasPinActionBtnHtml(node, { attr: 'data-cmd', value: 'pin', btnClass: 'text-format-bar-btn' })}
-            ${canvasLockButtonHtml('text-format-bar-btn')}
-            <button type="button" class="text-format-bar-btn" data-cmd="copy" title="${escapeAttr(en ? 'Copy text' : '复制文本')}"><i data-lucide="copy"></i></button>
-            <button type="button" class="text-format-bar-btn" data-cmd="saveLibrary" title="${escapeAttr(en ? 'Save to library' : '保存到素材库')}"><i data-lucide="folder-plus"></i></button>
-            <button type="button" class="text-format-bar-btn" data-cmd="expand" title="${escapeAttr(en ? 'Expand editor' : '展开编辑')}"><i data-lucide="maximize-2"></i></button>
-        </div>
-    `;
-    bindCanvasPinControls(host, node);
-    bindCanvasLockButton(host, node);
-    host.querySelector('.text-format-bg-btn')?.addEventListener('click', e => {
-        e.preventDefault();
-        e.stopPropagation();
-        if(canvasBgRailEl) closeCanvasBgRailMenu();
-        else openCanvasBgRailMenu(e.currentTarget, {
-            mode: 'text',
-            current: node.stageBg || TEXT_NODE_DEFAULT_BG,
-            onPick: hex => {
-                pushUndo();
-                applyTextNodeStageBg(node, hex || TEXT_NODE_DEFAULT_BG);
-            },
-        });
-    });
-    host.querySelectorAll('[data-cmd]').forEach(btn => {
-        if(btn.dataset.cmd === 'stageBg' || btn.dataset.cmd === 'pin') return;
-        btn.onmousedown = e => { e.preventDefault(); e.stopPropagation(); };
-        btn.onclick = e => {
-            e.preventDefault();
-            e.stopPropagation();
-            runTextFormatCommand(node, btn.dataset.cmd, btn.dataset.val || '');
+        <div class="text-format-bar" role="toolbar" aria-label="Markdown">
+            <details class="text-card-agent">
+                <summary class="text-format-bar-btn"><i data-lucide="sparkles"></i>Agent<i data-lucide="chevron-down"></i></summary>
+                <div class="text-card-menu">
+                    <button data-subject="">${en ? 'Create with Agent' : '全能创作'}</button>
+                    <button data-subject="角色">${en ? 'Character images' : '生成角色图'}</button>
+                    <button data-subject="场景">${en ? 'Scene images' : '生成场景图'}</button>
+                    <button data-subject="道具">${en ? 'Prop images' : '生成道具图'}</button>
+                </div>
+            </details>
+            <button class="text-format-bar-btn" data-cmd="copy"><i data-lucide="copy"></i>${en ? 'Copy prompt' : '复制提示词'}</button>
+            <button class="text-format-bar-btn" data-cmd="download"><i data-lucide="download"></i>${en ? 'Download' : '下载'} (.md)</button>
+        </div>`;
+    const menu = host.querySelector('details');
+    menu.onkeydown = e => { if(e.key === 'Escape') menu.open = false; };
+    menu.onfocusout = e => { if(!menu.contains(e.relatedTarget)) menu.open = false; };
+    host.querySelectorAll('button').forEach(btn => {
+        btn.onclick = () => {
+            menu.open = false;
+            if(btn.hasAttribute('data-subject')) attachTextCardToAgent(node.id, btn.dataset.subject);
+            else runTextFormatCommand(node, btn.dataset.cmd);
         };
     });
     board.appendChild(host);
@@ -35715,122 +35436,20 @@ function remountTextFormatBar(node){
     requestAnimationFrame(() => positionTextFormatBar(node));
     refreshIcons(host);
 }
-function remountTextNodeDock(node){
-    const shouldEnter = !(textNodeDockNodeId === node?.id && textNodeDockEl?.isConnected && !textNodeDockEl.hidden);
-    removeTextNodeDock();
-    if(!node || !board || !isTextConsoleNode(node) || isNodeDisabled(node)) return;
-    ensureTextNodeDefaults(node);
-    const host = document.createElement('div');
-    host.className = 'text-node-dock-host';
-    host.dataset.textDockFor = node.id;
-    host.onpointerdown = e => e.stopPropagation();
-    host.onmousedown = e => e.stopPropagation();
-    host.onclick = e => {
-        e.stopPropagation();
-        host.querySelector('.text-node-ref-add-menu:not([hidden])')?.setAttribute('hidden', '');
-    };
-    const msgs = node.messages || [];
-    const logHtml = msgs.slice(-4).map(m =>
-        `<div class="text-node-dock-bubble ${m.role === 'user' ? 'user' : 'assistant'}">${escapeHtml(m.content || '')}</div>`
-    ).join('');
-    const providerId = resolveChatProviderId(node.llmProvider || 'comfly');
-    const modelOpts = chatModelOptions(node.model, providerId);
-    const providerOpts = chatProviderOptions(providerId);
-    const sendDisabled = node.running ? 'disabled' : '';
-    // 对齐生图控制台：prompt → refs(+) → bar；宽度由 positionTextNodeDock 钉成图台宽
-    host.innerHTML = `
-        <div class="gen-dock is-floating text-node-dock">
-            <textarea class="gen-dock-prompt text-node-dock-input" rows="3" placeholder="${escapeAttr(tr('canvas.textNodeChatPlaceholder'))}">${escapeHtml(node.chatInput || '')}</textarea>
-            <div class="text-node-dock-log">${logHtml}</div>
-            <div class="gen-dock-refs"></div>
-            <div class="gen-dock-bar">
-                <div class="gen-dock-group gen-dock-group-source">
-                    <label class="gen-dock-chip gen-dock-chip-provider">
-                        <select class="select-lite text-node-dock-provider gen-dock-select" title="Provider">${providerOpts}</select>
-                    </label>
-                    <label class="gen-dock-chip gen-dock-chip-model">
-                        <select class="select-lite text-node-dock-model gen-dock-select" title="Model">${modelOpts}</select>
-                    </label>
-                </div>
-                <span class="gen-dock-sep" aria-hidden="true"></span>
-                <div class="gen-dock-group gen-dock-group-run">
-                    <div class="gen-run-row gen-dock-run">
-                        <button type="button" class="gen-btn gen-dock-send text-node-dock-send ${node.running ? 'running' : ''}" ${sendDisabled} title="${escapeAttr(langIsEn() ? 'Send' : '发送')}" aria-label="send"><i data-lucide="${node.running ? 'loader-circle' : 'arrow-up'}" class="w-4 h-4${node.running ? ' gen-dock-send-spin' : ''}"></i></button>
-                    </div>
-                </div>
-            </div>
-        </div>
-    `;
-    const input = host.querySelector('.text-node-dock-input');
-    const providerSelect = host.querySelector('.text-node-dock-provider');
-    const modelSelect = host.querySelector('.text-node-dock-model');
-    const sendBtn = host.querySelector('.text-node-dock-send');
-    bindScrollableText(input);
-    renderTextNodeDockRefs(host.querySelector('.gen-dock-refs'), node);
-    if(providerSelect){
-        providerSelect.value = providerId;
-        providerSelect.onmousedown = e => e.stopPropagation();
-        providerSelect.onchange = e => {
-            e.stopPropagation();
-            node.llmProvider = resolveChatProviderId(e.target.value);
-            node.model = resolveChatModel('', node.llmProvider);
-            scheduleSave();
-            remountTextNodeDock(node);
-        };
-    }
-    if(modelSelect){
-        modelSelect.value = resolveChatModel(node.model, providerId);
-        modelSelect.onmousedown = e => e.stopPropagation();
-        modelSelect.onchange = e => {
-            e.stopPropagation();
-            node.model = e.target.value;
-            scheduleSave();
-        };
-    }
-    if(input){
-        input.oninput = e => { node.chatInput = e.target.value; scheduleSave(); };
-        input.onkeydown = e => {
-            if(e.key === 'Enter' && !e.shiftKey && !e.isComposing){
-                e.preventDefault();
-                e.stopPropagation();
-                runTextNodeChat(node.id);
-            }
-        };
-    }
-    if(sendBtn){
-        sendBtn.onclick = e => { e.stopPropagation(); runTextNodeChat(node.id); };
-    }
-    board.appendChild(host);
-    textNodeDockEl = host;
-    textNodeDockNodeId = node.id;
-    mountCanvasCustomSelects(host);
-    positionTextNodeDock(node);
-    if(shouldEnter) playCanvasChromeEnter(host, 'down');
-    requestAnimationFrame(() => positionTextNodeDock(node));
-    refreshIcons(host);
-}
 function syncTextNodeChrome(){
     if(isImageEditOpen() || tempLink || (dragNode?.chromeActive)){
         if(textNodeEditingId && textExpandNodeId !== textNodeEditingId) exitTextNodeEdit(textNodeEditingId);
         if(!textExpandModalEl){
             removeTextFormatBar();
-            removeTextNodeDock();
         }
         return;
     }
     const onlyId = selected.size === 1 ? [...selected][0] : null;
     const only = onlyId ? nodes.find(n => n.id === onlyId) : null;
     if(!only || !isTextConsoleNode(only) || isNodeDisabled(only)){
-        // 控制台内打字时勿因短暂失焦拆掉
-        if(
-            isCanvasTextEditing()
-            && textNodeDockEl?.contains?.(document.activeElement)
-            && selected.size === 0
-        ) return;
         if(textExpandModalEl) return;
         if(textNodeEditingId) exitTextNodeEdit(textNodeEditingId);
         removeTextFormatBar();
-        removeTextNodeDock();
         return;
     }
     if(textFormatBarNodeId === only.id && textFormatBarEl?.isConnected){
@@ -35840,50 +35459,6 @@ function syncTextNodeChrome(){
         if(wasHidden) playCanvasChromeEnter(textFormatBarEl, 'up');
     } else {
         remountTextFormatBar(only);
-    }
-    const typingHere = Boolean(textNodeDockEl?.contains?.(document.activeElement) && isEditableTarget(document.activeElement));
-    if(textNodeDockNodeId === only.id && textNodeDockEl?.isConnected){
-        const wasHidden = Boolean(textNodeDockEl.hidden);
-        textNodeDockEl.hidden = false;
-        textNodeDockEl.style.pointerEvents = 'auto';
-        if(!typingHere) positionTextNodeDock(only);
-        if(wasHidden) playCanvasChromeEnter(textNodeDockEl, 'down');
-    } else if(!typingHere){
-        remountTextNodeDock(only);
-    }
-}
-async function runTextNodeChat(nodeId){
-    const node = nodes.find(n => n.id === nodeId);
-    if(!node || node.type !== 'prompt' || node.running) return;
-    ensureTextNodeDefaults(node);
-    const message = String(node.chatInput || '').trim();
-    if(!message) return;
-    node.messages = node.messages || [];
-    const history = node.messages.slice();
-    node.messages.push({role:'user', content:message});
-    node.chatInput = '';
-    node.running = true;
-    remountTextNodeDock(node);
-    try {
-        const fileCtx = textNodeAttachmentContext(node);
-        const payload = fileCtx ? `${fileCtx}\n\n${message}` : message;
-        // 连到文本节点的参考图走 callCanvasLLM → llmInputImages
-        const text = await callCanvasLLM(node, payload, history);
-        const clean = String(text || '').trim();
-        node.messages.push({role:'assistant', content:clean});
-        // 回复写入图台；下游生图/生视频只读纯文本 node.text
-        applyTextNodeStageContent(node, clean);
-        node.running = false;
-        remountTextNodeDock(node);
-        scheduleSave();
-        syncGeneratorInputs();
-        refreshGeneratorInputViews();
-        refreshDownstreamVideoReverseNodes(node.id);
-        scheduleLinkGeometryRefresh([node.id]);
-    } catch(err) {
-        node.running = false;
-        remountTextNodeDock(node);
-        softAlert(err.message || (langIsEn() ? 'LLM run failed' : 'LLM 运行失败'));
     }
 }
 function renderVideoBody(node){
@@ -36058,7 +35633,7 @@ function videoEditorIndex(node){
 function videoSubmission(node, sources, syntax){
     const index = videoReferenceIndex(sources);
     const compile = (id, text) => compileVideoPrompt(boundVideoText(node, id, text, index), index, syntax);
-    const parts = sources.map(s => compile(s.id, s.prompt));
+    const parts = mediaPromptSources(sources).map(s => compile(s.id, s.prompt));
     parts.push(compile(node.id, node.prompt));
     return { prompt:parts.filter(Boolean).join('\n\n'), refs:index.entries.map(({ref,kind}) => ({...ref,kind})),
         signature:JSON.stringify(index.entries.map(item => [item.nodeId, item.kind, item.ref.url])) };
@@ -36417,7 +35992,7 @@ function bindVideoDockControls(wrap, node){
     const inputSources = generatorSources(node);
     const ordered = orderedSources(node, inputSources);
     const imageInputs = ordered.filter(src => src.refs?.length);
-    const promptInputs = ordered.filter(src => src.prompt && !src.refs?.length);
+    const promptInputs = ordered.filter(hasPromptReference);
     const durationBounds = () => videoDurationBounds(node.model);
 
     const localPrompt = wrap.querySelector('.gen-dock-prompt');
@@ -36633,14 +36208,6 @@ function unlinkGenDockRef(genId, sourceId, event){
     event?.preventDefault();
     event?.stopPropagation();
     if(!genId || !sourceId) return;
-    const textNode = nodes.find(n => n.id === genId && n.type === 'prompt');
-    if(textNode && String(sourceId).startsWith('att:')){
-        const attId = String(sourceId).slice(4);
-        textNode.attachments = (textNode.attachments || []).filter(a => a.id !== attId);
-        scheduleSave();
-        if(textNodeDockNodeId === genId) remountTextNodeDock(textNode);
-        return;
-    }
     // 上游主图等参考项用合成 id（nodeId:preview），连线 from 仍是节点 id
     const fromId = connectionFromIdForGenSource(sourceId);
     const conn = connections.find(c => c.from === fromId && c.to === genId);
@@ -36652,7 +36219,6 @@ function unlinkGenDockRef(genId, sourceId, event){
         softRefreshGeneratorInputLists(gen);
         positionImageGenDock(gen);
     }
-    if(gen?.type === 'prompt' && textNodeDockNodeId === genId) remountTextNodeDock(gen);
 }
 function renderImageInputList(list, node, imageInputs, emptyText=null, opts={}){
     if(!list) return;
@@ -36710,15 +36276,18 @@ function appendGenDockRefAdd(list, node){
 function appendGenDockPromptRefs(list, node, promptInputs){
     if(!list || !node || !promptInputs?.length) return;
     const unlinkTitle = langIsEn() ? 'Remove prompt' : '取消提示词';
-    promptInputs.forEach(src => {
-        const text = String(src.prompt || src.label || '').trim();
+    promptInputs.forEach((src, index) => {
+        const text = String(src.prompt || '').trim() || String(src.label || '').trim();
         if(!text) return;
         const item = document.createElement('div');
         item.className = 'input-item is-prompt-ref';
         item.dataset.sourceId = src.id;
-        item.title = text;
+        const documentRef = isDocumentSource(src);
+        const label = documentRef ? (langIsEn() ? 'Document reference · not sent automatically' : '文档引用 · 正文不自动发送') : (langIsEn() ? 'Prompt input' : '提示词输入');
+        item.title = (index + 1) + ' · ' + label + '\n' + text;
         // 白底圆角方 + 三条左对齐字线（对齐参考图标），全文悬停 title
         item.innerHTML = `
+            <span class="prompt-ref-index">${index + 1}</span>
             <span class="prompt-ref-glyph" aria-hidden="true">
                 <span class="prompt-ref-line"></span>
                 <span class="prompt-ref-line"></span>
@@ -36750,7 +36319,7 @@ function partitionGenDockImageInputs(imageInputs){
 }
 function renderGenDockImageInputs(container, node, imageInputs, promptInputs=[]){
     if(!container) return;
-    const prompts = (promptInputs || []).filter(src => String(src.prompt || '').trim());
+    const prompts = (promptInputs || []).filter(hasPromptReference);
     const part = partitionGenDockImageInputs(imageInputs);
     const perItemHint = part.batch.length
         ? `<div class="gen-dock-refs-hint gen-dock-refs-batch-hint">${escapeHtml(trf('canvas.imageBatchPerItemHint', {n: part.batch.length}))}</div>`
@@ -37238,7 +36807,7 @@ function rhMediaSources(node, ctx=loopContext){
         image:imageRefsOnly(refs),
         video:videoRefsOnly(refs),
         audio:audioRefsOnly(refs),
-        prompt:sources.map(src => src.prompt).filter(Boolean).join('\n\n')
+        prompt:mediaPromptSources(sources).map(src => src.prompt).filter(Boolean).join('\n\n')
     };
 }
 function rhFieldIndexes(fields){
@@ -38993,7 +38562,7 @@ function softRefreshGeneratorInputLists(gen){
     const imageInputs = sources
         .map(src => ({...src, refs:imageRefsOnly(src.refs || [])}))
         .filter(src => src.refs?.length);
-    const promptInputs = sources.filter(src => src.prompt && !src.refs?.length);
+    const promptInputs = sources.filter(hasPromptReference);
     const mediaInputs = sources.filter(src => src.refs?.length);
     const fill = (list, mode='image') => {
         if(!list) return;
@@ -39223,7 +38792,7 @@ function refreshGeneratorInputViews(){
                 const dock = imageGenDockEl;
                 const editingDock = dock?.contains?.(document.activeElement);
                 const refs = dock?.querySelector?.('.gen-dock-refs');
-                const promptInputs = sources.filter(src => src.prompt && !src.refs?.length);
+                const promptInputs = sources.filter(hasPromptReference);
                 if(refs){
                     if(gen.type === 'video') refreshVideoCapsules(dock.querySelector('.gen-dock-prompt'), gen);
                     renderGenDockImageInputs(refs, gen, gen.type === 'video' ? sources.filter(s => s.refs?.length) : imageInputs, promptInputs);
@@ -40725,6 +40294,22 @@ export function editApprovalParameter(nodeId, key, value){
 export function withCanvasAgentNode(nodeId, mutate){
     const node = nodes.find(item => item.id === String(nodeId || ''));
     if(node && typeof mutate === 'function') mutate(node);
+}
+export async function waitForSavedTextNode(canvasId, nodeId){
+    const epoch = canvasMediaEpoch;
+    const deadline = Date.now() + 15000;
+    if(canvas?.id !== canvasId || canvasSaveState === 'conflict') return false;
+    if(!savingCanvasNow && (saveTimer || localCanvasDirty)) void saveCanvas();
+    while(canvas?.id === canvasId && canvasMediaEpoch === epoch && Date.now() < deadline){
+        if(canvasSaveState === 'conflict' || canvasSaveState === 'error') return false;
+        if(!savingCanvasNow && !canvasSaveInFlight && !saveTimer && !saveCanvasAgain && !localCanvasDirty){
+            const live = nodes.find(n => n.id === nodeId);
+            const saved = lastAcknowledgedSnapshot?.nodes?.find(n => n.id === nodeId);
+            return live?.type === 'prompt' && saved?.type === 'prompt' && saved.text === live.text;
+        }
+        await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return false;
 }
 /** 清掉 stale 之后再挂一次防抖保存。完成回调里的立刻保存发生在删除之前，那一份磁盘仍带着 agentStale。 */
 export function flushCanvasAgentSave(){
@@ -44328,12 +43913,15 @@ function rerunFromOutputMeta(meta){
     const node = {...base, id:uid(base.type || meta.run.nodeType), type:meta.run.nodeType, x:p.x, y:p.y, inputs:[], running:false};
     nodes.push(node);
     const prompt = meta.run.prompt || '';
-    if(prompt){
+    const direct = ['generator', 'video', 'msgen'].includes(node.type);
+    if(direct) node.prompt = prompt || base.prompt || '';
+    else if(prompt){
         const promptNode = {id:uid('pr'), type:'prompt', x:p.x - 340, y:p.y, text:prompt};
         nodes.push(promptNode);
         connections.push({id:uid('c'), from:promptNode.id, to:node.id});
     }
-    (meta.run.refs || []).slice(0, 8).forEach((ref, i) => {
+    const refs = meta.run.refs || [];
+    (direct ? refs : refs.slice(0, 8)).forEach((ref, i) => {
         const imgNode = {id:uid('img'), type:'image', x:p.x - 340, y:p.y + 110 + i * 86, url:ref.url, name:ref.name || 'image'};
         nodes.push(imgNode);
         connections.push({id:uid('c'), from:imgNode.id, to:node.id});
@@ -46831,6 +46419,10 @@ function performRedo(){
 function cloneNode(n, dx, dy){
     const copy = JSON.parse(JSON.stringify(serializableCanvasNode(n)));
     copy.id = uid(n.type);
+    for(const field of ['workspaceDocKey','workspaceDocPath','workspaceDocVersion','projectedFromWorkspace']){
+        delete copy[field];
+        if(copy.scriptMeta && typeof copy.scriptMeta === 'object') delete copy.scriptMeta[field];
+    }
     copy.x = n.x + dx;
     copy.y = n.y + dy;
     copy.running = false;
@@ -47435,10 +47027,6 @@ function applyNodeDragFrame(e){
     if(textFormatBarNodeId && movingIds.has(textFormatBarNodeId) && textFormatBarEl){
         const tBar = nodes.find(n => n.id === textFormatBarNodeId);
         if(tBar) positionTextFormatBar(tBar);
-    }
-    if(textNodeDockNodeId && movingIds.has(textNodeDockNodeId) && textNodeDockEl && !textNodeDockEl.hidden){
-        const tDock = nodes.find(n => n.id === textNodeDockNodeId);
-        if(tDock) positionTextNodeDock(tDock);
     }
     if(selected.size >= 2){
         for(const id of movingIds){
@@ -48880,7 +48468,7 @@ function isLinkDeleteBlockedNearPort(from, to, hit){
 }
 function isPointerOverLinkUiChrome(el){
     return Boolean(el?.closest?.(
-        '.image-gen-dock-host, .image-action-bar-host, .image-repaint-menu, .selection-action-bar-host, .selection-group-type-menu, .frame-group-action-bar-host, .frame-group-bg-menu, .image-batch-action-bar-host, .image-batch-bg-rail, .canvas-bg-rail, .text-format-bar-host, .text-node-dock-host, .gen-dock, .gen-history-panel, .node, .create-menu, #createMenu, #linkCreateMenu, #nodeInputMenu, #nodeOutputMenu, #imageNodeMenu, #selectionMenu, .minimap, .bottombar, .toolbar, .canvas-custom-select-panel'
+        '.image-gen-dock-host, .image-action-bar-host, .image-repaint-menu, .selection-action-bar-host, .selection-group-type-menu, .frame-group-action-bar-host, .frame-group-bg-menu, .image-batch-action-bar-host, .image-batch-bg-rail, .canvas-bg-rail, .text-format-bar-host, .gen-dock, .gen-history-panel, .node, .create-menu, #createMenu, #linkCreateMenu, #nodeInputMenu, #nodeOutputMenu, #imageNodeMenu, #selectionMenu, .minimap, .bottombar, .toolbar, .canvas-custom-select-panel'
     ));
 }
 /** 图片/成片等实心媒体：线从底下穿过时，指针或剪刀落点在其上则不响应删线 */

@@ -1233,7 +1233,7 @@ async function inspectionFallback(ctx: LiveToolContext, args: Record<string, unk
     inputs,
     ctx.visionRoot,
     ctx.memoryItems,
-    { root: process.cwd(), taskSummary: ctx.taskSummary, media,
+    { root: process.cwd(), canvasId: ctx.canvasId, taskSummary: ctx.taskSummary, media,
       onImage(url, source, nodeId, crop) {
         images.push({ url, source, crop, high: args.detail === 'high',
           label: nodeId + (crop ? ' 裁剪 ' + JSON.stringify(crop) : '') });

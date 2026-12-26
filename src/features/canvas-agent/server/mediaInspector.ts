@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
 import { isTextNodeType, nodePromptForRead } from '../core/referencePrompt.js';
+import { workspaceDifference } from '../core/contextSerializer.js';
+import { workspaceBodyReader } from './taskLedger.js';
 import { skillAssistant } from '../core/skillAssistant.js';
 import { recallFromMemoryItems } from './agentMemoryStore.js';
 import { runFfmpegTask } from './mediaTaskQueue.js';
@@ -795,7 +797,7 @@ export async function executeInspectionTool(
   visionInputs: string[],
   visionRoot: string,
   memoryItems: Array<{ kind: string; key: string; value: string; source?: string; scope?: 'project' | 'user'; updated_at?: number }> = [],
-  context: { root?: string; taskSummary?: string; media?: AgentToolMedia[];
+  context: { root?: string; canvasId?: string; taskSummary?: string; media?: AgentToolMedia[];
     onImage?: (url: string, source: string, nodeId: string, crop: number[] | null) => void } = {},
 ): Promise<string> {
   let args: Record<string, unknown> = {};
@@ -817,6 +819,7 @@ export async function executeInspectionTool(
     : selectedKey ? [selectedKey] : [];
   const selected = nodeIds.length ? canvasNodes.filter((n) => nodeIds.includes(String(n.id || ''))) : canvasNodes;
   const details = call.function.name === 'get_node_details';
+  const readBody = workspaceBodyReader(context.canvasId);
   const summary = (includePrompt = true) => selected.slice(0, 100).map((n) => {
     const summaryUrl = n.type === 'video'
       ? videoNodeUrl(n)
@@ -824,6 +827,7 @@ export async function executeInspectionTool(
     return {
       id: n.id, type: n.type, title: nodeText(n.title, 160), model: nodeText(n.model, 120), duration: n.duration,
       ratio: n.ratio, resolution: n.resolution, runStatus: n.runStatus,
+      ...workspaceDifference(n, readBody),
       ...(includePrompt ? { prompt: nodeText(nodePromptForRead(n), details ? 6000 : 240) } : {}),
       agentLastError: nodeText(n.agentLastError, 400), url: sanitizeToolUrl(summaryUrl),
       agentParamClamped: Array.isArray(n.agentParamClamped) ? n.agentParamClamped.slice(0, 8).map(item => ({

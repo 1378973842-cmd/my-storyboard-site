@@ -131,6 +131,7 @@ export function withCanvasAgentNode(
   nodeId: string,
   mutate: (node: Record<string, unknown> & { id: string }) => void,
 ): void;
+export function waitForSavedTextNode(canvasId: string, nodeId: string): Promise<boolean>;
 export function flushCanvasAgentSave(): void;
 export function canvasAgentExecutionTimeoutMs(node: { type?: string; count?: number; batch_count?: number } | null | undefined): number;
 export function canvasAgentBatchTimeoutMs(nodes: Array<{ type?: string; count?: number; batch_count?: number } | null | undefined>): number;

@@ -53,7 +53,16 @@ assert.equal(canConnectDefs.length, 1);
 // 30 → 32：图层扩展再增 2 处（图层节点 → 单层拆出图片、图层节点 → 识别文字文本节点）
 // 32 → 36：批量拆图、单图各 1 处；图生视频 2 处（锚点 → 首帧 → 视频）。
 // 36 → 38：NB3 生成器 → 多结果图片、生成器 → 拆分图层组各 1 处。
-assert.equal(canConnectCalls.length - canConnectDefs.length, 38);
+// U6.3 移除了文本内嵌聊天上传建立图片入边的一处调用，手动文本出边仍须通过清理。
+assert.equal(canConnectCalls.length - canConnectDefs.length, 37);
+assert.ok(!source.includes('function attachFilesToTextNode('));
+const edgeRules = source.slice(source.indexOf('function canConnect(fromId, toId){'), source.indexOf('function endDrag('));
+const keepLinks = new Function('nodes', 'connections', 'CANVAS_GENERATOR_TYPES', 'isMxShellFamilyAgent',
+  edgeRules + '\nsanitizeConnections(); return connections;');
+const targets = ['generator', 'video', 'llm', 'videoReverse'];
+const edges = targets.map(to => ({ from: 'prompt-1', to }));
+assert.deepEqual(keepLinks([...nodes, ...targets.map(type => ({id:type, type}))],
+  [...edges, {from:'ghost', to:'video'}], ['generator','video'], () => false), edges);
 // 同时检查新增守卫所在的函数和端点，避免其他调用恰好抵消缺失的守卫。
 for (const [name, endpoints] of [
   ['spawnImagesFromUrls', ['anchorNode.id, imageNode.id']],

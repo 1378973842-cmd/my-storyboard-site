@@ -173,6 +173,24 @@ export function saveUploadedScript(canvasId: string, nodeId: string, text: strin
   return `uploads/${nodeId}.md`;
 }
 
+/** 在一次上下文构建或工具调用内按需读取，文件名仅来自固定映射。 */
+export function workspaceBodyReader(canvasId?: string) {
+  const cache = new Map<string, string | undefined>();
+  return (kind: 'draft' | 'storyboard') => {
+    if (!canvasId || !safeCanvasId(canvasId) || !isWorkspaceBody(kind)) return;
+    if (!cache.has(kind)) {
+      const file = path.join(workspaceDir(canvasId), ARTIFACT_FILES[kind]);
+      try {
+        cache.set(kind, existsSync(file) && statSync(file).size <= ARTIFACT_MAX_CHARS * 4
+          ? readFileSync(file, 'utf8') : undefined);
+      } catch {
+        cache.set(kind, undefined);
+      }
+    }
+    return cache.get(kind);
+  };
+}
+
 function statePath(conversationId: string): string {
   return path.join(taskDir(conversationId), 'task-state.json');
 }

@@ -26,7 +26,7 @@ const checks = [
   [css.includes('.has-custom-bg') && css.includes('--shell-bg'), 'custom bg CSS overrides charcoal'],
   [css.includes('.imageBatch-node.has-custom-bg::before') && /transparent\s*!important/.test(css), '::before cleared for custom bg'],
   [frameBarFn.includes('canvas-bg-chip-btn'), 'frame group uses chip UI'],
-  [textBarFn.includes('openCanvasBgRailMenu') && textBarFn.includes("mode: 'text'"), 'text node uses vertical rail'],
+  [!textBarFn.includes('openCanvasBgRailMenu') && eng.includes('node.stageBg || TEXT_NODE_DEFAULT_BG'), 'text card retains stored background without a color control'],
   [!textBarFn.includes('text-format-bg-input'), 'text node no native color input'],
   [eng.includes("className = 'canvas-bg-rail'"), 'rail class canvas-bg-rail'],
 ];
