@@ -48,6 +48,35 @@ export type AgentTraceRow = {
   created_at: number;
 };
 
+/** 同一 turn 共用路由时钟。提问卡可能晚于生成它的 LLM Trace 才发布。 */
+export function turnLatency(start: number, onFirst: () => void, now = Date.now) {
+  const timings = {
+    routePrepMs: null as number | null,
+    firstVisibleDeltaMs: null as number | null,
+    firstAskMs: null as number | null,
+  };
+  return {
+    timings,
+    mark(key: 'firstVisibleDeltaMs' | 'firstAskMs') {
+      if (timings[key] !== null) return false;
+      const first = timings.firstVisibleDeltaMs === null && timings.firstAskMs === null;
+      timings[key] = Math.max(0, now() - start);
+      if (first) onFirst();
+      return true;
+    },
+  };
+}
+
+export function updateVisibleTimings(db: InstanceType<typeof Database>, userId: string, turnId: string,
+  timings: ReturnType<typeof turnLatency>['timings']) {
+  try {
+    db.prepare(`UPDATE canvas_agent_traces SET args_json=json_set(args_json,
+      '$.firstVisibleDeltaMs', ?, '$.firstAskMs', ?)
+      WHERE turn_id=? AND user_id=? AND kind='llm' AND json_valid(args_json)`)
+      .run(timings.firstVisibleDeltaMs, timings.firstAskMs, turnId, userId);
+  } catch { /* 观测写入失败不能影响已发送的正文或卡片。 */ }
+}
+
 const MAX_TRACE_TEXT = 2000;
 const IMAGE_DATA_RE = /data:image\/[^;,\s]+;base64,[A-Za-z0-9+/=\s]+/gi;
 

@@ -72,7 +72,9 @@ export class TurnPreflight {
   private sent?: Snapshot;
   private pending?: Snapshot;
   private lastInput = 0;
-  constructor(private root: string, private profileFor = modelContextProfile) {}
+  visionMs = 0;
+  constructor(private root: string, private profileFor = modelContextProfile,
+    private compress = compressedVisionUrls) {}
 
   attach(message: Message, text: string, images: VisionInput[], temporary = true) {
     this.batch = { message, text, images: batchImages(images), temporary };
@@ -90,6 +92,17 @@ export class TurnPreflight {
 
   async prepare(model: string, messages: Message[], output: number, build: () => Message,
     wire: (body: Message) => Message = body => body) {
+    const timed = this.batch?.images.length && messages.includes(this.batch.message);
+    const start = timed ? Date.now() : 0;
+    try {
+      return await this.prepareRequest(model, messages, output, build, wire);
+    } finally {
+      if (timed) this.visionMs += Math.max(0, Date.now() - start);
+    }
+  }
+
+  private async prepareRequest(model: string, messages: Message[], output: number, build: () => Message,
+    wire: (body: Message) => Message) {
     const profile = this.profileFor(model);
     const batch = this.batch && messages.includes(this.batch.message) ? this.batch : undefined;
     const previous = this.sent;
@@ -107,12 +120,24 @@ export class TurnPreflight {
     const reasons = new Set<string>();
     const chosen: Array<{ image: VisionInput; data: string; edge: number }> = [];
     const priority = [...candidates].sort((a, b) => Number(!!b.high) - Number(!!a.high));
-    for (const image of priority) {
-      if (chosen.length >= VISION_IMAGE_CAP) { reasons.add('image_cap'); deferred.push(image.label); continue; }
-      const edge = image.high ? 1536 : 1024;
-      const [data] = await compressedVisionUrls(this.root, [image.url], edge);
-      if (data) chosen.push({ image, data, edge });
-      else { reasons.add('read_failed'); deferred.push(image.label + '（读取失败）'); }
+    // 每批不超过剩余名额，按优先级收结果。读失败再补位，不预读超限图片。
+    for (let i = 0; i < priority.length;) {
+      const slots = Math.min(3, VISION_IMAGE_CAP - chosen.length);
+      if (!slots) {
+        reasons.add('image_cap');
+        deferred.push(...priority.slice(i).map(image => image.label));
+        break;
+      }
+      const batchResults = await Promise.all(priority.slice(i, i + slots).map(async image => {
+        const edge = image.high ? 1536 : 1024;
+        const [data] = await this.compress(this.root, [image.url], edge);
+        return { image, data, edge };
+      }));
+      for (const item of batchResults) {
+        if (item.data) chosen.push(item);
+        else { reasons.add('read_failed'); deferred.push(item.image.label + '（读取失败）'); }
+      }
+      i += batchResults.length;
     }
     chosen.sort((a, b) => candidates.indexOf(a.image) - candidates.indexOf(b.image));
     const lowerFirst = [...chosen].reverse().sort((a, b) => Number(!!a.image.high) - Number(!!b.image.high));

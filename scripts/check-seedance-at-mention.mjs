@@ -32,7 +32,10 @@ function exerciseEditor() {
   el.className = 'gen-dock-prompt';
   el.contentEditable = 'true';
   el.dataset.promptCapsules = '1';
-  wrap.append(el);
+  wrap.className = 'video-dock';
+  const counter = document.createElement('span');
+  counter.className = 'prompt-counter';
+  wrap.append(el, counter);
   document.body.append(wrap);
   const node = { type: 'video', id: 'host', model: 'seedance-2.5-global', prompt: '' };
   const photo = { type: 'image', id: 'p', url: 'p.png' };
@@ -57,6 +60,7 @@ function exerciseEditor() {
       el.textContent = '前@后';
       placePromptCaret(el, 2);
       el.dispatchEvent(new InputEvent('input'));
+      check(counter.textContent === '3 字', 'typing counter');
       const buttons = wrap.querySelectorAll('[data-spark-at-index]');
       check(buttons.length === 4 && buttons[2].textContent.includes('参考音频1'), 'picker labels');
       check(!buttons[1].querySelector('img') && !buttons[2].querySelector('img'), 'media in picker');
@@ -66,6 +70,7 @@ function exerciseEditor() {
         key(mode);
       }
       const expected = '前{{' + id + '}} 后';
+      check(counter.textContent === Array.from(expected).length + ' 字', 'serialized mention counter');
       const chip = el.querySelector('[data-mention-id]');
       check(node.prompt === expected && promptEditorValue(el) === expected, mode + ' ' + id);
       check(chip?.contentEditable === 'false' && chip.dataset.mentionId === id, 'noneditable ' + id);
@@ -136,11 +141,51 @@ function exerciseEditor() {
   invalid('ambiguous stack');
   paintVideoPrompt(el, '图{{p}}', {id:'image-generator', type:'generator'});
   check(promptEditorValue(el) === '图{{p}}' && el.querySelector('[data-mention-id="p"] img'), 'image prompt');
+  const preset = { id:'preset', type:'video', model:'happywan-prime', prompt:'海边🌊', count:2 };
+  nodes.push(preset);
+  remountImageGenDock(preset);
+  const find = selector => imageGenDockEl.querySelector(selector);
+  const click = selector => find(selector).click();
+  check(find('.prompt-counter').textContent === '3 字', 'mount counter');
+  const prompt = find('.gen-dock-prompt');
+  prompt.focus();
+  placePromptCaret(prompt, preset.prompt.length);
+  prompt.onpaste({ preventDefault(){}, clipboardData:{ getData:() => '落日' } });
+  check(preset.prompt === '海边🌊落日' && find('.prompt-counter').textContent === '5 字', 'paste counter');
+  check(find('.video-spec-panel').hidden && find('.gen-dock-advanced .video-provider'), 'compact spec and provider');
+  click('.video-spec');
+  check(!find('.video-spec-panel').hidden && !find('[data-video-aspect="DCI"]'), 'model default ratios');
+  click('[data-video-resolution="4k"]');
+  check(preset.resolution === '4k' && !find('.video-spec-panel').hidden && find('[data-video-field="dynamicRange"]'), '4K HDR');
+  click('[data-video-aspect="DCI"]');
+  click('[data-count-delta="1"]');
+  check(preset.aspectRatio === 'DCI' && preset.count === 3 && /DCI.*4k.*3×/i.test(find('.video-spec').textContent), 'spec summary');
+  click('.gen-dock-gear');
+  check(find('.video-spec-panel').hidden && !find('.gen-dock-advanced').hidden, 'mutually exclusive');
+  click('[data-video-toggle="generateAudio"]');
+  check(preset.generateAudio === false && find('.prompt-counter').textContent === '5 字', 'toggle and remount');
+  const changeModel = model => {
+    const select = find('.video-model');
+    select.value = model;
+    select.dispatchEvent(new Event('change', {bubbles:true}));
+  };
+  changeModel('hailuo-h3');
+  check(!find('[data-video-toggle="generateAudio"]') && !find('[data-video-resolution="4k"]')
+    && preset.resolution === '768P' && preset.aspectRatio === 'adaptive', 'Hailuo reset and unsupported sound hidden');
+  changeModel('seedance-2.5-global');
+  check(find('[data-video-toggle="generateAudio"]').getAttribute('aria-pressed') === 'true', 'sound default restored');
+  check(find('.gen-dock-chip-model button').title === 'Seedance 2.5 Global', 'full model title');
+  click('.video-spec');
+  click('[data-video-resolution="480p"]');
+  check(find('[data-video-toggle="draft"]'), 'preview mode');
+  find('.video-spec').dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',bubbles:true}));
+  check(find('.video-spec-panel').hidden, 'Escape');
   return checks;
 }
 
 const contents = `
-import { VIDEO_MODELS, videoCapability } from './src/lib/videoModelCapabilities.ts';
+import { mountCanvasCustomSelects } from './src/lib/infiniteCanvas/canvasCustomSelect.js';
+import { VIDEO_MODELS, videoCapability, videoRatios } from './src/lib/videoModelCapabilities.ts';
 import { buildVideoReferenceIndex, bindLegacyVideoPrompt, videoPromptParts, compileVideoPrompt } from './src/lib/videoPromptReferences.ts';
 import { referenceCapsuleLabel, referenceConnectionOrder } from './src/features/canvas-agent/core/referencePrompt.ts';
 const nodes=[], connections=[], canvas={id:'sample'}, loopContext=null, missingAssetUrls=new Set();
@@ -148,10 +193,26 @@ let saves=0, sparkAtPickerState=null;
 const scheduleSave=()=>saves++, touchBoardInteraction=()=>{}, bindScrollableText=()=>{};
 const langIsEn=()=>false, tr=s=>s, escapeHtml=s=>s, escapeAttr=s=>s;
 const canvasThumbUrl=()=> 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=';
-const resolveVideoProviderId=s=>s, applyVideoModelDefaults=()=>{};
+const resolveVideoProviderId=s=>s, providerVideoModels=()=>DEFAULT_VIDEO_MODELS, uniqueModels=ids=>[...new Set(ids)];
+const noop=()=>{}, agentPendingRunState=()=>({label:'生成'}), hasUpstreamLoop=()=>false;
+const agentGenRunActionsHtml=noop, cascadeBtnHtml=()=>'', retryBarHtml=()=>'';
+const videoProviderOptions=()=>'<option>RunningHub</option>';
+const renderGenDockImageInputs=noop, annotateVideoDockFrameRoles=noop, bindCascadeButtons=noop;
+const morphEmptyGenStageToConsoleRatio=noop;
+let imageGenDockNodeId='', imageGenDockEl;
+function remountImageGenDock(node) {
+  imageGenDockEl?.remove();
+  imageGenDockNodeId=node.id;
+  imageGenDockEl=document.createElement('div');
+  imageGenDockEl.innerHTML=videoDockShellHtml(node);
+  document.body.append(imageGenDockEl);
+  bindVideoDockControls(imageGenDockEl,node);
+  mountCanvasCustomSelects(imageGenDockEl);
+}
 const CANVAS_MEDIA_OUTPUT_TYPES=['video'], isGenConsoleNode=()=>true, generatorPreviewUrls=n=>n.previews;
 const outputImageName=s=>s, outputUrlValue=s=>s, isImageStackNode=n=>n.type==='stack', isMxShellFamilyAgent=()=>false;
-${section('const DEFAULT_VIDEO_MODELS', 'function videoTaskMode(')}
+${section('const DEFAULT_VIDEO_MODELS', 'const AGENT_VIDEO_PARAM_CLAMP_REASONS')}
+${section('function videoModelOptions(', 'function allImageModels(')}
 ${section('function isNodeDisabled(', 'function toggleSelectedNodesDisabled(')}
 ${section('function isMissingAssetUrl(', '/**')}
 ${section('function isAudioUrl(', 'function nodeTitleForMedia(')}
@@ -159,8 +220,7 @@ ${section('function isVideoUrl(', '/**')}
 ${section('function imageStackGeneratorSources(', '/**')}
 ${section('function mediaRefsFromNode(', 'function imageSourceIdsFor(')}
 ${section('const mediaPromptSources =', 'function isGenConsoleNode(')}
-${section('const legacyVideoBindings', 'const gearBtn = wrap.querySelector(\'.gen-dock-gear\')')}
-}
+${section('function videoDockSizePanelHtml(', 'function buildVideoDockContent(')}
 try { document.body.textContent = 'PASS ' + (${exerciseEditor.toString()})(); }
 catch(e) { document.body.textContent = 'FAIL ' + e.stack; }
 `;
@@ -182,7 +242,7 @@ try {
   assert.equal(result.status, 0, result.error?.message);
   const output = result.stdout.match(/<body>([^<]*)<\/body>/)?.[1];
   assert.match(output || '', /^PASS \d+$/, output || 'Browser harness did not finish');
-  console.log('check-seedance-at-mention:', output, 'DOM checks (picker, capsules, reorder, lazy migration, stale inputs)');
+  console.log('check-seedance-at-mention:', output, 'DOM checks (picker, capsules, reorder, lazy migration, stale inputs, presets, counter)');
 } finally {
   fs.rmSync(dir, { recursive:true, force:true, maxRetries:4 });
 }

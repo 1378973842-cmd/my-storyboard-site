@@ -118,7 +118,7 @@ try {
   // Execute the actual browser payload builder through its first submit boundary.
   const engine = readFileSync('src/lib/infiniteCanvas/canvasEngine.js', 'utf8');
   const ui = new Function('VIDEO_MODELS', 'videoCapability', 'videoRatios', `
-    const escapeHtml = String, escapeAttr = String, tr = String;
+    const escapeHtml = String, escapeAttr = String, tr = String, langIsEn = () => false;
     const providerVideoModels = () => VIDEO_MODELS.map(c => c.id);
     const uniqueModels = ids => [...new Set(ids)];
     ${engine.slice(engine.indexOf('const DEFAULT_VIDEO_MODELS'), engine.indexOf('const AGENT_VIDEO_PARAM_CLAMP_REASONS'))}
@@ -135,10 +135,10 @@ try {
     const panel = ui.videoDockSizePanelHtml(node);
     assert.equal(node.duration, '15');
     assert.equal(node.aspectRatio, '16:9');
-    assert(panel.includes('<option value="adaptive" selected>'));
+    assert(panel.includes('data-video-aspect="adaptive" aria-pressed="true"'));
     assert.match(panel, /<select[^>]*video-duration[^>]*disabled/);
     assert(panel.includes(`<option value="${c.smart}" selected>智能</option>`));
-    assert(!panel.includes('value="16:9"'));
+    assert(!panel.includes('data-video-aspect="16:9"'));
   }
   console.log('PASS model option IDs and labels, adaptive edit ratio and locked smart duration');
   const from = engine.indexOf('async function runVideoNode(');
@@ -154,7 +154,8 @@ try {
       checkingVideoInputs: new WeakSet(), referenceSeconds: async () => { mutate?.(); return 3; }, runSnapshot: () => ({}),
       rejectCanvasAgentPrecondition: (_: unknown, reason: string) => { throw Error(reason); },
     };
-    const helpers = engine.slice(engine.indexOf('const legacyVideoBindings'), engine.indexOf('function sparkVideoMentionItems('))
+    const helpers = engine.slice(engine.indexOf('const mediaPromptSources ='), engine.indexOf('function isGenConsoleNode('))
+      + engine.slice(engine.indexOf('const legacyVideoBindings'), engine.indexOf('function sparkVideoMentionItems('))
       + engine.slice(engine.indexOf('function mediaKindForRef('), engine.indexOf('function mediaKindForNode('));
     return new Function(...Object.keys(ctx), helpers + source + 'return videoBody; } return runVideoNode("v",{agent:true})')(...Object.values(ctx));
   }

@@ -8,6 +8,7 @@ import { isConcurrencySafeLiveTool } from './liveToolExecutor.js';
 import { CONTEXT_NOTICE } from './llmClient.js';
 import { PreflightLimit, type VisionInput } from './visionPreflight.js';
 import { sanitizeErrorForModel } from './mediaInspector.js';
+import { videoRatios, type VideoCapability } from '../../../lib/videoModelCapabilities.js';
 import type { AgentToolMedia } from '../types.js';
 import { containsPlan, readPlanCard } from '../core/askCard.js';
 
@@ -44,12 +45,30 @@ function failureCategory(message: string): string {
 
 export type RoundFeedback = { hasImages: boolean; failed: boolean; repairPlan?: boolean };
 
+/** 仅首轮纯文生视频可进入。型号、时长由现有分镜解析校验，缺规格或意图混合仍走规划。 */
+function simpleShot(text: string, model: VideoCapability) {
+  if (text.length >= 160 || !/单镜(?:头)?|一镜到底|单段/.test(text)
+    || !/(?:做|制|生成|创作|拍|直出).*(?:视频|动画|短片|成片)/.test(text)) return false;
+  if (/不要|不用|不做|并非|无需|取消|参考|图生|首帧|尾帧|上传|素材|看图|验收|质检|对比|返修|修改|重做|重生成|重跑|修复|\{\{|https?:/i.test(text)
+    || /方案|规划|计划|策划|分镜|脚本|剧本|短剧|广告|多|拆|跨镜|转场|拼接|合成|剪辑|连续|分别|然后|再做|复杂|群像|一致性|配音|字幕/.test(text)
+    || /(?:[两二三四五六七八九十2-9]|\d{2,})\s*个?(?:镜|段|场|条)|[?？]/.test(text)) return false;
+  const times = text.match(/[-\d.]+\s*(?:秒|s\b|分钟)/gi);
+  const ratios = text.match(/\d+[:：]\d+/g);
+  const sizes = text.match(/(?:native)?\d+(?:p|k)/gi);
+  if (times?.length !== 1 || ratios?.length !== 1 || sizes?.length !== 1 || !/^\d+\s*(?:秒|s)$/i.test(times[0])) return false;
+  const seconds = parseInt(times[0], 10);
+  const resolution = model.resolutions.find(r => r.toLowerCase() === sizes[0].toLowerCase());
+  return seconds >= model.min && seconds <= Math.min(15, model.max) && !!resolution
+    && videoRatios(model, resolution).includes(ratios[0].replace('：', ':'));
+}
+
 /** 只按本次请求的新证据选档，避免历史附图或已修复的工具错误让后续轮一直高耗。 */
 export function resolveTurnReasoningEffort(input: {
   useTools: boolean;
   includeThinking?: boolean;
   message?: string;
   planning?: boolean;
+  singleShotModel?: VideoCapability;
   confirmed?: boolean;
   reviewTurn?: boolean;
   hasImages?: boolean;
@@ -57,7 +76,7 @@ export function resolveTurnReasoningEffort(input: {
 }) {
   const text = input.message?.trim() || '';
   if (!input.useTools || input.includeThinking === false) return { phase: 'closing', effort: 'low' } as const;
-  if (input.failed || /失败|报错|归因|排查|跨镜.*(?:修|改|漂移)|穿帮|接不上|不连贯/.test(text)) {
+  if (input.failed || /失败|报错|归因|排查|返修|修复|跨镜.*(?:修|改|漂移)|穿帮|接不上|不连贯/.test(text)) {
     return { phase: 'repair', effort: 'high' } as const;
   }
   if (input.reviewTurn || input.hasImages) return { phase: 'visual_qa', effort: 'high' } as const;
@@ -67,8 +86,11 @@ export function resolveTurnReasoningEffort(input: {
   if (!input.planning && /^(?:请问)?(?:什么是|怎么理解|解释一下).{0,40}[?？]?$/.test(text)) {
     return { phase: 'qa', effort: 'low' } as const;
   }
+  if (!input.planning && input.singleShotModel && simpleShot(text, input.singleShotModel)) {
+    return { phase: 'execute', effort: 'low' } as const;
+  }
   if (input.planning || text.length >= 160
-    || /规划|计划|方案|策划|需求分析|分析需求|分镜|剧本|短剧|多段|拆段|跨镜|多场景|(?:做|制|生成|创作|设计|拍).*(?:视频|短片|成片|动画|广告|秒|\d+s\b)/i.test(text)) {
+    || /单镜|单段|一镜到底|规划|计划|方案|策划|需求分析|分析需求|分镜|剧本|短剧|多段|拆段|跨镜|多场景|(?:做|制|生成|创作|设计|拍).*(?:视频|短片|成片|动画|广告|秒|\d+s\b)/i.test(text)) {
     return { phase: 'plan', effort: 'high' } as const;
   }
   return { phase: 'qa', effort: 'low' } as const;

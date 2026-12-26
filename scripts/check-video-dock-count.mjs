@@ -1,5 +1,5 @@
 /**
- * 视频控制台：发送钮左侧有生成数量（1–8×），runVideoNode 按 count 并发
+ * 视频控制台：规格浮层有生成数量（1–8×），runVideoNode 按 count 并发
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -32,7 +32,8 @@ const checks = [
   [bindVideo.includes("wrap.querySelectorAll('.gen-dock-count-step')"), 'bind count steppers'],
   [runVideo.includes('const count = Math.max(1, Math.min(8, Number(node.count || 1)))'), 'runVideoNode reads count'],
   [runVideo.includes('Array.from({length:count}'), 'runVideoNode N pendings'],
-  [runVideo.includes('Promise.all(pendingIds.map'), 'multi count runs concurrent'],
+  [runVideo.includes('Promise.all(Array.from({length:count}, () => createCanvasVideoTask(videoBody)))')
+    && runVideo.includes('Promise.all(taskInfos.map(task => pollCanvasVideoTask(task.task_id)))'), 'multi count submits and polls concurrently'],
   [runVideo.includes("pullFocusedEditableIntoModel()"), 'pulls focused count before run'],
   [runVideo.includes('成功') || runVideo.includes('Video batch'), 'partial failure alert'],
   [runVideo.includes('nodes.find(n => n.id === nodeId)'), 'execute resolves live node'],

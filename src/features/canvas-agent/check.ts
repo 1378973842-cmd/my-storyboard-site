@@ -81,7 +81,7 @@ import { runtimeInspectionTools, executeInspectionTool, extractNodeImageUrl, for
 import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
 import { buildCompositeFilterGraph, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
-import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
+import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace, turnLatency, updateVisibleTimings } from './server/agentTraceStore';
 import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, groupedCreationOps, productionDisplaySteps, projectWorkspaceBody, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, reasoningTokenCount, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, uploadsAbsPath } from '../../services/protectedUploads';
@@ -4430,12 +4430,15 @@ async function checkTurnStreaming() {
     { loader: 'ts' }).code;
   const run = new Function('createStreamTextFilter', 'reasoningTokenCount', `
     const modelArg='fake', requestModel=modelArg, turnMessages=[{}], budget={phase:'execute'}, res={locals:{}};
-    const signal={}, ask=false, turnTools=[], stage='', onUsage=null, preflight=null, execution={};
+    const signal={}, ask=false, turnTools=[], stage='', onUsage=null, preflight={visionMs:0}, execution={};
+    const latency={timings:{routePrepMs:null,firstVisibleDeltaMs:null,firstAskMs:null}}, routeStartedAt=-7;
+    let visionStartMs=0;
     const initial=null, supplement=null, contextUsageReporter=null, reasoningEffort='low';
     const traces=[], appendTrace=row=>traces.push(row), sendEvent=()=>{}, parseToolCalls=()=>[];
     let now=0, llmTraceRound=0, liveThinkingStreamed=false, chunks;
     const Date={now:()=>now};
     const callModel=async (...args)=>{
+      preflight.visionMs+=2;
       for(const [delay,text] of chunks) {
         now+=delay;
         if(text===null) throw Error('中断');
@@ -4448,7 +4451,9 @@ async function checkTurnStreaming() {
     return async input=>{
       chunks=input;
       await invokeModel(true,true).catch(e=>{if(e.message!=='中断') throw e;});
-      return JSON.parse(traces.at(-1).argsJson).firstTextMs;
+      const args=JSON.parse(traces.at(-1).argsJson);
+      if(args.routePrepMs!==7 || args.visionPreflightMs!==2) throw Error('route / vision clock');
+      return args.firstTextMs;
     };
   `)(createStreamTextFilter, reasoningTokenCount);
   assert.equal(await run([[2, ' '], [5, '<think>内部</think>'], [11, '收到'], [30, '了']]), 18);
@@ -6835,6 +6840,22 @@ function checkApprovalSubset() {
     return {edit:editApprovalParameter, saves:()=>saved, mount:remountImageGenDock,
       reset:items=>{ nodes.splice(0,nodes.length,...items); imageGenDockNodeId=''; }};
   `)(videoIssue, [video, image], buildVideoReferenceIndex, videoPromptParts);
+  for (const c of VIDEO_MODELS) {
+    const item = { id: 'test', type: 'video', model: c.id, count: 3, prompt: '草稿' };
+    const html = bridge.mount(item);
+    assert.match(html, /class="video-spec-panel" hidden/);
+    assert.match(html, /data-spec-count>3×/);
+    assert.match(html, /class="prompt-counter"/);
+    assert.deepEqual([...html.matchAll(/data-video-resolution="([^"]+)"/g)].map(m => m[1]), c.resolutions);
+    assert.deepEqual([...html.matchAll(/data-video-aspect="([^"]+)"/g)].map(m => m[1]), videoRatios(c, c.defaultResolution));
+    const [main, advanced] = html.split('gen-settings gen-dock-advanced');
+    assert.equal(main.includes('data-video-toggle="generateAudio"'), c.audio);
+    assert.ok(!main.includes('video-provider') && advanced.includes('video-provider'));
+    assert.ok(!advanced.includes('data-video-toggle="generateAudio"'));
+    assert.deepEqual(Object.keys(item), ['id','type','model','count','prompt']);
+  }
+  const videoStart = engineSlice(engineSource, 'async function runVideoNode(', 'const loopCtx =');
+  assert.match(videoStart, /if\(!opts\.agent\)\{\s*pullFocusedEditableIntoModel\(\);\s*syncGeneratorDockFieldsIntoNode\(node\);\s*\}/);
   assert.throws(() => bridge.edit('v', 'duration', '5'), /锁定/);
   video.locked = false;
   video.running = true;
@@ -8751,6 +8772,30 @@ assert.ok(traceRows[0].result_summary.length <= 2000);
 assert.equal(traceRows[1].input_tokens, 10);
 assert.equal(traceRows[1].cache_read_tokens, 4);
 assert.equal(traceRows[1].output_tokens, 6);
+function checkVisibleTimings() {
+  let clock = 100, titles = 0;
+  const latency = turnLatency(clock, () => { titles++; }, () => clock);
+  latency.timings.routePrepMs = 8;
+  const res = { locals: { agentVisible(key: 'firstAskMs' | 'firstVisibleDeltaMs') {
+    if (latency.mark(key)) updateVisibleTimings(traceDb, 'trace-user', 'late-card', latency.timings);
+  } }, write() {} } as unknown as Parameters<typeof sendEvent>[0];
+  sendEvent(res, { type: 'thinking', text: '内部' });
+  sendEvent(res, { type: 'delta', text: ' ' });
+  sendEvent(res, { type: 'ask', asks: [] });
+  assert.equal(titles, 0);
+  recordAgentTrace(traceDb, { userId: 'trace-user', turnId: 'late-card', kind: 'llm', name: 'model',
+    argsJson: JSON.stringify({ ...latency.timings, visionPreflightMs: 12, firstTextMs: null }) });
+  clock += 40;
+  sendEvent(res, { type: 'ask', asks: [{ id: 'q', mode: 'single', question: '确认？', options: [{ type: 'text', label: '是' }, { type: 'text', label: '否' }] }] });
+  clock += 10;
+  sendEvent(res, { type: 'delta', text: '收到' });
+  clock += 15;
+  sendEvent(res, { type: 'delta', text: '后续' });
+  assert.equal(titles, 1);
+  assert.deepEqual(JSON.parse(listTurnTraces(traceDb, 'trace-user', 'late-card')[0].args_json),
+    { routePrepMs: 8, visionPreflightMs: 12, firstVisibleDeltaMs: 50, firstAskMs: 40, firstTextMs: null });
+}
+checkVisibleTimings();
 traceDb.close();
 
 assert.equal(typeof executeLiveTool, 'function');
@@ -8816,6 +8861,27 @@ async function checkVisionPreflight(root: string) {
   const inspect = traceInspection(root, [{ id: 'A', type: 'image', url }]);
   const high = (await inspect('view_image', { nodeId: 'A', detail: 'high' })).images![0];
   const crop = async (x: number) => (await inspect('view_image', { nodeId: 'A', crop: [x, 0, 1, 1] })).images![0];
+  // 后到的高优先级先压缩，先完成的结果不得抢占排序，失败补位后不读取第十张。
+  const reads: string[] = [];
+  let active = 0, peak = 0;
+  const parallel = new TurnPreflight(root, () => ({ ...profile, workingLimit: 200000, hardLimit: 200000 }),
+    async (_, urls, edge) => {
+      const id = (urls as string[])[0];
+      reads.push(id + ':' + edge);
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, id === '9' ? 12 : 2));
+      active--;
+      return id === '1' ? [] : ['data:image/jpeg;base64,' + Buffer.from(id).toString('base64')];
+    });
+  const request: Record<string, unknown> = { role: 'user', content: '查图' };
+  parallel.attach(request, '查图', Array.from({ length: 10 }, (_, i) => ({ url: String(i), label: '图' + i, high: i === 9 })));
+  await parallel.prepare(model, [request], 4096, () => ({ messages: [request] }));
+  assert.ok(peak >= 2 && peak <= 3 && parallel.visionMs > 0);
+  assert.deepEqual(reads, ['9:1536', ...Array.from({ length: 8 }, (_, i) => i + ':1024')]);
+  const parts = request.content as Array<{ text: string; image_url: { url: string } }>;
+  assert.match(parts[0].text, /图1（读取失败）、图8.*实际附图顺序以此为准：图0、图2、图3、图4、图5、图6、图7、图9/);
+  assert.deepEqual(parts.slice(1).map(p => Buffer.from(p.image_url.url.split(',')[1], 'base64').toString()),
+    ['0','2','3','4','5','6','7','9']);
   const normal = await crop(0.1);
   assert.equal(batchImages([normal, await crop(0.1), await crop(0.2), high]).length, 3);
   const make = (workingLimit = 200000, maxBytes = 10_000_000) =>
@@ -15819,6 +15885,18 @@ function checkTurnReasoning() {
   const budget = (input: Partial<Parameters<typeof resolveTurnReasoningEffort>[0]>) =>
     resolveTurnReasoningEffort({ useTools: true, ...input });
   assert.deepEqual(budget({ message: '策划一个 45 秒短片，先出三张参考图' }), { phase: 'plan', effort: 'high' });
+  const shot = '用 Seedance 2.0 生成单镜视频，橘猫跳上窗台，5秒 16:9 720p';
+  const singleShotModel = storyboardVideoPlan('', '', shot).model;
+  assert.deepEqual(budget({ message: shot, singleShotModel }), { phase: 'execute', effort: 'low' });
+  assert.equal(budget({ message: shot }).effort, 'high');
+  for (const message of [shot.replace('720p', ''), shot.replace('单镜', ''), shot + ' 按参考图',
+    shot.replace('5秒', '0秒'), shot.replace('5秒', '5.5秒'), shot.replace('5秒', '30秒'),
+    shot.replace('16:9', '5:8'), shot.replace('720p', '8k'), shot + ' 再做两段拼接', shot + ' 做分镜计划', shot + ' 返修', shot + ' 做画面验收', shot + ' {{img}}']) {
+    assert.equal(budget({ message, singleShotModel }).effort, 'high', message);
+  }
+  for (const safety of [{ planning: true }, { hasImages: true }, { failed: true }, { reviewTurn: true }]) {
+    assert.equal(budget({ ...safety, message: shot, singleShotModel }).effort, 'high');
+  }
   assert.equal(budget({ planning: true }).effort, 'high');
   assert.deepEqual(budget({ reviewTurn: true, confirmed: true }), { phase: 'visual_qa', effort: 'high' });
   assert.equal(budget({ hasImages: true, confirmed: true }).effort, 'high');

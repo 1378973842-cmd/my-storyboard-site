@@ -44,7 +44,7 @@ import type { ActionProposal, CanvasAction, CanvasNodeSnapshot } from '../types.
 import { appendCanvasAgentMessage, discardPendingRunProposals, getOwnedCanvasAgentConversation, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, setAutoCanvasAgentConversationTitle, type CanvasAgentConversation } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
 import { AssetSpecError, assertCreationSpec, assertAgentCanvasWrite, assertLedgerWriteAllowed, creationTitle, executeLiveTool, groupedCreationOps, hasChangedRunConfig, productionDisplaySpec, productionDisplaySteps, type LiveToolContext } from './liveToolExecutor.js';
-import { initCanvasAgentTraceSchema, recordAgentTrace, type AgentTraceInput } from './agentTraceStore.js';
+import { initCanvasAgentTraceSchema, recordAgentTrace, turnLatency, updateVisibleTimings, type AgentTraceInput } from './agentTraceStore.js';
 import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
 import { countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
 import { deleteAgentMemory, initCanvasAgentMemorySchema, listScopedAgentMemory, upsertAgentMemory } from './agentMemoryStore.js';
@@ -622,6 +622,7 @@ export function registerCanvasAgentRoutes(
     registerCanvasAgentAuxRoutes(app, protectedRoute, db);
   }
   app.post('/api/canvas-agent/chat', ...(gate ? [gate] : []), async (req, res) => {
+    const routeStartedAt = Date.now();
     const body = (req.body || {}) as ChatBody;
     const askBatch = parseAskAnswers(body.askAnswers);
     const askAnswer = askBatch.length ? null : parseAskAnswer(body.askAnswer);
@@ -798,11 +799,23 @@ export function registerCanvasAgentRoutes(
     const controller = new AbortController();
     res.on('close', () => controller.abort());
     const isSelfCheckRuntime = process.argv.some((arg) => arg.includes('check.ts'));
-    if (!isSelfCheckRuntime && db && conversation && conversation.id !== body.conversationId
-      && message && !regenerate && !continueJobId) {
-      void summarizeConversationTitle(db, req.authUser?.id || '', conversation.id, message, model)
-        .catch(() => { /* 保留首条消息的截断标题，不影响聊天流。 */ });
-    }
+    let traceSeq = 0;
+    let llmTraceRound = 0;
+    const latency = turnLatency(routeStartedAt, () => {
+      if (!isSelfCheckRuntime && db && conversation && conversation.id !== body.conversationId
+        && message && !regenerate && !continueJobId) {
+        const id = conversation.id;
+        setImmediate(() => {
+          void summarizeConversationTitle(db, req.authUser?.id || '', id, message, model)
+            .catch(() => { /* 保留现有标题，不影响聊天流。 */ });
+        });
+      }
+    });
+    res.locals.agentVisible = (key: 'firstVisibleDeltaMs' | 'firstAskMs') => {
+      if (latency.mark(key) && traceSeq > 0 && db && turnId && !isSelfCheckRuntime) {
+        updateVisibleTimings(db, req.authUser?.id || '', turnId, latency.timings);
+      }
+    };
     const explicitProductionSkill = startsProductionLedger(requestedPlaybookId);
     let metaHasActiveWorkflow = explicitProductionSkill;
     if (!metaHasActiveWorkflow && conversation) {
@@ -839,8 +852,6 @@ export function registerCanvasAgentRoutes(
       ...(conversation ? { conversationId: conversation.id } : {}),
       ...(jobId ? { jobId } : {}),
     });
-    let traceSeq = 0;
-    let llmTraceRound = 0;
     /** 自检运行不写 Trace，避免把自检请求/假 DB 混入真实观测。 */
     const appendTrace = (payload: Omit<AgentTraceInput, 'userId' | 'canvasId' | 'conversationId' | 'turnId' | 'seq'>): void => {
       if (!db || !turnId || isSelfCheckRuntime) return;
@@ -976,11 +987,22 @@ export function registerCanvasAgentRoutes(
     let affectedDownstreamText = '';
     const editedOutputs = new Set<string>();
     const observedById = new Map<string, Record<string, unknown>>();
+    // 只复用本次同步准备阶段的授权快照。写后立即失效，工具执行、审批核验另行读取。
+    let openingDoc: ReturnType<typeof getCanvas> | undefined;
+    const openingCanvas = (id: string) => {
+      if (!openingDoc) {
+        openingDoc = getCanvas(id, true, { userId: req.authUser?.id || '' });
+        observedById.clear();
+        for (const node of (Array.isArray(openingDoc.nodes) ? openingDoc.nodes : []) as Record<string, unknown>[]) {
+          if (node.id) observedById.set(String(node.id), node);
+        }
+      }
+      return openingDoc;
+    };
     if (conversation) {
       try {
-        const observedDoc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+        const observedDoc = openingCanvas(conversation.canvas_id);
         const observedNodes = Array.isArray(observedDoc.nodes) ? observedDoc.nodes as Array<Record<string, unknown>> : [];
-        for (const node of observedNodes) if (node.id) observedById.set(String(node.id), node);
         const observedConnections = Array.isArray(observedDoc.connections) ? observedDoc.connections as Array<Record<string, unknown>> : [];
         const previousDigest = readDigest(process.cwd(), conversation.id, conversation.canvas_id);
         const currentDigest = buildDigest(observedNodes, observedConnections);
@@ -1005,6 +1027,7 @@ export function registerCanvasAgentRoutes(
               nodeId: String(item.id || ''),
               patch: { agentStale: true, agentStaleReason: staleReason },
             }));
+            openingDoc = undefined;
             const patched = patchAgentCanvas(conversation.canvas_id, staleOps, {
               userId: req.authUser?.id || '',
               isAdmin: req.authUser?.role === 'admin',
@@ -1016,6 +1039,7 @@ export function registerCanvasAgentRoutes(
               updated_at: patched.updated_at,
             });
             affectedDownstreamText = `\n\n[affected_downstream_nodes]\n${JSON.stringify(affected)}\n规则：用一张 ask_user 卡列出受影响节点，先确认是否重新生成或保留对照，不擅自标废或重跑。`;
+            openingCanvas(conversation.canvas_id);
           }
           canvasObservationChangesJson = JSON.stringify(changes);
         }
@@ -1309,7 +1333,7 @@ export function registerCanvasAgentRoutes(
     );
     if (conversation && taskForTurn?.current === 'compose') {
       try {
-        const liveCanvas = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+        const liveCanvas = openingCanvas(conversation.canvas_id);
         const hasVideoNode = Array.isArray(liveCanvas.nodes)
           && (liveCanvas.nodes as Array<Record<string, unknown>>).some((node) => String(node.type || '') === 'video');
         if (!hasVideoNode) {
@@ -1406,6 +1430,7 @@ export function registerCanvasAgentRoutes(
           const anchorEdges = keepCharacterReference && combatAnchors
             ? [{ sourceNodeId: refAnchorId.slice('reference:'.length), targetNodeId: created[0].id }]
             : [];
+          openingDoc = undefined;
           patchAgentCanvas(conversation.canvas_id, [
             ...createdAnchorNodes.map((node) => ({ op: 'upsert_node' as const, node })),
             ...(anchorEdges.length ? [{ op: 'add_edges' as const, edges: anchorEdges }] : []),
@@ -1780,7 +1805,7 @@ export function registerCanvasAgentRoutes(
     const combatAnchorMode = isCombatPlaybook();
     if (conversation && isProductionWorkflow()) {
       try {
-        const liveCanvas = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
+        const liveCanvas = openingCanvas(conversation.canvas_id);
         const liveNodes = Array.isArray(liveCanvas.nodes) ? liveCanvas.nodes as Array<Record<string, unknown>> : [];
         const reconciled = reconcileRealCanvasAnchors(
           liveNodes,
@@ -1945,9 +1970,7 @@ export function registerCanvasAgentRoutes(
       storyboard_runs: ['create_canvas_nodes', 'connect_workflow_edges', 'trigger_skill_execution', 'update_node_config', 'ask_user', 'complete_task_step', 'set_next_action', 'read_task_artifact', 'recall_memory'],
       compose: ['complete_task_step', 'read_task_artifact', 'ask_user', 'set_next_action', 'update_node_config', 'trigger_skill_execution', 'create_canvas_nodes', 'connect_workflow_edges', 'recall_memory'],
     };
-    const liveCanvasForVideoEdit = conversation
-      ? getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' })
-      : null;
+    const liveCanvasForVideoEdit = conversation ? openingCanvas(conversation.canvas_id) : null;
     const existingVideoNode = (Array.isArray(liveCanvasForVideoEdit?.nodes)
       ? liveCanvasForVideoEdit!.nodes as Array<Record<string, unknown>>
       : []).filter((node) => String(node.type || '') === 'video').slice(-1)[0];
@@ -2052,6 +2075,11 @@ export function registerCanvasAgentRoutes(
         useTools: useTools && !closing, includeThinking,
         message: opening && !automatic ? turnMessage : '',
         planning: opening && (revising || explicitProductionSkill || splitPlanFirst),
+        singleShotModel: opening && !automatic && !regenerate && !requestedPlaybookId && !taskForTurn && !taskBefore
+          && !continueJobId && !askAnswer && !askBatch.length && !pendingAsks.length && !confirmedSplit
+          && !mappedHistory.length && !existingVideoNode && !selectedNodeIds.length && !currentTurnCitedIds.length
+          && !citedIdsForVision.length && !visionInputs.length && !(Array.isArray(body.visionImages) && body.visionImages.length)
+          && videoPlan.selected && !videoPlan.issue && !videoPlan.defaultSplit ? videoPlan.model : undefined,
         confirmed: !opening || automatic || Boolean(continueJobId || (!revising && (askAnswer || askBatch.length))),
         reviewTurn: opening && reviewTurn,
         hasImages: feedback?.hasImages || (opening && visionInputs.length > 0
@@ -2060,6 +2088,7 @@ export function registerCanvasAgentRoutes(
       });
       let requestModel = modelArg;
       let reasoningEffort: string | null = null;
+      let visionStartMs = 0;
       const recordLlmTrace = (
         startedAt: number,
         round: number,
@@ -2086,6 +2115,7 @@ export function registerCanvasAgentRoutes(
           argsJson: JSON.stringify({
             messageCount: turnMessages.length, tools: useToolsFlag, phase: budget.phase,
             reasoningEffort, reasoningTokens: reasoningTokenCount(usage), firstTextMs,
+            ...latency.timings, visionPreflightMs: preflight.visionMs - visionStartMs,
           }),
           resultSummary,
           error: error instanceof Error ? error.message : error ? String(error) : '',
@@ -2098,6 +2128,8 @@ export function registerCanvasAgentRoutes(
       };
       const invokeModel = (useToolsFlag: boolean, includeThinkingFlag: boolean) => {
         const startedAt = Date.now();
+        latency.timings.routePrepMs ??= Math.max(0, startedAt - routeStartedAt);
+        visionStartMs = preflight.visionMs;
         const round = ++llmTraceRound;
         execution.round = round;
         let receivedTextDelta = false;
@@ -2323,8 +2355,7 @@ export function registerCanvasAgentRoutes(
       )
     ) {
       try {
-        const canvas = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
-        const nodes = Array.isArray(canvas.nodes) ? canvas.nodes as Array<Record<string, unknown>> : [];
+        const nodes = Array.isArray(liveCanvasForVideoEdit?.nodes) ? liveCanvasForVideoEdit.nodes as Array<Record<string, unknown>> : [];
         const nodeById = new Map(nodes.map((node) => [String(node.id || ''), node]));
         const liveFacts = taskForTurn?.facts || gateFacts;
         const anchorIds: string[] = [];

@@ -38,6 +38,8 @@ export function sendEvent(res: Response, event: CanvasAgentStreamEvent) {
     trace.state = advanceExecutionTrace(trace.state, event);
   }
   res.write(`data: ${JSON.stringify(event)}\n\n`);
+  if (event.type === 'delta' && event.text.trim()) res.locals?.agentVisible?.('firstVisibleDeltaMs');
+  if (event.type === 'ask' && event.asks.length) res.locals?.agentVisible?.('firstAskMs');
 }
 
 export function actionsForTool(call: ToolCall): CanvasAction[] {

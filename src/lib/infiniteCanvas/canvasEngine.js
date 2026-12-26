@@ -35562,47 +35562,53 @@ function renderVideoBody(node){
     return wrap;
 }
 /** 视频控制台：比例 / 分辨率 / 时长（对齐图片 dock 芯片条） */
-function videoDockSizePanelHtml(source){
+function videoDockSizePanelHtml(source, countHtml = ''){
     const node = {...source};
     applyVideoModelDefaults(node);
     const c = modelProfile(node.model);
     if(!c) return '<span>不支持的视频模型，请重新选择</span>';
-    const b = videoDurationBounds(node.model);
     const { duration, resolution, aspectRatio:aspect } = node;
     const mode = videoTaskMode(c, node);
-    const aspectOpts = videoRatios(c, resolution, mode)
-        .map(v => `<option value="${v}" ${v === aspect ? 'selected' : ''}>${v === 'adaptive' ? 'adapt' : v}</option>`).join('');
+    const aspectLabel = v => v === 'adaptive' ? (langIsEn() ? 'Auto' : '自适应') : v;
+    const aspectOpts = videoRatios(c, resolution, mode).map(v => {
+        const [w,h] = (v === 'UHD' ? '16:9' : v === 'DCI' ? '256:135' : v).split(':').map(Number);
+        const scale = 18 / Math.max(w,h);
+        const size = w && h ? `width:${Math.round(w*scale)}px;height:${Math.round(h*scale)}px` : '';
+        return `<button type="button" data-video-aspect="${v}" aria-pressed="${v === aspect}">
+            <span><i style="${size}"></i></span>${aspectLabel(v)}</button>`;
+    }).join('');
     const labels = {native1080p:'原生1080p', native4k:'原生4K'};
     if(hasSeedanceControls(node.model)) Object.assign(labels, {'1080p':'1080p超分','2k':'2K超分','4k':'4K超分'});
     if(c.frameRoles) labels['480p'] = '480p 样片';
-    const resPairs = c.resolutions.map(v => [v, labels[v] || v]);
-    const resOpts = resPairs
-        .map(([v, label]) => `<option value="${escapeAttr(v)}" ${v === resolution ? 'selected' : ''}>${escapeHtml(label)}</option>`)
-        .join('');
+    const resOpts = c.resolutions.map(v => `<button type="button" data-video-resolution="${escapeAttr(v)}"
+        aria-pressed="${v === resolution}">${escapeHtml(labels[v] || v)}</button>`).join('');
+    const durations = Array.from({length:c.max-c.min+1}, (_,i) => String(c.min+i));
+    if(c.smart) durations.unshift(c.smart);
     return `
-        <div class="gen-dock-size">
-            <label class="gen-dock-chip gen-dock-chip-ratio" title="${escapeAttr(tr('canvas.videoAspect'))}">
-                <i data-lucide="rectangle-horizontal" class="w-3.5 h-3.5 gen-dock-chip-icon"></i>
-                <select class="select-lite video-aspect compact-select gen-dock-select">${aspectOpts}</select>
-            </label>
-            <label class="gen-dock-chip gen-dock-chip-resolution" title="${escapeAttr(tr('canvas.videoResolution'))}">
-                <select class="select-lite video-resolution compact-select gen-dock-select">${resOpts}</select>
-            </label>
-            <label class="gen-dock-chip gen-dock-chip-duration" title="${escapeAttr(tr('canvas.videoDuration'))}">
-                ${c.smart ? `<select class="select-lite video-duration gen-dock-select" ${mode === 'edit' ? 'disabled' : ''}>
-                    ${[c.smart, ...Array.from({length:b.max-b.min+1}, (_,i) => String(b.min+i))].map(d =>
-                        `<option value="${d}" ${d === String(duration) ? 'selected' : ''}>${d === c.smart ? '智能' : d+'s'}</option>`).join('')}
-                </select>` : `<input class="gen-dock-duration-input video-duration" type="number" min="${b.min}" max="${b.max}" step="1" value="${duration}" size="2" inputmode="numeric" aria-label="${escapeAttr(tr('canvas.videoDuration'))}">
-                <span class="gen-dock-count-suffix">s</span>`}
-            </label>
+        <div class="video-presets">
+            <button type="button" class="video-spec" aria-expanded="false">
+                <span data-spec-aspect>${aspectLabel(aspect)}</span> · ${escapeHtml(labels[resolution] || resolution)} · <span data-spec-count>${node.count}×</span>
+                <i data-lucide="chevron-down" class="w-3 h-3"></i>
+            </button>
+            <div class="video-spec-panel" hidden>
+                <div class="gen-dock-chip-ratio"><strong>${escapeHtml(tr('canvas.videoAspect'))}</strong>
+                    <div class="video-spec-options">${aspectOpts}</div></div>
+                <div><strong>${escapeHtml(tr('canvas.videoResolution'))}</strong>
+                    <div class="video-spec-options">${resOpts}</div></div>
+                <div class="video-spec-count"><strong>${langIsEn() ? 'Quantity' : '生成数量'}</strong>${countHtml}</div>
+            </div>
         </div>
+        <label class="gen-dock-chip gen-dock-chip-duration">
+            <select class="select-lite video-duration gen-dock-select" aria-label="${escapeAttr(tr('canvas.videoDuration'))}" ${mode === 'edit' ? 'disabled' : ''}>
+                ${durations.map(d => `<option value="${d}" ${d === String(duration) ? 'selected' : ''}>${d === c.smart ? '智能' : d+'s'}</option>`).join('')}
+            </select>
+        </label>
     `;
 }
 function videoDockAdvancedHtml(node){
     const c = modelProfile(node.model);
     const toggles = [];
     const fields = [];
-    if(c?.audio) toggles.push(['generateAudio',tr('canvas.videoGenerateAudio')]);
     if(hasSeedanceControls(node.model)) toggles.push(['realPersonMode',tr('canvas.videoRealPersonMode')]);
     if(c && c.family !== 'hailuo') toggles.push(['watermark',tr('canvas.videoWatermark')]);
     if(c?.returnLastFrame){
@@ -35621,6 +35627,9 @@ function videoDockAdvancedHtml(node){
         <div class="gen-settings gen-dock-advanced" hidden>
             <div class="gen-dock-advanced-title">${langIsEn() ? 'More settings' : '更多设置'}</div>
             <div class="gen-settings-row gen-dock-video-toggles" style="flex-wrap:wrap">
+                <label class="gen-dock-chip gen-dock-chip-provider">${langIsEn() ? 'Provider' : '供应商'}
+                    <select class="select-lite video-provider gen-dock-select" title="Provider">${videoProviderOptions(node.apiProvider)}</select>
+                </label>
                 ${fields.map(([field,label,values]) => `<label class="gen-dock-chip">${label}
                     <select class="select-lite gen-dock-select" data-video-field="${field}">
                     ${values.map(v => `<option value="${v}" ${v === node[field] ? 'selected' : ''}>${labels[v] || v.toUpperCase()}</option>`).join('')}
@@ -35640,7 +35649,15 @@ function videoDockShellHtml(source){
     applyVideoModelDefaults(node);
     if(node.prompt == null) node.prompt = '';
     if(node.count == null) node.count = 1;
-    const countVal = Math.max(1, Math.min(8, Number(node.count || 1)));
+    const c = modelProfile(node.model);
+    node.count = Math.max(1, Math.min(8, Math.round(Number(node.count) || 1)));
+    const countHtml = `
+        <div class="gen-dock-count-lite" title="${escapeAttr(langIsEn() ? 'Batch count (1-8)' : '生成数量（1-8）')}">
+            <button type="button" class="gen-dock-count-step" data-count-delta="-1" aria-label="decrease">−</button>
+            <input class="gen-dock-count-input" type="number" min="1" max="8" step="1" value="${node.count}" inputmode="numeric" aria-label="count">
+            <span class="gen-dock-count-suffix">x</span>
+            <button type="button" class="gen-dock-count-step" data-count-delta="1" aria-label="increase">+</button>
+        </div>`;
     const runLabel = agentPendingRunState(node.id, tr('canvas.videoGenerate'), tr('canvas.generating'));
     const iconName = runLabel.runningCls ? 'loader-circle' : 'arrow-up';
     const runBtn = hasUpstreamLoop(node.id)
@@ -35651,31 +35668,19 @@ function videoDockShellHtml(source){
         <div class="gen-dock is-floating video-dock">
             <div class="gen-dock-refs"></div>
             <div class="gen-dock-prompt" contenteditable="true" role="textbox" data-prompt-capsules="1" data-placeholder="${escapeAttr(supportsVideoMentions(node.model) ? tr('canvas.videoPromptAtHint') : (langIsEn() ? 'Describe the video you want…' : '描述你想生成的视频…'))}"></div>
+            <span class="prompt-counter"></span>
             <div class="gen-dock-bar">
-                <div class="gen-dock-group gen-dock-group-source">
-                    <label class="gen-dock-chip gen-dock-chip-provider">
-                        <select class="select-lite video-provider gen-dock-select" title="Provider">${videoProviderOptions(node.apiProvider)}</select>
-                    </label>
-                    <label class="gen-dock-chip gen-dock-chip-model">
-                        <select class="select-lite video-model gen-dock-select" title="Model">${videoModelOptions(node.model, node.apiProvider)}</select>
-                    </label>
-                </div>
-                <span class="gen-dock-sep" aria-hidden="true"></span>
-                <div class="gen-dock-group gen-dock-group-size">
-                    ${videoDockSizePanelHtml(node)}
-                </div>
-                <span class="gen-dock-sep" aria-hidden="true"></span>
-                <div class="gen-dock-group gen-dock-group-tools">
-                    <button type="button" class="gen-dock-gear" title="${escapeAttr(langIsEn() ? 'More settings' : '更多设置')}" aria-label="settings"><i data-lucide="sliders-horizontal" class="w-4 h-4"></i></button>
-                </div>
-                <span class="gen-dock-sep" aria-hidden="true"></span>
+                <label class="gen-dock-chip gen-dock-chip-model">
+                    <select class="select-lite video-model gen-dock-select" title="${escapeAttr(c?.label || node.model)}">${videoModelOptions(node.model, node.apiProvider)}</select>
+                </label>
+                ${videoDockSizePanelHtml(node, countHtml)}
+                ${c?.audio ? `<button type="button" class="setting-check ${node.generateAudio ? 'active' : ''}" data-video-toggle="generateAudio" aria-pressed="${!!node.generateAudio}" title="${escapeAttr(tr('canvas.videoGenerateAudio'))}">
+                    <i data-lucide="${node.generateAudio ? 'volume-2' : 'volume-x'}" class="w-3.5 h-3.5"></i>${langIsEn() ? (node.generateAudio ? 'Sound on' : 'Sound off') : (node.generateAudio ? '声音开' : '声音关')}
+                </button>` : ''}
+                <button type="button" class="gen-dock-gear" title="${escapeAttr(langIsEn() ? 'More settings' : '更多设置')}" aria-label="settings">
+                    <i data-lucide="settings" class="w-3.5 h-3.5"></i>${langIsEn() ? 'More' : '更多设置'}
+                </button>
                 <div class="gen-dock-group gen-dock-group-run">
-                    <div class="gen-dock-count-lite" title="${escapeAttr(langIsEn() ? 'Batch count (1-8)' : '生成数量（1-8）')}">
-                        <button type="button" class="gen-dock-count-step" data-count-delta="-1" aria-label="decrease">−</button>
-                        <input class="gen-dock-count-input" type="number" min="1" max="8" step="1" value="${countVal}" inputmode="numeric" aria-label="count">
-                        <span class="gen-dock-count-suffix">x</span>
-                        <button type="button" class="gen-dock-count-step" data-count-delta="1" aria-label="increase">+</button>
-                    </div>
                     <div class="gen-run-row gen-dock-run">
                         ${stopHtml || runBtn}
                         ${cascadeBtnHtml(node)}
@@ -35690,6 +35695,10 @@ function videoDockShellHtml(source){
 }
 // Keep historical ordinals bound to their original material across live reorders.
 const legacyVideoBindings = new Map();
+function updateVideoPromptCounter(el, value){
+    const counter = el.closest?.('.video-dock')?.querySelector('.prompt-counter');
+    if(counter) counter.textContent = Array.from(value).length + (langIsEn() ? ' chars' : ' 字');
+}
 let bindingCanvasId;
 function boundVideoText(node, sourceId, raw, index){
     if(bindingCanvasId !== canvas?.id){
@@ -35884,6 +35893,7 @@ function paintVideoPrompt(el, prompt, host){
             el.append(part.entry || part.error ? videoPromptCapsule(part.id, host, part, byId.get(part.id)) : document.createTextNode(part.text));
         }
         el.paintedVideoValue = promptEditorValue(el);
+        updateVideoPromptCounter(el, el.paintedVideoValue);
         return;
     }
     el.replaceChildren();
@@ -35897,6 +35907,7 @@ function paintVideoPrompt(el, prompt, host){
         last = start + match[0].length;
     }
     if(last < text.length) el.append(document.createTextNode(text.slice(last)));
+    if(host?.type === 'video') updateVideoPromptCounter(el, promptEditorValue(el));
 }
 function sparkAtQueryAtCursor(ta){
     if(!ta) return null;
@@ -36091,6 +36102,7 @@ function bindVideoDockControls(wrap, node){
         bindScrollableText(localPrompt);
         localPrompt.oninput = (event) => {
             node.prompt = promptEditorValue(localPrompt);
+            updateVideoPromptCounter(localPrompt, node.prompt);
             touchBoardInteraction();
             scheduleSave();
             if(supportsVideoMentions(node.model) && !event.isComposing) syncSparkAtPicker(wrap, localPrompt, node);
@@ -36102,9 +36114,39 @@ function bindVideoDockControls(wrap, node){
 
     const gearBtn = wrap.querySelector('.gen-dock-gear');
     const advancedEl = wrap.querySelector('.gen-dock-advanced');
+    const presets = wrap.querySelector('.video-presets');
+    const specButton = wrap.querySelector('.video-spec');
+    const panel = wrap.querySelector('.video-spec-panel');
+    const setPanel = open => {
+        if(!panel) return;
+        panel.hidden = !open;
+        specButton.setAttribute('aria-expanded', String(open));
+        if(open){
+            advancedEl.hidden = true;
+            gearBtn.classList.remove('is-open');
+            const rect = specButton.getBoundingClientRect();
+            panel.classList.toggle('opens-below', rect.top < panel.offsetHeight + 12 && innerHeight - rect.bottom > rect.top);
+        }
+    };
+    if(presets && specButton && panel){
+        specButton.onclick = () => setPanel(panel.hidden);
+        panel.onmousedown = e => {
+            if(!e.target.closest('button,input')) e.preventDefault();
+        };
+        presets.onkeydown = e => {
+            if(e.key !== 'Escape' || panel.hidden) return;
+            e.stopPropagation();
+            setPanel(false);
+            specButton.focus();
+        };
+        presets.onfocusout = e => {
+            if(!presets.contains(e.relatedTarget)) setPanel(false);
+        };
+    }
     if(gearBtn && advancedEl){
         gearBtn.onclick = e => {
             e.stopPropagation();
+            setPanel(false);
             advancedEl.hidden = !advancedEl.hidden;
             gearBtn.classList.toggle('is-open', !advancedEl.hidden);
         };
@@ -36113,8 +36155,6 @@ function bindVideoDockControls(wrap, node){
     const providerSelect = wrap.querySelector('.video-provider');
     const modelSelect = wrap.querySelector('.video-model');
     const durationInput = wrap.querySelector('.video-duration');
-    const aspectSelect = wrap.querySelector('.video-aspect');
-    const resolutionSelect = wrap.querySelector('.video-resolution');
     // 壳已按模型默认值选中控件，绑定事件时保留这些显示值。
     function changeVideoOptions(){
         normalizeVideoOptions(node);
@@ -36125,7 +36165,7 @@ function bindVideoDockControls(wrap, node){
     wrap.querySelectorAll('[data-video-field]').forEach(el => {
         el.onchange = () => { node[el.dataset.videoField] = el.value; changeVideoOptions(); };
     });
-    [providerSelect, modelSelect, durationInput, aspectSelect, resolutionSelect].forEach(input => {
+    [providerSelect, modelSelect, durationInput].forEach(input => {
         if(!input) return;
         input.onmousedown = e => e.stopPropagation();
         input.onclick = e => e.stopPropagation();
@@ -36171,17 +36211,28 @@ function bindVideoDockControls(wrap, node){
             e.target.value = String(Math.max(b.min, Math.min(b.max, Number(node.duration || 5))));
         };
     }
-    if(aspectSelect){
-        aspectSelect.onchange = e => {
-            e.stopPropagation();
-            node.aspectRatio = e.target.value;
+    wrap.querySelectorAll('[data-video-aspect]').forEach(btn => {
+        btn.onclick = () => {
+            node.aspectRatio = btn.dataset.videoAspect;
+            specButton.querySelector('[data-spec-aspect]').textContent = btn.textContent.trim();
+            panel.querySelectorAll('[data-video-aspect]').forEach(el => el.setAttribute('aria-pressed', String(el === btn)));
             morphEmptyGenStageToConsoleRatio(node);
             scheduleSave();
         };
-    }
-    if(resolutionSelect){
-        resolutionSelect.onchange = e => { e.stopPropagation(); node.resolution = e.target.value; changeVideoOptions(); };
-    }
+    });
+    wrap.querySelectorAll('[data-video-resolution]').forEach(btn => {
+        btn.onclick = () => {
+            node.resolution = btn.dataset.videoResolution;
+            changeVideoOptions();
+            // 4K、样片等会改变可用选项。重挂载后恢复当前浮层与焦点，便于接着选比例和数量。
+            if(imageGenDockNodeId !== node.id) return;
+            const next = imageGenDockEl?.querySelector('.video-spec');
+            if(next){
+                next.click();
+                imageGenDockEl.querySelector('[data-video-resolution][aria-pressed="true"]')?.focus({preventScroll:true});
+            }
+        };
+    });
     wrap.querySelectorAll('[data-video-toggle]').forEach(btn => {
         btn.onmousedown = e => e.stopPropagation();
         btn.onclick = e => {
@@ -36201,6 +36252,8 @@ function bindVideoDockControls(wrap, node){
         const next = Math.max(1, Math.min(8, Math.round(Number(raw) || 1)));
         node.count = next;
         if(countInput) countInput.value = String(next);
+        const summary = specButton?.querySelector('[data-spec-count]');
+        if(summary) summary.textContent = next + '×';
         scheduleSave();
         return next;
     };
