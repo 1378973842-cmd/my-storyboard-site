@@ -453,17 +453,53 @@ function mentionThumb(node: CanvasNodeSnapshot, url: string): Pick<MentionCandid
 
 export type MentionLook = {
   label: string;
+  isGroup?: boolean;
   thumb?: string;
   preview?: string;
   media?: 'image' | 'video';
 };
 
 export function mentionLook(node: CanvasNodeSnapshot): MentionLook {
-  const url = previewUrl(node);
+  if (node.type === 'group' || node.type === 'promptGroup' || node.type === 'imageBatch') {
+    // 对齐画布分组浮标的改名优先级，不借用成员的标题或封面。
+    const name = [node.floatTitle, node.name, node.title].map(value => String(value || '').trim()).find(Boolean);
+    const fallback = node.type === 'group' ? '新建组' : node.type === 'promptGroup' ? '提示词组'
+      : node.floatTitleIndex ? `图片组 ${node.floatTitleIndex}` : '图片组';
+    return { label: name || fallback, isGroup: true };
+  }
+  const url = node.type === 'audio' ? '' : previewUrl(node);
   return {
     label: mentionNodeLabel(node),
     ...(url ? mentionThumb(node, url) : {}),
   };
+}
+
+// 桥接层只在选区改变时替换数组。消费这一版后，删胶囊或清空草稿都不会重新选中它。
+export function selectionPreview(
+  nodes: readonly CanvasNodeSnapshot[],
+  selection: readonly string[],
+  draft: string,
+  consumed: readonly string[] | null,
+) {
+  // 多选保留给画布显式添加。先判断原始选区数量，不能因过滤失效节点而变成单选。
+  if (selection.length !== 1 || selection === consumed) return [];
+  const [id] = selection;
+  const node = nodes.find(item => item.id === id);
+  if (!node || !id.trim()) return [];
+  for (const match of draft.matchAll(/\{\{([^{}]+)\}\}/g)) {
+    if (match[1].trim() === id) return [];
+  }
+  return [{ kind: 'node' as const, id, type: node.type, ...mentionLook(node) }];
+}
+
+export type DockBatch = { ask: string; approval: string };
+
+// 只有实时收到的新批次可以入场。历史加载、同批翻页、改参和隐藏后恢复均不重播。
+export function dockTransition(previous: DockBatch | null, next: DockBatch, incoming: string) {
+  const ask = !!previous && !!incoming && next.ask === incoming && previous.ask !== next.ask;
+  const approval = !!previous && !!incoming && next.approval === incoming && previous.approval !== next.approval;
+  const leaving = !!previous && ((!!previous.ask && !next.ask) || (!!previous.approval && !next.approval));
+  return { ask, approval, resize: ask || approval || leaving };
 }
 
 export type HistoryPiece =

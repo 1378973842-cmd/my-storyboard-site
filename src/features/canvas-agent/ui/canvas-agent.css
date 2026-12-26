@@ -742,6 +742,16 @@ html.canvas-image-edit-open .canvas-agent-layer {
   padding: 0 12px 12px;
 }
 
+.canvas-agent-dock-stack {
+  display: grid;
+  grid-auto-rows: max-content;
+  gap: 10px;
+  min-width: 0;
+  overflow-clip-margin: 2px;
+}
+
+.canvas-agent-composer[hidden] { display: none; }
+
 .canvas-agent-apps-hint {
   display: inline-flex;
   width: fit-content;
@@ -777,6 +787,54 @@ html.canvas-image-edit-open .canvas-agent-layer {
 .canvas-agent-field {
   position: relative;
   min-width: 0;
+}
+
+.canvas-agent-field:has(> .canvas-agent-selection-preview) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  cursor: text;
+}
+
+/* 空白时借用占位区，有草稿或 Skill 时独立占行，预览始终在编辑 DOM 外。 */
+.canvas-agent-field:has(> .canvas-agent-selection-preview) .canvas-agent-composer-input.is-empty::after {
+  display: none;
+}
+.canvas-agent-composer-input.is-empty:not(:has([data-skill-chip])):has(+ .canvas-agent-selection-preview),
+.canvas-agent-composer-input.is-empty:not(:has([data-skill-chip])) + .canvas-agent-selection-preview {
+  grid-area: 1 / 1;
+}
+.canvas-agent-selection-preview {
+  display: flex;
+  align-items: flex-start;
+  min-width: 0;
+  pointer-events: none;
+  user-select: none;
+  font-size: 12px;
+  color: color-mix(in srgb, currentColor 76%, transparent);
+}
+.canvas-agent-ghost {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: min(220px, 100%);
+  height: 24px;
+  box-sizing: border-box;
+  gap: 5px;
+  padding: 0 7px 0 4px;
+  border: 1px dashed color-mix(in srgb, currentColor 30%, transparent);
+  border-radius: 7px;
+  background: rgb(135 135 135 / 13%);
+}
+.canvas-agent-ghost > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.canvas-agent-ghost img { flex: none; width: 16px; height: 16px; border-radius: 4px; object-fit: cover; opacity: .78; }
+.canvas-agent-ghost svg { flex: none; width: 14px; height: 14px; }
+.canvas-agent-panel [data-mention-group]::before {
+  content: "";
+  flex: none;
+  width: 14px;
+  height: 14px;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 
 .canvas-agent-skill-chip {
@@ -3062,10 +3120,6 @@ details.canvas-agent-turn-label > .canvas-agent-md {
   font-size: 11px;
 }
 .canvas-agent-ask-dock-head small { color: #8f8a86; font-size: 10px; }
-@keyframes canvas-agent-approval-enter {
-  from { opacity: 0; transform: translateY(8px); }
-  to { opacity: 1; transform: translateY(0); }
-}
 .canvas-agent-plan {
   padding: 14px;
   gap: 10px;
@@ -3135,7 +3189,6 @@ details.canvas-agent-turn-label > .canvas-agent-md {
   --approval-ease: 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
-  animation: canvas-agent-approval-enter var(--approval-ease);
   transition: grid-template-rows var(--approval-ease), row-gap var(--approval-ease), padding-bottom var(--approval-ease);
   min-width: 0;
   max-height: clamp(220px, 46vh, 360px);

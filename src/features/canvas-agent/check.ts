@@ -236,6 +236,8 @@ import {
   insertMention,
   mentionChipToken,
   mentionCandidates,
+  selectionPreview,
+  dockTransition,
   historyPieces,
   stripMentionQuery,
   mentionModelCandidates,
@@ -1384,6 +1386,81 @@ assert.equal(insertMention('用 @', 3, { kind: 'model', id: 'hailuo-h3' }), '用
 assert.equal(mentionChipToken({ kind: 'model', id: 'nano-banana-pro' }), '使用模型 nano-banana-pro');
 assert.equal(mentionChipToken({ kind: 'node', id: 'img_role_1' }), '{{img_role_1}}');
 assert.equal(stripMentionQuery('一章 @nan', '一章 @nan'.length), '一章 ');
+// U7.1：使用实际桥接层的选区版本，不依赖媒体候选菜单或外部画布。
+function checkSelectionAndDock() {
+  const nodes = [
+    ...Array.from({ length: 24 }, (_, i) => ({ id: 'i' + i, type: 'image' })),
+    { id: 'text', type: 'prompt', title: '人物设定' },
+    { id: 'voice', type: 'audio', url: '/uploads/voice.mp3' },
+    { id: 'clip', type: 'video' },
+    { id: 'frame', type: 'group', name: '旧组名', floatTitle: '集结制作', items: ['texts', 'clip', 'images'] },
+    { id: 'texts', type: 'promptGroup', title: '剧情方案', items: ['text'] },
+    { id: 'images', type: 'imageBatch', floatTitleIndex: 3, items: ['i23', 'i0'] },
+  ];
+  let consumed: readonly string[] | null = null;
+  const current = () => useCanvasBridgeStore.getState().selectedNodeIds;
+  const preview = (draft = '') => selectionPreview(nodes, current(), draft, consumed);
+  const select = (...selectedNodeIds: string[]) => syncCanvasBridge({ selectedNodeIds });
+  for (const id of ['text', 'i23', 'clip', 'voice']) {
+    select(id);
+    assert.deepEqual(preview('已有草稿').map(item => item.id), [id]);
+    assert.deepEqual(preview('已引用 ' + mentionChipToken({ kind: 'node', id })), []);
+    assert.deepEqual(preview(`手写 {{ ${id} }}`), []);
+  }
+  for (const [id, label] of [['frame', '集结制作'], ['texts', '剧情方案'], ['images', '图片组 3']]) {
+    select(id);
+    const items = preview('已有 {{text}}');
+    assert.deepEqual(items.map(item => item.id), [id]);
+    const [group] = items;
+    assert.ok(group?.isGroup);
+    assert.equal(group.label, label);
+    assert.equal(mentionChipToken(group), `{{${id}}}`);
+    assert.deepEqual(preview(mentionChipToken(group)), []);
+  }
+  for (const selection of [[], ['missing'], ['text', 'missing'], ['i0', 'clip'], ['frame', 'texts', 'clip']]) {
+    select(...selection);
+    assert.deepEqual(preview(), []);
+    assert.deepEqual(preview('{{clip}}'), []);
+  }
+  select('text');
+  assert.equal(preview()[0].label, '人物设定');
+  for (const id of ['text', 'i23', 'frame']) {
+    select(id);
+    assert.equal(preview()[0].id, id);
+    consumed = current();
+    select(id); // 同一选区重复通知，删除实体后仍不复活。
+    assert.deepEqual(preview(''), []);
+    select(id, 'clip');
+    assert.deepEqual(preview(), []);
+    select(id);
+    assert.equal(preview()[0].id, id);
+    consumed = current(); // 发送时清空正文，并消费本版选区。
+    assert.deepEqual(preview(''), []);
+    select();
+    assert.deepEqual(preview(), []);
+    select(id);
+    assert.equal(preview()[0].id, id);
+    consumed = current(); // 切会话时不带入上一轮的选区。
+    assert.deepEqual(preview(), []);
+  }
+  resetCanvasBridge();
+
+  const idle = { ask: '', approval: '' };
+  const plan = { ...idle, ask: 'm1' };
+  const coexist = { ask: 'm2', approval: 'm3' };
+  const still = { ask: false, approval: false, resize: false };
+  assert.deepEqual(dockTransition(null, plan, 'm1'), still);
+  assert.deepEqual(dockTransition(idle, plan, ''), still); // 历史恢复
+  assert.deepEqual(dockTransition(idle, plan, 'm1'), { ask: true, approval: false, resize: true });
+  assert.deepEqual(dockTransition(plan, plan, 'm1'), still); // done / 流式更新
+  assert.deepEqual(dockTransition(plan, idle, ''), { ...still, resize: true });
+  assert.equal(dockTransition(plan, coexist, 'm2').ask, true);
+  assert.deepEqual(dockTransition({ ...coexist, approval: '' }, coexist, 'm3'),
+    { ask: false, approval: true, resize: true });
+  assert.deepEqual(dockTransition(coexist, { ...coexist }, ''), still); // 翻页和审批改参
+  console.log('[U7.1] 单选幽灵、分组自身引用、多选隐藏、去重与消费、卡片实时批次和恢复通过');
+}
+checkSelectionAndDock();
 const named = mentionCandidates({
   ...snapshot,
   nodes: [{ id: 'image-9', type: 'image', url: '/uploads/hero.png', floatTitle: '圣诞老人三视图' }],
@@ -4269,7 +4346,7 @@ function checkApprovalComposer() {
     assert.equal(answered.approvals.length, 0);
     assert.equal(answered.showComposer, true);
   }
-  assert.match(approvalPanelSource, /canvas-agent-run-approval[\s\S]*aria-expanded=\{!approvalCollapsed\}[\s\S]*submitAsk\(approvalId, answer, selectedIds\)[\s\S]*\{showComposer && \(\s*<div className="canvas-agent-composer"/);
+  assert.match(approvalPanelSource, /canvas-agent-run-approval[\s\S]*aria-expanded=\{!approvalCollapsed\}[\s\S]*submitAsk\(approvalId, answer, selectedIds\)[\s\S]*<div className="canvas-agent-composer" hidden=\{!showComposer\} inert=\{!showComposer\}/);
   assert.match(approvalPanelSource, /if \(!pendingRun\) void ackAgentJob\(previousJob, 'finish'/);
   assert.match(approvalPanelSource, /<fieldset disabled=\{approvalBusy\} inert=\{approvalCollapsed\}>/);
   const header = approvalPanelSource.split('canvas-agent-ask-dock canvas-agent-run-approval"')[1].split('<fieldset')[0];

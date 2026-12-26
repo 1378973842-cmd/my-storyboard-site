@@ -81,6 +81,9 @@ import {
 } from '../core/conversationService';
 import {
   choiceActions,
+  dockTransition,
+  selectionPreview,
+  type DockBatch,
   mentionCandidates,
   mentionChipToken,
   mentionLook,
@@ -89,6 +92,7 @@ import {
   historyPieces,
   type ImpactChoice,
   type MentionCandidate,
+  type MentionLook,
 } from '../core/operatingModel';
 import { agentPlaybooks, canvasSkillRegistry } from '../tools/skillRegistry';
 import { AGENT_CREATABLE_NODE_TYPES } from '../types';
@@ -339,7 +343,7 @@ function resolveFloatingPlacement(
   };
 }
 
-type MentionInsert = Pick<MentionCandidate, 'kind' | 'id' | 'label' | 'preview' | 'thumb' | 'media'>;
+type MentionInsert = Pick<MentionCandidate, 'kind' | 'id'> & MentionLook;
 
 function composerPlainText(root: HTMLElement): string {
   let out = '';
@@ -461,6 +465,7 @@ function mentionPill(item: MentionInsert): HTMLSpanElement {
   pill.contentEditable = 'false';
   pill.dataset.mentionKind = item.kind;
   pill.dataset.mentionId = item.id;
+  if (item.isGroup) pill.dataset.mentionGroup = 'true';
   if (item.media === 'image' && (item.thumb || item.preview)) {
     const thumb = document.createElement('img');
     thumb.className = 'canvas-agent-mention-pill-thumb';
@@ -477,7 +482,7 @@ function mentionPill(item: MentionInsert): HTMLSpanElement {
   }
   const label = document.createElement('span');
   label.className = 'canvas-agent-mention-pill-label';
-  const source = item.kind === 'node'
+  const source = item.kind === 'node' && !item.label
     ? getCanvasSnapshot().nodes.find((node) => node.id === item.id)
     : undefined;
   const sourceRecord = source as { title?: unknown; name?: unknown } | undefined;
@@ -894,13 +899,14 @@ function UserMessageBody({
           nodeOrder += 1;
           const node = nodes.get(piece.id);
           const named = node ? mentionLook(node) : null;
-          const label = refLabel(node, piece.id, currentOrder);
+          const label = named?.isGroup ? named.label : refLabel(node, piece.id, currentOrder);
           const src = named?.media === 'image' ? (named.thumb || named.preview || '') : '';
           const previewUrl = named?.preview || src;
           return (
             <button
               type="button"
               className="canvas-agent-user-inline-pill"
+              data-mention-group={named?.isGroup}
               key={`${piece.id}-${index}`}
               title={label}
               onClick={(event) => {
@@ -1017,6 +1023,13 @@ export function AgentFloatingPanel({
   const [promptIndexes, setPromptIndexes] = useState<Record<string, PromptIndex>>({});
   const [conversations, setConversations] = useState<AgentConversation[]>([]);
   const activeCanvasId = useCanvasBridgeStore((s) => s.canvasId);
+  const selectedNodeIds = useCanvasBridgeStore((s) => open ? s.selectedNodeIds : null);
+  const [consumedSelection, setConsumedSelection] = useState<readonly string[] | null>(null);
+  const [composerFocused, setComposerFocused] = useState(false);
+  const tabFocusRef = useRef(false);
+  const consumeSelection = useCallback(() => {
+    setConsumedSelection(useCanvasBridgeStore.getState().selectedNodeIds);
+  }, []);
   const canvasMutationRevision = useCanvasBridgeStore((s) => s.mutationRevision);
   const agentActivity = useCanvasBridgeStore((s) => s.agentActivity);
   const [activityExpired, setActivityExpired] = useState(false);
@@ -1129,6 +1142,11 @@ export function AgentFloatingPanel({
   const abortRef = useRef<AbortController | null>(null);
   const pendingCancelMarkerRef = useRef(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const dockStackRef = useRef<HTMLDivElement | null>(null);
+  const previousBatchRef = useRef<DockBatch | null>(null);
+  const incomingBatchRef = useRef('');
+  const dockHeightRef = useRef(0);
+  const followFrameRef = useRef(0);
   const autoFollowRef = useRef(true);
   const lastScrollTopRef = useRef(0);
   const isComposingRef = useRef(false);
@@ -1239,10 +1257,35 @@ export function AgentFloatingPanel({
     };
   }, [menu]);
 
-  useEffect(() => {
-    if (!autoFollowRef.current) return;
-    bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight, behavior: streaming ? 'auto' : 'smooth' });
-  }, [messages, proposals, error, impactChoice, streaming]);
+  const scheduleFollow = useCallback(() => {
+    if (followFrameRef.current || !autoFollowRef.current) return;
+    followFrameRef.current = requestAnimationFrame(() => {
+      followFrameRef.current = 0;
+      const body = bodyRef.current;
+      if (body && autoFollowRef.current) body.scrollTop = body.scrollHeight;
+    });
+  }, []);
+
+  useLayoutEffect(scheduleFollow, [scheduleFollow, messages, proposals, error, impactChoice, streaming]);
+
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    const stack = dockStackRef.current;
+    if (!open || !visible || !body || !stack) return;
+    // 底栏占用的高度随过渡逐帧改变。消息更新和尺寸变化共用一次帧回调。
+    const observer = new ResizeObserver(() => {
+      dockHeightRef.current = stack.offsetHeight;
+      scheduleFollow();
+    });
+    observer.observe(stack);
+    observer.observe(body);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(followFrameRef.current);
+      followFrameRef.current = 0;
+      previousBatchRef.current = null;
+    };
+  }, [open, visible, portalRoot, scheduleFollow]);
 
   const handleMessageWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
     const body = bodyRef.current;
@@ -1462,6 +1505,9 @@ export function AgentFloatingPanel({
 
   const clearConversationView = useCallback((options?: { clearList?: boolean }) => {
     sessionEpochRef.current += 1;
+    consumeSelection();
+    incomingBatchRef.current = '';
+    previousBatchRef.current = { ask: '', approval: '' };
     setPendingAttach(null);
     setFrameBindings([]);
     activeStreamIdRef.current += 1;
@@ -1514,10 +1560,12 @@ export function AgentFloatingPanel({
     appliedSkillRef.current = '';
     setPlaybookId('');
     if (composerRef.current) ensureSkillChip(composerRef.current, null);
-  }, [clearQueuedMessages, replaceProposals]);
+  }, [clearQueuedMessages, consumeSelection, replaceProposals]);
 
   const showConversation = useCallback(async (id: string) => {
     const epoch = ++sessionEpochRef.current;
+    consumeSelection();
+    incomingBatchRef.current = '';
     setPendingAttach(null);
     setFrameBindings([]);
     const loadStream = ++activeStreamIdRef.current;
@@ -1616,6 +1664,7 @@ export function AgentFloatingPanel({
       });
     });
     askHistoryRef.current = restoredHistory;
+    previousBatchRef.current = { ask: '', approval: '' };
     askedRef.current = new Set(Object.keys(restoredAnswers));
     setAskAnswers(restoredAnswers);
     setMessages(
@@ -1670,7 +1719,7 @@ export function AgentFloatingPanel({
     setNotice('');
     setMenu('');
     hydratedConversationRef.current = data.conversation.id;
-  }, [clearQueuedMessages]);
+  }, [clearQueuedMessages, consumeSelection]);
 
   const refreshConversations = useCallback(async (canvasId: string) => {
     const sync = titleSyncRef.current;
@@ -2122,6 +2171,7 @@ export function AgentFloatingPanel({
       if (card) {
         replaceRunApproval(proposal.id);
         rememberRunScope(proposal.id, card);
+        incomingBatchRef.current = proposal.id;
         setLocalRunCards({ [proposal.id]: card });
       }
       if (kind === 'replace' && modeRef.current === 'auto') void applyRef.current(proposal);
@@ -2137,6 +2187,36 @@ export function AgentFloatingPanel({
   const approvals = useMemo(() => localId ? [localRunCards[localId]] : dock.approvals, [localId, localRunCards, dock.approvals]);
   const nodeCount = localId ? localRunCards[localId].node_keys?.length : dock.nodeCount;
   const hasRunApproval = approvals.length > 0;
+  const askBatch = plan || questions.length ? questionId : '';
+  const approvalBatch = !plan && hasRunApproval ? approvalId : '';
+  useLayoutEffect(() => {
+    const stack = dockStackRef.current;
+    if (!open || !visible || !stack) return;
+    const next = { ask: askBatch, approval: approvalBatch };
+    const transition = dockTransition(previousBatchRef.current, next, incomingBatchRef.current);
+    previousBatchRef.current = next;
+    incomingBatchRef.current = '';
+    const from = dockHeightRef.current;
+    const to = stack.offsetHeight;
+    dockHeightRef.current = to;
+    if (!transition.resize || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    // 只对已换好的单份 DOM 做过渡，结束后恢复自然高度，不保留可点击的旧卡片。
+    const timing = { duration: 200, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' };
+    const animations: Animation[] = [];
+    if (from && from !== to) {
+      animations.push(stack.animate([
+        { height: `${from}px`, overflow: 'clip' }, { height: `${to}px`, overflow: 'clip' },
+      ], timing));
+    }
+    stack.querySelectorAll<HTMLElement>(':scope > .canvas-agent-ask-dock').forEach(card => {
+      if (card.classList.contains('canvas-agent-run-approval') ? transition.approval : transition.ask) {
+        animations.push(card.animate([
+          { opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'translateY(0)' },
+        ], timing));
+      }
+    });
+    return () => animations.forEach(animation => animation.cancel());
+  }, [askBatch, approvalBatch, open, visible, portalRoot]);
   const saveState = useCanvasBridgeStore((state) => state.saveState);
   const agentRunning = !activityExpired && agentActivity?.status === 'running'
     && agentActivity.canvasId === activeCanvasId && agentActivity.conversationId === conversationId;
@@ -2260,6 +2340,7 @@ export function AgentFloatingPanel({
           ? { ...item, thinking: `${item.thinking || ''}${event.text}` }
           : item)));
       } else if (event.type === 'ask') {
+        incomingBatchRef.current = assistantId;
         const idMap = lastIdMapRef.current;
         const mappedAsks = event.asks.map((card) => (
           card.mode === 'approve_run_node' && card.node_keys
@@ -2428,6 +2509,7 @@ export function AgentFloatingPanel({
       setActiveJob(null);
       setJobNoticeHidden(false);
       if (!isFromQueue) {
+        consumeSelection();
         closeMentionPreviews();
         setFrameBindings([]);
         if (composerRef.current) {
@@ -2536,6 +2618,7 @@ export function AgentFloatingPanel({
     [
       agentModel,
       approvalMode,
+      consumeSelection,
       conversationId,
       finishTurn,
       beginAgentStream,
@@ -3264,7 +3347,7 @@ export function AgentFloatingPanel({
   }, [open, pendingAttach, sendText]);
 
   useEffect(() => {
-    if (!open || !pendingAttach || pendingAttach.quickPrompt || !composerRef.current || pendingAttach.epoch !== sessionEpochRef.current) return;
+    if (!open || !showComposer || !pendingAttach || pendingAttach.quickPrompt || !composerRef.current || pendingAttach.epoch !== sessionEpochRef.current) return;
     const { ids, epoch, context } = pendingAttach;
     const root = composerRef.current;
     const snapshot = getCanvasSnapshot();
@@ -3272,15 +3355,7 @@ export function AgentFloatingPanel({
     ids.forEach((id) => {
       const node = byId.get(id);
       if (!node) return;
-      const look = mentionLook(node);
-      addMention({
-        kind: 'node',
-        id,
-        label: look.label,
-        ...(look.thumb ? { thumb: look.thumb } : {}),
-        ...(look.preview ? { preview: look.preview } : {}),
-        ...(look.media ? { media: look.media } : {}),
-      });
+      addMention({ kind: 'node', id, ...mentionLook(node) });
     });
     if (context && ids.every(id => byId.has(id))) {
       const [original, annotation] = ids.map(id => root.querySelector<HTMLElement>(
@@ -3298,7 +3373,7 @@ export function AgentFloatingPanel({
   }, [open, pendingAttach, addMention, visible, showComposer]);
 
   useEffect(() => {
-    if (!pendingGuide) return;
+    if (!pendingGuide || !showComposer) return;
     if (!open) {
       setOpen(true);
       return;
@@ -3311,7 +3386,7 @@ export function AgentFloatingPanel({
     setInput(pendingGuide.prompt);
     setPendingGuide(null);
     requestAnimationFrame(() => root.focus());
-  }, [open, pendingGuide]);
+  }, [open, pendingGuide, showComposer]);
 
   useEffect(() => {
     if (!open || !pendingScriptPicker) return;
@@ -3608,6 +3683,7 @@ export function AgentFloatingPanel({
     const queuedAttachments = attachmentsRef.current.slice();
     const queuedPlaybookId = playbookIdRef.current;
     if (!text && !queuedAttachments.length) return;
+    consumeSelection();
     const item: QueuedFollowupMessage = {
       id: uid('queue'),
       text,
@@ -3628,7 +3704,7 @@ export function AgentFloatingPanel({
     setAttachments([]);
     setPlaybookId('');
     setMenu('');
-  }, [composerMessage]);
+  }, [composerMessage, consumeSelection]);
 
   const removeQueuedMessage = useCallback((id: string) => {
     const target = queuedMessagesRef.current.find((item) => item.id === id);
@@ -4019,9 +4095,57 @@ export function AgentFloatingPanel({
     });
   }, [error, showComposer, impactChoice, prioritySendNonce, queuedMessages, sendText, streaming, visible]);
 
+  useLayoutEffect(() => {
+    if (!open || !visible || !showComposer || !portalRoot) {
+      setComposerFocused(false);
+      return;
+    }
+    // 节点拖动会 preventDefault，浏览器未必替输入框失焦。只处理当前画布上的真实操作。
+    const pointer = (event: PointerEvent) => {
+      tabFocusRef.current = false;
+      const root = composerRef.current;
+      const target = event.target;
+      if (event.button === 0 && target instanceof Element && portalRoot.contains(target)
+        && target.closest('#board .node') && root && document.activeElement === root
+        && !isComposingRef.current) root.blur();
+    };
+    const key = (event: KeyboardEvent) => {
+      tabFocusRef.current = event.type === 'keydown' && event.key === 'Tab' && !event.isComposing;
+    };
+    document.addEventListener('pointerdown', pointer, true);
+    document.addEventListener('keydown', key, true);
+    document.addEventListener('keyup', key, true);
+    return () => {
+      tabFocusRef.current = false;
+      document.removeEventListener('pointerdown', pointer, true);
+      document.removeEventListener('keydown', key, true);
+      document.removeEventListener('keyup', key, true);
+    };
+  }, [open, visible, showComposer, portalRoot]);
+
   if (!portalRoot || !visible) return null;
   const renderSnapshot = getCanvasSnapshot();
   const renderNodes = renderSnapshot.nodes;
+  const selectionEpoch = sessionEpochRef.current;
+  const [ghost] = selectedNodeIds && showComposer && !composerFocused && !pendingAttach && !pendingGuide
+    && !fileDragOver && !mediaUploading && !scriptUploading && renderSnapshot.canvasId === activeCanvasId
+    ? selectionPreview(renderNodes, selectedNodeIds, input, consumedSelection)
+    : [];
+  const promoteSelection = () => {
+    const root = composerRef.current;
+    if (!root || !selectedNodeIds || !ghost || isComposingRef.current || dragDepthRef.current
+      || selectionEpoch !== sessionEpochRef.current || loadedCanvasIdRef.current !== activeCanvasId
+      || selectedNodeIds !== useCanvasBridgeStore.getState().selectedNodeIds) return false;
+    const snapshot = getCanvasSnapshot();
+    if (snapshot.canvasId !== activeCanvasId || snapshot.selectedNodeIds.length !== 1
+      || snapshot.selectedNodeIds[0] !== ghost.id) return false;
+    const items = selectionPreview(snapshot.nodes, selectedNodeIds, composerPlainText(root), consumedSelection);
+    if (!items.length) return false;
+    consumeSelection();
+    replaceAnchorWithMentions(root, null, items);
+    syncComposer();
+    return true;
+  };
   const assistantLinks = {
     canvasId: renderSnapshot.canvasId,
     onLocateNode: locateNodeOnCanvas,
@@ -4428,7 +4552,7 @@ export function AgentFloatingPanel({
               const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
               const movingDown = el.scrollTop > lastScrollTopRef.current;
               lastScrollTopRef.current = el.scrollTop;
-              if (distance > 120) {
+              if (distance > 120 && !movingDown) {
                 autoFollowRef.current = false;
                 setShowScrollDown(true);
               } else if (distance <= 40 && (movingDown || distance <= 0)) {
@@ -4939,7 +5063,8 @@ export function AgentFloatingPanel({
                 onClick={() => {
                   autoFollowRef.current = true;
                   setShowScrollDown(false);
-                  bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight, behavior: streaming ? 'auto' : 'smooth' });
+                  bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight,
+                    behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
                 }}
               >
                 ↓
@@ -4994,12 +5119,13 @@ export function AgentFloatingPanel({
                   ) : null}
                 </div>
               ) : null}
+              <div className="canvas-agent-dock-stack" ref={dockStackRef}>
               {plan ? (
                 <div className="canvas-agent-ask-dock canvas-agent-plan" onWheel={handleMessageWheel}>
                   <AskCardView key={plan.id} card={plan} onSubmit={answer => submitAsks(questionId, [answer])} />
                 </div>
               ) : questions.length ? (
-                <div className="canvas-agent-ask-dock">
+                <div className="canvas-agent-ask-dock" onWheel={handleMessageWheel}>
                   <AskPager key={questionId} cards={questions} onUpload={importMediaFilesForAgent} onSubmit={(answers) => submitAsks(questionId, answers)} />
                 </div>
               ) : null}
@@ -5043,8 +5169,8 @@ export function AgentFloatingPanel({
                   </fieldset>
                 </div>
               ) : null}
-              {showComposer && (
-              <div className="canvas-agent-composer">
+              {/* 卡片临时占用输入区时保留原 DOM，避免丢失未发送的草稿和批注绑定。 */}
+              <div className="canvas-agent-composer" hidden={!showComposer} inert={!showComposer}>
                 {playbookId ? (() => {
                   const currentTitle = conversations.find((item) => item.id === conversationId)?.title || '';
                   const skillName = agentPlaybooks.find((item) => item.id === playbookId)?.title || playbookId;
@@ -5093,7 +5219,12 @@ export function AgentFloatingPanel({
                     {context.timecode} · ≈第{context.sourceFrame}帧
                   </small>
                 ))}
-                <div ref={fieldRef} className="canvas-agent-field">
+                <div ref={fieldRef} className="canvas-agent-field"
+                  onPointerDown={event => {
+                    if (event.button !== 0 || !event.isPrimary
+                      || (event.target as Element).closest('.canvas-agent-mention-pill')) return;
+                    if (promoteSelection()) event.preventDefault();
+                  }}>
                   {dropCaret ? (
                     <span
                       className="canvas-agent-drop-caret"
@@ -5110,6 +5241,14 @@ export function AgentFloatingPanel({
                     spellCheck={false}
                     data-placeholder="开始你的创作，或者 @ 引用工作流/节点/资源"
                     suppressContentEditableWarning
+                    onFocus={() => {
+                      setComposerFocused(true);
+                      if (tabFocusRef.current) {
+                        tabFocusRef.current = false;
+                        promoteSelection();
+                      }
+                    }}
+                    onBlur={() => setComposerFocused(false)}
                     onClick={(event) => {
                       const pill = (event.target as HTMLElement).closest?.('.canvas-agent-mention-pill[data-mention-kind="node"]') as HTMLElement | null;
                       if (!pill) return;
@@ -5117,7 +5256,10 @@ export function AgentFloatingPanel({
                       event.stopPropagation();
                       locateNodeOnCanvas(pill.dataset.mentionId || '');
                     }}
-                    onInput={syncComposer}
+                    onInput={event => {
+                      if ((event.nativeEvent as InputEvent).inputType?.startsWith('delete')) consumeSelection();
+                      syncComposer();
+                    }}
                     onScroll={() => {
                       document.querySelectorAll('.canvas-agent-mention-preview.is-open').forEach((node) => {
                         node.classList.remove('is-open');
@@ -5194,6 +5336,7 @@ export function AgentFloatingPanel({
                       }
                       if (event.key === 'Backspace' && composerRef.current && removeMentionBeforeCaret(composerRef.current)) {
                         event.preventDefault();
+                        consumeSelection();
                         syncComposer();
                         return;
                       }
@@ -5231,6 +5374,23 @@ export function AgentFloatingPanel({
                       }
                     }}
                   />
+                  {ghost && (
+                    <div className="canvas-agent-selection-preview" aria-hidden="true">
+                      <span className="canvas-agent-ghost" key={ghost.id} data-mention-group={ghost.isGroup}>
+                        {ghost.isGroup ? null : ghost.media === 'image' && (ghost.thumb || ghost.preview)
+                          ? <img src={ghost.thumb || ghost.preview} alt="" onError={event => {
+                              const image = event.currentTarget;
+                              if (!image.dataset.fallback && ghost.preview && ghost.thumb) {
+                                image.dataset.fallback = '1';
+                                image.src = ghost.preview;
+                              } else image.hidden = true;
+                            }} />
+                          : ghost.type === 'video' ? <Film /> : ghost.type === 'audio' ? <Mic />
+                            : ghost.type === 'image' || ghost.type === 'generator' ? <ImageIcon /> : <FileText />}
+                        <span>{ghost.label}</span>
+                      </span>
+                    </div>
+                  )}
                 </div>
                 <div className="canvas-agent-composer-bar">
                   <button
@@ -5342,7 +5502,7 @@ export function AgentFloatingPanel({
                   </button>
                 </div>
               </div>
-              )}
+              </div>
               {menu === 'plus' || menu === 'materials' ? (
                 <div className="canvas-agent-menu canvas-agent-menu-plus">
                   <button type="button" disabled={mediaUploading} onClick={() => attachmentInputRef.current?.click()}>
