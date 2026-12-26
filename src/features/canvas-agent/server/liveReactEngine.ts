@@ -5,12 +5,12 @@ import {
   REACT_CONTINUABLE_TOOL_NAMES,
 } from '../core/reactLoopTools.js';
 import { isConcurrencySafeLiveTool } from './liveToolExecutor.js';
-import { CONTEXT_NOTICE } from './llmClient.js';
+import { CONTEXT_NOTICE, toolEnumsIssue } from './llmClient.js';
 import { PreflightLimit, type VisionInput } from './visionPreflight.js';
 import { sanitizeErrorForModel } from './mediaInspector.js';
 import { videoRatios, type VideoCapability } from '../../../lib/videoModelCapabilities.js';
 import type { AgentToolMedia } from '../types.js';
-import { containsPlan, readPlanCard } from '../core/askCard.js';
+import { containsPlan, emptyAskIssue, normalizeAskCards, readPlanCard } from '../core/askCard.js';
 
 export type LiveToolCall = {
   id: string;
@@ -43,7 +43,7 @@ function failureCategory(message: string): string {
     .replace(/\s+/g, ' ').trim();
 }
 
-export type RoundFeedback = { hasImages: boolean; failed: boolean; repairPlan?: boolean };
+export type RoundFeedback = { hasImages: boolean; failed: boolean; repairPlan?: boolean; repairAsk?: boolean };
 
 /** 仅首轮纯文生视频可进入。型号、时长由现有分镜解析校验，缺规格或意图混合仍走规划。 */
 function simpleShot(text: string, model: VideoCapability) {
@@ -131,7 +131,7 @@ export type LiveReactDeps = {
     videoAction?: string;
   };
   signal: AbortSignal;
-  onBatchChecked?: (calls: LiveToolCall[], issue?: string) => void;
+  onBatchChecked?: (calls: LiveToolCall[], issue?: string, terminalFailure?: boolean) => void;
   onToolStart?: (call: LiveToolCall) => void;
   onToolLog?: (call: LiveToolCall, outcome: LiveToolOutcome) => void;
   maxToolRounds?: number;
@@ -165,6 +165,26 @@ export function checkPlanBatch(calls: readonly Pick<LiveToolCall, 'function'>[])
   }
   return {};
 }
+
+/** 与发布时一致，运行审批只能由服务端产生。 */
+export function validAskCount(args: unknown): number {
+  return normalizeAskCards(args).filter(card => card.mode !== 'approve_run_node').length;
+}
+
+function invalidAskIssue(calls: LiveToolCall[]): string | undefined {
+  for (const call of calls) {
+    if (call.function.name !== 'ask_user') continue;
+    const args = JSON.parse(call.function.arguments);
+    if (!validAskCount(args)) return emptyAskIssue(args);
+    // 整批中有非法枚举时，下游参数筛选会丢弃整个调用。
+    if (toolEnumsIssue({ ...call, type: 'function' })) return 'cards 中含不支持的 mode';
+  }
+}
+
+const ASK_REPAIR_GUIDE = '。本批工具均未执行。只重提一次 ask_user，cards 非空。上传示例：'
+  + '{"cards":[{"mode":"upload","question":"请上传参考图","placeholder":"补充说明","required":true}]}。'
+  + '单选示例：{"cards":[{"mode":"single","question":"选择画风","options":[{"type":"text","label":"写实"},{"type":"input"}]}]}。'
+  + '多选用 mode="multiple"（兼容 multi），同样需要 question 和文字选项。';
 
 /** 当前注册的 38 个工具必须全部在这张派发表中有明确归属。 */
 export const LIVE_DISPATCH_TOOL_NAMES = new Set([
@@ -310,6 +330,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   let unexecutedClaimRetried = false;
   let unfulfilledNarrationNudgeCount = 0;
   let rejectedPlans = 0;
+  let repairingAsk = false;
   let closingCorrection: Record<string, unknown>[] = [];
   const failures = new Map<string, { category: string; count: number }>();
   let budgetReason = '本轮工具调用已达上限。';
@@ -343,10 +364,14 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     }> | undefined)?.[0];
     const finishReason = choice?.finish_reason;
     const calls = deps.parseToolCalls(first);
+    const failBatch = (message: string): never => {
+      if (repairingAsk || calls.some(call => call.function.name === 'ask_user')) deps.onBatchChecked?.(calls, message, true);
+      throw new Error(message);
+    };
     // 在拆分停机、并发和写入工具前检查整批，不能先落板再发现后面的连线残缺。
     if (finishReason === 'interrupted' || finishReason === 'incomplete'
       || (finishReason === 'length' && calls.length)) {
-      throw new Error('模型输出中断或被截断，本批工具未执行，请重试。');
+      failBatch('模型输出中断或被截断，本批工具未执行，请重试。');
     }
     const rawCalls = choice?.message?.tool_calls;
     if ((rawCalls && rawCalls.length !== calls.length) || calls.some((call) => {
@@ -357,7 +382,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         return true;
       }
     })) {
-      throw new Error('模型工具调用参数不完整，本批工具未执行，请重试。');
+      failBatch('模型工具调用参数不完整，本批工具未执行，请重试。');
     }
     const hardLimit = (deps.contextRemaining?.() ?? 1) <= 0.10;
     const assistantToolMessage = () => {
@@ -370,6 +395,9 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       };
     };
     const { plan, issue } = checkPlanBatch(calls);
+    if (repairingAsk && (calls.length !== 1 || calls[0].function.name !== 'ask_user' || plan || issue)) {
+      failBatch('提问卡生成失败：重试时未单独返回有效提问卡，请重试。');
+    }
     const planIssue = issue || (rejectedPlans > 0 && !plan && calls.length ? '纠正计划时只能重新提交执行计划' : undefined);
     if (planIssue) {
       // 先挡住整批，连只读工具也不派发。每个调用都要有对应的 tool 结果。
@@ -391,7 +419,23 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       if (!await requestNext({ hasImages: false, failed: true, repairPlan: true }, correction)) break;
       continue;
     }
-    if (deps.revisingPlan && !plan && !rejectedPlans) throw new Error('修改意见后仅可重新提交执行计划，本批工具未执行。');
+    if (deps.revisingPlan && !plan && !rejectedPlans) failBatch('修改意见后仅可重新提交执行计划，本批工具未执行。');
+    // 普通问卡在拆分停机与内联工具之前整批预检。纠偏只占用本轮剩余预算，不写入跨轮历史。
+    const askIssue = !plan && invalidAskIssue(calls);
+    if (askIssue) {
+      usedActionRounds += 1;
+      if (repairingAsk || hardLimit || usedActionRounds >= 5 || round === maxRounds - 1 || deps.canRequestTools?.() === false) {
+        failBatch('提问卡生成失败：' + askIssue + '，已停止自动重试，请重试。');
+      }
+      deps.onBatchChecked?.(calls, askIssue);
+      const content = JSON.stringify({ status: 'error', code: 'INVALID_ASK_CARDS', error: askIssue + ASK_REPAIR_GUIDE });
+      const correction = [assistantToolMessage(), ...calls.map(call => ({ role: 'tool', tool_call_id: call.id, content }))];
+      repairingAsk = true;
+      if (!await requestNext({ hasImages: false, failed: true, repairAsk: true }, correction)) {
+        throw new Error('提问卡生成失败：本轮上下文预算不足，请重试。');
+      }
+      continue;
+    }
     if (calls.length) deps.onBatchChecked?.(calls);
     if (!calls.length) {
       if (hardLimit) {

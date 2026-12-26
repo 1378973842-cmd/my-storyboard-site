@@ -8,7 +8,7 @@ import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 
 import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
 import { availableInputBudget, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './visionPreflight.js';
-import { checkPlanBatch, isLiveStopTool, liveToolFailure, resolveTurnReasoningEffort, runLiveReactEngine, type RoundFeedback } from './liveReactEngine.js';
+import { checkPlanBatch, validAskCount, isLiveStopTool, liveToolFailure, resolveTurnReasoningEffort, runLiveReactEngine, type RoundFeedback } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
 import { compositeVideos, extractVideoFrame, postProductionTools } from '../../../services/ffmpegMediaTools.js';
 import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
@@ -2021,7 +2021,7 @@ export function registerCanvasAgentRoutes(
       const postNames = new Set(postProductionTools.map((tool) => tool.function.name));
       const postToolsEnabled = !process.argv.some((arg) => arg.includes('check.ts'));
       const allTurnTools = [...allCanvasAITools, ...runtimeInspectionTools, ...(postToolsEnabled ? postProductionTools : [])];
-      const turnTools = splitPlanFirst || feedback?.repairPlan
+      const turnTools = feedback?.repairAsk || splitPlanFirst || feedback?.repairPlan
         ? allCanvasAITools.filter(tool => tool.function.name === 'ask_user')
         : !isSelfCheckRuntime
         ? allTurnTools
@@ -3181,11 +3181,28 @@ export function registerCanvasAgentRoutes(
           parseToolCalls,
           visibleText: (result) => extractTextLlmMessageContent(model, result),
           captureThinking,
-          onBatchChecked: (calls, issue) => {
+          onBatchChecked: (calls, issue, terminalFailure) => {
+            for (const call of calls) {
+              const name = call.function.name;
+              if (!isLiveStopTool(name)) continue;
+              // 决策工具不走内联执行器。复用 Trace 的图片脱敏和 2000 字截断，仅记录预检结果。
+              appendTrace({
+                kind: 'tool', name, round: execution.round, ok: !issue, error: issue,
+                argsJson: call.function.arguments,
+                resultSummary: {
+                  phase: 'validation', callId: call.id,
+                  ...(name === 'ask_user' ? { validCardCount: validAskCount(safeArgs(call as ToolCall)) } : {}),
+                },
+              });
+            }
             if (issue) {
-              // 流式参数阶段可能已发出 running，仅撤回占位，不显示失败或留下未结束的工具。
+              // 纠偏撤回整批占位，无法继续时明确结算失败的提问。
               for (const call of calls) {
-                sendEvent(res, { type: 'tool', log: { id: call.id, name: call.function.name, label: '', state: 'dismissed' } });
+                if (terminalFailure && call.function.name === 'ask_user') {
+                  sendEvent(res, { type: 'tool', log: { id: call.id, name: call.function.name, label: issue, state: 'failed' } });
+                } else {
+                  sendEvent(res, { type: 'tool', log: { id: call.id, name: call.function.name, label: '', state: 'dismissed' } });
+                }
               }
               return;
             }
@@ -5249,6 +5266,13 @@ export function registerCanvasAgentRoutes(
       };
       const publishAsks = () => {
         if (!asks.length) return;
+        // 非流式回复可能没有参数占位。通过业务门禁、实际发卡时再补齐，由 ask 事件统一结算。
+        for (const call of actionCalls) {
+          if (call.function.name !== 'ask_user' || !liveEngineHandled) continue;
+          if (!execution.state.toolLogs?.some(log => log.id === call.id && log.state === 'running')) {
+            sendEvent(res, { type: 'tool', log: { id: call.id, name: 'ask_user', label: '正在发起询问', state: 'running' } });
+          }
+        }
         persistedAsks = asks;
         sendEvent(res, { type: 'ask', asks });
       };

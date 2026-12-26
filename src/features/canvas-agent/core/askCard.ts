@@ -73,20 +73,24 @@ function clampOptionLabel(label: string): string {
   return `${[...source].slice(0, OPTION_LABEL_MAX_CHARS).join('').trim()}…`;
 }
 
+function cardText(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 function optionList(value: unknown): AskOption[] {
   if (!Array.isArray(value)) return [];
   const options: AskOption[] = [];
   for (const item of value) {
     const raw = record(item);
-    const type = String(raw.type || '').trim();
-    const placeholder = String(raw.placeholder || '').trim();
+    const type = cardText(raw.type);
+    const placeholder = cardText(raw.placeholder);
     if (type === 'input') {
       options.push(placeholder ? { type: 'input', placeholder } : { type: 'input' });
       continue;
     }
     // 有的模型不写 type，只给 label/value；有 label/text 就当选项文案。
-    const label = String(raw.label || raw.text || '').trim()
-      || (type === 'text' ? String(raw.value || '').trim() : '');
+    if (type && type !== 'text') continue;
+    const label = cardText(raw.label) || cardText(raw.text) || (type === 'text' ? cardText(raw.value) : '');
     if (label) {
       options.push({ type: 'text', label: clampOptionLabel(label) });
     } else if (placeholder) {
@@ -251,18 +255,19 @@ export function readPlanCard(input: unknown): { plan?: AskCard; issue?: string }
 
 function oneCard(value: unknown, index: number): AskCard | null {
   const raw = record(value);
-  const mode = raw.mode === 'multi' ? 'multiple' : String(raw.mode || '').trim();
+  const mode = raw.mode === 'multi' ? 'multiple'
+    : raw.mode == null && raw.type === 'upload' ? 'upload' : cardText(raw.mode);
   if (mode === 'plan') return readPlanCard(raw).plan ?? null;
   if (mode !== 'single' && mode !== 'multiple' && mode !== 'upload' && mode !== 'approve_run_node') return null;
   // 有的模型把问题写在 title 而不是 question。
-  const question = String(raw.question || raw.title || '').trim()
+  const question = (cardText(raw.question) || cardText(raw.title))
     // 方案/方向/分镜在卡片上方，模型常误写成「以下方案」。
     .replace(/以下(?=[^。！？]*(?:方案|方向|分镜))/, '以上');
   if (mode === 'upload') {
-    const placeholder = String(raw.placeholder || raw.hint || '可补充说明或粘贴图片').trim();
+    const placeholder = cardText(raw.placeholder) || cardText(raw.placeHolder) || cardText(raw.hint) || '可补充说明或粘贴图片';
     return {
       id: String(raw.id || '').trim() || `ask-${index}`, mode,
-      question: question || '请上传参考图', required: raw.required === true,
+      question: question || '请上传参考图', required: (raw.required ?? raw.isRequired ?? raw.is_required) === true,
       options: [{ type: 'input', placeholder }],
     };
   }
@@ -290,6 +295,7 @@ function oneCard(value: unknown, index: number): AskCard | null {
     };
   }
   const options = optionList(raw.options);
+  if (!options.some(item => item.type === 'text')) return null;
   if (!options.some((item) => item.type === 'input')) options.push({ type: 'input', placeholder: '自己写' });
   return {
     id: String(raw.id || `ask-${index}`).trim() || `ask-${index}`,
@@ -321,6 +327,16 @@ function cardList(input: unknown): unknown[] {
         : input && typeof input === 'object'
           ? [input]
           : [];
+}
+
+/** 仅描述无有效卡片的首个问题，不回显模型提供的文案。 */
+export function emptyAskIssue(input: unknown): string {
+  const cards = cardList(input);
+  if (!cards.length) return 'cards 不能为空，至少需要一张卡片';
+  const raw = record(cards[0]);
+  if (!['single', 'multi', 'multiple'].includes(cardText(raw.mode))) return '首张卡片缺少有效 mode';
+  if (!cardText(raw.question) && !cardText(raw.title)) return '首张选择卡缺少非空 question';
+  return '首张选择卡的 options 缺少有效文字选项（type=text，label 非空）';
 }
 
 export function normalizeAskCards(input: unknown): AskCard[] {

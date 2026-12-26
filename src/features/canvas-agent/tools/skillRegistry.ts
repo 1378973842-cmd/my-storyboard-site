@@ -294,6 +294,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
         {
           cards: {
             type: 'array',
+            minItems: 1,
             items: objectSchema(
               {
                 mode: { type: 'string', enum: ['single', 'multiple', 'upload', 'plan'] },

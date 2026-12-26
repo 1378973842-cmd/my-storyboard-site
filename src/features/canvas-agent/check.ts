@@ -552,6 +552,7 @@ async function checkPlanApproval() {
   assert.ok(ASK_MODES.includes('plan'));
   const schema = allCanvasAITools.find(t => t.function.name === 'ask_user')!.function.parameters;
   assert.deepEqual(JSON.parse(JSON.stringify(schema)).properties.cards.items.properties.mode.enum, ['single', 'multiple', 'upload', 'plan']);
+  assert.equal(schema.properties?.cards.minItems, 1);
   assert.deepEqual(schema.properties?.cards.items?.required, ['mode']);
   const askDescription = allCanvasAITools.find(t => t.function.name === 'ask_user')!.function.description;
   assert.match(askDescription, /single\/multiple.*question and options.*plan.*context.*omit node_key\/node_keys/);
@@ -649,7 +650,7 @@ async function checkPlanApproval() {
   assert.doesNotMatch(uploadHtml, /跳过|图片必填|自己写/);
   for (const mode of ['single', 'multiple'] as const) {
     const html = renderToStaticMarkup(createElement(AskPager, {
-      cards: normalizeAskCards({ mode, question: '选择素材' }), onSubmit() {}, onUpload: async () => [],
+      cards: normalizeAskCards({ mode, question: '选择素材', options: [{ type: 'text', label: '素材图' }] }), onSubmit() {}, onUpload: async () => [],
     }));
     assert.match(html, /canvas-agent-ask-entry[^>]*><label>.*自己写.*<\/label><button[^>]*aria-label="上传图片"/);
     assert.doesNotMatch(html, /canvas-agent-ask-required|<textarea/);
@@ -734,6 +735,42 @@ async function checkPlanApproval() {
   await assert.rejects(run([create], undefined, false, true), /修改意见/);
   await run([ask([plan])]);
   assert.equal(executions, 0);
+
+  // 非法提问必须先拦下同批写操作。纠偏消息一一配对，不能转用计划纠偏或突破预算。
+  const invalid = ask([{ mode: 'multi', question: '请选择', options: [{ type: 'input' }] }]);
+  assert.deepEqual(normalizeAskCards(JSON.parse(invalid.function.arguments)), []);
+  assert.deepEqual(normalizeAskCards({ mode: 'single', question: {}, options: [{ label: '选项' }] }), []);
+  const retryDeps = {
+    first: response([create, invalid]), messages: [], parseToolCalls, signal: new AbortController().signal,
+    captureThinking: () => {}, visibleText: () => '', closingPrompt: '', hadToolExecution: () => false,
+    executeTool: async () => assert.fail('纠偏期间不得执行同批写操作'),
+  };
+  const repaired = await runLiveReactEngine({
+    ...retryDeps,
+    async callTurnModel(history, useTools, _signal, _thinking, feedback) {
+      assert.ok(useTools && feedback?.failed && feedback.repairAsk);
+      assert.ok(isTurnToolMessagesPaired(history));
+      assert.deepEqual(history.slice(1).map(m => m.tool_call_id), [create.id, invalid.id]);
+      for (const msg of history.slice(1)) {
+        assert.equal(msg.role, 'tool');
+        const failure = JSON.parse(String(msg.content));
+        assert.equal(failure.code, 'INVALID_ASK_CARDS');
+        assert.match(failure.error, /options.*upload.*single.*multiple.*multi/);
+      }
+      return response([ask([{ mode: 'upload', required: true }])]);
+    },
+  });
+  assert.equal(repaired.stopReason, 'ask');
+  assert.equal(repaired.usedActionRounds, 1);
+  assert.deepEqual(repaired.messages, []);
+  for (const batch of [[], [create], [ask([plan])], [trigger, ask([{ mode: 'upload' }])]]) {
+    await assert.rejects(runLiveReactEngine({ ...retryDeps, callTurnModel: async () => response(batch) }), /提问卡生成失败/);
+  }
+  for (const limit of [{ canRequestTools: () => false }, { contextRemaining: () => 0.1 }]) {
+    await assert.rejects(runLiveReactEngine({
+      ...retryDeps, ...limit, callTurnModel: async () => assert.fail('预算不足不得追推'),
+    }), /提问卡生成失败/);
+  }
   const route = readFileSync('src/features/canvas-agent/server/registerCanvasAgentRoutes.ts', 'utf8');
   assert.match(route, /splitPlanFirst \|\| feedback\?\.repairPlan\s*\? allCanvasAITools\.filter\(tool => tool\.function\.name === 'ask_user'\)/);
   assert.match(route, /onBatchChecked:[^]*?if \(issue\)[^]*?state: 'dismissed'[^]*?return;\s*\}\s*if \(calls\.some[^\n]*terminalToolSeen = true/);
@@ -11476,6 +11513,101 @@ try {
       console.log('[U7.2b] 真实会话路由仅记录显式组 ID，展开成员未写入历史点名');
     }
     await checkGroupCitations();
+
+    // U7.3.1：用已有 fake provider 注入原生工具流，走真实 ReAct、SSE、历史、Job 和 Trace。
+    async function checkAskRecovery() {
+      const userId = 'user-guard-1';
+      const original = globalThis.Response;
+      const argv = process.argv;
+      const cwd = process.cwd();
+      const upload = { mode: 'upload', question: '请上传群像图', required: true };
+      const empty = { cards: [] };
+      const incomplete = { cards: [{ mode: 'single' }] };
+      async function run(rounds: object[], success: boolean, stream = true) {
+        const board = createCanvas({ title: '提问纠偏' }, { userId });
+        const thread = createCanvasAgentConversation(guardDb, userId, board.id, '群像集结动画');
+        let attempts = 0;
+        globalThis.Response = class extends original {
+          constructor(data?: BodyInit | null, init?: ResponseInit) {
+            if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
+              const args = rounds[attempts++];
+              assert.ok(args, '不得额外重试');
+              const call = { index: 0, id: 'ask-' + attempts, type: 'function',
+                function: { name: 'ask_user', arguments: JSON.stringify(args) } };
+              const chunk = { choices: [{ [stream ? 'delta' : 'message']: { tool_calls: [call] }, finish_reason: 'tool_calls' }] };
+              data = stream ? 'data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n' : JSON.stringify(chunk);
+              if (stream) init = { headers: { 'Content-Type': 'text/event-stream' } };
+            }
+            super(data, init);
+          }
+        };
+        const response = await fetch(baseUrl + '/api/canvas-agent/chat', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ canvasId: board.id, conversationId: thread.id,
+            model: 'moonshot:kimi-k3.1-pro', message: '制作群像集结动画，先询问我的参考图' }),
+        });
+        assert.equal(response.status, 200);
+        const events = (await response.text()).split('\n').filter(line => line.startsWith('data: '))
+          .map(line => JSON.parse(line.slice(6)));
+        const turn = guardDb.prepare('SELECT id, job_id, status, error FROM canvas_agent_turns WHERE conversation_id=?')
+          .get(thread.id) as { id: string; job_id: string; status: string; error: string };
+        const job = getAgentJob(guardDb, userId, turn.job_id);
+        const history = listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)!;
+        const meta = history.metadata;
+        const logs = meta.toolLogs as import('./types').AgentToolLog[];
+        const traces = listTurnTraces(guardDb, userId, turn.id);
+        const decisions = traces.filter(row => row.kind === 'tool' && row.name === 'ask_user');
+        const llms = traces.filter(row => row.kind === 'llm');
+        assert.equal(attempts, rounds.length, String(meta.error || '模型调用次数'));
+        assert.equal(history.role, 'assistant');
+        assert.equal(llms.length, rounds.length);
+        assert.deepEqual(decisions.map(row => JSON.parse(row.args_json)), rounds);
+        assert.deepEqual(decisions.map(row => JSON.parse(row.result_summary).validCardCount),
+          rounds.map((_, i) => Number(success && i === rounds.length - 1)));
+        assert.ok(llms.every(row => success ? Number.isFinite(JSON.parse(row.args_json).firstAskMs)
+          : JSON.parse(row.args_json).firstAskMs === null));
+        assert.doesNotMatch(JSON.stringify([events, meta]), /未收到执行结果/);
+        if (rounds.length > 1) {
+          assert.ok(events.some(e => e.log?.id === 'ask-1' && e.log.state === 'dismissed'));
+          assert.match(decisions[0].error, /cards|question/);
+        }
+        assert.equal(turn.status, success ? 'ok' : 'error');
+        assert.equal(job?.status, success ? 'waiting_approval' : 'failed');
+        assert.deepEqual(logs.map(log => [log.name, log.state]), [['ask_user', success ? 'done' : 'failed']]);
+        const asks = events.filter(e => e.type === 'ask');
+        assert.equal(asks.length, success ? 1 : 0);
+        if (success) {
+          assert.equal(events.at(-1)?.type, 'done');
+          assert.deepEqual(asks[0].asks, meta.asks);
+          assert.deepEqual(asks[0].asks.map(({ mode, question, required }: AskCard) => ({ mode, question, required })), [upload]);
+        } else {
+          assert.ok(!events.some(e => e.type === 'done'));
+          assert.equal(events.at(-1)?.type, 'error');
+          assert.match(events.at(-1).error, /提问卡生成失败.*question/);
+          assert.equal(meta.error, events.at(-1).error);
+          assert.equal(turn.error, meta.error);
+          assert.equal(job?.error, meta.error);
+          assert.equal(logs[0].label, meta.error);
+          assert.ok(events.some(e => e.log?.name === 'ask_user' && e.log.state === 'failed' && e.log.label === meta.error));
+        }
+      }
+      try {
+        // 仅此内存库用例退出 check.ts 的简化路由；所有文件副作用隔离在测试目录。
+        assert.equal(process.env.TEXT_LLM_PROVIDER, 'fake');
+        process.chdir(guardRoot);
+        process.argv = argv.filter(arg => !arg.includes('check.ts'));
+        for (const bad of [empty, incomplete]) await run([bad, { cards: [upload] }], true);
+        await run([empty, incomplete], false);
+        await run([upload], true);
+        await run([{ type: 'upload', title: upload.question, isRequired: true, placeHolder: '补充参考图' }], true, false);
+        console.log('[U7.3.1] 空卡纠偏、重复无效失败、顶层上传卡通过真实路由与内存库验证');
+      } finally {
+        globalThis.Response = original;
+        process.argv = argv;
+        process.chdir(cwd);
+      }
+    }
+    await checkAskRecovery();
     async function checkCompositeDelivery() {
       const userId = 'user-guard-1';
       const canvas = createCanvas({ title: '江南灯笼' }, { userId });
@@ -15160,7 +15292,7 @@ async function runBatchM55Regression(): Promise<void> {
     executeTool: async () => assert.fail('不应执行工具'),
     hadToolExecution: () => false, closingPrompt: '收口', signal: new AbortController().signal,
   });
-  const ask = tool('ask', 'ask_user', { cards: [{ mode: 'single', question: '要保留当前配色吗？' }] });
+  const ask = tool('ask', 'ask_user', { cards: [{ mode: 'single', question: '要保留当前配色吗？', options: [{ type: 'text', label: '保留' }] }] });
   assert.equal((await runLiveReactEngine({ ...reviewDeps(), first: response('', ask) })).stopReason, 'ask');
   await runLiveReactEngine({ ...reviewDeps(), autoReferenceReview: undefined });
   await runLiveReactEngine({ ...reviewDeps(), contextRemaining: () => 0.10 });
