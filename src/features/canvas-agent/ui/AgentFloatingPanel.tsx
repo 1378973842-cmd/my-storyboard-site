@@ -51,7 +51,7 @@ import {
   X,
 } from 'lucide-react';
 import { isInfiniteCanvasEditorOpen, waitForSavedTextNode, applyServerCanvasMutation, observeCanvasMutation, getDeprecatedView, subscribeDeprecatedView, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
-import { CANVAS_GENERATOR_TYPES, approvalNodePreviews, editApprovalParameter, type ApprovalControl, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor } from '../core/canvasFacade';
+import { CANVAS_GENERATOR_TYPES, approvalNodePreviews, editApprovalParameter, type ApprovalControl, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor, submissionGuard } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
 import { referenceClampLabels } from '../core/referencePrompt';
 import { approveRunCard, askUploadReferences, resolveTaskTitle, parseAskAnswer, parseAskAnswers } from '../core/askCard';
@@ -1910,7 +1910,8 @@ export function AgentFloatingPanel({
   }, [replaceProposals]);
 
   const applyProposalImpl = useCallback(
-    async (proposal: ActionProposal, approvedNodeIds?: string[], onSubmitted?: (ids: string[]) => void) => {
+    async (proposal: ActionProposal, approvedNodeIds?: string[], onSubmitted?: (ids: string[]) => void,
+      guard?: ReturnType<typeof submissionGuard>) => {
       if (proposal.status !== 'pending' && proposal.status !== 'exec_failed') return;
       const retryingFailed = proposal.status === 'exec_failed';
       if (retryingFailed) updateProposal(proposal.id, { status: 'applying', error: '' });
@@ -1965,6 +1966,7 @@ export function AgentFloatingPanel({
               }).catch(() => { /* 观察写不上不阻断 */ });
             },
             onSubmitted,
+            guard,
           );
           if (result.effected.length || result.changelog) {
             updateProposal(proposal.id, { effectedNodes: result.effected, changelog: result.changelog });
@@ -1983,7 +1985,8 @@ export function AgentFloatingPanel({
       // 工具明细不能一直挂着「等」。提案结算成什么，这批日志就跟着收口。
       const settled = proposalsRef.current.find((item) => item.id === proposal.id)?.status;
       if (settled === 'applied') updateProposal(proposal.id, { error: '' });
-      if (outcome !== 'rejected') setNotice('');
+      if (guard?.expired) setNotice('审批范围已变化，未提交的节点请重新确认。');
+      else if (outcome !== 'rejected') setNotice('');
       const logState = settled === 'failed' || settled === 'exec_failed'
         ? 'failed'
         : settled === 'applied' || settled === 'partial'
@@ -2254,8 +2257,9 @@ export function AgentFloatingPanel({
       return;
     }
     const scope = runScopeRef.current.get(`${proposalId}:${card.id}`);
-    const released = approvedSubset(scope, getCanvasSnapshot(), card.node_keys || [], selectedIds);
-    if (!released.length) {
+    const snapshot = getCanvasSnapshot();
+    const released = approvedSubset(scope, snapshot, card.node_keys || [], selectedIds);
+    if (!scope || !released.length) {
       updateProposal(proposalId, { status: 'expired' });
       setNotice('审批范围已变化，请重新发起运行。');
       return;
@@ -2268,7 +2272,7 @@ export function AgentFloatingPanel({
       if (epoch !== sessionEpochRef.current) return;
       autoWatchRef.current = new Set(ids);
       wokenBatchSignaturesRef.current.delete([...ids].sort().join(','));
-    });
+    }, submissionGuard(scope, released, snapshot.canvasId, () => epoch === sessionEpochRef.current));
   }, [approvalBlocked, discardProposal, localRunCards, updateProposal]);
 
   const refreshArtifacts = useCallback(async () => {
@@ -2777,10 +2781,9 @@ export function AgentFloatingPanel({
       hasFailed: decision.failed.length > 0,
       isWorkflowWakeup,
     });
-    void sendText(
-      `[[自动]] ${parts.join('；')}${suffix}`,
-      currentMessages,
-    ).finally(() => { autoWakeupRef.current = false; });
+    void sendText(`[[自动]] ${parts.join('；')}${suffix}`, currentMessages, undefined, false, {
+      preserveComposer: true, attachments: [], playbookId: '',
+    }).finally(() => { autoWakeupRef.current = false; });
   }, [sendText, streaming, approvalId, approvals, localId, rememberRunScope, settleManualRunApproval, updateProposal]);
 
   useEffect(() => {
@@ -2842,7 +2845,9 @@ export function AgentFloatingPanel({
         hasFailed: pending.failedIds.length > 0,
         isWorkflowWakeup,
       });
-      void sendText(`[[自动]] ${parts.join('；')}${suffix}`, messagesRef.current);
+      void sendText(`[[自动]] ${parts.join('；')}${suffix}`, messagesRef.current, undefined, false, {
+        preserveComposer: true, attachments: [], playbookId: '',
+      });
     };
     void checkPendingWakeup().catch(() => { /* 静默续接失败不影响当前会话 */ });
     return () => { cancelled = true; };
@@ -2896,8 +2901,9 @@ export function AgentFloatingPanel({
     ));
     const approving = answer.mode === 'approve_run_node' && answer.selected[0] === '批准' && !answer.skipped;
     const snapshot = approving ? getCanvasSnapshot() : null;
+    const approvedScope = runScopeRef.current.get(key);
     let runNodes = snapshot ? approvedSubset(
-      runScopeRef.current.get(key), snapshot, cardNodeKeys, selectedIds.map(id => lastIdMapRef.current[id] || id),
+      approvedScope, snapshot, cardNodeKeys, selectedIds.map(id => lastIdMapRef.current[id] || id),
     ) : [];
     if (snapshot && card && runNodes.length && allNodesAlreadyRunForApproval(snapshot.nodes, cardNodeKeys)) {
       settleManualRunApproval(messageId, card, cardProposal);
@@ -2978,7 +2984,8 @@ export function AgentFloatingPanel({
     let nodesDispatched = false;
     void (async () => {
       let watchingNodeIds: string[] | undefined;
-      if (runNodes.length) {
+      if (runNodes.length && approvedScope && snapshot) {
+        const guard = submissionGuard(approvedScope, runNodes, snapshot.canvasId, current);
         const pending = proposalsRef.current.find((proposal) => (
           proposal.messageId === messageId && proposal.status === 'pending'
           && proposal.actions.some((action) => (
@@ -2992,7 +2999,7 @@ export function AgentFloatingPanel({
           // 混合提案的结构已经落板，没有 pending 提案可挂。上面那张活卡校验保证：
           // 跑的就是卡上列出的这批节点，且内容仍是发出卡时的那一份。
           const execution = pending
-            ? applyRef.current(pending, runNodes, submitted)
+            ? applyRef.current(pending, runNodes, submitted, guard)
             : batchApplyChanges(
               runNodes.map((nodeId) => ({ type: 'execute_node_skill', nodeId })),
               undefined,
@@ -3001,11 +3008,21 @@ export function AgentFloatingPanel({
               [...citedNodesRef.current, ...effectedRef.current.map((node) => node.id)],
               undefined,
               submitted,
+              guard,
             );
           // 整批前置拒绝时不会进入 runner，也必须解除等待。
           void execution.then(() => submitted([]), reject);
         });
         if (!current()) return;
+        if (guard.expired) {
+          setNotice('审批范围已变化，未提交的节点请重新确认。');
+          if (!watchingNodeIds.length) {
+            effectiveAnswer = settleRunCardAnswer(answer, false).answer;
+            historyItem.askAnswer = effectiveAnswer;
+            setAskAnswers(items => ({ ...items, [key]: effectiveAnswer }));
+            runNodes = [];
+          }
+        }
         manualWatchRef.current.clear();
         autoWatchRef.current = new Set(watchingNodeIds);
         anchorWatchRef.current = false;

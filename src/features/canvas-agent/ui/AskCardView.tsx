@@ -54,6 +54,9 @@ function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit,
     <article className={`canvas-agent-run-preview${checked ? '' : ' is-unchecked'}`}>
       <div className="canvas-agent-run-preview-head">
         <input type="checkbox" aria-label={`选择「${title}」`} checked={checked} disabled={saving} onChange={onToggle} />
+        {node?.copies && (node.copies > 1 || node.groupSize) ? (
+          <span>{node.groupSize ? `组内 ${node.groupSize} 张 × ${node.copies / node.groupSize} 份` : `${node.copies} 份`}</span>
+        ) : null}
         <button type="button" title={`定位到「${title}」`} onClick={() => onLocate?.(id)}>{title}</button>
         {node?.prompt && <button type="button" onClick={() => onLocate?.(id)}>查看提示词</button>}
       </div>
@@ -139,6 +142,7 @@ export function AskCardView({
   const ids = card.node_keys || [];
   const selectedIds = ids.filter(id => !excluded.includes(id));
   const count = selectedIds.length;
+  const copies = selectedIds.reduce((sum, id) => sum + (previews?.get(id)?.copies || 0), 0);
   // 只保留正在输入的草稿。失焦后由快照提供正文，写入被拒时自然恢复原文。
   const [promptDraft, setPromptDraft] = useState<{ id: string; value: string } | null>(null);
   useEffect(() => {
@@ -232,7 +236,7 @@ export function AskCardView({
       ) : card.mode === 'approve_run_node' ? (
         <footer className="canvas-agent-run-footer">
           <div className="canvas-agent-run-secondary">
-            <span>已选择 {count}{ids.length > 1 ? `/${ids.length}` : ''} 个节点</span>
+            <span>已选择 {count}{ids.length > 1 ? `/${ids.length}` : ''} 个节点{copies > 0 ? ` · 共生成 ${copies} 份` : ''}</span>
             <div>
               <button type="button" disabled={saving} onClick={() => send([RUN_EDIT_FIRST])}>{RUN_EDIT_FIRST}</button>
               <button type="button" disabled={saving} onClick={skip}>跳过</button>

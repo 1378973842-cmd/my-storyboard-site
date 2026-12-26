@@ -11,6 +11,7 @@ import { sanitizeErrorForModel } from './mediaInspector.js';
 import { videoRatios, type VideoCapability } from '../../../lib/videoModelCapabilities.js';
 import type { AgentToolMedia } from '../types.js';
 import { containsPlan, emptyAskIssue, normalizeAskCards, readPlanCard } from '../core/askCard.js';
+import { listedNodeIds } from '../core/proposal.js';
 
 export type LiveToolCall = {
   id: string;
@@ -43,7 +44,7 @@ function failureCategory(message: string): string {
     .replace(/\s+/g, ' ').trim();
 }
 
-export type RoundFeedback = { hasImages: boolean; failed: boolean; repairPlan?: boolean; repairAsk?: boolean };
+export type RoundFeedback = { hasImages: boolean; failed: boolean; repairPlan?: boolean; repairAsk?: boolean; repairTrigger?: boolean };
 
 /** 仅首轮纯文生视频可进入。型号、时长由现有分镜解析校验，缺规格或意图混合仍走规划。 */
 function simpleShot(text: string, model: VideoCapability) {
@@ -330,7 +331,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   let unexecutedClaimRetried = false;
   let unfulfilledNarrationNudgeCount = 0;
   let rejectedPlans = 0;
-  let repairingAsk = false;
+  let repairingDecision: 'ask_user' | 'trigger_skill_execution' | undefined;
   let closingCorrection: Record<string, unknown>[] = [];
   const failures = new Map<string, { category: string; count: number }>();
   let budgetReason = '本轮工具调用已达上限。';
@@ -365,7 +366,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     const finishReason = choice?.finish_reason;
     const calls = deps.parseToolCalls(first);
     const failBatch = (message: string): never => {
-      if (repairingAsk || calls.some(call => call.function.name === 'ask_user')) deps.onBatchChecked?.(calls, message, true);
+      if (repairingDecision || calls.some(call => LIVE_STOP_TOOL_NAMES.has(call.function.name))) deps.onBatchChecked?.(calls, message, true);
       throw new Error(message);
     };
     // 在拆分停机、并发和写入工具前检查整批，不能先落板再发现后面的连线残缺。
@@ -395,8 +396,10 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       };
     };
     const { plan, issue } = checkPlanBatch(calls);
-    if (repairingAsk && (calls.length !== 1 || calls[0].function.name !== 'ask_user' || plan || issue)) {
-      failBatch('提问卡生成失败：重试时未单独返回有效提问卡，请重试。');
+    if (repairingDecision && (calls.length !== 1 || calls[0].function.name !== repairingDecision || plan || issue)) {
+      failBatch(repairingDecision === 'ask_user'
+        ? '提问卡生成失败：重试时未单独返回有效提问卡，请重试。'
+        : '运行审批失败：重试时未单独返回有效的 trigger_skill_execution，请重试。');
     }
     const planIssue = issue || (rejectedPlans > 0 && !plan && calls.length ? '纠正计划时只能重新提交执行计划' : undefined);
     if (planIssue) {
@@ -420,19 +423,27 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       continue;
     }
     if (deps.revisingPlan && !plan && !rejectedPlans) failBatch('修改意见后仅可重新提交执行计划，本批工具未执行。');
-    // 普通问卡在拆分停机与内联工具之前整批预检。纠偏只占用本轮剩余预算，不写入跨轮历史。
+    // 决策工具在拆分停机与内联工具之前整批预检。纠偏只占用本轮剩余预算，不写入跨轮历史。
     const askIssue = !plan && invalidAskIssue(calls);
-    if (askIssue) {
+    const missingTargets = calls.some(call => call.function.name === 'trigger_skill_execution'
+      && !listedNodeIds(JSON.parse(call.function.arguments)).length);
+    if (askIssue || missingTargets) {
+      const problem = askIssue || 'trigger_skill_execution 缺少有效目标，nodeIds 至少需要一个非空节点 ID';
+      const failure = askIssue ? '提问卡生成失败' : '运行审批失败';
       usedActionRounds += 1;
-      if (repairingAsk || hardLimit || usedActionRounds >= 5 || round === maxRounds - 1 || deps.canRequestTools?.() === false) {
-        failBatch('提问卡生成失败：' + askIssue + '，已停止自动重试，请重试。');
+      if (repairingDecision || hardLimit || usedActionRounds >= 5 || round === maxRounds - 1 || deps.canRequestTools?.() === false) {
+        failBatch(failure + '：' + problem + '，已停止自动重试，请重试。');
       }
-      deps.onBatchChecked?.(calls, askIssue);
-      const content = JSON.stringify({ status: 'error', code: 'INVALID_ASK_CARDS', error: askIssue + ASK_REPAIR_GUIDE });
+      deps.onBatchChecked?.(calls, problem);
+      const content = JSON.stringify({
+        status: 'error', code: askIssue ? 'INVALID_ASK_CARDS' : 'INVALID_RUN_TARGETS',
+        error: problem + (askIssue ? ASK_REPAIR_GUIDE
+          : '。本批工具均未执行。只重提一次 trigger_skill_execution，格式 {"nodeIds":["已落板的真实节点ID"]}，禁止虚构 ID。'),
+      });
       const correction = [assistantToolMessage(), ...calls.map(call => ({ role: 'tool', tool_call_id: call.id, content }))];
-      repairingAsk = true;
-      if (!await requestNext({ hasImages: false, failed: true, repairAsk: true }, correction)) {
-        throw new Error('提问卡生成失败：本轮上下文预算不足，请重试。');
+      repairingDecision = askIssue ? 'ask_user' : 'trigger_skill_execution';
+      if (!await requestNext({ hasImages: false, failed: true, ...(askIssue ? { repairAsk: true } : { repairTrigger: true }) }, correction)) {
+        throw new Error(failure + '：本轮上下文预算不足，请重试。');
       }
       continue;
     }

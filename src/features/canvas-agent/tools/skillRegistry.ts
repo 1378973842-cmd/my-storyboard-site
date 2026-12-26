@@ -527,7 +527,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
         'Propose running existing node skills. Generation always requires explicit user approval. In the same turn when calling this tool, include a clear summary of created/updated nodes and what awaits approval in your text response so no extra closing round is needed.',
       parameters: objectSchema(
         {
-          nodeIds: { type: 'array', items: nodeRef },
+          nodeIds: { type: 'array', minItems: 1, items: nodeRef },
         },
         ['nodeIds'],
       ),

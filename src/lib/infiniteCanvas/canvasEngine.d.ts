@@ -126,7 +126,7 @@ export function applyServerCanvasMutation(mutation:
   | import('./canvasMutationMerge').CanvasMutation
   | { nodes: Array<Record<string, unknown>> }
 ): void;
-export function executeCanvasAgentNodeSkill(nodeId: string, onSubmitted?: () => void): Promise<unknown>;
+export function executeCanvasAgentNodeSkill(nodeId: string, onSubmitted?: () => void, verifyApproval?: (copies: number) => void): Promise<unknown>;
 export function withCanvasAgentNode(
   nodeId: string,
   mutate: (node: Record<string, unknown> & { id: string }) => void,

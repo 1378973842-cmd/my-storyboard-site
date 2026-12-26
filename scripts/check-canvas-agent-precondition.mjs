@@ -10,7 +10,7 @@ import { settleBatchProposal, pendingExecutionFeedback } from '../src/features/c
 import { serializeCanvasContext } from '../src/features/canvas-agent/core/contextSerializer.ts';
 import { runApprovedBatch } from '../src/features/canvas-agent/core/executionOrder.ts';
 
-const lines = fs.readFileSync('src/lib/infiniteCanvas/canvasEngine.js', 'utf8').split(/\n/);
+const lines = fs.readFileSync('src/lib/infiniteCanvas/canvasEngine.js', 'utf8').split(/\r?\n/);
 function sliceFn(start){
     const i = lines.findIndex((line) => line === start || line === 'export ' + start);
     if(i < 0) throw new Error('missing ' + start);
@@ -56,6 +56,7 @@ const engineFns = [
     'async function runRhNode(nodeId, opts={}){',
     'async function runGeneratorSingle(gen, prompt, refs, opts={}){',
     'async function runGenerator(genId, opts={}){',
+    'async function submitGeneratorJobs(gen, prompt, refs, batchPlan, promptOptional, opts){',
     'async function executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPendingIds, cascade){',
     'async function runVideoNode(nodeId, opts={}){',
     'async function runLLMNode(nodeId, opts={}){',
@@ -67,7 +68,7 @@ const engineFns = [
     'async function runCanvasGenerate(nodeId){',
     'function canvasRunTypes(){',
     'function stampCanvasAgentLastError(node, message){',
-    'function executeCanvasAgentNodeSkill(nodeId, onSubmitted){',
+    'function executeCanvasAgentNodeSkill(nodeId, onSubmitted, verifyApproval){',
     'function flushCanvasAgentSave(){',
 ].map(sliceFn).join('\n');
 
@@ -342,6 +343,7 @@ function finishBatchPosterRun(node, _token, opts){
     node.runError = '';
 }
 var canvas = { id: 'c1' };
+const activeImageIntents = new Set();
 ${engineFns}
 return { executeCanvasAgentNodeSkill, flushCanvasAgentSave, runViewpointAgent, runMsGenNode, runSlotsLoopVideoAgent, runMxShellPromptAgent, runDeepWhiteShotAgent, runScreenwritingAgent, runPixarAdScriptAgent, runBatchPosterAgent, runNineGridPhaseA, runNineGridPhaseB, runNineGridFull, runNineGridCrop, runNineGridCellEdit, runReplicaAgent, runImageRepairAgent, runVideoReverseNode, runRhNode, runGenerator, runVideoNode, runLLMNode, runNodeCascade, runOneCascadePass, rerunFailedNode, runCanvasGenerate };
 `);

@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
 import type { CanvasNodeSnapshot, TaskProgress, TaskProgressStep } from '../types.js';
 import { mediaOutputUrls, mediaRunState } from '../core/effectLedger.js';
-import { runScopeDigest } from '../core/runApproval.js';
+import { deliveryConfigDigest } from '../core/runApproval.js';
 import { displaySteps, isRunApproved, normalizePlanSpec, resolveTaskTitle, stepPhase,
   parseAskAnswer, parseAskAnswers, type AskCard, type DisplayStep } from '../core/askCard.js';
 import { VIDEO_MODELS } from '../../../lib/videoModelCapabilities.js';
@@ -322,7 +322,7 @@ function mediaVersion(node: CanvasNodeSnapshot): MediaVersion {
   return {
     id: node.id,
     output: stamp([node.lastCompletedTaskId, node.lastCompletedTaskAt, mediaOutputUrls({ ...node, history: undefined })]),
-    config: stamp(runScopeDigest([node], [node.id])),
+    config: stamp(deliveryConfigDigest(node)),
   };
 }
 

@@ -23,7 +23,7 @@ import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
 
 
 import { resolveTaskTitle, stepPhase, askUploadReferences, collectAskCards, containsPlan, formatAskAnswerForLlm, normalizeAskCards, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
-import { actionReasonText, interpretCanvasProposalText, normalizeCanvasActions, recoverCanvasProposalSummary, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
+import { actionReasonText, interpretCanvasProposalText, listedNodeIds, normalizeCanvasActions, recoverCanvasProposalSummary, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
 import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { mediaRunState, parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
@@ -2023,6 +2023,8 @@ export function registerCanvasAgentRoutes(
       const allTurnTools = [...allCanvasAITools, ...runtimeInspectionTools, ...(postToolsEnabled ? postProductionTools : [])];
       const turnTools = feedback?.repairAsk || splitPlanFirst || feedback?.repairPlan
         ? allCanvasAITools.filter(tool => tool.function.name === 'ask_user')
+        : feedback?.repairTrigger
+        ? allCanvasAITools.filter(tool => tool.function.name === 'trigger_skill_execution')
         : !isSelfCheckRuntime
         ? allTurnTools
         : ask
@@ -2673,6 +2675,17 @@ export function registerCanvasAgentRoutes(
       imageCount: visionEntries.length,
       stage: stageBeforeHistory,
     });
+    // 非空 trigger 还要经过节点存在性、重复运行、参考验收与视频分波。每次调用只记一条决策 Trace。
+    const pendingTriggers = new Map<string, ToolCall>();
+    const settleTrigger = (call: ToolCall, validTargetCount: number, issue?: string) => {
+      pendingTriggers.delete(call.id);
+      const name = call.function.name;
+      appendTrace({
+        kind: 'tool', name, round: execution.round, ok: !issue, error: issue, argsJson: call.function.arguments,
+        resultSummary: { phase: 'validation', callId: call.id, validTargetCount },
+      });
+      if (issue) sendEvent(res, { type: 'tool', log: { id: call.id, name, label: issue, state: 'failed' } });
+    };
     try {
       const persistedToolLogs: Array<Record<string, unknown>> = [];
       let persistedProposal: ActionProposal | null = null;
@@ -3185,6 +3198,10 @@ export function registerCanvasAgentRoutes(
             for (const call of calls) {
               const name = call.function.name;
               if (!isLiveStopTool(name)) continue;
+              if (name === 'trigger_skill_execution' && !issue) {
+                pendingTriggers.set(call.id, call as ToolCall);
+                continue;
+              }
               // 决策工具不走内联执行器。复用 Trace 的图片脱敏和 2000 字截断，仅记录预检结果。
               appendTrace({
                 kind: 'tool', name, round: execution.round, ok: !issue, error: issue,
@@ -3192,13 +3209,14 @@ export function registerCanvasAgentRoutes(
                 resultSummary: {
                   phase: 'validation', callId: call.id,
                   ...(name === 'ask_user' ? { validCardCount: validAskCount(safeArgs(call as ToolCall)) } : {}),
+                  ...(name === 'trigger_skill_execution' ? { validTargetCount: 0 } : {}),
                 },
               });
             }
             if (issue) {
-              // 纠偏撤回整批占位，无法继续时明确结算失败的提问。
+              // 纠偏撤回整批占位，无法继续时明确结算失败的决策工具。
               for (const call of calls) {
-                if (terminalFailure && call.function.name === 'ask_user') {
+                if (terminalFailure && isLiveStopTool(call.function.name)) {
                   sendEvent(res, { type: 'tool', log: { id: call.id, name: call.function.name, label: issue, state: 'failed' } });
                 } else {
                   sendEvent(res, { type: 'tool', log: { id: call.id, name: call.function.name, label: '', state: 'dismissed' } });
@@ -3427,11 +3445,7 @@ export function registerCanvasAgentRoutes(
           const updates = Array.isArray(args.updates) ? args.updates : [];
           for (const raw of updates) ids.push(String((raw as Record<string, unknown>)?.nodeId || ''));
         } else if (call.function.name === 'trigger_skill_execution') {
-          const list = Array.isArray(args.nodeIds) ? args.nodeIds : [];
-          for (const raw of list) {
-            const id = String(raw || '');
-            ids.push(turnIdMap[id] || id);
-          }
+          for (const id of listedNodeIds(args)) ids.push(turnIdMap[id] || id);
         }
         for (const id of ids) {
           if (!id || knownNodeIds.has(id) || tempNodeIds.has(id)) continue;
@@ -3479,6 +3493,8 @@ export function registerCanvasAgentRoutes(
         const issue = toolArgsIssue(call) || toolEnumsIssue(call) || nodeRefIssue(call);
         if (!issue) return true;
         toolArgNotice = toolArgNotice ? `${toolArgNotice}\n${issue}` : issue;
+        // trigger 必须结算原始 call.id，另建 validation 步骤会留下 running 占位。
+        if (pendingTriggers.has(call.id)) return false;
         const issueKey = issue.slice(0, 160);
         const seen = (validationSeen.get(issueKey) || 0) + 1;
         validationSeen.set(issueKey, seen);
@@ -5277,6 +5293,32 @@ export function registerCanvasAgentRoutes(
         sendEvent(res, { type: 'ask', asks });
       };
 
+      // 自动补卡可能指向别的节点，不能据此把一个全被过滤的 trigger 标为已提交。
+      const blockedTriggers = new Set<string>();
+      let runBlocked = '';
+      for (const call of pendingTriggers.values()) {
+        const targets = new Set(listedNodeIds(safeArgs(call)).slice(0, 20).map(id => turnIdMap[id] || id));
+        const count = calls.some(accepted => accepted.id === call.id) && !guardNotice && !duplicateRunNotice && !shortYesBlocked
+          ? runApprovalIds.filter(id => targets.has(id)).length : 0;
+        if (count) {
+          settleTrigger(call, count);
+          continue;
+        }
+        const reason = toolArgNotice || guardNotice || batchNotice || (duplicateRunNotice
+          ? '目标正在运行或已有未变更的产物，未重复提交。'
+          : stageGate.notice || (questionOnlyTurn ? '请先完成当前提问。' : '目标节点已移除、不可运行或尚未满足审批条件。'));
+        runBlocked = '运行审批被拦截：' + reason;
+        blockedTriggers.add(call.id);
+        settleTrigger(call, 0, runBlocked);
+      }
+      if (runBlocked && !actions.length && !asks.length && !stageGate.blocked) {
+        // 仅阻塞本轮审批，保留未就绪视频依赖的后续唤醒。
+        if (db && conversation && nextWave.deferred.length && JSON.stringify(priorWave) !== JSON.stringify(nextWave)) {
+          writeConversationStageData(db, req.authUser?.id || '', conversation.id, { facts: { videoWave: nextWave } });
+        }
+        throw new Error(runBlocked);
+      }
+
       if (planCard) {
         // 不采用模型生成的卡 ID，也不把 Markdown 摘要再次拼入聊天正文。
         asks = [{ ...planCard, id: `plan-${turnId || crypto.randomUUID()}` }];
@@ -5324,6 +5366,7 @@ export function registerCanvasAgentRoutes(
         streamText(res, persistedText);
       } else if (actions.length) {
         actionCalls.forEach((call) => {
+          if (blockedTriggers.has(call.id)) return;
           if (liveEngineHandled
             && call.function.name !== 'ask_user'
             && call.function.name !== 'trigger_skill_execution'
@@ -5899,6 +5942,9 @@ export function registerCanvasAgentRoutes(
         });
       }
     } catch (error) {
+      for (const call of pendingTriggers.values()) {
+        settleTrigger(call, 0, error instanceof Error ? error.message : '提交节点运行审批失败。');
+      }
       if (db && conversation && !controller.signal.aborted) {
         const failed = advanceExecutionTrace(execution.state, { type: 'error', error: String(error) });
         appendCanvasAgentMessage(

@@ -33,6 +33,7 @@ import { citationsForApply, droppedConnectCount, settleReferenceActions } from '
 import { rejectUnknownCanvasParamKeys } from '../tools/skillRegistry';
 import { normalizeCanvasActions, openBatchProgress } from './proposal';
 import { assertNoExecutionCycle, runApprovedBatch, sortBatchExecutions } from './executionOrder';
+import { approvalInputs, approvedSubset, runScopeDigest, type RunScope } from './runApproval';
 import { invalidationActions } from './invalidation';
 import {
   applyRebuildGuards,
@@ -138,6 +139,8 @@ type ApprovalPromptPart = { text: string } | (ApprovalReference & { broken: bool
 
 export type ApprovalNodePreview = Readonly<{
   title: string;
+  copies?: number;
+  groupSize?: number;
   type: string;
   prompt: string;
   rawPrompt?: string;
@@ -234,12 +237,16 @@ export function approvalNodePreviews(ids: readonly string[], nodes: CanvasSnapsh
     const media = video || node.type === 'generator';
     const rawPrompt = String(node.prompt ?? '');
     const readOnly = Boolean(node.locked || node.disabled || node.running || ['running', 'queued'].includes(String(node.runStatus)));
-    const content = approvalMedia(node, String(node.prompt || node.text || ''), byId, parents.get(id) || []);
+    const upstream = parents.get(id) || [];
+    const content = approvalMedia(node, String(node.prompt || node.text || ''), byId, upstream);
+    const quantity = media ? approvalInputs(node, upstream, byId) : undefined;
     const duration = String(node.duration ?? '').trim() || '5';
     const ratio = String(node.aspectRatio || (video ? 'adaptive' : ''));
     previews.set(id, {
       title: media ? approvalNodeTitle(node) : previewName(node) || content.prompt.slice(0, 14) || '生成节点',
       rawPrompt,
+      copies: quantity?.total,
+      groupSize: quantity?.groupSize,
       editablePrompt: media && !readOnly && isPlainApprovalPrompt(rawPrompt),
       type: node.type,
       controls: approvalParameterOptions(node),
@@ -286,9 +293,27 @@ export function updateNodeParams(nodeId: string, patch: Record<string, any>): vo
   applyCanvasAgentActions([action, ...invalidationActions(snapshot, [action])]);
 }
 
-async function executeAndSettle(nodeId: string, onSubmitted?: () => void): Promise<any> {
+// 沿用点批准时的原卡。提案写库、图片尺寸解析和视频时长核验都会让出执行权。
+export function submissionGuard(scope: RunScope, selected: string[], canvasId: string, active: () => boolean) {
+  let expired = false;
+  return {
+    get expired() { return expired; },
+    verify(nodeId: string, copies?: number, live = getCanvasSnapshot()) {
+      const byId = new Map(live.nodes.map(node => [node.id, node]));
+      const node = byId.get(nodeId);
+      const parents = live.connections.filter(edge => edge.to === nodeId).map(edge => edge.from);
+      if (!expired && active() && live.canvasId === canvasId && node && !node.locked && !node.disabled
+        && approvedSubset(scope, live, scope.nodeIds, selected).includes(nodeId)
+        && (copies === undefined || copies === approvalInputs(node, parents, byId).total)) return;
+      expired = true;
+      throw Object.assign(new Error('审批范围或生成份数已变化，请重新确认后再运行。'), { code: 'APPROVAL_EXPIRED' });
+    },
+  };
+}
+
+async function executeAndSettle(nodeId: string, onSubmitted?: () => void, verify?: (copies: number) => void): Promise<any> {
   try {
-    const result = await executeCanvasAgentNodeSkill(nodeId, onSubmitted);
+    const result = await executeCanvasAgentNodeSkill(nodeId, onSubmitted, verify);
     // 这是 D3 那一类的兜底：runner 不抛错、
     // 但节点上留下了失败标记时，外层不能当成成功。
     // 它覆盖修图那种「等待盖得住、失败被消化」的路径，
@@ -316,6 +341,7 @@ async function executeAndSettle(nodeId: string, onSubmitted?: () => void): Promi
     flushCanvasAgentSave();
     return result;
   } catch (err) {
+    if ((err as { code?: string })?.code === 'APPROVAL_EXPIRED') throw err;
     const message = err instanceof Error ? err.message : String(err || '');
     withCanvasAgentNode(nodeId, (node) => settleAgentStaleAfterExecution(node, false, message));
     discardCanvasAgentOutputHost(nodeId);
@@ -402,6 +428,7 @@ export async function batchApplyChanges(
   sessionCitedNodes?: readonly string[],
   onStep?: (step: BatchStepEvent) => void,
   onBatchSubmitted?: (nodeIds: string[]) => void,
+  approval?: ReturnType<typeof submissionGuard>,
 ): Promise<{
   choices: ImpactChoice[];
   skippedCount: number;
@@ -479,9 +506,14 @@ export async function batchApplyChanges(
       }
       try {
         const current = getCanvasSnapshot();
+        approval?.verify(nodeId, undefined, current);
         assertAgentCanExecute(current, nodeId);
         rejectActionContent({ type: 'execute_node_skill', nodeId }, current, nodeId);
-        await executeAndSettle(nodeId, submitted);
+        // 自动模式和用户点续跑没有原卡，至少固定本次校验到实际发单之间的范围。
+        const guard = approval ?? submissionGuard({
+          nodeIds: [nodeId], digest: runScopeDigest(current.nodes, [nodeId], current.connections),
+        }, [nodeId], current.canvasId, () => true);
+        await executeAndSettle(nodeId, submitted, copies => guard.verify(nodeId, copies));
         // 成功出图/出片后清掉旧失败标记，避免延迟产物仍被判废。
         withCanvasAgentNode(nodeId, (node) => {
           delete (node as Record<string, unknown>).agentLastError;

@@ -829,6 +829,18 @@ function clearBoardPanListeners(){
         boardPanCleanup = null;
     }
 }
+function isCanvasForeground(){
+    return Boolean(canvasRoot?.isConnected && canvasRoot.dataset.shellActive === '1'
+        && canvasRoot.dataset.shellSuspended !== '1');
+}
+// KeepAlive leaves window/document listeners mounted. Check ownership at dispatch, not at mount.
+function onCanvasInput(target, type, handler, opts){
+    on(target, type, event => {
+        if(!isCanvasForeground()) return;
+        if(event.defaultPrevented && (type === 'keydown' || type === 'paste')) return;
+        return handler(event);
+    }, opts);
+}
 function on(target, type, handler, opts) {
   target.addEventListener(type, handler, opts);
   disposers.push(() => target.removeEventListener(type, handler, opts));
@@ -2054,6 +2066,7 @@ let loopContext = null;
 let clipboard = null;
 let lastImagePasteAt = 0;
 const activeCanvasTaskPolls = new Set();
+const activeImageIntents = new Set();
 /** 已落板的 taskId：防止双轮询/resume 二次 complete 把同一视频推进台面两次 */
 const completedCanvasTaskIds = new Set();
 let hoveredConnectionId = '';
@@ -17714,7 +17727,7 @@ function restoreMediaPlaybackState(media, state){
         if(Number.isFinite(state.currentTime) && state.currentTime > 0 && Math.abs((media.currentTime || 0) - state.currentTime) > 0.2){
             try { media.currentTime = state.currentTime; } catch(e) {}
         }
-        if(!state.paused && typeof media.play === 'function'){
+        if(!state.paused && isCanvasForeground() && typeof media.play === 'function'){
             const promise = media.play();
             if(promise?.catch) promise.catch(() => {});
         }
@@ -29669,7 +29682,7 @@ function closeImageMaskRepaint(opts={}){
 function wireImageMaskRepaintUi(){
     if(imageMaskRepaintUiWired) return;
     imageMaskRepaintUiWired = true;
-    on(document, 'keydown', event => {
+    onCanvasInput(document, 'keydown', event => {
         if(!isImageMaskRepaintOpen()) return;
         if(event.key === 'Escape'){
             event.preventDefault();
@@ -30190,7 +30203,7 @@ function closeImageBoxRepaint(opts={}){
 function wireImageBoxRepaintUi(){
     if(imageBoxRepaintUiWired) return;
     imageBoxRepaintUiWired = true;
-    on(document, 'keydown', event => {
+    onCanvasInput(document, 'keydown', event => {
         if(!isImageBoxRepaintOpen()) return;
         if(event.key === 'Escape'){
             event.preventDefault();
@@ -30995,7 +31008,7 @@ function ensureLayerDecomposeOutsideDismiss(){
         closeLayerDecomposeMenu();
     }, true);
     document.addEventListener('keydown', e => {
-        if(e.key !== 'Escape' || !layerDecomposeMenuEl) return;
+        if(!isCanvasForeground() || e.key !== 'Escape' || !layerDecomposeMenuEl) return;
         if(e.target?.closest?.('.canvas-custom-select-trigger[aria-expanded="true"]')) return;
         closeLayerDecomposeMenu();
     }, true);
@@ -31698,7 +31711,7 @@ function ensurePsInplaceDismiss(){
         closePsInplaceMenu();
     }, true);
     document.addEventListener('keydown', e => {
-        if(e.key !== 'Escape' || !psInplaceMenuEl) return;
+        if(!isCanvasForeground() || e.key !== 'Escape' || !psInplaceMenuEl) return;
         closePsInplaceMenu();
     }, true);
 }
@@ -32004,7 +32017,7 @@ function wireImageExpandUi(){
     on(document, 'pointerup', () => { endImageExpandDrag(); });
     on(document, 'pointercancel', () => { endImageExpandDrag(); });
     on(window, 'mouseup', () => { endImageExpandDrag(); });
-    on(document, 'keydown', event => {
+    onCanvasInput(document, 'keydown', event => {
         if(!isImageExpandOpen()) return;
         if(event.key === 'Escape'){
             event.preventDefault();
@@ -32772,7 +32785,7 @@ function closeImageCutout(opts={}){
 function wireImageCutoutUi(){
     if(imageCutoutUiWired) return;
     imageCutoutUiWired = true;
-    on(document, 'keydown', event => {
+    onCanvasInput(document, 'keydown', event => {
         if(!isImageCutoutOpen()) return;
         if(event.key === 'Escape'){
             event.preventDefault();
@@ -33175,7 +33188,7 @@ function closeImageUpscale(opts={}){
 function wireImageUpscaleUi(){
     if(imageUpscaleUiWired) return;
     imageUpscaleUiWired = true;
-    on(document, 'keydown', event => {
+    onCanvasInput(document, 'keydown', event => {
         if(!isImageUpscaleOpen()) return;
         if(event.key === 'Escape'){
             event.preventDefault();
@@ -33764,7 +33777,7 @@ function closeImageNovelView(opts={}){
 function wireImageNovelViewUi(){
     if(imageNovelViewUiWired) return;
     imageNovelViewUiWired = true;
-    on(document, 'keydown', event => {
+    onCanvasInput(document, 'keydown', event => {
         if(!isImageNovelViewOpen()) return;
         if(event.key === 'Escape'){
             event.preventDefault();
@@ -34313,7 +34326,7 @@ function closeImageNovelOrbit(opts={}){
 function wireImageNovelOrbitUi(){
     if(imageNovelOrbitUiWired) return;
     imageNovelOrbitUiWired = true;
-    on(document, 'keydown', event => {
+    onCanvasInput(document, 'keydown', event => {
         if(!isImageNovelOrbitOpen()) return;
         if(event.key === 'Escape'){
             event.preventDefault();
@@ -34768,7 +34781,7 @@ function closeImageCustomViewpoint(opts={}){
 function wireImageCustomViewpointUi(){
     if(imageCustomViewpointUiWired) return;
     imageCustomViewpointUiWired = true;
-    on(document, 'keydown', event => {
+    onCanvasInput(document, 'keydown', event => {
         if(!isImageCustomViewpointOpen()) return;
         if(event.key === 'Escape'){
             event.preventDefault();
@@ -39154,6 +39167,7 @@ async function runGeneratorSingle(gen, prompt, refs, opts={}){
     let taskInfos;
     try {
         const payload = await buildGeneratorTaskPayload(gen, effectivePrompt, refs);
+        opts.verifyApproval?.(pendingIds.length);
         taskInfos = await Promise.all(Array.from({length:count}, () => createCanvasImageTask(payload)));
     } catch(err) {
         dropUnboundGenPending(gen, pendingIds);
@@ -39171,7 +39185,7 @@ async function runGeneratorSingle(gen, prompt, refs, opts={}){
         if(statuses.includes('failed')) throw new Error(gen.runError || tr('canvas.generationFailed'));
     } else {
         syncAppendableNodeRunState(gen);
-        void pollAll();
+        await pollAll();
     }
     return out;
 }
@@ -39193,10 +39207,7 @@ async function runGeneratorBatchParallel(gen, prompt, perItemJobs, opts={}){
     };
     const jobs = perItemJobs.flatMap(job => Array.from({length:count}, () => normalizeJob(job)));
     const totalJobs = jobs.length;
-    if(opts.cascade){
-        gen.running = true;
-        gen.generatedOutputs = [];
-    }
+    if(opts.cascade) gen.running = true;
     gen._batchProgress = `0/${totalJobs}`;
     const batchStartedAt = nowMs();
     const specs = jobs.map((refs, index) => ({
@@ -39217,11 +39228,13 @@ async function runGeneratorBatchParallel(gen, prompt, perItemJobs, opts={}){
     revealGeneratorResultsWhileRunning(gen);
     let submitted;
     try {
-        submitted = await Promise.all(specs.map(async (item) => {
-            const payload = await buildGeneratorTaskPayload(gen, promptText, item.refs);
-            const taskInfo = await createCanvasImageTask(payload);
-            return {...item, taskInfo};
-        }));
+        // 全部素材尺寸就绪后统一复核，避免一部分已发单、另一部分才发现审批失效。
+        const payloads = await Promise.all(specs.map(item => buildGeneratorTaskPayload(gen, promptText, item.refs)));
+        opts.verifyApproval?.(payloads.length);
+        if(opts.cascade) gen.generatedOutputs = [];
+        submitted = await Promise.all(payloads.map(async (payload, i) => ({
+            ...specs[i], taskInfo: await createCanvasImageTask(payload)
+        })));
     } catch(err) {
         dropUnboundGenPending(gen, specs.map(item => item.pendingId));
         delete gen._batchProgress;
@@ -39246,7 +39259,7 @@ async function runGeneratorBatchParallel(gen, prompt, perItemJobs, opts={}){
     if(opts.cascade) await pollAll();
     else {
         syncAppendableNodeRunState(gen);
-        void pollAll().finally(() => {
+        await pollAll().finally(() => {
             delete gen._batchProgress;
             syncAppendableNodeRunState(gen);
             refreshRunNodes(gen, out);
@@ -39294,7 +39307,8 @@ async function runGenerator(genId, opts={}){
     if(rejectCanvasAgentModelChoice(gen, 'image', opts)) return;
     // 循环必须显式传 loopContext；禁止吃全局残留（否则图片组会退化为「多参考出一张」）
     const loopCtx = opts.loopContext !== undefined ? opts.loopContext : null;
-    if(syncConnectedImageBatchMembership(gen)){
+    // 审批只授权已登记的组员，禁止在发单时通过几何关系额外补图。
+    if(!opts.verifyApproval && syncConnectedImageBatchMembership(gen)){
         scheduleSave();
         softRefreshGeneratorInputLists(gen);
     }
@@ -39313,9 +39327,26 @@ async function runGenerator(genId, opts={}){
     }
     if(isYouchuanRhModel(gen.model) && !prompt){ rejectCanvasAgentPrecondition(gen, tr('canvas.youchuanNeedPrompt'), opts); return; }
     const batchPlan = resolvePerItemGroupBatch(sources, loopCtx);
+    // 独立于撤销快照和底栏 DOM。一次意图包含整个 count 批次，显式 Loop 每轮独立。
+    if(loopCtx) return submitGeneratorJobs(gen, prompt, refs, batchPlan, promptOptional, opts);
+    const intent = JSON.stringify([canvas?.id, gen.id, gen.model, gen.apiProvider, gen.ratio, gen.resolution,
+        gen.customRatio, gen.customSize, gen.quality, gen.nb3Mode, Number(gen.count || 1), prompt,
+        batchPlan?.primaryGroupId, sources.map(s => [s.id, s.refs?.map(r => r.url)])]);
+    if(activeImageIntents.has(intent)){
+        if(opts.cascade) throw new Error('相同生图任务正在运行，请勿重复提交。');
+        return;
+    }
+    activeImageIntents.add(intent);
+    try {
+        return await submitGeneratorJobs(gen, prompt, refs, batchPlan, promptOptional, opts);
+    } finally {
+        activeImageIntents.delete(intent);
+    }
+}
+async function submitGeneratorJobs(gen, prompt, refs, batchPlan, promptOptional, opts){
     console.log('[generator/run]', {
         nodeId: gen.id,
-        loopCtx: Boolean(loopCtx),
+        loopCtx: Boolean(opts.loopContext),
         flatRefs: refs.length,
         batchJobs: batchPlan?.jobRefs?.length || 0,
         batchItems: batchPlan?.itemRefs?.length || 0,
@@ -39330,6 +39361,10 @@ async function runGenerator(genId, opts={}){
                 gen.runError = '';
             }
         } catch(err) {
+            if(err?.code === 'APPROVAL_EXPIRED'){
+                refreshRunNodes(gen, out);
+                throw err;
+            }
             const errText = humanizeCanvasGenerationError(err.message || String(err));
             if(opts.cascade){
                 delete gen.runStatus;
@@ -39362,6 +39397,7 @@ async function runGenerator(genId, opts={}){
         await runGeneratorSingle(gen, singlePrompt, refs, {
             appendGenerated:Boolean(opts.cascade),
             onSubmitted:opts.onSubmitted,
+            verifyApproval:opts.verifyApproval,
             cascade:Boolean(opts.cascade)
         });
         if(opts.cascade){
@@ -39371,6 +39407,10 @@ async function runGenerator(genId, opts={}){
             scheduleSave();
         }
     } catch(err) {
+        if(err?.code === 'APPROVAL_EXPIRED'){
+            refreshRunNodes(gen, out);
+            throw err;
+        }
         const errText = humanizeCanvasGenerationError(err.message || String(err));
         if(opts.cascade){
             delete gen.runStatus;
@@ -39575,6 +39615,7 @@ async function runVideoNode(nodeId, opts={}){
             return;
         } finally { checkingVideoInputs.delete(node); }
         if(owner !== canvas?.id || !nodes.includes(node) || isNodeDisabled(node)) return;
+        opts.verifyApproval?.(count);
         const current = orderedSources(node, generatorSources(node, loopCtx));
         let checked;
         if(cap.mentionSyntax){
@@ -39605,6 +39646,7 @@ async function runVideoNode(nodeId, opts={}){
     revealGeneratorResultsWhileRunning(node);
     let taskInfos = [];
     try {
+        opts.verifyApproval?.(pendingIds.length);
         taskInfos = await Promise.all(Array.from({length:count}, () => createCanvasVideoTask(videoBody)));
     } catch(err) {
         dropUnboundGenPending(node, pendingIds);
@@ -40288,7 +40330,7 @@ function rejectCanvasAgentExecution(node, message){
     return Promise.reject(new Error(message));
 }
 /** 委托既有单节点 runner；不复制或改变手动执行逻辑。 */
-export function executeCanvasAgentNodeSkill(nodeId, onSubmitted){
+export function executeCanvasAgentNodeSkill(nodeId, onSubmitted, verifyApproval){
     const id = String(nodeId || '');
     const node = nodes.find(item => item.id === id);
     if(!node) return Promise.reject(new Error(`Canvas node not found: ${nodeId}`));
@@ -40312,7 +40354,7 @@ export function executeCanvasAgentNodeSkill(nodeId, onSubmitted){
         }, canvasAgentExecutionTimeoutMs(node));
         (async () => {
             // 上报 task_id 已绑定不等于执行成功；原来的等待、超时和失败结算保持不变。
-            const result = await runCascadeNodeByType(node, {cascade:true, agent:true, onSubmitted});
+            const result = await runCascadeNodeByType(node, {cascade:true, agent:true, onSubmitted, verifyApproval});
             // 轮询完成回调里，从清掉 _pending 到给 running 赋值之间禁止 await。
             // 这两步之间一旦让出，while 会在产出写回之前判定完成，Agent 读到的仍是旧产出（cascade:false 直接返回的那个缺陷）。
             // 现有测试只在函数返回后拍节点快照，构造不出这个间隙，所以抓不到。
@@ -40332,7 +40374,7 @@ export function executeCanvasAgentNodeSkill(nodeId, onSubmitted){
             settled = true;
             clearTimeout(timer);
             const message = err instanceof Error ? err.message : String(err || '');
-            stampCanvasAgentLastError(nodes.find(item => item.id === id), message);
+            if(err?.code !== 'APPROVAL_EXPIRED') stampCanvasAgentLastError(nodes.find(item => item.id === id), message);
             reject(err);
         });
     });
@@ -42252,7 +42294,16 @@ async function pollImageRepairAgentTask(taskId){
         activeCanvasTaskPolls.delete(taskId);
     }
 }
-async function pollCanvasImageTask(taskId){
+// 恢复轮询可能抢在 saveCanvas 完成前接手。提交方必须等同一个终态，不能把 running 当完成释放锁。
+const canvasImagePolls = new Map();
+function pollCanvasImageTask(taskId){
+    const active = canvasImagePolls.get(taskId);
+    if(active) return active;
+    const poll = pollCanvasImageTaskUntilSettled(taskId).finally(() => canvasImagePolls.delete(taskId));
+    canvasImagePolls.set(taskId, poll);
+    return poll;
+}
+async function pollCanvasImageTaskUntilSettled(taskId){
     if(!taskId) return 'failed';
     if(activeCanvasTaskPolls.has(taskId)) return 'running';
     activeCanvasTaskPolls.add(taskId);
@@ -49093,6 +49144,14 @@ function wireCanvasEmptyGuide(){
     refreshIcons(guide);
     syncCanvasEmptyGuide();
 }
+function resetCanvasModifiers(){
+    endOutputInstantCompare();
+    setSpacePanArmed(false);
+    altModifierArmed = false;
+    withCanvasRootClass(list => list.remove('canvas-alt-modifier'));
+    setKnifeMode(false);
+    clearAllPortMagnet();
+}
 function wireBoardEvents() {
 if(!board || boardEventsWired) return;
 boardEventsWired = true;
@@ -49410,7 +49469,7 @@ on(board, "wheel", e => {
     scheduleViewportApply();
     scheduleViewportSave();
 }, { passive: false });
-on(board, 'dragover', e => {
+onCanvasInput(board, 'dragover', e => {
     // Agent 对话区图片拖入：优先于文件/输出图/节点换图识别
     if(isAgentImageDrag(e.dataTransfer)){
         e.preventDefault();
@@ -49463,17 +49522,18 @@ on(board, 'dragover', e => {
         dropOverlay.classList.remove('output-copy-drag');
     }
 });
-on(document, 'dragover', e => {
+onCanvasInput(document, 'dragover', e => {
     if(!outputDragSession) return;
     syncOutputDragArmed(e);
 }, true);
-on(board, 'dragleave', e => {
+onCanvasInput(board, 'dragleave', e => {
     if(e.target === board || !board.contains(e.relatedTarget)){
         dropOverlay.classList.remove('active', 'output-copy-drag');
     }
 });
-on(board, 'drop', async e => {
+onCanvasInput(board, 'drop', async e => {
     e.preventDefault();
+    const dropEpoch = canvasMediaEpoch;
     dismissCurrentEmptyGuide();
     const agentImage = agentImageDropPayload(e.dataTransfer);
     if(agentImage){
@@ -49518,6 +49578,7 @@ on(board, 'drop', async e => {
     if(!psdDropped.length && hasPsdDropHint(e.dataTransfer)){
         // dragover 期间拿不到 files 的浏览器：drop 时再从 items 里取一次
         const recovered = await uploadFilesFromDataTransfer(e.dataTransfer);
+        if(!isCanvasForeground() || dropEpoch !== canvasMediaEpoch) return;
         if(recovered.some(isPsdUploadFile)){
             psdDropped = recovered.filter(isPsdUploadFile);
             droppedFiles.splice(0, droppedFiles.length, ...recovered);
@@ -49540,7 +49601,7 @@ on(board, 'drop', async e => {
         return;
     }
     const payload = await resolveImageDropPayload(e.dataTransfer);
-    if(payload.type === 'none') return;
+    if(!isCanvasForeground() || dropEpoch !== canvasMediaEpoch || payload.type === 'none') return;
     try {
         await applyImageDropPayloadToBoard(payload, screenToWorld(e.clientX, e.clientY));
     } catch(err) {
@@ -49548,7 +49609,7 @@ on(board, 'drop', async e => {
         showErrorModal(err.message || (langIsEn() ? 'Image import failed' : '导入图片失败'), langIsEn() ? 'Image import failed' : '导入图片失败');
     }
 });
-on(window, 'dragend', () => {
+onCanvasInput(window, 'dragend', () => {
     dropOverlay.classList.remove('active', 'output-copy-drag');
     clearPromptGroupOutputDropHighlights();
     endOutputDragSession();
@@ -49610,12 +49671,12 @@ function safeDropPoint(e){
     } catch(_) {}
     return lastMouseBoard || defaultPoint(0, 0);
 }
-on(window, 'dragenter', e => {
+onCanvasInput(window, 'dragenter', e => {
     if(e.target?.closest?.('.canvas-agent-panel')) return;
     if(!hasFileDrag(e.dataTransfer)) return;
     tracePsdDrop(e, 'dragenter');
 }, true);
-on(window, 'dragover', e => {
+onCanvasInput(window, 'dragover', e => {
     if(e.target?.closest?.('.canvas-agent-panel')){
         if(dropOverlay) dropOverlay.classList.remove('active', 'output-copy-drag');
         return;
@@ -49627,10 +49688,10 @@ on(window, 'dragover', e => {
     if(dropOverlay) dropOverlay.classList.add('active');
     tracePsdDrop(e, 'dragover');
 }, true);
-on(window, 'dragleave', e => {
+onCanvasInput(window, 'dragleave', e => {
     if(e.relatedTarget === null && dropOverlay) dropOverlay.classList.remove('active');
 }, true);
-on(window, 'drop', e => {
+onCanvasInput(window, 'drop', e => {
     if(e.target?.closest?.('.canvas-agent-panel')){
         if(dropOverlay) dropOverlay.classList.remove('active', 'output-copy-drag');
         return;
@@ -49641,19 +49702,20 @@ on(window, 'drop', e => {
     const psdFiles = files.filter(isPsdUploadFile);
     if(!psdFiles.length) return;
     // capture 先于 board 的 bubble：等本次事件派发完，board 没处理才兜底
+    const dropEpoch = canvasMediaEpoch;
     setTimeout(() => {
-        if(e.__psdDropHandled) return;
+        if(!isCanvasForeground() || dropEpoch !== canvasMediaEpoch || e.__psdDropHandled) return;
         console.warn('[PSD-DROP-TRACE] board 未处理该 drop，走 window 兜底导入', psdFiles.map(f => f.name));
         void importFilesSmart(files, safeDropPoint(e));
     }, 0);
 }, true);
-on(window, 'drop', () => {
+onCanvasInput(window, 'drop', () => {
     dropOverlay.classList.remove('active', 'output-copy-drag');
     clearPromptGroupOutputDropHighlights();
     endOutputDragSession();
     setCanvasOutputDragActive(false);
 });
-on(window, 'paste', e => {
+onCanvasInput(window, 'paste', e => {
     if(!canvas) return;
     const pastedFiles = [...(e.clipboardData?.items || [])]
         .filter(x => x.kind === 'file')
@@ -49682,7 +49744,7 @@ on(window, 'paste', e => {
     else if(pastedFiles.length > 1) uploadImageGroup(pastedFiles, point);
     else uploadImages(pastedFiles, point);
 });
-on(window, 'keydown', e => {
+onCanvasInput(window, 'keydown', e => {
     if(!canvas) return;
     if(e.key === 'Alt' && !isEditableTarget(document.activeElement)){
         altModifierArmed = true;
@@ -49834,9 +49896,9 @@ on(window, 'keydown', e => {
         const tag = document.activeElement?.tagName;
         if(tag === 'INPUT' || tag === 'TEXTAREA' || document.activeElement?.isContentEditable) return;
         if(clipboardNodes().length) {
-            const pasteRequestedAt = Date.now();
+            const pasteRequestedAt = Date.now(), pasteEpoch = canvasMediaEpoch;
             setTimeout(() => {
-                if(!canvas) return;
+                if(!canvas || !isCanvasForeground() || pasteEpoch !== canvasMediaEpoch) return;
                 if(lastImagePasteAt >= pasteRequestedAt) return;
                 pasteNodes();
             }, 90);
@@ -49897,7 +49959,7 @@ on(window, 'keydown', e => {
         deleteSelectedNodes();
     }
 });
-on(window, 'keyup', e => {
+onCanvasInput(window, 'keyup', e => {
     if(e.code === 'Backslash' || e.key === '\\') endOutputInstantCompare();
     if(e.key === 'Alt'){
         altModifierArmed = false;
@@ -49908,14 +49970,7 @@ on(window, 'keyup', e => {
     }
     if(e.key === 'Shift') setKnifeMode(false);
 });
-on(window, 'blur', () => {
-    endOutputInstantCompare();
-    setSpacePanArmed(false);
-    altModifierArmed = false;
-    withCanvasRootClass(list => list.remove('canvas-alt-modifier'));
-    setKnifeMode(false);
-    clearAllPortMagnet();
-});
+on(window, 'blur', resetCanvasModifiers);
 on(window, 'blur', () => {
     if(selectDrag){
         selectionBox.style.display = 'none';
@@ -50232,6 +50287,16 @@ export function setInfiniteCanvasShellSuspended(suspended) {
     stopCanvasRemotePolling();
     canvasRoot.dataset.shellSuspended = '1';
     canvasRoot.dataset.shellActive = '0';
+    canvasRoot.querySelectorAll('video, audio').forEach(media => {
+      if(!media.paused && !media.muted && media.volume > 0) media.pause();
+    });
+    if(boardEventsWired){
+      resetCanvasModifiers();
+      dropOverlay?.classList.remove('active');
+      clearPromptGroupOutputDropHighlights();
+      endOutputDragSession();
+      setCanvasOutputDragActive(false);
+    }
     syncCanvasBridge({ editorVisible: false });
   } else {
     delete canvasRoot.dataset.shellSuspended;

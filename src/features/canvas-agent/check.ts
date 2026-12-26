@@ -486,7 +486,8 @@ let liveCursor = 0;
 const liveCall = () => {
   const name = liveSequence[liveCursor++];
   return name ? {
-    choices: [{ message: { role: 'assistant', content: '', tool_calls: [{ id: `call-${liveCursor}`, type: 'function', function: { name, arguments: '{}' } }] } }],
+    choices: [{ message: { role: 'assistant', content: '', tool_calls: [{ id: `call-${liveCursor}`, type: 'function',
+      function: { name, arguments: name === 'trigger_skill_execution' ? '{"nodeIds":["gen1"]}' : '{}' } }] } }],
   } : { choices: [{ message: { role: 'assistant', content: '完成' } }] };
 };
 const liveExecuted: string[] = [];
@@ -524,7 +525,7 @@ const mixedResult = await runLiveReactEngine({
   first: {
     choices: [{ message: { role: 'assistant', content: '', tool_calls: [
       { id: 'mixed-create', type: 'function', function: { name: 'create_canvas_nodes', arguments: '{}' } },
-      { id: 'mixed-trigger', type: 'function', function: { name: 'trigger_skill_execution', arguments: '{}' } },
+      { id: 'mixed-trigger', type: 'function', function: { name: 'trigger_skill_execution', arguments: '{"nodeIds":["gen1"]}' } },
     ] } }],
   },
   messages: [],
@@ -553,6 +554,7 @@ async function checkPlanApproval() {
   const schema = allCanvasAITools.find(t => t.function.name === 'ask_user')!.function.parameters;
   assert.deepEqual(JSON.parse(JSON.stringify(schema)).properties.cards.items.properties.mode.enum, ['single', 'multiple', 'upload', 'plan']);
   assert.equal(schema.properties?.cards.minItems, 1);
+  assert.equal(allCanvasAITools.find(t => t.function.name === 'trigger_skill_execution')!.function.parameters.properties?.nodeIds.minItems, 1);
   assert.deepEqual(schema.properties?.cards.items?.required, ['mode']);
   const askDescription = allCanvasAITools.find(t => t.function.name === 'ask_user')!.function.description;
   assert.match(askDescription, /single\/multiple.*question and options.*plan.*context.*omit node_key\/node_keys/);
@@ -771,6 +773,30 @@ async function checkPlanApproval() {
       ...retryDeps, ...limit, callTurnModel: async () => assert.fail('预算不足不得追推'),
     }), /提问卡生成失败/);
   }
+  const runDeps = { ...retryDeps, first: response([create, trigger]) };
+  const repairedRun = await runLiveReactEngine({
+    ...runDeps,
+    async callTurnModel(history, useTools, _signal, _thinking, feedback) {
+      assert.ok(useTools && feedback?.failed && feedback.repairTrigger);
+      assert.ok(isTurnToolMessagesPaired(history));
+      assert.deepEqual(history.slice(1).map(m => m.tool_call_id), [create.id, trigger.id]);
+      for (const msg of history.slice(1)) {
+        const failure = JSON.parse(String(msg.content));
+        assert.equal(failure.code, 'INVALID_RUN_TARGETS');
+        assert.match(failure.error, /nodeIds.*本批工具均未执行/);
+      }
+      return response([{ ...trigger, function: { ...trigger.function, arguments: '{"nodeId":"gen1"}' } }]);
+    },
+  });
+  assert.equal(repairedRun.stopReason, 'run');
+  assert.equal(repairedRun.usedActionRounds, 1);
+  assert.deepEqual(repairedRun.messages, []);
+  for (const batch of [[], [trigger], [create, trigger], [ask([plan])]]) {
+    await assert.rejects(runLiveReactEngine({ ...runDeps, callTurnModel: async () => response(batch) }), /运行审批失败/);
+  }
+  await assert.rejects(runLiveReactEngine({
+    ...runDeps, canRequestTools: () => false, callTurnModel: async () => assert.fail('空目标纠偏不得突破预算'),
+  }), /运行审批失败/);
   const route = readFileSync('src/features/canvas-agent/server/registerCanvasAgentRoutes.ts', 'utf8');
   assert.match(route, /splitPlanFirst \|\| feedback\?\.repairPlan\s*\? allCanvasAITools\.filter\(tool => tool\.function\.name === 'ask_user'\)/);
   assert.match(route, /onBatchChecked:[^]*?if \(issue\)[^]*?state: 'dismissed'[^]*?return;\s*\}\s*if \(calls\.some[^\n]*terminalToolSeen = true/);
@@ -2700,6 +2726,10 @@ async function checkDisplayTurns() {
   assert.deepEqual(deliveredVersions({ deliveredMediaIds: ['v'], mediaVersions: [version] }), versions);
   const verify = (n?: CanvasNodeSnapshot) => verifiedVideoUrl(videoPreviewInput(n, version));
   assert.equal(await verify(node), node.url);
+  // 历史交付回执不含批准份数。新审批必须变更指纹，已交付的同版成片仍可核验。
+  assert.deepEqual(compositeVersion({ ...node, count: 4 }), version);
+  assert.equal(await verify({ ...node, count: 4 }), node.url);
+  assert.notEqual(runScopeDigest([node], ['v']), runScopeDigest([{ ...node, count: 4 }], ['v']));
   assert.equal(await verify({ ...node, history: ['/uploads/old.mp4'] }), node.url);
   for (const n of [undefined, { ...node, url: '/uploads/b.mp4' }, { ...node, prompt: '改配置' },
     { ...node, lastCompletedTaskId: 'r2' }, { ...node, deprecated: true }, { ...node, url: '', history: [node.url] }]) {
@@ -3114,6 +3144,23 @@ const wakeInput = {
   alreadyWoken: false,
 };
 assert.equal(evaluateAutoWake(wakeInput).action, 'wait');
+// 前台批次完成与重开会话补验都必须隔离草稿、附件和未发送的技能。
+{
+  const panel = readFileSync(new URL('./ui/AgentFloatingPanel.tsx', import.meta.url), 'utf8');
+  const calls = panel.match(/sendText\(\s*`\[\[自动\]\][^`]*`,[^()]+\)/g) || [];
+  assert.equal(calls.length, 2);
+  const readOptions = engineSlice(panel, 'const text = raw.trim();', 'if (streaming || streamingRef.current');
+  const sendText = new Function('raw', 'history', 'continueJobId', 'regenerate', 'options', `
+    const attachmentsRef = { current: ['draft.png'] }, playbookId = 'draft-skill';
+    ${readOptions}
+    return [isFromQueue, sentAttachments, sentPlaybookId];
+  `);
+  assert.deepEqual(sendText('用户主动发送'), [false, ['draft.png'], 'draft-skill']);
+  for (const call of calls) {
+    const wake = new Function('sendText', 'parts', 'suffix', 'currentMessages', 'messagesRef', 'return ' + call);
+    assert.deepEqual(wake(sendText, ['已生成'], '', [], { current: [] }), [true, [], '']);
+  }
+}
 function checkManualWake() {
   const watched = new Set<string>();
   const signatures = new Set(['a', 'other']);
@@ -5204,6 +5251,54 @@ assert.ok(longPacked.length > fixturePacked.length);
 assert.ok(longPacked.length < 14_000);
 
 const engineSource = readFileSync('src/lib/infiniteCanvas/canvasEngine.js', 'utf8');
+function checkCanvasForegroundInput() {
+  const paused: string[] = [];
+  const root = {
+    isConnected: true,
+    dataset: { shellActive: '1' },
+    querySelectorAll: () => ['video', 'audio', 'muted', 'silent', 'paused'].map(kind => ({
+      muted: kind === 'muted', paused: kind === 'paused', volume: kind === 'silent' ? 0 : 1,
+      pause: () => paused.push(kind),
+    })),
+  };
+  // Run the actual global handlers, including the delayed clipboard fallback, without a DOM.
+  const api = new Function('canvasRoot', `
+    const window = {}, document = {}, canvas = {}, boardEventsWired = false, canvasMediaEpoch = 1;
+    const selected = new Set(['one']), handlers = {}, effects = [], timers = [];
+    const outputLightbox = null, brushTextInline = null, hoveredConnectionId = null, lastImagePasteAt = 0;
+    const on = (_, type, fn) => (handlers[type] ||= []).push(fn);
+    const setTimeout = fn => timers.push(fn), clipboardNodes = () => ['one'];
+    const isEditableTarget = () => false, visibleCanvasNodes = () => [{id:'one'}, {id:'two'}];
+    const refreshSelectionVisuals = () => effects.push('select'), deleteSelectedNodes = () => effects.push('delete');
+    const performUndo = () => effects.push('undo'), performRedo = () => effects.push('redo');
+    const pasteNodes = () => effects.push('paste'), stopCanvasRemotePolling = () => {}, syncCanvasBridge = () => {};
+    ${engineSlice(engineSource, 'function isCanvasForeground()', 'function on(target,')}
+    ${engineSlice(engineSource, "onCanvasInput(window, 'dragenter'", "onCanvasInput(window, 'keyup'")}
+    ${engineSlice(engineSource, 'export function setInfiniteCanvasShellSuspended(', 'export function disposeInfiniteCanvasEngine(')}
+    return { selected, effects, suspend: () => setInfiniteCanvasShellSuspended(true),
+      flush: () => timers.splice(0).forEach(fn => fn()),
+      send: (type, key, ctrlKey) => handlers[type].forEach(fn => fn({
+        key, ctrlKey, preventDefault: () => effects.push('prevent'),
+        get clipboardData(){ throw Error('background clipboard read'); },
+        get dataTransfer(){ throw Error('background drop read'); }
+      })) };
+  `)(root);
+  api.send('keydown', 'v', true);
+  api.suspend();
+  api.flush();
+  for (const key of ['Delete', 'Backspace', 'a', 'z', 'y']) api.send('keydown', key, key.length === 1);
+  for (const type of ['paste', 'dragenter', 'dragover', 'dragleave', 'drop']) api.send(type);
+  assert.deepEqual(paused, ['video', 'audio']);
+  assert.deepEqual([...api.selected], ['one']);
+  assert.deepEqual(api.effects, []);
+  root.dataset = { shellActive: '1' };
+  api.send('keydown', 'a', true);
+  api.send('keydown', 'Delete');
+  assert.deepEqual([...api.selected], ['one', 'two']);
+  assert.deepEqual(api.effects, ['prevent', 'select', 'prevent', 'delete']);
+}
+checkCanvasForegroundInput();
+
 function checkAgentVideoCapabilities() {
   const ids = VIDEO_MODELS.map(c => c.id);
   const models = new Function('videoModels', 'modelProfile', `
@@ -6692,6 +6787,7 @@ async function checkApprovalPreviewsAndBatch() {
   }));
   const ids = nodes.map((node) => node.id);
   const executed: string[] = [];
+  const preSubmit = new Map<string, (copies: number) => void>();
   let reads = 0;
   const engine = {
     CANVAS_GENERATOR_TYPES: GENERATOR_TYPES,
@@ -6716,7 +6812,10 @@ async function checkApprovalPreviewsAndBatch() {
       nodes[1].prompt = '';
       return 60_000;
     },
-    executeCanvasAgentNodeSkill: async (id: string) => { executed.push(id); },
+    executeCanvasAgentNodeSkill: async (id: string, _submitted: unknown, verify: (copies: number) => void) => {
+      preSubmit.set(id, verify);
+      executed.push(id);
+    },
     withCanvasAgentNode() {}, flushCanvasAgentSave() {}, takeCanvasAgentOutputHost() {},
   };
   const mod = { exports: {} as typeof import('./core/canvasFacade') };
@@ -6733,6 +6832,9 @@ async function checkApprovalPreviewsAndBatch() {
   assert.deepEqual(executed, ids.slice(2));
   assert.match(failures[0], /正在运行/);
   assert.match(failures[1], /没有内容/);
+  preSubmit.get(ids[2])!(1);
+  Object.assign(nodes[2], { count: 4 });
+  assert.throws(() => preSubmit.get(ids[2])!(4), /重新确认/);
   console.log('[Wave 1] 20 节点预算与校验共 21 次快照，18 通过、2 拒绝');
 
   assert.doesNotMatch(askPagerSource, /chosen\.slice\(0,\s*index\)/);
@@ -6787,8 +6889,114 @@ async function checkApprovalPreviewsAndBatch() {
     ['图片 2', '图片 1', '图片 2', '引用已失效']);
   assert.doesNotMatch(JSON.stringify(imagePreview.promptParts), /\{\{|gone/);
   assert.match(askCardViewSource, /onDoubleClick=\{locate\}/);
+
+  const target = { id: 'g1', type: 'generator', count: 2, inputs: ['batch:b', 'batch:a'] };
+  const group = { id: 'batch', type: 'imageBatch', items: ['a', 'b'] };
+  const images = ['a', 'b', 'c'].map(id => ({ id, type: 'image', url: '/' + id + '.png' }));
+  const board = { ...snapshot, nodes: [target, group, ...images],
+    connections: [{ id: 'edge', from: group.id, to: target.id }] };
+  const targets = [target.id];
+  const scope = { nodeIds: targets, digest: runScopeDigest(board.nodes, targets, board.connections) };
+  const render = mod.exports.approvalNodePreviews(targets, board.nodes, board.connections);
+  const card = renderToStaticMarkup(createElement(AskCardView, {
+    card: approveRunCard(targets)!, previews: render, onSubmit() {},
+  }));
+  assert.match(card, /组内 2 张 × 2 份.*共生成 4 份/);
+  const approve = () => mod.exports.submissionGuard(scope, targets, board.canvasId, () => true);
+  const verify = approve();
+  verify.verify(target.id, 4, board);
+  assert.throws(() => approve().verify(target.id, 5, board), /重新确认/);
+  const changed = (patch: Record<string, unknown>) => [{ ...target, ...patch }, group, ...images];
+  assert.ok(runScopeMatches(scope, changed({count:'2'}), targets, board.connections));
+  for (const changedNodes of [
+    changed({count:4}), changed({inputs:[...target.inputs].reverse()}),
+    [target, { ...group, items: ['a', 'b', 'c'] }, ...images],
+    [target, group, { ...images[0], lastCompletedTaskId: 'v2' }, ...images.slice(1)],
+    [target, group, { ...images[0], disabled: true }, ...images.slice(1)],
+  ]) {
+    const live = { ...board, nodes: changedNodes };
+    assert.deepEqual(approvedSubset(scope, live, targets, targets), []);
+    assert.throws(() => approve().verify(target.id, 4, live), /重新确认/);
+  }
+  const multi = { ...target, inputs: ['share:c', 'batch:a', 'batch:b'], agentSources: [
+    ...images.map(({id,url}) => ({ id:(id === 'c' ? 'share:' : 'batch:') + id, type:'batch-image', label:'', refs:[url] })),
+  ] };
+  const both = [multi, group, { id:'share', type:'imageBatch', items:['c'] }, ...images];
+  const links = [...board.connections, { id:'edge2', from:'share', to:target.id }];
+  assert.equal(mod.exports.approvalNodePreviews(targets, both, links).get(target.id)?.copies, 2);
+  const vid = { ...target, type: 'video', agentSources: multi.agentSources.slice(0, 2) };
+  assert.equal(mod.exports.approvalNodePreviews(targets, [vid, group, ...images], board.connections).get(target.id)?.copies, 2);
+  assert.notEqual(runScopeDigest([vid, group, ...images], targets, board.connections),
+    runScopeDigest([{ ...vid, inputs: [...vid.inputs].reverse() }, group, ...images], targets, board.connections));
+  const upstream = [{ id: 'a', from: 'a', to: 'v' }, { id: 'b', from: 'b', to: 'v' }];
+  const frame = [{ id: 'v', type: 'video' }, ...images];
+  assert.notEqual(runScopeDigest(frame, ['v'], upstream), runScopeDigest(frame, ['v'], [...upstream].reverse()));
+  // 点击后、尺寸解析完成前又加了一张。即使调用方沿用旧份数，末道检查也必须拦住。
+  group.items.push('c');
+  assert.throws(() => verify.verify(target.id, 4, board), /重新确认/);
+  assert.equal(verify.expired, true);
 }
 await checkApprovalPreviewsAndBatch();
+
+async function checkImageSubmitLock() {
+  // 执行真实入口和单张/图片组提交函数，只替换画布 DOM、素材测量和网络。
+  const harness = new Function(`
+    const activeImageIntents = new Set(), canvas = { id: 'test' };
+    const gen = { id:'gen', type:'generator', prompt:'p', count:4 }, nodes = [gen];
+    const no = () => false, noop = () => {};
+    const isNodeDisabled = no, scrubGeneratorHistoryBloat = no, syncGeneratorDockFieldsIntoNode = noop,
+      pullFocusedEditableIntoModel = noop, rejectCanvasAgentModelChoice = no, syncConnectedImageBatchMembership = no,
+      generatorSources = () => [], orderedSources = (_, items) => items, composeGeneratorPrompt = n => n.prompt,
+      isNanoBanana3Model = no, isYouchuanRhModel = no, imageRefsOnly = refs => refs, outputForNode = () => null,
+      resetGeneratorPreviewRound = noop, runSnapshot = noop, nowMs = Date.now, uid = noop, makePending = noop,
+      pushNodePending = noop, reserveGeneratorPendingSlots = noop, syncAppendableNodeRunState = noop,
+      refreshRunNodes = noop, revealGeneratorResultsWhileRunning = noop, pendingHostForNode = () => gen,
+      isPendingActive = () => true, stampPendingCanvasTask = noop, scheduleSave = noop,
+      dropUnboundGenPending = noop, humanizeCanvasGenerationError = String;
+    let posted = 0, batch = false, release, entered;
+    const polling = new Promise(r => { entered = r; });
+    const wait = new Promise(r => { release = r; });
+    const buildGeneratorTaskPayload = async () => ({});
+    const createCanvasImageTask = async () => ({ task_id: ++posted });
+    const activeCanvasTaskPolls = new Set(), observeRemoteVersion = noop, canvasTaskLedgerRaw = noop, completeCanvasImageTask = noop;
+    let polls = 0;
+    const apiFetch = async () => {
+      polls++; entered(); await wait;
+      return { ok:true, json:async () => ({status:'succeeded'}) };
+    };
+    ${engineSlice(engineSource, 'const canvasImagePolls =', 'function normalizeTaskResultVideos(')}
+    // 模拟保存还没返回，后台恢复逻辑已经开始轮询这批任务。
+    const saveCanvas = () => { if(posted === 4) for(let id = 1; id <= 4; id++) void pollCanvasImageTask(id); };
+    const resolvePerItemGroupBatch = () => batch ? {jobRefs:[[{url:'a'}],[{url:'b'}]]} : null;
+    ${engineSlice(engineSource, 'async function runGeneratorSingle(', 'function syncGeneratorDockFieldsIntoNode(')}
+    ${engineSlice(engineSource, 'async function runGenerator(', 'async function runGeneratorLegacy(')}
+    return { run: opts => runGenerator(gen.id, opts), polling, release, count: () => posted,
+      polls: () => polls, active: () => canvasImagePolls.size, batch: () => { batch = true; } };
+  `)();
+  const first = harness.run();
+  await harness.run();
+  await harness.polling;
+  await new Promise(resolve => setImmediate(resolve));
+  await harness.run();
+  assert.equal(harness.count(), 4);
+  assert.equal(harness.polls(), 4);
+  harness.release();
+  await first;
+  assert.equal(harness.active(), 0);
+  await Promise.all([1,2].map(index => harness.run({loopContext:{index}, cascade:true})));
+  assert.equal(harness.count(), 12);
+  const stale = { cascade:true, verifyApproval() { throw Object.assign(new Error('重新确认'), { code:'APPROVAL_EXPIRED' }); } };
+  await assert.rejects(harness.run(stale), /重新确认/);
+  assert.equal(harness.count(), 12);
+  await harness.run();
+  assert.equal(harness.count(), 16);
+  harness.batch();
+  await assert.rejects(harness.run(stale), /重新确认/);
+  assert.equal(harness.count(), 16);
+  await Promise.all([harness.run(), harness.run()]);
+  assert.equal(harness.count(), 24);
+}
+await checkImageSubmitLock();
 
 function checkApprovalSubset() {
   const ids = ['a', 'b', 'c'];
@@ -11523,8 +11731,15 @@ try {
       const upload = { mode: 'upload', question: '请上传群像图', required: true };
       const empty = { cards: [] };
       const incomplete = { cards: [{ mode: 'single' }] };
-      async function run(rounds: object[], success: boolean, stream = true) {
+      async function run(rounds: object[], success: boolean, stream = true, trigger?: 'ready' | 'invalid' | 'blocked') {
         const board = createCanvas({ title: '提问纠偏' }, { userId });
+        const name = trigger ? 'trigger_skill_execution' : 'ask_user';
+        if (trigger) {
+          saveCanvas(board.id, { nodes: [
+            { id: 'gen1', type: 'generator', prompt: '一只猫' },
+            { id: 'off', type: 'video', prompt: '窗下的猫', disabled: true },
+          ], connections: [] }, { userId });
+        }
         const thread = createCanvasAgentConversation(guardDb, userId, board.id, '群像集结动画');
         let attempts = 0;
         globalThis.Response = class extends original {
@@ -11532,9 +11747,11 @@ try {
             if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
               const args = rounds[attempts++];
               assert.ok(args, '不得额外重试');
-              const call = { index: 0, id: 'ask-' + attempts, type: 'function',
-                function: { name: 'ask_user', arguments: JSON.stringify(args) } };
-              const chunk = { choices: [{ [stream ? 'delta' : 'message']: { tool_calls: [call] }, finish_reason: 'tool_calls' }] };
+              const call = { index: 0, id: (trigger ? 'trigger-' : 'ask-') + attempts, type: 'function',
+                function: { name, arguments: JSON.stringify(args) } };
+              const content = trigger && success && attempts === rounds.length
+                ? '将为您提交画布中猫咪图片生成节点的运行审批，请核对审批卡上的生成参数，点击批准后才会开始生成。' : '';
+              const chunk = { choices: [{ [stream ? 'delta' : 'message']: { content, tool_calls: [call] }, finish_reason: 'tool_calls' }] };
               data = stream ? 'data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n' : JSON.stringify(chunk);
               if (stream) init = { headers: { 'Content-Type': 'text/event-stream' } };
             }
@@ -11544,7 +11761,7 @@ try {
         const response = await fetch(baseUrl + '/api/canvas-agent/chat', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ canvasId: board.id, conversationId: thread.id,
-            model: 'moonshot:kimi-k3.1-pro', message: '制作群像集结动画，先询问我的参考图' }),
+            model: 'moonshot:kimi-k3.1-pro', message: trigger ? '请提交已有节点的运行审批' : '制作群像集结动画，先询问我的参考图' }),
         });
         assert.equal(response.status, 200);
         const events = (await response.text()).split('\n').filter(line => line.startsWith('data: '))
@@ -11556,39 +11773,47 @@ try {
         const meta = history.metadata;
         const logs = meta.toolLogs as import('./types').AgentToolLog[];
         const traces = listTurnTraces(guardDb, userId, turn.id);
-        const decisions = traces.filter(row => row.kind === 'tool' && row.name === 'ask_user');
+        const decisions = traces.filter(row => row.kind === 'tool' && row.name === name);
         const llms = traces.filter(row => row.kind === 'llm');
         assert.equal(attempts, rounds.length, String(meta.error || '模型调用次数'));
         assert.equal(history.role, 'assistant');
         assert.equal(llms.length, rounds.length);
         assert.deepEqual(decisions.map(row => JSON.parse(row.args_json)), rounds);
-        assert.deepEqual(decisions.map(row => JSON.parse(row.result_summary).validCardCount),
+        assert.deepEqual(decisions.map(row => JSON.parse(row.result_summary)[trigger ? 'validTargetCount' : 'validCardCount']),
           rounds.map((_, i) => Number(success && i === rounds.length - 1)));
         assert.ok(llms.every(row => success ? Number.isFinite(JSON.parse(row.args_json).firstAskMs)
           : JSON.parse(row.args_json).firstAskMs === null));
         assert.doesNotMatch(JSON.stringify([events, meta]), /未收到执行结果/);
         if (rounds.length > 1) {
-          assert.ok(events.some(e => e.log?.id === 'ask-1' && e.log.state === 'dismissed'));
-          assert.match(decisions[0].error, /cards|question/);
+          assert.ok(events.some(e => e.log?.id === (trigger ? 'trigger-1' : 'ask-1') && e.log.state === 'dismissed'));
+          assert.match(decisions[0].error, trigger ? /nodeIds/ : /cards|question/);
         }
         assert.equal(turn.status, success ? 'ok' : 'error');
         assert.equal(job?.status, success ? 'waiting_approval' : 'failed');
-        assert.deepEqual(logs.map(log => [log.name, log.state]), [['ask_user', success ? 'done' : 'failed']]);
+        assert.deepEqual(logs.map(log => [log.name, log.state]), [[name, success ? 'done' : 'failed']]);
+        if (trigger) {
+          assert.equal(logs[0].id, 'trigger-' + rounds.length);
+          assert.equal(Boolean(decisions.at(-1)?.ok), success);
+          assert.equal(events.filter(e => e.type === 'proposal').length, Number(success));
+        }
         const asks = events.filter(e => e.type === 'ask');
         assert.equal(asks.length, success ? 1 : 0);
         if (success) {
           assert.equal(events.at(-1)?.type, 'done');
           assert.deepEqual(asks[0].asks, meta.asks);
-          assert.deepEqual(asks[0].asks.map(({ mode, question, required }: AskCard) => ({ mode, question, required })), [upload]);
+          if (trigger) {
+            assert.equal(asks[0].asks[0].mode, 'approve_run_node');
+            assert.deepEqual(asks[0].asks[0].node_keys, ['gen1']);
+          } else assert.deepEqual(asks[0].asks.map(({ mode, question, required }: AskCard) => ({ mode, question, required })), [upload]);
         } else {
           assert.ok(!events.some(e => e.type === 'done'));
           assert.equal(events.at(-1)?.type, 'error');
-          assert.match(events.at(-1).error, /提问卡生成失败.*question/);
+          assert.match(events.at(-1).error, trigger === 'blocked' ? /运行审批被拦截/ : trigger ? /运行审批失败.*nodeIds/ : /提问卡生成失败.*question/);
           assert.equal(meta.error, events.at(-1).error);
           assert.equal(turn.error, meta.error);
           assert.equal(job?.error, meta.error);
           assert.equal(logs[0].label, meta.error);
-          assert.ok(events.some(e => e.log?.name === 'ask_user' && e.log.state === 'failed' && e.log.label === meta.error));
+          assert.ok(events.some(e => e.log?.name === name && e.log.state === 'failed' && e.log.label === meta.error));
         }
       }
       try {
@@ -11601,6 +11826,10 @@ try {
         await run([upload], true);
         await run([{ type: 'upload', title: upload.question, isRequired: true, placeHolder: '补充参考图' }], true, false);
         console.log('[U7.3.1] 空卡纠偏、重复无效失败、顶层上传卡通过真实路由与内存库验证');
+        await run([{ nodeIds: [] }, { nodeIds: ['gen1'] }], true, true, 'ready');
+        await run([{}, { nodeIds: ['  '] }], false, true, 'invalid');
+        await run([{ nodeIds: ['off'] }], false, true, 'blocked');
+        console.log('[U7.4a] 空运行目标纠偏、连续无效失败、全量过滤拦截、决策 Trace 与历史状态通过');
       } finally {
         globalThis.Response = original;
         process.argv = argv;
@@ -12610,7 +12839,7 @@ try {
             content: '已为您创建新版替换节点并提交运行审批，请在确认卡批准。',
             tool_calls: [
               { id: 'create-1', type: 'function', function: { name: 'create_canvas_nodes', arguments: '{}' } },
-              { id: 'run-1', type: 'function', function: { name: 'trigger_skill_execution', arguments: '{}' } },
+              { id: 'run-1', type: 'function', function: { name: 'trigger_skill_execution', arguments: '{"nodeIds":["gen1"]}' } },
             ],
           },
         }],

@@ -1,5 +1,5 @@
 import type { CanvasAction, CanvasNodeSnapshot } from '../types';
-import { runScopeDigest } from './runApproval';
+import { deliveryConfigDigest } from './runApproval';
 import { actionReasonText } from './proposal';
 
 // 本会话落板后还在的节点。语义名按 title、floatTitle、name，文件名不算。
@@ -192,7 +192,7 @@ export function videoPreviewInput(node: CanvasNodeSnapshot | undefined, receipt:
   return {
     url, receipt,
     output: JSON.stringify([node.lastCompletedTaskId, node.lastCompletedTaskAt, urls]),
-    config: JSON.stringify(runScopeDigest([node], [node.id])),
+    config: JSON.stringify(deliveryConfigDigest(node)),
   };
 }
 
