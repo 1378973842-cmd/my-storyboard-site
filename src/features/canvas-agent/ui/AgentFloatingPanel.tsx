@@ -108,7 +108,7 @@ import { EffectLabels, SparkleGlyph, ThinkingFold } from './TurnLabels';
 import { MessageBubble, TurnTimeline } from './TurnTimeline';
 import { ProposalPreviewCard } from './ProposalPreviewCard';
 import { AssistantMarkdown, mediaNodeResolver } from './assistantMarkdown';
-import { proposalDefaultOpen, proposalDisplayTier, proposalTimeLabel, sortProposalsForDisplay } from './proposalOrder';
+import { proposalDefaultOpen, proposalDisplayTier, proposalTimelineStep, proposalTimeLabel, retryRunActions, sortProposalsForDisplay } from './proposalOrder';
 import type {
   ActionProposal,
   AgentChatMessage,
@@ -204,6 +204,7 @@ function appliedStageOutcome(playbookId: string, current: ActionProposal) {
 }
 type AgentMode = 'confirm' | 'auto';
 type ChatTurn = AgentChatMessage & {
+  askBinding?: {jobId:string; turnId:string};
   historySeq: number;
   versions?: DeliveredVersion[];
   awaitingReceipt?: boolean;
@@ -992,6 +993,7 @@ export function AgentFloatingPanel({
   const pendingFeedbackIdRef = useRef('');
   /** 服务端作业 id：这一轮 Agent 任务的账本，不随页面刷新消失。 */
   const jobIdRef = useRef('');
+  const stopTargetRef = useRef<{conversationId:string; jobId:string; turnId:string} | null>(null);
   const proposalJobRef = useRef<Map<string, string>>(new Map());
   const continueCountRef = useRef<Map<string, number>>(new Map());
   /** 刷新后提案上带着 jobId；同一次会话里还有内存映射兜底。 */
@@ -1669,7 +1671,7 @@ export function AgentFloatingPanel({
         };
         if (proposal?.status === 'pending') {
           expiredProposalIds.add(proposal.id);
-          void persistProposalOutcome(proposal.id, diskProposalOutcome({ status: 'discarded' }))
+          void persistProposalOutcome(proposal.id, diskProposalOutcome({ status: 'expired' }))
             .catch(() => { /* 重开会话时会再次核对 */ });
         }
       });
@@ -1704,6 +1706,7 @@ export function AgentFloatingPanel({
           thinking: typeof message.metadata?.thinking === 'string' ? message.metadata.thinking : undefined,
           toolLogs: Array.isArray(message.metadata?.toolLogs) ? message.metadata.toolLogs : undefined,
           traceBlocks: Array.isArray(message.metadata?.traceBlocks) ? message.metadata.traceBlocks : undefined,
+          askBinding: message.metadata?.askBinding,
           asks: Array.isArray(message.metadata?.asks) ? message.metadata.asks : undefined,
           ...(storedSkillLabel ? { skillLabel: storedSkillLabel } : {}),
         }];
@@ -1926,14 +1929,18 @@ export function AgentFloatingPanel({
       const epoch = sessionEpochRef.current;
       const active = () => ownsCanvas(owner) && epoch === sessionEpochRef.current;
       const retryingFailed = proposal.status === 'exec_failed';
-      if (retryingFailed) updateProposal(proposal.id, { status: 'applying', error: '' });
+      if (retryingFailed && !onSubmitted) return;
       const approval = approvedNodeIds && approvedNodeIds.length ? approvedNodeIds : null;
       const released = new Set(approval || []);
       // 审批卡的节点已经落板。只放行本次选中的执行动作，不重放结构或改参动作。
-      const candidates = onSubmitted ? proposal.actions.flatMap(action => action.type === 'execute_node_skill'
+      const candidates = retryingFailed ? retryRunActions(proposal, getCanvasSnapshot().nodes, lastIdMapRef.current)
+        : onSubmitted ? proposal.actions.flatMap(action => action.type === 'execute_node_skill'
         ? [{ ...action, nodeId: lastIdMapRef.current[action.nodeId] || action.nodeId }] : []) : proposal.actions;
       const actions = actionsReleasedForApproval(candidates, released);
-      if (!actions.length) return;
+      if (!actions.length) {
+        if (retryingFailed) setNotice('目标已变化，未再次提交。');
+        return;
+      }
       const runNodeIds = runNodeIdsOf(actions);
       if (runNodeIds.length && !onSubmitted) {
         manualWatchRef.current.clear();
@@ -1942,7 +1949,7 @@ export function AgentFloatingPanel({
         wokenBatchSignaturesRef.current.delete([...runNodeIds].sort().join(','));
       }
       // 作业账本：批准即从「等用户」进「执行中」。失败不影响画布操作。
-      const proposalJobId = jobIdOfProposal(proposal);
+      const proposalJobId = retryingFailed ? '' : jobIdOfProposal(proposal);
       // 答卡会结束旧 job。由提交后的批准请求给新 job 登记监听，避免 execute 和 finish 竞争。
       if (proposalJobId && !onSubmitted) {
         void ackAgentJob(proposalJobId, 'execute', {
@@ -1980,7 +1987,7 @@ export function AgentFloatingPanel({
             },
             onSubmitted,
             guard,
-            proposalJobId || proposal.id,
+            retryingFailed ? uid('retry') : proposalJobId || proposal.id,
           );
           if (active() && (result.effected.length || result.changelog)) {
             updateProposal(proposal.id, { effectedNodes: result.effected, changelog: result.changelog });
@@ -2095,11 +2102,10 @@ export function AgentFloatingPanel({
   const discardProposal = useCallback(
     (proposal: ActionProposal) => {
       updateProposal(proposal.id, { status: 'discarded' });
+      void persistProposalOutcome(proposal.id, diskProposalOutcome({status: 'discarded'}))
+        .catch(() => setError('丢弃提案未同步，请刷新核对状态。'));
       const jobId = jobIdOfProposal(proposal);
       if (jobId) {
-        void ackAgentJob(jobId, 'finish', {
-          result: { proposalId: proposal.id, status: 'discarded' },
-        }).catch(() => { /* 账本失败不阻断 */ });
         void postAgentJobObservation(jobId, {
           proposalId: proposal.id,
           outcome: 'discarded',
@@ -2107,7 +2113,7 @@ export function AgentFloatingPanel({
         setActiveJob((current) => (current && current.id === jobId ? null : current));
       }
     },
-    [updateProposal],
+    [jobIdOfProposal, updateProposal],
   );
 
   const settleManualRunApproval = useCallback((messageId: string, card: AskCard, proposal?: ActionProposal) => {
@@ -2150,7 +2156,7 @@ export function AgentFloatingPanel({
     if (proposal?.status === 'pending') {
       updateProposal(proposal.id, { status: 'expired' });
       void persistProposalOutcome(proposal.id, {
-        ...diskProposalOutcome(proposal), status: 'discarded',
+        ...diskProposalOutcome(proposal), status: 'expired',
       }).catch(() => { /* 重开时也会按最新批次和节点重新判定 */ });
     }
     setActiveJob((current) => (current && current.status === 'waiting_approval' ? null : current));
@@ -2209,7 +2215,7 @@ export function AgentFloatingPanel({
 
   const dock = useMemo(() => pendingAskDock(messages, askAnswers), [messages, askAnswers]);
   const { questionId, questions, plan, showComposer } = dock;
-  const localId = Object.keys(localRunCards).find((id) => proposals.some((p) => p.id === id && p.status === 'pending'));
+  const localId = Object.keys(localRunCards).find((id) => proposals.some((p) => p.id === id && (p.status === 'pending' || p.status === 'exec_failed')));
   const approvalId = localId || dock.approvalId;
   const approvals = useMemo(() => localId ? [localRunCards[localId]] : dock.approvals, [localId, localRunCards, dock.approvals]);
   const nodeCount = localId ? localRunCards[localId].node_keys?.length : dock.nodeCount;
@@ -2267,21 +2273,37 @@ export function AgentFloatingPanel({
    * 本地重做提案自己的审批卡。批准后显式传入本次放行的节点集：
    * 拒绝就放弃提案。
    */
+  const requestProposalApply = useCallback((proposal: ActionProposal) => {
+    if (proposal.status !== 'exec_failed') return applyProposal(proposal);
+    if (approvalBlocked() || hasRunApproval || plan) {
+      setNotice('请先完成当前审批或执行，再重试。');
+      return;
+    }
+    const snapshot = getCanvasSnapshot();
+    const card = approveRunCard(runNodeIdsOf(retryRunActions(proposal, snapshot.nodes, lastIdMapRef.current)));
+    if (!card || snapshot.canvasId !== loadedCanvasIdRef.current) {
+      setNotice('没有可重试的节点，请核对画布。');
+      return;
+    }
+    rememberRunScope(proposal.id, card, snapshot);
+    setLocalRunCards({ [proposal.id]: card });
+  }, [applyProposal, approvalBlocked, hasRunApproval, plan, rememberRunScope]);
+
   const answerLocalRun = useCallback((proposalId: string, answer: AskAnswer, selectedIds: string[]) => {
     const card = localRunCards[proposalId];
     if (!card || approvalBlocked()) return;
     setLocalRunCards({});
     const proposal = proposalsRef.current.find((item) => item.id === proposalId);
-    if (proposal?.status !== 'pending') return;
+    if (proposal?.status !== 'pending' && proposal?.status !== 'exec_failed') return;
     if (answer.selected[0] !== '批准' || answer.skipped) {
-      discardProposal(proposal);
+      if (proposal.status === 'pending') discardProposal(proposal);
       return;
     }
     const scope = runScopeRef.current.get(`${proposalId}:${card.id}`);
     const snapshot = getCanvasSnapshot();
     const released = approvedSubset(scope, snapshot, card.node_keys || [], selectedIds);
     if (!scope || !released.length) {
-      updateProposal(proposalId, { status: 'expired' });
+      if (proposal.status === 'pending') updateProposal(proposalId, { status: 'expired' });
       setNotice('审批范围已变化，请重新发起运行。');
       return;
     }
@@ -2384,6 +2406,11 @@ export function AgentFloatingPanel({
         if (Array.isArray(event.effectedNodes)) effectedRef.current = event.effectedNodes;
         if (typeof event.hasActiveWorkflow === 'boolean') hasActiveWorkflowRef.current = event.hasActiveWorkflow;
         if (event.jobId) jobIdRef.current = event.jobId;
+        if (event.conversationId && event.jobId && event.turnId) {
+          const askBinding = {jobId:event.jobId, turnId:event.turnId};
+          stopTargetRef.current = {conversationId:event.conversationId, ...askBinding};
+          setMessages(items => items.map(item => item.id === assistantId ? { ...item, askBinding } : item));
+        }
       } else if (event.type === 'anchors') {
         setAnchorHistory(Array.isArray(event.history) ? event.history : []);
       } else if (event.type === 'promptIndex') {
@@ -2474,6 +2501,9 @@ export function AgentFloatingPanel({
         }
       } else if (event.type === 'error') {
         setError(event.error);
+        const bridge = useCanvasBridgeStore.getState();
+        if (bridge.agentActivity?.conversationId === conversationIdRef.current
+          && bridge.agentActivity?.canvasId === loadedCanvasIdRef.current) bridge.setAgentActivity(null);
         // 模型侧失败（比如余额不足）时别再挂「这一轮还在进行中」。
         setActiveJob(null);
         jobIdRef.current = '';
@@ -2506,6 +2536,8 @@ export function AgentFloatingPanel({
 
   // done/error 立即结束忙碌态。没有终帧的 EOF、断流也由本次请求的 finally 兜底。
   const beginAgentStream = useCallback((assistantId: string, planReply = false) => {
+    stopTargetRef.current = null;
+    let accepted = false;
     const streamId = ++activeStreamIdRef.current;
     const epoch = sessionEpochRef.current;
     const controller = new AbortController();
@@ -2515,16 +2547,18 @@ export function AgentFloatingPanel({
     startedAt.current = Date.now();
     const current = () => activeStreamIdRef.current === streamId && sessionEpochRef.current === epoch;
     const onEvent = (event: CanvasAgentStreamEvent) => {
+      if (event.type === 'meta') accepted = true;
       if (current()) handleAgentEvent(assistantId, event, streamId, planReply);
     };
     const release = () => {
       if (!current() || abortRef.current !== controller) return;
+      stopTargetRef.current = null;
       abortRef.current = null;
       streamingRef.current = false;
       setStreaming(false);
       void refreshConversations(getCanvasSnapshot().canvasId).catch(() => { /* 保留当前对话 */ });
     };
-    return { controller, current, onEvent, release };
+    return { controller, current, onEvent, release, accepted: () => accepted };
   }, [handleAgentEvent, refreshConversations]);
 
   const sendText = useCallback(
@@ -2717,7 +2751,22 @@ export function AgentFloatingPanel({
       && !currentAnswers[`${latestAssistant.id}:${card.id}`]
     )));
     if (waitingForAnswer) return;
-    const nodes = getCanvasSnapshot().nodes;
+    const snapshot = getCanvasSnapshot();
+    if (!snapshot.canvasId || snapshot.canvasId !== loadedCanvasIdRef.current) return;
+    const nodes = snapshot.nodes;
+    const live = new Set(nodes.map(n => n.id));
+    const watching = autoWatchRef.current;
+    if (watching.size) {
+      for (const id of watching) {
+        if (live.has(id)) continue;
+        watching.delete(id);
+        manualWatchRef.current.delete(id);
+      }
+      if (!watching.size) {
+        anchorWatchRef.current = false;
+        return;
+      }
+    }
     const isWorkflowWakeup = Boolean(sessionPlaybookRef.current || playbookIdRef.current || hasActiveWorkflowRef.current);
     const watched = [...autoWatchRef.current];
     // 审批卡上的 id 可能对不上（临时 id/换版本）：仅在活跃制作流程中退化为按标题盯锚点节点。
@@ -2761,7 +2810,7 @@ export function AgentFloatingPanel({
       const resolve = (id: string) => lastIdMapRef.current[id] || id;
       if (done.length && card && !askedRef.current.has(`${approvalId}:${card.id}`) && proposal?.status === 'pending') {
         const targets = approvalTargetIds(card, card.node_keys?.length ? undefined : proposal, resolve);
-        const remaining = targets.filter(id => !done.includes(id));
+        const remaining = targets.filter(id => live.has(id) && !done.includes(id));
         if (targets.length && !remaining.length) {
           settleManualRunApproval(approvalId, card, proposal);
           if (localId) setLocalRunCards({});
@@ -2891,7 +2940,7 @@ export function AgentFloatingPanel({
         const ids = approvalTargetIds(card, proposal, (id) => lastIdMapRef.current[id] || id);
         if (!shouldAutoExpireRunApproval(nodes, ids, proposal?.status, 'live')) continue;
         if (localId) {
-          updateProposal(localId, { status: 'expired' });
+          if (proposal?.status === 'pending') updateProposal(localId, { status: 'expired' });
           setLocalRunCards({});
         } else {
           expireRunApproval(messageId, card, proposal);
@@ -2938,21 +2987,8 @@ export function AgentFloatingPanel({
       const live = runNodes.length > 0;
       const settlement = settleRunCardAnswer(answer, live);
       effectiveAnswer = settlement.answer;
-      if (settlement.discard) {
-        const proposal = proposalsRef.current.find((item) => (
-          item.messageId === messageId
-          && item.status === 'pending'
-          && item.actions.some((action) => (
-            action.type === 'execute_node_skill' && cardNodeKeys.includes(action.nodeId)
-          ))
-        ));
-        if (proposal) {
-          discardProposal(proposal);
-          void persistProposalOutcome(proposal.id, {
-            ...diskProposalOutcome(proposal),
-            status: 'discarded',
-          }).catch(() => { /* 写不上也不能阻塞答复 */ });
-        }
+      if ((settlement.discard || answer.skipped) && cardProposal?.status === 'pending') {
+        updateProposal(cardProposal.id, { status: settlement.expired ? 'expired' : 'discarded' });
       }
       if (settlement.expired) {
         setAskAnswers((current) => ({ ...current, [key]: effectiveAnswer }));
@@ -2974,12 +3010,9 @@ export function AgentFloatingPanel({
       }
     }
     // 答卡会发一次新请求；上一轮的作业到这里就算结束，别留成永远「等用户」。
-    const previousJob = answer.mode === 'approve_run_node' && cardProposal
-      ? jobIdOfProposal(cardProposal) : jobIdRef.current;
-    if (previousJob) {
-      jobIdRef.current = '';
-      void ackAgentJob(previousJob, 'finish', { result: { answered: true } }).catch(() => {});
-    }
+    const askJob = messagesRef.current.find(m => m.id === messageId)?.askBinding?.jobId;
+    const previousJob = (cardProposal && jobIdOfProposal(cardProposal)) || askJob;
+    if (jobIdRef.current === previousJob) jobIdRef.current = '';
     setActiveJob(null);
     setJobNoticeHidden(false);
     const historyItem: ChatTurn = {
@@ -3001,7 +3034,7 @@ export function AgentFloatingPanel({
     };
     setMessages((items) => [...items, assistantMessage]);
     setError('');
-    const { controller, current, onEvent, release } = beginAgentStream(assistantMessage.id);
+    const { controller, current, onEvent, release, accepted } = beginAgentStream(assistantMessage.id);
     let nodesDispatched = false;
     void (async () => {
       let watchingNodeIds: string[] | undefined;
@@ -3063,6 +3096,7 @@ export function AgentFloatingPanel({
         message: '',
         model: agentModel,
         askAnswer: effectiveAnswer,
+        askBinding: messagesRef.current.find(m => m.id === messageId)?.askBinding,
         watchingNodeIds,
         messages: buildChronologicalHistory(messages, prior),
         snapshot: latestSnapshot,
@@ -3079,7 +3113,8 @@ export function AgentFloatingPanel({
       if (current()) {
         if (!controller.signal.aborted) {
           setError(streamError instanceof Error ? streamError.message : String(streamError));
-          if (!nodesDispatched) {
+          if (!nodesDispatched && !accepted()) {
+            if (cardProposal?.status === 'pending') updateProposal(cardProposal.id, { status: 'pending' });
             askedRef.current.delete(key);
             setAskAnswers((current) => {
               const next = { ...current };
@@ -3101,7 +3136,7 @@ export function AgentFloatingPanel({
     approvalId,
     approvalMode,
     conversationId,
-    discardProposal,
+    updateProposal,
     finishTurn,
     beginAgentStream,
     jobIdOfProposal,
@@ -3121,11 +3156,8 @@ export function AgentFloatingPanel({
       answers.forEach((answer) => { next[`${messageId}:${answer.cardId}`] = answer; });
       return next;
     });
-    const previousJob = jobIdRef.current;
-    if (previousJob) {
-      jobIdRef.current = '';
-      void ackAgentJob(previousJob, 'finish', { result: { answered: true } }).catch(() => {});
-    }
+    const askJob = messagesRef.current.find(m => m.id === messageId)?.askBinding?.jobId;
+    if (jobIdRef.current === askJob) jobIdRef.current = '';
     setActiveJob(null);
     setJobNoticeHidden(false);
     const historyItem: ChatTurn = {
@@ -3149,11 +3181,12 @@ export function AgentFloatingPanel({
     setError('');
     const snapshot = getCanvasSnapshot();
     const history = buildChronologicalHistory(messages, prior);
-    const { controller, current, onEvent, release } = beginAgentStream(assistantMessage.id, answers[0].mode === 'plan');
+    const { controller, current, onEvent, release, accepted } = beginAgentStream(assistantMessage.id, answers[0].mode === 'plan');
     void streamCanvasAgent({
       message: askUploadReferences(answers),
       model: agentModel,
       askAnswers: answers,
+      askBinding: messagesRef.current.find(m => m.id === messageId)?.askBinding,
       messages: history,
       snapshot,
       conversationId: conversationId || undefined,
@@ -3168,6 +3201,7 @@ export function AgentFloatingPanel({
       if (current()) {
         if (!controller.signal.aborted) {
           setError(streamError instanceof Error ? streamError.message : String(streamError));
+          if (accepted()) { finishTurn(assistantMessage.id); return; }
           keys.forEach((key) => askedRef.current.delete(key));
           setAskAnswers((current) => {
             const next = { ...current };
@@ -3746,7 +3780,8 @@ export function AgentFloatingPanel({
   }, []);
 
   const stopStreaming = useCallback(() => {
-    const wasStreaming = Boolean(abortRef.current);
+    const target = abortRef.current && stopTargetRef.current;
+    stopTargetRef.current = null;
     manualStopRef.current = true;
     activeStreamIdRef.current += 1;
     pendingFeedbackIdRef.current = '';
@@ -3756,8 +3791,8 @@ export function AgentFloatingPanel({
     streamingRef.current = false;
     setStreaming(false);
     // 取消要留痕：下一轮读得到，才不会按被取消的旧计划默默续跑。
-    if (wasStreaming && conversationIdRef.current) {
-      void cancelAgentTurn(conversationIdRef.current).catch(() => { /* 留痕失败不阻断本地停止 */ });
+    if (target && target.conversationId === conversationIdRef.current) {
+      void cancelAgentTurn(target.conversationId, { jobId: target.jobId, turnId: target.turnId }).catch(() => { /* 留痕失败不阻断本地停止 */ });
     }
   }, []);
 
@@ -4710,10 +4745,7 @@ export function AgentFloatingPanel({
                       ...(cards.length
                         ? [{ label: answered ? '提问完成' : '提问中', state: answered ? 'done' as const : 'active' as const }]
                         : []),
-                      ...own.map((item) => ({
-                        label: `提案 ${item.actions.length} 项`,
-                        state: (item.status === 'applied' ? 'done' : item.status === 'failed' ? 'failed' : 'active') as 'done' | 'failed' | 'active',
-                      })),
+                      ...own.map((item) => proposalTimelineStep(item.status, item.actions.length)),
                     ];
                     return <TurnTimeline steps={steps} />;
                   })() : null}
@@ -4914,14 +4946,7 @@ export function AgentFloatingPanel({
                   if (proposal.status === 'exec_failed') {
                     const latestAt = Math.max(0, ...proposals.map((item) => Number(item.createdAt) || 0));
                     const newerExists = latestAt > (Number(proposal.createdAt) || 0);
-                    const targetIds = proposal.actions
-                      .filter((action) => action.type === 'execute_node_skill')
-                      .map((action) => String(action.nodeId || ''))
-                      .filter(Boolean);
-                    const targetsGone = targetIds.length > 0 && targetIds.every((nodeId) => {
-                      const node = renderNodes.find((item) => item.id === nodeId);
-                      return !node || String(node.runStatus || '') === 'done' || mediaRunState(node) === 'generated';
-                    });
+                    const targetsGone = !retryRunActions(proposal, renderNodes, lastIdMapRef.current).length;
                     if (newerExists || targetsGone) return false;
                   }
                   const runIds = proposal.actions
@@ -4969,7 +4994,7 @@ export function AgentFloatingPanel({
                       rollbackConfirm={rollbackConfirmId === proposal.id}
                       onRollback={() => void requestRollback(proposal)}
                       onToggle={() => setProposalOpen((current) => ({ ...current, [proposal.id]: !open }))}
-                      onApply={applyProposal}
+                      onApply={requestProposalApply}
                       onDiscard={discardProposal}
                       onLocateNode={locateNodeOnCanvas}
                     />

@@ -4,7 +4,7 @@ import { rmSync } from "node:fs";
 import { v4 as uuidv4 } from "uuid";
 import { mergeEffectedNodes, parseEffectedNodes, type EffectedNode } from "../core/effectLedger";
 import { citationsInUserMessage } from "../core/referencePrompt";
-import { normalizePlanSpec, resolveTaskTitle, type AskCard, type PlanSpec } from "../core/askCard";
+import { normalizePlanSpec, resolveTaskTitle, type AskCard, type AskAnswer, type PlanSpec } from "../core/askCard";
 import type { CanvasAction } from "../types";
 import { getAgentJob, transitionAgentJob } from "./agentJobStore";
 
@@ -475,6 +475,68 @@ export function hasConversationAskHistory(
   return Boolean(row?.ok);
 }
 
+/** 在追加用户消息的同一事务内，只结算实际发卡的 Job。问题与运行审批各有自己的最新批次。 */
+export function settleAskReply(
+  db: InstanceType<typeof Database>, userId: string, conversationId: string, canvasId: string,
+  replies: AskAnswer[], target?: { jobId: string; turnId: string },
+) {
+  const stale = () => Object.assign(new Error('卡片已过期、已回答或不属于当前轮次，请刷新会话。'), { status: 409 });
+  const approval = replies[0].mode === 'approve_run_node';
+  const row = db.prepare(`SELECT rowid AS seq, id, metadata_json FROM canvas_agent_messages
+    WHERE user_id=? AND conversation_id=? AND role='assistant'
+      AND EXISTS (SELECT 1 FROM json_each(metadata_json, '$.asks')
+        WHERE (json_extract(value,'$.mode')='approve_run_node')=?)
+    ORDER BY rowid DESC LIMIT 1`).get(userId, conversationId, Number(approval)) as
+    { seq:number; id:string; metadata_json:string } | undefined;
+  if (!row) throw stale();
+  const meta = JSON.parse(row.metadata_json) as {
+    asks: AskCard[]; askBinding?: {jobId:string; turnId:string}; proposal?: {id:string; jobId?:string; status:string};
+  };
+  const binding = meta.askBinding;
+  if (binding?.jobId !== target?.jobId || binding?.turnId !== target?.turnId) throw stale();
+  if (approval && ['discarded', 'expired'].includes(meta.proposal?.status || '')) throw stale();
+  const later = db.prepare(`SELECT metadata_json FROM canvas_agent_messages
+    WHERE user_id=? AND conversation_id=? AND role='user' AND rowid>?`).all(userId, conversationId, row.seq) as
+    Array<{metadata_json:string}>;
+  const answered = new Set<string>();
+  for (const item of later) {
+    const data = JSON.parse(item.metadata_json);
+    for (const a of data.askAnswers || (data.askAnswer ? [data.askAnswer] : [])) answered.add(a.cardId);
+  }
+  for (const answer of replies) {
+    if ((answer.mode === 'approve_run_node') !== approval || answered.has(answer.cardId)
+      || !meta.asks.some(card => card.id === answer.cardId && card.mode === answer.mode)) throw stale();
+    answered.add(answer.cardId);
+  }
+  if (!approval && meta.asks.some(c => c.mode !== 'approve_run_node' && !answered.has(c.id))) throw stale();
+  // 旧消息仅使用明确的提案关联，不猜测等待中的作业。
+  const jobId = binding?.jobId || meta.proposal?.jobId;
+  if (jobId) {
+    const job = getAgentJob(db, userId, jobId);
+    if (!job || job.canvas_id !== canvasId || job.conversation_id !== conversationId) throw stale();
+    if (binding) {
+      const turn = db.prepare(`SELECT id, status FROM canvas_agent_turns
+        WHERE job_id=? AND user_id=? AND conversation_id=? AND canvas_id=? ORDER BY rowid DESC LIMIT 1`)
+        .get(jobId, userId, conversationId, canvasId) as {id:string; status:string} | undefined;
+      if (turn?.id !== binding.turnId || turn.status !== 'ok' || !job.result.asks) throw stale();
+    } else if (job.result.proposalId !== meta.proposal?.id) throw stale();
+    if (job.status === 'waiting_approval') {
+      if (meta.asks.every(c => answered.has(c.id))) {
+        transitionAgentJob(db, userId, jobId, 'finish', { result: { answered: true, answeredMessageId: row.id } });
+      }
+    } else if (!(meta.proposal && job.result.proposalId === meta.proposal.id
+        && (job.status === 'done' || job.status === 'executing') && !job.result.answered)) throw stale();
+  }
+  // 答复、发卡作业及其提案共用外层事务，旧请求不能提前关闭新卡。
+  const reply = replies[0];
+  if (approval && meta.proposal?.status === 'pending' && (reply.skipped || reply.selected[0] !== '批准')) {
+    const status = reply.selected[0] === '已过期' ? 'expired' : 'discarded';
+    db.prepare("UPDATE canvas_agent_messages SET metadata_json=json_set(metadata_json,'$.proposal.status',?) WHERE id=? AND user_id=?")
+      .run(status, row.id, userId);
+  }
+  return row.id;
+}
+
 export function pendingAskQuestions(
   db: InstanceType<typeof Database>,
   userId: string,
@@ -753,7 +815,8 @@ export function readProposalRollbackContext(
 export function listCanvasAgentMessages(
   db: InstanceType<typeof Database>,
   userId: string,
-  conversationId: string
+  conversationId: string,
+  beforeMessageId = "",
 ): CanvasAgentStoredMessage[] {
   if (!getOwnedCanvasAgentConversation(db, userId, conversationId)) return [];
   const rows = db.prepare(
@@ -761,10 +824,14 @@ export function listCanvasAgentMessages(
      FROM (
        SELECT id, role, content, metadata_json, created_at, rowid AS seq
        FROM canvas_agent_messages
-       WHERE conversation_id = ? AND user_id = ?
+       WHERE conversation_id = @conversationId AND user_id = @userId
+         AND (@beforeMessageId = '' OR rowid < (
+           SELECT rowid FROM canvas_agent_messages WHERE id = @beforeMessageId
+             AND conversation_id = @conversationId AND user_id = @userId
+         ))
        ORDER BY created_at DESC, rowid DESC LIMIT 500
      ) ORDER BY created_at ASC, seq ASC`
-  ).all(conversationId, userId) as Array<{
+  ).all({ conversationId, userId, beforeMessageId }) as Array<{
     id: string;
     role: "user" | "assistant";
     content: string;
@@ -831,6 +898,7 @@ export function updateCanvasAgentProposalOutcome(
   outcome: CanvasAgentProposalOutcome,
 ): number {
   // 手动完成部分目标时只允许缩小原审批范围，迟到的结果不能重新打开已结算卡。
+  if (!['pending', 'applying', 'applied', 'partial', 'failed', 'exec_failed', 'expired', 'discarded'].includes(outcome.status)) return 0;
   if (outcome.manualNodeIds) {
     const done = new Set(outcome.manualNodeIds);
     return db.transaction(() => {
@@ -864,6 +932,7 @@ export function updateCanvasAgentProposalOutcome(
      )
      WHERE user_id = ?
        AND json_extract(metadata_json, '$.proposal.id') = ?
+       AND coalesce(json_extract(metadata_json, '$.proposal.status'), 'pending') NOT IN ('expired','discarded')
        AND (? = 0 OR json_extract(metadata_json, '$.proposal.status') = 'pending')
      RETURNING conversation_id AS conversationId, json_extract(metadata_json, '$.proposal.jobId') AS jobId,
        json_extract(metadata_json, '$.proposal.id') AS proposalId`

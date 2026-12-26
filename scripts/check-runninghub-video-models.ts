@@ -144,7 +144,7 @@ try {
   const from = engine.indexOf('async function runVideoNode(');
   const source = engine.slice(from, engine.indexOf('    const pendingIds =', from));
   assert(from > 0 && source.includes('const videoBody'));
-  async function fromDock(model: string, duration: number, refs: any[], prompt = 'test', mutate?: (node: object) => void) {
+  function videoRunner(model: string, duration: number, refs: any[], prompt = 'test', mutate?: (node: object) => void) {
     const node = { id: 'v', type: 'video', model, duration, prompt };
     const ctx = { nodes: [node], canvas: { id: 'test' }, isNodeDisabled: () => false, agentPendingCount: () => 0,
       loopContext: null, generatorSources: () => refs.map((r, i) => ({ id: r.id || 'ref' + i, refs: [r] })),
@@ -152,16 +152,29 @@ try {
       isAudioUrl: (u: string) => u.endsWith('.wav'), orderedSources: (_: unknown, s: unknown) => s,
       composeGeneratorPrompt: () => 'test', resolveVideoProviderId: () => "runninghub", modelProfile: videoCapability, videoIssue, clipDurationIssue,
       captureCanvasOwner: () => ({ canvasId:'test', epoch:1 }), ownsCanvas: () => true,
-      checkingVideoInputs: new WeakSet(), referenceSeconds: async () => { mutate?.(node); return 3; }, runSnapshot: () => ({}),
+      referenceSeconds: async () => { mutate?.(node); return 3; }, runSnapshot: () => ({}),
       rejectCanvasAgentPrecondition: (_: unknown, reason: string) => { throw Error(reason); },
     };
-    const helpers = engine.slice(engine.indexOf('const mediaPromptSources ='), engine.indexOf('function isGenConsoleNode('))
+    const helpers = engine.slice(engine.indexOf('const checkingVideoInputs ='), from)
+      + engine.slice(engine.indexOf('const mediaPromptSources ='), engine.indexOf('function isGenConsoleNode('))
       + engine.slice(engine.indexOf('const legacyVideoBindings'), engine.indexOf('function sparkVideoMentionItems('))
       + engine.slice(engine.indexOf('function mediaKindForRef('), engine.indexOf('function mediaKindForNode('));
-    return new Function(...Object.keys(ctx), helpers + source + 'return videoBody; } return runVideoNode("v",{agent:true})')(...Object.values(ctx));
+    return new Function(...Object.keys(ctx), helpers + source + 'return videoBody; } return runVideoNode;')(...Object.values(ctx));
   }
+  const fromDock = (...args: Parameters<typeof videoRunner>) => videoRunner(...args)('v', { agent: true });
   const audio = { kind: 'audio', url: host + '/sample.wav' };
   const video = { kind: 'video', url: host + '/sample.mp4' };
+  let failProbe = false;
+  const run = videoRunner(seed.id, 30, [video], 'test', () => { if (failProbe) throw Error('probe failed'); });
+  const round = (index: number) => run('v', { agent: true, cascade: true, loopContext: { nodeId: 'loop', index } });
+  assert.deepEqual((await Promise.all([round(1), round(2), round(1)])).map(Boolean), [true, true, false]);
+  assert((await round(1)).model === seed.id);
+  failProbe = true;
+  await assert.rejects(round(2), /probe failed/);
+  failProbe = false;
+  assert((await round(2)).model === seed.id);
+  assert.deepEqual((await Promise.all([run('v', { agent: true }), run('v', { agent: true })])).map(Boolean), [true, false]);
+  console.log('PASS parallel video loop preflight, same-round duplicate and success/failure release');
   for (const patch of [{ count: 4 }, { duration: 8 }, { aspectRatio: '9:16' }, { resolution: '720p' }, { generateAudio: false }]) {
     await assert.rejects(fromDock(seed.id, 30, [video], 'test', n => Object.assign(n, patch)), /核验期间输入已变更/);
   }

@@ -177,6 +177,7 @@ export type ActionProposal = {
   effectedNodes?: Array<{ id: string; nodeType: string; label?: string }>;
   changelog?: string;
   messageId?: string;
+  idMap?: Record<string, string>;
   /** 产生这份提案的作业。刷新后靠它继续/回写，不用再猜。 */
   jobId?: string;
 };
@@ -248,6 +249,7 @@ export type AgentStoredMessage = {
     thinking?: string;
     contextUsage?: { usedTokens: number; contextLimit: number; cacheReadTokens: number; remainingPercent: number };
     asks?: AskCard[];
+    askBinding?: { jobId: string; turnId: string };
     askAnswer?: AskAnswer;
     askAnswers?: AskAnswer[];
     playbookId?: string;
@@ -277,7 +279,7 @@ export type TaskProgress = {
 };
 
 export type CanvasAgentStreamEvent =
-  | { type: 'meta'; model: string; conversationId?: string; jobId?: string; citedNodes?: string[]; effectedNodes?: Array<{ id: string; nodeType: string; label?: string }>; hasActiveWorkflow?: boolean; taskProgress?: TaskProgress }
+  | { type: 'meta'; model: string; conversationId?: string; jobId?: string; turnId?: string; citedNodes?: string[]; effectedNodes?: Array<{ id: string; nodeType: string; label?: string }>; hasActiveWorkflow?: boolean; taskProgress?: TaskProgress }
   | { type: 'anchors'; history: AnchorHistoryEntry[] }
   | { type: 'promptIndex'; index: PromptIndex }
   | { type: 'delta'; text: string; round?: number }

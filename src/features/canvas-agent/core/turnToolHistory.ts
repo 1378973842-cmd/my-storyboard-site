@@ -1,9 +1,8 @@
 export type TurnToolMessage = Record<string, unknown>;
 
 export type StoredTurnToolGroup = {
-  assistantText: string;
-  /** 空正文不会进入压缩后的历史，改用同轮用户消息定位。 */
-  afterUser?: string;
+  messageId: string;
+  fallbackText?: string;
   messages: TurnToolMessage[];
   hasLoadSkill: boolean;
   chars: number;
@@ -122,24 +121,24 @@ export function isTurnToolMessagesPaired(messages: readonly TurnToolMessage[]): 
 }
 
 export function storedTurnToolGroup(
-  assistantText: string, messages: readonly TurnToolMessage[], traceBlocks?: unknown, afterUser?: string,
+  messageId: string, messages: readonly TurnToolMessage[], traceBlocks?: unknown, emptyContent = false,
 ): StoredTurnToolGroup {
   const clean = sanitizeTurnToolMessages(messages);
-  const needsText = !assistantText.trim() && clean.length > 0;
-  if (needsText) {
+  let fallbackText = '';
+  if (emptyContent && clean.length > 0) {
     const visible = Array.isArray(traceBlocks) ? traceBlocks.flatMap(block =>
       block?.type === 'text' && typeof block.text === 'string' ? [stripImages(block.text).trim()] : []) : [];
-    assistantText = visible.filter(Boolean).join('\n').slice(0, 6000) || '本轮工具调用已结束。';
+    fallbackText = visible.filter(Boolean).join('\n').slice(0, 6000) || '本轮工具调用已结束。';
   }
   return {
-    assistantText: String(assistantText || '').trim(),
-    ...(needsText ? { afterUser: afterUser?.trim() || '' } : {}),
+    messageId,
+    ...(fallbackText ? { fallbackText } : {}),
     messages: clean,
     hasLoadSkill: clean.some((message) => {
       const calls = toolCallsOf(message);
       return calls.some((call) => isSkill(String((call.function as Record<string, unknown> | undefined)?.name || '')));
     }),
-    chars: JSON.stringify(clean).length + (needsText ? JSON.stringify(assistantText).length : 0),
+    chars: JSON.stringify(clean).length + (fallbackText ? JSON.stringify(fallbackText).length : 0),
   };
 }
 
@@ -169,51 +168,33 @@ export function replayTurnToolHistory(
   groups: readonly StoredTurnToolGroup[],
   maxChars = 60_000,
 ): TurnToolMessage[] {
-  const candidates = groups.filter((group) => group.messages.length > 0);
-  const selected = new Set<StoredTurnToolGroup>();
+  const byId = new Map(groups.filter(g => g.messageId && g.messages.length).map(g => [g.messageId, g]));
+  const selected = new Map<string, StoredTurnToolGroup>();
   let used = 0;
-  for (let index = candidates.length - 1; index >= 0 && selected.size < 3; index -= 1) {
-    let group = candidates[index];
+  // 先以压缩后仍在窗口内的持久化助手 ID 定位，再按新到旧分配预算。无 ID 不猜测。
+  for (let i = history.length - 1; i >= 0 && selected.size < 3; i--) {
+    const { id, role } = history[i];
+    if (role !== 'assistant' || typeof id !== 'string' || selected.has(id)) continue;
+    let group = byId.get(id);
+    if (!group) continue;
     if (used + group.chars > maxChars && group.hasLoadSkill) group = compactSkillGroup(group);
     if (used + group.chars > maxChars) continue;
-    selected.add(group);
+    selected.set(id, group);
     used += group.chars;
   }
-  if (!selected.size) return [...history];
-  const byText = new Map<string, StoredTurnToolGroup>();
-  const after = new Map<number, StoredTurnToolGroup>();
-  let before = history.length;
-  for (const group of selected) {
-    if (group.afterUser !== undefined) {
-      // 从新到旧匹配仍在窗口内的用户答复。不能把压缩边界外的旧工具追加到当前轮。
-      for (let i = before - 1; i >= 0; i--) {
-        const item = history[i];
-        if ((item.role !== 'user' && item.role !== 'system') || String(item.content || '').trim() !== group.afterUser) continue;
-        if (history[i + 1]?.role === 'assistant') continue;
-        after.set(i, group);
-        before = i;
-        break;
-      }
-      continue;
-    }
-    byText.set(group.assistantText, group);
-    byText.set(group.assistantText.slice(0, 120), group);
-  }
-  const usedGroups = new Set<StoredTurnToolGroup>();
   const output: TurnToolMessage[] = [];
-  for (const [index, message] of history.entries()) {
-    const role = String(message.role || '');
-    const text = String(message.content || '').trim();
-    const group = role === 'assistant'
-      ? (byText.get(text) || byText.get(text.slice(0, 120)))
-      : undefined;
-    if (group && !usedGroups.has(group)) {
+  for (const message of history) {
+    const group = message.role === 'assistant' && typeof message.id === 'string' ? selected.get(message.id) : undefined;
+    if (group) {
       output.push(...group.messages);
-      usedGroups.add(group);
+      selected.delete(group.messageId);
     }
-    output.push(message);
-    const missing = after.get(index);
-    if (missing) output.push(...missing.messages, { role: 'assistant', content: missing.assistantText });
+    // 纯工具卡的空正文只在回放成功时补齐，不能把内部锚点或空助手消息发给供应商。
+    if (message.role === 'assistant' && !String(message.content || '').trim()) {
+      if (group?.fallbackText) output.push({ role: 'assistant', content: group.fallbackText });
+    } else {
+      output.push(message);
+    }
   }
   return output;
 }

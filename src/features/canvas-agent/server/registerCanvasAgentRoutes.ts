@@ -29,7 +29,7 @@ import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertCanvasVideoS
 import { mediaRunState, parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
 import { serializeWorkspaceDifferences } from '../core/contextSerializer.js';
-import { workspaceBodyReader, completeTaskStep as completeStep, ensureTask as ensureLedger, nextActionForStep, readRefsArtifactStats, readTaskArtifact, readTaskState, reopenTaskStep as reopenStep, setTaskCursor, setTaskNextAction as saveNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
+import { workspaceBodyReader, completeTaskStep as completeStep, ensureTask as ensureLedger, nextActionForStep, readRefsArtifactStats, readTaskArtifact, readTaskState, reopenTaskStep as reopenStep, setTaskCursor, setTaskNextAction as saveNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, AgentWorkspaceWrites, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
 import { activeTaskSpec, compositeVersion, confirmedPlanSpec, readConversationProgress, readProgressSnapshot, sameMediaVersion, type SingleMedia } from './taskProgress.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
 import { videoCapability } from '../../../lib/videoModelCapabilities.js';
@@ -42,12 +42,12 @@ import { declaredNodeIds, missingDeclaredNodes, missingNodeIds, type CanvasNodeL
 import { turnStatePrefix } from '../core/turnState.js';
 
 import type { ActionProposal, CanvasAction, CanvasNodeSnapshot } from '../types.js';
-import { appendCanvasAgentMessage, discardPendingRunProposals, getOwnedCanvasAgentConversation, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, setAutoCanvasAgentConversationTitle, type CanvasAgentConversation } from './conversationStore.js';
+import { appendCanvasAgentMessage, settleAskReply, discardPendingRunProposals, getOwnedCanvasAgentConversation, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, setAutoCanvasAgentConversationTitle, type CanvasAgentConversation } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
-import { AssetSpecError, assertCreationSpec, assertAgentCanvasWrite, assertLedgerWriteAllowed, creationTitle, executeLiveTool, groupedCreationOps, hasChangedRunConfig, productionDisplaySpec, productionDisplaySteps, type LiveToolContext } from './liveToolExecutor.js';
+import { AssetSpecError, assertCreationSpec, AgentCanvasWrites, assertLedgerWriteAllowed, creationTitle, executeLiveTool, groupedCreationOps, hasChangedRunConfig, productionDisplaySpec, productionDisplaySteps, type LiveToolContext } from './liveToolExecutor.js';
 import { initCanvasAgentTraceSchema, recordAgentTrace, turnLatency, updateVisibleTimings, type AgentTraceInput } from './agentTraceStore.js';
-import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
-import { countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
+import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, pruneDeletedWatchTargets, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
+import { activeTurnControllers, countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
 import { deleteAgentMemory, initCanvasAgentMemorySchema, listScopedAgentMemory, upsertAgentMemory } from './agentMemoryStore.js';
 import { compactHistoryWithLlm, resolveCompactKeep } from '../core/history.js';
 import { resolveAgentTextModel } from '../core/agentModelOptions.js';
@@ -89,7 +89,7 @@ type ChatBody = {
   message?: string;
   model?: string;
   context?: string;
-  messages?: Array<{ role?: string; content?: string; askAnswer?: unknown; askAnswers?: unknown }>;
+  messages?: Array<{ id?: string; role?: string; content?: string; askAnswer?: unknown; askAnswers?: unknown }>;
   canvasId?: string;
   conversationId?: string;
   playbookId?: string;
@@ -98,6 +98,7 @@ type ChatBody = {
   visionImages?: unknown;
   runStates?: unknown;
   watchingNodeIds?: unknown;
+  askBinding?: { jobId: string; turnId: string };
   askAnswer?: unknown;
   askAnswers?: unknown;
   continueJobId?: string;
@@ -368,13 +369,6 @@ function scheduleBackgroundPreCompact(params: {
   void flight.finally(() => preCompactInFlight.delete(conversationId));
 }
 
-// 在实际写回前重读，防止工具计算期间用户已锁定。普通用户保存与任务回填不经过此入口。
-function patchAgentCanvas(id: string, ops: CanvasPatchOp[], ctx: Parameters<typeof patchCanvas>[2]) {
-  const latest = getCanvas(id, true, ctx);
-  assertAgentCanvasWrite(latest.nodes as Record<string, unknown>[], ops);
-  return patchCanvas(id, ops, ctx);
-}
-
 // Live 的写操作只在执行器内落盘。路由只接手明确停在用户决策上的调用。
 /** 只取当前会话末尾的待答计划，用户回执入库后同一卡即失效。 */
 function pendingPlanCard(
@@ -499,13 +493,14 @@ function formalDelivery(text: string, href: string): boolean {
 /** 看过画面与交付分开记。即使在等用户选择，也可复用同一产物的成功抽帧。 */
 export function singleMediaReceipt(
   before: SingleMedia, fresh: SingleMedia | undefined, href: string, text: string,
-  logs: ExecutionTrace['toolLogs'], waiting: boolean,
-) {
+  logs: ExecutionTrace['toolLogs'], waiting: boolean, confirmedFrames: ReadonlySet<string> = new Set(),
+): { mediaVersion?: { id: string; output: string; config: string; reviewed?: true }; deliveredMediaIds?: string[] } {
   if (!fresh?.ready || !before.ready || before.seq !== fresh.seq || before.node.id !== fresh.node.id
     || before.output !== fresh.output || before.config !== fresh.config || logs?.some(log => log.state === 'failed')) return {};
   const id = fresh.node.id;
-  const reviewed = fresh.reviewed || logs?.some(log => log.name === 'view_video' && log.state === 'done'
-    && log.media?.some(frame => frame.nodeId === id && (frame.kind === 'video_frame' || frame.kind === 'contact_sheet')));
+  const reviewed = fresh.reviewed || logs?.some(log => (log.name === 'view_video' || log.name === 'frame_grid')
+    && log.state === 'done' && log.media?.some(frame => frame.nodeId === id && confirmedFrames.has(frame.url)
+      && (frame.kind === 'video_frame' || frame.kind === 'contact_sheet')));
   return {
     mediaVersion: { id, output: fresh.output, config: fresh.config, ...(reviewed ? { reviewed: true } : {}) },
     ...(!waiting && formalDelivery(text, href) ? { deliveredMediaIds: [id] } : {}),
@@ -638,6 +633,8 @@ function withChatLifecycle(
         if (!res.writableEnded) res.end();
       }
     } finally {
+      if (state.turnId) activeTurnControllers.delete(state.turnId);
+      if (state.controller.signal.aborted && !res.destroyed && !res.writableEnded) res.end();
       res.off('close', disconnect);
       cleanup();
     }
@@ -700,6 +697,12 @@ export function registerCanvasAgentRoutes(
     const regenerate = body.regenerate === true;
     const requestedPlaybookId = typeof body.playbookId === 'string' ? body.playbookId.trim() : '';
     const firstAnswer = askAnswer || askBatch[0];
+    if ((body.askAnswer != null || body.askAnswers != null || body.askBinding != null)
+      && (!firstAnswer || !db || !body.conversationId || regenerate || continueJobId
+        || (body.askAnswer != null && body.askAnswers != null)
+        || (Array.isArray(body.askAnswers) && body.askAnswers.length !== askBatch.length))) {
+      return res.status(400).json({ error: '请提交当前会话完整的卡片回答。' });
+    }
     const planAnswer = firstAnswer?.mode === 'plan' ? firstAnswer : null;
     let planContext = '';
     const answeringPlan = containsPlan([body.askAnswer, body.askAnswers])
@@ -717,6 +720,7 @@ export function registerCanvasAgentRoutes(
         ? '（继续）上一批结构已经落板。如果还差结构步骤就继续提交；不要提交运行；没有可做的就只回复完成。'
         : '');
     let conversation: CanvasAgentConversation | null = null;
+    let currentUserMessageId = '';
     let citedNodes: string[] = [];
     let effectedNodes: ReturnType<typeof readConversationEffected> = [];
     let jobId = '';
@@ -732,10 +736,12 @@ export function registerCanvasAgentRoutes(
       try {
         const userId = req.authUser?.id || '';
         const threadId = String(body.conversationId || '');
-        conversation = planAnswer
+        conversation = firstAnswer
           ? getOwnedCanvasAgentConversation(db, userId, threadId)
           : resolveCanvasAgentConversation(db, userId, canvasId, threadId, message);
-        if (!conversation) return res.status(409).json({ error: '执行计划已失效，请刷新会话。' });
+        if (!conversation || conversation.canvas_id !== canvasId) {
+          return res.status(409).json({ error: '卡片已失效或不属于这张画布，请刷新会话。' });
+        }
         // 重试只重新生成，不再写一条重复的用户消息。
         if (!regenerate) {
           const userMeta: Record<string, unknown> = askBatch.length
@@ -750,7 +756,13 @@ export function registerCanvasAgentRoutes(
             userMeta.skillLabel = matchedPlaybook?.title || requestedPlaybookId;
           }
           const resolvedId = conversation.id;
-          const appendUser = () => appendCanvasAgentMessage(db, userId, resolvedId, 'user', message || (continueJobId ? '（继续）' : ''), userMeta);
+          const appendUser = () => {
+            if (firstAnswer) {
+              userMeta.answeredMessageId = settleAskReply(db, userId, resolvedId, canvasId,
+                askAnswer ? [askAnswer] : askBatch, body.askBinding);
+            }
+            currentUserMessageId = appendCanvasAgentMessage(db, userId, resolvedId, 'user', message || (continueJobId ? '（继续）' : ''), userMeta);
+          };
           if (planAnswer) {
             // 防重放：待答卡校验、回执和规格一起提交，不等首个模型或工具回包。
             db.transaction(() => {
@@ -763,6 +775,8 @@ export function registerCanvasAgentRoutes(
                 writeConversationStageData(db, userId, threadId, { taskSpec: confirmedPlanSpec(card, ledgerId) });
               }
             })();
+          } else if (firstAnswer) {
+            db.transaction(appendUser)();
           } else {
             appendUser();
           }
@@ -792,8 +806,13 @@ export function registerCanvasAgentRoutes(
           const watched = message.startsWith('[[自动]]')
             ? latestWatchingJob(db, req.authUser?.id || '', conversation.id) : null;
           // 在消息截短前匹配整批节点，把核验轮次绑定到具体作业。
-          const reviewOf = watched?.watching_node_ids.length
-            && watched.watching_node_ids.every((id) => message.includes(`（id=${id}，type=`))
+          const mentions = (id: string) => message.includes(`（id=${id}，type=`);
+          let liveIds = watched?.watching_node_ids || [];
+          if (watched && !liveIds.every(mentions)) {
+            const nodes = getCanvas(canvasId, true, { userId }).nodes;
+            if (Array.isArray(nodes)) liveIds = pruneDeletedWatchTargets(db, watched, nodes);
+          }
+          const reviewOf = watched && liveIds.length && liveIds.every(mentions)
             ? watched.id : undefined;
           const job = createAgentJob(db, {
             userId: req.authUser?.id || '',
@@ -864,6 +883,8 @@ export function registerCanvasAgentRoutes(
       })
       : '';
     lifecycle.turnId = turnId;
+    const askBinding = { jobId, turnId };
+    if (turnId) activeTurnControllers.set(turnId, controller);
     const isSelfCheckRuntime = process.argv.some((arg) => arg.includes('check.ts'));
     let traceSeq = 0;
     let llmTraceRound = 0;
@@ -916,7 +937,7 @@ export function registerCanvasAgentRoutes(
       effectedNodes,
       hasActiveWorkflow: metaHasActiveWorkflow,
       ...(conversation ? { conversationId: conversation.id } : {}),
-      ...(jobId ? { jobId } : {}),
+      ...(jobId ? { jobId, turnId } : {}),
     });
     /** 自检运行不写 Trace，避免把自检请求/假 DB 混入真实观测。 */
     const appendTrace = (payload: Omit<AgentTraceInput, 'userId' | 'canvasId' | 'conversationId' | 'turnId' | 'seq'>): void => {
@@ -976,9 +997,20 @@ export function registerCanvasAgentRoutes(
         content: text,
       };
     };
-    const mappedHistory = (Array.isArray(body.messages) ? body.messages : [])
-      .map(historyMessage)
-      .filter((item) => item.content.trim());
+    // 以本次持久化用户消息为边界。客户端的临时 ID、重复正文、空卡均不能定位其他轮的工具。
+    const storedMessages = db && conversation
+      ? listCanvasAgentMessages(db, req.authUser?.id || '', conversation.id, currentUserMessageId) : [];
+    const storedHistory = new Map(storedMessages.map(row => [row.id, {
+      id: row.id, ...historyMessage({ ...row.metadata, role: row.role, content: row.content }),
+    }]));
+    const clientHistory = Array.isArray(body.messages) ? body.messages : [];
+    // 重试保留客户端指定的分支，只有命中本会话已存 ID 才能携带工具轨迹。
+    // 执行反馈只存在于面板，保留其独立文本，不让客户端自带 ID 进入模型请求。
+    const mappedHistory = (db && conversation && !regenerate
+      ? [...storedHistory.values(), ...clientHistory.filter(m => m.role === 'user'
+          && typeof m.id === 'string' && m.id.startsWith('feedback-')).map(historyMessage)]
+      : clientHistory.map(m => storedHistory.get(m.id || '') || historyMessage(m)))
+      .filter(item => item.content.trim() || (item.role === 'assistant' && 'id' in item));
     // storyboard_runs 已进入成片阶段：历史只留最近 6 条，参数与产物在账本里。
     const stageBeforeHistory = conversation ? String(readTaskState(conversation.id)?.current || '') : '';
     const profile = modelContextProfile(model);
@@ -988,6 +1020,22 @@ export function registerCanvasAgentRoutes(
       ? readConversationCompactCache(db, req.authUser?.id || '', conversation.id)
       : null;
     const flight = conversation && preCompactInFlight.get(conversation.id);
+    // 压缩历史、模型和媒体工具都会让出执行权。基线只在轮首建立，不随后台重读漂移。
+    let openingDoc = conversation ? getCanvas(conversation.canvas_id, false, { userId: req.authUser?.id || '' }) : undefined;
+    const canvasWrites = new AgentCanvasWrites((openingDoc?.nodes || []) as Record<string, unknown>[]);
+    const workspaceWrites = conversation ? new AgentWorkspaceWrites(conversation.id, conversation.canvas_id) : undefined;
+    const writeTurnArtifact = (kind: TaskArtifactKind, content: string, append = false, explicit?: unknown) => {
+      controller.signal.throwIfAborted();
+      if (!workspaceWrites) throw new Error('没有会话，无法保存工作区文档。');
+      const written = workspaceWrites.write(kind, content, append, explicit);
+      if (written.ok === false) throw new Error(written.error);
+      return written;
+    };
+    const patchAgentCanvas = (id: string, ops: CanvasPatchOp[], ctx: Parameters<typeof patchCanvas>[2]) => {
+      controller.signal.throwIfAborted();
+      const latest = getCanvas(id, false, ctx);
+      return canvasWrites.apply(latest.nodes as Record<string, unknown>[], ops, () => patchCanvas(id, ops, ctx));
+    };
     const compacted = await compactHistoryWithLlm(mappedHistory, compactKeep, {
       model,
       cached: readCompact(),
@@ -998,7 +1046,9 @@ export function registerCanvasAgentRoutes(
         }
       },
     });
+    controller.signal.throwIfAborted();
     if (compacted.olderCount > 0) {
+      openingDoc = undefined;
       console.log('[canvas-agent] compact', {
         conversationId: conversation?.id || '',
         mode: compacted.mode,
@@ -1013,7 +1063,7 @@ export function registerCanvasAgentRoutes(
         round: 0,
         kind: 'compact',
         name: compacted.mode,
-        ok: compacted.mode !== 'regex',
+        ok: !compacted.fallbackReason,
         durationMs: compacted.durationMs,
         argsJson: {
           totalMessages: mappedHistory.length,
@@ -1054,10 +1104,9 @@ export function registerCanvasAgentRoutes(
     const editedOutputs = new Set<string>();
     const observedById = new Map<string, Record<string, unknown>>();
     // 只复用本次同步准备阶段的授权快照。写后立即失效，工具执行、审批核验另行读取。
-    let openingDoc: ReturnType<typeof getCanvas> | undefined;
     const openingCanvas = (id: string) => {
-      if (!openingDoc) {
-        openingDoc = getCanvas(id, true, { userId: req.authUser?.id || '' });
+      if (!openingDoc || !observedById.size) {
+        openingDoc ??= getCanvas(id, true, { userId: req.authUser?.id || '' });
         observedById.clear();
         for (const node of (Array.isArray(openingDoc.nodes) ? openingDoc.nodes : []) as Record<string, unknown>[]) {
           if (node.id) observedById.set(String(node.id), node);
@@ -1433,7 +1482,7 @@ export function registerCanvasAgentRoutes(
       if (isMissingAnchorRepair) {
         try {
           updateTaskFacts(conversation.id, { character_anchor: '', opponent_anchor: '', scene_anchor: '', scene_v2_rebuilt: '' });
-          writeTaskArtifact(conversation.id, 'anchors', '', false);
+          writeTurnArtifact('anchors', '', false);
         } catch { /* 修复失败继续按原账本 */ }
       }
       const latestState = readTaskState(conversation.id);
@@ -1504,8 +1553,7 @@ export function registerCanvasAgentRoutes(
             userId: req.authUser?.id || '',
             isAdmin: req.authUser?.role === 'admin',
           });
-          writeTaskArtifact(
-            conversation.id,
+          writeTurnArtifact(
             'anchors',
             [
               '# 锚点登记（服务端确定性创建）',
@@ -1538,7 +1586,7 @@ export function registerCanvasAgentRoutes(
       const draftText = readTaskArtifact(conversation.id, 'draft');
       const derived = deriveStoryboardFromDraft(draftText, videoPlan.duration, videoPlan.model);
       if (derived.storyboard) {
-        writeTaskArtifact(conversation.id, 'storyboard', derived.storyboard, false);
+        writeTurnArtifact('storyboard', derived.storyboard, false);
         const done = completeTaskStep(conversation.id, 'storyboard');
         taskForTurn.current = done.current;
       }
@@ -1597,7 +1645,7 @@ export function registerCanvasAgentRoutes(
           streamText(res, COMBAT_REVIEW_NOTICE);
           sendEvent(res, { type: 'ask', asks: [reviewCard] });
           if (db) {
-            appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', COMBAT_REVIEW_NOTICE, { asks: [reviewCard] });
+            appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', COMBAT_REVIEW_NOTICE, { asks: [reviewCard], askBinding });
           }
           if (db && jobId) {
             transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', {
@@ -1670,7 +1718,7 @@ export function registerCanvasAgentRoutes(
           });
           persistFacts(reworkPatch);
           updateTaskFacts(conversation.id, reworkPatch);
-          writeTaskArtifact(conversation.id, 'anchors', [
+          writeTurnArtifact('anchors', [
             '# 锚点登记（审阅后重画）',
             ...reworks.map((item) => `- ${item.title} 节点：${item.id}`),
           ].join('\n'), false);
@@ -1681,7 +1729,7 @@ export function registerCanvasAgentRoutes(
           sendEvent(res, { type: 'proposal', proposal });
           sendEvent(res, { type: 'ask', asks: [ask] });
           if (db) {
-            appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, asks: [ask], toolLogs: [log] });
+            appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, askBinding, asks: [ask], toolLogs: [log] });
           }
           if (db && jobId) {
             transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', { step: (getAgentJob(db, req.authUser?.id || '', jobId)?.step || 0) + 1, result: { proposalId: proposal.id, proposalStatus: proposal.status, asks: 1, replyChars: text.length } });
@@ -1754,7 +1802,7 @@ export function registerCanvasAgentRoutes(
         if (db) {
           appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, {
             proposal,
-            asks: [ask],
+            asks: [ask], askBinding,
             toolLogs: [log],
           });
         }
@@ -1852,7 +1900,7 @@ export function registerCanvasAgentRoutes(
       sendEvent(res, { type: 'proposal', proposal });
       sendEvent(res, { type: 'ask', asks: [ask] });
       if (db) {
-        appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, asks: [ask], toolLogs: [log] });
+        appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, askBinding, asks: [ask], toolLogs: [log] });
       }
       if (db && jobId) {
         transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', { step: (getAgentJob(db, req.authUser?.id || '', jobId)?.step || 0) + 1, result: { proposalId: proposal.id, proposalStatus: proposal.status, asks: 1, replyChars: text.length } });
@@ -1885,7 +1933,7 @@ export function registerCanvasAgentRoutes(
           const merged = { ...(taskForTurn?.facts || gateFacts), ...reconciled.patch };
           const labels = combatAnchorMode ? ['主角锚点', '对手锚点', '场景锚点'] : ['角色锚点', '场景锚点'];
           const keys = combatAnchorMode ? ['character_anchor', 'opponent_anchor', 'scene_anchor'] : ['character_anchor', 'scene_anchor'];
-          writeTaskArtifact(conversation.id, 'anchors', [
+          writeTurnArtifact('anchors', [
             '# 锚点登记（已映射画布真实节点）',
             ...keys.flatMap((key, idx) => {
               const id = String(merged[key] || '').split(':').pop() || '';
@@ -1957,15 +2005,15 @@ export function registerCanvasAgentRoutes(
     if (isSelfCheckRuntime && isSingleShotTask && passed && conversation) {
       persistFacts({ single_shot: 'true', draft_status: 'auto_completed', audit_status: 'auto_completed' });
       if (!readTaskArtifact(conversation.id, 'draft').trim()) {
-        writeTaskArtifact(conversation.id, 'draft', `<!-- 正文开始 -->\n${combinedBrief.slice(0, 2000)}`, false);
+        writeTurnArtifact('draft', `<!-- 正文开始 -->\n${combinedBrief.slice(0, 2000)}`, false);
       }
       if (!readTaskArtifact(conversation.id, 'anchors').trim()) {
         const labels = combatAnchorMode ? ['主角锚点', '对手锚点', '场景锚点'] : ['角色锚点', '场景锚点'];
-        writeTaskArtifact(conversation.id, 'anchors', ['# 锚点登记（单镜自动完成）', ...anchorIds.map((id, i) => `- ${labels[i] || '锚点'} 节点：${id}`)].join('\n'), false);
+        writeTurnArtifact('anchors', ['# 锚点登记（单镜自动完成）', ...anchorIds.map((id, i) => `- ${labels[i] || '锚点'} 节点：${id}`)].join('\n'), false);
       }
       if (!readTaskArtifact(conversation.id, 'storyboard').trim()) {
         const derived = deriveStoryboardFromDraft(readTaskArtifact(conversation.id, 'draft'), videoPlan.duration, videoPlan.model);
-        if (derived.storyboard) writeTaskArtifact(conversation.id, 'storyboard', derived.storyboard, false);
+        if (derived.storyboard) writeTurnArtifact('storyboard', derived.storyboard, false);
       }
       for (const st of ['draft', 'anchors', 'storyboard', 'review', 'anchor_runs'] as const) {
         if (readTaskState(conversation.id)?.current === st) {
@@ -2262,6 +2310,9 @@ export function registerCanvasAgentRoutes(
             if (visual === initial || visual === supplement) {
               for (const id of deliveredReferenceIds(visual?.content, pendingIds)) delivered.add(id);
             }
+            if (supplement && visual === supplement && !signal.aborted) {
+              for (const url of preflight.confirmedToolImages(supplement, result)) confirmedFrames.add(url);
+            }
             contextUsageReporter?.(result);
             return result;
           }, (error) => {
@@ -2506,6 +2557,7 @@ export function registerCanvasAgentRoutes(
     }
     const visionInputs = visionEntries.map((entry) => entry.url);
     const preflight = new TurnPreflight(visionRoot, undefined, undefined, mediaAccess);
+    const confirmedFrames = new Set<string>();
     const historyForPrompt = isStoryboardRunsStage
       ? history.map((message) => {
         const content = typeof (message as { content?: unknown }).content === 'string'
@@ -2519,7 +2571,6 @@ export function registerCanvasAgentRoutes(
     let lastStoredRemainingPercent: number | null = null;
     if (db && conversation) {
       try {
-        const storedMessages = listCanvasAgentMessages(db, req.authUser?.id || '', conversation.id);
         const lastAssistantUsageMsg = [...storedMessages]
           .reverse()
           .find((message) => {
@@ -2533,14 +2584,12 @@ export function registerCanvasAgentRoutes(
           );
           if (Number.isFinite(pct)) lastStoredRemainingPercent = pct;
         }
-        const storedGroups = storedMessages.flatMap((message, index) => {
+        const replayIds = new Set(historyForPrompt.map(m => m.id));
+        const storedGroups = storedMessages.flatMap(message => {
+          if (message.role !== 'assistant' || !replayIds.has(message.id)) return [];
           const { turnToolMessages, traceBlocks } = message.metadata;
-          if (message.role !== 'assistant' || !Array.isArray(turnToolMessages)) return [];
-          const prior = storedMessages[index - 1];
-          const anchor = prior?.role === 'user' && !message.content.trim()
-            ? historyMessage({ ...prior.metadata, role: prior.role, content: prior.content }).content : '';
-          return [storedTurnToolGroup(message.content, turnToolMessages, traceBlocks,
-            isStoryboardRunsStage ? anchor.slice(0, 1500) : anchor)];
+          if (!Array.isArray(turnToolMessages)) return [];
+          return [storedTurnToolGroup(message.id, turnToolMessages, traceBlocks, !message.content.trim())];
         });
         historyForReplay = replayTurnToolHistory(historyForPrompt, storedGroups);
       } catch (error) {
@@ -2715,7 +2764,7 @@ export function registerCanvasAgentRoutes(
       : [{ role: 'system', content: `${staticSystemPrefix}${dynamicSystemSuffix}` }];
     const messages: Array<Record<string, unknown>> = [
       ...systemMessages,
-      ...historyForReplay,
+      ...historyForReplay.map(({ id: _historyId, ...entry }) => entry),
       { role: 'user', content: planAnswer
           ? `[原执行计划]\n${planContext}\n${formatAskAnswerForLlm(planAnswer)}`
           : askBatch.length
@@ -2868,7 +2917,7 @@ export function registerCanvasAgentRoutes(
           streamText(res, text);
           sendEvent(res, { type: 'proposal', proposal });
           sendEvent(res, { type: 'ask', asks: [ask] });
-          if (db) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, asks: [ask] });
+          if (db) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, askBinding, asks: [ask] });
           if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', { result: { proposalId: proposal.id, asks: 1 } });
           if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: text.length, proposalActions: actions.length });
           sendEvent(res, { type: 'done' });
@@ -2945,7 +2994,7 @@ export function registerCanvasAgentRoutes(
         streamText(res, text);
         sendEvent(res, { type: 'proposal', proposal });
         sendEvent(res, { type: 'ask', asks: [ask] });
-        if (db) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, asks: [ask] });
+        if (db) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, askBinding, asks: [ask] });
         if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', { result: { proposalId: proposal.id, asks: 1 } });
         if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: text.length, proposalActions: actions.length });
         sendEvent(res, { type: 'done' });
@@ -3049,6 +3098,7 @@ export function registerCanvasAgentRoutes(
         }))
         : [];
       const liveToolContext: LiveToolContext = {
+        workspaceWrites,
         acceptedPlanId: planAnswer?.selected[0] === '同意开始' ? planAnswer.cardId : undefined,
         styleSentence: spec?.styleSentence,
         userId: req.authUser?.id || '',
@@ -3194,6 +3244,7 @@ export function registerCanvasAgentRoutes(
             repairing = id;
           }
         }
+        controller.signal.throwIfAborted();
         const outcome = await executeLiveTool(call as unknown as Parameters<typeof executeLiveTool>[0], liveToolContext);
         if (name === 'composite_video') {
           const result = JSON.parse(outcome.content);
@@ -3769,13 +3820,7 @@ export function registerCanvasAgentRoutes(
               const appendContent = appendMode && readTaskArtifact(conversation.id, kind, conversation.canvas_id).trim()
                 ? `\n\n## 修订记录 v${new Date().toISOString().slice(0, 10)} · ${new Date().toISOString().slice(11, 16)}\n\n触发原因：用户在对话中要求修订。\n\n${rawContent}`
                 : rawContent;
-              const written = writeTaskArtifact(
-                conversation.id,
-                kind,
-                appendContent,
-                appendMode,
-                { canvasId: conversation.canvas_id },
-              );
+              const written = writeTurnArtifact(kind, appendContent, appendMode, args.expectedVersion);
               if (written.ok && kind === 'storyboard') persistFacts({ storyboard_written: Boolean(appendContent.trim()) });
               lastSafeAction = kind;
               if (written.state && (args.cursor_last_line !== undefined || args.cursor_registered !== undefined)) {
@@ -3820,7 +3865,7 @@ export function registerCanvasAgentRoutes(
                 if (sbFrags.length > 0) {
                   const curDraft = readTaskArtifact(conversation.id, 'draft');
                   const head = curDraft.includes('<!-- 正文开始 -->') ? curDraft.split('<!-- 正文开始 -->')[0] : '';
-                  writeTaskArtifact(conversation.id, 'draft', `${head}<!-- 正文开始 -->\n${sbFrags.map((f) => f.source).join('\n')}\n`, false);
+                  writeTurnArtifact('draft', `${head}<!-- 正文开始 -->\n${sbFrags.map((f) => f.source).join('\n')}\n`, false);
                 }
                 let check = checkStoryboardAgainstDraft(
                   readTaskArtifact(conversation.id, 'draft'),
@@ -4066,7 +4111,7 @@ export function registerCanvasAgentRoutes(
                   const segDur = Math.max(0.5, Math.round((Number(m[3]) - Number(m[2])) * 10) / 10);
                   syncedLines.push(`## SB-${String(idx + 1).padStart(2, '0')}`, `原文：${String(m[4] || '').trim()}`, `时长：${segDur}s`, '');
                 });
-                if (readTaskState(conversation.id)) writeTaskArtifact(conversation.id, 'storyboard', syncedLines.join('\n'), false);
+                if (readTaskState(conversation.id)) writeTurnArtifact('storyboard', syncedLines.join('\n'), false);
                 updateTaskFacts(conversation.id, { prompt_structure_error: '' });
                 gateFacts.prompt_structure_error = '';
               }
@@ -4574,7 +4619,7 @@ export function registerCanvasAgentRoutes(
       // 建图只接续真实账本，不因节点类型补建。
       if (conversation && taskForTurn && createdGenerators.length > 0) {
         if (!readTaskArtifact(conversation.id, 'draft').trim()) {
-          writeTaskArtifact(conversation.id, 'draft', `<!-- 正文开始 -->\n${(safeFirstText || turnMessage || '制作定稿').slice(0, 4000)}`, false);
+          writeTurnArtifact('draft', `<!-- 正文开始 -->\n${(safeFirstText || turnMessage || '制作定稿').slice(0, 4000)}`, false);
           if (taskForTurn.current === 'draft') taskForTurn.current = completeTaskStep(conversation.id, 'draft').current;
         }
         const patch: Record<string, unknown> = {};
@@ -4627,7 +4672,7 @@ export function registerCanvasAgentRoutes(
         const merged = { ...(taskForTurn.facts || {}), ...gateFacts, ...patch };
         let liveCanvasNodesForLedger: Array<Record<string, unknown>> = [];
         try { liveCanvasNodesForLedger = readCanvasNodes() as unknown as Array<Record<string, unknown>>; } catch { /* ignore */ }
-        writeTaskArtifact(conversation.id, 'anchors', formatAnchorLedgerMarkdown(merged, liveCanvasNodesForLedger, { includeOpponent: combatWriteMode }), false);
+        writeTurnArtifact('anchors', formatAnchorLedgerMarkdown(merged, liveCanvasNodesForLedger, { includeOpponent: combatWriteMode }), false);
         const anchorIds = (combatWriteMode
           ? [merged.character_anchor, merged.opponent_anchor, merged.scene_anchor]
           : [merged.character_anchor, merged.scene_anchor]
@@ -4638,7 +4683,7 @@ export function registerCanvasAgentRoutes(
         if (isSelfCheckRuntime && taskForTurn.current === 'storyboard' && !readTaskArtifact(conversation.id, 'storyboard').trim()) {
           const derived = deriveStoryboardFromDraft(readTaskArtifact(conversation.id, 'draft'), videoPlan.duration, videoPlan.model);
           if (derived.storyboard) {
-            writeTaskArtifact(conversation.id, 'storyboard', derived.storyboard, false);
+            writeTurnArtifact('storyboard', derived.storyboard, false);
             taskForTurn.current = completeTaskStep(conversation.id, 'storyboard').current;
             if (taskForTurn.current === 'review') taskForTurn.current = completeTaskStep(conversation.id, 'review').current;
           }
@@ -4655,14 +4700,14 @@ export function registerCanvasAgentRoutes(
         const allGenNow = regAnchorIds.length >= minAnchorsForProgress && regAnchorIds.every((id) => runStates[id] === 'generated');
         if (isSelfCheckRuntime && regAnchorIds.length >= minAnchorsForProgress && !allGenNow && ['draft', 'anchors', 'storyboard', 'review'].includes(taskForTurn.current)) {
           if (!readTaskArtifact(conversation.id, 'draft').trim()) {
-            writeTaskArtifact(conversation.id, 'draft', `<!-- 正文开始 -->\n${(safeFirstText || turnMessage || '制作定稿').slice(0, 4000)}`, false);
+            writeTurnArtifact('draft', `<!-- 正文开始 -->\n${(safeFirstText || turnMessage || '制作定稿').slice(0, 4000)}`, false);
           }
           if (!readTaskArtifact(conversation.id, 'anchors').trim()) {
-            writeTaskArtifact(conversation.id, 'anchors', formatAnchorLedgerMarkdown(curFacts, [], { includeOpponent: combatWriteMode }), false);
+            writeTurnArtifact('anchors', formatAnchorLedgerMarkdown(curFacts, [], { includeOpponent: combatWriteMode }), false);
           }
           if (!readTaskArtifact(conversation.id, 'storyboard').trim()) {
             const derived = deriveStoryboardFromDraft(readTaskArtifact(conversation.id, 'draft'), videoPlan.duration, videoPlan.model);
-            if (derived.storyboard) writeTaskArtifact(conversation.id, 'storyboard', derived.storyboard, false);
+            if (derived.storyboard) writeTurnArtifact('storyboard', derived.storyboard, false);
           }
           for (const st of ['draft', 'anchors', 'storyboard', 'review'] as const) {
             if (readTaskState(conversation.id)?.current === st) {
@@ -5093,7 +5138,7 @@ export function registerCanvasAgentRoutes(
               let text = readTaskArtifact(conversation.id, kind);
               if (!text) continue;
               for (const [tempId, realId] of Object.entries(idMap)) text = text.split(tempId).join(realId);
-              writeTaskArtifact(conversation.id, kind, text, false);
+              writeTurnArtifact(kind, text, false);
             }
           }
           const directFacts = directTask?.facts || taskForTurn?.facts || gateFacts;
@@ -5842,6 +5887,7 @@ export function registerCanvasAgentRoutes(
           missing: isCombatPlaybook() ? '对手、场景、画幅、时长' : '角色、场景、画幅、时长',
         }, []);
       }
+      controller.signal.throwIfAborted();
       persistedText = finalTraceContent(persistedText, execution.state.traceBlocks);
       // 所有退出路径的兜底：streamText 内部统一去重，这里只负责空正文提示。
       if (!persistedText.trim() && !(res.locals as Record<string, unknown>).__agentTextStreamed) {
@@ -5875,10 +5921,10 @@ export function registerCanvasAgentRoutes(
             receipt = { mediaVersion: versions[0], deliveredMediaIds: versions.map(v => v.id),
               ...(versions.length > 1 ? { mediaVersions: versions } : {}) };
           }
-        } else if (cleanTurn && eligible && !compositeIds.size && (handoff || completed.toolLogs?.some(log => log.name === 'view_video'))) {
+        } else if (cleanTurn && eligible && !compositeIds.size && (handoff || confirmedFrames.size)) {
           const fresh = readProgressSnapshot(db, userId, conversation, false);
           if (fresh?.progress.status !== 'completed' && fresh?.progress.status !== 'cancelled' && getAgentJob(db, userId, jobId)?.status === 'running') {
-            receipt = singleMediaReceipt(single, fresh?.singleMedia, handoff, finalText, completed.toolLogs, waiting);
+            receipt = singleMediaReceipt(single, fresh?.singleMedia, handoff, finalText, completed.toolLogs, waiting, confirmedFrames);
           }
         } else if (canDeliver && compositeBefore && snapshot && (snapshot.directNodes || snapshot.productionNodes)
           && snapshot.progress.steps.some(step => stepPhase(step) === 'composite')
@@ -5905,7 +5951,7 @@ export function registerCanvasAgentRoutes(
             ...(liveCreatedNodeIds.length || compositeIds.size ? { createdMediaIds: [...liveCreatedNodeIds, ...compositeIds] } : {}),
             ...receipt,
             ...(persistedContextUsage ? { contextUsage: persistedContextUsage } : {}),
-            ...(persistedAsks.length ? { asks: persistedAsks } : {}),
+            ...(persistedAsks.length ? { asks: persistedAsks, askBinding } : {}),
             ...(persistedPromptIndex ? { promptIndex: persistedPromptIndex } : {}),
             ...(completed.traceBlocks?.length
               ? { traceBlocks: completed.traceBlocks, toolLogs: completed.toolLogs }
@@ -5970,7 +6016,7 @@ export function registerCanvasAgentRoutes(
         const nextMappedHistory: PreCompactHistoryTurn[] = [
           ...mappedHistory,
           ...(thisTurnUserEntry ? [thisTurnUserEntry] : []),
-          ...(assistantEntryContent.trim() ? [{ role: 'assistant' as const, content: assistantEntryContent }] : []),
+          { role: 'assistant' as const, content: assistantEntryContent },
         ];
         const nextStage = String(readTaskState(conversation.id)?.current || '');
         const nextCompactKeep = resolveCompactKeep(nextMappedHistory, nextStage, contextLimit);

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const eng = fs.readFileSync(path.join(root, 'src/lib/infiniteCanvas/canvasEngine.js'), 'utf8');
+const eng = fs.readFileSync(path.join(root, 'src/lib/infiniteCanvas/canvasEngine.js'), 'utf8').replace(/\r\n/g, '\n');
 
 const syncStart = eng.indexOf('function syncGeneratorDockFieldsIntoNode');
 const syncFn = eng.slice(syncStart, eng.indexOf('async function runGenerator(', syncStart));
@@ -22,7 +22,7 @@ const checks = [
   [singleFn.includes('appendGenerated,'), 'pending uses appendGenerated var'],
   [eng.includes("countInput.oninput = e => {\n            e.stopPropagation();\n            applyCount(e.target.value);\n        };"), 'count oninput binds'],
   [videoFn.includes('syncGeneratorDockFieldsIntoNode(node)'), 'video run syncs dock count'],
-  [eng.includes("appendGenerated: count > 1 || Boolean(opts.cascade)"), 'video already appends on multi'],
+  [videoFn.includes('const appendGenerated = count > 1 || Boolean(opts.cascade)') && videoFn.includes('appendGenerated,'), 'video already appends on multi'],
 ];
 
 let failed = 0;

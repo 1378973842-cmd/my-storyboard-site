@@ -65,7 +65,22 @@ function estimateText(value: unknown) {
 }
 
 type Batch = { message: Message; images: VisionInput[]; text: string; temporary: boolean };
-type Snapshot = { model: string; messages: Message[]; temporary?: Message; imageTokens: number };
+type Snapshot = { model: string; messages: Message[]; temporary?: Message; imageTokens: number; sentUrls: string[] };
+
+/** 校验最终出站的视觉块，不能把工具返回的 URL、降级提示文字当作图像。 */
+function wireImages(body: Message): Set<string> {
+  const messages = body.input ?? body.messages;
+  const content = Array.isArray(messages) ? messages.at(-1)?.content : undefined;
+  const images = new Set<string>();
+  if (Array.isArray(content)) for (const part of content) {
+    if (part?.type === 'image_url') images.add(part.image_url?.url);
+    if (part?.type === 'input_image') images.add(part.image_url);
+    if (part?.type === 'image' && part.source?.type === 'base64') {
+      images.add('data:' + part.source.media_type + ';base64,' + part.source.data);
+    }
+  }
+  return images;
+}
 
 /** 每个用户 turn 独占。只有尚未送出的批次可变，已发送的前缀绝不重写。 */
 export class TurnPreflight {
@@ -81,6 +96,16 @@ export class TurnPreflight {
     this.batch = { message, text, images: batchImages(images), temporary };
   }
 
+  /** 只在当前请求得到完整回复时确认临时工具图片，失败/截断/被预算丢弃均无回执。 */
+  confirmedToolImages(message: Message, result: Message): readonly string[] {
+    if (!this.pending || this.pending.temporary !== message || result.error) return [];
+    const choice = Array.isArray(result.choices) ? result.choices[0] : undefined;
+    if (choice?.finish_reason !== 'stop' && choice?.finish_reason !== 'tool_calls') return [];
+    const reply = choice.message;
+    if (reply?.refusal || (!reply?.tool_calls?.length && !String(reply?.content || '').trim())) return [];
+    return this.pending.sentUrls;
+  }
+
   recordInput(tokens: number) {
     this.sent = this.pending;
     this.pending = undefined;
@@ -93,6 +118,7 @@ export class TurnPreflight {
 
   async prepare(model: string, messages: Message[], output: number, build: () => Message,
     wire: (body: Message) => Message = body => body) {
+    this.pending = undefined;
     const timed = this.batch?.images.length && messages.includes(this.batch.message);
     const start = timed ? Date.now() : 0;
     try {
@@ -151,14 +177,16 @@ export class TurnPreflight {
         batch.message.content = userContentWithImages(batch.text + notice, chosen.map(c => c.data));
       }
       const body = build();
-      let bytes = Buffer.byteLength(JSON.stringify(wire(body)));
+      let outbound = wire(body);
+      let bytes = Buffer.byteLength(JSON.stringify(outbound));
       // 收口保留工具定义仅为复用缓存，不能因此挤掉视觉证据或突破网关上限。
       if (body.tool_choice === 'none' && bytes > profile.maxBytes && !isAnthropicTextModel(model)) {
         stages.add('omit_tools');
         reasons.add('bytes');
         delete body.tools;
         delete body.tool_choice;
-        bytes = Buffer.byteLength(JSON.stringify(wire(body)));
+        outbound = wire(body);
+        bytes = Buffer.byteLength(JSON.stringify(outbound));
       }
       // 以最长边对应的正方形保守预留视觉 patch 和消息开销。
       const pixels = chosen.reduce((sum, item) => sum + Math.ceil(item.edge / 24) ** 2 + 128, 0);
@@ -177,7 +205,9 @@ export class TurnPreflight {
       }
       if (fits) {
         // 移除时的抵扣不能超过实际输入增量，避免小图按最大分辨率过度返还。
+        const images = batch?.temporary && messages.at(-1) === batch.message ? wireImages(outbound) : undefined;
         this.pending = { model, messages: messages.slice(), temporary: batch?.temporary ? batch.message : undefined,
+          sentUrls: chosen.filter(item => images?.has(item.data)).map(item => item.image.url),
           imageTokens: Math.floor(pixels / 2) };
         return body;
       }

@@ -16568,7 +16568,7 @@ function beginNodeFloatTitleRename(node, labelEl){
         const currentEl = nodesEl?.querySelector(`.node[data-id="${CSS.escape(node.id)}"]`);
         if(currentEl){
             const fresh = renderNode(node);
-            try { transplantNodeMediaElement(currentEl, fresh); } catch(_){ /* ignore */ }
+            try { transplantNodeMediaElement(currentEl, fresh, node); } catch(_){ /* ignore */ }
             currentEl.replaceWith(fresh);
             refreshIcons(fresh);
         } else {
@@ -17880,19 +17880,40 @@ function restoreMediaPlaybackState(media, state){
         }
     };
     if(media.readyState >= 1) applyTime();
-    else media.addEventListener('loadedmetadata', applyTime, {once:true});
+    else {
+        media.__playbackRestore?.abort();
+        media.__playbackRestore = new AbortController();
+        media.addEventListener('loadedmetadata', applyTime, {once:true, signal:media.__playbackRestore.signal});
+    }
 }
-function mediaSignatureFromElement(el){
-    const media = el?.querySelector?.('video,audio');
+function mediaSignatureFromElement(media){
     if(!media) return '';
     const tag = media.tagName.toLowerCase();
     const url = media.dataset?.url || media.getAttribute('src') || '';
     return url ? `${tag}:${url}` : '';
 }
-function transplantNodeMediaElement(oldNodeEl, newNodeEl){
+function releasePlayerBindings(media, moving=false){
+    if(!media) return;
+    media.__playbackRestore?.abort();
+    media.__aspectEvents?.abort();
+    const shell = media.closest('.gen-stage-video-shell, .video-player-wrap');
+    if(shell){
+        media.onplay = media.onpause = media.onended = null;
+        media.ontimeupdate = media.onseeked = media.onloadedmetadata = media.ondurationchange = null;
+        shell.querySelectorAll('[data-video-action], .btn-capture-frame, .gen-stage-video-seek, .video-frame-controls').forEach(el => {
+            el.onclick = el.oninput = el.onchange = null;
+        });
+    }
+    if(!moving){
+        if(videoTrimState?._previewVideo === media) detachVideoTrimPreview();
+        if(!media.paused) media.pause();
+    }
+}
+function transplantNodeMediaElement(oldNodeEl, newNodeEl, node){
     // 静帧图：同 URL 直接复用，避免 refresh/禁用路径反复解码
     const oldImg = oldNodeEl?.querySelector?.('.image-preview-wrap > img, .gen-stage-hero > img, .gen-stage-stack-hero > img');
     const newImg = newNodeEl?.querySelector?.('.image-preview-wrap > img, .gen-stage-hero > img, .gen-stage-stack-hero > img');
+    oldImg?.__aspectEvents?.abort();
     if(oldImg && newImg){
         const oldFull = String(oldImg.getAttribute('data-full-src') || '').split('?')[0];
         const newFull = String(newImg.getAttribute('data-full-src') || '').split('?')[0];
@@ -17900,34 +17921,55 @@ function transplantNodeMediaElement(oldNodeEl, newNodeEl){
         const newSrc = newImg.getAttribute('src') || '';
         // 直链签名 URL 和同源缩略图是同一张图，刷新时留着已解码的那张
         const sameAsset = (oldFull && newFull && oldFull === newFull) || (oldSrc && newSrc && oldSrc === newSrc);
-        if(sameAsset) newImg.replaceWith(oldImg);
+        if(sameAsset){
+            newImg.__aspectEvents?.abort();
+            newImg.replaceWith(oldImg);
+            bindTransplantedAspect(oldImg, node);
+        }
     }
-    const oldMedia = oldNodeEl?.querySelector?.('video,audio');
-    const newMedia = newNodeEl?.querySelector?.('video,audio');
-    if(!oldMedia || !newMedia) return;
-    const oldSignature = mediaSignatureFromElement(oldNodeEl);
-    const newSignature = mediaSignatureFromElement(newNodeEl);
-    if(!oldSignature || oldSignature !== newSignature) return;
+    // Only reuse playable elements, never an unrelated grid thumbnail or reference preview.
+    if(node.type !== 'video' && node.type !== 'image') return;
+    const selector = node.type === 'video' ? '.gen-stage-video-el' : '.video-player-wrap > video, .audio-card > audio';
+    const oldMedia = oldNodeEl?.querySelector?.(selector);
+    if(!oldMedia) return;
+    const newMedia = newNodeEl?.querySelector?.(selector);
+    const signature = mediaSignatureFromElement(oldMedia);
+    if(!signature || signature !== mediaSignatureFromElement(newMedia)){
+        releasePlayerBindings(oldMedia);
+        return;
+    }
     const state = captureMediaPlaybackState(oldMedia);
+    releasePlayerBindings(oldMedia, true);
+    releasePlayerBindings(newMedia);
     newMedia.replaceWith(oldMedia);
+    // The freshly rendered controls originally captured newMedia, which is now detached.
+    if(oldMedia.matches('.gen-stage-video-el')){
+        bindTransplantedAspect(oldMedia, node);
+        bindGenStageVideoPlayers(newNodeEl, node);
+    } else if(oldMedia.tagName === 'VIDEO') bindVideoCaptureFrame(newNodeEl, node);
     restoreMediaPlaybackState(oldMedia, state);
-    requestAnimationFrame(() => restoreMediaPlaybackState(oldMedia, state));
+}
+function bindTransplantedAspect(media, node){
+    const hero = media.closest('.gen-stage-stack-hero, .gen-stage-hero');
+    if(!hero) return;
+    const frame = hero.classList.contains('gen-stage-stack-hero') ? hero : (hero.closest('.gen-stage-frame') || hero);
+    applyNaturalAspectFromImg(media, frame, node, hero.dataset.previewUrl || '');
+}
+function playbackStateKey(media){
+    return JSON.stringify([media.closest('.node')?.dataset.id, mediaSignatureFromElement(media)]);
 }
 function captureMediaPlaybackStates(){
     const states = new Map();
     nodesEl.querySelectorAll('video[data-url], audio[data-url]').forEach(media => {
-        const tag = media.tagName.toLowerCase();
-        const url = media.dataset.url || media.getAttribute('src') || '';
-        if(url) states.set(`${tag}:${url}`, captureMediaPlaybackState(media));
+        states.set(playbackStateKey(media), {media, state:captureMediaPlaybackState(media)});
     });
     return states;
 }
 function restoreMediaPlaybackStates(states){
     if(!states?.size) return;
     nodesEl.querySelectorAll('video[data-url], audio[data-url]').forEach(media => {
-        const tag = media.tagName.toLowerCase();
-        const url = media.dataset.url || media.getAttribute('src') || '';
-        restoreMediaPlaybackState(media, states.get(`${tag}:${url}`));
+        const prior = states.get(playbackStateKey(media));
+        if(prior && prior.media !== media) restoreMediaPlaybackState(media, prior.state);
     });
 }
 
@@ -18005,7 +18047,7 @@ function render(options = {}){
         const fresh = renderNode(node);
         nodesEl.appendChild(fresh);
         if(old){
-            transplantNodeMediaElement(old, fresh);
+            transplantNodeMediaElement(old, fresh, node);
             if(old !== fresh) old.remove();
         }
     });
@@ -18111,7 +18153,7 @@ function refreshNodes(ids=[]){
         }
         pendingRefreshNodeIds.delete(id);
         const fresh = renderNode(node);
-        transplantNodeMediaElement(current, fresh);
+        transplantNodeMediaElement(current, fresh, node);
         current.replaceWith(fresh);
         touchedNodes.push(fresh);
     }
@@ -18506,13 +18548,12 @@ function renderNode(node){
                 openImageNodeMenu(node.id, e.clientX, e.clientY);
             };
             if(loadedImg && isEditableImage){
-                loadedImg.addEventListener('mousedown', e => {
-                    if(isImageEditOpen()) return;
-                    if(e.detail >= 2) openPreview(e);
+                // A decoded image can move between renders. Keep handlers on the current wrapper.
+                previewWrap.addEventListener('mousedown', e => {
+                    if(e.target.tagName === 'IMG' && e.detail >= 2) openPreview(e);
                 }, true);
-                loadedImg.addEventListener('dblclick', e => {
-                    if(isImageEditOpen()) return;
-                    openPreview(e);
+                previewWrap.addEventListener('dblclick', e => {
+                    if(e.target.tagName === 'IMG') openPreview(e);
                 }, true);
             }
             if(isEditableImage) body.addEventListener('dblclick', openPreview);
@@ -18521,11 +18562,12 @@ function renderNode(node){
                 scheduleImageFitGeometry();
             } else if(loadedImg) {
                 const fitEpoch = canvasMediaEpoch;
-                loadedImg.onload = () => {
+                previewWrap.addEventListener('load', e => {
                     if(fitEpoch !== canvasMediaEpoch) return;
-                    fitImageNodeToNaturalAspect(node, el, loadedImg);
+                    if(!el.isConnected || e.target.tagName !== 'IMG') return;
+                    fitImageNodeToNaturalAspect(node, el, e.target);
                     scheduleImageFitGeometry();
-                };
+                }, true);
             }
         } else {
         body.innerHTML = `<div class="blank-image"><i data-lucide="image-plus" class="w-7 h-7"></i><div class="text-[11px] font-bold">${tr('canvas.clickDragPasteImage')}</div></div>`;
@@ -26126,11 +26168,17 @@ function fitImageNodeToNaturalAspect(node, el, img){
     }
 }
 function applyNaturalAspectFromImg(img, frameEl, node, url=''){
-    if(!img || !frameEl) return;
+    if(!img || !frameEl || !frameEl.contains(img)) return;
+    img.__aspectEvents?.abort();
+    img.__aspectEvents = new AbortController();
+    const {signal} = img.__aspectEvents;
     const apply = () => {
+        if(signal.aborted || !frameEl.contains(img)) return;
         // 翻牌飞行中勿改比例，否则终点格子挪位，卸幽灵像「图变了」
         if(node?._stageFlipping){
-            setTimeout(() => applyNaturalAspectFromImg(img, frameEl, node, url), GEN_STAGE_FLIP_MS + 80);
+            setTimeout(() => {
+                if(!signal.aborted && frameEl.contains(img)) applyNaturalAspectFromImg(img, frameEl, node, url);
+            }, GEN_STAGE_FLIP_MS + 80);
             return;
         }
         const nw = img.naturalWidth || img.videoWidth || 0;
@@ -26147,11 +26195,11 @@ function applyNaturalAspectFromImg(img, frameEl, node, url=''){
     };
     if(img.tagName === 'VIDEO'){
         if(img.readyState >= 1 && img.videoWidth > 0) apply();
-        else img.addEventListener('loadedmetadata', apply, {once:true});
+        else img.addEventListener('loadedmetadata', apply, {once:true, signal});
         return;
     }
     if(img.complete && img.naturalWidth > 0) apply();
-    else img.addEventListener('load', apply, {once:true});
+    else img.addEventListener('load', apply, {once:true, signal});
 }
 /** grid 格：以媒体真实比例为准（可纠正控制台/历史错 stamp，与收起态一致） */
 function applyNaturalAspectToGenTile(media, mediaEl, node, url){
@@ -27724,6 +27772,7 @@ function setGenStageHistoryOpen(node, open, opts={}){
 function refreshGenStage(root, node, opts={}){
     const host = root?.querySelector?.('.gen-stage-slot') || (root?.classList?.contains('gen-stage-slot') ? root : null);
     if(!host || !node) return;
+    if(node.type === 'video') releasePlayerBindings(host.querySelector('.gen-stage-video-el'));
     host.innerHTML = renderGenStageHtml(node);
     root?.closest?.('.node')?.classList?.toggle('is-transparent-media', Boolean(node.transparentBg));
     bindCanvasDisplayImages(host);
@@ -29098,9 +29147,10 @@ function syncImageGenDock(){
                 imageGenDockEl.removeAttribute('aria-hidden');
                 imageGenDockEl.style.pointerEvents = 'auto';
                 if(wasHidden){
+                    if(videoDockNeedsRefresh(only)) remountImageGenDock(only);
                     positionImageGenDock(only);
                     playCanvasChromeEnter(imageGenDockEl, 'down');
-                } else if(orphanCount > 1 && !textEditingHere){
+                } else if(!textEditingHere && (orphanCount > 1 || videoDockNeedsRefresh(only))){
                     remountImageGenDock(only);
                 } else {
                     softRefreshGeneratorInputLists(only);
@@ -36303,7 +36353,8 @@ function bindSparkVideoAtMentions(wrap, node, ta){
     });
 }
 function refreshVideoCapsules(el, node){
-    if(!el || document.activeElement === el || !supportsVideoMentions(node.model)) return;
+    if(!el || document.activeElement === el) return;
+    if(!supportsVideoMentions(node.model) && promptEditorValue(el) === (node.prompt || '')) return;
     paintVideoPrompt(el, node.prompt || '', node);
 }
 function mountPromptCapsules(el, node){
@@ -36336,8 +36387,23 @@ function normalizeVideoOptions(node){
     if(node.resolution !== '480p') delete node.draft;
     applyVideoModelDefaults(node);
 }
+// Remote merges mutate the live node in place. A full restore can also replace its identity.
+function videoDockControlVersion(node){
+    return JSON.stringify([
+        node.apiProvider, node.model, node.count, node.duration, node.resolution, node.aspectRatio, node.ratio,
+        node.generateAudio, node.realPersonMode, node.watermark, node.returnLastFrame, node.referenceTaskType,
+        node.omniReferenceTaskType, node.outputFormat, node.bitrateMode, node.dynamicRange, node.draft, node.singleFrameRole
+    ]);
+}
+function videoDockNeedsRefresh(node){
+    return node.type === 'video' && imageGenDockNodeId === node.id && imageGenDockEl &&
+        (imageGenDockEl.__videoNode !== node || imageGenDockEl.__videoVersion !== videoDockControlVersion(node));
+}
 function bindVideoDockControls(wrap, node){
     if(!wrap || !node || node.type !== 'video') return;
+    wrap.__videoNode = node;
+    const rememberControls = () => { wrap.__videoVersion = videoDockControlVersion(node); };
+    rememberControls();
     const inputSources = generatorSources(node);
     const ordered = orderedSources(node, inputSources);
     const imageInputs = ordered.filter(src => src.refs?.length);
@@ -36421,14 +36487,12 @@ function bindVideoDockControls(wrap, node){
     if(providerSelect){
         providerSelect.onchange = e => {
             e.stopPropagation();
+            if(node.apiProvider === e.target.value) return;
             node.apiProvider = e.target.value;
             const models = providerVideoModels(node.apiProvider);
             if(!models.includes(node.model)) node.model = models[0] || node.model;
-            applyVideoModelDefaults(node);
-            if(modelSelect) modelSelect.innerHTML = videoModelOptions(node.model, node.apiProvider);
-            mountCanvasCustomSelects(wrap);
-            scheduleSave();
-            if(imageGenDockNodeId === node.id) remountImageGenDock(node);
+            resetVideoModelOptions(node);
+            changeVideoOptions();
         };
     }
     if(modelSelect){
@@ -36445,6 +36509,7 @@ function bindVideoDockControls(wrap, node){
     if(durationInput?.tagName === 'SELECT'){
         durationInput.onchange = () => {
             node.duration = durationInput.value === modelProfile(node.model)?.smart ? durationInput.value : Number(durationInput.value);
+            rememberControls();
             scheduleSave();
         };
     } else if(durationInput){
@@ -36452,6 +36517,7 @@ function bindVideoDockControls(wrap, node){
             e.stopPropagation();
             const b = durationBounds();
             node.duration = Math.max(b.min, Math.min(b.max, Number(e.target.value || 5)));
+            rememberControls();
             scheduleSave();
         };
         durationInput.onblur = e => {
@@ -36462,6 +36528,7 @@ function bindVideoDockControls(wrap, node){
     wrap.querySelectorAll('[data-video-aspect]').forEach(btn => {
         btn.onclick = () => {
             node.aspectRatio = btn.dataset.videoAspect;
+            rememberControls();
             specButton.querySelector('[data-spec-aspect]').textContent = btn.textContent.trim();
             panel.querySelectorAll('[data-video-aspect]').forEach(el => el.setAttribute('aria-pressed', String(el === btn)));
             morphEmptyGenStageToConsoleRatio(node);
@@ -36501,6 +36568,7 @@ function bindVideoDockControls(wrap, node){
         node.count = next;
         if(countInput) countInput.value = String(next);
         const summary = specButton?.querySelector('[data-spec-count]');
+        rememberControls();
         if(summary) summary.textContent = next + '×';
         scheduleSave();
         return next;
@@ -39193,7 +39261,7 @@ function refreshGeneratorInputViews(){
             }
         }
         if(gen.type === 'video'){
-            refreshGenStage(el, gen);
+            // Editing a text input changes the references, not the rendered video or its playback.
             if(imageGenDockNodeId === gen.id){
                 const dock = imageGenDockEl;
                 const editingDock = dock?.contains?.(document.activeElement);
@@ -39578,7 +39646,7 @@ async function runGeneratorBatchParallel(gen, prompt, perItemJobs, opts={}){
     return out;
 }
 function syncGeneratorDockFieldsIntoNode(gen){
-    if(!gen || !imageGenDockEl || imageGenDockNodeId !== gen.id) return;
+    if(!gen || !imageGenDockEl || imageGenDockNodeId !== gen.id || videoDockNeedsRefresh(gen)) return;
     const promptEl = imageGenDockEl.querySelector('.gen-dock-prompt');
     const modelSelect = imageGenDockEl.querySelector('.model-select, .video-model');
     const providerSelect = imageGenDockEl.querySelector('.provider-select, .video-provider');
@@ -39841,7 +39909,7 @@ function referenceSeconds(ref, kind){
         el.src = ref.url;
     });
 }
-const checkingVideoInputs = new WeakSet();
+const checkingVideoInputs = new WeakMap();
 async function runVideoNode(nodeId, opts={}){
     const ownership = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
@@ -39920,8 +39988,6 @@ async function runVideoNode(nodeId, opts={}){
             : {}),
     };
     if(cap.maxTotalSeconds && (videoRefs.length || audioRefs.length)){
-        if(checkingVideoInputs.has(node)) return;
-        checkingVideoInputs.add(node);
         // 等待素材时长期间允许改参，但本次提交只能使用核验开始时的那一版。
         const parameterVersion = () => JSON.stringify([
             node.model, node.apiProvider, node.count, node.duration, node.aspectRatio, node.ratio, node.resolution,
@@ -39931,6 +39997,12 @@ async function runVideoNode(nodeId, opts={}){
             node.useFrameRoles, node.singleFrameRole, node.prompt, node.locked
         ]);
         const checkedParams = parameterVersion();
+        // Only explicit cascade contexts distinguish parallel rounds. Manual double clicks share one key.
+        const round = opts.cascade && opts.loopContext ? JSON.stringify([loopCtx.nodeId, loopCtx.index]) : '';
+        const active = checkingVideoInputs.get(node) || new Set();
+        if(active.has(round)) return;
+        active.add(round);
+        checkingVideoInputs.set(node, active);
         try {
             for(const [kind, inputs] of [['video',videoRefs], ['audio',audioRefs]]){
                 const seconds = await Promise.all(inputs.map(ref => referenceSeconds(ref, kind)));
@@ -39940,7 +40012,10 @@ async function runVideoNode(nodeId, opts={}){
         } catch(error) {
             if(ownsCanvas(ownership) && nodes.includes(node)) rejectCanvasAgentPrecondition(node, error.message, opts);
             return;
-        } finally { checkingVideoInputs.delete(node); }
+        } finally {
+            active.delete(round);
+            if(!active.size) checkingVideoInputs.delete(node);
+        }
         if(!ownsCanvas(ownership) || !nodes.includes(node) || isNodeDisabled(node)) return;
         opts.verifyApproval?.(count);
         const current = orderedSources(node, generatorSources(node, loopCtx));
@@ -40808,8 +40883,9 @@ export function editApprovalParameter(nodeId, key, value){
         if(v === undefined) delete node[field];
         else node[field] = v;
     }
+    const previousDock = imageGenDockEl;
     refreshNodes([node.id]);
-    if(imageGenDockNodeId === node.id) remountImageGenDock(node);
+    if(imageGenDockNodeId === node.id && imageGenDockEl === previousDock) remountImageGenDock(node);
     scheduleSave();
     return patch;
 }

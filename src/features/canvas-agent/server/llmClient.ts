@@ -422,7 +422,8 @@ export function normalizeResponsesToolResponse(data: Record<string, unknown>): R
   const rawUsage = data.usage && typeof data.usage === 'object' ? data.usage as Record<string, unknown> : undefined;
   const usage = normalizeResponsesUsage(rawUsage);
   return {
-    choices: [{ message, finish_reason: data.status === 'incomplete' ? 'incomplete' : toolCalls.length ? 'tool_calls' : 'stop' }],
+    choices: [{ message, finish_reason: data.error || data.incomplete_details || (data.status && data.status !== 'completed')
+      ? 'incomplete' : toolCalls.length ? 'tool_calls' : 'stop' }],
     ...(usage ? { usage } : {}),
   };
 }

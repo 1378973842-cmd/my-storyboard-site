@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { finishAgentTurn } from './agentTurnStore.js';
 import { v4 as uuidv4 } from "uuid";
 import { remainingRunNodes, type AgentRunRecovery } from "../core/jobPlan";
 import {
@@ -192,9 +193,22 @@ export function latestWatchingJob(
 ): AgentJob | null {
   const row = db.prepare(
     `SELECT * FROM canvas_agent_jobs WHERE user_id = ? AND conversation_id = ?
-     AND watching_node_ids <> '[]' ORDER BY watching_started_at DESC, rowid DESC LIMIT 1`
+     AND (watching_started_at > 0 OR watching_node_ids <> '[]') ORDER BY watching_started_at DESC, rowid DESC LIMIT 1`
   ).get(userId, conversationId) as JobRow | undefined;
-  return row && row.status !== 'cancelled' ? rowToJob(row) : null;
+  return row && row.status !== 'cancelled' && row.watching_node_ids !== '[]' ? rowToJob(row) : null;
+}
+
+/** 不改监听起点，否则旧回执会被当成新批次。保留空批次作为边界，避免唤回更旧的任务。 */
+export function pruneDeletedWatchTargets(
+  db: InstanceType<typeof Database>, job: AgentJob, nodes: readonly { id?: unknown }[],
+) {
+  const live = new Set(nodes.map(n => n.id));
+  const ids = job.watching_node_ids.filter(id => live.has(id));
+  if (ids.length !== job.watching_node_ids.length) {
+    db.prepare("UPDATE canvas_agent_jobs SET watching_node_ids=? WHERE id=? AND user_id=? AND watching_node_ids=?")
+      .run(JSON.stringify(ids), job.id, job.user_id, JSON.stringify(job.watching_node_ids));
+  }
+  return ids;
 }
 
 export function listAgentJobs(
@@ -359,23 +373,24 @@ export function touchAgentJob(
   ).run(now, jobId, userId);
 }
 
-/** 取消接口用：把这条会话上还活着的作业一起收掉。 */export function cancelActiveJobsForConversation(
-  db: InstanceType<typeof Database>,
-  userId: string,
-  conversationId: string,
-): number {
-  db.prepare(`UPDATE canvas_agent_jobs SET watching_node_ids = '[]'
-    WHERE user_id = ? AND conversation_id = ? AND watching_node_ids <> '[]'`).run(userId, conversationId);
-  const rows = db.prepare(
-    `SELECT id FROM canvas_agent_jobs
-     WHERE user_id = ? AND conversation_id = ? AND status IN ('queued','running','waiting_approval','executing')`
-  ).all(userId, conversationId) as Array<{ id?: string }>;
-  let cancelled = 0;
-  rows.forEach((row) => {
-    const id = String(row.id || "");
-    if (id && transitionAgentJob(db, userId, id, "cancel")) cancelled += 1;
-  });
-  return cancelled;
+/** 同一 Job 可 continue 多次。只接受当前会话最新一轮的精确停止请求。 */
+export function cancelAgentJobTurn(
+  db: InstanceType<typeof Database>, userId: string, conversationId: string, jobId: string, turnId: string,
+): boolean {
+  if (!jobId || !turnId) return false;
+  const turn = db.prepare(`SELECT id, job_id, status FROM canvas_agent_turns
+    WHERE user_id=? AND conversation_id=? ORDER BY rowid DESC LIMIT 1`)
+    .get(userId, conversationId) as { id: string; job_id: string; status: string } | undefined;
+  if (turn?.id !== turnId || turn.job_id !== jobId) return false;
+  const job = getAgentJob(db, userId, jobId);
+  if (job?.conversation_id !== conversationId) return false;
+  // 浏览器先 abort 时，close 回调可能已结算该轮。此时只补用户停止标记。
+  if (turn.status === 'aborted' && job.status === 'cancelled') return true;
+  if (turn.status !== 'running' || job.status !== 'running') return false;
+  if (!transitionAgentJob(db, userId, jobId, 'cancel')) return false;
+  finishAgentTurn(db, turnId, { status: 'aborted' });
+  db.prepare("UPDATE canvas_agent_jobs SET watching_node_ids='[]' WHERE id=? AND user_id=?").run(jobId, userId);
+  return true;
 }
 
 /** 心跳停了、又没结束的作业。重连时用它判断「这轮是不是已经丢了」。 */

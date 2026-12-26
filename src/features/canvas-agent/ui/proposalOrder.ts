@@ -1,4 +1,21 @@
-import type { ProposalStatus } from '../types';
+import type { ActionProposal, CanvasNodeSnapshot, ProposalStatus } from '../types';
+import { mediaRunState } from '../core/effectLedger';
+import { runNodeIdsOf } from '../core/jobPlan';
+
+// 仅重试仍可运行的真实节点。结构操作、已生成或仍在处理的付费任务不能再放行。
+export function retryRunActions(
+  proposal: Pick<ActionProposal, 'actions' | 'idMap'>, nodes: readonly CanvasNodeSnapshot[],
+  sessionIds: Record<string, string>,
+) {
+  const ids = runNodeIdsOf(proposal.actions).map(id => proposal.idMap?.[id] || sessionIds[id] || id);
+  return [...new Set(ids)].flatMap(nodeId => {
+    const node = nodes.find(n => n.id === nodeId);
+    if (!node || node.locked || node.deprecated || node.running
+      || /^(done|running|processing|pending|queued)$/i.test(String(node.runStatus))
+      || mediaRunState(node) === 'generated') return [];
+    return [{ type: 'execute_node_skill' as const, nodeId }];
+  });
+}
 
 /**
  * 停靠面板：top 72 + bottom 16 + 顶栏 58 + 输入区 124 + 消息区内边距 50 = 320。
@@ -19,6 +36,16 @@ const DISPLAY_TIER: Record<ProposalStatus, number> = {
   expired: 2,
   discarded: 2,
 };
+
+export function proposalTimelineStep(status: ProposalStatus, count: number) {
+  const labels: Record<ProposalStatus, string> = {
+    pending: '待确认', applying: '执行中', applied: '已应用', partial: '部分完成',
+    discarded: '已丢弃', expired: '已过期', exec_failed: '执行失败', failed: '失败',
+  };
+  const state = status === 'pending' || status === 'applying' ? 'active' as const
+    : status === 'failed' || status === 'exec_failed' ? 'failed' as const : 'done' as const;
+  return { label: '提案 ' + count + ' 项 · ' + labels[status], state };
+}
 
 export function proposalDisplayTier(status: ProposalStatus): number {
   return DISPLAY_TIER[status];

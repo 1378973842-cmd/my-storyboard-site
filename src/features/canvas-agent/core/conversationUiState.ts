@@ -232,7 +232,8 @@ export function shouldAutoExpireRunApproval(
   proposalStatus?: string | null,
   phase: 'restore' | 'live' = 'restore',
 ): boolean {
-  if (proposalStatus === 'discarded') return true;
+  if (proposalStatus === 'discarded' || proposalStatus === 'expired'
+    || (phase === 'restore' && proposalStatus === 'exec_failed')) return true;
   const ids = [...new Set(targetIds.map((id) => String(id || '').trim()).filter(Boolean))];
   if (!ids.length) return true;
   const liveNodes = ids

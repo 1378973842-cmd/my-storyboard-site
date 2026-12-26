@@ -45,6 +45,9 @@ export function initCanvasAgentTurnSchema(db: InstanceType<typeof Database>): vo
   `);
 }
 
+// 与持久化的 turn 主键一一对应，显式停止只中止这一条请求。
+export const activeTurnControllers = new Map<string, AbortController>();
+
 export function startAgentTurn(
   db: InstanceType<typeof Database>,
   input: {
@@ -91,7 +94,7 @@ export function finishAgentTurn(
     `UPDATE canvas_agent_turns
      SET status = ?, error = ?, reply_chars = ?, proposal_actions = ?,
          ended_at = ?, latency_ms = ? - started_at
-     WHERE id = ?`
+     WHERE id = ? AND status = 'running'`
   ).run(
     input.status,
     String(input.error || "").slice(0, 500),

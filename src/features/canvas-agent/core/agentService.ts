@@ -21,6 +21,7 @@ export type AgentStreamRequest = {
   citedNodeIds?: readonly string[];
   askAnswer?: AgentChatMessage['askAnswer'];
   watchingNodeIds?: string[];
+  askBinding?: { jobId: string; turnId: string };
   askAnswers?: AgentChatMessage['askAnswers'];
   continueJobId?: string;
   regenerate?: boolean;
@@ -62,6 +63,7 @@ export async function streamCanvasAgent(request: AgentStreamRequest): Promise<vo
     body: JSON.stringify(approval ? {
       canvasId: request.snapshot.canvasId,
       conversationId: request.conversationId,
+      askBinding: request.askBinding,
       model: request.model,
       playbookId: request.playbookId,
       askAnswer: request.askAnswer,
@@ -71,6 +73,7 @@ export async function streamCanvasAgent(request: AgentStreamRequest): Promise<vo
       model: request.model,
       canvasId: request.snapshot.canvasId,
       conversationId: request.conversationId,
+      askBinding: request.askBinding,
       playbookId: request.playbookId,
       mode: request.mode,
       ...(request.approvalMode ? { approvalMode: request.approvalMode } : {}),
@@ -81,8 +84,8 @@ export async function streamCanvasAgent(request: AgentStreamRequest): Promise<vo
       visionImages: visionImageUrlsForTurn(request.snapshot, request.message, request.citedNodeIds)
         .concat((request.attachments || []).filter((item) => item.media === 'image').map((item) => item.url)),
       runStates: Object.fromEntries(request.snapshot.nodes.map((node) => [node.id, mediaRunState(node)])),
-      messages: request.messages.map(({ role, content, askAnswer, askAnswers }) => ({
-        role,
+      messages: request.messages.map(({ id, role, content, askAnswer, askAnswers }) => ({
+        id, role,
         content: askAnswer || askAnswers?.length ? '' : content,
         ...(askAnswers?.length ? { askAnswers } : askAnswer ? { askAnswer } : {}),
       })),
@@ -108,42 +111,42 @@ export async function streamCanvasAgent(request: AgentStreamRequest): Promise<vo
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = '';
-  while (true) {
-    const { value, done } = await reader.read();
-    buffer += decoder.decode(value, { stream: !done });
-    const blocks = buffer.split(/\r?\n\r?\n/);
-    buffer = blocks.pop() || '';
-    for (const block of blocks) {
-      const data = block
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).trim())
-        .join('\n');
-      const event = parseEvent(data);
-      if (event) request.onEvent(event);
-      if (event?.type === 'done') {
-        // done 已是终帧，底层连接可能仍未收到 EOF。
-        void reader.cancel().catch(() => {});
-        return;
-      }
-    }
-    if (done) break;
-  }
-  if (buffer.trim()) {
-    const data = buffer.replace(/^data:\s*/gm, '').trim();
+  const consume = (block: string) => {
+    const data = block.split(/\r?\n/).filter(line => line.startsWith('data:'))
+      .map(line => line.slice(5).trim()).join('\n');
     const event = parseEvent(data);
     if (event) request.onEvent(event);
+    return event?.type === 'done' || event?.type === 'error';
+  };
+  let buffer = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || '';
+      if (blocks.some(consume)) return;
+      if (!done) continue;
+      if (buffer.trim() && consume(buffer)) return;
+      request.signal?.throwIfAborted();
+      const error = '连接意外中断，未收到本轮结果。请刷新核对进度后重试。';
+      request.onEvent({ type: 'error', error });
+      throw new Error(error);
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }
 
 /** 用户主动取消这一轮。走显式接口，不能用连接断开代替：刷新、断网也会断连接。 */
-export async function cancelAgentTurn(conversationId: string): Promise<void> {
-  if (!conversationId) return;
+export async function cancelAgentTurn(conversationId: string, target: { jobId: string; turnId: string }): Promise<void> {
+  if (!conversationId || !target.jobId || !target.turnId) return;
   const response = await fetch(`/api/canvas-agent/conversations/${encodeURIComponent(conversationId)}/cancel`, {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(target),
   });
   if (!response.ok) {
     throw new Error(`取消留痕失败 (${response.status})`);

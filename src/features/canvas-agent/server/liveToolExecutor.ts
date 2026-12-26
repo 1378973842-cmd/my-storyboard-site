@@ -40,7 +40,7 @@ import {
   readTaskState,
   setTaskNextAction,
   setTaskPreparing,
-  writeTaskArtifact,
+  AgentWorkspaceWrites,
   type TaskArtifactKind,
   type TaskStep,
 } from './taskLedger.js';
@@ -51,6 +51,7 @@ export type LiveToolContext = {
   conversationId: string;
   styleSentence?: string;
   acceptedPlanId?: string;
+  workspaceWrites?: AgentWorkspaceWrites;
   requestedPlaybookId: string;
   effectivePlaybookId: string;
   runtimePlaybooks: AgentPlaybook[];
@@ -126,6 +127,51 @@ export function assertAgentCanvasWrite(nodes: Record<string, unknown>[], ops: Ca
     } else {
       throw new Error('Agent 不支持直接删除节点或替换整板连线。');
     }
+  }
+}
+
+class CanvasWriteConflict extends Error {
+  readonly status = 409;
+}
+
+/** 写回前只比较这次要覆盖的字段。整批校验通过后同步提交，失败不推进基线。 */
+export class AgentCanvasWrites {
+  private readonly baseline = new Map<string, Record<string, unknown>>();
+
+  constructor(nodes: Record<string, unknown>[]) {
+    for (const node of nodes) if (node.id) this.baseline.set(String(node.id), structuredClone(node));
+  }
+
+  apply<T>(latest: Record<string, unknown>[], ops: CanvasPatchOp[], commit: () => T): T {
+    assertAgentCanvasWrite(latest, ops);
+    const live = new Map(latest.map(node => [String(node.id), node]));
+    const changed = new Map<string, Record<string, unknown>>();
+    for (const op of ops) {
+      if (op.op !== 'patch_node' && op.op !== 'upsert_node') continue;
+      const id = String(op.op === 'patch_node' ? op.nodeId : op.node.id).trim();
+      const patch = op.op === 'patch_node' ? op.patch : op.node;
+      const base = this.baseline.get(id);
+      const current = live.get(id);
+      if (!base && !current && (op.op === 'upsert_node' || changed.has(id))) {
+        if (patch.workspaceDocKey && [...this.baseline.values()].some(node => node.workspaceDocKey === patch.workspaceDocKey)) {
+          throw new CanvasWriteConflict('画布写入冲突：原文档节点已删除或解除绑定，未重建。');
+        }
+        changed.set(id, { ...changed.get(id), ...patch });
+        continue;
+      }
+      if (!base || !current || (base.type ?? base.nodeType) !== (current.type ?? current.nodeType)) {
+        throw new CanvasWriteConflict(`画布写入冲突：节点 ${id} 已新增、删除或变更类型，未覆盖。请核对画布后再操作。`);
+      }
+      const conflicts = Object.keys(patch).filter(key => !isDeepStrictEqual(base[key], current[key]));
+      if (conflicts.length) {
+        throw new CanvasWriteConflict(`画布写入冲突：节点 ${id} 的 ${conflicts.join('、')} 已被修改，未覆盖。请保留用户编辑并确认后再修改。`);
+      }
+      // 不能拿整份当前节点当新基线，否则写标题可能顺便放行用户改过的提示词。
+      changed.set(id, { ...(changed.get(id) || base), ...patch });
+    }
+    const result = commit();
+    for (const [id, next] of changed) this.baseline.set(id, structuredClone(next));
+    return result;
   }
 }
 
@@ -239,6 +285,7 @@ async function loadSkillHandler(ctx: LiveToolContext, args: Record<string, unkno
 async function readTaskArtifactHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const slice = readTaskArtifactSlice(ctx.conversationId, String(args.kind || ''), args.offset, args.limit ?? args.length,
     ctx.canvasId, { startLine: args.startLine, endLine: args.endLine });
+  (ctx.workspaceWrites ??= new AgentWorkspaceWrites(ctx.conversationId, ctx.canvasId)).observed(slice);
   return { content: JSON.stringify(slice.exists === false
     ? { ok: true, kind: 'refs', exists: false, content: '' }
     : { status: 'ok', ...slice }) };
@@ -395,18 +442,9 @@ export function projectWorkspaceBody(ctx: LiveToolContext, kind: 'draft' | 'stor
 
 async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const kind = args.kind as TaskArtifactKind;
-  const expectedVersion = args.expectedVersion !== undefined && args.expectedVersion !== null && args.expectedVersion !== ''
-    ? Number(args.expectedVersion)
-    : undefined;
-  const written = writeTaskArtifact(
-    ctx.conversationId,
-    kind,
-    String(args.content || ''),
-    args.mode === 'append' || Boolean(args.append),
-    {
-      canvasId: ctx.canvasId,
-      ...(expectedVersion !== undefined && Number.isFinite(expectedVersion) ? { expectedVersion } : {}),
-    },
+  const workspace = ctx.workspaceWrites ??= new AgentWorkspaceWrites(ctx.conversationId, ctx.canvasId);
+  const written = workspace.write(
+    kind, String(args.content || ''), args.mode === 'append' || Boolean(args.append), args.expectedVersion,
   );
   if (written.ok === false) {
     return {
@@ -429,8 +467,10 @@ async function writeTaskArtifactHandler(ctx: LiveToolContext, args: Record<strin
     if (kind === 'storyboard') ctx.persistFacts({ storyboard_written: Boolean(text.trim()) });
     try {
       projection = projectWorkspaceBody(ctx, kind, text, written.version);
-    } catch {
-      projection = { projectionSkipped: 'failed', hint: '文档已保存，画布同步失败。请勿重复追加正文。' };
+    } catch (error) {
+      projection = error instanceof CanvasWriteConflict
+        ? { projectionSkipped: 'conflict', hint: '文档已保存，画布节点另有编辑，未覆盖。请勿重复追加正文。' }
+        : { projectionSkipped: 'failed', hint: '文档已保存，画布同步失败。请勿重复追加正文。' };
     }
   }
   ctx.notifyArtifactsUpdated();
@@ -1141,9 +1181,8 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
       model: 'ffmpeg',
       ...media,
     };
-    const updatedNode: Record<string, unknown> = { ...existingReuseNode, ...patch };
     const patched = ctx.patchCanvas([{ op: 'patch_node', nodeId: resolvedReuseId, patch }]);
-    ctx.notifyCanvasMutation([updatedNode], patched.connections, patched.updated_at);
+    ctx.notifyCanvasMutation(patched.nodes, patched.connections, patched.updated_at);
     return { content: JSON.stringify({ ok: true, reused: true, nodeId: resolvedReuseId, type: 'video', ...media }) };
   }
   const node: Record<string, unknown> = {

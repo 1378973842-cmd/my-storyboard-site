@@ -9,6 +9,7 @@ import {
   parseTextLlmResponseBody,
   postTextLlm,
   resolveTextLlmEnv,
+  unwrapTextLlmResponseData,
 } from '../../../services/canvasTextLlmBridge.js';
 
 /**
@@ -16,7 +17,7 @@ import {
  * 已确认决定、已约定偏好、关键取舍。
  * 节点状态/游标/todo 不压：它们在账本文件与 [task_state] 里，压进历史会重复且过期。
  */
-export type HistoryTurn = { role: 'user' | 'assistant' | 'system'; content: string };
+export type HistoryTurn = { id?: string; role: 'user' | 'assistant' | 'system'; content: string };
 
 export type CompactedHistory = {
   kept: HistoryTurn[];
@@ -61,7 +62,8 @@ export type CompactHistoryLlmOptions = {
 const DIGEST_ITEM_MAX = 120;
 const DIGEST_MAX = 2600;
 const DEFAULT_KEEP_LAST = 16;
-const COMPACT_CACHE_VERSION = 'v2';
+// v2 的非 Responses 摘要未验证 finish_reason，不能继续作为滚动种子。
+const COMPACT_CACHE_VERSION = 'v3';
 
 /** 前台与后台预压缩共用同一边界。只缩短原有保留窗口，至少留下最近 4 条。 */
 export function resolveCompactKeep(turns: readonly HistoryTurn[], stage: string, availableInput: number): number {
@@ -241,7 +243,7 @@ function formatLlmCompactDigest(rawSummary: string, omitted: boolean): string {
   const cleaned = String(rawSummary || '')
     .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
     .trim();
-  if (!cleaned) return '';
+  if (!cleaned || /<think(?:ing)?>/i.test(cleaned) || !/[\p{L}\p{N}]/u.test(cleaned)) return '';
   const now = new Date().toISOString().slice(0, 16).replace('T', ' ');
   const header = [
     `[history_summary] 本块记录截至 ${now} 的结构化语义摘要。`,
@@ -250,8 +252,7 @@ function formatLlmCompactDigest(rawSummary: string, omitted: boolean): string {
     '',
   ].join('\n');
   const full = `${header}${cleaned}`;
-  if (full.length <= DIGEST_MAX) return full;
-  return `${full.slice(0, DIGEST_MAX - 10)}…（更早的略）`;
+  return full.length <= DIGEST_MAX ? full : '';
 }
 
 const COMPACT_SYSTEM_PROMPT = `你是长对话语义压缩器。请把给定的早期对话历史压缩为紧凑、可核对的 4 段结构化中文摘要，总字数严格控制在 1800 字以内。
@@ -305,6 +306,13 @@ export async function compactHistoryWithLlm(
   const kept = turns.slice(turns.length - keep);
   const hash = computeHistoryHash(older);
   const budgetMs = resolveCompactTimeoutMs(options.timeoutMs);
+  let outboundModel: string | undefined;
+  // 不把残句、异常或正则猜测写回缓存，也不据此丢弃当前请求的早期历史。
+  const preserveHistory = (fallbackReason: string): CompactHistoryLlmResult => ({
+    kept: [...turns], digest: '', source: 'none', mode: 'none', hash,
+    olderCount: older.length, keptCount: turns.length, digestChars: 0,
+    durationMs: elapsed(), fallbackReason, outboundModel,
+  });
   const pending = options.pendingCache;
   if (pending && !(options.cached?.hash === hash && options.cached.digest.trim())) {
     // 前台等待和后续补压缩共用一个截止时间，后台只负责落库，不直接复用它的 kept。
@@ -314,10 +322,12 @@ export async function compactHistoryWithLlm(
         pending.flight,
         new Promise<void>(resolve => { timer = setTimeout(resolve, budgetMs); }),
       ]);
+      options = { ...options, cached: pending.read() };
+    } catch {
+      return preserveHistory('cache_unavailable');
     } finally {
       clearTimeout(timer);
     }
-    options = { ...options, cached: pending.read() };
   }
   if (options.cached && options.cached.hash === hash && String(options.cached.digest || '').trim()) {
     const cachedDigest = options.cached.digest;
@@ -333,31 +343,15 @@ export async function compactHistoryWithLlm(
       durationMs: elapsed(),
     };
   }
-  let outboundModel: string | undefined;
-  const regexFallback = (fallbackReason: string): CompactHistoryLlmResult => {
-    const res = compactHistory(turns, keep);
-    return {
-      ...res,
-      source: 'regex',
-      mode: 'regex',
-      hash,
-      olderCount: older.length,
-      keptCount: res.kept.length,
-      digestChars: res.digest.length,
-      durationMs: elapsed(),
-      fallbackReason,
-      outboundModel,
-    };
-  };
   const targetModel = String(
     process.env.CANVAS_AGENT_COMPACT_MODEL || options.model || 'gemini-3.5-flash',
   ).trim() || 'gemini-3.5-flash';
   const isFake = String(process.env.TEXT_LLM_PROVIDER || '').trim().toLowerCase() === 'fake';
   let env: { apiBase: string; apiKey: string } = { apiBase: '', apiKey: '' };
   if (!options.summarizeWithLlm) {
-    if (isFake) return regexFallback('fake_provider');
+    if (isFake) return preserveHistory('fake_provider');
     env = resolveTextLlmEnv(targetModel);
-    if (!env.apiBase || !env.apiKey) return regexFallback('missing_llm_env');
+    if (!env.apiBase || !env.apiKey) return preserveHistory('missing_llm_env');
   }
 
   const prevCount = typeof options.cached?.compactedCount === 'number' && Number.isFinite(options.cached.compactedCount)
@@ -396,12 +390,12 @@ export async function compactHistoryWithLlm(
     userPrompt = `请将上一版结构化摘要与本次新滑入的对话合并为最新摘要：\n\n${llmInput}`;
   } else {
     llmInput = transcript.text;
-    if (!llmInput.trim()) return regexFallback('empty_transcript');
+    if (!llmInput.trim()) return preserveHistory('empty_transcript');
     userPrompt = `请压缩以下早期对话：\n\n${llmInput}`;
   }
 
   const timeoutMs = budgetMs - elapsed();
-  if (timeoutMs <= 0) return regexFallback('compact_deadline');
+  if (timeoutMs <= 0) return preserveHistory('compact_deadline');
   outboundModel = normalizeTextLlmModel(targetModel);
   try {
     let rawSummary = '';
@@ -414,7 +408,7 @@ export async function compactHistoryWithLlm(
         { role: 'user', content: userPrompt },
       ], [], false, AbortSignal.timeout(timeoutMs), { reasoningEffort: 'low', maxOutputTokens: 4096 });
       const choice = (summary.choices as Array<{ finish_reason?: string }>)?.[0];
-      if (choice?.finish_reason !== 'stop') return regexFallback('incomplete_summary');
+      if (summary.error || choice?.finish_reason !== 'stop') return preserveHistory('incomplete_summary');
       rawSummary = extractTextLlmMessageContent(targetModel, summary);
     } else {
       const routedModel = normalizeTextLlmModel(targetModel);
@@ -437,15 +431,15 @@ export async function compactHistoryWithLlm(
         { signal: AbortSignal.timeout(timeoutMs) },
       );
       const rawText = await response.text();
-      if (!response.ok) {
-        throw new Error(`compact LLM HTTP ${response.status}: ${rawText.slice(0, 160)}`);
-      }
-      const parsed = parseTextLlmResponseBody(rawText);
+      if (!response.ok) return preserveHistory('compact_http_' + response.status);
+      const parsed = unwrapTextLlmResponseData(parseTextLlmResponseBody(rawText));
+      const choice = (parsed.choices as Array<{ finish_reason?: string }>)?.[0];
+      if (parsed.error || choice?.finish_reason !== 'stop') return preserveHistory('incomplete_summary');
       rawSummary = extractTextLlmMessageContent(routedModel, parsed);
     }
     const omitted = transcript.omitted || (canRoll && options.cached!.digest.includes(COMPACT_COVERAGE_NOTICE));
     const digest = formatLlmCompactDigest(rawSummary, omitted);
-    if (!digest) return regexFallback('empty_summary');
+    if (!digest) return preserveHistory('empty_summary');
     try {
       options.onPersistCache?.({
         hash,
@@ -471,7 +465,7 @@ export async function compactHistoryWithLlm(
     };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    console.warn('[canvas-agent] compactHistoryWithLlm fallback to regex:', reason);
-    return regexFallback(reason);
+    console.warn('[canvas-agent] 压缩失败，保留历史');
+    return preserveHistory(reason);
   }
 }

@@ -182,6 +182,32 @@ function exerciseEditor() {
   find('.video-spec').dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',bubbles:true}));
   check(find('.video-spec-panel').hidden, 'Escape');
 
+  selected.add(preset.id);
+  const staleDock = imageGenDockEl;
+  Object.assign(preset, { apiProvider:'runninghub', model:'happywan-prime', prompt:'远端已更新',
+    resolution:'4k', aspectRatio:'DCI', duration:9, count:4, generateAudio:false, dynamicRange:'hdr' });
+  syncGeneratorDockFieldsIntoNode(preset);
+  check(preset.count === 4 && preset.model === 'happywan-prime', 'stale dock cannot overwrite remote parameters');
+  syncImageGenDock();
+  check(!staleDock.isConnected && find('.video-model').value === preset.model && find('.video-duration').value === '9'
+    && find('[data-spec-count]').textContent === '4×' && find('[data-video-field="dynamicRange"]').value === 'hdr'
+    && find('[data-video-toggle="generateAudio"]').getAttribute('aria-pressed') === 'false'
+    && promptEditorValue(find('.gen-dock-prompt')) === preset.prompt, 'in-place remote merge refreshes mounted dock');
+  const currentDock = imageGenDockEl;
+  click('[data-count-delta="1"]');
+  syncImageGenDock();
+  check(currentDock === imageGenDockEl && preset.count === 5, 'unrelated sync keeps a locally edited dock');
+  Object.assign(preset, { draft:true, returnLastFrame:true, referenceTaskType:'edit', bitrateMode:'high' });
+  const provider = find('.video-provider');
+  provider.value = 'other';
+  provider.dispatchEvent(new Event('change', {bubbles:true}));
+  check(preset.model === 'hailuo-h3' && preset.resolution === '768P' && preset.aspectRatio === 'adaptive'
+    && ['draft','returnLastFrame','referenceTaskType','dynamicRange','bitrateMode'].every(key => !(key in preset))
+    && !find('[data-video-toggle="generateAudio"]'), 'provider and model switches share option reset');
+  preset.prompt = '普通模型远端更新';
+  syncImageGenDock();
+  check(promptEditorValue(find('.gen-dock-prompt')) === preset.prompt, 'remote prompt refresh without mention support');
+
   // Exercise the real remount and teardown paths, including the document-level select portal.
   const menuSignals = new Set();
   const add = EventTarget.prototype.addEventListener;
@@ -223,6 +249,52 @@ function exerciseEditor() {
   } finally {
     EventTarget.prototype.addEventListener = add;
   }
+  const player = (url, native = false) => {
+    const root = document.createElement('div');
+    root.className = 'node';
+    root.dataset.id = preset.id;
+    root.innerHTML = native
+      ? '<div class="video-player-wrap"><video></video>' + videoFrameControlsHtml() + '<button class="btn-capture-frame"></button></div>'
+      : '<div class="gen-stage-hero">' + genStageVideoPlayerHtml(url) + '</div>';
+    const video = root.querySelector('video');
+    video.preload = 'none';
+    video.dataset.url = url;
+    Object.defineProperties(video, {duration:{value:10}, currentTime:{value:2,writable:true}, readyState:{value:1}});
+    nodesEl.append(root);
+    if(native) bindVideoCaptureFrame(root, preset);
+    else bindGenStageVideoPlayers(root, preset);
+    return {root, video, mute:root.querySelector('[data-video-action="mute"]'), clock:root.querySelector('.gen-stage-video-tcur')};
+  };
+  const asset = 'data:video/mp4;base64,AAAA';
+  const before = player(asset);
+  for(let i=0; i<5; i++) refreshGeneratorInputViews();
+  check(before.root.querySelector('video') === before.video, 'unrelated text input retains stage and player');
+  const fresh = player(asset);
+  const fav = fresh.root.querySelector('[data-action="fav"]');
+  fav.onclick = () => { fav.dataset.clicked = '1'; };
+  transplantNodeMediaElement(before.root, fresh.root, preset);
+  const liveVideo = fresh.root.querySelector('video');
+  check(liveVideo === before.video && !before.mute.onclick && !fresh.video.ontimeupdate, 'old controls and detached video unbound');
+  liveVideo.muted = false;
+  fresh.mute.click();
+  fav.click();
+  check(liveVideo.muted && fav.dataset.clicked === '1', 'fresh controls target transplanted video and retain favorites');
+  liveVideo.currentTime = 6;
+  liveVideo.dispatchEvent(new Event('timeupdate'));
+  check(fresh.clock.textContent.startsWith('00:06') && before.clock.textContent.startsWith('00:02'), 'only current playback clock advances');
+  const replacement = player('data:video/mp4;base64,BBBB');
+  transplantNodeMediaElement(fresh.root, replacement.root, preset);
+  check(replacement.root.querySelector('video') === replacement.video && !liveVideo.ontimeupdate
+    && liveVideo.__aspectEvents.signal.aborted, 'different URL retires old player and load callbacks');
+  const native = player(asset, true), nativeNext = player(asset, true);
+  transplantNodeMediaElement(native.root, nativeNext.root, {type:'image', id:preset.id});
+  native.video.currentTime = 7;
+  native.video.dispatchEvent(new Event('timeupdate'));
+  check(nativeNext.clock.textContent.startsWith('00:07') && native.clock.textContent.startsWith('00:02'), 'native captured video uses current frame controls');
+  const second = player(asset, true);
+  second.root.dataset.id = 'second';
+  const states = captureMediaPlaybackStates();
+  check(states.size === 3, 'distinct players using one URL retain independent state');
   return checks;
 }
 
@@ -236,19 +308,32 @@ let saves=0, sparkAtPickerState=null;
 const scheduleSave=()=>saves++, touchBoardInteraction=()=>{};
 const langIsEn=()=>false, tr=s=>s, escapeHtml=s=>s, escapeAttr=s=>s;
 const canvasThumbUrl=()=> 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=';
-const resolveVideoProviderId=s=>s, providerVideoModels=()=>DEFAULT_VIDEO_MODELS, uniqueModels=ids=>[...new Set(ids)];
+const resolveVideoProviderId=s=>s, providerVideoModels=id=>id==='other'?['hailuo-h3']:DEFAULT_VIDEO_MODELS, uniqueModels=ids=>[...new Set(ids)];
 const noop=()=>{}, agentPendingRunState=()=>({label:'生成'}), hasUpstreamLoop=()=>false;
 const agentGenRunActionsHtml=noop, cascadeBtnHtml=()=>'', retryBarHtml=()=>'';
-const videoProviderOptions=()=>'<option>RunningHub</option>';
+const videoProviderOptions=id=>'<option value="runninghub">RunningHub</option><option value="other" '+(id==='other'?'selected':'')+'>Other</option>';
 const renderGenDockImageInputs=noop, annotateVideoDockFrameRoles=noop, bindCascadeButtons=noop;
 const morphEmptyGenStageToConsoleRatio=noop;
 let imageGenDockNodeId='', imageGenDockEl, textSelectionGuard=null;
-const board=document.body, canvasRoot=board, nodesEl=null, disposers=[];
+const board=document.body, canvasRoot=board, nodesEl=document.createElement('div'), disposers=[];
+board.append(nodesEl);
+const selected=new Set(), tempLink=null, dragNode=null, isImageEditOpen=()=>false, isEditableTarget=()=>false;
+const nodeShowsGenDock=()=>true, syncImageActionBar=noop, syncFrameGroupActionBar=noop, syncTextNodeChrome=noop;
+const positionImageGenDock=noop, syncConnectedImageBatchMembership=noop, isGeneratorLikeNode=n=>n.type==='video';
+const isNineGridAgentType=()=>false, renderPromptPreview=noop, refreshLoopImageInputViews=noop;
+const refreshGenStage=()=>{throw Error('unexpected player rebuild')}, videoTrimState=null, isOutputUrlFavorited=()=>false;
 const scheduleImageGenDockFollow=noop, refreshIcons=noop;
 ${section('function on(target, type, handler, opts)', '// ---- Custom tooltip')}
 ${section('function bindScrollableText(', 'function startLLMPaneResize(')}
 ${section('function playCanvasChromeEnter(', 'function positionImageGenDock(')}
-${section('function remountImageGenDock(', 'function syncImageGenDock(')}
+${section('function remountImageGenDock(', 'function resolveImageActionBarTarget(')}
+${section('function syncGeneratorDockFieldsIntoNode(', 'async function runGenerator(')}
+${section('function softRefreshGeneratorInputLists(', 'function refreshDownstreamGenConsumers(')}
+${section('function refreshGeneratorInputViews(', 'function refreshLoopImageInputViews(')}
+${section('function captureMediaPlaybackState(', 'function safeRender(')}
+${section('function bindGenStageVideoPlayers(', 'function genStageHeroMediaHtml(')}
+${section('function bindVideoCaptureFrame(', 'function videoTrimRangeSecs(')}
+${section('function applyNaturalAspectFromImg(', 'function applyNaturalAspectToGenTile(')}
 const CANVAS_MEDIA_OUTPUT_TYPES=['video'], isGenConsoleNode=()=>true, generatorPreviewUrls=n=>n.previews;
 const outputImageName=s=>s, outputUrlValue=s=>s, isImageStackNode=n=>n.type==='stack', isMxShellFamilyAgent=()=>false;
 ${section('const DEFAULT_VIDEO_MODELS', 'const AGENT_VIDEO_PARAM_CLAMP_REASONS')}
@@ -282,7 +367,7 @@ try {
   assert.equal(result.status, 0, result.error?.message);
   const output = result.stdout.match(/<body>([^<]*)<\/body>/)?.[1];
   assert.match(output || '', /^PASS \d+$/, output || 'Browser harness did not finish');
-  console.log('check-seedance-at-mention:', output, 'DOM checks (picker, capsules, reorder, lazy migration, stale inputs, presets, counter, dock teardown)');
+  console.log('check-seedance-at-mention:', output, 'DOM checks (picker, capsules, reorder, lazy migration, stale inputs, presets, counter, dock teardown, remote sync, player bindings)');
 } finally {
   fs.rmSync(dir, { recursive:true, force:true, maxRetries:4 });
 }

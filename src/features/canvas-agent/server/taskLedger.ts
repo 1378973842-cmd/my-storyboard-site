@@ -222,8 +222,7 @@ function readVersionsMap(dir: string): Record<string, WorkspaceFileVersionEntry>
   }
 }
 
-function getFileVersionEntry(dir: string, relName: string): WorkspaceFileVersionEntry {
-  const versions = readVersionsMap(dir);
+function getFileVersionEntry(dir: string, relName: string, versions = readVersionsMap(dir)): WorkspaceFileVersionEntry {
   const existing = versions[relName];
   if (existing && existing.version > 0) return existing;
   const abs = path.join(dir, relName);
@@ -433,6 +432,39 @@ function applyNextActionForCurrent(state: TaskState): void {
     nodeIds,
     at: Date.now(),
   };
+}
+
+/** 本轮所有写路径共用一份文件版本。后台读盘、失败回执和模型猜出的版本不能推进基线。 */
+export class AgentWorkspaceWrites {
+  private readonly versions = new Map<TaskArtifactKind, number>();
+
+  constructor(private readonly conversationId: string, private readonly canvasId: string) {
+    const dir = canvasId ? workspaceDir(canvasId) : taskDir(conversationId);
+    const entries = readVersionsMap(dir);
+    for (const kind of Object.keys(ARTIFACT_FILES) as TaskArtifactKind[]) {
+      this.versions.set(kind, getFileVersionEntry(dir, ARTIFACT_FILES[kind], entries).version);
+    }
+  }
+
+  observed(slice: TaskArtifactSlice) {
+    // 旧会话文件尚未迁入共享目录，不能用旧文件的 v1 代替共享文件的 v0。
+    if (slice.shared === Boolean(this.canvasId)) this.versions.set(slice.kind, slice.version);
+  }
+
+  write(kind: TaskArtifactKind, content: string, append = false, explicit?: unknown): WriteArtifactResult {
+    const version = this.versions.get(kind);
+    if (version === undefined) throw new Error('未知的产物类型');
+    const expectedVersion = explicit === undefined ? version : explicit;
+    if (typeof expectedVersion !== 'number' || !Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
+      throw new Error('expectedVersion 必须是非负整数，请先读回当前文档。');
+    }
+    if (expectedVersion > version) throw new Error('工作区版本冲突，请先 read_task_artifact 重读文档，不能跳过版本校验。');
+    const written = writeTaskArtifact(this.conversationId, kind, content, append, {
+      canvasId: this.canvasId, expectedVersion,
+    });
+    if (written.ok) this.versions.set(kind, written.version);
+    return written;
+  }
 }
 
 export function writeTaskArtifact(

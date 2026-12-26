@@ -94,7 +94,8 @@ export function evaluateAutoWake(input: AutoWakeInput): AutoWakeDecision {
   const nodeById = new Map(input.nodes.map((node) => [String(node.id || ''), node]));
   const watched = [...new Set(input.watchedIds)];
   const fallback = [...new Set(input.fallbackIds)].filter((id) => nodeById.has(id));
-  const targets = watched.length ? watched : fallback;
+  // 已删除的监听对象不再阻塞同批任务。整批消失时也不能接管无关的备用目标。
+  const targets = watched.length ? watched.filter(id => nodeById.has(id)) : fallback;
   const signature = [...targets].sort().join(',');
   if (!targets.length) return { action: 'wait', reason: 'no-targets', targets, done: [], failed: [], waiting: 0, signature };
   if (input.streaming) return { action: 'wait', reason: 'streaming', targets, done: [], failed: [], waiting: 0, signature };

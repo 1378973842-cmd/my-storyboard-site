@@ -15,6 +15,7 @@ import { agentPlaybooks, isCombatPlaybookId, isProductionPlaybook } from '../too
 
 
 
+import { isDeepStrictEqual } from 'node:util';
 import multer from 'multer';
 import JSZip from 'jszip';
 import { decodeUploadFilename } from '../../../lib/decodeUploadFilename.js';
@@ -38,7 +39,8 @@ import { createCanvasAgentConversation, deleteCanvasAgentConversation, getOwnedC
 import { queryBillingSummary } from './llmUsageStore.js';
 
 import { listRecentTraces, listTurnTraces, type AgentTraceRow } from './agentTraceStore.js';
-import { appendAgentJobObservation, cancelActiveJobsForConversation, createAgentJob, getAgentJob, latestWatchingJob, listAgentJobs, reconcileAgentJob, setAgentJobWatchingNodeIds, setAgentJobSteps, transitionAgentJob } from './agentJobStore.js';
+import { activeTurnControllers } from './agentTurnStore.js';
+import { appendAgentJobObservation, cancelAgentJobTurn, createAgentJob, getAgentJob, latestWatchingJob, pruneDeletedWatchTargets, listAgentJobs, reconcileAgentJob, setAgentJobWatchingNodeIds, setAgentJobSteps, transitionAgentJob } from './agentJobStore.js';
 import { summarizeAgentTurns } from './agentTurnStore.js';
 import { deleteAgentMemory, listAgentMemory, upsertAgentMemory } from './agentMemoryStore.js';
 
@@ -58,6 +60,28 @@ import { createAgentApiKey, listAgentApiKeys, revokeAgentApiKey } from './agentA
 import { extractPdfText, ScriptDocumentError } from './scriptDocumentText.js';
 import { isTerminalAgentJob } from '../core/jobState.js';
 import { readConversationProgress } from './taskProgress.js';
+
+export function unchangedProposalVideos(
+  snapshot: ReturnType<typeof readCanvasDocumentFile>,
+  nodes: Record<string, unknown>[],
+  edges: Record<string, unknown>[],
+): Set<string> {
+  const ids = new Set<string>();
+  if (!Array.isArray(snapshot?.nodes) || !Array.isArray(snapshot.connections)) return ids;
+  const byId = new Map(snapshot.nodes.map(n => [n.id, n]));
+  const incoming = (list: Record<string, unknown>[], id: string) =>
+    list.filter(e => String(e.targetNodeId ?? e.target ?? e.to ?? '') === id);
+  for (const node of nodes) {
+    const id = String(node.id || '');
+    const prior = byId.get(id);
+    if (!id || node.type !== 'video' || prior?.type !== 'video' || node.locked || node.running ||
+      node.url || node.videoUrl || ['done', 'running', 'queued', 'pending'].includes(String(node.runStatus)) ||
+      (Array.isArray(node.generatedOutputs) && node.generatedOutputs.length)) continue;
+    if (['prompt', 'inputs', 'reference_nodes'].every(k => isDeepStrictEqual(prior[k], node[k])) &&
+      isDeepStrictEqual(incoming(snapshot.connections, id), incoming(edges, id))) ids.add(id);
+  }
+  return ids;
+}
 
 export function registerCanvasAgentAuxRoutes(
   app: Express,
@@ -435,6 +459,15 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           const landedCanvasId = landedTask?.canvasId || landedConversation?.canvas_id || '';
           if (cid && isProductionPlaybook(landedTask?.skill)) {
             const landedIsCombat = isCombatPlaybookId(landedTask?.skill);
+            // 提案可能很晚才结算。只延续本会话上次写入的锚点版本，不覆盖其他会话的登记。
+            let expectedAnchorVersion = landedTask?.artifacts?.anchors?.version ?? 0;
+            const writeAnchors = (content: string) => {
+              const result = writeTaskArtifact(cid, 'anchors', content, false, {
+                canvasId: landedCanvasId, expectedVersion: expectedAnchorVersion,
+              });
+              if (result.ok === false) console.warn('[canvas-agent] 跳过过期提案锚点写回', result.error);
+              else expectedAnchorVersion = result.version;
+            };
             const landedNodes = new Map<string, Record<string, unknown>>();
             try {
               const doc = getCanvas(landedCanvasId, true, { userId: req.authUser?.id || '' });
@@ -472,13 +505,7 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
               updateTaskFacts(cid, anchorFactPatch);
               writeConversationStageData(db, req.authUser?.id || '', cid, { facts: anchorFactPatch });
               if (anchorLines.length >= (landedIsCombat ? 3 : 2)) {
-                writeTaskArtifact(
-                  cid,
-                  'anchors',
-                  ['# 锚点登记（画布已落板）', ...anchorLines].join('\n'),
-                  false,
-                  landedCanvasId ? { canvasId: landedCanvasId } : undefined,
-                );
+                writeAnchors(['# 锚点登记（画布已落板）', ...anchorLines].join('\n'));
               }
             }
             const landedIdMap = (req.body?.idMap && typeof req.body.idMap === 'object' && !Array.isArray(req.body.idMap))
@@ -513,13 +540,7 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
                   ).map((value) => String(value || '').split(':').pop() || '').filter(Boolean);
                   const labels = landedIsCombat ? ['主角锚点', '对手锚点', '场景锚点'] : ['角色锚点', '场景锚点'];
                   if (anchorIds.length) {
-                    writeTaskArtifact(
-                      cid,
-                      'anchors',
-                      ['# 锚点登记（真实节点映射）', ...anchorIds.map((id, i) => `- ${labels[i] || '锚点'} 节点：${id}`)].join('\n'),
-                      false,
-                      landedCanvasId ? { canvasId: landedCanvasId } : undefined,
-                    );
+                    writeAnchors(['# 锚点登记（真实节点映射）', ...anchorIds.map((id, i) => `- ${labels[i] || '锚点'} 节点：${id}`)].join('\n'));
                   }
                 }
               }
@@ -547,12 +568,14 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
                   const doc = getCanvas(conv.canvas_id, true, { userId: req.authUser?.id || '' });
                   const nodes = (Array.isArray(doc.nodes) ? doc.nodes : []) as Array<Record<string, unknown>>;
                   const edges = (Array.isArray(doc.connections) ? doc.connections : []) as Array<Record<string, unknown>>;
-                  const isUnrunVideo = (node: Record<string, unknown>) => String(node.type || '') === 'video'
-                    && !node.url && !node.videoUrl && node.runStatus !== 'done'
-                    && (!Array.isArray(node.generatedOutputs) || node.generatedOutputs.length === 0);
+                  // 换绑是延迟写回。提示词、引用列表和入边必须仍与应用前一致，整组一起更新或跳过。
+                  const before = readCanvasDocumentFile(path.join(
+                    snapshotRoot, safePathPart(conv.canvas_id), `${safePathPart(proposalId)}.json`,
+                  ));
+                  const targets = unchangedProposalVideos(before, nodes, edges);
                   let changed = false;
                   const nextNodes = nodes.map((node) => {
-                    if (!isUnrunVideo(node)) return node;
+                    if (!targets.has(String(node.id))) return node;
                     let prompt = String(node.prompt || '');
                     const inputs = Array.isArray(node.inputs) ? [...node.inputs] : [];
                     const refs = Array.isArray(node.reference_nodes) ? [...node.reference_nodes] : [];
@@ -581,8 +604,7 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
                   });
                   const nextEdges = edges.map((edge) => {
                     const target = String(edge.targetNodeId ?? edge.target ?? edge.to ?? '');
-                    const video = nextNodes.find((node) => String(node.id || '') === target);
-                    if (!video || !isUnrunVideo(video)) return edge;
+                    if (!targets.has(target)) return edge;
                     const currentSource = String(edge.sourceNodeId ?? edge.source ?? edge.from ?? '');
                     const newSource = pairs.get(currentSource);
                     if (!newSource) return edge;
@@ -670,7 +692,8 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
         const completedIds: string[] = [];
         const failedIds: string[] = [];
         const pendingIds: string[] = [];
-        for (const nodeId of job.watching_node_ids) {
+        const watchingNodeIds = pruneDeletedWatchTargets(db, job, nodes);
+        for (const nodeId of watchingNodeIds) {
           const node = nodes.find((item) => String(item.id || '') === nodeId);
           if (!node || node.running || /^(running|queued|pending)$/i.test(String(node.runStatus || ''))) {
             pendingIds.push(nodeId);
@@ -685,7 +708,7 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           else pendingIds.push(nodeId);
         }
         if ((!completedIds.length && !failedIds.length) || pendingIds.length) {
-          return res.json({ needsWakeup: false, hasActiveWorkflow, watchingNodeIds: job.watching_node_ids });
+          return res.json({ needsWakeup: false, hasActiveWorkflow, watchingNodeIds });
         }
         const labelOf = (nodeId: string) => String(nodes.find((item) => String(item.id || '') === nodeId)?.title || nodeId);
         const summary = [
@@ -741,18 +764,17 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
       });
       // 取消要由用户显式发起。不能拿连接断开代替：刷新、断网、切标签页都会断连接。
       app.post('/api/canvas-agent/conversations/:id/cancel', ...protectedRoute, (req, res) => {
-        const marker = setConversationCancelMarker(
-          db,
-          req.authUser?.id || '',
-          req.params.id,
-        );
-        if (!marker) return res.status(404).json({ error: 'Agent 会话不存在' });
-        const cancelledJobs = cancelActiveJobsForConversation(
-          db,
-          req.authUser?.id || '',
-          req.params.id,
-        );
-        return res.json({ ok: true, marker, cancelledJobs });
+        const userId = req.authUser?.id || '';
+        const jobId = String(req.body?.jobId || '').trim();
+        const turnId = String(req.body?.turnId || '').trim();
+        if (!jobId || !turnId) return res.status(400).json({ error: '缺少 jobId 或 turnId' });
+        const marker = db.transaction(() => {
+          if (!cancelAgentJobTurn(db, userId, req.params.id, jobId, turnId)) return null;
+          return setConversationCancelMarker(db, userId, req.params.id);
+        })();
+        if (!marker) return res.status(409).json({ error: '目标轮次已结束或已切换' });
+        activeTurnControllers.get(turnId)?.abort();
+        return res.json({ ok: true, marker, cancelledJobs: 1 });
       });
       // 外部入口（脚本、将来的 MCP）：先建作业再喂消息，聊天接口也可以直接建。
       app.post('/api/canvas-agent/jobs', ...protectedRoute, (req, res) => {
@@ -798,6 +820,16 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           return res.status(400).json({ error: '不支持的事件' });
         }
         const rawResult = req.body?.result;
+        const current = getAgentJob(db, req.authUser?.id || '', req.params.id);
+        if (event === 'cancel' && current?.status === 'running') {
+          return res.status(409).json({ error: '请提供对应的 jobId 和 turnId 停止当前轮次。' });
+        }
+        if (rawResult?.answered || rawResult?.answeredMessageId
+          || (current?.status === 'waiting_approval' && current.result.asks && event !== 'cancel'
+            && !(event === 'finish' && rawResult?.superseded === true)
+            && !(current.result.proposalId && rawResult?.proposalId === current.result.proposalId))) {
+          return res.status(409).json({ error: '请通过原卡片提交回答' });
+        }
         const job = transitionAgentJob(
           db,
           req.authUser?.id || '',

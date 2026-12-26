@@ -159,7 +159,7 @@ import {
 } from './server/conversationStore';
 import {
   appendAgentJobObservation,
-  cancelActiveJobsForConversation,
+  cancelAgentJobTurn,
   createAgentJob,
   getAgentJob,
   initCanvasAgentJobSchema,
@@ -818,8 +818,8 @@ await checkPlanApproval();
   const result = String(long.messages[1].content);
   assert.ok(result.length <= 4000 && JSON.parse(result).truncated);
   const groups = [group('load_skill', 'S'.repeat(65000)), group('read_skill_file', 'F'.repeat(45000)), group('load_skill', 'L'.repeat(40000))];
-  groups[0].assistantText = 'first';
-  const history = groups.map(g => ({ role: 'assistant', content: g.assistantText }));
+  groups[0].messageId = 'first';
+  const history = groups.map(g => ({ id: g.messageId, role: 'assistant', content: '相同的正文' }));
   const replay = replayTurnToolHistory(history, groups).filter(m => m.role === 'tool' || m.tool_calls);
   assert.ok(isTurnToolMessagesPaired(replay) && JSON.stringify(replay).length <= 60000);
   assert.equal(replay.length, 6);
@@ -862,18 +862,19 @@ function checkCardReplayAndContext() {
     { role: 'tool', tool_call_id: name, content: name === 'view_image' ? 'img_group' : 'ok' },
   ]);
   const text = '参考图已核验：四位角色都清晰，武器道具与左右站位明确。';
-  const empty = storedTurnToolGroup('', calls, [{ type: 'tools' }, { type: 'text', text },
-    { type: 'thinking', text: '不回放' }], prior);
-  const result = replayTurnToolHistory(history, [empty]);
+  const cardHistory = [...history, { id: 'card', role: 'assistant', content: '' }];
+  const empty = storedTurnToolGroup('card', calls, [{ type: 'tools' }, { type: 'text', text },
+    { type: 'thinking', text: '不回放' }], true);
+  const result = replayTurnToolHistory(cardHistory, [empty]);
   assert.deepEqual(result.slice(0, 2), history);
   assert.deepEqual(result.slice(2, -1), sanitizeTurnToolMessages(calls));
   assert.ok(isTurnToolMessagesPaired(result.slice(2, -1)));
   assert.deepEqual(result.at(-1), { role: 'assistant', content: text });
-  assert.deepEqual(replayTurnToolHistory(history, [empty], 10), history);
+  assert.deepEqual(replayTurnToolHistory(cardHistory, [empty], 10), history);
   assert.deepEqual(replayTurnToolHistory(history.slice(0, 1), [empty]), history.slice(0, 1));
-  assert.deepEqual(replayTurnToolHistory(history, [storedTurnToolGroup('', [], [{ type: 'text', text }], prior)]), history);
-  const fallback = storedTurnToolGroup(' ', calls, [], prior);
-  assert.equal(replayTurnToolHistory(history, [fallback]).at(-1)?.content, '本轮工具调用已结束。');
+  assert.deepEqual(replayTurnToolHistory(cardHistory, [storedTurnToolGroup('card', [], [{ type: 'text', text }], true)]), history);
+  const fallback = storedTurnToolGroup('card', calls, [], true);
+  assert.equal(replayTurnToolHistory(cardHistory, [fallback]).at(-1)?.content, '本轮工具调用已结束。');
   for (const workflow of [true, false]) {
     assert.match(buildClosingPrompt(workflow, true), /审批卡.*确认运行/);
     assert.doesNotMatch(buildClosingPrompt(workflow, true), /盲区|音轨|未核验|最终交付/);
@@ -889,10 +890,10 @@ function checkCardReplayAndContext() {
   assert.doesNotMatch(referenceReviewRules(rows, []), /已确认视频规格/);
 }
 checkCardReplayAndContext();
-const replayGroup = storedTurnToolGroup('最终正文', cleanToolMessages);
+const replayGroup = storedTurnToolGroup('answer', cleanToolMessages);
 const replayed = replayTurnToolHistory([
   { role: 'user', content: '第一轮' },
-  { role: 'assistant', content: '最终正文' },
+  { id: 'answer', role: 'assistant', content: '最终正文' },
 ], [replayGroup]);
 assert.equal(replayed.length, 5);
 assert.equal(replayed[1]?.role, 'assistant');
@@ -903,7 +904,7 @@ const replayedDuplicateText = replayTurnToolHistory([
   { role: 'user', content: '第一轮' },
   { role: 'assistant', content: '最终正文' },
   { role: 'user', content: '第二轮' },
-  { role: 'assistant', content: '最终正文' },
+  { id: 'answer', role: 'assistant', content: '最终正文' },
 ], [replayGroup]);
 assert.equal(replayedDuplicateText.filter((message) => message.role === 'tool').length, 2);
 const orphanOnly = sanitizeTurnToolMessages([{ role: 'tool', tool_call_id: 'x', content: 'x' }]);
@@ -928,17 +929,17 @@ assert.equal(LIVE_DISPATCH_TOOL_NAMES.has('grounded_search'), true);
 const emptyGroundedSearch = await groundedSearch({ current_task: '  ' });
 assert.equal(emptyGroundedSearch.ok, false);
 assert.equal(emptyGroundedSearch.results.length, 0);
-const oldBoundaryGroup = storedTurnToolGroup('压缩边界之前的正文', [
+const oldBoundaryGroup = storedTurnToolGroup('old', [
   { role: 'assistant', content: '', tool_calls: [{ id: 'old-call', function: { name: 'read_skill_file', arguments: '{}' } }] },
   { role: 'tool', tool_call_id: 'old-call', content: '旧技能正文' },
 ]);
-const recentBoundaryGroup = storedTurnToolGroup('压缩边界之后的正文', [
+const recentBoundaryGroup = storedTurnToolGroup('recent', [
   { role: 'assistant', content: '', tool_calls: [{ id: 'recent-call', function: { name: 'read_skill_file', arguments: '{}' } }] },
   { role: 'tool', tool_call_id: 'recent-call', content: '近期技能正文' },
 ]);
 const compactedReplay = replayTurnToolHistory([
   { role: 'user', content: '压缩后的第一轮' },
-  { role: 'assistant', content: '压缩边界之后的正文' },
+  { id: 'recent', role: 'assistant', content: '压缩边界之后的正文' },
 ], [oldBoundaryGroup, recentBoundaryGroup]);
 assert.equal(compactedReplay.some((message) => message.tool_call_id === 'old-call'), false);
 assert.equal(compactedReplay.some((message) => message.tool_call_id === 'recent-call'), true);
@@ -2019,7 +2020,7 @@ async function checkInterleavedTrace() {
   try {
     let canceled = false;
     globalThis.fetch = async (_, init) => {
-      assert.deepEqual(JSON.parse(String(init?.body)).messages, [{ role: 'assistant', content: '最终答复。' }]);
+      assert.deepEqual(JSON.parse(String(init?.body)).messages, [{ id: row.id, role: 'assistant', content: '最终答复。' }]);
       return new Response(new ReadableStream({
         start(controller) { controller.enqueue(new TextEncoder().encode(frames.join(''))); },
         cancel() { canceled = true; }, // 故意不发 EOF，done 必须立刻释放 reader
@@ -3195,7 +3196,10 @@ const wakeReady = evaluateAutoWake(wakeInput);
 assert.equal(wakeReady.action, 'wake');
 assert.deepEqual(wakeReady.done.sort(), ['a', 'b', 'c']);
 assert.equal(evaluateAutoWake({ ...wakeInput, alreadyWoken: true }).action, 'wait');
-assert.equal(evaluateAutoWake({ ...wakeInput, nodes: wakeNodes.slice(1) }).action, 'wait');
+assert.deepEqual(evaluateAutoWake({ ...wakeInput, nodes: wakeNodes.slice(1) }), {
+  ...wakeReady, targets: ['b', 'c'], done: ['b', 'c'], signature: 'b,c',
+});
+assert.equal(evaluateAutoWake({ ...wakeInput, watchedIds: ['gone'], fallbackIds: ['a'] }).reason, 'no-targets');
 assert.equal(evaluateAutoWake({ ...wakeInput, nodes: [
   ...wakeNodes.slice(1), { id: 'a', type: 'generator', runStatus: 'running', url: '/old.png' },
 ] }).action, 'wait');
@@ -4188,7 +4192,21 @@ const secondJob = createAgentJob(jobDb, {
   request: {},
 });
 transitionAgentJob(jobDb, 'user', secondJob.id, 'start');
-assert.equal(cancelActiveJobsForConversation(jobDb, 'user', jobConversation.id), 1);
+initCanvasAgentTurnSchema(jobDb);
+{
+  const start = (jobId: string) => startAgentTurn(jobDb, {
+    userId: 'user', canvasId: 'canvas-job', conversationId: jobConversation.id, jobId, model: 'mock',
+  });
+  const old = start(job.id);
+  const current = start(secondJob.id);
+  assert.equal(cancelAgentJobTurn(jobDb, 'user', jobConversation.id, job.id, old), false);
+  assert.equal(cancelAgentJobTurn(jobDb, 'other', jobConversation.id, secondJob.id, current), false);
+  assert.equal(cancelAgentJobTurn(jobDb, 'user', jobConversation.id, secondJob.id, old), false);
+  assert.equal(getAgentJob(jobDb, 'user', secondJob.id)?.status, 'running');
+  assert.equal(cancelAgentJobTurn(jobDb, 'user', jobConversation.id, secondJob.id, current), true);
+  finishAgentTurn(jobDb, current, { status: 'ok' });
+  assert.deepEqual(jobDb.prepare('SELECT status FROM canvas_agent_turns WHERE id=?').get(current), {status: 'aborted'});
+}
 assert.equal(getAgentJob(jobDb, 'user', secondJob.id)?.status, 'cancelled');
 assert.equal(isStaleAgentJob({ ...job, status: 'running', heartbeat_at: Date.now() - 20 * 60 * 1000 }), true);
 assert.equal(isStaleAgentJob({ ...job, status: 'running', heartbeat_at: Date.now() }), false);
@@ -4607,7 +4625,7 @@ async function checkTurnStreaming() {
   const streamCode = esbuildTransformSync(engineSlice(approvalPanelSource, 'const beginAgentStream =', 'const sendText ='),
     { loader: 'ts' }).code;
   const panel = new Function(`
-    const activeStreamIdRef={current:0}, sessionEpochRef={current:0}, abortRef={}, streamingRef={}, startedAt={};
+    const activeStreamIdRef={current:0}, sessionEpochRef={current:0}, abortRef={}, stopTargetRef={}, streamingRef={}, startedAt={};
     const useCallback=fn=>fn, refreshConversations=async()=>{}, getCanvasSnapshot=()=>({}), events=[];
     const handleAgentEvent=(_,e)=>events.push(e.type);
     let busy=false;
@@ -4640,6 +4658,63 @@ async function checkTurnStreaming() {
   console.log('[U5.2] 成片胶囊、过滤后首字计时与流结束归属保护通过');
 }
 await checkTurnStreaming();
+async function checkInterruptedAgentAndRetry() {
+  const { cancelAgentTurn } = await import('./core/agentService');
+  const { proposalTimelineStep, retryRunActions } = await import('./ui/proposalOrder');
+  const original = globalThis.fetch;
+  const events: string[] = [];
+  const binding = { jobId: 'job-1', turnId: 'turn-1' };
+  try {
+    const stream = (body: string) => {
+      globalThis.fetch = async () => new Response(body);
+      return streamCanvasAgent({
+        message: '继续', messages: [], snapshot: blankSnapshot,
+        onEvent: event => events.push(event.type),
+      });
+    };
+    await assert.rejects(stream('data: {"type":"delta","text":"部分"}\r\n\r\n'), /中断.*重试/);
+    assert.deepEqual(events.splice(0), ['delta', 'error']);
+    await stream('data: {"type":"done"}');
+    await stream('data: {"type":"error","error":"中断"}\n\ndata: {"type":"done"}\n\n');
+    assert.deepEqual(events, ['done', 'error']);
+    globalThis.fetch = async (url, init) => {
+      assert.match(String(url), /conversations\/thread\/cancel$/);
+      assert.deepEqual(JSON.parse(String(init?.body)), binding);
+      return new Response('{}');
+    };
+    await cancelAgentTurn('thread', binding);
+  } finally { globalThis.fetch = original; }
+
+  for (const status of ['expired', 'discarded', 'applied', 'partial'] as const) {
+    assert.equal(proposalTimelineStep(status, 1).state, 'done');
+  }
+  assert.equal(proposalTimelineStep('exec_failed', 1).state, 'failed');
+  assert.equal(proposalTimelineStep('applying', 1).state, 'active');
+  const failed: ActionProposal = { ...raceProposal, status: 'exec_failed', idMap: { temp: 'failed' }, actions: [
+    { type: 'create_node', tempId: 'temp', nodeType: 'generator', initialParams: {} },
+    ...['temp', 'failed', 'paid', 'busy', 'locked', 'removed'].map(nodeId => ({type: 'execute_node_skill' as const, nodeId})),
+  ] };
+  const actions = retryRunActions(failed, [
+    { id: 'failed', type: 'generator', runStatus: 'failed' }, { id: 'paid', type: 'generator', runStatus: 'done' },
+    { id: 'busy', type: 'generator', runStatus: 'pending' }, { id: 'locked', type: 'generator', locked: true },
+  ], { temp: 'unrelated' });
+  assert.deepEqual(actions, [{ type: 'execute_node_skill', nodeId: 'failed' }]);
+  assert.deepEqual(actionsReleasedForApproval(actions, new Set()), []);
+  let current = failed;
+  const changes: string[] = [];
+  await runProposalApply({ ...failed, actions: actionsReleasedForApproval(actions, new Set(['failed'])) }, {
+    batchApply: async approved => {
+      assert.deepEqual(approved, actions);
+      return { skippedCount: 0, choices: [] };
+    },
+    update: (_, patch) => { current = { ...current, ...patch }; changes.push(current.status); },
+    current: () => current, persist: async () => 1, queue: new Set(),
+  }, true);
+  assert.deepEqual(changes, ['applying', 'applied']);
+  console.log('[U7.4d] 静默 EOF、精确停止、提案终态与失败项重新审批通过');
+}
+await checkInterruptedAgentAndRetry();
+
 function checkApprovalComposer() {
   const run = approveRunCard(['a', 'b'])!;
   const batch = { id: 'first', asks: [run] };
@@ -7181,7 +7256,7 @@ function checkApprovalSubset() {
     ${engineSlice(engineSource, 'function bindVideoDockControls(', 'function buildVideoDockContent(')}
     ${engineSlice(engineSource, 'export function approvalParameterOptions(', 'export function withCanvasAgentNode(')}
     const canvas = {}, openingCanvas = false, applyingRemoteCanvas = false;
-    let imageGenDockNodeId = '';
+    let imageGenDockNodeId = '', imageGenDockEl = null;
     const noop = () => {}, empty = () => [], langIsEn = () => false;
     const resolveImageModel = String, resolveImageProviderId = String, genRatioShortLabel = String;
     const providerImageModels = () => ['nano-banana-pro','gpt-image-2'];
@@ -7194,6 +7269,7 @@ function checkApprovalSubset() {
       imageGenDockNodeId = node.id;
       const ratio = { dataset:{} }, resolution = { options:[], classList:{toggle:noop} };
       const wrap = { querySelector: key => ({'.ratio':ratio, '.resolution':resolution})[key], querySelectorAll:empty };
+      imageGenDockEl = wrap;
       if (node.type === 'video') {
         const html = videoDockShellHtml(node);
         bindVideoDockControls(wrap, node);
@@ -7208,7 +7284,7 @@ function checkApprovalSubset() {
     function scheduleSave(){ saved++; }
     function refreshNodes(){} function pushUndo(){}
     return {edit:editApprovalParameter, saves:()=>saved, mount:remountImageGenDock,
-      reset:items=>{ nodes.splice(0,nodes.length,...items); imageGenDockNodeId=''; }};
+      reset:items=>{ nodes.splice(0,nodes.length,...items); imageGenDockNodeId=''; imageGenDockEl=null; }};
   `)(videoIssue, [video, image], buildVideoReferenceIndex, videoPromptParts);
   for (const c of VIDEO_MODELS) {
     const item = { id: 'test', type: 'video', model: c.id, count: 3, prompt: '草稿' };
@@ -11795,6 +11871,116 @@ try {
     }
     await checkResourceIsolation();
 
+    async function checkTurnSettlement() {
+      const { activeTurnControllers } = await import('./server/agentTurnStore');
+      const userId = 'user-guard-1';
+      const canvasId = createCanvas({ title: '卡片逐轮结算' }, { userId }).id;
+      const conversationId = createCanvasAgentConversation(guardDb, userId, canvasId, '状态回归').id;
+      const scope = { userId, canvasId, conversationId };
+      const ids = ['kept', 'removed'];
+      saveCanvas(canvasId, {
+        nodes: [...ids, 'older'].map(id => ({ id, type: 'generator', runStatus: 'running' })), connections: [],
+      }, { userId });
+      const start = () => {
+        const jobId = createAgentJob(guardDb, { ...scope, request: {} }).id;
+        transitionAgentJob(guardDb, userId, jobId, 'start');
+        return { jobId, turnId: startAgentTurn(guardDb, { ...scope, jobId, model: 'fake' }) };
+      };
+      const job = (id: string) => getAgentJob(guardDb, userId, id)!;
+      const card = approveRunCard(ids)!;
+      const offer = () => {
+        const binding = start();
+        const messageId = appendCanvasAgentMessage(guardDb, userId, conversationId, 'assistant', '', {
+          asks: [card], askBinding: binding,
+        });
+        transitionAgentJob(guardDb, userId, binding.jobId, 'ask', { result: { asks: 1 } });
+        finishAgentTurn(guardDb, binding.turnId, { status: 'ok' });
+        return { binding, messageId };
+      };
+      const post = async (route: string, body: unknown, expected: number) => {
+        const response = await fetch(baseUrl + '/api/canvas-agent/' + route, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        });
+        const text = await response.text();
+        assert.equal(response.status, expected, text.slice(0, 400));
+        return text;
+      };
+      // 同名 ask-run 在两个真实轮次复用，旧卡、混拼的 Job/Turn 和重复回答均不可落库。
+      const old = offer(), current = offer();
+      const answer = (askBinding: typeof current.binding, status: number) => post('chat', {
+        canvasId, conversationId, askBinding, watchingNodeIds: ids,
+        askAnswer: { mode: card.mode, cardId: card.id, selected: ['批准'] },
+      }, status);
+      await post('chat', {
+        canvasId, conversationId, askAnswer: { mode: card.mode, cardId: card.id, selected: ['批准'] },
+      }, 409);
+      for (const result of [{ answered: true }, {}]) {
+        await post('jobs/' + current.binding.jobId + '/events', { event: 'finish', result }, 409);
+      }
+      await answer(old.binding, 409);
+      await answer({ ...current.binding, turnId: old.binding.turnId }, 409);
+      assert.equal(job(current.binding.jobId).status, 'waiting_approval');
+      const messages = () => listCanvasAgentMessages(guardDb, userId, conversationId);
+      assert.equal(messages().length, 2);
+      setAgentJobWatchingNodeIds(guardDb, userId, old.binding.jobId, ['older']);
+      const events = await answer(current.binding, 200);
+      assert.match(events, /"type":"done"/);
+      const settled = job(current.binding.jobId);
+      assert.equal(settled.status, 'done');
+      assert.equal(settled.result.answeredMessageId, current.messageId);
+      await answer(current.binding, 409);
+      assert.equal(job(old.binding.jobId).status, 'waiting_approval');
+      const answers = messages().filter(m => m.role === 'user');
+      assert.equal(answers.length, 1);
+      assert.equal(answers[0].metadata.answeredMessageId, current.messageId);
+      const watcher = listAgentJobs(guardDb, userId, { conversationId }).find(j => j.watching_node_ids.includes('kept'))!;
+      assert.deepEqual(watcher.watching_node_ids, ids);
+      const route = 'conversations/' + conversationId;
+      const wake = async () => {
+        const response = await fetch(baseUrl + '/api/canvas-agent/' + route + '/pending-wakeup');
+        assert.equal(response.status, 200);
+        return response.json() as Promise<{ needsWakeup: boolean; watchingNodeIds?: string[]; completedIds?: string[] }>;
+      };
+      patchCanvas(canvasId, [{ op: 'remove_node', nodeId: 'removed' }], { userId });
+      assert.deepEqual((await wake()).watchingNodeIds, ['kept']);
+      assert.deepEqual(job(watcher.id).watching_node_ids, ['kept']);
+      assert.equal(job(watcher.id).watching_started_at, watcher.watching_started_at);
+      patchCanvas(canvasId, [{ op: 'patch_node', nodeId: 'kept', patch: { runStatus: 'done', url: '/kept.png' } }], { userId });
+      assert.deepEqual((await wake()).completedIds, ['kept']);
+      patchCanvas(canvasId, [{ op: 'remove_node', nodeId: 'kept' }], { userId });
+      assert.equal((await wake()).needsWakeup, false);
+      assert.deepEqual(job(watcher.id).watching_node_ids, []);
+      assert.equal((await wake()).watchingNodeIds, undefined); // 不能捞回更早的监听批次
+
+      const earlier = start(), running = start();
+      const controller = new AbortController();
+      activeTurnControllers.set(running.turnId, controller);
+      try {
+        const cancel = (body: unknown, status: number) => post(route + '/cancel', body, status);
+        await cancel({}, 400);
+        await post('jobs/' + running.jobId + '/events', { event: 'cancel' }, 409);
+        await cancel(earlier, 409);
+        await cancel({ ...running, jobId: earlier.jobId }, 409);
+        assert.equal(controller.signal.aborted, false);
+        assert.equal(takeConversationCancelMarker(guardDb, userId, conversationId), null);
+        await cancel(running, 200);
+        assert.equal(controller.signal.aborted, true);
+        assert.equal(job(running.jobId).status, 'cancelled');
+        assert.equal(job(earlier.jobId).status, 'running');
+        assert.equal(job(old.binding.jobId).status, 'waiting_approval');
+        finishAgentTurn(guardDb, running.turnId, { status: 'ok' }); // 迟到的完成回调不能翻转取消态
+        assert.equal(guardDb.prepare('SELECT status FROM canvas_agent_turns WHERE id=?').pluck().get(running.turnId), 'aborted');
+        assert.ok(takeConversationCancelMarker(guardDb, userId, conversationId));
+      } finally {
+        activeTurnControllers.delete(running.turnId);
+        finishAgentTurn(guardDb, earlier.turnId, { status: 'ok' });
+        transitionAgentJob(guardDb, userId, earlier.jobId, 'finish');
+        transitionAgentJob(guardDb, userId, old.binding.jobId, 'finish');
+      }
+      console.log('[U7.4d] bound ask settlement, replay rejection, scoped turn cancellation and watch pruning: ok');
+    }
+    await checkTurnSettlement();
+
     async function checkProgressHistory() {
       const owner = 'user-guard-1';
       const thread = createCanvasAgentConversation(guardDb, owner, board.id, '计划进度');
@@ -11864,11 +12050,13 @@ try {
       assert.doesNotMatch(liveRouteSource, /liveCreatedNodeIds\.push\(.*composite/);
       const ledger = ensureTask(thread.id, { title: '制作账本' });
       assert.equal((await history())?.taskId, ledger.id);
+      appendCanvasAgentMessage(guardDb, owner, thread.id, 'assistant', '', { asks: [approveRunCard([glassNodeId])!] });
       const receipt = await fetch(`${baseUrl}/api/canvas-agent/chat`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ canvasId: board.id, conversationId: thread.id, watchingNodeIds: [],
           askAnswer: { cardId: 'ask-run', mode: 'approve_run_node', selected: ['批准'] } }),
       });
+      assert.equal(receipt.status, 200);
       const events = (await receipt.text()).split('\n').filter(line => line.startsWith('data: '))
         .map(line => JSON.parse(line.slice(6)));
       for (const type of ['meta', 'done']) {
@@ -12321,7 +12509,7 @@ try {
         assert.deepEqual(singleMediaReceipt(before, { ...before, output: 'rerun' }, target, reply, frames, false), {});
         assert.deepEqual(singleMediaReceipt(before, { ...before, config: 'edited' }, target, reply, frames, false), {});
         assert.deepEqual(singleMediaReceipt(before, before, target, reply, [{ ...frames[0], state: 'failed' }], false), {});
-        const inspected = singleMediaReceipt(before, before, target, reply, frames, true);
+        const inspected = singleMediaReceipt(before, before, target, reply, frames, true, new Set(['/frame.jpg']));
         assert.ok(!('deliveredMediaIds' in inspected));
         appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', inspected);
         assert.equal(snapshot().reviewed, true);
@@ -12339,7 +12527,12 @@ try {
         assert.equal(snapshot().reviewed, false);
         assert.equal(snapshot().versionChanged, true);
         save({ lastCompletedTaskId: 'first' });
-        delivered = await chat({ askAnswers: [{ cardId: ask.id, mode: ask.mode, selected: [choice] }] }, reply);
+        const binding = pending.askBinding as { jobId: string; turnId: string };
+        assert.ok(binding?.jobId && binding.turnId);
+        const waitingJob = getAgentJob(guardDb, userId, binding.jobId)!;
+        assert.equal(waitingJob.status, 'waiting_approval');
+        delivered = await chat({ askBinding: binding, askAnswers: [{ cardId: ask.id, mode: ask.mode, selected: [choice] }] }, reply);
+        assert.equal(getAgentJob(guardDb, userId, waitingJob.id)?.status, 'done');
       } else {
         delivered = await chat(wake, final);
       }
@@ -12396,6 +12589,9 @@ try {
         mode: 'plan', cardId: 'plan-rain', selected: ['同意开始'],
       } }), /"hasActiveWorkflow":false/);
       assert.equal(readTaskState(thread.id), null);
+      appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', {
+        asks: [{ id: 'anchor-style', mode: 'single', question: '角色图', options: ['三视图', '立绘'] }],
+      });
       await chat(thread.id, { playbookId: 'basic-video-production', askAnswer: {
         mode: 'single', cardId: 'anchor-style', selected: ['三视图'],
       } });
@@ -14716,7 +14912,7 @@ async function runBatchM2Regression(): Promise<void> {
   assert.match(cachedRow?.digest || '', /赛博霓虹/);
   cacheDb.close();
 
-  // 2) compactHistoryWithLlm：短历史 / LLM + 缓存命中 / 异常与 fake 降级正则
+  // 2) compactHistoryWithLlm：短历史 / LLM + 缓存命中 / 异常与 fake 保留原历史
   const shortRes = await compactHistoryWithLlm([{ role: 'user', content: '你好' }], 4);
   assert.equal(shortRes.source, 'none');
   assert.equal(shortRes.digest, '');
@@ -14787,8 +14983,8 @@ async function runBatchM2Regression(): Promise<void> {
   assert.equal(secondCompact.digest, firstCompact.digest);
 
   // 旧版裸 hash 和不同版本前缀都不能命中，含相同历史的滚动种子也必须失效。
-  assert.match(firstCompact.hash, /^v2:/);
-  for (const hash of [firstCompact.hash.slice(3), firstCompact.hash.replace(/^v2:/, 'v1:')]) {
+  assert.match(firstCompact.hash, /^v3:/);
+  for (const hash of [firstCompact.hash.slice(3), firstCompact.hash.replace(/^v3:/, 'v2:')]) {
     const cached = { hash, prefixHash: hash, compactedCount: 4, updatedAt: 1, digest: '旧版摘要' };
     for (const turns of [longTurns, [...longTurns, ...longTurns.slice(-2)]]) {
       const rebuilt = await compactHistoryWithLlm(turns, 2, { cached, summarizeWithLlm: async () => llmSummary });
@@ -14809,7 +15005,7 @@ async function runBatchM2Regression(): Promise<void> {
   assert.equal(resolveCompactKeep(large, '', 20_000), 4);
   console.log('[Layer 2B] 缓存版本隔离、正则多标签及限长、短对话跳过通过，16 条大消息保留', soft.keptCount);
 
-  // LLM 抛错时无缝回退 regex，绝不阻断
+  // LLM 抛错时保留原始历史和已有缓存
   let fallbackWrites = 0;
   const errorFallback = await compactHistoryWithLlm(longTurns, 2, {
     cached: { hash: 'old', digest: firstCompact.digest, updatedAt: 1 },
@@ -14818,17 +15014,17 @@ async function runBatchM2Regression(): Promise<void> {
       throw new Error('simulated timeout');
     },
   });
-  assert.equal(errorFallback.source, 'regex');
-  assert.equal(fallbackWrites, 0, '正则兜底不得覆盖语义缓存');
-  assert.match(errorFallback.digest, /\[history_summary\]/);
+  assert.equal(errorFallback.source, 'none');
+  assert.equal(fallbackWrites, 0, '压缩失败不得覆盖语义缓存');
+  assert.deepEqual(errorFallback.kept, longTurns);
 
-  // fake provider 下不走外部请求，直接降级 regex
+  // fake provider 下不走外部请求，保留原历史
   const prevProvider = process.env.TEXT_LLM_PROVIDER;
   process.env.TEXT_LLM_PROVIDER = 'fake';
   try {
     const fakeFallback = await compactHistoryWithLlm(longTurns, 2);
-    assert.equal(fakeFallback.source, 'regex');
-    assert.match(fakeFallback.digest, /\[history_summary\]/);
+    assert.equal(fakeFallback.source, 'none');
+    assert.deepEqual(fakeFallback.kept, longTurns);
   } finally {
     if (prevProvider === undefined) delete process.env.TEXT_LLM_PROVIDER;
     else process.env.TEXT_LLM_PROVIDER = prevProvider;
@@ -15413,11 +15609,11 @@ async function runBatchM5Regression(): Promise<void> {
   assert.equal(rollingRes.mode, 'llm-rolling');
   assert.equal(rollingRes.olderCount, 6);
 
-  const regexRes = await compactHistoryWithLlm(turns6, 2, {
+  const failedRes = await compactHistoryWithLlm(turns6, 2, {
     summarizeWithLlm: async () => { throw new Error('network boom'); },
   });
-  assert.equal(regexRes.mode, 'regex');
-  assert.equal(regexRes.fallbackReason, 'network boom');
+  assert.equal(failedRes.mode, 'none');
+  assert.equal(failedRes.fallbackReason, 'network boom');
 
   // 5) agentTraceStore 支持 kind: 'compact'
   const m5TraceDb = new Database(':memory:');
