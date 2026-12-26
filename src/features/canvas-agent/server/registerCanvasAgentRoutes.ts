@@ -35,7 +35,7 @@ import { videoCapability } from '../../../lib/videoModelCapabilities.js';
 import { deriveStoryboardFromDraft, storyboardVideoPlan, videoDurationIssue } from '../core/storyboardDerive.js';
 
 
-import { canvasIndexContext, selectionContext, type CompactCanvasNode } from '../core/canvasSelection.js';
+import { buildGroupMembershipIndex, canvasIndexContext, selectionContext, type CompactCanvasNode } from '../core/canvasSelection.js';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from '../core/knowledgeContext.js';
 import { declaredNodeIds, missingDeclaredNodes, missingNodeIds, type CanvasNodeLike } from '../core/declaredNodes.js';
 import { turnStatePrefix } from '../core/turnState.js';
@@ -68,6 +68,7 @@ import {
   formatRefsStatsNotice,
   formatTaskSpecContext,
   mediaTurnContext,
+  resolveTurnGroups,
   referenceReviewRules,
   splitPlanInstruction,
   videoStrategyRules,
@@ -2276,6 +2277,9 @@ export function registerCanvasAgentRoutes(
     ) && !/看图|检查画风|重画|锚点|像素|参考图|构图/.test(turnMessage);
     const citedIdsForVision = citedNodes.map((node) => String((node as { id?: string }).id || node)).filter(Boolean);
     const currentTurnCitedIds = [...citationsInUserMessage(turnMessage).nodes];
+    const membership = buildGroupMembershipIndex(observedById.values());
+    const turnGroups = resolveTurnGroups(currentTurnCitedIds, observedById, membership);
+    const visionCitedIds = [...new Set([...currentTurnCitedIds, ...turnGroups.members])];
     const recentUserCitedIds: string[] = [];
     const seenRecentCited = new Set<string>();
     for (const msg of mappedHistory.filter((item) => item.role === 'user').slice(-2).reverse()) {
@@ -2360,7 +2364,7 @@ export function registerCanvasAgentRoutes(
           const node = nodeById.get(id);
           if (!node) return null;
           const nodeType = String(node.type || '').toLowerCase();
-          if (nodeType === 'video' || nodeType === 'audio') return null;
+          if (nodeType === 'video' || nodeType === 'audio' || membership.membersByGroup.has(id)) return null;
           const url = extractNodeImageUrl(node) || resolveNodeImageForVision(node);
           if (!url) return null;
           const title = String(node.title || node.name || id);
@@ -2371,7 +2375,7 @@ export function registerCanvasAgentRoutes(
         const prioritized = prioritizeVisionNodeIds({
           autoWakeIds: autoWakeGenerated.map((item) => item.id),
           anchorIds,
-          currentTurnCitedIds,
+          currentTurnCitedIds: visionCitedIds,
           selectedNodeIds,
           recentUserCitedIds,
           historicalCitedIds: citedIdsForVision,
@@ -2387,7 +2391,9 @@ export function registerCanvasAgentRoutes(
         }
         const hasScreenshot = hasTurnScreenshot(prioritized, currentTurnCitedIds, body.visionImages);
         if (shouldAutoExtractVideoFrames(turnMessage, hasScreenshot, taskForTurn?.current)) {
-          const videoFrames = await extractVideoFramesForVision(visionRoot, nodes);
+          const videos = turnGroups.groups.length
+            ? nodes.filter(node => visionCitedIds.includes(String(node.id))) : nodes;
+          const videoFrames = await extractVideoFramesForVision(visionRoot, videos);
           for (const frame of videoFrames.frames) {
             pushVisionEntry(frame, '视频抽帧画面');
           }
@@ -2464,6 +2470,8 @@ export function registerCanvasAgentRoutes(
         const record = item && typeof item === 'object' ? item as Record<string, unknown> : {};
         return {
           id: String(record.id || ''),
+          // 白名单中的分组关系一律由授权画布重算，不接受客户端传入的旧成员。
+          ...membership.fields(String(record.id || '')),
           title: String(record.title || record.id || ''),
           type: String(record.type || ''),
           runStatus: String(record.runStatus || ''),
@@ -2591,7 +2599,7 @@ export function registerCanvasAgentRoutes(
       videoRules += '\n仅在正式交付时，在最终正文为每个交付物附 [作品标题](对应地址)，检查、待修或失败时不附。地址：' + targets.join('、');
     }
     if (handoff) videoRules += `\n正式交付时在最终正文中附一次 [作品标题](${handoff})，标题用实际作品名。只检查、待修或失败时不要附交付链接。`;
-    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}${workspaceSignals}\n\n${contextForPrompt}`;
+    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${turnGroups.context}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}${workspaceSignals}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(model);
     const anthropicCacheControl = {
       type: 'ephemeral',

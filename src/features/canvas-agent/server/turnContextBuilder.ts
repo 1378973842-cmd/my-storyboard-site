@@ -1,3 +1,4 @@
+import type { buildGroupMembershipIndex } from '../core/canvasSelection.js';
 import type { AskAnswer } from '../core/askCard.js';
 import { videoCapability } from '../../../lib/videoModelCapabilities.js';
 import type { HistoryTurn } from '../core/history.js';
@@ -129,6 +130,31 @@ export function videoStrategyRules(message: string, videoTask: boolean, answers:
 15. 单段连续动作优先写因果动作流，不硬切秒数。例外：HappyWan / HappyWan-Prime >10s 或任何模型单节点多镜头，按镜头列整数秒数，合计等于总时长。有参考图先列素材行，末尾写统一风格与声音。
 16. 交付成片用 [节点标题](canvas://<画布ID>/<节点ID>)，只引用真实成片，禁止输出原始 /uploads/ 路径。抽检后自然说明“画面已抽检”；有音轨时提醒用户播一遍听听声音效果，无音轨或声音关时不要求听审。音轨未知不猜测，不用“导演耳审”等称谓。
 17. 已确认拆段在动作停顿处切分。换场或硬切共享同批已验收参考图，同轮建齐、同卡并行，不等尾帧。仅同一镜头连续动作接续才局部串行，前段完成后用 extract_video_frames 抽尾帧接后段并另审；仅 returnLastFrame 为真可请求直接返回尾帧。`;
+}
+
+/** 组内派生点名只存在于本轮，不能写回会话 citations 或交给审批/改写逻辑。 */
+export function resolveTurnGroups(
+  cited: readonly string[],
+  nodes: ReadonlyMap<string, Record<string, unknown>>,
+  membership: ReturnType<typeof buildGroupMembershipIndex>,
+) {
+  const groups = cited.filter(id => membership.membersByGroup.has(id));
+  const members = membership.expand(groups);
+  const describe = (id: string) => {
+    const node = nodes.get(id);
+    return { id, title: String(node?.title || node?.name || id).slice(0, 80), type: node?.type,
+      ...membership.fields(id), ...(node?.locked === true ? { locked: true } : {}) };
+  };
+  const summary = groups.length ? {
+    groups: groups.map(describe), members: members.slice(0, 80).map(describe),
+    total: members.length, truncated: members.length > 80,
+  } : undefined;
+  const context = membership.membersByGroup.size || cited.length
+    ? '\n\n[canvas_groups] groupIds 是当前直接所属组，[] 表示未分组。memberIds 只列当前直接成员，成员变动以实时画布为准。'
+      + (summary ? '\n本轮点名组和展开后的实际成员（仅供理解与看图，不授权运行、改写或解锁）：'
+        + JSON.stringify(summary) : '')
+    : '';
+  return { groups, members, context };
 }
 
 export function mediaTurnContext(canvasId: string, media: readonly CanvasNodeSnapshot[], newRequest: boolean, reviewedId?: string) {

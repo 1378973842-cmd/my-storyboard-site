@@ -1,4 +1,5 @@
 import type { CanvasAction, CanvasNodeSnapshot } from '../types';
+import { runScopeDigest } from './runApproval';
 import { actionReasonText } from './proposal';
 
 // 本会话落板后还在的节点。语义名按 title、floatTitle、name，文件名不算。
@@ -160,6 +161,49 @@ export function mediaOutputUrls(node: CanvasNodeSnapshot | undefined): string[] 
     }
   }
   return [...new Set(values)];
+}
+
+export type DeliveredVersion = { id: string; output: string; config: string };
+
+/** 历史里的看图/审片版本不等于交付回执，必须同时有明确交付 ID。 */
+export function deliveredVersions(metadata: unknown): DeliveredVersion[] {
+  const receipt = metadata as { deliveredMediaIds?: unknown; mediaVersions?: unknown; mediaVersion?: unknown } | null;
+  const ids = receipt?.deliveredMediaIds;
+  if (!Array.isArray(ids)) return [];
+  const rows = Array.isArray(receipt?.mediaVersions) ? receipt.mediaVersions : [receipt?.mediaVersion];
+  return rows.filter(v => v && typeof v.id === 'string' && ids.includes(v.id)
+    && typeof v.output === 'string' && typeof v.config === 'string');
+}
+
+/** 对齐 taskProgress.mediaVersion，绝不从 history 猜测某轮的成片。 */
+export function videoPreviewInput(node: CanvasNodeSnapshot | undefined, receipt: DeliveredVersion) {
+  if (!node || node.type !== 'video' || node.id !== receipt.id || node.pending || node.agentStale
+    || node.deprecated || node.agentDeprecated || node.supersededBy || node.agentLifecycle === 'discarded'
+    || (node.runStatus && node.runStatus !== 'done') || mediaRunState(node) !== 'generated') return;
+  const urls = mediaOutputUrls({ ...node, history: undefined });
+  const videos = urls.filter(url => /\.(?:mp4|webm|mov|m4v)(?:$|[?#])/i.test(url));
+  if (videos.length !== 1) return;
+  const url = videos[0];
+  if (!/^(?:\/uploads\/|https:\/\/[^/])/i.test(url) || /[\u0000-\u0020\\]/.test(url)) return;
+  try {
+    const parsed = new URL(url, 'https://canvas.invalid');
+    if (parsed.username || parsed.password || (url.startsWith('/') && !parsed.pathname.startsWith('/uploads/'))) return;
+  } catch { return; }
+  return {
+    url, receipt,
+    output: JSON.stringify([node.lastCompletedTaskId, node.lastCompletedTaskAt, urls]),
+    config: JSON.stringify(runScopeDigest([node], [node.id])),
+  };
+}
+
+export async function verifiedVideoUrl(input: ReturnType<typeof videoPreviewInput>) {
+  if (!input || !globalThis.crypto?.subtle) return;
+  const stamp = async (text: string) => {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  };
+  const [output, config] = await Promise.all([stamp(input.output), stamp(input.config)]);
+  if (output === input.receipt.output && config === input.receipt.config) return input.url;
 }
 
 export type MediaRunState = 'created' | 'generated' | 'failed';

@@ -1,10 +1,11 @@
-import type { ReactNode } from 'react';
-import { mediaOutputUrls } from '../core/effectLedger';
+import { useEffect, useState, type ReactNode } from 'react';
+import { mediaOutputUrls, verifiedVideoUrl, videoPreviewInput, type DeliveredVersion } from '../core/effectLedger';
 import type { CanvasNodeSnapshot } from '../types';
 
 type LinkContext = {
   canvasId?: string;
   onLocateNode?: (id: string) => void;
+  onDeliveryLink?: (id: string, label: string, href: string) => void;
   resolveMediaNodeId?: (href: string) => string | undefined;
 };
 
@@ -30,6 +31,7 @@ function renderLink(label: string, href: string, key: string, links: LinkContext
   if (canvas && canvas[1] !== 'node' && canvas[1] !== links.canvasId) return label;
   const id = canvas?.[2] || (href.startsWith('/uploads/') && links.resolveMediaNodeId?.(href));
   if (id && links.onLocateNode) {
+    if (canvas?.[1] === links.canvasId || !canvas) links.onDeliveryLink?.(id, label, href);
     return <button key={key} type="button" className="canvas-agent-user-inline-pill"
       title={`定位到「${label}」`} onClick={event => { event.stopPropagation(); links.onLocateNode?.(id); }}>
       <span className="canvas-agent-user-inline-pill-label">{label}</span>
@@ -101,8 +103,43 @@ function Heading({ level, body }: { level: number; body: ReactNode }) {
   return <h4>{body}</h4>;
 }
 
-// 存储仍是原文，链接只在展示时解析。
-export function AssistantMarkdown({ text, ...links }: { text: string } & LinkContext) {
+type PreviewInput = NonNullable<ReturnType<typeof videoPreviewInput>>;
+
+export function InlineVideoCard({ url, label }: { url: string; label: string }) {
+  const [failed, setFailed] = useState(false);
+  return failed ? null : (
+    <video className="canvas-agent-inline-video" src={url} aria-label={label}
+      controls playsInline preload="metadata" onError={() => setFailed(true)} />
+  );
+}
+
+function VerifiedVideo({ input, label }: { input: PreviewInput; label: string }) {
+  const [verified, setVerified] = useState<PreviewInput>();
+  useEffect(() => {
+    let disposed = false;
+    void verifiedVideoUrl(input).then(src => { if (!disposed && src) setVerified(input); }).catch(() => { /* 仍可点胶囊定位 */ });
+    return () => { disposed = true; };
+  }, [input.output, input.config, input.receipt.output, input.receipt.config]);
+  return verified?.output === input.output && verified.config === input.config
+    ? <InlineVideoCard url={input.url} label={label} /> : null;
+}
+
+type DeliveryLinks = { versions: readonly DeliveredVersion[]; nodes: readonly CanvasNodeSnapshot[] };
+
+// 只有最终正文传入 delivery，复用 Markdown 解析出的可定位链接，跳过代码块和未闭合链接。
+export function AssistantMarkdown({ text, delivery, ...links }: { text: string; delivery?: DeliveryLinks } & LinkContext) {
+  const previews = new Map<string, ReactNode>();
+  if (delivery?.versions.length) {
+    links.onDeliveryLink = (id, label, href) => {
+      if (previews.has(id)) return;
+      const version = delivery.versions.find(v => v.id === id);
+      if (!version) return;
+      const input = videoPreviewInput(delivery.nodes.find(node => node.id === id), version);
+      if (!input || (href.startsWith('/uploads/') && href !== input.url)) return;
+      // 当前产物或配置一变立即卸载旧播放器，异步比对期间只展示定位胶囊。
+      previews.set(id, <VerifiedVideo key={id + ':' + version.output + ':' + version.config} input={input} label={label} />);
+    };
+  }
   const inlineNodes = (value: string, key: string) => renderInline(value, key, links);
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   const blocks: ReactNode[] = [];
@@ -197,5 +234,6 @@ export function AssistantMarkdown({ text, ...links }: { text: string } & LinkCon
     }
     push(<p key={index}>{inlineNodes(body.join('\n'), `p${index}`)}</p>);
   }
+  if (previews.size) blocks.push(...previews.values());
   return <div className="canvas-agent-md">{blocks}</div>;
 }

@@ -99,12 +99,12 @@ import { AGENT_CREATABLE_NODE_TYPES } from '../types';
 import type { CanvasNodeSnapshot } from '../types';
 import { AskCardView } from './AskCardView';
 import { buildAutoWakeSuffix, evaluateAutoWake, watchManualApprovalTarget } from '../core/autoWake';
-import { mediaRunState, mergeEffectedNodes } from '../core/effectLedger';
-import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, mergeTaskProgress, nodeAlreadyRunForApproval, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
+import { deliveredVersions, mediaRunState, mergeEffectedNodes, type DeliveredVersion } from '../core/effectLedger';
+import { advanceExecutionTrace, buildDisplayTurns, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, mergeTaskProgress, nodeAlreadyRunForApproval, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
 import { EffectLabels, SparkleGlyph, ThinkingFold } from './TurnLabels';
-import { TurnTimeline } from './TurnTimeline';
+import { MessageBubble, TurnTimeline } from './TurnTimeline';
 import { ProposalPreviewCard } from './ProposalPreviewCard';
 import { AssistantMarkdown, mediaNodeResolver } from './assistantMarkdown';
 import { proposalDefaultOpen, proposalDisplayTier, proposalTimeLabel, sortProposalsForDisplay } from './proposalOrder';
@@ -204,6 +204,8 @@ function appliedStageOutcome(playbookId: string, current: ActionProposal) {
 type AgentMode = 'confirm' | 'auto';
 type ChatTurn = AgentChatMessage & {
   historySeq: number;
+  versions?: DeliveredVersion[];
+  awaitingReceipt?: boolean;
   elapsedMs?: number;
   contextRatio?: number;
   reaction?: 'up' | 'down';
@@ -1689,6 +1691,7 @@ export function AgentFloatingPanel({
           createdAt: message.created_at,
           historySeq,
           elapsedMs: Number(message.metadata?.elapsedMs) || undefined,
+          versions: deliveredVersions(message.metadata),
           thinking: typeof message.metadata?.thinking === 'string' ? message.metadata.thinking : undefined,
           toolLogs: Array.isArray(message.metadata?.toolLogs) ? message.metadata.toolLogs : undefined,
           traceBlocks: Array.isArray(message.metadata?.traceBlocks) ? message.metadata.traceBlocks : undefined,
@@ -2297,6 +2300,27 @@ export function AgentFloatingPanel({
     return () => window.clearTimeout(timer);
   }, [agentActivity]);
 
+  // done 不含版本回执。只为含产物链接的新回复补读原有历史，不重放消息、审批或滚动状态。
+  const lastMessage = messages.at(-1);
+  const receiptId = lastMessage?.awaitingReceipt ? lastMessage.id : '';
+  const receiptText = receiptId ? lastMessage?.content : '';
+  useEffect(() => {
+    if (!conversationId || !receiptId || !receiptText) return;
+    const epoch = sessionEpochRef.current;
+    const stream = activeStreamIdRef.current;
+    let disposed = false;
+    void loadAgentConversation(conversationId).then(data => {
+      if (disposed || epoch !== sessionEpochRef.current || stream !== activeStreamIdRef.current
+        || data.conversation.id !== conversationId || data.conversation.canvas_id !== activeCanvasId) return;
+      const saved = data.messages.at(-1);
+      if (saved?.role !== 'assistant' || saved.content !== receiptText) return;
+      const versions = deliveredVersions(saved.metadata);
+      setMessages(items => items.map(item => item.id === receiptId && item.content === receiptText
+        ? { ...item, versions, awaitingReceipt: false } : item));
+    }).catch(() => { /* 无法确认交付版本时，保留定位链接 */ });
+    return () => { disposed = true; };
+  }, [conversationId, activeCanvasId, receiptId, receiptText]);
+
   const finishTurn = useCallback((assistantId: string) => {
     const elapsedMs = Math.max(0, Date.now() - startedAt.current);
     setMessages((items) =>
@@ -2319,8 +2343,12 @@ export function AgentFloatingPanel({
       }
       if (event.type === 'delta' || event.type === 'tool' || event.type === 'ask' || event.type === 'proposal'
         || event.type === 'done' || event.type === 'error') {
-        setMessages((items) => items.map((item) => item.id === assistantId
-          ? { ...item, ...advanceExecutionTrace(item, event) } : item));
+        setMessages(items => items.map(item => {
+          if (item.id !== assistantId) return item;
+          const trace = advanceExecutionTrace(item, event);
+          const awaitingReceipt = event.type === 'done' && /\]\(\s*(?:canvas:\/\/|\/uploads\/)/.test(trace.content);
+          return { ...item, ...trace, awaitingReceipt };
+        }));
       }
       if (event.type === 'meta') {
         if (event.conversationId) {
@@ -4600,9 +4628,8 @@ export function AgentFloatingPanel({
                 </details>
               ) : null}
               {(() => {
-                const visibleMessages = messages.filter((message) => !(message.role === 'user' && message.content.startsWith('[[自动]]')));
-                const latestAssistantId = [...visibleMessages].reverse().find((m) => m.role === 'assistant')?.id || '';
-                return visibleMessages.map((message) => {
+                const latestAssistantId = [...messages].reverse().find(m => m.role === 'assistant')?.id;
+                const renderPart = (message: ChatTurn) => {
                   const isLatestAssistant = message.role === 'assistant' && message.id === latestAssistantId;
                   const isActiveStreamingMessage = Boolean(streaming && isLatestAssistant);
                   const blocks = executionBlocks(message);
@@ -4610,21 +4637,7 @@ export function AgentFloatingPanel({
                   const waiting = isActiveStreamingMessage && !message.asks?.length && !message.content.trim()
                     && !message.toolLogs?.some((log) => log.state === 'running');
                   return (
-                <article key={message.id} className={`canvas-agent-message is-${message.role}`}>
-                  <div className="canvas-agent-message-head">
-                    {message.role === 'assistant' ? (
-                      <span className="canvas-agent-avatar is-agent" aria-hidden="true">
-                        <Sparkles />
-                      </span>
-                    ) : null}
-                    <span className="canvas-agent-message-name">
-                      {message.role === 'user' ? 'YOU' : 'Agent'}
-                    </span>
-                    <span className="canvas-agent-message-time">{formatTurnTime(message.createdAt)}</span>
-                    {message.role === 'user' ? (
-                      <span className="canvas-agent-avatar is-user" aria-hidden="true">我</span>
-                    ) : null}
-                  </div>
+                <div key={message.id} className="canvas-agent-message-part">
                   {message.role === 'assistant' ? (() => {
                     const own = proposals.filter((item) => item.messageId === message.id);
                     const cards = message.asks?.filter((card) => card.mode !== 'approve_run_node') || [];
@@ -4714,7 +4727,8 @@ export function AgentFloatingPanel({
                         );
                       })}
                       {message.content ? (
-                        <AssistantMarkdown text={replaceNodeTokens(message.content, renderNodes)} {...assistantLinks} />
+                        <AssistantMarkdown text={replaceNodeTokens(message.content, renderNodes)} {...assistantLinks}
+                          delivery={message.versions?.length ? { versions: message.versions, nodes: renderNodes } : undefined} />
                       ) : null}
                       {waiting && (blocks.length > 0 || !message.thinking) ? (
                         <div className="canvas-agent-live-status" role="status" aria-live="polite">
@@ -4819,9 +4833,14 @@ export function AgentFloatingPanel({
                       </button>
                     </div>
                   ) : null}
-                </article>
+                </div>
                   );
-                });
+                };
+                return buildDisplayTurns(messages).map(({ head, parts }) => (
+                  <MessageBubble key={head.id} role={head.role} time={formatTurnTime(head.createdAt)}>
+                    {parts.map(renderPart)}
+                  </MessageBubble>
+                ));
               })()}
               {(() => {
                 // 只有「还在进行/待处理」的提案展开成卡；已应用/已过期收进一条操作记录，

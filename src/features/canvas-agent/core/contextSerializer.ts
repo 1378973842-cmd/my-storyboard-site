@@ -3,6 +3,7 @@ import type {
   CanvasNodeSnapshot,
   CanvasSnapshot,
 } from '../types';
+import { buildGroupMembershipIndex } from './canvasSelection';
 import { downstreamImpactPaths } from './invalidation';
 import { mentionCandidates, nodeLifecycle, rebuildCount } from './operatingModel';
 import { citationsInUserMessage, isTextNodeType, nodePromptForRead } from './referencePrompt';
@@ -381,10 +382,12 @@ export function collectCanvasContext(
   const lineage = opts?.upstream || upstreamNodes(snapshot, snapshot.selectedNodeIds);
   const upstreamTextMax = opts?.upstreamTextMax ?? UPSTREAM_TEXT_MAX;
   const sourcePromptMax = opts?.sourcePromptMax;
+  const membership = buildGroupMembershipIndex(snapshot.nodes);
   const compactWithFreshness = (node: CanvasNodeSnapshot, textMax = MAX_TEXT) => {
     const lastError = compactAgentLastError(node);
     return {
       ...compactNode(node, textMax),
+      ...membership.fields(node.id),
       ...presentShots(node, sourcePromptMax),
       ...presentAgentSources(node, sourcePromptMax),
       lifecycle: nodeLifecycle(node),
@@ -420,7 +423,7 @@ export function collectCanvasContext(
       bounds: canvasBounds(snapshot.nodes),
       settings: compactSettings(snapshot.settings),
       staleNodeCount: snapshot.nodes.filter((node) => node.agentStale).length,
-      mediaRefs: mentionCandidates(snapshot).slice(0, 16),
+      mediaRefs: mentionCandidates(snapshot).slice(0, 16).map(ref => ({ ...ref, ...membership.fields(ref.id) })),
       selectedImpactPaths: impacts.slice(0, 24),
     },
     connections: snapshot.connections.map((edge) => [edge.from, edge.to] as [string, string]),

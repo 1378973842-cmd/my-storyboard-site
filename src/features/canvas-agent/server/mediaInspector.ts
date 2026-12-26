@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
 import { isTextNodeType, nodePromptForRead } from '../core/referencePrompt.js';
+import { buildGroupMembershipIndex } from '../core/canvasSelection.js';
 import { workspaceDifference } from '../core/contextSerializer.js';
 import { workspaceBodyReader } from './taskLedger.js';
 import { skillAssistant } from '../core/skillAssistant.js';
@@ -813,6 +814,7 @@ export async function executeInspectionTool(
       return JSON.stringify({ status: 'error', msg: sanitizeErrorForModel(error) });
     }
   }
+  const membership = buildGroupMembershipIndex(canvasNodes);
   const selectedKey = idOf(args.node_key ?? args.nodeId);
   const nodeIds = Array.isArray(args.nodeIds)
     ? args.nodeIds.map((item) => idOf(item)).filter(Boolean).slice(0, 6)
@@ -827,6 +829,7 @@ export async function executeInspectionTool(
     return {
       id: n.id, type: n.type, title: nodeText(n.title, 160), model: nodeText(n.model, 120), duration: n.duration,
       ratio: n.ratio, resolution: n.resolution, runStatus: n.runStatus,
+      ...membership.fields(String(n.id)),
       ...workspaceDifference(n, readBody),
       ...(includePrompt ? { prompt: nodeText(nodePromptForRead(n), details ? 6000 : 240) } : {}),
       agentLastError: nodeText(n.agentLastError, 400), url: sanitizeToolUrl(summaryUrl),
@@ -947,6 +950,7 @@ export async function executeInspectionTool(
     }).sort((a, b) => Number(a.deprecated) - Number(b.deprecated))
       .map(({ n, deprecated, mediaUrl, state }) => ({
         id: n.id,
+        ...membership.fields(String(n.id)),
         type: n.type,
         title: nodeText(n.title, 160),
         lifecycle: state,
@@ -1019,7 +1023,7 @@ export async function executeInspectionTool(
       const nextOffset = Math.min(totalChars, offset + prompt.length);
       const pagedNodes: NodeLike[] = fitRows(summary(false), 23_000 - JSON.stringify(prompt).length);
       if (!pagedNodes.length && selected.length) {
-        pagedNodes.push({ id: selected[0].id, ...(selected[0].locked === true ? { locked: true } : {}) });
+        pagedNodes.push({ id: selected[0].id, ...membership.fields(String(selected[0].id)), ...(selected[0].locked === true ? { locked: true } : {}) });
       }
       return JSON.stringify({
         nodes: pagedNodes,

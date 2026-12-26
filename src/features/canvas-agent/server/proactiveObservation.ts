@@ -46,6 +46,7 @@ function configHash(node: Record<string, unknown>): string {
     text: node.text,
     model: node.model,
     params: node.params || node.initialParams,
+    items: Array.isArray(node.items) ? node.items : undefined,
     width: node.width,
     height: node.height,
     duration: node.duration,

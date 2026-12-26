@@ -2,6 +2,25 @@ import type { AgentChatMessage, AgentStoredMessage, AgentToolLog, AgentTraceBloc
 import type { AskAnswer } from './askCard';
 import { mediaRunState } from './effectLedger';
 
+/** 只改变显示分段。确认/审批记录仍由原消息 ID 寻址，自动唤醒不切断当前回复。 */
+export function buildDisplayTurns<T extends AgentChatMessage>(messages: readonly T[]) {
+  const turns: Array<{ head: T; parts: T[] }> = [];
+  for (const message of messages) {
+    if (message.role === 'user') {
+      const text = message.content.trim();
+      if (message.askAnswer || message.askAnswers?.length || text.startsWith('[[自动]]')
+        || text === '（继续）' || (!text && !message.skillLabel)) continue;
+    }
+    const previous = turns.at(-1);
+    if (message.role === 'assistant' && previous?.head.role === 'assistant') {
+      previous.parts.push(message);
+    } else {
+      turns.push({ head: message, parts: [message] });
+    }
+  }
+  return turns;
+}
+
 export function mergeTaskProgress(current?: TaskProgress, incoming?: TaskProgress) {
   if (!incoming || !incoming.steps.length) return current;
   // 同一版本也可能从执行中进入等待审批，允许等时间戳的状态收口。

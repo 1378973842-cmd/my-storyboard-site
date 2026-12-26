@@ -102,16 +102,17 @@ import {
   buildStaticSystemPrefix,
   formatPendingProgressContext,
   formatRefsStatsNotice,
-  formatTaskSpecContext, referenceReviewRules,
+  formatTaskSpecContext, referenceReviewRules, resolveTurnGroups,
 } from './server/turnContextBuilder';
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
 import { allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, deliveredReferenceIds, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
-import { canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
+import { buildDigest, diffDigest } from './server/proactiveObservation';
+import { buildGroupMembershipIndex, canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
-import { latestActiveConversationError, mergeTaskProgress, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
+import { buildDisplayTurns, latestActiveConversationError, mergeTaskProgress, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
 import { projectTaskProgress } from './server/taskLedger';
 import { activeTaskSpec, compositeVersion, confirmedPlanSpec, projectPlanProgress, readProgressSnapshot } from './server/taskProgress';
 import { AGENT_MODEL_OPTIONS, AGENT_MODEL_STORAGE_KEY, readStoredAgentModel, writeStoredAgentModel } from './core/agentModelOptions';
@@ -219,7 +220,9 @@ import { initCanvasMediaUsageSchema } from './server/llmUsageStore';
 import { initCanvasAgentLlmUsageSchema, recordLlmUsage } from './server/llmUsageStore';
 import { createMediaTaskQueue, ffmpegQueueSnapshot } from './server/mediaTaskQueue';
 import { ProposalPreviewCard } from './ui/ProposalPreviewCard';
-import { AssistantMarkdown, mediaNodeResolver } from './ui/assistantMarkdown';
+import { MessageBubble } from './ui/TurnTimeline';
+import { deliveredVersions, verifiedVideoUrl, videoPreviewInput } from './core/effectLedger';
+import { AssistantMarkdown, InlineVideoCard, mediaNodeResolver } from './ui/assistantMarkdown';
 import { proposalDefaultOpen, PROPOSAL_OPEN_CAP, sortProposalsForDisplay } from './ui/proposalOrder';
 import { agentPlaybooks, convertSkillToAITool, canvasSkillRegistry, coreCanvasTools, CREATE_PARAM_KEYS, UPDATE_PARAM_KEYS, describeCreateCanvasNodes, describeUpdateNodeConfig, isCombatPlaybookId, isProductionPlaybook, rejectUnknownCanvasParamKeys } from './tools/skillRegistry';
 import { canvasMediaUpload, readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText } from '../../services/infiniteCanvasRoutes';
@@ -2634,6 +2637,52 @@ function checkDeliveryLinks() {
   assert.match(render('`[示例](canvas://node/film)`'), /<code>\[示例\]/);
 }
 checkDeliveryLinks();
+async function checkDisplayTurns() {
+  const messages = ['问题一', '先创建', '', '等待运行', '[[自动]] 已生成', '交付', '问题二', '新回复']
+    .map((content, historySeq) => ({ content, id: 'm' + historySeq, createdAt: 100, historySeq,
+      role: historySeq % 2 ? 'assistant' as const : 'user' as const }));
+  const before = JSON.stringify(messages);
+  const turns = buildDisplayTurns(messages);
+  assert.deepEqual(turns.map(t => t.parts.map(p => p.historySeq)), [[0], [1, 3, 5], [6], [7]]);
+  assert.equal(turns[1].parts[1], messages[3]);
+  assert.equal(JSON.stringify(messages), before);
+  assert.deepEqual(buildDisplayTurns([messages[4], messages[5], messages[6], messages[7]]).map(t => t.head.id),
+    ['m5', 'm6', 'm7']);
+  const bubbles = turns.map(({ head, parts }) => renderToStaticMarkup(createElement(MessageBubble, {
+    role: head.role, time: '12:00', children: parts.map(p => p.content),
+  }))).join('');
+  assert.equal(bubbles.match(/is-agent/g)?.length, 2);
+  assert.equal(bubbles.match(/canvas-agent-message-head/g)?.length, 4);
+  assert.doesNotMatch(bubbles, /自动/);
+
+  const node = { id: 'v', type: 'video', model: 'ffmpeg', runStatus: 'done', url: '/uploads/a.mp4', lastCompletedTaskId: 'r1' };
+  const version = compositeVersion(node)!;
+  const versions = deliveredVersions({ deliveredMediaIds: ['v'], mediaVersion: version });
+  assert.deepEqual(versions, [version]);
+  assert.deepEqual(deliveredVersions({ mediaVersion: version }), []);
+  assert.deepEqual(deliveredVersions({ deliveredMediaIds: ['v'], mediaVersions: [version] }), versions);
+  const verify = (n?: CanvasNodeSnapshot) => verifiedVideoUrl(videoPreviewInput(n, version));
+  assert.equal(await verify(node), node.url);
+  assert.equal(await verify({ ...node, history: ['/uploads/old.mp4'] }), node.url);
+  for (const n of [undefined, { ...node, url: '/uploads/b.mp4' }, { ...node, prompt: '改配置' },
+    { ...node, lastCompletedTaskId: 'r2' }, { ...node, deprecated: true }, { ...node, url: '', history: [node.url] }]) {
+    assert.equal(await verify(n), undefined);
+  }
+  const links = { canvasId: 'board', onLocateNode() {}, delivery: { versions, nodes: [node] } };
+  const link = '[成片](canvas://board/v)';
+  const previewCount = (text: string) => AssistantMarkdown({ text, ...links }).props.children.length;
+  assert.equal(previewCount(link + link), 2); // 一个段落、同一成片只挂一个播放器
+  assert.equal(previewCount('[成片](canvas://other/v)'), 1);
+  assert.equal(previewCount('`' + link + '`'), 1);
+  const missing = renderToStaticMarkup(createElement(AssistantMarkdown, { ...links, text: link, delivery: { versions, nodes: [] } }));
+  assert.match(missing, /<button/);
+  assert.doesNotMatch(missing, /<video/);
+  const video = renderToStaticMarkup(createElement(InlineVideoCard, { url: node.url, label: '成片' }));
+  assert.match(video, /<video.*controls.*playsInline.*preload="metadata"/i);
+  assert.doesNotMatch(video, /autoplay/i);
+  console.log('[U7.2b] 单气泡边界、原消息与审批定位、视频回执与历史版本降级通过');
+}
+await checkDisplayTurns();
 // 聊天正文里的 {{节点}} 显示成可读名字
 assert.equal(
   replaceNodeTokens('主角 {{img_a}} 与 {{img_missing}}', [
@@ -3182,14 +3231,61 @@ function checkVideoWaves() {
   }
 }
 checkVideoWaves();
-const selectionIndex = compactCanvasIndex([
-  { id: 'n1', title: '节点一', type: 'generator', runStatus: 'done', prompt: 'secret', generatedOutputs: ['/x.jpg'] },
-  { id: 'n2', title: '节点二', type: 'video', runStatus: 'running', prompt: 'secret' },
-]);
-assert.equal(selectionIndex.items[0]?.hasMedia, true);
-assert.equal(Object.hasOwn(selectionIndex.items[0] || {}, 'prompt'), false);
-assert.match(selectionContext(['n1'], selectionIndex.items), /\[canvas_selection\]/);
-assert.match(canvasIndexContext(selectionIndex), /\[canvas_index\]/);
+async function checkLiveGroups() {
+  const selectionIndex = compactCanvasIndex([
+    { id: 'n1', title: '节点一', type: 'generator', runStatus: 'done', prompt: 'secret', generatedOutputs: ['/x.jpg'] },
+    { id: 'n2', title: '节点二', type: 'video', runStatus: 'running', prompt: 'secret' },
+  ]);
+  assert.equal(selectionIndex.items[0]?.hasMedia, true);
+  assert.equal(Object.hasOwn(selectionIndex.items[0] || {}, 'prompt'), false);
+  assert.match(selectionContext(['n1'], selectionIndex.items), /\[canvas_selection\]/);
+  assert.match(canvasIndexContext(selectionIndex), /\[canvas_index\]/);
+  const nodes: CanvasNodeSnapshot[] = [
+    { id: 'picture', type: 'image', url: '/uploads/img.png' },
+    ...Array.from({ length: 79 }, (_, i) => ({ id: 'n' + i, type: 'prompt' })),
+    { id: 'frame', type: 'group', items: ['picture', 'picture', 'gone', 'frame', 'nested'] },
+    { id: 'nested', type: 'promptGroup', items: ['frame', 'n0', 'batch'] },
+    { id: 'batch', type: 'imageBatch', items: ['picture'] },
+    { id: 'empty', type: 'group' },
+  ];
+  const index = buildGroupMembershipIndex(nodes);
+  assert.deepEqual(index.fields('picture'), { groupIds: ['frame', 'batch'] });
+  assert.deepEqual(index.fields('empty'), { groupIds: [], memberIds: [], memberCount: 0 });
+  assert.deepEqual(index.fields('frame'), { groupIds: ['nested'], memberIds: ['picture', 'nested'], memberCount: 2 });
+  assert.deepEqual(index.expand(['frame', 'batch']), ['picture', 'n0']);
+  const compact = compactCanvasIndex(nodes);
+  assert.equal(compact.items.length, 80);
+  assert.ok(compact.truncated);
+  assert.deepEqual(compact.items[0].groupIds, ['frame', 'batch']);
+  const context = collectCanvasContext({ ...snapshot, nodes, selectedNodeIds: ['picture', 'frame'], connections: [] });
+  assert.deepEqual(context.activeSelectedNodes[0].groupIds, ['frame', 'batch']);
+  assert.deepEqual(context.activeSelectedNodes[1].memberIds, ['picture', 'nested']);
+  const inspect = async (name: string, args: object) => JSON.parse(await executeInspectionTool({
+    function: { name, arguments: JSON.stringify(args) },
+  }, nodes, [], '.'));
+  const details = () => inspect('get_node_details', { nodeIds: ['picture', 'frame'], includeImages: false });
+  assert.deepEqual((await details()).nodes[0].groupIds, ['frame', 'batch']);
+  assert.deepEqual((await details()).nodes[1].memberIds, ['picture', 'nested']);
+  assert.equal((await inspect('search_canvas_nodes', { query: 'frame' })).results[0].memberCount, 2);
+  assert.deepEqual((await inspect('search_canvas_nodes', { query: 'picture' })).results[0].groupIds, ['frame', 'batch']);
+  const resolve = (message: string) => resolveTurnGroups([...citationsInUserMessage(message).nodes],
+    new Map(nodes.map(n => [n.id, n])), buildGroupMembershipIndex(nodes));
+  const before = buildDigest(nodes, []);
+  const turn = resolve('分析 {{frame}}');
+  assert.deepEqual(turn.members, ['picture', 'n0']);
+  assert.match(turn.context, /不授权运行、改写或解锁/);
+  assert.deepEqual(resolve('继续').members, []);
+  nodes[80].items = ['nested'];
+  nodes[82].items = [];
+  assert.deepEqual(diffDigest(before, buildDigest(nodes, [])).map(c => c.nodeKeys), [['frame'], ['batch']]);
+  assert.deepEqual((await details()).nodes[0].groupIds, []);
+  assert.deepEqual(compactCanvasIndex(nodes).items[0].groupIds, []);
+  assert.deepEqual(resolve('{{frame}}').members, ['n0']);
+  assert.doesNotMatch(resolve('{{frame}}').context, /picture/);
+  console.log('[U7.2b] 分组实时双向索引、80 节点截断、循环去重、查找和详情、移出与本轮展开通过');
+}
+await checkLiveGroups();
+
 assert.throws(() => validateLibraryAssetId('https://evil.example/a.png'));
 assert.throws(() => validateLibraryAssetSource('', '/uploads/a.png'));
 assert.throws(() => validateLibraryAssetSource('asset-1', 'https://evil.example/a.png'));
@@ -11297,6 +11393,23 @@ try {
         } finally { globalThis.Response = original; }
       }
     }
+    async function checkGroupCitations() {
+      const userId = 'user-guard-1';
+      const canvas = createCanvas({ title: '本轮分组' }, { userId });
+      const thread = createCanvasAgentConversation(guardDb, userId, canvas.id, '只读分组');
+      const { chat } = mediaFixture(canvas, thread);
+      const group = { id: 'frame', type: 'group', items: ['inside'] };
+      const save = () => saveCanvas(canvas.id, { nodes: [group, { id: 'inside', type: 'prompt', locked: true }], connections: [] }, { userId });
+      save();
+      await chat({ message: '分析 {{frame}}' }, '已查看分组。');
+      assert.deepEqual(readConversationCitedNodes(guardDb, userId, thread.id), ['frame']);
+      group.items = [];
+      save();
+      await chat({ message: '再查看 {{frame}}' }, '分组为空。');
+      assert.deepEqual(readConversationCitedNodes(guardDb, userId, thread.id), ['frame']);
+      console.log('[U7.2b] 真实会话路由仅记录显式组 ID，展开成员未写入历史点名');
+    }
+    await checkGroupCitations();
     async function checkCompositeDelivery() {
       const userId = 'user-guard-1';
       const canvas = createCanvas({ title: '江南灯笼' }, { userId });

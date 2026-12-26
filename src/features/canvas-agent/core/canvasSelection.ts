@@ -1,4 +1,55 @@
-export type CompactCanvasNode = {
+export type GroupMembership = {
+  groupIds: string[];
+  memberIds?: string[];
+  memberCount?: number;
+};
+
+/** 只认当前画布 items 的直接关系。展开点名时另行遍历，不把祖先写成直接归属。 */
+export function buildGroupMembershipIndex(nodes: Iterable<Record<string, unknown>>) {
+  const live = new Set<string>();
+  const groups = new Map<string, unknown[]>();
+  for (const node of nodes) {
+    const id = String(node.id || '');
+    if (!id) continue;
+    live.add(id);
+    if (['group', 'promptGroup', 'imageBatch'].includes(String(node.type || node.nodeType))) {
+      groups.set(id, Array.isArray(node.items) ? node.items : []);
+    }
+  }
+  const membersByGroup = new Map<string, string[]>();
+  const groupsByMember = new Map<string, string[]>();
+  for (const [group, items] of groups) {
+    const ids = new Set<string>();
+    for (const id of items) {
+      if (typeof id !== 'string' || id === group || !live.has(id) || ids.has(id)) continue;
+      ids.add(id);
+      const owners = groupsByMember.get(id) || [];
+      owners.push(group);
+      groupsByMember.set(id, owners);
+    }
+    membersByGroup.set(group, [...ids]);
+  }
+  function fields(id: string): GroupMembership {
+    const groupIds = groupsByMember.get(id) || [];
+    const memberIds = membersByGroup.get(id);
+    return memberIds ? { groupIds, memberIds, memberCount: memberIds.length } : { groupIds };
+  }
+  function expand(groupIds: readonly string[]) {
+    const pending = new Set(groupIds.filter(id => membersByGroup.has(id)));
+    const leaves = new Set<string>();
+    // Set 迭代会访问新加入的组，已访问的组不会重复入队。
+    for (const group of pending) {
+      for (const id of membersByGroup.get(group) || []) {
+        if (membersByGroup.has(id)) pending.add(id);
+        else leaves.add(id);
+      }
+    }
+    return [...leaves];
+  }
+  return { fields, expand, membersByGroup, groupsByMember };
+}
+
+export type CompactCanvasNode = GroupMembership & {
   id: string;
   title: string;
   type: string;
@@ -31,7 +82,9 @@ export function compactCanvasIndex(
   nodes: readonly Record<string, unknown>[],
   limit = 80,
 ): { items: CompactCanvasNode[]; total: number; truncated: boolean } {
+  const membership = buildGroupMembershipIndex(nodes);
   const all = nodes.map((node) => ({
+    ...membership.fields(String(node.id || '')),
     id: String(node.id || ''),
     title: valueOf(node, 'title') || valueOf(node, 'name') || String(node.id || ''),
     type: String(node.type || node.nodeType || ''),

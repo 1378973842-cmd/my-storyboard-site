@@ -327,9 +327,42 @@ html.canvas-image-edit-open .canvas-agent-layer {
   justify-items: end;
 }
 
+.canvas-agent-message.is-user .canvas-agent-message-part {
+  justify-items: end;
+  width: 100%;
+}
+
 .canvas-agent-message.is-user p {
   border-radius: 16px;
   background: #2a2928;
+}
+
+.canvas-agent-message.is-assistant {
+  padding: 12px 14px;
+  border-radius: 8px 18px 18px;
+  background: color-mix(in srgb, var(--card, #1c1b1b) 64%, transparent);
+}
+
+.canvas-agent-message-part {
+  display: grid;
+  min-width: 0;
+  gap: 7px;
+}
+
+.canvas-agent-message-part + .canvas-agent-message-part {
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+}
+
+.canvas-agent-inline-video {
+  display: block;
+  width: 100%;
+  max-width: 400px;
+  max-height: min(36vh, 290px);
+  margin-top: 4px;
+  border-radius: 12px;
+  background: #101012;
+  object-fit: contain;
 }
 
 .canvas-agent-message.is-assistant p {
@@ -3793,6 +3826,10 @@ button.canvas-agent-ref-pill:hover {
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-body {
   scrollbar-color: rgba(28, 25, 23, 0.18) transparent;
 }
+.infinite-canvas-root:not(.theme-dark) .canvas-agent-message.is-assistant {
+  background: rgba(255, 255, 255, 0.58);
+}
+
 .infinite-canvas-root:not(.theme-dark) .canvas-agent-message.is-user p {
   background: rgba(180, 112, 30, 0.12);
   color: #1c1917;
