@@ -88,14 +88,23 @@ async function download(url: string, hint: string, root: string) {
 
 export async function persistVideoOutputs(raw: unknown, fallback: string, root: string) {
   let video: string | undefined, lastFrameUrl: string | undefined, upstream: string | undefined;
+  let failedAsset: unknown;
   for (const [url, hint] of candidates(raw, fallback)) {
-    const result = await download(url, hint, root);
+    let result;
+    try {
+      result = await download(url, hint, root);
+    } catch (error) {
+      // URL 顺序不保证视频在前；仍需核验至少一个真实视频成功落盘。
+      failedAsset ??= error;
+      continue;
+    }
     if (result.kind === 'video' && !video) {
       video = result.local;
       upstream = url;
     } else if (result.kind === 'image') lastFrameUrl ??= result.local;
     if (video && lastFrameUrl) break;
   }
-  if (!video) throw new Error('上游未返回可识别的视频，不能将尾帧当作视频');
-  return { video, lastFrameUrl, upstream };
+  if (!video) throw failedAsset || new Error('上游未返回可识别的视频，不能将尾帧当作视频');
+  const warning = failedAsset && !lastFrameUrl ? '主视频已生成，尾帧转存失败。' : undefined;
+  return { video, lastFrameUrl, upstream, warning };
 }

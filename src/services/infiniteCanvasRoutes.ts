@@ -605,21 +605,10 @@ export function registerInfiniteCanvasRoutes(
   });
 
   /** 画布 API 生成：与主页图片编辑（编辑模式 / GPT 编辑）同一套 /api/edit-image + RunningHub */
-  if (deps?.persistImage) {
-    registerCanvasSiteImageRoutes(app, {
-      projectRoot,
-      persistImage: deps.persistImage,
-      requireGate: gate,
-      db: deps.db,
-    });
-  } else {
-    registerCanvasSiteImageRoutes(app, {
-      projectRoot,
-      persistImage: async (url) => url,
-      requireGate: gate,
-      db: deps?.db,
-    });
-  }
+  const recoverImages = registerCanvasSiteImageRoutes(app, {
+    projectRoot, persistImage: deps?.persistImage ?? (async (url) => url),
+    requireGate: gate, db: deps?.db,
+  });
 
   registerCanvasLlmRoutes(app, projectRoot, gate);
   registerCanvasAgentRoutes(app, gate, deps?.db, (playbookId) => readPlaybookForAgent(projectRoot, playbookId), (playbookId) => readPlaybookKnowledge(projectRoot, playbookId), (playbookId, file) => readPlaybookSkillFile(projectRoot, playbookId, file));
@@ -937,5 +926,5 @@ export function registerInfiniteCanvasRoutes(
   };
   app.post("/api/generate", gate, aiStub);
   app.post("/api/upload", gate, aiStub);
-  return recoverInterruptedCanvasTasks;
+  return async () => { await Promise.all([recoverInterruptedCanvasTasks(), recoverImages()]); };
 }

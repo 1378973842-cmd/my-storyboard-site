@@ -38,7 +38,7 @@ import { createCanvasAgentConversation, deleteCanvasAgentConversation, getOwnedC
 import { queryBillingSummary } from './llmUsageStore.js';
 
 import { listRecentTraces, listTurnTraces, type AgentTraceRow } from './agentTraceStore.js';
-import { appendAgentJobObservation, cancelActiveJobsForConversation, createAgentJob, getAgentJob, latestWatchingJob, listAgentJobs, setAgentJobWatchingNodeIds, setAgentJobSteps, touchAgentJob, transitionAgentJob, isStaleAgentJob } from './agentJobStore.js';
+import { appendAgentJobObservation, cancelActiveJobsForConversation, createAgentJob, getAgentJob, latestWatchingJob, listAgentJobs, reconcileAgentJob, setAgentJobWatchingNodeIds, setAgentJobSteps, transitionAgentJob } from './agentJobStore.js';
 import { summarizeAgentTurns } from './agentTurnStore.js';
 import { deleteAgentMemory, listAgentMemory, upsertAgentMemory } from './agentMemoryStore.js';
 
@@ -225,16 +225,11 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           return res.status(500).json({ error: error instanceof Error ? error.message : String(error) });
         }
       });
-      // 进程重启时，上一进程里 running 的作业已经没人推进了。开机就收尸，别让面板挂 15 分钟。
-      try {
-        const orphans = db.prepare("SELECT id, user_id FROM canvas_agent_jobs WHERE status = 'running'").all() as Array<{ id: string; user_id: string }>;
-        orphans.forEach((row) => {
-          transitionAgentJob(db, row.user_id, row.id, 'fail', {
-            error: '服务端重启，上一轮已中断',
-          });
-        });
-      } catch {
-        /* 老库还没建 jobs 表 */
+      // 旧模型请求已中断，已提交媒体则仍可接管轮询。不能把两类作业一并判失败。
+      const orphans = db.prepare("SELECT id, user_id FROM canvas_agent_jobs WHERE status IN ('running','executing')").all() as Array<{ id: string; user_id: string }>;
+      for (const row of orphans) {
+        const job = getAgentJob(db, row.user_id, row.id);
+        if (job) reconcileAgentJob(db, job, true);
       }
       // 画布文档在服务端（线上是阿里云那台），快照就存在同一块盘上。
       // 回滚一份提案：只还原它碰过的节点/连线，别的编辑不动。
@@ -775,38 +770,25 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
         transitionAgentJob(db, req.authUser?.id || '', job.id, 'start');
         return res.json({ job: getAgentJob(db, req.authUser?.id || '', job.id) || job });
       });
-      // 服务端重启/页面关掉后，running 作业会永远停在 running。读列表时顺手收尸。
-      const sweepStaleJobs = (userId: string) => {
-        const now = Date.now();
-        listAgentJobs(db, userId, {})
-          .filter((job) => job.status === 'running' && isStaleAgentJob(job, now))
-          .forEach((job) => {
-            transitionAgentJob(db, userId, job.id, 'fail', {
-              error: '太久没有心跳：服务端重启或页面已关闭',
-            });
-          });
-      };
       app.get('/api/canvas-agent/jobs', ...protectedRoute, (req, res) => {
-        sweepStaleJobs(req.authUser?.id || '');
         const conversationId = String(req.query.conversation_id || '').trim();
         const activeOnly = String(req.query.active || '') === '1';
         return res.json({
           jobs: listAgentJobs(db, req.authUser?.id || '', {
             conversationId: conversationId || undefined,
             activeOnly,
-          }),
+          }).map(job => reconcileAgentJob(db, job)).filter(job => !activeOnly || !isTerminalAgentJob(job.status)),
         });
       });
       app.get('/api/canvas-agent/jobs/:id', ...protectedRoute, (req, res) => {
-        sweepStaleJobs(req.authUser?.id || '');
         const job = getAgentJob(db, req.authUser?.id || '', String(req.params.id || ''));
         if (!job) return res.status(404).json({ error: 'Agent 作业不存在' });
-        return res.json({ job });
+        return res.json({ job: reconcileAgentJob(db, job) });
       });
-      // 客户端只推进「我批了 / 跑完了 / 取消」三种；规划与提问由服务端推。
+      // 复用作业事件接口，执行失败与成功分别结算。
       app.post('/api/canvas-agent/jobs/:id/events', ...protectedRoute, (req, res) => {
         const event = String(req.body?.event || '').trim();
-        if (event !== 'execute' && event !== 'finish' && event !== 'cancel') {
+        if (event !== 'execute' && event !== 'finish' && event !== 'fail' && event !== 'cancel') {
           return res.status(400).json({ error: '不支持的事件' });
         }
         const rawResult = req.body?.result;
@@ -883,13 +865,14 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
           if (!res.writableEnded) res.end();
         };
         const tick = () => {
-          const job = getAgentJob(db, userId, jobId);
-          if (!job) {
+          const stored = getAgentJob(db, userId, jobId);
+          if (!stored) {
             res.write(`data: ${JSON.stringify({ type: 'error', error: '作业不存在' })}\n\n`);
             finish();
             return;
           }
-          touchAgentJob(db, userId, jobId);
+          // 读者在线不代表执行者仍在，观察连接不能替孤儿作业续心跳。
+          const job = reconcileAgentJob(db, stored);
           const payload = JSON.stringify({ type: 'job', job });
           if (payload !== last) {
             last = payload;

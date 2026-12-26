@@ -794,6 +794,34 @@ function sendError(res: import("express").Response, err: unknown, fallback: stri
   res.status(status).json({ success: false, error: message, detail: message });
 }
 
+// 前端轮询到期或离开时，中断上游查询；计时覆盖响应体读取。
+async function queryRunningHubWorkflow(
+  res: import("express").Response, path: string, apiKey: string, body: Record<string, string>,
+): Promise<Record<string, unknown>> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  res.once("close", cancel);
+  const timer = setTimeout(cancel, 20_000);
+  try {
+    if (res.destroyed) throw httpError(499, "客户端已断开");
+    const resp = await fetch(rhUrl(path), {
+      method: "POST", headers: rhHeaders(true, apiKey), body: JSON.stringify(body), signal: controller.signal,
+    });
+    const raw = await resp.json().catch(() => null);
+    controller.signal.throwIfAborted();
+    if (!resp.ok) throw httpError(resp.status, "上游查询异常，请稍后重试");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw httpError(502, "上游查询响应无效");
+    return raw as Record<string, unknown>;
+  } catch (err) {
+    if (controller.signal.aborted) throw httpError(504, "上游查询超时，请稍后继续查询");
+    if ((err as { status?: number })?.status) throw err;
+    throw httpError(502, "上游查询中断，请稍后继续查询");
+  } finally {
+    clearTimeout(timer);
+    res.off("close", cancel);
+  }
+}
+
 export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubWorkflowDeps) {
   initRunningHubWorkflowsStore(deps.projectRoot);
   const mw: RequestHandler[] = deps.requireGate ? [deps.requireGate] : [];
@@ -1047,13 +1075,7 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
       const version = String(req.query.version || "").trim();
       // RunningHub v2（/openapi/v2/run/ai-app 提交的任务）：用 /openapi/v2/query 查询
       if (version === "2") {
-        const resp = await fetch(rhUrl("/openapi/v2/query"), {
-          method: "POST",
-          headers: rhHeaders(true, apiKey),
-          body: JSON.stringify({ taskId }),
-        });
-        const raw = (await rhJson(resp)) as Record<string, unknown>;
-        if (!resp.ok) throw httpError(resp.status, JSON.stringify(raw).slice(0, 800));
+        const raw = await queryRunningHubWorkflow(res, "/openapi/v2/query", apiKey, { taskId });
         const status = rhV2Status(raw);
         const outputs: RhOutputRef[] = [];
         if (status === "SUCCESS") {
@@ -1089,13 +1111,7 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
         });
         return;
       }
-      const resp = await fetch(rhUrl("/task/openapi/outputs"), {
-        method: "POST",
-        headers: rhHeaders(true, apiKey),
-        body: JSON.stringify({ apiKey, taskId }),
-      });
-      const raw = (await rhJson(resp)) as Record<string, unknown>;
-      if (!resp.ok) throw httpError(resp.status, JSON.stringify(raw).slice(0, 800));
+      const raw = await queryRunningHubWorkflow(res, "/task/openapi/outputs", apiKey, { apiKey, taskId });
       const code = raw.code;
       const outputs: RhOutputRef[] = [];
       let status: string;
@@ -1132,7 +1148,7 @@ export function registerRunningHubWorkflowRoutes(app: Express, deps: RunningHubW
         },
       });
     } catch (err) {
-      sendError(res, err, "查询任务失败");
+      if (!res.destroyed && !res.headersSent) sendError(res, err, "查询任务失败");
     }
   });
 

@@ -215,6 +215,11 @@ export function initCanvasMediaUsageSchema(db: InstanceType<typeof Database>): v
     CREATE INDEX IF NOT EXISTS idx_canvas_media_usage_user_created
       ON canvas_media_usage(user_id, created_at DESC);
   `);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('canvas_media_usage') WHERE name='slot_index'").get()) {
+    db.exec("ALTER TABLE canvas_media_usage ADD COLUMN slot_index INTEGER NOT NULL DEFAULT 0");
+  }
+  // 历史重复记录不改写，新的写入由同一条 SQLite 语句原子去重。
+  db.exec("CREATE INDEX IF NOT EXISTS idx_media_usage_task_slot ON canvas_media_usage(user_id, task_id, slot_index)");
   if (!db.prepare("SELECT 1 FROM pragma_table_info('canvas_media_usage') WHERE name='unpriced'").get()) {
     db.exec("ALTER TABLE canvas_media_usage ADD COLUMN unpriced INTEGER NOT NULL DEFAULT 0");
   }
@@ -235,14 +240,20 @@ export function recordMediaUsage(
     referenceImages?: number;
     upstreamCostUsd?: number;
     taskId?: string;
+    slotIndex?: number;
   },
 ): void {
+  const taskId = String(input.taskId || '').trim();
+  const slotIndex = Number.isSafeInteger(input.slotIndex) && Number(input.slotIndex) >= 0 ? input.slotIndex! : 0;
   const cost = calculateMediaCost(input);
   db.prepare(
     `INSERT INTO canvas_media_usage
       (id, user_id, canvas_id, node_id, kind, provider, model, resolution,
-       duration_sec, count, cost_usd, is_estimated, task_id, created_at, unpriced)
-     VALUES (?, ?, ?, ?, ?, 'runninghub', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       duration_sec, count, cost_usd, is_estimated, task_id, created_at, unpriced, slot_index)
+     SELECT ?, ?, ?, ?, ?, 'runninghub', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+     WHERE ? = '' OR NOT EXISTS (
+       SELECT 1 FROM canvas_media_usage WHERE user_id = ? AND task_id = ? AND slot_index = ?
+     )`,
   ).run(
     uuidv4(),
     input.userId,
@@ -255,9 +266,10 @@ export function recordMediaUsage(
     input.kind === 'image' ? Math.max(1, Math.floor(Number(input.count) || 1)) : 1,
     cost.costUsd,
     cost.isEstimated ? 1 : 0,
-    input.taskId || '',
+    taskId,
     Date.now(),
     cost.unpriced ? 1 : 0,
+    slotIndex, taskId, input.userId, taskId, slotIndex,
   );
 }
 

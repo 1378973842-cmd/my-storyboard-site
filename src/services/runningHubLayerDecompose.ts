@@ -9,7 +9,7 @@
  * 结果链接只有 24 小时有效，调用方必须把 results[].url 转存到站内/OSS 后再给前端。
  */
 import { readUploadsBytes } from "./ossStore.js";
-import { isPublicRunningHubImageUrl } from "./runningHubStoryboardImage.js";
+import { isPublicRunningHubImageUrl, queryRunningHubResult } from "./runningHubStoryboardImage.js";
 
 export const LAYER_DECOMPOSE_PATH = "/openapi/v2/seedream-v5.5/layer-decomposition";
 export const LAYER_DECOMPOSE_UPLOAD_PATH = "/openapi/v2/media/upload/binary";
@@ -79,10 +79,6 @@ export type LayerDecomposeQueryResult = {
 
 function trimText(raw: unknown, max = 2000): string {
   return String(raw ?? "").trim().slice(0, max);
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** 单次上游 HTTP 的超时：避免 status 代理被一条挂住的连接拖死（前端会重试） */
@@ -349,10 +345,6 @@ function pickTaskId(raw: Record<string, unknown>): string {
   return "";
 }
 
-function isSuccessStatus(status: string): boolean {
-  return ["SUCCESS", "SUCCEEDED", "COMPLETED", "COMPLETE", "FINISHED", "DONE", "3"].includes(status);
-}
-
 function isFailedStatus(status: string): boolean {
   return ["FAILED", "FAIL", "ERROR", "CANCELED", "CANCELLED", "4"].includes(status);
 }
@@ -422,6 +414,10 @@ export async function queryLayerDecomposeTask(
     const msg = typeof raw?.message === "string" ? raw.message : JSON.stringify(raw).slice(0, 500);
     throw new Error(`RunningHub 查询失败 (${res.status})：${msg}`);
   }
+  return decomposeResult(raw, taskId);
+}
+
+function decomposeResult(raw: Record<string, unknown>, taskId: string): LayerDecomposeQueryResult {
   return {
     taskId: pickTaskId(raw) || taskId,
     status: pickStatus(raw),
@@ -434,40 +430,23 @@ export async function queryLayerDecomposeTask(
   };
 }
 
-/**
- * 后端轮询到终态：QUEUED / RUNNING 继续等；SUCCESS 返回；FAILED 抛错。
- * SUCCESS 时完整打印一次 query 原始 JSON（便于实测核对字段）。
- */
+/** 与通用图片任务共用限时查询，保留拆层错误元数据。 */
 export async function pollLayerDecomposeTask(
   env: LayerDecomposeEnv,
   taskId: string,
   hooks?: { onStatus?: (status: string) => void }
 ): Promise<LayerDecomposeQueryResult> {
-  const deadline = Date.now() + env.timeoutMs;
   let lastStatus = "";
-  let lastResult: LayerDecomposeQueryResult | null = null;
-  while (Date.now() < deadline) {
-    await sleep(env.pollMs);
-    const result = await queryLayerDecomposeTask(env, taskId);
-    lastResult = result;
-    if (result.status && result.status !== lastStatus) {
-      lastStatus = result.status;
-      hooks?.onStatus?.(result.status);
-      console.log(`[ai/layer-decompose] taskId=${taskId} status=${result.status}`);
-    }
-    if (isSuccessStatus(result.status)) {
-      // 需求：SUCCESS 时在服务端日志完整打印一次 query 原始 JSON
-      try {
-        console.log(`[ai/layer-decompose] query raw ${JSON.stringify(result.raw)}`);
-      } catch {
-        console.log("[ai/layer-decompose] query raw <unserializable>");
-      }
-      return result;
-    }
-    if (isFailedStatus(result.status)) throw taskFailure(result.raw, result.status);
-  }
-  const tail = lastResult ? JSON.stringify(lastResult.raw).slice(0, 600) : "";
-  throw new Error(`RunningHub 任务超时（${Math.round(env.timeoutMs / 1000)}s）：${tail}`);
+  const result = await queryRunningHubResult(
+    rhUrl(env, env.queryPath), rhHeaders(env, true), taskId,
+    Date.now() + env.timeoutMs, env.pollMs, upstreamTimeoutMs(),
+    (status, raw) => {
+      if (status !== lastStatus) hooks?.onStatus?.(status);
+      lastStatus = status;
+      if (isFailedStatus(status)) throw taskFailure(raw, status);
+    },
+  );
+  return decomposeResult(result, taskId);
 }
 
 /* ------------------------------------------------------------------ */

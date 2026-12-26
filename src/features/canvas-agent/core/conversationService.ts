@@ -1,4 +1,5 @@
 import type { EffectedNode } from './effectLedger';
+import type { AgentRunRecovery } from './jobPlan';
 import type { AgentConversation, AgentStoredMessage, AnchorHistoryEntry, TaskProgress } from '../types';
 import type { ProposalDiskOutcome } from './proposalPersistence';
 
@@ -103,7 +104,7 @@ export async function rollbackProposal(
  */
 export async function ackAgentJob(
   jobId: string,
-  event: 'execute' | 'finish' | 'cancel',
+  event: 'execute' | 'finish' | 'fail' | 'cancel',
   patch: { result?: Record<string, unknown>; error?: string; stepTotal?: number } = {},
 ): Promise<void> {
   if (!jobId) return;
@@ -115,6 +116,9 @@ export async function ackAgentJob(
 
 export type AgentJobView = {
   id: string;
+  canvas_id: string;
+  conversation_id: string;
+  recovery?: AgentRunRecovery;
   status: 'queued' | 'running' | 'waiting_approval' | 'executing' | 'done' | 'failed' | 'cancelled';
   step: number;
   step_total: number;
@@ -129,6 +133,14 @@ export type AgentJobView = {
   heartbeat_at: number;
   finished_at: number | null;
 };
+
+export async function readAgentJob(jobId: string): Promise<AgentJobView> {
+  const data = await requestJson<{ job: AgentJobView }>(`/api/canvas-agent/jobs/${encodeURIComponent(jobId)}`, {
+    cache: 'no-store', signal: AbortSignal.timeout(15_000),
+  });
+  if (data.job?.id !== jobId) throw new Error('未能核实作业状态，本次未提交。');
+  return data.job;
+}
 
 /** 打开面板时找“这轮还没结束”的作业：关页、断网、切标签页之后靠它接上。 */
 export async function listAgentJobs(

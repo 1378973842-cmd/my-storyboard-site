@@ -90,7 +90,7 @@ export function initCanvasTaskLedger(db: InstanceType<typeof Database>): void {
   ensureColumn(db, "canvas_tasks", "params_hash", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "canvas_tasks", "upstream_task_id", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "canvas_tasks", "upstream_query_path", "TEXT NOT NULL DEFAULT ''");
-  // 视频由启动后的恢复入口处理，重复初始化也不能提前结束其 run。
+  // 有上游 ID 的图片和视频交由恢复入口查询，重复初始化不能提前结束其 run。
   const now = Date.now();
   db.prepare(
     `UPDATE canvas_task_runs
@@ -98,6 +98,7 @@ export function initCanvasTaskLedger(db: InstanceType<typeof Database>): void {
      WHERE outcome IS NULL
        AND task_id IN (
          SELECT task_id FROM canvas_tasks WHERE status IN ('queued', 'running') AND task_type <> 'canvas-video'
+         AND NOT (task_type = 'canvas-image' AND upstream_task_id <> '')
        )`
   ).run(now);
   db.prepare(
@@ -105,7 +106,8 @@ export function initCanvasTaskLedger(db: InstanceType<typeof Database>): void {
      SET status = 'failed',
          error = '服务重启中断了本地执行；未自动重试以避免重复扣费',
          updated_at = ?
-     WHERE status IN ('queued', 'running') AND task_type <> 'canvas-video'`
+     WHERE status IN ('queued', 'running') AND task_type <> 'canvas-video'
+         AND NOT (task_type = 'canvas-image' AND upstream_task_id <> '')`
   ).run(now);
   db.prepare(
     `DELETE FROM canvas_task_runs
@@ -114,7 +116,7 @@ export function initCanvasTaskLedger(db: InstanceType<typeof Database>): void {
   db.prepare("DELETE FROM canvas_tasks WHERE updated_at < ? AND status IN ('succeeded','failed')").run(
     now - 30 * 24 * 60 * 60 * 1000
   );
-  db.prepare("DELETE FROM canvas_task_bindings WHERE updated_at < ?").run(
+  db.prepare("DELETE FROM canvas_task_bindings WHERE updated_at < ? AND NOT EXISTS (SELECT 1 FROM canvas_tasks t WHERE t.task_id = canvas_task_bindings.task_id AND t.status IN ('queued','running'))").run(
     now - 30 * 24 * 60 * 60 * 1000
   );
 }
@@ -139,7 +141,20 @@ export function registerCanvasTaskLedgerRoutes(
       metadata_json: string;
       updated_at: number;
     }>;
+    // 提交后客户端可能在保存 binding 前刷新；按真实任务表补齐，不返回上游 ID 或请求正文。
+    const since = Number(req.query.since);
+    const submissions = db.prepare(
+      `SELECT task_id, node_id, task_type, status, created_at, upstream_task_id <> '' AS paid,
+              json_extract(payload_json, '$.idempotencyKey') AS idempotencyKey,
+              json_extract(payload_json, '$.batchKey') AS batchKey,
+              json_extract(payload_json, '$.slotIndex') AS slotIndex
+       FROM canvas_tasks WHERE user_id = ? AND canvas_id = ? AND node_id <> ''
+         AND task_type IN ('canvas-image','canvas-video')
+         AND (status IN ('queued','running') OR created_at >= ?)
+       ORDER BY created_at, rowid`
+    ).all(userId, canvasId, Number.isFinite(since) && since > 0 ? since : Number.MAX_SAFE_INTEGER) as Array<{ paid: number }>;
     return res.json({
+      submissions: submissions.map(({ paid, ...item }) => ({ ...item, hasUpstream: Boolean(paid) })),
       tasks: rows.map((row) => ({
         task_id: row.task_id,
         info: parseJson(row.metadata_json),
@@ -159,6 +174,9 @@ export function registerCanvasTaskLedgerRoutes(
     if (metadataJson.length > 200_000) {
       return res.status(413).json({ error: "任务元数据过大" });
     }
+    const owner = db.prepare("SELECT canvas_id FROM canvas_tasks WHERE task_id = ? AND user_id = ?")
+      .get(taskId, userId) as { canvas_id: string } | undefined;
+    if (owner?.canvas_id && owner.canvas_id !== canvasId) return res.status(409).json({ error: "任务不属于该画布" });
     db.prepare(
       `INSERT INTO canvas_task_bindings
         (task_id, user_id, canvas_id, metadata_json, updated_at)
@@ -176,6 +194,39 @@ export function registerCanvasTaskLedgerRoutes(
       .run(String(req.params.taskId || ""), userId);
     return res.json({ ok: true });
   });
+}
+
+export type CanvasSlot = { idempotencyKey?: string; batchKey?: string; slotIndex?: number };
+
+/** 付费调用之前同步占槽。以既有主键跨进程去重，不用提示词去重，保留主动重跑。 */
+export function reserveCanvasSubmission(
+  db: InstanceType<typeof Database> | undefined, userId: string, taskType: "canvas-image" | "canvas-video",
+  payload: CanvasSlot & { canvas_id?: string; node_id?: string }, fallback: string,
+) {
+  const key = payload.idempotencyKey;
+  const canvasId = String(payload.canvas_id || ""), nodeId = String(payload.node_id || "");
+  if (key !== undefined && (typeof key !== "string" || !/^[a-zA-Z0-9_.:-]{1,160}$/.test(key)
+    || !userId || !canvasId || !nodeId || (payload.slotIndex !== undefined
+      && (!Number.isSafeInteger(payload.slotIndex) || payload.slotIndex < 0)))) {
+    throw Object.assign(new Error("无效的任务幂等键、槽位或画布归属"), { status: 400 });
+  }
+  const id = key ? (taskType === "canvas-image" ? "canvas_img_" : "canvas_vid_")
+    + createHash("sha256").update(JSON.stringify([userId, canvasId, nodeId, taskType, key])).digest("hex") : fallback;
+  const now = Date.now();
+  const task = { id, userId, canvasId, nodeId, taskType, payload, createdAt: now, updatedAt: now,
+    status: "queued" as const, result: null, error: "" };
+  if (!db) return { task, replay: false };
+  return db.transaction(() => {
+    const existing = key && readCanvasTask(db, id, userId);
+    if (existing) {
+      if (hashCanonicalParams(existing.payload) !== hashCanonicalParams(payload)) {
+        throw Object.assign(new Error("任务幂等键与原请求参数不匹配"), { status: 409 });
+      }
+      return { task: existing, replay: true };
+    }
+    saveCanvasTask(db, task);
+    return { task, replay: false };
+  }).immediate();
 }
 
 export function saveCanvasTask(

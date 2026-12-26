@@ -50,7 +50,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { isInfiniteCanvasEditorOpen, waitForSavedTextNode, applyServerCanvasMutation, observeCanvasMutation, getDeprecatedView, subscribeDeprecatedView, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
+import { captureCanvasOwner, ownsCanvas, isInfiniteCanvasEditorOpen, waitForSavedTextNode, applyServerCanvasMutation, observeCanvasMutation, getDeprecatedView, subscribeDeprecatedView, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
 import { CANVAS_GENERATOR_TYPES, approvalNodePreviews, editApprovalParameter, type ApprovalControl, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor, submissionGuard } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
 import { referenceClampLabels } from '../core/referencePrompt';
@@ -72,6 +72,7 @@ import {
   getPendingAgentWakeup,
   listAgentConversations,
   listAgentJobs,
+  readAgentJob,
   loadAgentConversation,
   persistProposalOutcome,
   postAgentJobObservation,
@@ -1102,10 +1103,13 @@ export function AgentFloatingPanel({
       setActiveJob(null);
       return;
     }
-    void listAgentJobs(conversationId, { activeOnly: true })
-      .then((jobs) => setActiveJob(jobs[0] || null))
-      .catch(() => setActiveJob(null));
-  }, [conversationId]);
+    const epoch = sessionEpochRef.current;
+    void listAgentJobs(conversationId, { activeOnly: true }).then((jobs) => {
+      if (sessionEpochRef.current === epoch && conversationId === conversationIdRef.current) {
+        setActiveJob(jobs.find(job => job.canvas_id === activeCanvasId) || null);
+      }
+    }).catch(() => { /* 临时断网不视作执行结束，续跑前仍需重新核实 */ });
+  }, [conversationId, activeCanvasId]);
 
   // 关页、断网、切标签页之后，靠作业账本把「刚才那轮」找回来。
   useEffect(() => {
@@ -1193,6 +1197,11 @@ export function AgentFloatingPanel({
   const attachmentsRef = useRef<ComposerAttachment[]>([]);
   const loadedCanvasIdRef = useRef('');
   const visible = useCanvasEditorVisible(active);
+  useEffect(() => {
+    if (!open || !visible || streaming || activeJob?.status !== 'executing') return;
+    const timer = window.setInterval(refreshActiveJob, 10_000);
+    return () => window.clearInterval(timer);
+  }, [open, visible, streaming, activeJob?.status, refreshActiveJob]);
   modeRef.current = mode;
   approvalModeRef.current = approvalMode;
   messagesRef.current = messages;
@@ -1913,6 +1922,9 @@ export function AgentFloatingPanel({
     async (proposal: ActionProposal, approvedNodeIds?: string[], onSubmitted?: (ids: string[]) => void,
       guard?: ReturnType<typeof submissionGuard>) => {
       if (proposal.status !== 'pending' && proposal.status !== 'exec_failed') return;
+      const owner = captureCanvasOwner();
+      const epoch = sessionEpochRef.current;
+      const active = () => ownsCanvas(owner) && epoch === sessionEpochRef.current;
       const retryingFailed = proposal.status === 'exec_failed';
       if (retryingFailed) updateProposal(proposal.id, { status: 'applying', error: '' });
       const approval = approvedNodeIds && approvedNodeIds.length ? approvedNodeIds : null;
@@ -1945,6 +1957,7 @@ export function AgentFloatingPanel({
       } catch {
         /* 留痕失败不阻断落板 */
       }
+      if (!active()) return;
       const outcome = await runProposalApply({ ...proposal, actions }, {
         batchApply: async (actions, onProgress) => {
           const result = await batchApplyChanges(
@@ -1967,21 +1980,28 @@ export function AgentFloatingPanel({
             },
             onSubmitted,
             guard,
+            proposalJobId || proposal.id,
           );
-          if (result.effected.length || result.changelog) {
+          if (active() && (result.effected.length || result.changelog)) {
             updateProposal(proposal.id, { effectedNodes: result.effected, changelog: result.changelog });
             effectedRef.current = mergeEffectedNodes(effectedRef.current, result.effected);
           }
           return result;
         },
-        update: updateProposal,
-        current: () => proposalsRef.current.find((item) => item.id === proposal.id),
+        update: (id, patch) => { if (active()) updateProposal(id, patch); },
+        current: () => active() ? proposalsRef.current.find((item) => item.id === proposal.id) : undefined,
         persist: (current) => persistProposalOutcome(
           current.id,
           appliedStageOutcome(playbookIdRef.current, current),
         ),
         queue: writeQueueRef.current,
       }, retryingFailed);
+      if (!active()) return;
+      if (outcome !== 'rejected' && outcome.awaitingTask) {
+        setNotice('已提交的任务仍在后台处理，请等待结果，不要重复运行。');
+        refreshActiveJob();
+        return;
+      }
       // 工具明细不能一直挂着「等」。提案结算成什么，这批日志就跟着收口。
       const settled = proposalsRef.current.find((item) => item.id === proposal.id)?.status;
       if (settled === 'applied') updateProposal(proposal.id, { error: '' });
@@ -2007,8 +2027,9 @@ export function AgentFloatingPanel({
         }));
       }
       if (proposalJobId && !onSubmitted) {
-        void ackAgentJob(proposalJobId, 'finish', {
+        void ackAgentJob(proposalJobId, logState === 'failed' ? 'fail' : 'finish', {
           result: { proposalId: proposal.id, status: settled || '' },
+          ...(logState === 'failed' ? { error: proposalsRef.current.find(item => item.id === proposal.id)?.error || '作业执行失败' } : {}),
         }).catch(() => { /* 账本失败不阻断 */ });
         // 有逐步观察时不再写一条总观察，免得步数对不上；只有结构提案才记一条。
         if (!runNodeIds.length) {
@@ -2054,7 +2075,7 @@ export function AgentFloatingPanel({
         }));
       }
     },
-    [jobIdOfProposal, rememberRunScope, replaceProposals, updateProposal],
+    [jobIdOfProposal, refreshActiveJob, rememberRunScope, replaceProposals, updateProposal],
   );
   // 提案可能并行执行，且写回可能晚于 SSE 结束。
   const pendingCanvasRef = useRef<{ assistantId: string; ready: Promise<void> } | null>(null);
@@ -3009,6 +3030,7 @@ export function AgentFloatingPanel({
               undefined,
               submitted,
               guard,
+              previousJob || cardProposal?.id || key,
             );
           // 整批前置拒绝时不会进入 runner，也必须解除等待。
           void execution.then(() => submitted([]), reject);
@@ -3637,19 +3659,27 @@ export function AgentFloatingPanel({
     }
   }, [rollbackConfirmId, streaming]);
 
-  /**
-   * 续跑：只跑观察里还没记到的节点，跑完一项记一步。
-   * 关页面不会丢进度——下一次打开读的是同一份作业。
-   */
+  // 列表状态仅作展示。逐节点重新核实，防止点击前、上一节点执行期间已被其他标签页提交。
   const resumeJobRun = useCallback(async (job: AgentJobView, nodes: string[]) => {
     if (!nodes.length || streaming || streamingRef.current) return;
+    const owner = captureCanvasOwner();
+    const epoch = sessionEpochRef.current;
     const streamId = ++activeStreamIdRef.current;
+    const current = () => streamId === activeStreamIdRef.current && epoch === sessionEpochRef.current && ownsCanvas(owner);
     streamingRef.current = true;
     setJobNoticeHidden(true);
     setStreaming(true);
     setError('');
     try {
       for (const nodeId of nodes) {
+        const live = await readAgentJob(job.id);
+        if (!current() || live.status !== 'executing') return;
+        if (!live.recovery || live.canvas_id !== owner.canvasId || live.conversation_id !== conversationIdRef.current
+          || live.result?.proposalId !== job.result?.proposalId || !Array.isArray(live.result?.runNodeIds)) {
+          throw new Error('未能核实当前作业的提交记录，已停止续跑。');
+        }
+        if (!remainingRunNodes(live.result.runNodeIds.map(String), live.observations, live.recovery).includes(nodeId)) continue;
+        let observation: Promise<void> | undefined;
         const result = await batchApplyChanges(
           [{ type: 'execute_node_skill', nodeId }],
           undefined,
@@ -3657,7 +3687,7 @@ export function AgentFloatingPanel({
           conversationIdRef.current,
           [...citedNodesRef.current, ...effectedRef.current.map((node) => node.id)],
           (step) => {
-            void postAgentJobObservation(job.id, {
+            observation = postAgentJobObservation(job.id, {
               proposalId: String(job.result?.proposalId || ''),
               nodeId: step.nodeId,
               outcome: step.status === 'failed'
@@ -3666,21 +3696,35 @@ export function AgentFloatingPanel({
               ...(step.message ? { error: step.message } : {}),
             }).catch(() => { /* 观察写不上不阻断 */ });
           },
+          undefined,
+          undefined,
+          job.id,
         );
-        if (streamId !== activeStreamIdRef.current) return;
-        if (result.failedExecution) break;
+        if (!current()) return;
+        if (result.awaitingTask) return;
+        if (result.failedExecution) {
+          const error = result.failedExecution.message || '续跑执行失败';
+          setError(error);
+          await ackAgentJob(job.id, 'fail', { error, result: { resumed: true } }).catch(() => {});
+          return;
+        }
+        await observation;
+        if (!current()) return;
       }
-      void ackAgentJob(job.id, 'finish', { result: { resumed: true } }).catch(() => { /* 账本失败不阻断 */ });
-      setActiveJob(null);
+      // jobs 接口按全部槽位与观察结算。不能因为面板循环结束就宣布在途的兄弟任务已完成。
     } catch (resumeError) {
-      if (streamId === activeStreamIdRef.current) setError(resumeError instanceof Error ? resumeError.message : String(resumeError));
+      if (current()) setError(resumeError instanceof Error ? resumeError.message : String(resumeError));
     } finally {
       if (streamId === activeStreamIdRef.current) {
         streamingRef.current = false;
         setStreaming(false);
+        if (current()) {
+          setJobNoticeHidden(false);
+          refreshActiveJob();
+        }
       }
     }
-  }, [streaming]);
+  }, [streaming, refreshActiveJob]);
 
   const insertCanvasSelection = useCallback(() => {
     const snapshot = getCanvasSnapshot();
@@ -4990,19 +5034,23 @@ export function AgentFloatingPanel({
                 if (jobWaiting && !pendingProposal) return null;
                 const waiting = jobWaiting && pendingProposal;
                 if (waiting && hasRunApproval) return null;
-                const interrupted = !waiting && !alive;
+                const executing = activeJob.status === 'executing';
+                const interrupted = !executing && !waiting && !alive;
                 const runIds = Array.isArray(activeJob.result?.runNodeIds)
                   ? (activeJob.result?.runNodeIds as unknown[]).map(String).filter(Boolean)
                   : [];
-                const remaining = runIds.length ? remainingRunNodes(runIds, activeJob.observations) : [];
-                const resumable = remaining.length > 0 && !waiting;
+                const remaining = executing && activeJob.recovery
+                  ? remainingRunNodes(runIds, activeJob.observations, activeJob.recovery) : [];
+                const resumable = remaining.length > 0;
                 return (
                   <div className={`canvas-agent-job ${waiting ? 'is-waiting' : resumable || interrupted ? 'is-interrupted' : 'is-running'}`}>
                     <span>
                       {waiting
                         ? '上一轮的提案还在等你确认。'
                         : resumable
-                          ? `上一轮执行到 ${runIds.length - remaining.length}/${runIds.length}，还剩 ${remaining.length} 个节点。`
+                          ? `上次还有 ${remaining.length} 个节点未提交，已受理的任务不会重发。`
+                          : executing && activeJob.recovery?.pendingNodeIds.length
+                            ? '已提交的任务正在生成，等待结果。'
                           : interrupted
                             ? '上一轮已经中断（很久没有心跳了）。'
                             : '这一轮还在进行中，可能开在另一个标签页。'}

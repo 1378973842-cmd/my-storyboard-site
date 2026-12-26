@@ -14,7 +14,7 @@ const checks = [
   [svc.includes('sniffMediaExt'), 'magic-byte sniff exists'],
   [svc.includes('outputs.push(await storeRemoteOutput'), 'query stores typed outputs'],
   [svc.includes('outputs,'), 'query returns outputs array'],
-  [eng.includes('result.outputs'), 'runRhNode reads typed outputs'],
+  [eng.includes('const outputs = rhOutputsFromQueryData(data, runMs)') && eng.includes('Array.isArray(data?.outputs) ? data.outputs'), 'RH completion reads typed outputs'],
   [eng.includes('function rhOutputPaneTitle'), 'dynamic output title helper'],
   [eng.includes("'输出视频'"), 'zh output video label'],
   [eng.includes('优先视频'), 'prefers video among mixed outputs'],

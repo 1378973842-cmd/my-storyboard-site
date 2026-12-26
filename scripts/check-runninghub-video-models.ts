@@ -144,14 +144,15 @@ try {
   const from = engine.indexOf('async function runVideoNode(');
   const source = engine.slice(from, engine.indexOf('    const pendingIds =', from));
   assert(from > 0 && source.includes('const videoBody'));
-  async function fromDock(model: string, duration: number, refs: any[], prompt = 'test', mutate?: () => void) {
+  async function fromDock(model: string, duration: number, refs: any[], prompt = 'test', mutate?: (node: object) => void) {
     const node = { id: 'v', type: 'video', model, duration, prompt };
     const ctx = { nodes: [node], canvas: { id: 'test' }, isNodeDisabled: () => false, agentPendingCount: () => 0,
       loopContext: null, generatorSources: () => refs.map((r, i) => ({ id: r.id || 'ref' + i, refs: [r] })),
       ...references, isMissingAssetUrl: () => false, isVideoUrl: (u: string) => u.endsWith('.mp4'),
       isAudioUrl: (u: string) => u.endsWith('.wav'), orderedSources: (_: unknown, s: unknown) => s,
       composeGeneratorPrompt: () => 'test', resolveVideoProviderId: () => "runninghub", modelProfile: videoCapability, videoIssue, clipDurationIssue,
-      checkingVideoInputs: new WeakSet(), referenceSeconds: async () => { mutate?.(); return 3; }, runSnapshot: () => ({}),
+      captureCanvasOwner: () => ({ canvasId:'test', epoch:1 }), ownsCanvas: () => true,
+      checkingVideoInputs: new WeakSet(), referenceSeconds: async () => { mutate?.(node); return 3; }, runSnapshot: () => ({}),
       rejectCanvasAgentPrecondition: (_: unknown, reason: string) => { throw Error(reason); },
     };
     const helpers = engine.slice(engine.indexOf('const mediaPromptSources ='), engine.indexOf('function isGenConsoleNode('))
@@ -161,6 +162,9 @@ try {
   }
   const audio = { kind: 'audio', url: host + '/sample.wav' };
   const video = { kind: 'video', url: host + '/sample.mp4' };
+  for (const patch of [{ count: 4 }, { duration: 8 }, { aspectRatio: '9:16' }, { resolution: '720p' }, { generateAudio: false }]) {
+    await assert.rejects(fromDock(seed.id, 30, [video], 'test', n => Object.assign(n, patch)), /核验期间输入已变更/);
+  }
   await assert.rejects(fromDock(flash.id, 30, Array(6).fill(audio)), /最多支持/);
   verify(await post(seed.id, { ...await fromDock(seed.id, 30, [audio, video]), returnLastFrame: true }));
   assert.equal(calls[0].path, '/openapi/v2/bytedance/seedance-2.5-global-token/multimodal-video');
@@ -377,6 +381,13 @@ try {
   assert.equal(restartCount,calls.length);
   console.log('PASS legacy backfill and late upgrade retained without replacing newer primary');
   console.log('PASS failure without regeneration, recovery via query only for both draft and upgrade');
+  // 尾帧预处理失败时仍保留主视频，先后顺序不影响结果。
+  for (const list of [[{ url: png, fileType: 'mp4' }, results[1]], [results[1], { url: png, fileType: 'mp4' }]]) {
+    const partial = await persistVideoOutputs({ results: list }, mp4, root);
+    assert.match(partial.warning || '', /尾帧转存失败/);
+    assert.equal(partial.lastFrameUrl, undefined);
+    assert.equal(readFileSync(path.join(root, 'public', partial.video), 'utf8'), 'movie');
+  }
   process.env.UPSTREAM_VIDEO_PROXY_MAX_BYTES = '2';
   await assert.rejects(persistVideoOutputs({}, mp4, root), /大小限制/);
   console.log('PASS reversed PNG/MP4, stream limit, synchronous, polling and recovery without resubmission');

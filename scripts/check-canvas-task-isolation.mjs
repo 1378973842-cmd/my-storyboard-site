@@ -74,4 +74,193 @@ for (const mode of ['frame-switch', 'trim-switch', 'brush-switch', 'grid-switch'
   }
 }
 console.log('[Wave 2] 截帧、剪辑、标注和九宫格切板零写入，换源、删源、部分上传均拦截，九图仅一次撤销与保存');
+
+// U7.4b：运行生产函数，控制任务创建、网络回执和切板时刻，无真实请求。
+const block = (from, to) => {
+  const start = engine.indexOf(from), end = engine.indexOf(to, start + from.length);
+  assert.ok(start >= 0 && end > start, from);
+  return engine.slice(start, end).replace(/^export /gm, '');
+};
+const makePayment = new Function(`
+  let canvas = {id:'A'}, canvasMediaEpoch = 1, openingCanvas = false;
+  const node = {id:'gen',_pending:[{id:'p0'}, {id:'p1'}, {id:'p2'}]}, nodes = [node];
+  const ledger = new Map(), notices = [], terminal = [], delays = [], bound = [], deleted = [];
+  const pendingHostForNode = () => node, canvasTaskLedgerRaw = id => ledger.get(id);
+  const update = (id, info) => ledger.set(id, info), registerCanvasTaskLedger = update;
+  const stampPendingCanvasTask = (_, id, task) => {
+    bound.push([id, task]); update(task, {canvasId:canvas.id}); return true;
+  };
+  const softAlert = text => notices.push(text), setStatus = softAlert, scheduleSave = () => {};
+  const dropUnboundGenPending = (_, ids) => deleted.push(...ids), hydrateServerCanvasTaskLedger = () => {};
+  const completed = id => terminal.push(['success',id]), failed = id => terminal.push(['failed',id]);
+  const completeCanvasImageTask = completed, completeCanvasVideoTask = completed, completeRunningHubTask = completed;
+  const failCanvasImageTask = failed, failCanvasVideoTask = failed, failRunningHubTask = failed;
+  const isCanvasTaskTracked = id => ledger.has(id), tr = s => s, observeRemoteVersion = () => {};
+  const sleep = async ms => { delays.push(ms); };
+  let apiFetch;
+  ${block('export function captureCanvasOwner(', 'function trackCanvasUpload(')}
+  ${block('function updateUnboundSlots(', 'async function runGeneratorSingle(')}
+  ${block('const canvasImagePolls =', 'function normalizeTaskResultVideos(')}
+  return {
+    submit:(create,taskType='online-image') => submitPaidSlots(node,captureCanvasOwner(),{intentId:'job'},
+      ['p0','p1','p2'],[{}, {}, {}],create,taskType),
+    poll:pollPaidTask, read:url => readTaskProgress(url,Date.now()+40,captureCanvasOwner()),
+    net: fn => { apiFetch=fn; }, switchTo:id => {canvas={id}; canvasMediaEpoch++;},
+    bound, ledger, terminal, delays, deleted, notices
+  };
+`);
+for(const kind of ['image','video']){
+  const h = makePayment(), late = Promise.withResolvers(), keys = [];
+  const work = h.submit(async payload => {
+    keys.push(payload.idempotencyKey);
+    assert.equal(payload.canvas_id, 'A');
+    if(payload.slotIndex === 1) throw Error('拒绝 1');
+    if(payload.slotIndex === 2) return late.promise;
+    return {task_id:'ok0'};
+  }, kind === 'video' ? 'canvas-video' : 'online-image');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.bound, [['p0','ok0']]); // 第三槽没返回时第一槽已可恢复
+  late.resolve({task_id:'ok2'});
+  assert.deepEqual((await work).map(t => t.task_id), ['ok0','ok2']);
+  assert.deepEqual(h.deleted, ['p1']);
+  const replay = [];
+  await h.submit(async body => { replay.push(body.idempotencyKey); return {task_id:'ok'+body.slotIndex}; });
+  assert.deepEqual(replay,keys);
+  assert.equal(new Set(keys).size,3);
+  let calls = 0;
+  h.net(async (_, {signal}) => {
+    assert.ok(signal instanceof AbortSignal);
+    if(++calls===1) throw Error('offline');
+    if(calls===2) return {ok:false,status:503};
+    assert.equal(h.terminal.length,0);
+    return {ok:true,json:async()=>({status:'succeeded',result:{url:'/ok'}})};
+  });
+  assert.equal(await h.poll('ok0',kind),'succeeded');
+  assert.deepEqual(h.terminal,[['success','ok0']]);
+  assert.deepEqual(h.delays,[800,1600]);
+  h.net(async () => ({ok:true,json:async()=>({status:'failed',error:'明确失败'})}));
+  assert.equal(await h.poll('ok2',kind),'failed');
+  assert.deepEqual(h.terminal[1],['failed','ok2']);
+}
+{
+  const h = makePayment(), first = Promise.withResolvers();
+  const work = h.submit(() => first.promise);
+  h.switchTo('B');
+  first.resolve({task_id:'parked'});
+  await work;
+  assert.equal(h.ledger.get('parked').canvasId,'A');
+  assert.deepEqual(h.bound,[]);
+  assert.equal(await h.poll('parked','image'),'parked');
+  h.switchTo('A');
+  h.net(async () => ({ok:true,json:async()=>{h.switchTo('B');h.switchTo('A');return {status:'succeeded'};}}));
+  assert.equal(await h.poll('parked','image'),'parked'); // 相同 id，旧世代
+  assert.deepEqual(h.terminal,[]);
+  let aborted = false;
+  h.net((_, {signal}) => new Promise((_,reject) => signal.addEventListener('abort', () => {
+    aborted=true; reject(signal.reason);
+  })));
+  assert.equal(await h.read('/test'),null);
+  assert.ok(aborted && h.ledger.has('parked'));
+}
+{
+  const h = makePayment();
+  h.ledger.set('audio',{canvasId:'A'});
+  let calls = 0;
+  h.net(async () => ++calls===1 ? {ok:false,status:502} : {ok:true,json:async()=>({data:{status:'SUCCESS'}})});
+  assert.equal(await h.poll('audio','rh'),'succeeded');
+  assert.deepEqual(h.terminal,[['success','audio']]);
+}
+{
+  const test = new Function(`
+    const uploads=[], node={id:'src',url:'/old'}, nodes=[node], canvas={id:'A'}, openingCanvas=false, canvasMediaEpoch=1;
+    const canvasUploads=new Map(), mediaKindForUpload=()=> 'image', render=()=>{}, ensureCanvas=()=>true;
+    const revokeCanvasPreviewUrl=()=>{}, URL={createObjectURL:f=>'blob:'+f.name,revokeObjectURL:()=>{}};
+    const uploadFilesToCanvas=()=>{ const u=Promise.withResolvers(); uploads.push(u); return u.promise; };
+    const swapCanvasBlobMediaUrl=(from,to)=>{ if(node.url===from) node.url=to; };
+    ${block('export function captureCanvasOwner(', 'function queueCanvasWrite(')}
+    ${block('const imageReplacements =', 'function setImageNodeFromOutput(')}
+    return {uploads,node,replace:name=>fillImageNode('src',[{name}])};
+  `)();
+  const a=test.replace('first'), b=test.replace('last');
+  test.uploads[1].resolve([{url:'/last'}]); await b;
+  test.uploads[0].resolve([{url:'/first'}]); await a;
+  assert.equal(test.node.url,'/last');
+}
+console.log('[U7.4b] 槽位幂等、部分成功即时入账、断线退避、截止时间、跨画布与同 ID 重开、连续换图通过');
+
+{
+  const h=makePayment();
+  h.net(async () => ({ok:true,json:()=>new Promise(()=>{})}));
+  assert.equal(await h.read('/slow-body'),null);
+}
+{
+  // 模拟刷新：服务端已收单，但浏览器尚未来得及持久化 binding。
+  const h = new Function(`
+    let canvas={id:'A'}, canvasMediaEpoch=1, openingCanvas=false, apiFetch, resumed=0;
+    const nodes=[{id:'g'}], canvasTaskLedger=new Map(), serverLedgerHydratedCanvasIds=new Set();
+    const completedCanvasTaskIds=new Set(['consumed']), missing={'intent:g:1':123};
+    const pendingHostForNode=n=>n, persistCanvasTaskLedger=()=>{}, uid=()=> 'p', nowMs=()=>100;
+    const updateUnboundSlots=(_,fn)=>{fn?.(missing);return {...missing};};
+    const resumeCanvasImageTasks=()=>{ resumed++; };
+    const canOrphanOntoCurrent=(a,b)=>a===b, outputUrlValue=v=>v, defaultPoint=()=>({x:0,y:0});
+    const addNode=n=>n, buildUploadedVideoNode=url=>({type:'video',url}), isVideoUrl=()=>false;
+    const addGenerationLog=()=>{}, setStatus=()=>{}, langIsEn=()=>false;
+    ${block('export function captureCanvasOwner(', 'function trackCanvasUpload(')}
+    ${block('const taskBindingWrites =', 'function canvasTaskLedgerRaw(')}
+    ${block('function orphanImagesOntoCanvas(', 'function normalizeTaskResultImages(')}
+    return {hydrate:hydrateServerCanvasTaskLedger, net:fn=>{apiFetch=fn;}, ledger:canvasTaskLedger,
+      missing, resumed:()=>resumed, change:()=>{canvas={id:'B'};canvasMediaEpoch++;},
+      bind:registerCanvasTaskLedger, clear:unregisterCanvasTaskLedger, writes:taskBindingWrites,
+      orphan:orphanImagesOntoCanvas};
+  `)();
+  const row = {node_id:'g',task_type:'canvas-video',status:'succeeded',hasUpstream:true,created_at:456};
+  const response = {tasks:[{task_id:'consumed',info:{}}],submissions:[
+    {...row,task_id:'live',status:'running',slotIndex:0}, {...row,task_id:'absent',slotIndex:1,idempotencyKey:'intent:g:1'},
+    {...row,task_id:'old',idempotencyKey:'other'}]};
+  h.net(async (url,opts)=>{
+    assert.match(url,/canvas_id=A&since=123/);
+    assert.equal(opts.method,undefined);
+    return {ok:true,json:async()=>response};
+  });
+  await h.hydrate('A');
+  assert.deepEqual([...h.ledger.keys()],['live','absent']);
+  assert.equal(h.ledger.get('absent').slotIndex,1);
+  assert.deepEqual(h.missing,{});
+  assert.equal(h.resumed(),1);
+  assert.equal(h.orphan(['/opaque'],h.ledger.get('absent'))[0].type,'video');
+  const delayed=Promise.withResolvers(),writes=[];
+  h.net(async (_,opts)=>{writes.push(opts.method);if(opts.method==='POST')await delayed.promise;});
+  h.bind('tx',{canvasId:'A'});h.clear('tx');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(writes,['POST']);
+  delayed.resolve();await h.writes.get('tx');
+  assert.deepEqual(writes,['POST','DELETE']);
+  h.net(async()=>({ok:true,json:async()=>{h.change();return {tasks:[{task_id:'wrong',info:{}}]};}}));
+  await h.hydrate('A');
+  assert.equal(h.ledger.has('wrong'),false);
+  assert.equal(h.resumed(),1);
+}
+console.log('[U7.4b] 收单后刷新只接管轮询、终态精确匹配、孤儿视频类型、慢绑定先写后删通过');
+{
+  const h = new Function(`
+    let canvas={id:'A'}, canvasMediaEpoch=1, openingCanvas=false, writes=0, canvasSwitchTicket=0;
+    let createCanvasInFlight=false, nodes=[{id:'rh'}];
+    const pending=Promise.withResolvers(), apiFetch=url=>url==='/api/canvases'
+      ? Promise.resolve({ok:true,json:async()=>({canvas:{id:'B'}})}) : pending.promise;
+    const langIsEn=()=>false, setStatus=()=>{}, refreshNodes=()=>{}, pushUndo=()=>writes++, scheduleSave=()=>writes++;
+    const fetchWorkflowTemplate=async()=>({title:'test'}), window={}, openCanvas=async()=>{canvasSwitchTicket++;};
+    const instantiateWorkflowTemplate=()=>{writes++;return {nodes:[],connections:[]};};
+    ${block('export function captureCanvasOwner(', 'function trackCanvasUpload(')}
+    ${block('function rhSetSlotMediaUrl(', 'function rhAcceptForKind(')}
+    ${block('async function createCanvasFromWorkflowTemplate(', 'async function saveCurrentCanvasAsWorkflowTemplate(')}
+    return {run:createCanvasFromWorkflowTemplate, writes:()=>writes,
+      upload:()=>rhUploadLocalFileToSlot(nodes[0],'audio','test'),
+      finish:()=>{canvasMediaEpoch++;pending.resolve({ok:true,json:async()=>({files:[{url:'/audio'}]})});}};
+  `)();
+  await h.run('template'); // 新板未打开，原板不得换成模板
+  assert.equal(h.writes(),0);
+  const started=h.upload();h.finish();await started;
+  assert.equal(h.writes(),0);
+}
+console.log('[U7.4b] 模板切板未成功与旧画布音频槽回执均无写入');
 console.log('check-canvas-task-isolation: ok');

@@ -499,51 +499,74 @@ export async function pollRunningHubTask(
   onSuccessPayload?: (payload: unknown) => void,
   deadline = Date.now() + Number(process.env.STORYBOARD_IMAGE_TIMEOUT_MS || 1800000),
 ): Promise<string> {
-  const pollMs = Number(process.env.STORYBOARD_IMAGE_POLL_MS || 2000);
-  console.log(`[${logTag}] taskId=${taskId}, polling…`);
+  const raw = await queryRunningHubResult(rhUrl(env, env.queryPath), rhHeaders(env), taskId, deadline);
+  const url = extractResultUrl(raw);
+  if (!url) throw new Error("RunningHub 任务成功但未解析到输出地址");
+  onSuccessPayload?.(raw);
+  console.log("[" + logTag + "] success");
+  return url;
+}
 
-  let lastPayload: unknown = null;
-  let lastStatus = "";
+/** 付费任务尚无终态，只可恢复查询，不允许重新提交。 */
+export class RunningHubPollDeferred extends Error {}
+
+/** 只重试无副作用的查询。超时覆盖连接和响应体，迟到响应无法触发写回。 */
+export async function queryRunningHubResult(
+  url: string, headers: Record<string, string>, taskId: string, deadline: number,
+  pollMs = Number(process.env.STORYBOARD_IMAGE_POLL_MS || 2000), requestMs = 45000,
+  onStatus?: (status: string, raw: Record<string, unknown>) => void,
+): Promise<Record<string, unknown>> {
+  const interval = Number.isFinite(pollMs) ? Math.max(1, pollMs) : 2000;
+  let delay = interval;
   while (Date.now() < deadline) {
-    await sleep(pollMs);
-    const qRes = await fetch(rhUrl(env, env.queryPath), {
-      method: "POST",
-      headers: rhHeaders(env),
-      body: JSON.stringify({ taskId }),
-    });
-    const qRaw = await qRes.json().catch(() => ({}));
-    lastPayload = qRaw;
-    if (!qRes.ok) {
-      const msg =
-        typeof (qRaw as Record<string, unknown>)?.message === "string"
-          ? String((qRaw as Record<string, unknown>).message)
-          : JSON.stringify(qRaw).slice(0, 500);
-      throw new Error(`RunningHub 查询失败 (${qRes.status})：${msg}`);
+    await sleep(Math.min(delay, Math.max(0, deadline - Date.now())));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const ctrl = new AbortController();
+    const timeout = Math.min(remaining, requestMs > 0 ? requestMs : 45000);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let raw: Record<string, unknown>;
+    try {
+      const request = async () => {
+        const res = await fetch(url, { method: "POST", headers, body: JSON.stringify({ taskId }), signal: ctrl.signal });
+        if (!res.ok) {
+          void res.body?.cancel().catch(() => {});
+          if (res.status < 500 && ![408, 425, 429].includes(res.status)) {
+            throw new RunningHubPollDeferred("查询暂不可用，保留上游任务（HTTP " + res.status + "）");
+          }
+          throw new Error("暂时无法查询");
+        }
+        return await res.json() as Record<string, unknown>;
+      };
+      raw = await Promise.race([
+        request(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => { ctrl.abort(); reject(new Error("查询超时")); }, timeout);
+        }),
+      ]);
+      if (ctrl.signal.aborted || Date.now() >= deadline) break;
+    } catch (err) {
+      if (err instanceof RunningHubPollDeferred) throw err;
+      delay = Math.min(Math.max(interval, 15000), delay * 2);
+      continue;
+    } finally {
+      clearTimeout(timer);
     }
-    const status = queryStatus(qRaw);
-    if (status && status !== lastStatus) {
-      lastStatus = status;
-      console.log(`[${logTag}] taskId=${taskId} status=${status}`);
-    }
-    if (isTerminalSuccess(status)) {
-      const url = extractResultUrl(qRaw);
-      if (!url) throw new Error(`RunningHub 任务成功但未解析到 results[0].url：${JSON.stringify(qRaw).slice(0, 500)}`);
-      onSuccessPayload?.(qRaw);
-      console.log(`[${logTag}] taskId=${taskId} success`);
-      return url;
-    }
-    if (isTerminalFailed(status)) {
-      const qObj = (qRaw && typeof qRaw === "object" ? qRaw : {}) as Record<string, unknown>;
-      const msg = String(qObj.errorMessage || qObj.error_message || qObj.message || "").trim();
-      const code = String(qObj.errorCode || qObj.error_code || qObj.code || "").trim();
-      if (msg) throw new Error(code ? `RunningHub 任务失败 [${code}]：${msg}` : `RunningHub 任务失败：${msg}`);
-      throw new Error(`RunningHub 任务失败：${JSON.stringify(qRaw).slice(0, 800)}`);
+    delay = interval;
+    const status = queryStatus(raw);
+    if (status) onStatus?.(status, raw);
+    if (isTerminalSuccess(status)) return raw;
+    if (isTerminalFailed(status) || status === "-1") {
+      const detail = String(raw.errorMessage || raw.error_message || raw.message || raw.failedReason || status).slice(0, 500);
+      const code = String(raw.errorCode || raw.error_code || raw.code || "");
+      throw new Error("RunningHub 任务失败" + (code ? " [" + code + "]" : "") + "：" + detail);
     }
   }
-  throw new Error(`RunningHub 任务超时：${JSON.stringify(lastPayload).slice(0, 500)}`);
+  throw new RunningHubPollDeferred("查询超时，任务已保留，稍后继续查询");
 }
 
 export async function runStoryboardRunningHubJob(opts: {
+  onUpstreamTaskId?: (taskId: string) => void;
   prompt: string;
   images: string[];
   image_size?: unknown;
@@ -565,10 +588,11 @@ export async function runStoryboardRunningHubJob(opts: {
     aspectRatio: String(opts.aspect_ratio || "1:1").trim() || "1:1",
   };
   const path = (opts.pathOverride?.trim() || env.editPath).trim() || env.editPath;
-  return submitAndPollRunningHub(env, path, body, "edit-image/runninghub");
+  return submitAndPollRunningHub(env, path, body, "edit-image/runninghub", opts);
 }
 
 export async function runStoryboardRunningHubG2Job(opts: {
+  onUpstreamTaskId?: (taskId: string) => void;
   prompt: string;
   images: string[];
   image_size?: unknown;
@@ -595,11 +619,12 @@ export async function runStoryboardRunningHubG2Job(opts: {
     quality: g2.quality,
   };
   const path = (opts.pathOverride?.trim() || env.gptPath).trim() || env.gptPath;
-  return submitAndPollRunningHub(env, path, body, "edit-image/runninghub-g2");
+  return submitAndPollRunningHub(env, path, body, "edit-image/runninghub-g2", opts);
 }
 
 /** gpt-image-2 文生图（无参考图） */
 export async function runStoryboardRunningHubG2TextJob(opts: {
+  onUpstreamTaskId?: (taskId: string) => void;
   prompt: string;
   image_size?: unknown;
   aspect_ratio?: unknown;
@@ -618,11 +643,12 @@ export async function runStoryboardRunningHubG2TextJob(opts: {
   };
   const path =
     (opts.pathOverride?.trim() || getG2TextToImagePath(false)).trim() || getG2TextToImagePath(false);
-  return submitAndPollRunningHub(env, path, body, "generate-image/runninghub-g2-t2i");
+  return submitAndPollRunningHub(env, path, body, "generate-image/runninghub-g2-t2i", opts);
 }
 
 /** gpt-image-2.5：有参考走 I2I，无参考走 T2I。不传 quality */
 export async function runStoryboardRunningHubG25Job(opts: {
+  onUpstreamTaskId?: (taskId: string) => void;
   prompt: string;
   images?: string[];
   image_size?: unknown;
@@ -643,14 +669,14 @@ export async function runStoryboardRunningHubG25Job(opts: {
       env,
       getG25T2IPath(),
       { prompt, resolution: g2.resolution, aspectRatio: g2.aspectRatio },
-      "canvas-image/gpt-image-2.5-t2i",
+      "canvas-image/gpt-image-2.5-t2i", opts,
     );
   }
   return submitAndPollRunningHub(
     env,
     getG25I2IPath(),
     { prompt, imageUrls, resolution: g2.resolution, aspectRatio: g2.aspectRatio },
-    "canvas-image/gpt-image-2.5",
+    "canvas-image/gpt-image-2.5", opts,
   );
 }
 
@@ -668,6 +694,7 @@ export function extractCitedReferenceIndices(text: string, maxReferences: number
 }
 
 export async function runStoryboardRunningHubGenerateJob(opts: {
+  onUpstreamTaskId?: (taskId: string) => void;
   prompt: string;
   image_size?: unknown;
   aspect_ratio?: unknown;
@@ -695,12 +722,12 @@ export async function runStoryboardRunningHubGenerateJob(opts: {
     const body = { prompt: opts.prompt.trim(), imageUrls, resolution, aspectRatio };
     const path =
       (opts.pathOverrideI2I?.trim() || env.editPath).trim() || env.editPath;
-    return submitAndPollRunningHub(env, path, body, "generate-image/runninghub-edit");
+    return submitAndPollRunningHub(env, path, body, "generate-image/runninghub-edit", opts);
   }
 
   const body = { prompt: opts.prompt.trim(), resolution, aspectRatio };
   const path = (opts.pathOverride?.trim() || env.t2iPath).trim() || env.t2iPath;
-  return submitAndPollRunningHub(env, path, body, "generate-image/runninghub-t2i");
+  return submitAndPollRunningHub(env, path, body, "generate-image/runninghub-t2i", opts);
 }
 
 export type Nb3Mode = "generate" | "transparent" | "layer_decompose" | "svg_layering" | "upsample";
@@ -854,111 +881,34 @@ export async function submitAndPollRunningHubMulti(
   logTag: string,
   hooks?: { onUpstreamTaskId?: (taskId: string) => void; onSuccessPayload?: (payload: unknown) => void }
 ): Promise<RunningHubMultiResult> {
-  const pollMs = Number(process.env.STORYBOARD_IMAGE_POLL_MS || 2000);
-  const timeoutMs = Math.max(Number(process.env.STORYBOARD_IMAGE_TIMEOUT_MS || 1800000), 360000);
-  const deadline = Date.now() + timeoutMs;
-
-  console.log(`[${logTag}] submit`, {
-    path: submitPath,
-    resolution: body.resolution,
-    aspectRatio: body.aspectRatio,
-    imageUrlCount: Array.isArray(body.imageUrls) ? body.imageUrls.length : 0,
+  const deadline = Date.now() + Math.max(Number(process.env.STORYBOARD_IMAGE_TIMEOUT_MS || 1800000), 360000);
+  // 即使提交响应异常，也无法证明上游未扣费；不自动重发 POST。
+  const res = await fetch(rhUrl(env, submitPath), {
+    method: "POST", headers: rhHeaders(env), body: JSON.stringify(body),
   });
-
-  let taskId = "";
-  const maxSubmitAttempts = 2;
-  for (let attempt = 1; attempt <= maxSubmitAttempts; attempt += 1) {
-    const submitRes = await fetch(rhUrl(env, submitPath), {
-      method: "POST",
-      headers: rhHeaders(env),
-      body: JSON.stringify(body),
-    });
-    const submitRaw = await submitRes.json().catch(() => ({}));
-    if (!submitRes.ok) {
-      const msg =
-        typeof (submitRaw as Record<string, unknown>)?.message === "string"
-          ? String((submitRaw as Record<string, unknown>).message)
-          : JSON.stringify(submitRaw).slice(0, 800);
-      throw new Error(`RunningHub 提交失败 (${submitRes.status})：${msg}`);
-    }
-
-    const immediate = extractAllResultAssets(submitRaw);
-    if (immediate.imageUrls.length > 0 || immediate.svgUrl) {
-      hooks?.onSuccessPayload?.(submitRaw);
-      return immediate;
-    }
-
-    taskId = extractTaskId(submitRaw);
-    if (taskId) break;
-
-    const sObj = (submitRaw && typeof submitRaw === "object" ? submitRaw : {}) as Record<string, unknown>;
-    const errorCode = String(sObj.errorCode ?? sObj.error_code ?? sObj.code ?? "").trim();
-    const errorMessage = String(sObj.errorMessage ?? sObj.error_message ?? sObj.message ?? "").trim();
-    if (errorCode === "1000" && attempt < maxSubmitAttempts) {
-      console.warn(`[${logTag}] transient submit errorCode=1000, retrying once (attempt ${attempt}/${maxSubmitAttempts})…`);
-      await sleep(1500);
-      continue;
-    }
-    if (errorMessage || errorCode) {
-      throw new Error(
-        errorCode
-          ? `RunningHub 提交失败 [${errorCode}]：${errorMessage || "上游未知错误，请稍后重试"}`
-          : `RunningHub 提交失败：${errorMessage}`
-      );
-    }
-    throw new Error("RunningHub 未返回 taskId（请稍后重试）");
+  const raw = await res.json().catch(() => ({})) as Record<string, unknown>;
+  if (!res.ok) throw new Error("RunningHub 提交失败 (" + res.status + ")");
+  const taskId = extractTaskId(raw);
+  if (taskId) hooks?.onUpstreamTaskId?.(taskId);
+  const immediate = extractAllResultAssets(raw);
+  if (immediate.imageUrls.length || immediate.svgUrl) {
+    hooks?.onSuccessPayload?.(raw);
+    return immediate;
   }
+  if (!taskId) throw new Error("RunningHub 未返回 taskId：" + String(raw.errorMessage || raw.message || raw.code || "").slice(0, 500));
+  return pollRunningHubAssets(env, taskId, logTag, hooks?.onSuccessPayload, deadline);
+}
 
-  if (!taskId) throw new Error("RunningHub 未返回 taskId（请稍后重试）");
-
-  hooks?.onUpstreamTaskId?.(taskId);
-  console.log(`[${logTag}] taskId=${taskId}, polling…`);
-
-  let lastPayload: unknown = null;
-  let lastStatus = "";
-  while (Date.now() < deadline) {
-    await sleep(pollMs);
-    const qRes = await fetch(rhUrl(env, env.queryPath), {
-      method: "POST",
-      headers: rhHeaders(env),
-      body: JSON.stringify({ taskId }),
-    });
-    const qRaw = await qRes.json().catch(() => ({}));
-    lastPayload = qRaw;
-    if (!qRes.ok) {
-      const msg =
-        typeof (qRaw as Record<string, unknown>)?.message === "string"
-          ? String((qRaw as Record<string, unknown>).message)
-          : JSON.stringify(qRaw).slice(0, 500);
-      throw new Error(`RunningHub 查询失败 (${qRes.status})：${msg}`);
-    }
-    const status = queryStatus(qRaw);
-    if (status && status !== lastStatus) {
-      lastStatus = status;
-      console.log(`[${logTag}] taskId=${taskId} status=${status}`);
-    }
-    if (isTerminalSuccess(status)) {
-      const assets = extractAllResultAssets(qRaw);
-      if (assets.imageUrls.length === 0 && !assets.svgUrl) {
-        throw new Error(`RunningHub 任务成功但未解析到输出资源：${JSON.stringify(qRaw).slice(0, 500)}`);
-      }
-      hooks?.onSuccessPayload?.(qRaw);
-      console.log(`[${logTag}] taskId=${taskId} success`, {
-        imageCount: assets.imageUrls.length,
-        hasSvg: Boolean(assets.svgUrl),
-      });
-      return assets;
-    }
-    if (isTerminalFailed(status)) {
-      const qObj = (qRaw && typeof qRaw === "object" ? qRaw : {}) as Record<string, unknown>;
-      const msg = String(qObj.errorMessage || qObj.error_message || qObj.message || "").trim();
-      const code = String(qObj.errorCode || qObj.error_code || qObj.code || "").trim();
-      if (msg) throw new Error(code ? `RunningHub 任务失败 [${code}]：${msg}` : `RunningHub 任务失败：${msg}`);
-      const r = typeof qObj.failedReason === "string" ? qObj.failedReason : JSON.stringify(qObj.failedReason || qRaw);
-      throw new Error(`RunningHub 任务失败：${r.slice(0, 500)}`);
-    }
-  }
-  throw new Error(`RunningHub 任务超时（taskId=${taskId}）：${JSON.stringify(lastPayload).slice(0, 400)}`);
+export async function pollRunningHubAssets(
+  env: StoryboardImageEnv, taskId: string, logTag: string, success?: (raw: unknown) => void,
+  deadline = Date.now() + Math.max(Number(process.env.STORYBOARD_IMAGE_TIMEOUT_MS || 1800000), 360000),
+): Promise<RunningHubMultiResult> {
+  const raw = await queryRunningHubResult(rhUrl(env, env.queryPath), rhHeaders(env), taskId, deadline);
+  const assets = extractAllResultAssets(raw);
+  if (!assets.imageUrls.length && !assets.svgUrl) throw new Error("RunningHub 任务成功但未解析到输出资源");
+  success?.(raw);
+  console.log("[" + logTag + "] success");
+  return assets;
 }
 
 async function readLocalInputBuffer(
@@ -1254,6 +1204,7 @@ export function buildNanoBanana3Request(
 }
 
 export async function runStoryboardRunningHubNb3Job(opts: {
+  onUpstreamTaskId?: (taskId: string) => void;
   prompt?: string;
   image_inputs?: string[];
   video_input?: string;
@@ -1328,7 +1279,7 @@ export async function runStoryboardRunningHubNb3Job(opts: {
     enableImageSearch: opts.enableImageSearch,
   });
 
-  return submitAndPollRunningHubMulti(env, endpoint, body, `generate-image/runninghub-nb3:${mode}`);
+  return submitAndPollRunningHubMulti(env, endpoint, body, `generate-image/runninghub-nb3:${mode}`, opts);
 }
 
 export const RUNNINGHUB_YOUCHUAN_RATIOS = ["1:1", "4:3", "3:2", "16:9", "3:4", "2:3", "9:16"] as const;
@@ -1379,6 +1330,7 @@ function mapYouchuanAspectRatio(aspect_ratio?: unknown): string {
 }
 
 export async function runStoryboardRunningHubMjV81Job(opts: {
+  onUpstreamTaskId?: (taskId: string) => void;
   prompt: string;
   aspect_ratio?: unknown;
   chaos?: unknown;
@@ -1419,10 +1371,11 @@ export async function runStoryboardRunningHubMjV81Job(opts: {
     hd: Boolean(opts.hd),
   };
 
-  return submitAndPollRunningHub(env, mjPath, body, "canvas-image/mj-v81");
+  return submitAndPollRunningHub(env, mjPath, body, "canvas-image/mj-v81", opts);
 }
 
 export async function runStoryboardRunningHubNiji7Job(opts: {
+  onUpstreamTaskId?: (taskId: string) => void;
   prompt: string;
   aspect_ratio?: unknown;
   chaos?: unknown;
@@ -1459,5 +1412,5 @@ export async function runStoryboardRunningHubNiji7Job(opts: {
     aspectRatio,
   };
 
-  return submitAndPollRunningHub(env, nijiPath, body, "canvas-image/niji7");
+  return submitAndPollRunningHub(env, nijiPath, body, "canvas-image/niji7", opts);
 }

@@ -54,6 +54,10 @@ const engineFns = [
     'async function runImageRepairAgent(nodeId, opts={}){',
     'async function runVideoReverseNode(nodeId, opts={}){',
     'async function runRhNode(nodeId, opts={}){',
+    'function captureCanvasOwner(){',
+    'function ownsCanvas(owner){',
+    'function updateUnboundSlots(canvasId, change){',
+    'async function submitPaidSlots(node, owner, opts, pendingIds, payloads, createTask, taskType){',
     'async function runGeneratorSingle(gen, prompt, refs, opts={}){',
     'async function runGenerator(genId, opts={}){',
     'async function submitGeneratorJobs(gen, prompt, refs, batchPlan, promptOptional, opts){',
@@ -62,13 +66,17 @@ const engineFns = [
     'async function runLLMNode(nodeId, opts={}){',
     'function runCascadeNodeByType(node, opts={}){',
     'function runCascadeNodeWithLoopContext(node, ctx, opts={}){',
+    'function pendingCascadeTask(){',
+    'function pauseDeferredCascade(order, message){',
+    'function cascadeParallelLimit(_order, totalRounds){',
+    'async function runLimitedCascadeRounds(rounds, limit, runner){',
     'async function runNodeCascade(nodeId){',
     'async function runOneCascadePass(order, options={}){',
     'async function rerunFailedNode(nodeId){',
     'async function runCanvasGenerate(nodeId){',
     'function canvasRunTypes(){',
     'function stampCanvasAgentLastError(node, message){',
-    'function executeCanvasAgentNodeSkill(nodeId, onSubmitted, verifyApproval){',
+    'function executeCanvasAgentNodeSkill(nodeId, onSubmitted, verifyApproval, intentId){',
     'function flushCanvasAgentSave(){',
 ].map(sliceFn).join('\n');
 
@@ -273,8 +281,9 @@ function syncAgentRunStatusAfterTask(gen, opts){
 }
 async function pollCanvasImageTask(){
     reached.push('image-poll');
-    if(gate.holdPoll) await gate.holdPoll;
+    if(gate.deferred) return 'deferred';
     const node = nodes.find((item) => item.type === 'generator');
+    if(gate.holdPoll) await gate.holdPoll;
     if(gate.genFail){
         if(node){ node.runStatus = 'failed'; node.runError = gate.genFail; }
         return 'failed';
@@ -343,9 +352,12 @@ function finishBatchPosterRun(node, _token, opts){
     node.runError = '';
 }
 var canvas = { id: 'c1' };
+let canvasMediaEpoch = 1;
+const openingCanvas = false;
+async function hydrateServerCanvasTaskLedger(){}
 const activeImageIntents = new Set();
 ${engineFns}
-return { executeCanvasAgentNodeSkill, flushCanvasAgentSave, runViewpointAgent, runMsGenNode, runSlotsLoopVideoAgent, runMxShellPromptAgent, runDeepWhiteShotAgent, runScreenwritingAgent, runPixarAdScriptAgent, runBatchPosterAgent, runNineGridPhaseA, runNineGridPhaseB, runNineGridFull, runNineGridCrop, runNineGridCellEdit, runReplicaAgent, runImageRepairAgent, runVideoReverseNode, runRhNode, runGenerator, runVideoNode, runLLMNode, runNodeCascade, runOneCascadePass, rerunFailedNode, runCanvasGenerate };
+return { advanceEpoch:() => { canvasMediaEpoch++; }, executeCanvasAgentNodeSkill, flushCanvasAgentSave, runViewpointAgent, runMsGenNode, runSlotsLoopVideoAgent, runMxShellPromptAgent, runDeepWhiteShotAgent, runScreenwritingAgent, runPixarAdScriptAgent, runBatchPosterAgent, runNineGridPhaseA, runNineGridPhaseB, runNineGridFull, runNineGridCrop, runNineGridCellEdit, runReplicaAgent, runImageRepairAgent, runVideoReverseNode, runRhNode, runGenerator, runVideoNode, runLLMNode, runNodeCascade, runOneCascadePass, rerunFailedNode, runCanvasGenerate };
 `);
 
 const api = harness(videoCapability, videoIssue, nodes, connections, alerts, reached, diskBox, gate);
@@ -817,6 +829,43 @@ const videoNode = fresh('video');
 armPrompt();
 gate.videoOk = true;
 await expectSuccess('success-video', videoNode);
+
+// 同一轮查询被暂停时，顺序/循环级联都不能把在途任务报作成功或发出下游任务。
+for(const mode of ['pass', 'serial', 'parallel']){
+    const first = fresh('generator');
+    const next = blank('video', {id:'after'});
+    nodes.push(next);
+    armPrompt();
+    gate.imageOk = gate.videoOk = gate.deferred = true;
+    gate.cascadeOrder = [first.id, next.id];
+    gate.loop = mode === 'pass' ? null : {mode, count:2, node:{id:'loop'}};
+    if(mode === 'pass') await api.runOneCascadePass(gate.cascadeOrder);
+    else await api.runNodeCascade(next.id);
+    assert.equal(first.runStatus, 'running', mode);
+    assert.equal(next.runStatus, '', mode);
+    assert.equal(reached.includes('video'), false, mode);
+    assert.equal(reached.filter(name => name === 'image').length, mode === 'parallel' ? 2 : 1, mode);
+    delete gate.deferred;
+}
+{
+    const first = fresh('generator');
+    const next = blank('video', {id:'after'});
+    nodes.push(next);
+    gate.imageOk = gate.videoOk = true;
+    armPrompt();
+    let release;
+    gate.holdPoll = new Promise(resolve => {release = resolve;});
+    const pending = api.runOneCascadePass([first.id, next.id]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(reached.includes('image-poll'));
+    api.advanceEpoch();
+    nodes.splice(0, nodes.length, blank('generator'), blank('video', {id:'after'}));
+    release();
+    await pending;
+    delete gate.holdPoll;
+    assert.deepEqual(nodes.map(node => node.runStatus), ['idle','idle']);
+    assert.equal(reached.includes('video'), false);
+}
 
 // 混合图/视频批准：人为挂起所有轮询，超过 5 路和旧 12 节点预算也要先拿齐 task_id。
 {

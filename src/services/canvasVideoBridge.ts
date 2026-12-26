@@ -12,9 +12,11 @@ import {
   runSparkVideo20Job,
 } from "./runningHubSparkVideo.js";
 import { getRunningHubEnv, runHailuoH3VideoJob } from "./runningHubHailuoVideo.js";
-import { pollRunningHubTask } from "./runningHubStoryboardImage.js";
+import { pollRunningHubTask, RunningHubPollDeferred } from "./runningHubStoryboardImage.js";
 import {
   initCanvasTaskLedger,
+  type CanvasSlot,
+  reserveCanvasSubmission,
   readCanvasTask,
   saveCanvasTask,
   saveCanvasTaskUpstreamId,
@@ -26,7 +28,7 @@ import {
   type FidelityIssue,
 } from "./canvasContentFidelity.js";
 
-export type CanvasVideoPayload = VideoOptions & {
+export type CanvasVideoPayload = VideoOptions & CanvasSlot & {
   operation?: 'generate' | 'upgrade';
   artifactId?: string;
   prompt?: string;
@@ -74,6 +76,7 @@ type CanvasVideoResult = {
   canUpgrade?: boolean;
   upgradeTargets?: string[];
   lastFrameUrl?: string;
+  warning?: string;
 };
 
 type CanvasVideoTask = {
@@ -89,6 +92,8 @@ type CanvasVideoTask = {
   error: string;
   upstreamTaskId?: string;
   canvasUpdatedAt?: number;
+  retryPollAt?: number;
+  queryPath?: string;
 };
 
 const tasks = new Map<string, CanvasVideoTask>();
@@ -245,14 +250,14 @@ async function persistVideoResult(
         durationSec: duration,
         count: 1,
         referenceImages: collectUrls(payload.images).length,
-        upstreamCostUsd, taskId,
+        upstreamCostUsd, taskId, slotIndex: payload.slotIndex,
       });
     }
   } catch (error) {
     console.warn('[billing] media video record failed:', error instanceof Error ? error.message : String(error));
   }
   // A successful paid job stays billable even when a later transfer fails.
-  const { video: localUrl, lastFrameUrl } = await persistVideoOutputs(response, upstreamUrl, deps.projectRoot);
+  const { video: localUrl, lastFrameUrl, warning } = await persistVideoOutputs(response, upstreamUrl, deps.projectRoot);
   const artifact = deps.db && userId
     ? recordVideoSource(deps.db, userId, localUrl, payload, upstreamTaskId || '', taskId, createdAt)
     : undefined;
@@ -269,7 +274,7 @@ async function persistVideoResult(
     videos: [{ url: localUrl, kind: "video" }],
     url: localUrl,
     model: resolvedModel,
-    lastFrameUrl, ...artifact,
+    lastFrameUrl, warning, ...artifact,
   };
 }
 
@@ -279,6 +284,7 @@ async function runCanvasVideoTask(
   execute: () => Promise<CanvasVideoResult>,
 ): Promise<void> {
   const { payload } = task;
+  delete task.retryPollAt;
   task.status = "running";
   task.updated_at = Date.now();
   persistVideoTask(task, deps);
@@ -306,6 +312,10 @@ async function runCanvasVideoTask(
     task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistVideoTask(task, deps);
   } catch (e) {
+    if (e instanceof RunningHubPollDeferred && task.upstreamTaskId) {
+      task.retryPollAt = Date.now() + 30_000;
+      return;
+    }
     task.status = "failed";
     task.error = payload.operation === 'upgrade'
       ? (/expired|invalid|过期|失效|不存在/i.test(videoErrorText(e))
@@ -329,6 +339,19 @@ async function runCanvasVideoTask(
   }
 }
 
+function resumeCanvasVideo(task: CanvasVideoTask, deps: CanvasVideoBridgeDeps) {
+  return runCanvasVideoTask(task, deps, async () => {
+    const upstreamId = task.upstreamTaskId?.trim();
+    if (!upstreamId) throw new Error("服务重启中断，缺少上游任务 ID。请核对后手动重试，未自动重提。");
+    // 两种视频模型共用 RunningHub 查询接口。旧记录没有路径时沿用服务端配置。
+    const env = getRunningHubEnv();
+    if (task.queryPath) env.queryPath = task.queryPath;
+    let response: unknown;
+    const url = await pollRunningHubTask(env, upstreamId, "canvas-video/recover", raw => { response = raw; });
+    return persistVideoResult(task.userId, task.payload, deps, url, response, upstreamId, task.id, task.created_at);
+  });
+}
+
 export async function recoverInterruptedCanvasTasks(deps: CanvasVideoBridgeDeps): Promise<void> {
   const { db } = deps;
   if (!db) return;
@@ -346,16 +369,8 @@ export async function recoverInterruptedCanvasTasks(deps: CanvasVideoBridgeDeps)
         created_at: saved.createdAt, updated_at: saved.updatedAt,
       };
       tasks.set(task.id, task);
-      await runCanvasVideoTask(task, deps, async () => {
-        const upstreamId = task.upstreamTaskId?.trim();
-        if (!upstreamId) throw new Error("服务重启中断，缺少上游任务 ID。请核对后手动重试，未自动重提。");
-        // 两种视频模型共用 RunningHub 查询接口。旧记录没有路径时沿用服务端配置。
-        const env = getRunningHubEnv();
-        if (row.upstream_query_path) env.queryPath = row.upstream_query_path;
-        let response: unknown;
-        const url = await pollRunningHubTask(env, upstreamId, "canvas-video/recover", raw => { response = raw; });
-        return persistVideoResult(task.userId, task.payload, deps, url, response, upstreamId, task.id, task.created_at);
-      });
+      task.queryPath = row.upstream_query_path;
+      await resumeCanvasVideo(task, deps);
     } catch {
       console.error("[canvas-video] recovery failed", row.task_id);
     }
@@ -406,29 +421,26 @@ export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeD
       const upgrade = input.operation === 'upgrade'
         ? await prepareVideoUpgrade(deps.db, deps.projectRoot, req.authUser?.id || '', input)
         : null;
-      const payload = upgrade?.payload ?? input;
+      const payload = upgrade ? { ...upgrade.payload, idempotencyKey: input.idempotencyKey,
+        slotIndex: input.slotIndex, batchKey: input.batchKey } : input;
       if (!upgrade) validateVideoPayload(payload);
-      const taskId = `canvas_vid_${uuidv4().replace(/-/g, "")}`;
-      const now = Date.now();
-      const task: CanvasVideoTask = {
-        id: taskId,
-        userId: req.authUser?.id || "",
-        canvasId: String(payload.canvas_id || ""),
-        nodeId: String(payload.node_id || ""),
-        payload,
-        status: "queued",
-        created_at: now,
-        updated_at: now,
-        result: null,
-        error: "",
-      };
+      let reservation;
       try {
-        persistVideoTask(task, deps);
+        reservation = reserveCanvasSubmission(deps.db, req.authUser?.id || "", "canvas-video", payload,
+          `canvas_vid_${uuidv4().replace(/-/g, "")}`);
       } catch (err) {
         if (upgrade && (err as {code?: string}).code === 'SQLITE_CONSTRAINT_UNIQUE')
           return res.status(409).json({ error: '该样片的同规格正片正在升级，请勿重复提交' });
+        if ((err as {status?: number}).status) throw err;
         throw new Error('无法保存视频任务，未发起付费提交');
       }
+      const { task: record, replay } = reservation;
+      const { id: taskId, createdAt: now } = record;
+      const active = tasks.get(taskId);
+      if (replay || active) return res.json({ task_id: taskId, status: active?.status ?? record.status });
+      const task: CanvasVideoTask = {
+        ...record, payload, result: null, created_at: now, updated_at: now,
+      };
       tasks.set(taskId, task);
       void runCanvasVideoTask(task, deps, () => executeCanvasVideoJob(task.userId, payload, deps, {
         taskId, createdAt: now, sourceId: upgrade?.upstreamId,
@@ -454,11 +466,14 @@ export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeD
     const task = memoryTask?.userId === userId
       ? memoryTask
       : readCanvasTask<CanvasVideoTask["result"]>(deps.db, req.params.taskId, userId);
-    if (!task) {
+    if (!task || ("taskType" in task && task.taskType !== "canvas-video")) {
       return res.status(404).json({
         error: "视频任务不存在，可能服务已重启或任务已过期",
         status: "failed",
       });
+    }
+    if ("retryPollAt" in task && task.retryPollAt && Date.now() >= task.retryPollAt) {
+      void resumeCanvasVideo(task, deps);
     }
     // Whitelist public fields even for legacy task results stored before upgrade support.
     const r = task.status === 'succeeded' ? task.result : null;
@@ -468,6 +483,7 @@ export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeD
       result: r ? { model: r.model, url: r.url, videos: r.videos, lastFrameUrl: r.lastFrameUrl,
         artifactId: r.artifactId, resolution: r.resolution, expiresAt: r.expiresAt,
         canUpgrade: Boolean(r.canUpgrade && Number(r.expiresAt) > Date.now()), upgradeTargets: r.upgradeTargets } : null,
+      warning: r?.warning,
       error: task.error || undefined,
       canvasUpdatedAt: "canvasUpdatedAt" in task ? task.canvasUpdatedAt : undefined,
       updated_at: "updated_at" in task ? task.updated_at : task.updatedAt,

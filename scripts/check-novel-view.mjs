@@ -106,7 +106,7 @@ const checks = [
   [/data-novel-view-count/, engine, 'arrow count stepper'],
   [/cameraDepth: 'mid'/, engine, 'depth defaults to mid'],
   [/for\(let i = 0; i < job\.count; i\+\+\)/, engine, 'arrow spawns one node per count'],
-  [/async function runImageNovelViewJob[\s\S]{0,8000}Promise\.all\(list\.map/, engine, 'arrow shares one prompt across the batch'],
+  [/async function runImageNovelViewJob[\s\S]{0,8000}Promise\.allSettled\(list\.map/, engine, 'arrow shares one prompt across the batch'],
   [/\['mid', en \? 'Midground' : '中景'\]/, engine, 'midground chip'],
   [/\.image-novel-view-depth\b/, css, 'depth control css'],
   [/async function runImageNovelViewJob[\s\S]{0,2500}viewpoint-agent/, engine, 'arrow job asks viewpoint agent'],
@@ -144,4 +144,23 @@ if (failed) {
   console.error(`novel-view check failed: ${failed}`);
   process.exit(1);
 }
+// A 的请求返回时 B 画布可能恰有同 ID 节点。回执仍须写到 A，B 上不能出现 pending。
+const source = engine.match(/function attachImageToolTask\([\s\S]*?\n\}/)?.[0];
+assert(source, 'image receipt helper present');
+const receipts = new Map();
+const current = {canvasId:'B', epoch:2};
+const target = {id:'image', _pending:[{id:'slot'}]};
+const attach = new Function('nodes', 'registerCanvasTaskLedger', 'ownsCanvas', 'nowMs', source + '\nreturn attachImageToolTask;')(
+  [target], (id, info) => receipts.set(id, info),
+  owner => owner.canvasId === current.canvasId && owner.epoch === current.epoch, () => 42,
+);
+const run = {node:{id:'source'}};
+const old = {canvasId:'A', epoch:1};
+assert(!attach(old, target, 'slot', 'receipt-A', 'online-image', run), 'switched canvas suppresses pending writes');
+assert(receipts.get('receipt-A').canvasId === 'A' && !target._pending[0].canvasTaskId, 'switched task stays on original ledger');
+current.canvasId = 'A';
+assert(!attach(old, target, 'slot', 'receipt-old', 'runninghub', run), 'return to same ID checks epoch');
+assert(attach(current, target, 'slot', 'receipt-now', 'nb3-tool', run, {transparentBg:true}), 'current receipt is live');
+assert(receipts.get('receipt-now').nb3Options.transparentBg && receipts.get('receipt-now').genNodeId === 'source'
+  && target._pending[0].canvasTaskId === 'receipt-now', 'NB3 recovery retains source and options');
 console.log('novel-view check passed');

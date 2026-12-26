@@ -1,5 +1,7 @@
 import {
   CANVAS_GENERATOR_TYPES,
+  captureCanvasOwner,
+  ownsCanvas,
   applyCanvasAgentActions,
   approvalNodeTitle,
   approvalReferenceData,
@@ -311,9 +313,15 @@ export function submissionGuard(scope: RunScope, selected: string[], canvasId: s
   };
 }
 
-async function executeAndSettle(nodeId: string, onSubmitted?: () => void, verify?: (copies: number) => void): Promise<any> {
+function assertCanvasOwner(owner: ReturnType<typeof captureCanvasOwner>) {
+  if (!ownsCanvas(owner)) throw Object.assign(new Error('画布已切换，已提交的任务由原画布接管。'), { code: 'CANVAS_CHANGED' });
+}
+
+async function executeAndSettle(nodeId: string, onSubmitted?: () => void, verify?: (copies: number) => void, intentId?: string): Promise<any> {
+  const owner = captureCanvasOwner();
   try {
-    const result = await executeCanvasAgentNodeSkill(nodeId, onSubmitted, verify);
+    const result = await executeCanvasAgentNodeSkill(nodeId, onSubmitted, verify, intentId);
+    assertCanvasOwner(owner);
     // 这是 D3 那一类的兜底：runner 不抛错、
     // 但节点上留下了失败标记时，外层不能当成成功。
     // 它覆盖修图那种「等待盖得住、失败被消化」的路径，
@@ -341,7 +349,8 @@ async function executeAndSettle(nodeId: string, onSubmitted?: () => void, verify
     flushCanvasAgentSave();
     return result;
   } catch (err) {
-    if ((err as { code?: string })?.code === 'APPROVAL_EXPIRED') throw err;
+    assertCanvasOwner(owner);
+    if (['APPROVAL_EXPIRED', 'CANVAS_CHANGED', 'TASK_PENDING'].includes((err as { code?: string })?.code || '')) throw err;
     const message = err instanceof Error ? err.message : String(err || '');
     withCanvasAgentNode(nodeId, (node) => settleAgentStaleAfterExecution(node, false, message));
     discardCanvasAgentOutputHost(nodeId);
@@ -429,15 +438,18 @@ export async function batchApplyChanges(
   onStep?: (step: BatchStepEvent) => void,
   onBatchSubmitted?: (nodeIds: string[]) => void,
   approval?: ReturnType<typeof submissionGuard>,
+  intentId?: string,
 ): Promise<{
   choices: ImpactChoice[];
   skippedCount: number;
+  awaitingTask?: boolean;
   failedExecution?: { nodeId: string; message: string; reason?: string };
   droppedConnects: number;
   idMap: Record<string, string>;
   effected: ReturnType<typeof effectedFromApply>;
   changelog: string;
 }> {
+  const owner = captureCanvasOwner();
   const snapshot = getCanvasSnapshot();
   const normalized = normalizeCanvasActions(actions);
   // 只检查模型交来的动作。先揭掉 parameters / initialParams，再整批拒绝未知键。
@@ -486,6 +498,7 @@ export async function batchApplyChanges(
   const deadline = Date.now() + canvasAgentBatchTimeoutMs(budgetNodes);
   let skippedCount = 0;
   let failedExecution: { nodeId: string; message: string; reason?: string } | undefined;
+  let awaitingTask = false;
   const skipExecution = (nodeId: string, message: string) => {
     skippedCount += 1;
     withCanvasAgentNode(nodeId, (node) => settleAgentStaleAfterExecution(node, false, message));
@@ -498,6 +511,7 @@ export async function batchApplyChanges(
   // 兼容历史静态断言的可检索签名：for (const action of runnable)
   // 旧串行实现已被下面的 allSettled 并发池取代，单个失败不再连坐跳过。
   const runOne = async (nodeId: string, submitted?: () => void) => {
+      assertCanvasOwner(owner);
       markProgress();
       // if (failedExecution) 旧串行连坐分支已移除；这里仅保留静态断言签名。
       if (Date.now() >= deadline) {
@@ -513,7 +527,8 @@ export async function batchApplyChanges(
         const guard = approval ?? submissionGuard({
           nodeIds: [nodeId], digest: runScopeDigest(current.nodes, [nodeId], current.connections),
         }, [nodeId], current.canvasId, () => true);
-        await executeAndSettle(nodeId, submitted, copies => guard.verify(nodeId, copies));
+        await executeAndSettle(nodeId, submitted, copies => guard.verify(nodeId, copies), intentId);
+        assertCanvasOwner(owner);
         // 成功出图/出片后清掉旧失败标记，避免延迟产物仍被判废。
         withCanvasAgentNode(nodeId, (node) => {
           delete (node as Record<string, unknown>).agentLastError;
@@ -524,6 +539,12 @@ export async function batchApplyChanges(
         onStep?.({ nodeId, status: 'done' });
         return true;
       } catch (err) {
+        assertCanvasOwner(owner);
+        if ((err as { code?: string })?.code === 'CANVAS_CHANGED') throw err;
+        if ((err as { code?: string })?.code === 'TASK_PENDING') {
+          awaitingTask = true;
+          return false;
+        }
         const message = err instanceof Error ? err.message : String(err || '');
         const rawReason = err && typeof err === 'object' && 'reason' in err ? err.reason : undefined;
         const reason = typeof rawReason === 'string' ? rawReason : undefined;
@@ -545,6 +566,7 @@ export async function batchApplyChanges(
     };
     await Promise.all(Array.from({ length: Math.min(5, runQueue.length) }, () => worker()));
   }
+  assertCanvasOwner(owner);
   for (const action of overflow) {
     markProgress();
     const nodeId = resolveExecutionId(action.nodeId);
@@ -555,7 +577,7 @@ export async function batchApplyChanges(
   const changelog = changelogFromActions(guarded, result.idMap);
   return failedExecution
     ? { choices, skippedCount, failedExecution, droppedConnects, idMap: result.idMap, effected, changelog }
-    : { choices, skippedCount, droppedConnects, idMap: result.idMap, effected, changelog };
+    : { choices, skippedCount, awaitingTask, droppedConnects, idMap: result.idMap, effected, changelog };
 }
 
 export const canvasFacade = {

@@ -163,6 +163,7 @@ import {
   initCanvasAgentJobSchema,
   isStaleAgentJob,
   listAgentJobs,
+  reconcileAgentJob,
   setAgentJobSteps,
   setAgentJobWatchingNodeIds,
   touchAgentJob,
@@ -4221,6 +4222,50 @@ assert.deepEqual(remainingRunNodes(['a'], [{ nodeId: 'a', outcome: 'discarded' }
 assert.deepEqual(remainingRunNodes(['a'], undefined), ['a']);
 assert.deepEqual(remainingRunNodes([], [{ nodeId: 'a', outcome: 'applied' }]), []);
 
+function checkPaidJobRecovery() {
+  const db = new Database(':memory:');
+  initCanvasAgentJobSchema(db);
+  initCanvasTaskLedger(db);
+  const owner = { userId: 'owner', canvasId: 'board', conversationId: 'conversation' };
+  function start(runNodeIds: string[]) {
+    const { id } = createAgentJob(db, owner);
+    transitionAgentJob(db, 'owner', id, 'start');
+    transitionAgentJob(db, 'owner', id, 'ask');
+    return transitionAgentJob(db, 'owner', id, 'execute', { result: { runNodeIds } })!;
+  }
+  const target = start(['pending', 'finished', 'unsent']);
+  const task = { ...owner, taskType: 'canvas-image', nodeId: 'pending', status: 'running' as const,
+    payload: {}, result: null, error: '', createdAt: target.created_at, updatedAt: target.created_at };
+  saveCanvasTask(db, { ...task, id: 'slot-0', status: 'succeeded' });
+  saveCanvasTask(db, { ...task, id: 'slot-1' });
+  saveCanvasTaskUpstreamId(db, 'slot-1', 'paid-1');
+  saveCanvasTask(db, { ...task, id: 'done', nodeId: 'finished', status: 'succeeded' });
+  saveCanvasTask(db, { ...task, id: 'foreign', nodeId: 'unsent', userId: 'other' });
+  saveCanvasTask(db, { ...task, id: 'wrong-board', nodeId: 'unsent', canvasId: 'other' });
+  saveCanvasTask(db, { ...task, id: 'old', nodeId: 'unsent', createdAt: target.created_at - 1, status: 'succeeded' });
+  const recovered = reconcileAgentJob(db, { ...target, heartbeat_at: 1 }, true);
+  assert.equal(recovered.status, 'executing');
+  assert.deepEqual(recovered.recovery?.pendingNodeIds, ['pending']);
+  assert.deepEqual(remainingRunNodes(target.result.runNodeIds as string[], [], recovered.recovery), ['unsent']);
+  assert.doesNotMatch(JSON.stringify(recovered), /paid-1/);
+  appendAgentJobObservation(db, 'owner', target.id, { nodeId: 'unsent', outcome: 'applied' });
+  db.prepare("UPDATE canvas_tasks SET status = 'unknown' WHERE task_id = 'slot-1'").run();
+  assert.deepEqual(reconcileAgentJob(db, getAgentJob(db, 'owner', target.id)!).recovery?.pendingNodeIds, ['pending']);
+  saveCanvasTask(db, { ...task, id: 'slot-1', status: 'succeeded' });
+  assert.equal(reconcileAgentJob(db, getAgentJob(db, 'owner', target.id)!).status, 'done');
+  const missing = start(['not-dispatched']);
+  assert.equal(reconcileAgentJob(db, missing, true).status, 'failed');
+  const failed = start(['bad']);
+  appendAgentJobObservation(db, 'owner', failed.id, { nodeId: 'bad', outcome: 'failed', error: '生成失败' });
+  assert.equal(transitionAgentJob(db, 'owner', failed.id, 'finish')?.status, 'failed');
+  const partial = start(['two-slots']);
+  saveCanvasTask(db, { ...task, id: 'ok', nodeId: 'two-slots', createdAt: partial.created_at, status: 'succeeded' });
+  saveCanvasTask(db, { ...task, id: 'bad', nodeId: 'two-slots', createdAt: partial.created_at, status: 'failed' });
+  assert.equal(reconcileAgentJob(db, partial).status, 'failed');
+  db.close();
+}
+checkPaidJobRecovery();
+
 // ---- 回滚：只还原这份提案碰过的节点/连线 ----
 const rollbackPlan = rollbackCanvasPlan({
   before: {
@@ -4999,6 +5044,32 @@ assert.match(approvalPanelSource, /listAgentJobs\(/);
 assert.match(approvalPanelSource, /runNodeIdsOf\(/);
 assert.match(approvalPanelSource, /resumeJobRun\(/);
 assert.match(approvalPanelSource, /remainingRunNodes\(/);
+async function checkResumeJobReconciliation() {
+  // 点击前已有另一个标签页提交，点击后重新对账。剩余节点失败时不能 finish。
+  const code = esbuildTransformSync(engineSlice(approvalPanelSource, 'const resumeJobRun =', 'const insertCanvasSelection ='),
+    { loader: 'ts' }).code;
+  const run = new Function('readAgentJob', 'remainingRunNodes', `
+    const useCallback = fn => fn, streaming = false, streamingRef = {current:false};
+    const captureCanvasOwner = () => ({canvasId:'board'}), ownsCanvas = () => true;
+    const sessionEpochRef = {current:1}, activeStreamIdRef = {current:1}, conversationIdRef = {current:'chat'};
+    const citedNodesRef = {current:[]}, effectedRef = {current:[]}, calls = [];
+    const setStreaming = () => {}, refreshActiveJob = () => {}, setError = () => {}, setJobNoticeHidden = () => {};
+    const ackAgentJob = async (id, event) => calls.push(event);
+    const batchApplyChanges = async (actions, ...args) => {
+      calls.push([actions[0].nodeId, args.at(-1)]);
+      return { failedExecution:{message:'error'} };
+    };
+    ${code}
+    return async () => { await resumeJobRun({id:'job'}, ['sent', 'next']); return calls; };
+  `);
+  const live = { status: 'executing', canvas_id: 'board', conversation_id: 'chat', result: { runNodeIds: ['sent', 'next'] } };
+  const read = async () => ({ ...live, recovery: { submittedNodeIds: ['sent'], pendingNodeIds: ['sent'] } });
+  assert.deepEqual(await run(read, remainingRunNodes)(), [['next', 'job'], 'fail']);
+  assert.deepEqual(await run(async () => live, remainingRunNodes)(), []);
+  assert.deepEqual(await run(async () => ({ ...await read(), canvas_id:'other' }), remainingRunNodes)(), []);
+  console.log('[U7.4b] 付费槽位对账、跨画布隔离、续跑不重提、失败与重启作业收口通过');
+}
+await checkResumeJobReconciliation();
 const facadeSourceForSteps = readFileSync(new URL('./core/canvasFacade.ts', import.meta.url), 'utf8');
 assert.match(facadeSourceForSteps, /onStep\?\.\(\{ nodeId, status: 'done' \}\)/);
 assert.match(facadeSourceForSteps, /onStep\?\.\(\{ nodeId, status: 'failed', message \}\)/);
@@ -5578,13 +5649,13 @@ async function checkCanvasSaveRecovery() {
     assert.equal(runApprovalBusy(false, 0, state), true);
   }
   assert.equal(runApprovalBusy(false, 0, 'clean'), false);
-  assert.equal(engineSource.match(/observeRemoteVersion\(data\.canvasUpdatedAt/g)?.length, 4);
+  assert.match(engineSource, /observeRemoteVersion\(data\.canvasUpdatedAt, owner\.canvasId\)/);
   const generator = engineSlice(engineSource, 'async function runGenerator(', 'async function runGeneratorLegacy(');
   assert.match(generator, /onSubmitted:opts\.onSubmitted/);
   assert.match(generator, /runGeneratorBatchParallel\(gen, prompt, batchPlan\.jobRefs, opts\)/);
   for (const path of ['runGeneratorSingle', 'runGeneratorBatchParallel', 'runVideoNode']) {
     const body = engineSlice(engineSource, 'async function ' + path + '(', 'await saveCanvas();');
-    assert.match(body, /\.every\(.*task_id\)\) opts\.onSubmitted\?\.\(\)/);
+    assert.match(body, /await submitPaidSlots\(/);
   }
   const mutation = engineSlice(engineSource, 'export function applyServerCanvasMutation', 'export function applyCanvasAgentActions');
   assert.match(mutation, /applyConfirmedServerMutation\(mutation/);
@@ -5611,6 +5682,7 @@ async function checkCanvasSaveRecovery() {
     const dismissCurrentEmptyGuide = noop, scheduleStashLiveCanvasDraft = noop;
     const serializableCanvasNodes = () => nodes.map(({_pending, _stageSlots, running, ...node}) => node);
     const console = {error:noop}, setTimeout = fn => fn, clearTimeout = noop;
+    const pullFocusedEditableIntoModel = noop, flushLiveCanvasDraftPersist = noop;
     const gets = [];
     let sent, finish, fail, canvasEventSource, canvasEventSourceCanvasId, receiveOps;
     const setCanvasAgentActivity = noop;
@@ -5647,6 +5719,7 @@ async function checkCanvasSaveRecovery() {
     }
     open('board');
     return {open, gets, reconnect:() => onOpen(), observeCanvasMutation, syncRemoteCanvasNow,
+      leave:() => flushBeforeCanvasSwitch(++canvasSwitchTicket),
       edit:active => editing = active, tick:() => remoteSyncTimer(),
       ops:delta => receiveOps({data:JSON.stringify({canvasId:canvas.id,connections:[],connectionsChanged:false,...delta})}),
       applyServerCanvasMutation, saveCanvas, scheduleSave, setStatus, setCanvasTitle, setCanvasIcon,
@@ -5906,6 +5979,22 @@ async function checkCanvasSaveRecovery() {
   retry.finish(version(3));
   await afterMerge;
   assert.equal(retry.state().state, 'clean');
+  const draining = make();
+  const savingOld = draining.saveCanvas();
+  const firstAck = draining.state().finish;
+  draining.state().nodes[0].x = 36;
+  draining.scheduleSave();
+  const leaving = draining.leave();
+  assert.equal(draining.state().finish, firstAck);
+  firstAck(version(2));
+  await savingOld;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.notEqual(draining.state().finish, firstAck);
+  assert.equal(draining.state().sent.body.base_updated_at, 2);
+  assert.equal(draining.state().sent.body.nodes[0].x, 36);
+  draining.finish({...version(3), nodes: [{id:'old', x:36}]});
+  assert.equal(await leaving, true);
+  assert.equal(draining.state().dirty, false);
   const switched = make();
   const old = switched.saveCanvas();
   const finishOld = switched.state().finish;
@@ -6789,7 +6878,10 @@ async function checkApprovalPreviewsAndBatch() {
   const executed: string[] = [];
   const preSubmit = new Map<string, (copies: number) => void>();
   let reads = 0;
+  let mediaEpoch = 1, switches = false, writes = 0;
   const engine = {
+    captureCanvasOwner: () => ({ canvasId: 'board', epoch: mediaEpoch }),
+    ownsCanvas: ({ epoch }: { epoch: number }) => epoch === mediaEpoch,
     CANVAS_GENERATOR_TYPES: GENERATOR_TYPES,
     ...approvalLabelsForTest(),
     approvalReferenceData: new Function('buildVideoReferenceIndex', 'bindLegacyVideoPrompt', 'videoPromptParts', `
@@ -6812,11 +6904,13 @@ async function checkApprovalPreviewsAndBatch() {
       nodes[1].prompt = '';
       return 60_000;
     },
-    executeCanvasAgentNodeSkill: async (id: string, _submitted: unknown, verify: (copies: number) => void) => {
+    executeCanvasAgentNodeSkill: async (id: string, _submitted: unknown, verify: (copies: number) => void, intentId?: string) => {
+      if (intentId === 'paid-job') throw Object.assign(new Error('仍在生成'), { code: 'TASK_PENDING' });
+      if (switches) mediaEpoch++;
       preSubmit.set(id, verify);
       executed.push(id);
     },
-    withCanvasAgentNode() {}, flushCanvasAgentSave() {}, takeCanvasAgentOutputHost() {},
+    withCanvasAgentNode() { writes++; }, flushCanvasAgentSave() { writes++; }, takeCanvasAgentOutputHost() {},
   };
   const mod = { exports: {} as typeof import('./core/canvasFacade') };
   const load = createRequire(new URL('./core/canvasFacade.ts', import.meta.url));
@@ -6835,6 +6929,23 @@ async function checkApprovalPreviewsAndBatch() {
   preSubmit.get(ids[2])!(1);
   Object.assign(nodes[2], { count: 4 });
   assert.throws(() => preSubmit.get(ids[2])!(4), /重新确认/);
+  switches = true;
+  writes = 0;
+  engine.canvasAgentBatchTimeoutMs = () => 60_000;
+  await assert.rejects(mod.exports.batchApplyChanges([{ type:'execute_node_skill', nodeId:ids[2] }]),
+    { code:'CANVAS_CHANGED' });
+  assert.equal(writes, 0);
+  switches = false;
+  const progress: string[] = [];
+  const waiting = await runProposalApply({ ...raceProposal, status: 'pending' }, {
+    batchApply: () => mod.exports.batchApplyChanges([{ type:'execute_node_skill', nodeId:ids[2] }],
+      undefined, undefined, undefined, undefined, step => progress.push(step.status), undefined, undefined, 'paid-job'),
+    update: (_id, patch) => progress.push(String(patch.status)),
+    current: () => raceProposal, persist: async () => assert.fail('等待超时不可写回终态'), queue: new Set(),
+  });
+  assert.ok(waiting !== 'rejected' && waiting.awaitingTask);
+  assert.deepEqual(progress, ['applying']);
+  assert.equal(writes, 0);
   console.log('[Wave 1] 20 节点预算与校验共 21 次快照，18 通过、2 拒绝');
 
   assert.doesNotMatch(askPagerSource, /chosen\.slice\(0,\s*index\)/);
@@ -6941,7 +7052,9 @@ await checkApprovalPreviewsAndBatch();
 async function checkImageSubmitLock() {
   // 执行真实入口和单张/图片组提交函数，只替换画布 DOM、素材测量和网络。
   const harness = new Function(`
-    const activeImageIntents = new Set(), canvas = { id: 'test' };
+    const activeImageIntents = new Set(), canvas = { id: 'test' }, canvasMediaEpoch = 1, openingCanvas = false;
+    ${engineSlice(engineSource, 'export function captureCanvasOwner(', 'function trackCanvasUpload(')}
+    ${engineSlice(engineSource, 'function updateUnboundSlots(', 'async function runGeneratorSingle(')}
     const gen = { id:'gen', type:'generator', prompt:'p', count:4 }, nodes = [gen];
     const no = () => false, noop = () => {};
     const isNodeDisabled = no, scrubGeneratorHistoryBloat = no, syncGeneratorDockFieldsIntoNode = noop,
@@ -6951,8 +7064,8 @@ async function checkImageSubmitLock() {
       resetGeneratorPreviewRound = noop, runSnapshot = noop, nowMs = Date.now, uid = noop, makePending = noop,
       pushNodePending = noop, reserveGeneratorPendingSlots = noop, syncAppendableNodeRunState = noop,
       refreshRunNodes = noop, revealGeneratorResultsWhileRunning = noop, pendingHostForNode = () => gen,
-      isPendingActive = () => true, stampPendingCanvasTask = noop, scheduleSave = noop,
-      dropUnboundGenPending = noop, humanizeCanvasGenerationError = String;
+      isPendingActive = () => true, stampPendingCanvasTask = () => true, scheduleSave = noop,
+      dropUnboundGenPending = noop, agentPendingCount = () => 0, humanizeCanvasGenerationError = String;
     let posted = 0, batch = false, release, entered;
     const polling = new Promise(r => { entered = r; });
     const wait = new Promise(r => { release = r; });
@@ -8661,25 +8774,29 @@ assert.equal(Object.keys(loadedSelected.roles || {}).length, 16);
 assert.ok(loadedJson.length < 14_000);
 assert.doesNotMatch(loadedJson, /正文已截断/);
 
-const posterSlot = engineSlice(engineSource, 'async function runBatchPosterImageSlot(', 'async function runBatchPosterImageSlotPlanB(');
-const posterPlanB = engineSlice(engineSource, 'async function runBatchPosterImageSlotPlanB(', 'function batchPosterBrainstormStatusLabel(');
-const ninePhaseB = engineSlice(engineSource, 'async function runNineGridPhaseB(', 'async function runNineGridFull(');
-const nineCell = engineSlice(engineSource, 'async function runNineGridCellEdit(', 'function renderNineGridShotCells(');
-assert.equal(posterSlot.split('registerCanvasTaskLedger(').length - 1, 1);
-assert.match(posterSlot, /hostNodeId: out\?\.id \|\| ''/);
-assert.match(posterSlot, /genNodeId: ownerNodeId \|\| ''/);
-assert.equal(posterPlanB.split('registerCanvasTaskLedger(').length - 1, 2);
-assert.match(posterPlanB, /hostNodeId: out\?\.id \|\| ''/);
-assert.match(posterPlanB, /genNodeId: ownerNodeId \|\| ''/);
-assert.match(ninePhaseB, /hostNodeId: node\.id \|\| ''/);
-assert.match(ninePhaseB, /genNodeId: node\.id \|\| ''/);
-assert.match(nineCell, /hostNodeId: node\.id \|\| ''/);
-assert.match(nineCell, /genNodeId: node\.id \|\| ''/);
-const resumeSource = engineSlice(engineSource, 'function resumeCanvasImageTasks(){', 'function outputMetaPrompt(');
-assert.match(resumeSource, /if\(!gen \|\| !\(isGenConsoleNode\(gen\) \|\| gen\.type === 'rh'\)\) continue;/);
-assert.doesNotMatch(resumeSource, /runBatchPosterAgent|runNineGridPhaseB|runNineGridCellEdit|runNineGridFull/);
-assert.match(engineSource, /hostNodeId: targetNode\.id \|\| ''/);
-assert.match(engineSource, /genNodeId: targetNode\.id \|\| ''/);
+function checkCanvasTaskBindings() {
+  const posterSlot = engineSlice(engineSource, 'async function runBatchPosterImageSlot(', 'async function runBatchPosterImageSlotPlanB(');
+  const posterPlanB = engineSlice(engineSource, 'async function runBatchPosterImageSlotPlanB(', 'function batchPosterBrainstormStatusLabel(');
+  const ninePhaseB = engineSlice(engineSource, 'async function runNineGridPhaseB(', 'async function runNineGridFull(');
+  const nineCell = engineSlice(engineSource, 'async function runNineGridCellEdit(', 'function renderNineGridShotCells(');
+  assert.equal(posterSlot.match(/\bregisterCanvasTaskLedger\(/g)?.length, 1);
+  assert.match(posterSlot, /hostNodeId: out\?\.id \|\| ''/);
+  assert.match(posterSlot, /genNodeId: ownerNodeId \|\| ''/);
+  assert.equal(posterPlanB.match(/\bregisterCanvasTaskLedger\(/g)?.length, 2);
+  assert.match(posterPlanB, /hostNodeId: out\?\.id \|\| ''/);
+  assert.match(posterPlanB, /genNodeId: ownerNodeId \|\| ''/);
+  assert.match(ninePhaseB, /hostNodeId: node\.id \|\| ''/);
+  assert.match(ninePhaseB, /genNodeId: node\.id \|\| ''/);
+  assert.match(nineCell, /hostNodeId: node\.id \|\| ''/);
+  assert.match(nineCell, /genNodeId: node\.id \|\| ''/);
+  const resumeSource = engineSlice(engineSource, 'function resumeCanvasImageTasks(){', 'function outputMetaPrompt(');
+  assert.match(resumeSource, /if\(!gen \|\| !\(isGenConsoleNode\(gen\) \|\| gen\.type === 'rh'\)\) continue;/);
+  assert.doesNotMatch(resumeSource, /runBatchPosterAgent|runNineGridPhaseB|runNineGridCellEdit|runNineGridFull/);
+  const imageToolBinding = engineSlice(engineSource, 'function attachImageToolTask(', 'async function runImageMaskRepaintNb3Job(');
+  assert.match(imageToolBinding, /hostNodeId:target\.id/);
+  assert.match(imageToolBinding, /genNodeId:nb3Options \? run\.node\.id : target\.id/);
+}
+checkCanvasTaskBindings();
 
 const ledgerHarness = new Function(
   'engineSlice',
@@ -8753,7 +8870,7 @@ function runBatchPosterAgent(){ record.clicks.push('poster'); }
 function runNineGridPhaseB(){ record.clicks.push('grid'); }
 ${engineSlice(engineSource, 'function isGenConsoleNode(node){', 'function nodeShowsGenDock(node){')}
 ${engineSlice(engineSource, 'function mergeGeneratedOutputs(node, outputs, append=false){', 'function pendingById(out, id){')}
-${engineSlice(engineSource, 'function registerCanvasTaskLedger(taskId, info){', 'function unregisterCanvasTaskLedger(taskId){')}
+${engineSlice(engineSource, 'const taskBindingWrites = new Map();', 'function unregisterCanvasTaskLedger(taskId){')}
 ${engineSlice(engineSource, 'function resolveCanvasTaskContext(taskId){', 'function orphanImagesOntoCanvas(images, meta={}){')}
 ${engineSlice(engineSource, 'function appendOutputImages(out, images, compareRef, metas=[], layout=null){', 'function outputCompareUrlFor(url, out){')}
 ${engineSlice(engineSource, 'function applyCompletedCanvasImages(ctx, images, meta, taskId){', 'function completeCanvasImageTask(taskId, result){')}
@@ -12900,10 +13017,14 @@ function checkAgentFrameMembership() {
       syncGeneratorInputs = noop, refreshGeneratorInputViews = noop, syncPromptGroupDownstreamLoops = noop,
       syncLoopCountFromImageBatch = noop, syncLoopCountFromPromptGroup = noop,
       scheduleLinkGeometryRefresh = noop, scheduleMinimapRender = noop, pushUndo = noop, scheduleSave = noop,
-      closeFrameGroupBgMenu = noop, removeFrameGroupActionBar = noop, commitStructureDomPatch = noop,
+      closeFrameGroupBgMenu = noop, removeFrameGroupActionBar = noop, removeImageBatchActionBar = noop,
+      markIntentionalStructureDelete = noop, commitStructureDomPatch = patch => { lastPatch = patch; },
       refreshSelectionVisuals = noop, setStatus = noop, langIsEn = () => false,
       isGroupHandoffTarget = () => true, canConnect = () => true, uid = () => 'edge';
+    let lastPatch;
     ${['nodeRect', 'findGroupForChild', 'applyNodeFloatTitleCustom', 'markManualFrameExit',
+      'findContainingGroupForChild', 'detachGroupMember', 'syncGroupConsumers', 'releaseGroupMembers',
+      'purgeNodeFromGroups', 'consumerNeighborIdsAfterDelete', 'ungroupImageBatch',
       'detachNodesFromOtherGroups', 'ungroupFrameGroup', 'handoffExistingInputsToGroup',
       'isCenterInGroupRect', 'isGroupNodeType', 'collectDragChildren', 'updateGroupMembership'].map(fn).join('\n')}
     ${engineSlice(engineSource, 'const GROUP_MEMBERSHIP_PAIRS =', 'function isCenterInGroupRect(')}
@@ -12915,6 +13036,7 @@ function checkAgentFrameMembership() {
       return saved;
     }
     return { drop, updateGroupMembership, applyNodeFloatTitleCustom, detachNodesFromOtherGroups,
+      purgeNodeFromGroups, ungroupImageBatch, get patch(){ return lastPatch; },
       ungroupFrameGroup, handoffExistingInputsToGroup, collectDragChildren, get edges(){ return connections; } };
   `);
   const frame = () => ({ id: 'grp', type: 'group', x: 0, y: 0, w: 600, h: 400, items: ['stay'],
@@ -12965,6 +13087,28 @@ function checkAgentFrameMembership() {
     assert.deepEqual(batch.items, [accepted]);
     assert.deepEqual(test.edges, [{ id: 'edge', from: batch.id, to: stay.id }]);
   }
+  // 普通框中的文本和任意节点都可退出，首次保存前即完成。图片组与框重叠也只归属一组。
+  const text = member('prompt'), llm = member('llm'), img = member('image');
+  const manual = { ...frame(), agentGroup: undefined, items: [text.id, llm.id, img.id] };
+  const batch = { id:'batch', type:'imageBatch', items:[] as string[] };
+  const compose = { ...stay, inputs:['image'] };
+  const plain = harness([manual, batch, img, text, llm, compose], [{id:'old', from:img.id, to:stay.id}]);
+  text.x = llm.x = 700;
+  const firstSave = plain.drop(text, llm, img);
+  assert.deepEqual(firstSave[0].items, []);
+  assert.deepEqual(firstSave[1].items, [img.id]);
+  assert.deepEqual(compose.inputs, ['batch:image']);
+  plain.ungroupImageBatch(batch.id);
+  assert.deepEqual(plain.edges.map((c: { from:string; to:string }) => [c.from,c.to]), [[img.id,stay.id]]);
+  assert.deepEqual(compose.inputs, ['image']);
+  assert.ok(plain.patch.refreshIds.includes(img.id) && plain.patch.refreshIds.includes(stay.id));
+  const second = member('image', 'other');
+  const images = { id:'batch', type:'imageBatch', items:[img.id, second.id] };
+  const manualLink = harness([images, img, second, compose], [{id:'connection', from:images.id, to:compose.id}]);
+  assert.deepEqual(manualLink.purgeNodeFromGroups(img.id), [images.id]);
+  assert.deepEqual(images.items,[second.id]);
+  manualLink.ungroupImageBatch(images.id);
+  assert.deepEqual(manualLink.edges.map((c: { from:string }) => c.from), [second.id]);
 }
 checkAgentFrameMembership();
 

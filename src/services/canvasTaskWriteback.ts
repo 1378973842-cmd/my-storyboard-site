@@ -81,7 +81,17 @@ export function writeCanvasTaskResult(input: CanvasTaskWritebackInput, db?: Inst
   ).get(taskId, lastId);
   const stale = (startedAt > 0 && startedAt < lastAt)
     || (sameTime && !newerAtSameTime) || (taskId && lastId && !startedAt);
-  if ((taskId && taskId === lastId) || (stale && !input.upgradeResolution)) {
+  // 同一批并发槽位独立结算。慢兄弟可以补历史，但不能抢主图；部分失败不抹掉已成功或在途的兄弟。
+  const sibling = taskId && db && (stale || input.kind === 'failure') && db.prepare(`
+    SELECT 1 FROM canvas_tasks a JOIN canvas_tasks b
+      ON b.user_id=a.user_id AND b.canvas_id=a.canvas_id AND b.node_id=a.node_id AND b.task_type=a.task_type
+      AND b.task_id<>a.task_id AND json_extract(b.payload_json,'$.batchKey')=json_extract(a.payload_json,'$.batchKey')
+    WHERE a.task_id=? AND a.user_id=? AND a.canvas_id=? AND a.node_id=?
+      AND json_extract(a.payload_json,'$.batchKey')<>''
+      AND ((? AND b.status IN ('succeeded','queued','running')) OR b.task_id=?) LIMIT 1
+  `).get(taskId, userId, canvasId, nodeId, Number(input.kind === 'failure'), lastId);
+  if ((taskId && taskId === lastId) || (stale && !input.upgradeResolution && !sibling)
+    || (sibling && input.kind === 'failure')) {
     return { mutated: false, updatedAt: 0 };
   }
 
@@ -147,7 +157,7 @@ export function writeCanvasTaskResult(input: CanvasTaskWritebackInput, db?: Inst
     );
     const svgUrl = String(input.svgUrl || '').trim();
     // A slower upgrade still owns a paid history entry, never a newer run's primary slot.
-    patch = stale ? { history, generatedOutputs: generated } : {
+    patch = stale ? { history, generatedOutputs: generated, ...(sibling ? { previewRoundUrls: previewUrls } : {}) } : {
       url: firstUrl,
       mediaUrl: firstUrl,
       ...(input.kind === 'image' ? { imageUrl: firstUrl } : { videoUrl: firstUrl, lastFrameUrl: input.lastFrameUrl || '' }),

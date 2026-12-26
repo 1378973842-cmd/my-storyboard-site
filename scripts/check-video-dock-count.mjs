@@ -32,7 +32,8 @@ const checks = [
   [bindVideo.includes("wrap.querySelectorAll('.gen-dock-count-step')"), 'bind count steppers'],
   [runVideo.includes('const count = Math.max(1, Math.min(8, Number(node.count || 1)))'), 'runVideoNode reads count'],
   [runVideo.includes('Array.from({length:count}'), 'runVideoNode N pendings'],
-  [runVideo.includes('Promise.all(Array.from({length:count}, () => createCanvasVideoTask(videoBody)))')
+  [runVideo.includes('await submitPaidSlots(node, ownership, opts, pendingIds,')
+    && eng.includes('Promise.allSettled(pendingIds.map') && runVideo.includes("createCanvasVideoTask, 'canvas-video'")
     && runVideo.includes('Promise.all(taskInfos.map(task => pollCanvasVideoTask(task.task_id)))'), 'multi count submits and polls concurrently'],
   [runVideo.includes("pullFocusedEditableIntoModel()"), 'pulls focused count before run'],
   [runVideo.includes('成功') || runVideo.includes('Video batch'), 'partial failure alert'],

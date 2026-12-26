@@ -1536,6 +1536,8 @@ let remoteSyncBusy = false;
 let canvasEventSource = null;
 let canvasEventSourceCanvasId = '';
 let observedVersion = 0;
+// 仅服务端结构合入和 Agent 修改跨越撤销边界。自己的 PUT 回执及纯视口同步不作废历史。
+let serverStructureRevision = 0;
 let remotePull = null;
 let previousMergeBase = null;
 const mutationWaiters = new Set();
@@ -1586,6 +1588,11 @@ function acknowledgeServerSnapshot(doc, mode = 'sync'){
     if(!canvas || id !== canvas.id || !updated_at || !Array.isArray(nodes) || !Array.isArray(connections)) return;
     if(!reset && (canvasSaveState === 'conflict' || updated_at < lastAcknowledgedSnapshot?.updated_at)) return;
     previousMergeBase = mode === 'merge' ? lastAcknowledgedSnapshot : null;
+    if(reset || (mode === 'merge' && (
+        JSON.stringify(nodes) !== JSON.stringify(previousMergeBase?.nodes)
+        || JSON.stringify(connections) !== JSON.stringify(previousMergeBase?.connections)
+        || JSON.stringify(settings?.stacks || []) !== JSON.stringify(previousMergeBase?.settings?.stacks || [])
+    ))) serverStructureRevision++;
     lastAcknowledgedSnapshot = structuredClone({id, updated_at, nodes, connections, settings});
     settleMutationWaiters(reset);
     observedVersion = reset ? Number(updated_at) : Math.max(observedVersion, Number(updated_at));
@@ -6296,13 +6303,20 @@ function flushCanvasSaveKeepalive(){
             allow_empty_nodes: intentionalEmpty || undefined,
             intentional_delete: saveCarriesIntentionalDelete || undefined,
         });
-        void fetch(`/api/canvases/${canvas.id}`, {
+        const id = canvas.id;
+        if(canvasWriteQueues.has(id)){
+            saveCanvasAgain = true;
+            if(!savingCanvasNow) saveTimer = setTimeout(saveCanvas, 0);
+            return;
+        }
+        void queueCanvasWrite(id, () => fetch(`/api/canvases/${id}`, {
             method:'PUT',
             credentials:'same-origin',
             headers:{'Content-Type':'application/json'},
             body,
             keepalive:true,
-        });
+            signal:AbortSignal.timeout(20000),
+        })).catch(() => {});
         // keepalive 无回包确认：禁止清 dirty，否则远程轮询会用旧云端稿覆盖内存
         localCanvasDirty = true;
         if(!savingCanvasNow && !document.hidden){
@@ -6571,7 +6585,71 @@ function mergeCanvasLogLists(localList, remoteList){
         .slice(0, 500);
 }
 let canvasSaveConflictRetries = 0;
+// 短时写操作按画布隔离。付费任务只登记，不把上游轮询绑进保存队列。
+const canvasWriteQueues = new Map();
+const canvasUploads = new Map();
+let canvasSwitchTicket = 0;
+export function captureCanvasOwner(){
+    return {canvasId:String(canvas?.id || ''), epoch:canvasMediaEpoch};
+}
+export function ownsCanvas(owner){
+    return !!owner.canvasId && owner.canvasId === canvas?.id && owner.epoch === canvasMediaEpoch && !openingCanvas;
+}
+function trackCanvasUpload(owner, work){
+    const active = canvasUploads.get(owner.canvasId) || new Set();
+    canvasUploads.set(owner.canvasId, active);
+    active.add(work);
+    const release = () => {
+        active.delete(work);
+        if(!active.size) canvasUploads.delete(owner.canvasId);
+    };
+    work.then(release, release);
+    return work;
+}
+function queueCanvasWrite(id, write){
+    const prior = canvasWriteQueues.get(id);
+    const task = prior ? prior.then(write, write) : write();
+    const tail = task.finally(() => {
+        if(canvasWriteQueues.get(id) === tail) canvasWriteQueues.delete(id);
+    });
+    canvasWriteQueues.set(id, tail);
+    return tail;
+}
+async function flushBeforeCanvasSwitch(ticket){
+    if(!canvas || openingCanvas) return true;
+    const owner = captureCanvasOwner();
+    pullFocusedEditableIntoModel();
+    for(let attempt=0; attempt<6; attempt++){
+        if(ticket !== canvasSwitchTicket || !ownsCanvas(owner)) return false;
+        const writes = canvasWriteQueues.get(owner.canvasId);
+        const uploads = canvasUploads.get(owner.canvasId);
+        if(!writes && !uploads && !saveCanvasAgain && !localCanvasDirty && !saveTimer) return true;
+        flushLiveCanvasDraftPersist();
+        if(uploads){
+            try { await withTimeout(Promise.allSettled([...uploads]), 20000, 'Media upload'); }
+            catch { break; }
+        } else if(writes) await writes.catch(() => {});
+        else await saveCanvas();
+        if(canvasSaveState === 'conflict' || canvasSaveState === 'error') break;
+    }
+    if(ownsCanvas(owner) && ticket === canvasSwitchTicket){
+        flushLiveCanvasDraftPersist();
+        softAlert(langIsEn() ? 'Save not confirmed. Please retry before leaving.' : '上一张画布尚未保存成功，已保留草稿，请重试后切换。');
+    }
+    return false;
+}
 async function saveCanvas(){
+    if(!canvas || openingCanvas || applyingRemoteCanvas || canvasSaveState === 'conflict') return;
+    const owner = captureCanvasOwner();
+    if(savingCanvasNow){
+        saveCanvasAgain = true;
+        return canvasWriteQueues.get(owner.canvasId);
+    }
+    return queueCanvasWrite(owner.canvasId, async () => {
+        if(ownsCanvas(owner)) await writeCanvasSnapshot();
+    });
+}
+async function writeCanvasSnapshot(){
     if(!canvas || applyingRemoteCanvas || openingCanvas || canvasSaveState === 'conflict') return;
     clearTimeout(saveTimer);
     saveTimer = null;
@@ -6647,7 +6725,7 @@ async function saveCanvas(){
             body: saveBody,
             signal: AbortSignal.timeout(20_000),
         });
-        if(canvas?.id !== savedId){
+        if(canvas?.id !== savedId || savedEpoch !== canvasMediaEpoch){
             // 已切到别的画布：磁盘写的是旧板，忽略回包
             return;
         }
@@ -7060,6 +7138,7 @@ function instantiateWorkflowTemplate(template, offset={x:0, y:0}){
             node.runError = '';
             node.cellEditing = {};
         }
+        remapClonedReferences(node, idMap);
         return node;
     });
     const newConnections = (template.connections || []).map(c => ({
@@ -7067,6 +7146,7 @@ function instantiateWorkflowTemplate(template, offset={x:0, y:0}){
         from:idMap.get(String(c.from)),
         to:idMap.get(String(c.to)),
     })).filter(c => c.from && c.to);
+    remapGroupLinks(newNodes, idMap, newConnections);
     const videoId = keyToId.get('video');
     const stackId = keyToId.get('frames');
     if(videoId && stackId){
@@ -7349,9 +7429,11 @@ function hideWorkflowTemplateDeleteConfirm(){
     workflowTemplateDeleteBar?.setAttribute('hidden', '');
 }
 async function insertWorkflowTemplateIntoCanvas(templateId){
+    const owner = captureCanvasOwner();
     if(!ensureCanvas()) return;
     try {
         const template = await fetchWorkflowTemplate(templateId);
+        if(!ownsCanvas(owner)) return;
         pushUndo();
         const offset = computeWorkflowTemplateOffset(template);
         const {nodes:newNodes, connections:newConnections} = instantiateWorkflowTemplate(template, offset);
@@ -7367,10 +7449,12 @@ async function insertWorkflowTemplateIntoCanvas(templateId){
         scheduleSave();
         setStatus(langIsEn() ? 'Workflow inserted' : '已插入工作流');
     } catch(e) {
+        if(!ownsCanvas(owner)) return;
         showErrorModal(e.message || String(e), langIsEn() ? 'Insert workflow failed' : '插入工作流失败');
     }
 }
 async function createCanvasFromWorkflowTemplate(templateId){
+    const ticket = canvasSwitchTicket;
     if(createCanvasInFlight) return;
     createCanvasInFlight = true;
     setStatus(langIsEn() ? 'Creating canvas from template…' : '正在从模板创建画布…');
@@ -7384,7 +7468,9 @@ async function createCanvasFromWorkflowTemplate(templateId){
         });
         if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Create canvas failed' : '创建画布失败'));
         const data = await res.json();
+        if(ticket !== canvasSwitchTicket) return;
         await openCanvas(data.canvas.id);
+        if(openingCanvas || canvas?.id !== data.canvas.id || ticket + 1 !== canvasSwitchTicket) return;
         const {nodes:newNodes, connections:newConnections} = instantiateWorkflowTemplate(template, {x:0, y:0});
         pushUndo();
         nodes = newNodes;
@@ -7849,6 +7935,12 @@ async function createCanvas(options = {}){
             notifySmartCanvasUnavailable();
             return;
         }
+        const ticket = ++canvasSwitchTicket;
+        if(!await flushBeforeCanvasSwitch(ticket) || ticket !== canvasSwitchTicket) return;
+        abortCanvasMediaLoads();
+        openingCanvas = false;
+        undoStack = [];
+        redoStack = [];
         canvas = data.canvas;
         acknowledgeServerSnapshot(canvas, 'open');
         canvas.logs = canvas.logs || [];
@@ -7923,9 +8015,12 @@ function acceptCanvasMetadata(saved, epoch){
     }
 }
 async function setCanvasIcon(id, icon, event){
-    const epoch = canvasMediaEpoch;
     event?.preventDefault();
     event?.stopPropagation();
+    return queueCanvasWrite(id, () => writeCanvasIcon(id, icon));
+}
+async function writeCanvasIcon(id, icon){
+    const epoch = canvasMediaEpoch;
     const item = canvases.find(c => c.id === id);
     if(item) item.icon = icon || 'layers';
     emojiPickerCanvasId = null;
@@ -7938,7 +8033,7 @@ async function setCanvasIcon(id, icon, event){
         }
         target.icon = icon || 'layers';
         const res = await apiFetch(`/api/canvases/${id}`, {
-            method:'PUT',
+            method:'PUT', signal:AbortSignal.timeout(20000),
             headers:{'Content-Type':'application/json'},
             body:JSON.stringify({
                 title:target.title,
@@ -7993,6 +8088,9 @@ function startTitleEdit(id, titleEl){
     };
 }
 async function setCanvasTitle(id, title){
+    return queueCanvasWrite(id, () => writeCanvasTitle(id, title));
+}
+async function writeCanvasTitle(id, title){
     const epoch = canvasMediaEpoch;
     const item = canvases.find(c => c.id === id);
     const prevListTitle = item?.title;
@@ -8012,7 +8110,7 @@ async function setCanvasTitle(id, title){
         if(!target) throw new Error('重命名失败');
         // 仅提交 title/icon：服务端对元数据更新跳过 409，避免与自动保存打架
         const putTitle = async (icon) => apiFetch(`/api/canvases/${id}`, {
-            method:'PUT',
+            method:'PUT', signal:AbortSignal.timeout(20000),
             headers:{'Content-Type':'application/json'},
             body:JSON.stringify({
                 title: nextTitle,
@@ -8054,6 +8152,11 @@ async function setCanvasTitle(id, title){
 }
 function abortCanvasMediaLoads(){
     canvasMediaEpoch += 1;
+    // 旧画布的循环和级联回调会按 epoch 退出，不能让它们持有或清掉新画布同名节点的锁。
+    loopContext = null;
+    cascadeRunningIds.clear();
+    cascadeSerialIds.clear();
+    cascadeStopIds.clear();
     imageFitDirty = false;
     if(imageFitFlushRaf && typeof cancelAnimationFrame === 'function'){
         cancelAnimationFrame(imageFitFlushRaf);
@@ -8102,7 +8205,8 @@ function scheduleImageFitGeometry(){
 }
 async function openCanvas(id, options = {}){
     const fromCollectionBrowse = Boolean(options.fromCollectionBrowse);
-    if(canvas?.id === id){
+    const ticket = ++canvasSwitchTicket;
+    if(canvas?.id === id && !openingCanvas){
         if (!fromCollectionBrowse) clearGateReturnCollection();
         setCanvasMode(true);
         applyViewport();
@@ -8112,6 +8216,7 @@ async function openCanvas(id, options = {}){
     }
     if (!fromCollectionBrowse) clearGateReturnCollection();
     // 先停旧板解码/onload，切板才不会被出图队列堵住
+    if(!await flushBeforeCanvasSwitch(ticket) || ticket !== canvasSwitchTicket) return;
     stopCanvasRemotePolling();
     abortCanvasMediaLoads();
     const openEpoch = canvasMediaEpoch;
@@ -8119,11 +8224,6 @@ async function openCanvas(id, options = {}){
     saveTimer = null;
     clearTimeout(viewportSaveTimer);
     viewportSaveTimer = null;
-    // 旧板落盘后台继续（saveCanvas 已钉 savedId）；切板不再空等 stringify/网络
-    if(canvas?.id && (localCanvasDirty || saveCanvasAgain || savingCanvasNow)){
-        saveCanvasAgain = true;
-        if(!savingCanvasNow) void saveCanvas().catch(() => {});
-    }
     localCanvasDirty = false;
     // 移除 no-canvas 交给 setCanvasMode(true) 在数据就绪后执行：过早移除会让 gate 先消失、
     // 旧/空 board 以 opacity:1 闪现一帧，造成「切项目闪一下」。这里保持 gate 直到新板数据到位。
@@ -8173,7 +8273,10 @@ async function openCanvas(id, options = {}){
                 refreshInfiniteCanvasLayout();
             });
         });
-        resumeCanvasImageTasks();
+        serverLedgerHydratedCanvasIds.delete(id);
+        queueMicrotask(() => {
+            if(canvas?.id === id && openEpoch === canvasMediaEpoch && !openingCanvas) resumeCanvasImageTasks();
+        });
         startCanvasRemotePolling();
         void refreshCanvasAgentAssets();
         setStatus('Ready');
@@ -8182,7 +8285,7 @@ async function openCanvas(id, options = {}){
             refreshMissingCanvasAssets(),
             loadFavoriteOutputPaths(),
         ]).then(() => {
-            if(canvas?.id !== id) return;
+            if(canvas?.id !== id || openEpoch !== canvasMediaEpoch) return;
             // 仅补缺失占位 / 收藏按钮，勿整板 force render 把刚出的图再拆一遍
             patchMissingAssetNodes();
             syncOutputFavoriteButtons();
@@ -8314,7 +8417,9 @@ function applyRemoteCanvasData(remote, opts = {}){
         renderCanvasList();
         if(Date.now() - lastBoardInteractionAt >= CANVAS_INTERACTION_COOLDOWN_MS && !isCanvasTextEditing()){
             safeRender({ force: true });
+            const owner = captureCanvasOwner();
             refreshMissingCanvasAssets().then(() => {
+                if(!ownsCanvas(owner)) return;
                 if(Date.now() - lastBoardInteractionAt >= CANVAS_INTERACTION_COOLDOWN_MS && !isCanvasTextEditing()){
                     safeRender({ force: true });
                 }
@@ -8356,6 +8461,7 @@ function canvasLocalAssetUrls(){
     return [...urls];
 }
 async function refreshMissingCanvasAssets(){
+    const owner = captureCanvasOwner();
     missingAssetUrls.clear();
     const urls = canvasLocalAssetUrls();
     if(!urls.length) return;
@@ -8365,6 +8471,7 @@ async function refreshMissingCanvasAssets(){
             headers:{'Content-Type':'application/json'},
             body:JSON.stringify({urls})
         }).then(r => r.json());
+        if(!ownsCanvas(owner)) return;
         const exists = data.exists || {};
         Object.entries(exists).forEach(([url, ok]) => { if(!ok) missingAssetUrls.add(url); });
     } catch(e) {
@@ -8520,16 +8627,14 @@ function handleCanvasUpdatedMessage(data){
     if(!isCanvasInteracting() && !isCanvasTextEditing()) setStatus('Syncing...');
 }
 async function returnToCanvasManager(){
+    const ticket = ++canvasSwitchTicket;
+    if(!await flushBeforeCanvasSwitch(ticket) || ticket !== canvasSwitchTicket) return;
     abortCanvasMediaLoads();
     openingCanvas = false;
     clearTimeout(saveTimer);
     saveTimer = null;
     clearTimeout(viewportSaveTimer);
     viewportSaveTimer = null;
-    if(canvas && (localCanvasDirty || saveCanvasAgain || savingCanvasNow)){
-        saveCanvasAgain = true;
-        if(!savingCanvasNow) void saveCanvas().catch(() => {});
-    }
     writeLastCanvasId('');
     stopCanvasRemotePolling();
         canvas = null;
@@ -10781,7 +10886,9 @@ function findGroupForChild(child, groupType, point=null){
         return pickSmallest(groups.filter(g => isChildDropTargetForGroup(g, child, point)));
     }
     const cr = nodeRect(child);
-    return groups.find(g => (child.type === 'image' || g.agentGroup) && isCenterInGroupRect(cr, nodeRect(g))) || null;
+    return groups.find(g => (!g.agentGroup || g.items?.includes(child.id)
+        || GROUP_MEMBERSHIP_PAIRS.some(pair => pair.groupType === 'group' && pair.childType === child.type))
+        && isCenterInGroupRect(cr, nodeRect(g))) || null;
 }
 function layoutMetricsForChild(child){
     const el = nodesEl?.querySelector(`.node[data-id="${CSS.escape(child.id)}"]`);
@@ -10965,12 +11072,6 @@ function bindGroupTidyButton(body, group){
 }
 function reflowGroupsForMovedChildren(movedNodes, resizeGroup='auto'){
     const groupsToLayout = new Set();
-    GROUP_MEMBERSHIP_PAIRS.forEach(({ childType, groupType }) => {
-        (movedNodes || []).filter(n => n?.type === childType).forEach(child => {
-            const containing = findGroupByCenter(child, groupType);
-            if(containing) groupsToLayout.add(containing.id);
-        });
-    });
     nodes.filter(n => n.type === 'imageBatch' || n.type === 'promptGroup' || n.type === 'group').forEach(g => {
         if((g.items || []).some(id => (movedNodes || []).some(m => m.id === id))) groupsToLayout.add(g.id);
     });
@@ -11125,7 +11226,11 @@ function migratePromptGroupNodes(){
     });
     return changed;
 }
-async function uploadImagesToImageBatch(batchId, files){
+function uploadImagesToImageBatch(batchId, files){
+    const owner = captureCanvasOwner();
+    return trackCanvasUpload(owner, uploadBatchPlaceholders(batchId, files, owner));
+}
+async function uploadBatchPlaceholders(batchId, files, owner){
     const batch = nodes.find(n => n.id === batchId);
     if(!batch || batch.type !== 'imageBatch') return;
     const imgs = [...files].filter(file => mediaKindForUpload(file) === 'image');
@@ -11141,24 +11246,27 @@ async function uploadImagesToImageBatch(batchId, files){
     refreshNodes([batch.id]);
     scheduleImageBatchRelayout(batch.id, 'auto');
     scheduleLinkGeometryRefresh(new Set([batch.id, ...(batch.items || [])]));
+    const blobs = placeholderIds.map(id => nodes.find(n => n.id === id)?.url);
     const form = new FormData();
     imgs.forEach(file => form.append('files', file));
     try {
         const res = await apiFetch('/api/ai/upload', {method:'POST', body:form});
         if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Upload failed' : '上传失败'));
         const data = await res.json();
+        if(!ownsCanvas(owner)) return;
         const uploaded = (data.files || []).filter(file => file?.url);
         if(!uploaded.length) throw new Error(langIsEn() ? 'Upload returned no image URL' : '上传未返回图片地址');
         uploaded.forEach((file, i) => {
             const node = nodes.find(n => n.id === placeholderIds[i]);
-            if(!node || !file?.url) return;
+            if(!node || !file?.url || node.url !== blobs[i]) return;
             node.name = String(imgs[i]?.name || file.name || '').trim() || outputImageName(file.url);
             swapCanvasBlobMediaUrl(node.url, file.url);
         });
         scheduleImageBatchRelayout(batch.id, 'auto');
     } catch(err) {
-        const ids = new Set(placeholderIds);
-        placeholderIds.forEach(id => {
+        if(!ownsCanvas(owner)) return;
+        const ids = new Set(placeholderIds.filter((id, i) => nodes.some(n => n.id === id && n.url === blobs[i])));
+        ids.forEach(id => {
             const n = nodes.find(x => x.id === id);
             if(n?.url && String(n.url).startsWith('blob:')) URL.revokeObjectURL(n.url);
         });
@@ -12224,7 +12332,11 @@ function createImageBatchForUploadedNodes(created, point){
     selected.add(batch.id);
     return batch;
 }
-async function uploadMediaFiles(files, point, onlyImages=false, opts={}){
+function uploadMediaFiles(files, point, onlyImages=false, opts={}){
+    const owner = captureCanvasOwner();
+    return trackCanvasUpload(owner, uploadCanvasPlaceholders(owner, files, point, onlyImages, opts));
+}
+async function uploadCanvasPlaceholders(owner, files, point, onlyImages, opts){
     if(!ensureCanvas()) return;
     const supported = [...files].filter(file => {
         const kind = mediaKindForUpload(file);
@@ -12271,6 +12383,7 @@ async function uploadMediaFiles(files, point, onlyImages=false, opts={}){
         const form = new FormData();
         audioFiles.forEach(file => form.append('files', file));
         const data = await apiFetch('/api/ai/upload', {method:'POST', body:form}).then(r=>r.json());
+        if(!ownsCanvas(owner)) return [];
         (data.files || []).forEach((file, i) => {
             const kind = file.kind || mediaKindForUpload(audioFiles[i]);
             const displayName = String(audioFiles[i]?.name || file.name || '').trim() || outputImageName(file.url);
@@ -12299,12 +12412,14 @@ async function uploadMediaFiles(files, point, onlyImages=false, opts={}){
     // 图片后台上传，完成后把占位 blob 换成真实 URL 再落盘
     if(imageFiles.length){
         const placeholderIds = imageFiles.map((_, i) => created[i]?.id).filter(Boolean);
-        void uploadFilesToCanvas(imageFiles)
+        const blobs = created.slice(0, imageFiles.length).map(n => n.url);
+        trackCanvasUpload(owner, uploadFilesToCanvas(imageFiles)
             .then(uploaded => {
+                if(!ownsCanvas(owner)) return;
                 if(!uploaded.length) throw new Error(langIsEn() ? 'Upload returned no image URL' : '上传未返回图片地址');
                 uploaded.forEach((file, i) => {
                     const node = nodes.find(n => n.id === placeholderIds[i]);
-                    if(!node || !file?.url) return;
+                    if(!node || !file?.url || node.url !== blobs[i]) return;
                     node.mediaKind = file.kind || 'image';
                     node.name = String(imageFiles[i]?.name || file.name || '').trim() || outputImageName(file.url);
                     // 板上 blob 不动，只换落盘地址（对齐画笔，避免再拉一遍原图）
@@ -12312,8 +12427,9 @@ async function uploadMediaFiles(files, point, onlyImages=false, opts={}){
                 });
             })
             .catch(err => {
-                const ids = new Set(placeholderIds);
-                placeholderIds.forEach(id => {
+                if(!ownsCanvas(owner)) return;
+                const ids = new Set(placeholderIds.filter((id, i) => nodes.some(n => n.id === id && n.url === blobs[i])));
+                ids.forEach(id => {
                     const n = nodes.find(x => x.id === id);
                     if(n?.url && String(n.url).startsWith('blob:')) URL.revokeObjectURL(n.url);
                 });
@@ -12326,14 +12442,15 @@ async function uploadMediaFiles(files, point, onlyImages=false, opts={}){
                 render({ force: true });
                 setStatus('Ready');
                 showErrorModal(err?.message || (langIsEn() ? 'Image import failed' : '导入图片失败'), langIsEn() ? 'Image import failed' : '导入图片失败');
-            });
+            }));
     }
 
     // 视频后台上传，完成后把占位 blob 换成真实 URL 再落盘
     if(videoFiles.length){
         const placeholderIds = [...videoPlaceholderIds];
-        void uploadFilesToCanvas(videoFiles)
+        trackCanvasUpload(owner, uploadFilesToCanvas(videoFiles)
             .then(uploaded => {
+                if(!ownsCanvas(owner)) return;
                 if(!uploaded.length) throw new Error(langIsEn() ? 'Upload returned no video URL' : '上传未返回视频地址');
                 uploaded.forEach((file, i) => {
                     const node = nodes.find(n => n.id === placeholderIds[i]);
@@ -12344,6 +12461,7 @@ async function uploadMediaFiles(files, point, onlyImages=false, opts={}){
                 scheduleSave();
             })
             .catch(err => {
+                if(!ownsCanvas(owner)) return;
                 const ids = new Set(placeholderIds);
                 placeholderIds.forEach(id => {
                     const n = nodes.find(x => x.id === id);
@@ -12354,7 +12472,7 @@ async function uploadMediaFiles(files, point, onlyImages=false, opts={}){
                 render({ force: true });
                 setStatus('Ready');
                 showErrorModal(err?.message || (langIsEn() ? 'Video import failed' : '导入视频失败'), langIsEn() ? 'Video import failed' : '导入视频失败');
-            });
+            }));
     }
 
     if(!imageFiles.length && !videoFiles.length){
@@ -12433,6 +12551,7 @@ async function preparePngAnchorFile(file){
 
 /** 统一导入入口：.psd 走 PSD 解析，图片走透明 PNG 裁边 + 常规上传 */
 async function importFilesSmart(files, point, opts={}){
+    const owner = captureCanvasOwner();
     const list = [...(files || [])];
     if(!list.length) return [];
     const en = langIsEn();
@@ -12470,6 +12589,7 @@ async function importFilesSmart(files, point, opts={}){
         }
         prepared.push(file);
     }
+    if(!ownsCanvas(owner)) return [];
     const created = await uploadMediaFiles(prepared, point, false, opts);
     // created 里前 N 个一定是图片占位，与 imageFiles 顺序一致
     if(Array.isArray(created)){
@@ -12508,6 +12628,7 @@ function psdHeaderErrorText(header, en){
 
 /** 导入 PSD：1 层 → 图片节点；≥2 层 → LayerGroup（局部悬浮层不标 isBase） */
 async function importPsdFile(file, point){
+    const owner = captureCanvasOwner();
     const en = langIsEn();
     try{
         const buffer = await file.arrayBuffer();
@@ -12706,7 +12827,8 @@ async function importPsdFile(file, point){
             node._displayH = fit.h;
             console.info('[PSD] spawn node', {id: node.id, type: 'image', x: node.x, y: node.y, w: node.w, h: node.h});
             pushUndo();
-            nodes.push(node);
+            if(!ownsCanvas(owner)) return;
+        nodes.push(node);
             commitStructureDomPatch({addedIds:[node.id]});
             applyNodeSelection(node.id);
             scheduleSave();
@@ -12893,6 +13015,7 @@ function refreshVideoFrameConsumers(nodeId){
     refreshImageStackConsumers(nodeId);
 }
 async function uploadImagesToStackNode(nodeId, files){
+    const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node || !isImageStackNode(node)) return;
     const imgs = [...files].filter(file => mediaKindForUpload(file) === 'image');
@@ -12902,6 +13025,7 @@ async function uploadImagesToStackNode(nodeId, files){
     const res = await apiFetch('/api/ai/upload', {method:'POST', body:form});
     if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Upload failed' : '上传失败'));
     const data = await res.json();
+    if(!ownsCanvas(owner) || !nodes.includes(node)) return;
     const uploaded = (data.files || []).filter(file => file?.url);
     if(!uploaded.length) throw new Error(langIsEn() ? 'Upload returned no image URL' : '上传未返回图片地址');
     pushUndo();
@@ -13816,9 +13940,11 @@ function exportCanvasWorkflowJson(mode='canvas'){
     setStatus(langIsEn() ? 'Workflow JSON exported' : '工作流 JSON 已导出');
 }
 async function importCanvasWorkflowJsonFile(file){
+    const owner = captureCanvasOwner();
     if(!ensureCanvas() || !file) return;
     try {
         const text = await file.text();
+        if(!ownsCanvas(owner)) return;
         const data = JSON.parse(text);
         const template = {
             title: data.title || file.name || 'imported',
@@ -13840,6 +13966,7 @@ async function importCanvasWorkflowJsonFile(file){
         scheduleSave();
         setStatus(langIsEn() ? 'Workflow imported' : '工作流已导入');
     } catch(err) {
+        if(!ownsCanvas(owner)) return;
         showErrorModal(err.message || String(err), langIsEn() ? 'Import failed' : '导入失败');
     }
 }
@@ -14093,10 +14220,12 @@ async function openCanvasGenerationBrowser(){
     openCanvasHistoryHub();
 }
 async function createImageCardsFromLocalPaths(paths, point){
+    const owner = captureCanvasOwner();
     if(!ensureCanvas()) return [];
     setStatus(langIsEn() ? 'Importing images...' : '导入图片...');
     try {
         const files = await importLocalImages(paths);
+        if(!ownsCanvas(owner)) return [];
         const base = point || lastMouseBoard || screenToWorld(window.innerWidth / 2, window.innerHeight / 2);
         const created = [];
         files.forEach((file, i) => {
@@ -14139,6 +14268,7 @@ async function applyImageDropPayloadToBoard(payload, point){
     return [];
 }
 async function applyImageDropPayloadToNode(nodeId, payload){
+    const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node || node.type !== 'image') return;
     if(payload.type === 'files') {
@@ -14147,6 +14277,7 @@ async function applyImageDropPayloadToNode(nodeId, payload){
     }
     if(payload.type === 'localPaths') {
         const files = await importLocalImages(payload.localPaths);
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         const file = files[0];
         if(file?.url) {
             pushUndo();
@@ -14183,6 +14314,7 @@ function clearImageNodeDropState(e, highlightEl){
     dropOverlay.classList.remove('active');
 }
 async function handleImageNodeDropEvent(e, nodeId, highlightEl){
+    const owner = captureCanvasOwner();
     // 拖入 .psd 不是「换这张图」：按新节点导入成图层组，落在该节点右侧
     const nodeDroppedFiles = imageFilesFromDataTransfer(e.dataTransfer);
     if(nodeDroppedFiles.some(isPsdUploadFile)){
@@ -14215,6 +14347,7 @@ async function handleImageNodeDropEvent(e, nodeId, highlightEl){
             return;
         }
         const payload = await resolveImageDropPayload(e.dataTransfer);
+        if(!ownsCanvas(owner)) return;
         clearImageNodeDropState(e, highlightEl);
         if(payload.type === 'files' && payload.files?.length){
             try {
@@ -14232,6 +14365,7 @@ async function handleImageNodeDropEvent(e, nodeId, highlightEl){
         return;
     }
     const payload = await resolveImageDropPayload(e.dataTransfer);
+    if(!ownsCanvas(owner)) return;
     clearImageNodeDropState(e, highlightEl);
     if(payload.type === 'none') return;
     try {
@@ -14241,7 +14375,9 @@ async function handleImageNodeDropEvent(e, nodeId, highlightEl){
         showErrorModal(err.message || (langIsEn() ? 'Image import failed' : '导入图片失败'), langIsEn() ? 'Image import failed' : '导入图片失败');
     }
 }
+const imageReplacements = new WeakMap();
 async function fillImageNode(nodeId, files, opts={}){
+    const owner = captureCanvasOwner();
     if(!ensureCanvas()) return;
     const imgs = [...files].filter(file => ['image','video','audio'].includes(mediaKindForUpload(file)));
     if(!imgs.length) return;
@@ -14252,6 +14388,7 @@ async function fillImageNode(nodeId, files, opts={}){
         const outgoing = connections.filter(c => c.from === source?.id).map(c => c.to);
         const incoming = connections.filter(c => c.to === source?.id).map(c => c.from);
         const created = await uploadImageGroup(imgs, point);
+        if(!ownsCanvas(owner)) return;
         const batch = created?.batch;
         if(source && created?.length > 1){
             nodes = nodes.filter(n => n.id !== source.id);
@@ -14278,33 +14415,36 @@ async function fillImageNode(nodeId, files, opts={}){
     const node = nodes.find(n => n.id === nodeId);
     if(!node || !file) return;
     // 立即用本地 blob 占位显示，原图后台上传完再换真实 URL
-    const prevUrl = node.url || '';
-    node.url = URL.createObjectURL(file);
+    const last = imageReplacements.get(node);
+    const before = last?.blob === node.url ? last.before : {url:node.url || '', name:node.name, mediaKind:node.mediaKind};
+    const blob = URL.createObjectURL(file);
+    imageReplacements.set(node, {blob, before});
+    if(last) URL.revokeObjectURL(last.blob);
+    revokeCanvasPreviewUrl(node);
+    node.url = blob;
     node.mediaKind = mediaKindForUpload(file);
     node.name = String(file?.name || '').trim() || outputImageName('');
     render({ force: true });
-    void uploadFilesToCanvas([file])
-        .then(uploaded => {
-            const up = uploaded[0];
-            if(!up?.url) throw new Error(langIsEn() ? 'Upload returned no image URL' : '上传未返回图片地址');
-            const cur = nodes.find(n => n.id === nodeId);
-            if(up && cur && String(cur.url).startsWith('blob:')){
-                cur.name = String(file?.name || up.name || '').trim() || outputImageName(up.url);
-                cur.mediaKind = up.kind || mediaKindForUpload(file);
-                swapCanvasBlobMediaUrl(cur.url, up.url);
-            }
-        })
-        .catch(err => {
-            const cur = nodes.find(n => n.id === nodeId);
-            if(cur && String(cur.url).startsWith('blob:')){
-                URL.revokeObjectURL(cur.url);
-                cur.url = prevUrl;
-                cur.mediaKind = prevUrl ? (isVideoUrl(prevUrl) ? 'video' : isAudioUrl(prevUrl) ? 'audio' : 'image') : 'image';
-                render({ force: true });
-            }
-            setStatus('Ready');
-            showErrorModal(err?.message || (langIsEn() ? 'Image import failed' : '导入图片失败'), langIsEn() ? 'Image import failed' : '导入图片失败');
-        });
+    const current = () => ownsCanvas(owner) && nodes.find(n => n.id === nodeId && n.url === blob);
+    return trackCanvasUpload(owner, uploadFilesToCanvas([file]).then(([up]) => {
+        const cur = current();
+        if(!cur) return;
+        if(!up?.url) throw new Error(langIsEn() ? 'Upload returned no image URL' : '上传未返回图片地址');
+        cur.name = String(file?.name || up.name || '').trim() || outputImageName(up.url);
+        cur.mediaKind = up.kind || mediaKindForUpload(file);
+        swapCanvasBlobMediaUrl(blob, up.url);
+    }).catch(err => {
+        const cur = current();
+        if(!cur) return;
+        Object.assign(cur, before);
+        render({ force:true });
+        scheduleSave();
+        setStatus('Ready');
+        showErrorModal(err.message, langIsEn() ? 'Image import failed' : '导入图片失败');
+    }).finally(() => {
+        if(imageReplacements.get(node)?.blob === blob) imageReplacements.delete(node);
+        if(node._previewObjectUrl !== blob) URL.revokeObjectURL(blob);
+    }));
 }
 function setImageNodeFromOutput(nodeId, url){
     const node = nodes.find(n => n.id === nodeId);
@@ -17333,7 +17473,7 @@ function swapCanvasBlobMediaUrl(blobUrl, realUrl){
     if(!from.startsWith('blob:') || !to) return;
     const ids = [];
     nodes.forEach(n => {
-        if(n?.url === from || n?._previewObjectUrl === from){
+        if(n?.url === from){
             n.url = to;
             n._previewObjectUrl = from;
             ids.push(n.id);
@@ -17344,10 +17484,11 @@ function swapCanvasBlobMediaUrl(blobUrl, realUrl){
         const img = nodesEl?.querySelector(`.node[data-id="${CSS.escape(id)}"] .image-preview-wrap > img`);
         if(img) img.setAttribute('data-full-src', to);
     });
-    scheduleSaveNow();
+    if(ids.length) scheduleSaveNow();
 }
 /** 箭头指向 / 自定义视角：板上预览可以是 blob，服务端只能吃已落盘地址。 */
 async function ensureDurableCanvasImageUrl(url, nodeId){
+    const owner = captureCanvasOwner();
     const raw = String(url || '').trim();
     const node = nodeId ? nodes.find(n => n.id === nodeId) : null;
     const live = String(node?.url || '').trim();
@@ -17365,6 +17506,7 @@ async function ensureDurableCanvasImageUrl(url, nodeId){
     const uploaded = await uploadCroppedBlob(blob, name);
     const durable = String(uploaded?.url || '').trim();
     if(!durable || durable.startsWith('blob:')) throw new Error(langIsEn() ? 'Upload failed' : '上传失败');
+    if(!ownsCanvas(owner)) throw new Error('画布已切换');
     swapCanvasBlobMediaUrl(blobUrl, durable);
     return durable;
 }
@@ -17400,6 +17542,7 @@ async function canvasDisplayPreviewBlob(sourceCanvas, maxEdge=1280){
     return canvasToJpegBlob(c);
 }
 async function commitEditedCanvasAndUpload(canvasEl, name){
+    const owner = captureCanvasOwner();
     if(!canvasEl?.width || !canvasEl?.height) return false;
     let preview;
     try {
@@ -17408,23 +17551,25 @@ async function commitEditedCanvasAndUpload(canvasEl, name){
         console.warn('[commitEditedCanvasAndUpload] preview', err);
         return false;
     }
+    if(!ownsCanvas(owner)) return false;
     const previewUrl = URL.createObjectURL(preview);
     const ok = await commitImageEditorFile({ url: previewUrl, name });
-    if(!ok){
+    if(!ok || !ownsCanvas(owner)){
         try { URL.revokeObjectURL(previewUrl); } catch(_){ /* ignore */ }
         return false;
     }
     const spawned = nodes.find(n => n.url === previewUrl);
     if(spawned) spawned._previewObjectUrl = previewUrl;
-    void canvasToPngBlob(canvasEl).then(blob => uploadCroppedBlob(blob, name)).then(up => {
+    trackCanvasUpload(owner, canvasToPngBlob(canvasEl).then(blob => uploadCroppedBlob(blob, name)).then(up => {
         if(!up?.url) throw new Error('upload empty');
-        swapCanvasBlobMediaUrl(previewUrl, up.url);
+        if(ownsCanvas(owner)) swapCanvasBlobMediaUrl(previewUrl, up.url);
     }).catch(err => {
+        if(!ownsCanvas(owner)) return;
         console.warn('[commitEditedCanvasAndUpload]', err);
         softAlert(langIsEn()
             ? 'Background upload failed. The preview is only on this tab.'
             : '后台上传失败，预览仅在当前标签有效，请再点一次应用。');
-    });
+    }));
     return true;
 }
 async function uploadImageBlobs(blobs){
@@ -17460,6 +17605,7 @@ function editExportSourceUrl(){
     return sameOriginMediaUrl(img?.src) || String(img?.src || '').trim();
 }
 async function applyImageCrop(){
+    const owner = captureCanvasOwner();
     if(!cropState || imageEditMode !== 'crop') return;
     const exportImg = editExportImage();
     const display = editDisplayImage();
@@ -17469,6 +17615,7 @@ async function applyImageCrop(){
     let drawImg = null;
     try {
         if(srcUrl) drawImg = await loadImageBitmapForExport(srcUrl);
+        if(!ownsCanvas(owner)) return;
     } catch(_){ /* fall through */ }
     if(!drawImg?.naturalWidth || !drawImg?.naturalHeight){
         softAlert(langIsEn() ? 'Image not loaded yet. Close and reopen the editor.' : '图片尚未加载完成，请关闭后重新打开编辑。');
@@ -20081,6 +20228,7 @@ function videoReverseInputVideos(node){
 }
 /** 上传视频 → 左侧 Image(video) 节点并连到反推节点 */
 async function uploadVideosToVideoReverse(nodeId, files){
+    const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node || node.type !== 'videoReverse') return;
     const vids = [...files].filter(file => mediaKindForUpload(file) === 'video');
@@ -20093,6 +20241,7 @@ async function uploadVideosToVideoReverse(nodeId, files){
     const res = await apiFetch('/api/ai/upload', {method:'POST', body:form});
     if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Upload failed' : '上传失败'));
     const data = await res.json();
+    if(!ownsCanvas(owner) || !nodes.includes(node)) return;
     const uploaded = (data.files || []).filter(file => file?.url);
     if(!uploaded.length) throw new Error(langIsEn() ? 'Upload returned no video URL' : '上传未返回视频地址');
     pushUndo();
@@ -22599,25 +22748,30 @@ function batchPosterModerationRetryAttempt(lastError, round){
     return /1501|内容安全|content security/i.test(String(lastError || '')) ? round : 0;
 }
 async function runBatchPosterImageSlot(genStub, themeSlot, basePrompt, posterRef, run, out, ownerNodeId, runToken, retryAttempt = 0){
+    const owner = captureCanvasOwner();
     const ownerNode = nodes.find(n => n.id === ownerNodeId);
     const slot = typeof themeSlot === 'string'
         ? {theme_prompt:themeSlot, title_style:{...BATCH_POSTER_DEFAULT_TITLE_STYLE_LAYERS}}
         : (themeSlot || {});
     const prompt = buildBatchPosterThemePrompt(basePrompt, slot.theme_prompt, slot.title_style, retryAttempt);
     const payload = await buildBatchPosterImagePayload(genStub, prompt, posterRef);
-    const taskInfo = await createCanvasImageTask(payload);
+    if(!ownsCanvas(owner) || !nodes.includes(ownerNode)) return {status:'parked'};
+    const slotIndex = Number(slot.index || 0);
+    const slotKey = `${runToken}:${slotIndex}:${retryAttempt}`;
+    const taskInfo = await createCanvasImageTask({...payload, canvas_id:owner.canvasId, node_id:ownerNodeId,
+        slotIndex, idempotencyKey:slotKey + ':poster'});
     const slotPending = makePending(uid('p'), {...run, prompt}, {
         canvasTaskId:taskInfo.task_id,
         canvasTaskType:'online-image',
         batchPosterRunToken:runToken,
         appendGenerated:true,
     });
-    if(out){
+    if(ownsCanvas(owner) && out){
         noteCanvasAgentOutputHost(ownerNodeId, out);
         out._pending = [...(out._pending || []), slotPending];
     }
     registerCanvasTaskLedger(taskInfo.task_id, {
-        canvasId: canvas?.id || '',
+        canvasId: owner.canvasId,
         hostNodeId: out?.id || '',
         genNodeId: ownerNodeId || '',
         pendingId: slotPending.id || '',
@@ -22626,6 +22780,7 @@ async function runBatchPosterImageSlot(genStub, themeSlot, basePrompt, posterRef
         startedAt: Number(slotPending.startedAt || nowMs()),
         canvasTaskType: 'online-image',
     });
+    if(!ownsCanvas(owner) || !nodes.includes(ownerNode)) return {status:'parked'};
     refreshRunNodes(ownerNode, out);
     scheduleSave();
     const status = await pollCanvasImageTask(taskInfo.task_id);
@@ -22633,10 +22788,12 @@ async function runBatchPosterImageSlot(genStub, themeSlot, basePrompt, posterRef
     if(status === 'succeeded'){
         try { url = await fetchCanvasImageTaskResult(taskInfo.task_id); } catch(_) { url = ''; }
     }
+    if(!ownsCanvas(owner) || !nodes.includes(ownerNode)) return {status:'parked'};
     const errNode = nodes.find(n => n.id === ownerNodeId);
     return {status, error: errNode?.runError || '', url};
 }
 async function runBatchPosterImageSlotPlanB(genStub, themeSlot, basePrompt, posterRef, refTitleCopy, run, out, ownerNodeId, runToken, opts={}){
+    const owner = captureCanvasOwner();
     const ownerNode = nodes.find(n => n.id === ownerNodeId);
     const planBThemeCopy = Boolean(opts.planBThemeCopy);
     const retryAttempt = Number(opts.retryAttempt || 0);
@@ -22657,9 +22814,13 @@ async function runBatchPosterImageSlotPlanB(genStub, themeSlot, basePrompt, post
     onProgress?.({phase:'image', subPhase:'scene'});
     const scenePrompt = buildBatchPosterSceneOnlyPrompt(BATCH_POSTER_PLAN_B_SCENE_BASE, slot.theme_prompt, retryAttempt);
     const scenePayload = await buildBatchPosterImagePayload(genStub, scenePrompt, null, {modelOverride:nanoModel});
-    const sceneTask = await createCanvasImageTask(scenePayload);
+    if(!ownsCanvas(owner) || !nodes.includes(ownerNode)) return {status:'parked'};
+    const slotIndex = Number(slot.index || 0);
+    const slotKey = `${runToken}:${slotIndex}:${retryAttempt}`;
+    const sceneTask = await createCanvasImageTask({...scenePayload, canvas_id:owner.canvasId, node_id:ownerNodeId,
+        slotIndex, idempotencyKey:slotKey + ':scene'});
     registerCanvasTaskLedger(sceneTask.task_id, {
-        canvasId: canvas?.id || '',
+        canvasId: owner.canvasId,
         hostNodeId: out?.id || '',
         genNodeId: ownerNodeId || '',
         pendingId: '',
@@ -22668,12 +22829,17 @@ async function runBatchPosterImageSlotPlanB(genStub, themeSlot, basePrompt, post
         startedAt: nowMs(),
         canvasTaskType: 'online-image',
     });
+    if(!ownsCanvas(owner) || !nodes.includes(ownerNode)) return {status:'parked'};
     const sceneResult = await waitForCanvasImageTask(sceneTask.task_id);
+    if(!ownsCanvas(owner) || !nodes.includes(ownerNode)) return {status:'parked'};
+    unregisterCanvasTaskLedger(sceneTask.task_id);
     const draftUrl = batchPosterDraftUrlFromTaskResult(sceneResult);
     if(!draftUrl) throw new Error(langIsEn() ? 'Plan B scene pass returned no image' : 'B计划场景阶段未返回图片');
     onProgress?.({phase:'image', subPhase:'typography'});
     const typoPayload = await buildBatchPosterTypographyEditPayload(genStub, draftUrl, posterRef, slot.title_style, titleCopy, basePrompt, {titleMode});
-    const taskInfo = await createCanvasImageTask(typoPayload);
+    if(!ownsCanvas(owner) || !nodes.includes(ownerNode)) return {status:'parked'};
+    const taskInfo = await createCanvasImageTask({...typoPayload, canvas_id:owner.canvasId, node_id:ownerNodeId,
+        slotIndex, idempotencyKey:slotKey + ':poster'});
     const typoPending = makePending(uid('p'), {...run, prompt:typoPayload.prompt}, {
         canvasTaskId:taskInfo.task_id,
         canvasTaskType:'online-image',
@@ -22681,12 +22847,12 @@ async function runBatchPosterImageSlotPlanB(genStub, themeSlot, basePrompt, post
         stageLabel:langIsEn() ? 'Refining titles (gpt-image-2)…' : '标题精修 (gpt-image-2)…',
         appendGenerated:true,
     });
-    if(out){
+    if(ownsCanvas(owner) && out){
         noteCanvasAgentOutputHost(ownerNodeId, out);
         out._pending = [...(out._pending || []), typoPending];
     }
     registerCanvasTaskLedger(taskInfo.task_id, {
-        canvasId: canvas?.id || '',
+        canvasId: owner.canvasId,
         hostNodeId: out?.id || '',
         genNodeId: ownerNodeId || '',
         pendingId: typoPending.id || '',
@@ -22695,6 +22861,7 @@ async function runBatchPosterImageSlotPlanB(genStub, themeSlot, basePrompt, post
         startedAt: Number(typoPending.startedAt || nowMs()),
         canvasTaskType: 'online-image',
     });
+    if(!ownsCanvas(owner) || !nodes.includes(ownerNode)) return {status:'parked'};
     refreshRunNodes(ownerNode, out);
     scheduleSave();
     const status = await pollCanvasImageTask(taskInfo.task_id);
@@ -22702,6 +22869,7 @@ async function runBatchPosterImageSlotPlanB(genStub, themeSlot, basePrompt, post
     if(status === 'succeeded'){
         try { url = await fetchCanvasImageTaskResult(taskInfo.task_id); } catch(_) { url = ''; }
     }
+    if(!ownsCanvas(owner) || !nodes.includes(ownerNode)) return {status:'parked'};
     const errNode = nodes.find(n => n.id === ownerNodeId);
     return {status, error: errNode?.runError || '', url};
 }
@@ -22749,6 +22917,7 @@ function updateBatchPosterRunButton(node){
     if(span) span.textContent = langIsEn() ? 'Run Batch' : '一键批量生成';
 }
 async function executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPendingIds, cascade){
+    const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node) return;
     const posterRef = ctx.posterRef;
@@ -22756,10 +22925,12 @@ async function executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPending
     try {
         if(node._agentStopRequested) throw new Error(langIsEn() ? 'Stopped' : '已停止');
         const themes = await brainstormBatchPosterThemes(count, node, ctx.brainstorm);
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         if(node._agentStopRequested) throw new Error(langIsEn() ? 'Stopped' : '已停止');
         let planBTitleCopy = null;
         if(ctx.planBReferenceCopy){
             planBTitleCopy = await resolveBatchPosterPlanBTitleCopy(posterRef, node);
+            if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         }
         if(node._agentStopRequested) throw new Error(langIsEn() ? 'Stopped' : '已停止');
         removeBatchPosterRunPending(out, runToken, llmPendingIds);
@@ -22793,6 +22964,9 @@ async function executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPending
                         onProgress,
                     })
                     : await runBatchPosterImageSlot(ctx.genStub, slot, ctx.basePrompt, posterRef, run, out, nodeId, runToken, retryAttempt);
+                if(!ownsCanvas(owner) || !nodes.includes(node)) return;
+                slot.retryable = result.status === 'failed';
+                if(result.status !== 'succeeded' && !slot.retryable) return 'pending';
                 slot.status = result.status === 'succeeded' && result.url ? 'succeeded' : 'failed';
                 slot.url = String(result.url || '');
                 slot.lastError = result.status === 'succeeded' && result.url
@@ -22805,6 +22979,9 @@ async function executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPending
                 refreshNodes([nodeId]);
                 return slot.status;
             } catch(slotErr) {
+                if(!ownsCanvas(owner) || !nodes.includes(node)) return;
+                slot.retryable = false;
+                if(slotErr?.parked) return 'pending';
                 slot.status = 'failed';
                 slot.url = '';
                 slot.lastError = slotErr.message || String(slotErr);
@@ -22813,12 +22990,14 @@ async function executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPending
                 return 'failed';
             }
         };
-        await Promise.all(slots.map(slot => generateBatchPosterSlot(slot, 0)));
+        await Promise.allSettled(slots.map(slot => generateBatchPosterSlot(slot, 0)));
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         for(let round = 1; round <= BATCH_POSTER_IMAGE_MAX_RETRIES; round++){
             if(node._agentStopRequested) break;
-            const failedSlots = slots.filter(slot => slot.status !== 'succeeded');
+            const failedSlots = slots.filter(slot => slot.status === 'failed' && slot.retryable);
             if(!failedSlots.length) break;
-            await Promise.all(failedSlots.map(slot => generateBatchPosterSlot(slot, round)));
+            await Promise.allSettled(failedSlots.map(slot => generateBatchPosterSlot(slot, round)));
+            if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         }
         if(node._agentStopRequested){
             removeBatchPosterRunPending(out, runToken, llmPendingIds);
@@ -22829,6 +23008,15 @@ async function executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPending
             return;
         }
         await saveCanvas();
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
+        if(slots.some(slot => slot.status === 'pending')){
+            finishBatchPosterRun(node, runToken);
+            refreshRunNodes(node, out);
+            if(cascade) throw pendingCascadeTask();
+            setStatus(langIsEn() ? 'Poster tasks pending. Do not resubmit.' : '海报任务待确认，请勿重复提交');
+            scheduleSave();
+            return;
+        }
         const generatedCount = slots.filter(slot => slot.status === 'succeeded').length;
         const lastFailure = slots.find(slot => slot.status !== 'succeeded')?.lastError || '';
         if(!generatedCount){
@@ -22856,6 +23044,8 @@ async function executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPending
         setStatus(langIsEn() ? `Batch Poster: added ${generatedCount} image(s) to output` : `Batch Poster：已向 Output 追加 ${generatedCount} 张海报`);
         scheduleSave();
     } catch(err) {
+        if(err?.code === 'TASK_PENDING') throw err;
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         const stopped = node._agentStopRequested || /已停止|Stopped/i.test(String(err?.message || err));
         if(cascade && !stopped){
             removeBatchPosterRunPending(out, runToken, llmPendingIds);
@@ -22926,6 +23116,7 @@ async function runBatchPosterAgent(nodeId, opts={}){
     else void executeBatchPosterRun(nodeId, runToken, ctx, run, host, llmPendingIds, false);
 }
 async function retryBatchPosterSlot(nodeId, slotIndex){
+    const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node || node.type !== 'batchPosterAgent') return false;
     const idx = Number(slotIndex);
@@ -22969,12 +23160,15 @@ async function retryBatchPosterSlot(nodeId, slotIndex){
                 planBTitleCopy = await resolveBatchPosterPlanBTitleCopy(posterRef, node);
             }
         }
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         const result = planB
             ? await runBatchPosterImageSlotPlanB(genStub, slot, basePrompt, posterRef, planBTitleCopy, run, host, node.id, runToken, {
                 planBThemeCopy,
                 retryAttempt:0,
             })
             : await runBatchPosterImageSlot(genStub, slot, basePrompt, posterRef, run, host, node.id, runToken, 0);
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
+        if(!['succeeded','failed'].includes(result.status)) return false;
         if(result.status === 'succeeded' && result.url){
             saved.status = 'succeeded';
             saved.url = result.url;
@@ -22992,15 +23186,18 @@ async function retryBatchPosterSlot(nodeId, slotIndex){
             setStatus(saved.error);
         }
     } catch(err) {
+        if(!ownsCanvas(owner) || err?.parked) return false;
         saved.status = 'failed';
         saved.url = '';
         saved.error = err.message || String(err);
         setStatus(saved.error);
     } finally {
-        refreshNodes([node.id]);
-        if(out?.id) refreshNodes([out.id]);
-        syncBatchPosterNodeRunState(node);
-        scheduleSave();
+        if(ownsCanvas(owner)){
+            refreshNodes([node.id]);
+            if(out?.id) refreshNodes([out.id]);
+            syncBatchPosterNodeRunState(node);
+            scheduleSave();
+        }
     }
     return saved.status === 'succeeded';
 }
@@ -23144,19 +23341,22 @@ async function buildNineGridImageTaskPayload(node, imagePrompt, refs, opts={}){
     return payload;
 }
 async function waitForCanvasImageTask(taskId){
+    const owner = captureCanvasOwner(), deadline = Date.now() + 3600000;
     while(true){
-        const res = await apiFetch(`/api/canvas-image-tasks/${encodeURIComponent(taskId)}`);
-        if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Image task poll failed' : '生图任务查询失败'));
-        const data = await res.json();
+        const data = await readTaskProgress(`/api/canvas-image-tasks/${encodeURIComponent(taskId)}`, deadline, owner);
+        if(!data || !ownsCanvas(owner)) throw Object.assign(new Error('图片任务待确认，请勿重提'), {parked:true});
         if(data.status === 'succeeded') return data.result || {};
-        if(data.status === 'failed') throw new Error(data.error || (langIsEn() ? 'Image generation failed' : '生图失败'));
+        if(data.status === 'failed'){
+            unregisterCanvasTaskLedger(taskId);
+            throw new Error(data.error || (langIsEn() ? 'Image generation failed' : '生图失败'));
+        }
         await sleep(1800);
     }
 }
 async function fetchCanvasImageTaskResult(taskId){
-    const res = await apiFetch(`/api/canvas-image-tasks/${encodeURIComponent(taskId)}`);
-    if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Failed to load image task' : '读取生图任务失败'));
-    const data = await res.json();
+    const owner = captureCanvasOwner();
+    const data = await readTaskProgress(`/api/canvas-image-tasks/${encodeURIComponent(taskId)}`, Date.now()+60000, owner);
+    if(!data || !ownsCanvas(owner)) throw Object.assign(new Error('图片结果待确认'), {parked:true});
     const result = data.result || {};
     return result.url || (Array.isArray(result.images) ? result.images[0] : '') || '';
 }
@@ -23327,6 +23527,7 @@ function confirmNineGridOverwriteDeepWhite(node){
     return window.confirm(msg);
 }
 async function runNineGridPhaseA(nodeId, opts={}){
+    const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node || node.type !== 'nineGridAgent' || isNodeDisabled(node)) return false;
     // 取消覆盖确认时必须返回 false，避免「一键全流程」继续跑 Phase B
@@ -23356,6 +23557,7 @@ async function runNineGridPhaseA(nodeId, opts={}){
             references:refs,
             textModel:resolveNineGridAgentTextModel(node),
         });
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return false;
         const shots = normalizeNineGridShots(data.shots);
         if(!shots) throw new Error(langIsEn() ? 'Invalid shots response' : '分镜提示词返回格式异常');
         node.shots = shots;
@@ -23374,6 +23576,7 @@ async function runNineGridPhaseA(nodeId, opts={}){
         node.runStatus = 'done';
         return true;
     } catch(err) {
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         if(opts?.cascade){
             delete node.runStatus;
             delete node.runError;
@@ -23383,14 +23586,17 @@ async function runNineGridPhaseA(nodeId, opts={}){
         node.runError = err.message || String(err);
         return false;
     } finally {
-        node.running = false;
-        node.batchProgress = null;
-        updateNineGridRunButtons(node);
-        refreshNodes([nodeId]);
-        scheduleSave();
+        if(ownsCanvas(owner)){
+            node.running = false;
+            node.batchProgress = null;
+            updateNineGridRunButtons(node);
+            refreshNodes([nodeId]);
+            scheduleSave();
+        }
     }
 }
 async function runNineGridPhaseB(nodeId, opts={}){
+    const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node || node.type !== 'nineGridAgent' || isNodeDisabled(node)) return;
     normalizeNineGridAgentNode(node);
@@ -23420,9 +23626,10 @@ async function runNineGridPhaseB(nodeId, opts={}){
             imageModel:resolveImageModel(node.model),
         });
         const payload = await buildNineGridImageTaskPayload(node, imagePrompt, refs);
-        const taskInfo = await createCanvasImageTask(payload);
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
+        const taskInfo = await createCanvasImageTask({...payload, canvas_id:owner.canvasId, node_id:node.id, idempotencyKey:uid('ng')});
         registerCanvasTaskLedger(taskInfo.task_id, {
-            canvasId: canvas?.id || '',
+            canvasId: owner.canvasId,
             hostNodeId: node.id || '',
             genNodeId: node.id || '',
             pendingId: '',
@@ -23431,7 +23638,9 @@ async function runNineGridPhaseB(nodeId, opts={}){
             startedAt: nowMs(),
             canvasTaskType: 'online-image',
         });
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         const result = await waitForCanvasImageTask(taskInfo.task_id);
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         const gridUrl = result.url || (Array.isArray(result.images) ? result.images[0] : '') || '';
         if(!gridUrl) throw new Error(langIsEn() ? 'No grid image URL returned' : '未返回九宫格大图 URL');
         node.gridUrl = gridUrl;
@@ -23440,11 +23649,14 @@ async function runNineGridPhaseB(nodeId, opts={}){
             updateNineGridAgentProgress(node, 'crop', 0, 1);
             try {
                 const dataUrls = await splitNineGridToNine(gridUrl, node.cropPadding || 0, node.cropGap || 0);
+                if(!ownsCanvas(owner) || !nodes.includes(node)) return;
                 const uploaded = await uploadNineGridDataUrls(dataUrls);
+                if(!ownsCanvas(owner) || !nodes.includes(node)) return;
                 const urls = uploaded.map(f => f.url).filter(Boolean);
                 if(urls.length !== 9) throw new Error(langIsEn() ? 'Upload after split failed' : '切图上传失败');
                 await syncNineGridSpawnedOutputs(node, urls, {newGroup:true});
             } catch(cropErr) {
+                if(!ownsCanvas(owner) || !nodes.includes(node)) return;
                 node.croppedUrls = [];
                 node.runError = cropErr.message || String(cropErr);
                 node.runStatus = 'failed';
@@ -23452,12 +23664,21 @@ async function runNineGridPhaseB(nodeId, opts={}){
             }
         } else {
             await syncNineGridBoardOutput(node, gridUrl);
+            if(!ownsCanvas(owner) || !nodes.includes(node)) return;
             setStatus(langIsEn()
                 ? 'Nine Grid board ready (auto-crop off). Use “Re-crop 9” if needed.'
                 : '九宫格整板已生成（未自动切格）。需要时再点「切 9 张」。');
         }
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
+        unregisterCanvasTaskLedger(taskInfo.task_id);
         node.runStatus = 'done';
     } catch(err) {
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
+        if(err?.parked){
+            if(opts.cascade) throw pendingCascadeTask();
+            setStatus(err.message);
+            return;
+        }
         if(opts?.cascade){
             delete node.runStatus;
             delete node.runError;
@@ -23466,25 +23687,29 @@ async function runNineGridPhaseB(nodeId, opts={}){
         node.runStatus = 'failed';
         node.runError = err.message || String(err);
     } finally {
-        node.running = false;
-        node.batchProgress = null;
-        updateNineGridRunButtons(node);
-        refreshNodes([nodeId]);
-        scheduleSave();
+        if(ownsCanvas(owner)){
+            node.running = false;
+            node.batchProgress = null;
+            updateNineGridRunButtons(node);
+            refreshNodes([nodeId]);
+            scheduleSave();
+        }
     }
 }
 async function runNineGridFull(nodeId, opts={}){
+    const owner = captureCanvasOwner();
     // 按钮不传 opts，仍走人类路径写 runStatus。
     // 级联经 runCascadeNodeByType 传入 runOpts；cascade 为真时前置失败抛错。
     const node = nodes.find(n => n.id === nodeId);
     if(!node || node.type !== 'nineGridAgent' || isNodeDisabled(node)) return;
     const phaseAOk = await runNineGridPhaseA(nodeId, opts);
-    if(!phaseAOk) return;
+    if(!phaseAOk || !ownsCanvas(owner) || !nodes.includes(node)) return;
     const after = nodes.find(n => n.id === nodeId);
     if(!after || after.runStatus === 'failed' || !normalizeNineGridShots(after.shots)) return;
     await runNineGridPhaseB(nodeId, opts);
 }
 async function runNineGridCrop(nodeId){
+    const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node || node.type !== 'nineGridAgent' || !node.gridUrl || isNodeDisabled(node)) return;
     node.running = true;
@@ -23492,20 +23717,25 @@ async function runNineGridCrop(nodeId){
     updateNineGridAgentProgress(node, 'crop', 0, 1);
     try {
         const dataUrls = await splitNineGridToNine(node.gridUrl, node.cropPadding || 0, node.cropGap || 0);
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         const uploaded = await uploadNineGridDataUrls(dataUrls);
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         const urls = uploaded.map(f => f.url).filter(Boolean);
         if(urls.length !== 9) throw new Error(langIsEn() ? 'Upload after split failed' : '切图上传失败');
         await syncNineGridSpawnedOutputs(node, urls);
         node.runStatus = 'done';
     } catch(err) {
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         node.runStatus = 'failed';
         node.runError = err.message || String(err);
     } finally {
-        node.running = false;
-        node.batchProgress = null;
-        updateNineGridRunButtons(node);
-        refreshNodes([nodeId]);
-        scheduleSave();
+        if(ownsCanvas(owner)){
+            node.running = false;
+            node.batchProgress = null;
+            updateNineGridRunButtons(node);
+            refreshNodes([nodeId]);
+            scheduleSave();
+        }
     }
 }
 function findRightSpawnPoint(anchor, width, height, gap=48, minVisualWidth=0){
@@ -23691,6 +23921,7 @@ async function spawnVideoFromNineGridCell(nodeId, cellIndex){
     return result;
 }
 async function runNineGridCellEdit(nodeId, idx){
+    const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node || node.type !== 'nineGridAgent') return;
     normalizeNineGridAgentNode(node);
@@ -23726,9 +23957,10 @@ async function runNineGridCellEdit(nodeId, idx){
             resolution:cellResolution,
             ratio:'wide',
         });
-        const taskInfo = await createCanvasImageTask(payload);
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
+        const taskInfo = await createCanvasImageTask({...payload, canvas_id:owner.canvasId, node_id:node.id, idempotencyKey:uid('ng')});
         registerCanvasTaskLedger(taskInfo.task_id, {
-            canvasId: canvas?.id || '',
+            canvasId: owner.canvasId,
             hostNodeId: node.id || '',
             genNodeId: node.id || '',
             pendingId: '',
@@ -23737,7 +23969,9 @@ async function runNineGridCellEdit(nodeId, idx){
             startedAt: nowMs(),
             canvasTaskType: 'online-image',
         });
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         const result = await waitForCanvasImageTask(taskInfo.task_id);
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         const url = result.url || (Array.isArray(result.images) ? result.images[0] : '') || '';
         if(!url) throw new Error(langIsEn() ? 'No image URL returned' : '未返回图片 URL');
         const next = Array.isArray(node.croppedUrls) && node.croppedUrls.length === 9
@@ -23746,16 +23980,21 @@ async function runNineGridCellEdit(nodeId, idx){
         next[i] = url;
         node.croppedUrls = next;
         syncNineGridCellOutput(node, i, url);
+        unregisterCanvasTaskLedger(taskInfo.task_id);
         refreshNodes([node.id]);
         scheduleSave();
     } catch(err) {
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
+        if(err?.parked){ setStatus(err.message); return; }
         node.runStatus = 'failed';
         node.runError = err.message || String(err);
     } finally {
-        delete editing[i];
-        node.cellEditing = {...editing};
-        refreshNodes([nodeId]);
-        scheduleSave();
+        if(ownsCanvas(owner)){
+            delete editing[i];
+            node.cellEditing = {...editing};
+            refreshNodes([nodeId]);
+            scheduleSave();
+        }
     }
 }
 function renderNineGridShotCells(node){
@@ -24892,6 +25131,7 @@ async function replicaAgentRatioForRun(node, background){
     }
 }
 async function runReplicaAgent(nodeId, opts={}){
+    const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node || node.type !== 'replicaAgent' || isNodeDisabled(node)) return;
     if(!opts.cascade){
@@ -24920,6 +25160,7 @@ async function runReplicaAgent(nodeId, opts={}){
         .map(s => s.prompt)
         .filter(Boolean);
     const ratioPayload = await replicaAgentRatioForRun(node, background);
+    if(!ownsCanvas(owner) || !nodes.includes(node)) return;
     console.info('[replica-agent] run', {
         nodeId: node.id,
         background: background.url,
@@ -24948,6 +25189,14 @@ async function runReplicaAgent(nodeId, opts={}){
         });
         if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Replica Agent failed to start' : '复刻 Agent 启动失败'));
         const data = await res.json();
+        if(!data.task_id) throw new Error(tr('canvas.rhNoTaskId'));
+        if(!ownsCanvas(owner) || !nodes.includes(node)){
+            registerCanvasTaskLedger(data.task_id, {
+                canvasId:owner.canvasId, hostNodeId:node.id, genNodeId:node.id, pendingId, run,
+                appendGenerated:Boolean(opts.cascade), startedAt:nowMs(), canvasTaskType:'replica-agent',
+            });
+            return;
+        }
         host = pushNodePending(node, [makePending(pendingId, run, {
             canvasTaskId:data.task_id,
             canvasTaskType:'replica-agent',
@@ -24957,9 +25206,12 @@ async function runReplicaAgent(nodeId, opts={}){
         refreshRunNodes(node, host);
         scheduleSave();
         await saveCanvas();
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         if(opts.cascade){
             if(data.task_id) opts.onSubmitted?.();
             const status = await pollReplicaAgentTask(data.task_id);
+            if(!ownsCanvas(owner) || !nodes.includes(node)) return;
+            if(status !== 'completed' && status !== 'failed') throw pendingCascadeTask();
             if(status !== 'completed') throw new Error(node.runError || (langIsEn() ? 'Replica Agent failed' : '复刻 Agent 失败'));
             node.runStatus = 'done';
             node.runError = '';
@@ -24968,6 +25220,8 @@ async function runReplicaAgent(nodeId, opts={}){
             void pollReplicaAgentTask(data.task_id);
         }
     } catch(err) {
+        if(err?.code === 'TASK_PENDING') throw err;
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         if(!opts.cascade){
             syncAgentRunStatusAfterTask(node, {failed:agentPendingCount(node.id) === 0, error:err.message || String(err)});
         } else {
@@ -24978,11 +25232,13 @@ async function runReplicaAgent(nodeId, opts={}){
         scheduleSave();
         if(opts.cascade) throw err;
     } finally {
-        if(opts.cascade){
-            node.running = false;
-            refreshRunNodes(node, host);
+        if(ownsCanvas(owner)){
+            if(opts.cascade){
+                node.running = false;
+                refreshRunNodes(node, host);
+            }
+            setStatus('Ready');
         }
-        setStatus('Ready');
     }
 }
 function runImageRepairAgentFromButton(nodeId, event){
@@ -24992,6 +25248,7 @@ function runImageRepairAgentFromButton(nodeId, event){
 }
 window.runImageRepairAgentFromButton = runImageRepairAgentFromButton;
 async function runImageRepairAgent(nodeId, opts={}){
+    const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node || node.type !== 'imageRepairAgent' || isNodeDisabled(node)) return;
     if(!opts.cascade){
@@ -25015,6 +25272,7 @@ async function runImageRepairAgent(nodeId, opts={}){
     refreshNodes([nodeId]);
     setStatus(langIsEn() ? `Starting repair Agent ×${count}…` : `正在启动修图 Agent ×${count}…`);
     const ratioPayload = await replicaAgentRatioForRun(node, source);
+    if(!ownsCanvas(owner) || !nodes.includes(node)) return;
     const refs = [{url:source.url, name:source.name || 'image'}];
     const run = runSnapshot(node, langIsEn() ? 'Repair Agent 4-stage pipeline' : '修图 Agent 四阶段修复', refs);
     const taskPayload = {
@@ -25026,30 +25284,54 @@ async function runImageRepairAgent(nodeId, opts={}){
         canvas_custom_ratio:ratioPayload.canvas_custom_ratio || '',
     };
     let host = null;
+    const polls = [];
     try {
-        await Promise.all(Array.from({length:count}, async () => {
+        const results = await Promise.allSettled(Array.from({length:count}, async (_, slotIndex) => {
+            const pendingId = uid('p');
             const res = await apiFetch('/api/canvas/image-repair-agent-run', {
                 method:'POST',
                 headers:{'Content-Type':'application/json'},
-                body:JSON.stringify(taskPayload)
+                body:JSON.stringify({...taskPayload, slotIndex, idempotencyKey:pendingId})
             });
             if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Repair Agent failed to start' : '修图 Agent 启动失败'));
             const data = await res.json();
-            const pendingId = uid('p');
+            if(!data.task_id) throw new Error(tr('canvas.rhNoTaskId'));
+            if(!ownsCanvas(owner) || !nodes.includes(node)){
+                registerCanvasTaskLedger(data.task_id, {
+                    canvasId:owner.canvasId, hostNodeId:node.id, genNodeId:node.id, pendingId, run,
+                    appendGenerated:true, startedAt:nowMs(), canvasTaskType:'image-repair-agent',
+                    slotIndex, idempotencyKey:pendingId,
+                });
+                return;
+            }
             host = pushNodePending(node, [makePending(pendingId, run, {
                 canvasTaskId:data.task_id,
-                canvasTaskType:'image-repair-agent',
+                canvasTaskType:'image-repair-agent', slotIndex, idempotencyKey:pendingId,
                 stageLabel:langIsEn() ? 'Reversing prompt…' : '正在反推生成逻辑…',
                 appendGenerated:true
             })]);
-            void pollImageRepairAgentTask(data.task_id);
+            scheduleSave();
+            polls.push(pollImageRepairAgentTask(data.task_id));
         }));
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
+        const failed = results.filter(entry => entry.status === 'rejected');
+        if(failed.length === results.length) throw failed[0].reason;
+        const queued = results.length - failed.length;
         refreshRunNodes(node, host);
         scheduleSave();
         await saveCanvas();
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         opts.onSubmitted?.();
-        setStatus(langIsEn() ? `Repair Agent queued ×${count}` : `已排队 ${count} 个修图任务`);
+        setStatus(langIsEn() ? `Repair Agent queued ${queued}/${count}` : `已排队 ${queued}/${count} 个修图任务`);
+        if(opts.cascade && !opts.agent){
+            const statuses = await Promise.all(polls);
+            if(!ownsCanvas(owner)) return;
+            if(statuses.some(status => status !== 'completed' && status !== 'failed')) throw pendingCascadeTask();
+            if(statuses.every(status => status === 'failed')) throw new Error(node.runError || tr('canvas.generationFailed'));
+        }
     } catch(err) {
+        if(err?.code === 'TASK_PENDING') throw err;
+        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         syncAgentRunStatusAfterTask(node, {failed:!opts.cascade, error: err.message || String(err)});
         refreshRunNodes(node, host);
         scheduleSave();
@@ -26059,8 +26341,9 @@ const upgradingVideos = new Set();
 async function watchVideoUpgrade(node, source, resolution, taskId){
     const key = source.artifactId + ':' + resolution;
     if(upgradingVideos.has(key)) return;
-    const owner = canvas?.id;
-    const active = () => owner === canvas?.id && nodes.includes(node);
+    const ownership = captureCanvasOwner();
+    const owner = ownership.canvasId;
+    const active = () => ownsCanvas(ownership) && nodes.includes(node);
     upgradingVideos.add(key);
     try {
         if(!taskId){
@@ -26069,11 +26352,10 @@ async function watchVideoUpgrade(node, source, resolution, taskId){
             });
             taskId = task.task_id;
         }
+        const deadline = Date.now() + 3600000;
         while(taskId && active()){
-            const res = await apiFetch('/api/canvas-video-tasks/' + encodeURIComponent(taskId));
-            if(!res.ok) throw new Error('无法查询升级进度，请稍后查看历史，勿重复提交');
-            const data = await res.json();
-            if(!active()) return;
+            const data = await readTaskProgress('/api/canvas-video-tasks/' + encodeURIComponent(taskId), deadline, ownership);
+            if(!data || !active()) return;
             if(data.status === 'failed') throw new Error(data.error || '正片升级失败');
             if(data.status === 'succeeded'){
                 if(data.error) softAlert(data.error);
@@ -29912,17 +30194,17 @@ async function composeMaskRepaintBinaryMaskPng(sourceUrl, drawCanvas, srcW = 0, 
 }
 async function pollNb3ToolTask(taskId, targetNode, source, pendingId, opts={}){
     if(!taskId) return;
-    const node = () => nodes.find(n => n.id === targetNode?.id);
+    const ownership = captureCanvasOwner();
+    const key = 'nb3:' + ownership.epoch + ':' + taskId;
+    if(activeCanvasTaskPolls.has(key)) return;
+    activeCanvasTaskPolls.add(key);
+    const deadline = Date.now() + 720000;
+    const node = () => ownsCanvas(ownership) && nodes.find(n => n.id === targetNode?.id);
     try {
-        for(let i = 0; i < 360; i++){
-            await sleep(2000);
-            const cur = node();
-            if(!cur) return;
-            const res = await apiFetch(`/api/runninghub/v2/nb3-tool/status?taskId=${encodeURIComponent(taskId)}`);
-            const data = await res.json().catch(() => ({}));
-            if(!res.ok || data.success === false){
-                throw new Error(data.error || tr('canvas.rhFailed'));
-            }
+        while(node() && Date.now() < deadline){
+            await sleep(Math.min(2000, deadline - Date.now()));
+            const data = await readTaskProgress(`/api/runninghub/v2/nb3-tool/status?taskId=${encodeURIComponent(taskId)}`, deadline, ownership);
+            if(!data || !node()) return;
             const status = String(data.status || '').toUpperCase();
             if(status === 'SUCCESS'){
                 const url = String(data.url || '').trim();
@@ -29946,6 +30228,7 @@ async function pollNb3ToolTask(taskId, targetNode, source, pendingId, opts={}){
                     runMs: Number(opts.startedAt ? (nowMs() - opts.startedAt) : 0),
                 });
                 refreshNodes([live.id, source?.id].filter(Boolean));
+                unregisterCanvasTaskLedger(taskId);
                 scheduleSaveNow();
                 setStatus(opts.doneStatus || (langIsEn() ? 'Completed' : '已完成'));
                 return;
@@ -29954,18 +30237,38 @@ async function pollNb3ToolTask(taskId, targetNode, source, pendingId, opts={}){
                 throw new Error(data.error || (langIsEn() ? 'Generation failed' : '生成失败'));
             }
         }
-        throw new Error(tr('canvas.rhTimeout'));
+        if(ownsCanvas(ownership)) setStatus('查询超时，任务已保留');
     } catch(err){
+        if(!ownsCanvas(ownership)) return;
+        unregisterCanvasTaskLedger(taskId);
         const cur = node();
         const msg = err instanceof Error ? err.message : String(err);
         if(cur) markExpandPendingFailed(cur, pendingId, msg);
         softAlert(msg);
         setStatus('');
         scheduleSaveNow();
+    } finally {
+        activeCanvasTaskPolls.delete(key);
     }
 }
+// 付费回执先按发单画布登记，只有仍在同一画布且目标未被删除时才修改节点、启动前台轮询。
+function attachImageToolTask(owner, target, pendingId, taskId, canvasTaskType, run, nb3Options){
+    if(!taskId) throw new Error(tr('canvas.rhNoTaskId'));
+    const pending = target._pending?.find(p => p.id === pendingId);
+    registerCanvasTaskLedger(taskId, {
+        canvasId:owner.canvasId, hostNodeId:target.id, genNodeId:nb3Options ? run.node.id : target.id,
+        pendingId, run, appendGenerated:false, startedAt:pending?.startedAt || nowMs(), canvasTaskType,
+        ...(nb3Options ? {nb3Options} : {}),
+    });
+    if(!ownsCanvas(owner) || !nodes.includes(target)) return false;
+    const task = {canvasTaskId:String(taskId), canvasTaskType, run};
+    if(pending) Object.assign(pending, task);
+    else target._pending = [...(target._pending || []), makePending(pendingId, run, task)];
+    return true;
+}
 async function runImageMaskRepaintNb3Job(job, targetNode, source, pendingId){
-    const node = () => nodes.find(n => n.id === targetNode?.id);
+    const owner = captureCanvasOwner();
+    const node = () => ownsCanvas(owner) && nodes.includes(targetNode) && targetNode;
     try {
         if(!node()) throw new Error(langIsEn() ? 'Repaint node missing' : '重绘节点已丢失');
         const res = await apiFetch('/api/runninghub/v2/nb3-tool/submit', {
@@ -29983,13 +30286,18 @@ async function runImageMaskRepaintNb3Job(job, targetNode, source, pendingId){
         if(!res.ok || data.success === false || !data.taskId){
             throw new Error(data.error || tr('canvas.rhFailed'));
         }
-        await pollNb3ToolTask(data.taskId, targetNode, source, pendingId, {
+        const nb3Options = {
             prompt: job.prompt,
             taskLabel: langIsEn() ? 'Mask repaint (NB3)' : '蒙版重绘 (NB3)',
             startedAt: nowMs(),
             doneStatus: langIsEn() ? 'Mask repaint done' : '蒙版重绘已完成',
-        });
+        };
+        const run = {node:{id:source.id}, prompt:nb3Options.prompt, taskLabel:nb3Options.taskLabel};
+        if(!attachImageToolTask(owner, targetNode, pendingId, data.taskId, 'nb3-tool', run, nb3Options)) return;
+        scheduleSaveNow();
+        await pollNb3ToolTask(data.taskId, targetNode, source, pendingId, nb3Options);
     } catch(err){
+        if(!ownsCanvas(owner)) return;
         const cur = node();
         const msg = err instanceof Error ? err.message : String(err);
         if(cur) markExpandPendingFailed(cur, pendingId, msg);
@@ -29999,6 +30307,7 @@ async function runImageMaskRepaintNb3Job(job, targetNode, source, pendingId){
     }
 }
 async function runImageMaskRepaintFromPanel(){
+    const owner = captureCanvasOwner();
     const st = imageMaskRepaintState;
     if(!st || st.running) return;
     const node = nodes.find(n => n.id === st.nodeId);
@@ -30038,11 +30347,13 @@ async function runImageMaskRepaintFromPanel(){
             if(!compositeUrl) throw new Error(langIsEn() ? 'Upload failed' : '上传失败');
         }
     } catch(err){
+        if(!ownsCanvas(owner)) return;
         st.running = false;
         softAlert(err?.message || (langIsEn() ? 'Mask prepare failed' : '蒙版准备失败'));
         setStatus('');
         return;
     }
+    if(!ownsCanvas(owner) || !nodes.includes(node)) return;
     const job = {
         url: st.url,
         name: st.name,
@@ -30083,7 +30394,8 @@ async function runImageMaskRepaintFromPanel(){
     }
 }
 async function runImageMaskRepaintJob(job, targetNode, source, pendingId){
-    const node = () => nodes.find(n => n.id === targetNode?.id);
+    const owner = captureCanvasOwner();
+    const node = () => ownsCanvas(owner) && nodes.includes(targetNode) && targetNode;
     const run = {
         node: { id: source.id },
         prompt: job.prompt,
@@ -30115,6 +30427,7 @@ async function runImageMaskRepaintJob(job, targetNode, source, pendingId){
                 fieldValue: String(Math.min(4096, Math.max(64, Math.round(longest)))),
             },
         ];
+        if(!node()) return;
         const submit = await fetch('/api/runninghub/v2/run-workflow', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -30142,34 +30455,12 @@ async function runImageMaskRepaintJob(job, targetNode, source, pendingId){
             useWallet: Boolean(keyFields.useWallet),
             version: '2',
         };
-        const cur = node();
-        if(!cur) throw new Error(langIsEn() ? 'Repaint node missing' : '重绘节点已丢失');
-        const pending = (cur._pending || []).find(p => p.id === pendingId);
-        if(pending){
-            pending.canvasTaskId = String(taskId);
-            pending.canvasTaskType = 'runninghub';
-            pending.run = run;
-            registerCanvasTaskLedger(taskId, {
-                canvasId: canvas?.id || '',
-                hostNodeId: targetNode.id || '',
-                genNodeId: targetNode.id || '',
-                pendingId,
-                run,
-                appendGenerated: false,
-                startedAt: Number(pending.startedAt || nowMs()),
-                canvasTaskType: 'runninghub',
-            });
-        } else {
-            pushExpandImagePending(cur, makePending(pendingId, run, {
-                canvasTaskId: taskId,
-                canvasTaskType: 'runninghub',
-                stageLabel: langIsEn() ? 'Repainting…' : '重绘中…',
-            }));
-        }
+        if(!attachImageToolTask(owner, targetNode, pendingId, taskId, 'runninghub', run)) return;
         refreshNodes([targetNode.id, source.id]);
         scheduleSaveNow();
         void pollRunningHubTask(taskId);
     } catch(err){
+        if(!ownsCanvas(owner)) return;
         console.warn('[runImageMaskRepaintJob]', err);
         const cur = node();
         if(cur) markExpandPendingFailed(cur, pendingId, err?.message);
@@ -30549,6 +30840,7 @@ async function exportBoxRepaintCropBlob(sourceUrl, box, maxEdge = BOX_REPAINT_UP
     return { blob, box: { x, y, w, h }, outW, outH };
 }
 async function runImageBoxRepaintFromPanel(){
+    const owner = captureCanvasOwner();
     const st = imageBoxRepaintState;
     if(!st || st.running) return;
     const node = nodes.find(n => n.id === st.nodeId);
@@ -30585,11 +30877,13 @@ async function runImageBoxRepaintFromPanel(){
         cropUrl = String(file?.url || '').trim();
         if(!cropUrl) throw new Error(langIsEn() ? 'Upload failed' : '上传失败');
     } catch(err){
+        if(!ownsCanvas(owner)) return;
         st.running = false;
         softAlert(err?.message || (langIsEn() ? 'Crop prepare failed' : '框选准备失败'));
         setStatus('');
         return;
     }
+    if(!ownsCanvas(owner) || !nodes.includes(node)) return;
     const job = {
         url: st.url,
         name: st.name,
@@ -30643,7 +30937,8 @@ function buildBoxRepaintPrompt(userText){
         : `${base} 用户要求：${extra}`;
 }
 async function runImageBoxRepaintJob(job, targetNode, source, pendingId){
-    const node = () => nodes.find(n => n.id === targetNode?.id);
+    const owner = captureCanvasOwner();
+    const node = () => ownsCanvas(owner) && nodes.includes(targetNode) && targetNode;
     const userPrompt = String(job.prompt || '').trim();
     const run = {
         node: { id: source.id },
@@ -30668,39 +30963,19 @@ async function runImageBoxRepaintJob(job, targetNode, source, pendingId){
             reference_images: [
                 { url: cropUrl, name: 'box-crop.png', role: 'source' },
             ],
-            canvas_id: canvas?.id || '',
+            canvas_id: owner.canvasId,
+            idempotencyKey: pendingId,
             node_id: targetNode.id || '',
             quality: 'medium',
         };
+        if(!node()) return;
         const task = await createCanvasImageTask(payload);
-        const cur = node();
-        if(!cur) throw new Error(langIsEn() ? 'Repaint node missing' : '重绘节点已丢失');
-        const pending = (cur._pending || []).find(p => p.id === pendingId);
-        if(pending){
-            pending.canvasTaskId = String(task.task_id || '');
-            pending.canvasTaskType = 'online-image';
-            pending.run = run;
-            registerCanvasTaskLedger(task.task_id, {
-                canvasId: canvas?.id || '',
-                hostNodeId: targetNode.id || '',
-                genNodeId: targetNode.id || '',
-                pendingId,
-                run,
-                appendGenerated: false,
-                startedAt: Number(pending.startedAt || nowMs()),
-                canvasTaskType: 'online-image',
-            });
-        } else {
-            pushExpandImagePending(cur, makePending(pendingId, run, {
-                canvasTaskId: task.task_id,
-                canvasTaskType: 'online-image',
-                stageLabel: langIsEn() ? 'Repainting…' : '重绘中…',
-            }));
-        }
+        if(!attachImageToolTask(owner, targetNode, pendingId, task.task_id, 'online-image', run)) return;
         refreshNodes([targetNode.id, source.id]);
         scheduleSaveNow();
         void pollCanvasImageTask(task.task_id);
     } catch(err){
+        if(!ownsCanvas(owner)) return;
         console.warn('[runImageBoxRepaintJob]', err);
         const cur = node();
         if(cur) markExpandPendingFailed(cur, pendingId, err?.message);
@@ -30710,6 +30985,7 @@ async function runImageBoxRepaintJob(job, targetNode, source, pendingId){
     }
 }
 async function finalizeBoxRepaintStitch(out, rawUrl, taskId, meta, images){
+    const owner = captureCanvasOwner();
     const sourceUrl = String(out?._editSourceUrl || '').trim();
     const box = out?._boxRepaintBounds;
     const blend = out?._boxRepaintBlend || DEFAULT_BOX_REPAINT_BLEND_CONFIG;
@@ -30747,6 +31023,7 @@ async function finalizeBoxRepaintStitch(out, rawUrl, taskId, meta, images){
         const url = String(data?.url || '').trim();
         const compareUrl = String(data?.compareUrl || '').trim();
         if(!url) throw new Error(langIsEn() ? 'Stitch upload failed' : '贴回结果上传失败');
+        if(!ownsCanvas(owner) || !nodes.includes(out)) return;
         out.url = url;
         // 对比底图与结果图同源解码；框外像素应完全一致
         if(compareUrl) out._editSourceUrl = compareUrl;
@@ -30755,6 +31032,7 @@ async function finalizeBoxRepaintStitch(out, rawUrl, taskId, meta, images){
             out.name = outputImageName(url) || String(out.name || 'box_repaint').replace(/_box_repaint$/, '') || 'box_repaint';
         }
     } catch(err){
+        if(!ownsCanvas(owner) || !nodes.includes(out)) return;
         console.warn('[finalizeBoxRepaintStitch]', err);
         out.url = rawUrl;
         softAlert(langIsEn()
@@ -30771,6 +31049,7 @@ async function finalizeBoxRepaintStitch(out, rawUrl, taskId, meta, images){
 
 /** 蒙版结果落地后：原图走 sharp 同管道 PNG，灯箱对比用它代替原 JPEG */
 async function ensureMaskRepaintCompareBaseline(out){
+    const owner = captureCanvasOwner();
     const sourceUrl = String(out?._editSourceUrl || '').trim();
     if(!out || !sourceUrl) return;
     try {
@@ -30784,7 +31063,7 @@ async function ensureMaskRepaintCompareBaseline(out){
             throw new Error(data?.detail || data?.error || 'compare baseline failed');
         }
         const compareUrl = String(data?.compareUrl || '').trim();
-        if(!compareUrl) return;
+        if(!compareUrl || !ownsCanvas(owner) || !nodes.includes(out) || out._editSourceUrl !== sourceUrl) return;
         out._editSourceUrl = compareUrl;
         bindImageEditCompareSource(out, out.url);
         scheduleSaveNow();
@@ -31159,6 +31438,7 @@ function mountImageCropBox(nodeEl, node, state){
     el.querySelectorAll('[data-dec-handle]').forEach(h => h.addEventListener('pointerdown', e => start(e, 'resize', h.getAttribute('data-dec-handle'))));
 }
 async function runCroppedDecompose(node, state){
+    const owner = captureCanvasOwner();
     const img = await new Promise((resolve, reject) => {
         const im = new Image();
         im.onload = () => resolve(im);
@@ -31178,7 +31458,9 @@ async function runCroppedDecompose(node, state){
     canvas.getContext('2d').drawImage(img, cx, cy, cw, ch, 0, 0, cw, ch);
     const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
     if(!blob) throw new Error(langIsEn() ? 'Crop failed' : '裁剪失败');
+    if(!ownsCanvas(owner) || !nodes.includes(node)) return null;
     const uploaded = await uploadFilesToCanvas([new File([blob], 'layer_crop.png', {type:'image/png'})]);
+    if(!ownsCanvas(owner) || !nodes.includes(node)) return null;
     const croppedUrl = uploaded?.[0]?.url;
     if(!croppedUrl) throw new Error(langIsEn() ? 'Crop upload failed' : '裁剪图上传失败');
     const submitted = await submitLayerDecompose(croppedUrl, {
@@ -31189,7 +31471,7 @@ async function runCroppedDecompose(node, state){
         preserveOriginalSize: true,
         thinkingLevel: state.thinkingLevel,
     });
-    const data = await waitForLayerDecompose(submitted.taskId, {});
+    const data = await waitForLayerDecompose(submitted.taskId, {isCancelled:() => !ownsCanvas(owner)});
     const tmp = {id:'tmp', type:LAYER_GROUP_TYPE, layers:[]};
     applyDecomposeResult(tmp, data, langIsEn());
     const fg = (tmp.layers || []).filter(layer => !layer.isBase).map((layer, index) => ({
@@ -31233,6 +31515,7 @@ function spawnCroppedLayerGroup(node, srcW, srcH, fg){
     return group;
 }
 async function confirmImageDecompose(node, state){
+    const owner = captureCanvasOwner();
     if(state.busy) return;
     if(state.mode === 'desc'){
         const desc = String(state.prompt || '').trim();
@@ -31250,7 +31533,9 @@ async function confirmImageDecompose(node, state){
     setStatus(langIsEn() ? 'Splitting layers…' : '正在拆分图层…');
     try {
         if(state.mode === 'box'){
-            const { srcW, srcH, fg } = await runCroppedDecompose(node, state);
+            const cropped = await runCroppedDecompose(node, state);
+            if(!cropped || !ownsCanvas(owner) || !nodes.includes(node)) return;
+            const {srcW, srcH, fg} = cropped;
             spawnCroppedLayerGroup(node, srcW, srcH, fg);
         } else {
             await runLayerDecompose(node, {
@@ -31263,9 +31548,11 @@ async function confirmImageDecompose(node, state){
                 ...(state.mode === 'desc' ? { prompt: String(state.prompt).trim() } : {}),
             });
         }
+        if(!ownsCanvas(owner)) return;
         closeImageDecompose();
         scheduleSave();
     } catch(err) {
+        if(!ownsCanvas(owner)) return;
         state.busy = false;
         refreshImageDecomposeBar();
         softAlert(`${langIsEn() ? 'Split failed: ' : '拆分失败：'}${String(err?.message || err).slice(0, 200)}`);
@@ -31347,27 +31634,33 @@ function spawnLayerMergedImageNode(sourceNode, url, name, width, height){
 
 /** 拆层调用上下文：画布状态读写全部经此回调交给引擎 */
 function layerGroupHost(){
+    const owner = captureCanvasOwner();
     return {
         en: langIsEn(),
         patch(nodeId, fields){
+            if(!ownsCanvas(owner)) return;
             patchLayerGroupNode(nodeId, fields);
         },
         rerender(nodeId){
+            if(!ownsCanvas(owner)) return;
             refreshNodes([nodeId]);
         },
         save(){
+            if(!ownsCanvas(owner)) return;
             scheduleSave();
         },
         icons(el){
             refreshIcons(el || canvasRoot);
         },
         alert(message){
+            if(!ownsCanvas(owner)) return;
             softAlert(message);
         },
         upload(blob, name){
             return uploadLayerMergeBlob(blob, name);
         },
         createMergedImage({nodeId, url, name, width, height}){
+            if(!ownsCanvas(owner)) return;
             const src = nodes.find(n => n.id === nodeId);
             if(!src) return;
             spawnLayerMergedImageNode(src, url, name, width, height);
@@ -31379,6 +31672,7 @@ function layerGroupHost(){
             });
         },
         status(value){
+            if(!ownsCanvas(owner)) return;
             setStatus(value);
         },
         retryDecompose(nodeId){
@@ -31407,9 +31701,11 @@ function layerGroupSourceName(node){
 
 /** 「原始像素」档位：异步量一次上游原图真实宽高并写入节点（缺省时才补） */
 function fillLayerGroupSourceSize(nodeId, url){
+    const owner = captureCanvasOwner();
     const raw = String(url || '').trim();
     if(!nodeId || !raw || raw.startsWith('blob:')) return;
     void getImageDimensions(raw).then(dims => {
+        if(!ownsCanvas(owner)) return;
         const live = nodes.find(n => n.id === nodeId);
         if(!live || !dims?.width || !dims?.height) return;
         if(Number(live.sourceWidth) === dims.width && Number(live.sourceHeight) === dims.height) return;
@@ -31574,6 +31870,7 @@ const layerDecomposeJobs = new Set();
 
 /** 提交拆层任务：后端立即返回 taskId，前端每 2.5s 轮询真实上游状态 */
 async function runLayerDecompose(sourceNode, options, existingNode = null){
+    const owner = captureCanvasOwner();
     if(!sourceNode?.url){
         softAlert(langIsEn() ? 'This image has no URL to split' : '该图片没有可拆分的地址');
         return;
@@ -31582,17 +31879,17 @@ async function runLayerDecompose(sourceNode, options, existingNode = null){
         softAlert(langIsEn() ? 'Wait for the upload to finish' : '图片还在上传，请稍后再拆分');
         return;
     }
-    if(existingNode && layerDecomposeJobs.has(existingNode.id)){
+    if(existingNode && layerDecomposeJobs.has(existingNode)){
         softAlert(langIsEn() ? 'Already splitting…' : '正在拆分中，请稍候…');
         return;
     }
     const loading = existingNode || spawnLayerGroupNode(sourceNode, options);
     if(!loading) return;
-    if(layerDecomposeJobs.has(loading.id)){
+    if(layerDecomposeJobs.has(loading)){
         softAlert(langIsEn() ? 'Already splitting…' : '正在拆分中，请稍候…');
         return;
     }
-    layerDecomposeJobs.add(loading.id);
+    layerDecomposeJobs.add(loading);
     if(existingNode){
         Object.assign(existingNode, {
             runStatus: 'queued',
@@ -31603,7 +31900,7 @@ async function runLayerDecompose(sourceNode, options, existingNode = null){
         scheduleSave();
     }
     const targetId = loading.id;
-    const liveNode = () => nodes.find(n => n.id === targetId) || null;
+    const liveNode = () => ownsCanvas(owner) && nodes.includes(loading) ? loading : null;
     const syncRunStatus = (status) => {
         const live = liveNode();
         if(!live) return;
@@ -31646,7 +31943,7 @@ async function runLayerDecompose(sourceNode, options, existingNode = null){
         scheduleSave();
         softAlert(`${langIsEn() ? 'Layer decomposition failed: ' : '图层拆分失败：'}${message}`);
     } finally {
-        layerDecomposeJobs.delete(targetId);
+        layerDecomposeJobs.delete(loading);
     }
 }
 
@@ -32571,10 +32868,11 @@ function pushExpandImagePending(node, pending){
     return node;
 }
 async function runImageExpandJob(st, targetNode, source, pendingId){
+    const owner = captureCanvasOwner();
     if(!IMAGE_EXPAND_ENABLED){
         throw new Error(langIsEn() ? 'Expand is temporarily disabled.' : '扩图功能暂时关闭');
     }
-    const node = () => nodes.find(n => n.id === targetNode?.id);
+    const node = () => ownsCanvas(owner) && nodes.includes(targetNode) && targetNode;
     const promptText = expandPromptText(st.prompt);
     const run = { node: { id: source.id }, prompt: promptText, taskLabel: langIsEn() ? 'Expand' : '扩图' };
     try {
@@ -32595,39 +32893,19 @@ async function runImageExpandJob(st, targetNode, source, pendingId){
             reference_images: [
                 { url: st.confirmedCompositeUrl, name: 'expand-source.png', role: 'source' },
             ],
-            canvas_id: canvas?.id || '',
+            canvas_id: owner.canvasId,
+            idempotencyKey: pendingId,
             node_id: targetNode.id || '',
             quality: normalizedImageQuality(st.quality) || 'medium',
         };
+        if(!node()) return;
         const task = await createCanvasImageTask(payload);
-        const cur = node();
-        if(!cur) throw new Error(langIsEn() ? 'Expand node missing' : '扩图节点已丢失');
-        const pending = (cur._pending || []).find(p => p.id === pendingId);
-        if(pending){
-            pending.canvasTaskId = String(task.task_id || '');
-            pending.canvasTaskType = 'online-image';
-            pending.run = run;
-            registerCanvasTaskLedger(task.task_id, {
-                canvasId: canvas?.id || '',
-                hostNodeId: targetNode.id || '',
-                genNodeId: targetNode.id || '',
-                pendingId,
-                run,
-                appendGenerated: false,
-                startedAt: Number(pending.startedAt || nowMs()),
-                canvasTaskType: 'online-image',
-            });
-        } else {
-            pushExpandImagePending(cur, makePending(pendingId, run, {
-                canvasTaskId: task.task_id,
-                canvasTaskType: 'online-image',
-                stageLabel: langIsEn() ? 'Expanding…' : '扩图中…',
-            }));
-        }
+        if(!attachImageToolTask(owner, targetNode, pendingId, task.task_id, 'online-image', run)) return;
         refreshNodes([targetNode.id, source.id]);
         scheduleSaveNow();
         void pollCanvasImageTask(task.task_id);
     } catch(err){
+        if(!ownsCanvas(owner)) return;
         console.warn('[runImageExpandJob]', err);
         const cur = node();
         if(cur){
@@ -32639,6 +32917,7 @@ async function runImageExpandJob(st, targetNode, source, pendingId){
     }
 }
 async function runImageExpand(){
+    const owner = captureCanvasOwner();
     const st = imageExpandState;
     if(!st || st.running) return;
     const source = nodes.find(n => n.id === st.nodeId);
@@ -32652,7 +32931,9 @@ async function runImageExpand(){
         setStatus(langIsEn() ? 'Compositing expand input…' : '正在合成扩图输入…');
         try {
             await composeExpandInput(st);
+            if(!ownsCanvas(owner) || !nodes.includes(source)) return;
         } catch(err){
+            if(!ownsCanvas(owner)) return;
             softAlert(err?.message || (langIsEn() ? 'Could not prepare expand input' : '无法准备扩图输入'));
             setStatus('');
             return;
@@ -32928,7 +33209,8 @@ function runImageCutoutFromPanel(){
     }
 }
 async function runImageCutoutNb3Job(job, targetNode, source, pendingId){
-    const node = () => nodes.find(n => n.id === targetNode?.id);
+    const owner = captureCanvasOwner();
+    const node = () => ownsCanvas(owner) && nodes.includes(targetNode) && targetNode;
     try {
         if(!node()) throw new Error(langIsEn() ? 'Cutout node missing' : '抠图节点已丢失');
         const res = await apiFetch('/api/runninghub/v2/nb3-tool/submit', {
@@ -32945,14 +33227,19 @@ async function runImageCutoutNb3Job(job, targetNode, source, pendingId){
         if(!res.ok || data.success === false || !data.taskId){
             throw new Error(data.error || tr('canvas.rhFailed'));
         }
-        await pollNb3ToolTask(data.taskId, targetNode, source, pendingId, {
+        const nb3Options = {
             transparentBg: true,
             prompt: job.text || (langIsEn() ? 'Cut out subject' : '智能抠图'),
             taskLabel: langIsEn() ? 'Cutout (NB3)' : '抠图 (NB3)',
             startedAt: nowMs(),
             doneStatus: langIsEn() ? 'Cutout done' : '抠图已完成',
-        });
+        };
+        const run = {node:{id:source.id}, prompt:nb3Options.prompt, taskLabel:nb3Options.taskLabel};
+        if(!attachImageToolTask(owner, targetNode, pendingId, data.taskId, 'nb3-tool', run, nb3Options)) return;
+        scheduleSaveNow();
+        await pollNb3ToolTask(data.taskId, targetNode, source, pendingId, nb3Options);
     } catch(err){
+        if(!ownsCanvas(owner)) return;
         const cur = node();
         const msg = err instanceof Error ? err.message : String(err);
         if(cur) markExpandPendingFailed(cur, pendingId, msg);
@@ -32962,7 +33249,8 @@ async function runImageCutoutNb3Job(job, targetNode, source, pendingId){
     }
 }
 async function runImageCutoutJob(job, targetNode, source, pendingId){
-    const node = () => nodes.find(n => n.id === targetNode?.id);
+    const owner = captureCanvasOwner();
+    const node = () => ownsCanvas(owner) && nodes.includes(targetNode) && targetNode;
     const run = {
         node: { id: source.id },
         prompt: langIsEn() ? 'Cut out subject' : '抠图',
@@ -32978,6 +33266,7 @@ async function runImageCutoutJob(job, targetNode, source, pendingId){
             { nodeId: RUNNINGHUB_CUTOUT_IMAGE_FIELD.nodeId, fieldName: RUNNINGHUB_CUTOUT_IMAGE_FIELD.fieldName, fieldValue: fileName },
             { nodeId: RUNNINGHUB_CUTOUT_TEXT_FIELD.nodeId, fieldName: RUNNINGHUB_CUTOUT_TEXT_FIELD.fieldName, fieldValue: job.text || RUNNINGHUB_CUTOUT_TEXT_FIELD.fieldValue },
         ];
+        if(!node()) return;
         const submit = await fetch('/api/runninghub/submit', {
             method:'POST',
             headers:{'Content-Type':'application/json'},
@@ -32997,34 +33286,12 @@ async function runImageCutoutJob(job, targetNode, source, pendingId){
             apiKeyId: keyFields.apiKeyId || '',
             useWallet: Boolean(keyFields.useWallet),
         };
-        const cur = node();
-        if(!cur) throw new Error(langIsEn() ? 'Cutout node missing' : '抠图节点已丢失');
-        const pending = (cur._pending || []).find(p => p.id === pendingId);
-        if(pending){
-            pending.canvasTaskId = String(taskId);
-            pending.canvasTaskType = 'runninghub';
-            pending.run = run;
-            registerCanvasTaskLedger(taskId, {
-                canvasId: canvas?.id || '',
-                hostNodeId: targetNode.id || '',
-                genNodeId: targetNode.id || '',
-                pendingId,
-                run,
-                appendGenerated: false,
-                startedAt: Number(pending.startedAt || nowMs()),
-                canvasTaskType: 'runninghub',
-            });
-        } else {
-            pushExpandImagePending(cur, makePending(pendingId, run, {
-                canvasTaskId: taskId,
-                canvasTaskType: 'runninghub',
-                stageLabel: langIsEn() ? 'Cutting out…' : '抠图中…',
-            }));
-        }
+        if(!attachImageToolTask(owner, targetNode, pendingId, taskId, 'runninghub', run)) return;
         refreshNodes([targetNode.id, source.id]);
         scheduleSaveNow();
         void pollRunningHubTask(taskId);
     } catch(err){
+        if(!ownsCanvas(owner)) return;
         console.warn('[runImageCutoutJob]', err);
         const cur = node();
         if(cur){
@@ -33377,7 +33644,8 @@ function runImageUpscaleFromPanel(){
     }
 }
 async function runImageUpscaleNb3Job(job, targetNode, source, pendingId){
-    const node = () => nodes.find(n => n.id === targetNode?.id);
+    const owner = captureCanvasOwner();
+    const node = () => ownsCanvas(owner) && nodes.includes(targetNode) && targetNode;
     try {
         if(!node()) throw new Error(langIsEn() ? 'Upscale node missing' : '高清放大节点已丢失');
         const res = await apiFetch('/api/runninghub/v2/nb3-tool/submit', {
@@ -33393,13 +33661,18 @@ async function runImageUpscaleNb3Job(job, targetNode, source, pendingId){
         if(!res.ok || data.success === false || !data.taskId){
             throw new Error(data.error || tr('canvas.rhFailed'));
         }
-        await pollNb3ToolTask(data.taskId, targetNode, source, pendingId, {
+        const nb3Options = {
             prompt: `NB3 Upscale (${job.nb3Resolution || '2K'})`,
             taskLabel: langIsEn() ? 'Upscale (NB3)' : '高清放大 (NB3)',
             startedAt: nowMs(),
             doneStatus: langIsEn() ? 'Upscale done' : '高清放大已完成',
-        });
+        };
+        const run = {node:{id:source.id}, prompt:nb3Options.prompt, taskLabel:nb3Options.taskLabel};
+        if(!attachImageToolTask(owner, targetNode, pendingId, data.taskId, 'nb3-tool', run, nb3Options)) return;
+        scheduleSaveNow();
+        await pollNb3ToolTask(data.taskId, targetNode, source, pendingId, nb3Options);
     } catch(err){
+        if(!ownsCanvas(owner)) return;
         const cur = node();
         const msg = err instanceof Error ? err.message : String(err);
         if(cur) markExpandPendingFailed(cur, pendingId, msg);
@@ -33409,7 +33682,8 @@ async function runImageUpscaleNb3Job(job, targetNode, source, pendingId){
     }
 }
 async function runImageUpscaleJob(job, targetNode, source, pendingId){
-    const node = () => nodes.find(n => n.id === targetNode?.id);
+    const owner = captureCanvasOwner();
+    const node = () => ownsCanvas(owner) && nodes.includes(targetNode) && targetNode;
     const run = {
         node: { id: source.id },
         prompt: langIsEn() ? 'HD upscale' : '高清放大',
@@ -33424,6 +33698,7 @@ async function runImageUpscaleJob(job, targetNode, source, pendingId){
         const scale = parseInt(String(job.scale || '2x')) || 2;
         const outputWidth = Math.max(1, Math.min(32000, Math.round((job.srcW || 0) * scale)));
         const outputHeight = Math.max(1, Math.min(32000, Math.round((job.srcH || 0) * scale)));
+        if(!node()) return;
         const submit = await fetch('/api/runninghub/v2/run-topaz-upscale', {
             method:'POST',
             headers:{'Content-Type':'application/json'},
@@ -33459,34 +33734,12 @@ async function runImageUpscaleJob(job, targetNode, source, pendingId){
             useWallet: Boolean(keyFields.useWallet),
             version: '2',
         };
-        const cur = node();
-        if(!cur) throw new Error(langIsEn() ? 'Upscale node missing' : '高清放大节点已丢失');
-        const pending = (cur._pending || []).find(p => p.id === pendingId);
-        if(pending){
-            pending.canvasTaskId = String(taskId);
-            pending.canvasTaskType = 'runninghub';
-            pending.run = run;
-            registerCanvasTaskLedger(taskId, {
-                canvasId: canvas?.id || '',
-                hostNodeId: targetNode.id || '',
-                genNodeId: targetNode.id || '',
-                pendingId,
-                run,
-                appendGenerated: false,
-                startedAt: Number(pending.startedAt || nowMs()),
-                canvasTaskType: 'runninghub',
-            });
-        } else {
-            pushExpandImagePending(cur, makePending(pendingId, run, {
-                canvasTaskId: taskId,
-                canvasTaskType: 'runninghub',
-                stageLabel: langIsEn() ? 'Upscaling…' : '高清放大中…',
-            }));
-        }
+        if(!attachImageToolTask(owner, targetNode, pendingId, taskId, 'runninghub', run)) return;
         refreshNodes([targetNode.id, source.id]);
         scheduleSaveNow();
         void pollRunningHubTask(taskId);
     } catch(err){
+        if(!ownsCanvas(owner)) return;
         console.warn('[runImageUpscaleJob]', err);
         const cur = node();
         if(cur){
@@ -34000,6 +34253,7 @@ function runImageNovelViewFromPanel(){
     void runImageNovelViewJob(job, list, node);
 }
 async function runImageNovelViewJob(job, list, source){
+    const owner = captureCanvasOwner();
     const targets = Array.isArray(list) ? list : [];
     const run = {
         node: { id: source.id },
@@ -34023,8 +34277,10 @@ async function runImageNovelViewJob(job, list, source){
     try {
         if(!targets.length) throw new Error(langIsEn() ? 'New-view node missing' : '新视角节点已丢失');
         const composed = await composeNovelViewInput(job);
+        if(!ownsCanvas(owner)) return;
         const previousUrl = job.url;
         job.url = await ensureDurableCanvasImageUrl(job.url, source?.id);
+        if(!ownsCanvas(owner) || !targets.some(item => nodes.includes(item.node))) return;
         retargetViewpointSourceUrl(job, previousUrl, targets);
         const res = await apiFetch('/api/canvas/viewpoint-agent', {
             method: 'POST',
@@ -34033,6 +34289,7 @@ async function runImageNovelViewJob(job, list, source){
         });
         if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Viewpoint prompt failed' : '视角提示词生成失败'));
         const data = await res.json();
+        if(!ownsCanvas(owner)) return;
         const english = String(data.english_prompt || '').trim();
         if(!english) throw new Error(langIsEn() ? 'Empty viewpoint prompt' : '视角提示词为空');
         run.prompt = english;
@@ -34060,7 +34317,9 @@ async function runImageNovelViewJob(job, list, source){
         const prompt = buildArrowEditPrompt(english, hasMassing, job.cameraDepth);
         run.prompt = prompt;
         const ratio = nearestAspectRatio(w, h, novelViewRatioKeys(model));
-        const results = await Promise.all(list.map(async item => {
+        if(!ownsCanvas(owner)) return;
+        const results = await Promise.allSettled(list.map(async (item, slotIndex) => {
+            if(!nodes.includes(item.node)) return false;
             try {
                 const task = await createCanvasImageTask({
                     prompt,
@@ -34070,44 +34329,30 @@ async function runImageNovelViewJob(job, list, source){
                     canvas_resolution: job.size || '1k',
                     canvas_ratio: ratio,
                     reference_images: refs,
-                    canvas_id: canvas?.id || '',
+                    canvas_id: owner.canvasId,
+                    idempotencyKey:item.pendingId, slotIndex,
                     node_id: item.node?.id || '',
                 });
-                const cur = nodes.find(n => n.id === item.node?.id);
-                if(!cur) throw new Error(langIsEn() ? 'New-view node missing' : '新视角节点已丢失');
-                const pending = (cur._pending || []).find(p => p.id === item.pendingId);
-                if(pending){
-                    pending.canvasTaskId = String(task.task_id || '');
-                    pending.canvasTaskType = 'online-image';
-                    pending.run = run;
-                }
-                registerCanvasTaskLedger(task.task_id, {
-                    canvasId: canvas?.id || '',
-                    hostNodeId: item.node?.id || '',
-                    genNodeId: item.node?.id || '',
-                    pendingId: item.pendingId,
-                    run,
-                    appendGenerated: false,
-                    startedAt: Number(pending?.startedAt || nowMs()),
-                    canvasTaskType: 'online-image',
-                });
+                if(!attachImageToolTask(owner, item.node, item.pendingId, task.task_id, 'online-image', run)) return true;
+                scheduleSaveNow();
                 void pollCanvasImageTask(task.task_id);
                 return true;
             } catch(err){
-                const cur = nodes.find(n => n.id === item.node?.id);
-                if(cur) markExpandPendingFailed(cur, item.pendingId, err?.message);
+                if(ownsCanvas(owner) && nodes.includes(item.node)) markExpandPendingFailed(item.node, item.pendingId, err?.message);
                 return false;
             }
         }));
+        if(!ownsCanvas(owner)) return;
         refreshNodes([source.id, ...targets.map(item => item.node?.id).filter(Boolean)]);
         scheduleSaveNow();
-        const failed = results.filter(ok => !ok).length;
+        const failed = results.filter(item => item.status === 'rejected' || !item.value).length;
         if(failed && failed < results.length) softAlert(langIsEn() ? `${failed} of ${results.length} new views failed` : `${results.length} 张里有 ${failed} 张失败`);
         else if(failed){
             softAlert(langIsEn() ? 'New view failed' : '新视角失败');
             setStatus('');
         }
     } catch(err){
+        if(!ownsCanvas(owner)) return;
         console.warn('[runImageNovelViewJob]', err);
         failAll(err?.message);
         softAlert(err?.message || (langIsEn() ? 'New view failed' : '新视角失败'));
@@ -34508,6 +34753,7 @@ async function captureNovelOrbitPreview(st){
     return String(uploaded?.url || '').trim();
 }
 async function runImageNovelOrbitFromPanel(){
+    const owner = captureCanvasOwner();
     const st = imageNovelOrbitState;
     if(!st || st.running) return;
     const node = nodes.find(n => n.id === st.nodeId);
@@ -34519,9 +34765,11 @@ async function runImageNovelOrbitFromPanel(){
     try {
         previewUrl = await captureNovelOrbitPreview(st);
     } catch(err){
+        if(!ownsCanvas(owner)) return;
         console.warn('[captureNovelOrbitPreview]', err);
     }
     if(imageNovelOrbitState !== st) return;
+    if(!ownsCanvas(owner) || !nodes.includes(node)) return;
     const job = {
         url: st.url,
         name: st.name,
@@ -34560,7 +34808,8 @@ async function runImageNovelOrbitFromPanel(){
     void runImageNovelOrbitJob(job, spawned, node, pendingId);
 }
 async function runImageNovelOrbitJob(job, targetNode, source, pendingId){
-    const node = () => nodes.find(n => n.id === targetNode?.id);
+    const owner = captureCanvasOwner();
+    const node = () => ownsCanvas(owner) && nodes.includes(targetNode) && targetNode;
     const run = {
         node: { id: source.id },
         prompt: job.prompt,
@@ -34583,41 +34832,21 @@ async function runImageNovelOrbitJob(job, targetNode, source, pendingId){
                 { url: job.url, name: outputImageName(job.url) || 'source.png', role: 'source' },
                 ...(job.previewUrl ? [{ url: job.previewUrl, name: 'orbit-preview.jpg', role: 'pose' }] : []),
             ],
-            canvas_id: canvas?.id || '',
+            canvas_id: owner.canvasId,
+            idempotencyKey: pendingId,
             node_id: targetNode.id || '',
         };
         if(isGptImage2Model(model)){
             payload.quality = normalizedImageQuality(job.quality) || 'medium';
         }
+        if(!node()) return;
         const task = await createCanvasImageTask(payload);
-        const cur = node();
-        if(!cur) throw new Error(langIsEn() ? 'New-view node missing' : '新视角节点已丢失');
-        const pending = (cur._pending || []).find(p => p.id === pendingId);
-        if(pending){
-            pending.canvasTaskId = String(task.task_id || '');
-            pending.canvasTaskType = 'online-image';
-            pending.run = run;
-            registerCanvasTaskLedger(task.task_id, {
-                canvasId: canvas?.id || '',
-                hostNodeId: targetNode.id || '',
-                genNodeId: targetNode.id || '',
-                pendingId,
-                run,
-                appendGenerated: false,
-                startedAt: Number(pending.startedAt || nowMs()),
-                canvasTaskType: 'online-image',
-            });
-        } else {
-            pushExpandImagePending(cur, makePending(pendingId, run, {
-                canvasTaskId: task.task_id,
-                canvasTaskType: 'online-image',
-                stageLabel: langIsEn() ? 'Generating new view…' : '新视角生成中…',
-            }));
-        }
+        if(!attachImageToolTask(owner, targetNode, pendingId, task.task_id, 'online-image', run)) return;
         refreshNodes([targetNode.id, source.id]);
         scheduleSaveNow();
         void pollCanvasImageTask(task.task_id);
     } catch(err){
+        if(!ownsCanvas(owner)) return;
         console.warn('[runImageNovelOrbitJob]', err);
         const cur = node();
         if(cur) markExpandPendingFailed(cur, pendingId, err?.message);
@@ -34941,6 +35170,7 @@ function runImageCustomViewpointFromPanel(){
     void runImageCustomViewpointJob(job, list, node);
 }
 async function runImageCustomViewpointJob(job, list, source){
+    const owner = captureCanvasOwner();
     const targets = Array.isArray(list) ? list : [];
     const run = {
         node: { id: source.id },
@@ -34965,6 +35195,7 @@ async function runImageCustomViewpointJob(job, list, source){
         if(!targets.length) throw new Error(langIsEn() ? 'Viewpoint node missing' : '视角节点已丢失');
         const previousUrl = job.url;
         job.url = await ensureDurableCanvasImageUrl(job.url, source?.id);
+        if(!ownsCanvas(owner) || !targets.some(item => nodes.includes(item.node))) return;
         retargetViewpointSourceUrl(job, previousUrl, targets);
         const res = await apiFetch('/api/canvas/viewpoint-agent', {
             method: 'POST',
@@ -34973,6 +35204,7 @@ async function runImageCustomViewpointJob(job, list, source){
         });
         if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Viewpoint prompt failed' : '视角提示词生成失败'));
         const data = await res.json();
+        if(!ownsCanvas(owner)) return;
         const english = String(data.english_prompt || '').trim();
         if(!english) throw new Error(langIsEn() ? 'Empty viewpoint prompt' : '视角提示词为空');
         run.prompt = english;
@@ -34983,7 +35215,9 @@ async function runImageCustomViewpointJob(job, list, source){
         const w = bitmap.naturalWidth || bitmap.width || job.srcW || 1;
         const h = bitmap.naturalHeight || bitmap.height || job.srcH || 1;
         const ratio = nearestAspectRatio(w, h, novelViewRatioKeys(model));
-        const results = await Promise.all(targets.map(async item => {
+        if(!ownsCanvas(owner)) return;
+        const results = await Promise.allSettled(targets.map(async (item, slotIndex) => {
+            if(!nodes.includes(item.node)) return false;
             try {
                 const task = await createCanvasImageTask({
                     prompt: english,
@@ -34993,44 +35227,30 @@ async function runImageCustomViewpointJob(job, list, source){
                     canvas_resolution: resolution,
                     canvas_ratio: ratio,
                     reference_images: [{ url: job.url, name: outputImageName(job.url) || 'source.png', role: 'source' }],
-                    canvas_id: canvas?.id || '',
+                    canvas_id: owner.canvasId,
+                    idempotencyKey:item.pendingId, slotIndex,
                     node_id: item.node?.id || '',
                 });
-                const cur = nodes.find(n => n.id === item.node?.id);
-                if(!cur) throw new Error(langIsEn() ? 'Viewpoint node missing' : '视角节点已丢失');
-                const pending = (cur._pending || []).find(p => p.id === item.pendingId);
-                if(pending){
-                    pending.canvasTaskId = String(task.task_id || '');
-                    pending.canvasTaskType = 'online-image';
-                    pending.run = run;
-                }
-                registerCanvasTaskLedger(task.task_id, {
-                    canvasId: canvas?.id || '',
-                    hostNodeId: item.node?.id || '',
-                    genNodeId: item.node?.id || '',
-                    pendingId: item.pendingId,
-                    run,
-                    appendGenerated: false,
-                    startedAt: Number(pending?.startedAt || nowMs()),
-                    canvasTaskType: 'online-image',
-                });
+                if(!attachImageToolTask(owner, item.node, item.pendingId, task.task_id, 'online-image', run)) return true;
+                scheduleSaveNow();
                 void pollCanvasImageTask(task.task_id);
                 return true;
             } catch(err){
-                const cur = nodes.find(n => n.id === item.node?.id);
-                if(cur) markExpandPendingFailed(cur, item.pendingId, err?.message);
+                if(ownsCanvas(owner) && nodes.includes(item.node)) markExpandPendingFailed(item.node, item.pendingId, err?.message);
                 return false;
             }
         }));
+        if(!ownsCanvas(owner)) return;
         refreshNodes([source.id, ...targets.map(item => item.node?.id).filter(Boolean)]);
         scheduleSaveNow();
-        const failed = results.filter(ok => !ok).length;
+        const failed = results.filter(item => item.status === 'rejected' || !item.value).length;
         if(failed && failed < results.length) softAlert(langIsEn() ? `${failed} of ${results.length} viewpoints failed` : `${results.length} 张里有 ${failed} 张失败`);
         else if(failed){
             softAlert(langIsEn() ? 'Custom viewpoint failed' : '自定义视角失败');
             setStatus('');
         }
     } catch(err){
+        if(!ownsCanvas(owner)) return;
         console.warn('[runImageCustomViewpointJob]', err);
         failAll(err?.message);
         softAlert(err?.message || (langIsEn() ? 'Custom viewpoint failed' : '自定义视角失败'));
@@ -37252,9 +37472,9 @@ function rhSetSlotMediaUrl(node, fieldKey, url){
     }
     node.rhParams[fieldKey] = { value: clean, sourceFromUpstream: false };
 }
-async function rhUploadLocalFileToSlot(nodeId, fieldKey, file){
-    const node = nodes.find(n => n.id === nodeId);
-    if(!node || !file) return;
+async function rhUploadLocalFileToSlot(node, fieldKey, file){
+    const owner = captureCanvasOwner();
+    if(!ownsCanvas(owner) || !nodes.includes(node) || !file) return;
     const form = new FormData();
     form.append('files', file);
     setStatus(langIsEn() ? 'Uploading…' : '上传中...');
@@ -37262,11 +37482,12 @@ async function rhUploadLocalFileToSlot(nodeId, fieldKey, file){
         if(!r.ok) throw new Error(await responseErrorMessage(r, langIsEn() ? 'Upload failed' : '上传失败'));
         return r.json();
     });
+    if(!ownsCanvas(owner) || !nodes.includes(node)) return;
     const uploaded = data.files?.[0];
     if(!uploaded?.url) throw new Error(langIsEn() ? 'Upload failed' : '上传失败');
     pushUndo();
     rhSetSlotMediaUrl(node, fieldKey, uploaded.url);
-    refreshNodes([nodeId]);
+    refreshNodes([node.id]);
     scheduleSave();
 }
 function rhAcceptForKind(kind){
@@ -37734,6 +37955,8 @@ function renderRhMediaFields(list, node, fields, media){
     refreshIcons();
 }
 function bindRhMediaTiles(list, node){
+    const owner = captureCanvasOwner();
+    const active = () => ownsCanvas(owner) && nodes.includes(node);
     if(!list || !node) return;
     list.querySelectorAll('.rh-media-tile').forEach(tile => {
         const key = tile.dataset.rhSlotKey;
@@ -37756,6 +37979,7 @@ function bindRhMediaTiles(list, node){
             if(!tile.contains(e.relatedTarget)) tile.classList.remove('drag-over');
         };
         tile.ondrop = async e => {
+            if(!active()) return;
             e.preventDefault();
             e.stopPropagation();
             tile.classList.remove('drag-over');
@@ -37775,13 +37999,14 @@ function bindRhMediaTiles(list, node){
                     return;
                 }
                 const payload = await resolveImageDropPayload(e.dataTransfer);
+                if(!active()) return;
                 if(payload.type === 'files' && payload.files?.length){
                     const file = payload.files.find(f => rhFileMatchesKind(f, kind)) || payload.files[0];
                     if(!rhFileMatchesKind(file, kind)){
                         softAlert(langIsEn() ? 'Unsupported file for this slot' : '文件类型与槽位不匹配');
                         return;
                     }
-                    await rhUploadLocalFileToSlot(node.id, key, file);
+                    await trackCanvasUpload(owner, rhUploadLocalFileToSlot(node, key, file));
                     return;
                 }
                 if(payload.type === 'url' && payload.url){
@@ -37791,6 +38016,7 @@ function bindRhMediaTiles(list, node){
                     scheduleSave();
                 }
             } catch(err) {
+                if(!active()) return;
                 setStatus('Ready');
                 softAlert(err?.message || (langIsEn() ? 'Import failed' : '导入失败'));
             }
@@ -37804,14 +38030,15 @@ function bindRhMediaTiles(list, node){
             fileInput.onchange = async () => {
                 const file = fileInput.files?.[0];
                 fileInput.value = '';
-                if(!file) return;
+                if(!active() || !file) return;
                 if(!rhFileMatchesKind(file, kind)){
                     softAlert(langIsEn() ? 'Unsupported file for this slot' : '文件类型与槽位不匹配');
                     return;
                 }
                 try {
-                    await rhUploadLocalFileToSlot(node.id, key, file);
+                    await trackCanvasUpload(owner, rhUploadLocalFileToSlot(node, key, file));
                 } catch(err) {
+                    if(!active()) return;
                     setStatus('Ready');
                     softAlert(err?.message || (langIsEn() ? 'Upload failed' : '上传失败'));
                 }
@@ -38190,6 +38417,7 @@ async function rhBuildNodeInfoList(node, media){
     return result;
 }
 async function runRhNode(nodeId, opts={}){
+    const ownership = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node || isNodeDisabled(node)) return;
     ensureRhNodeSelection(node);
@@ -38203,6 +38431,7 @@ async function runRhNode(nodeId, opts={}){
         return;
     }
     if(mode === 'workflow') await ensureRunningHubWorkflowConfigForNode(node);
+    if(!ownsCanvas(ownership) || !nodes.includes(node)) return;
     if(!rhActiveFields(node).length){
         rejectCanvasAgentPrecondition(node, mode === 'workflow' ? '请先在 API 设置里编辑并保存这个 RH 工作流参数' : '请先在 API 设置里编辑并保存这个 RH 应用参数', opts);
         return;
@@ -38223,6 +38452,7 @@ async function runRhNode(nodeId, opts={}){
         const body = mode === 'workflow'
             ? {workflowId:node.workflowId.trim(), nodeInfoList, instanceType:node.instanceType || '', ...keyFields, ...workflowExtras}
             : {webappId:node.webappId.trim(), nodeInfoList, instanceType:node.instanceType || '', ...keyFields};
+        if(!ownsCanvas(ownership) || !nodes.includes(node)) return;
         const submit = await fetch(endpoint, {
             method:'POST',
             headers:{'Content-Type':'application/json'},
@@ -38248,7 +38478,7 @@ async function runRhNode(nodeId, opts={}){
             pending.canvasTaskId = String(taskId);
             pending.canvasTaskType = 'runninghub';
             registerCanvasTaskLedger(taskId, {
-                canvasId: canvas?.id || '',
+                canvasId: ownership.canvasId,
                 hostNodeId: host.id || '',
                 genNodeId: node.id || '',
                 pendingId: pending.id || '',
@@ -38258,9 +38488,12 @@ async function runRhNode(nodeId, opts={}){
                 canvasTaskType: 'runninghub',
             });
         }
+        if(!ownsCanvas(ownership)) return;
         scheduleSave();
         if(pending) opts.onSubmitted?.();
         const status = await pollRunningHubTask(taskId);
+        if(!ownsCanvas(ownership)) return;
+        if(opts.cascade && status !== 'succeeded' && status !== 'failed') throw pendingCascadeTask();
         if(status === 'failed'){
             const errMsg = node.runError || tr('canvas.rhFailed');
             if(opts.cascade){
@@ -38271,6 +38504,7 @@ async function runRhNode(nodeId, opts={}){
             softAlert(errMsg);
         }
     } catch(err) {
+        if(!ownsCanvas(ownership)) return;
         const pending = (host._pending || []).find(p => p.id === pendingId);
         if(pending?.canvasTaskId){
             if(opts.cascade) throw err;
@@ -38455,6 +38689,7 @@ function registerPendingLedger(node, host, p){
         hostNodeId: host?.id || '',
         genNodeId: node?.id || '',
         pendingId: p.id || '',
+        idempotencyKey:p.idempotencyKey, slotIndex:p.slotIndex,
         run: p.run || null,
         appendGenerated: Boolean(p.appendGenerated),
         startedAt: Number(p.startedAt || nowMs()),
@@ -38994,7 +39229,7 @@ function syncImageBatchMembershipFromGeometry(batch){
     batch.items = Array.isArray(batch.items) ? batch.items.slice() : [];
     const ownedElsewhere = new Set();
     nodes.forEach(g => {
-        if(g?.type !== 'imageBatch' || g.id === batch.id) return;
+        if(!['imageBatch','group'].includes(g?.type) || g.id === batch.id) return;
         (g.items || []).forEach(id => ownedElsewhere.add(id));
     });
     const have = new Set(batch.items);
@@ -39140,7 +39375,66 @@ async function buildGeneratorTaskPayload(source, prompt, refs){
     }
     return payload;
 }
+// 一次执行意图只分配一次 batchKey。续跑沿用 Job ID，Loop 每轮单独成批。
+function updateUnboundSlots(canvasId, change){
+    // 仅保存缺少回执的槽位键和时间，不记录提示词、素材或凭据。
+    try {
+        const key = 'canvas:unbound:' + canvasId;
+        const slots = JSON.parse(sessionStorage.getItem(key) || '{}');
+        const cutoff = Date.now() - 86400000;
+        for(const id of Object.keys(slots)) if(slots[id] < cutoff) delete slots[id];
+        if(change){
+            change(slots);
+            sessionStorage.setItem(key, JSON.stringify(slots));
+        }
+        return slots;
+    } catch { return {}; }
+}
+async function submitPaidSlots(node, owner, opts, pendingIds, payloads, createTask, taskType){
+    if(!ownsCanvas(owner) || !nodes.includes(node)) throw new Error('画布或目标节点已变更');
+    opts.verifyApproval?.(pendingIds.length);
+    const host = pendingHostForNode(node);
+    const batchKey = opts.intentId && !opts.loopContext
+        ? opts.intentId + ':' + node.id : (globalThis.crypto?.randomUUID?.() || uid('batch'));
+    updateUnboundSlots(owner.canvasId, slots => pendingIds.forEach((_, i) => {
+        slots[batchKey + ':' + i] = Date.now() - 60000;
+    }));
+    const settled = await Promise.allSettled(pendingIds.map(async (id, slotIndex) => {
+        const idempotencyKey = batchKey + ':' + slotIndex;
+        const pending = host?._pending?.find(item => item.id === id);
+        if(pending) Object.assign(pending, {idempotencyKey, slotIndex});
+        const task = await createTask({...payloads[slotIndex], canvas_id:owner.canvasId,
+            node_id:node.id, batchKey, idempotencyKey, slotIndex});
+        if(!task?.task_id) throw new Error('未收到任务 ID');
+        // 兄弟请求可能失败、页面可能已切换。先逐槽登记，不能等整批返回。
+        if(!ownsCanvas(owner) || !nodes.includes(node) || !stampPendingCanvasTask(node, id, task.task_id)){
+            registerCanvasTaskLedger(task.task_id, {
+                canvasId: owner.canvasId, genNodeId: node.id, hostNodeId: host?.id || node.id,
+                canvasTaskType:taskType, pendingId:id, slotIndex, idempotencyKey,
+                startedAt:pending?.startedAt, run:pending?.run, appendGenerated:true,
+            });
+        }
+        updateUnboundSlots(owner.canvasId, slots => { delete slots[idempotencyKey]; });
+        return task;
+    }));
+    const tasks = [], failed = [];
+    settled.forEach((result, i) => {
+        if(result.status === 'fulfilled') tasks.push(result.value);
+        else failed.push(pendingIds[i]);
+    });
+    if(!ownsCanvas(owner)) return [];
+    if(failed.length) void hydrateServerCanvasTaskLedger(owner.canvasId);
+    if(!tasks.length) throw settled[0]?.reason || new Error('没有任务成功提交');
+    if(failed.length){
+        dropUnboundGenPending(node, failed);
+        softAlert(`已提交 ${tasks.length} 份，另有 ${failed.length} 份未确认。请先核对任务，勿重复提交整批。`);
+    }
+    scheduleSave();
+    opts.onSubmitted?.();
+    return tasks;
+}
 async function runGeneratorSingle(gen, prompt, refs, opts={}){
+    const ownership = captureCanvasOwner();
     const count = Math.max(1, Math.min(8, Number(gen.count || 1)));
     const out = outputForNode(gen, 460);
     resetGeneratorPreviewRound(gen);
@@ -39167,21 +39461,21 @@ async function runGeneratorSingle(gen, prompt, refs, opts={}){
     let taskInfos;
     try {
         const payload = await buildGeneratorTaskPayload(gen, effectivePrompt, refs);
-        opts.verifyApproval?.(pendingIds.length);
-        taskInfos = await Promise.all(Array.from({length:count}, () => createCanvasImageTask(payload)));
+        taskInfos = await submitPaidSlots(gen, ownership, opts, pendingIds,
+            pendingIds.map(() => payload), createCanvasImageTask, 'online-image');
     } catch(err) {
+        if(!ownsCanvas(ownership)) return out;
         dropUnboundGenPending(gen, pendingIds);
         throw err;
     }
-    const host = pendingHostForNode(gen);
-    if(!pendingIds.some(id => isPendingActive(host, id))) return out;
-    pendingIds.forEach((id, index) => stampPendingCanvasTask(gen, id, taskInfos[index]?.task_id));
-    scheduleSave();
-    if(taskInfos.every(task => task?.task_id)) opts.onSubmitted?.();
+    if(!ownsCanvas(ownership) || !taskInfos.length) return out;
     await saveCanvas();
+    if(!ownsCanvas(ownership)) return out;
     const pollAll = () => Promise.all(taskInfos.map(task => pollCanvasImageTask(task.task_id)));
     if(opts.cascade){
         const statuses = await pollAll();
+        if(!ownsCanvas(ownership)) return out;
+        if(statuses.some(status => status !== 'succeeded' && status !== 'failed')) throw pendingCascadeTask();
         if(statuses.includes('failed')) throw new Error(gen.runError || tr('canvas.generationFailed'));
     } else {
         syncAppendableNodeRunState(gen);
@@ -39190,6 +39484,7 @@ async function runGeneratorSingle(gen, prompt, refs, opts={}){
     return out;
 }
 async function runGeneratorBatchParallel(gen, prompt, perItemJobs, opts={}){
+    const ownership = captureCanvasOwner();
     const out = outputForNode(gen, 460);
     const promptText = prompt || 'Edit the reference images.';
     const count = Math.max(1, Math.min(8, Number(gen.count || 1)));
@@ -39230,36 +39525,36 @@ async function runGeneratorBatchParallel(gen, prompt, perItemJobs, opts={}){
     try {
         // 全部素材尺寸就绪后统一复核，避免一部分已发单、另一部分才发现审批失效。
         const payloads = await Promise.all(specs.map(item => buildGeneratorTaskPayload(gen, promptText, item.refs)));
-        opts.verifyApproval?.(payloads.length);
-        if(opts.cascade) gen.generatedOutputs = [];
-        submitted = await Promise.all(payloads.map(async (payload, i) => ({
-            ...specs[i], taskInfo: await createCanvasImageTask(payload)
-        })));
+        submitted = await submitPaidSlots(gen, ownership, opts, specs.map(item => item.pendingId),
+            payloads, createCanvasImageTask, 'online-image');
+        if(ownsCanvas(ownership) && opts.cascade) gen.generatedOutputs = [];
     } catch(err) {
+        if(!ownsCanvas(ownership)) return out;
         dropUnboundGenPending(gen, specs.map(item => item.pendingId));
         delete gen._batchProgress;
         throw err;
     }
-    const host = pendingHostForNode(gen);
-    if(!specs.some(item => isPendingActive(host, item.pendingId))) return out;
-    submitted.forEach(item => stampPendingCanvasTask(gen, item.pendingId, item.taskInfo?.task_id));
-    scheduleSave();
-    if(submitted.every(item => item.taskInfo?.task_id)) opts.onSubmitted?.();
+    if(!ownsCanvas(ownership) || !submitted.length) return out;
     await saveCanvas();
+    if(!ownsCanvas(ownership)) return out;
     let done = 0;
     const pollAll = async () => {
-        const statuses = await Promise.all(submitted.map(item => pollCanvasImageTask(item.taskInfo.task_id).then(status => {
+        const statuses = await Promise.all(submitted.map(item => pollCanvasImageTask(item.task_id).then(status => {
+            if(!ownsCanvas(ownership)) return status;
             done += 1;
             if(opts.cascade) gen._batchProgress = `${done}/${totalJobs}`;
             refreshRunNodes(gen, out);
             return status;
         })));
+        if(!ownsCanvas(ownership)) return;
+        if(opts.cascade && statuses.some(status => status !== 'succeeded' && status !== 'failed')) throw pendingCascadeTask();
         if(statuses.includes('failed')) throw new Error(gen.runError || tr('canvas.generationFailed'));
     };
     if(opts.cascade) await pollAll();
     else {
         syncAppendableNodeRunState(gen);
         await pollAll().finally(() => {
+            if(!ownsCanvas(ownership)) return;
             delete gen._batchProgress;
             syncAppendableNodeRunState(gen);
             refreshRunNodes(gen, out);
@@ -39344,6 +39639,7 @@ async function runGenerator(genId, opts={}){
     }
 }
 async function submitGeneratorJobs(gen, prompt, refs, batchPlan, promptOptional, opts){
+    const ownership = captureCanvasOwner();
     console.log('[generator/run]', {
         nodeId: gen.id,
         loopCtx: Boolean(opts.loopContext),
@@ -39356,12 +39652,15 @@ async function submitGeneratorJobs(gen, prompt, refs, batchPlan, promptOptional,
         let out = outputForNode(gen, 460);
         try {
             out = await runGeneratorBatchParallel(gen, prompt, batchPlan.jobRefs, opts);
+            if(!ownsCanvas(ownership)) return;
             if(opts.cascade){
                 gen.runStatus = 'done';
                 gen.runError = '';
             }
         } catch(err) {
-            if(err?.code === 'APPROVAL_EXPIRED'){
+            if(!ownsCanvas(ownership)) return;
+            if(err?.code === 'APPROVAL_EXPIRED' || err?.code === 'TASK_PENDING'){
+                if(err.code === 'TASK_PENDING') gen.runStatus = 'running';
                 refreshRunNodes(gen, out);
                 throw err;
             }
@@ -39383,8 +39682,8 @@ async function submitGeneratorJobs(gen, prompt, refs, batchPlan, promptOptional,
             scheduleSave();
             return;
         } finally {
-            if(opts.cascade){
-                gen.running = false;
+            if(ownsCanvas(ownership) && opts.cascade){
+                gen.running = agentPendingCount(gen.id) > 0;
                 delete gen._batchProgress;
                 refreshRunNodes(gen, out);
             }
@@ -39398,8 +39697,10 @@ async function submitGeneratorJobs(gen, prompt, refs, batchPlan, promptOptional,
             appendGenerated:Boolean(opts.cascade),
             onSubmitted:opts.onSubmitted,
             verifyApproval:opts.verifyApproval,
+            intentId:opts.intentId, loopContext:opts.loopContext,
             cascade:Boolean(opts.cascade)
         });
+        if(!ownsCanvas(ownership)) return;
         if(opts.cascade){
             gen.runStatus = 'done';
             gen.runError = '';
@@ -39407,7 +39708,9 @@ async function submitGeneratorJobs(gen, prompt, refs, batchPlan, promptOptional,
             scheduleSave();
         }
     } catch(err) {
-        if(err?.code === 'APPROVAL_EXPIRED'){
+        if(!ownsCanvas(ownership)) return;
+        if(err?.code === 'APPROVAL_EXPIRED' || err?.code === 'TASK_PENDING'){
+            if(err.code === 'TASK_PENDING') gen.runStatus = 'running';
             refreshRunNodes(gen, out);
             throw err;
         }
@@ -39525,6 +39828,7 @@ function referenceSeconds(ref, kind){
 }
 const checkingVideoInputs = new WeakSet();
 async function runVideoNode(nodeId, opts={}){
+    const ownership = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node || isNodeDisabled(node)) return;
     // 防连点/重入：进行中勿再开一批
@@ -39603,7 +39907,15 @@ async function runVideoNode(nodeId, opts={}){
     if(cap.maxTotalSeconds && (videoRefs.length || audioRefs.length)){
         if(checkingVideoInputs.has(node)) return;
         checkingVideoInputs.add(node);
-        const owner = canvas?.id;
+        // 等待素材时长期间允许改参，但本次提交只能使用核验开始时的那一版。
+        const parameterVersion = () => JSON.stringify([
+            node.model, node.apiProvider, node.count, node.duration, node.aspectRatio, node.ratio, node.resolution,
+            node.generateAudio, node.realPersonMode, node.returnLastFrame, node.referenceTaskType, node.omniReferenceTaskType,
+            node.bitrateMode, node.seed, node.conversionSlots, node.outputFormat, node.draft, node.dynamicRange,
+            node.enhancePrompt, node.enableUpsample, node.watermark, node.cameraFixed, node.fidelity,
+            node.useFrameRoles, node.singleFrameRole, node.prompt, node.locked
+        ]);
+        const checkedParams = parameterVersion();
         try {
             for(const [kind, inputs] of [['video',videoRefs], ['audio',audioRefs]]){
                 const seconds = await Promise.all(inputs.map(ref => referenceSeconds(ref, kind)));
@@ -39611,10 +39923,10 @@ async function runVideoNode(nodeId, opts={}){
                 if(problem) throw new Error(problem);
             }
         } catch(error) {
-            rejectCanvasAgentPrecondition(node, error.message, opts);
+            if(ownsCanvas(ownership) && nodes.includes(node)) rejectCanvasAgentPrecondition(node, error.message, opts);
             return;
         } finally { checkingVideoInputs.delete(node); }
-        if(owner !== canvas?.id || !nodes.includes(node) || isNodeDisabled(node)) return;
+        if(!ownsCanvas(ownership) || !nodes.includes(node) || isNodeDisabled(node)) return;
         opts.verifyApproval?.(count);
         const current = orderedSources(node, generatorSources(node, loopCtx));
         let checked;
@@ -39622,7 +39934,7 @@ async function runVideoNode(nodeId, opts={}){
             try { checked = videoSubmission(node, current, cap.mentionSyntax); }
             catch(error){ rejectCanvasAgentPrecondition(node, error.message, opts); return; }
         }
-        if(modelProfile(node.model)?.id !== cap.id ||
+        if(parameterVersion() !== checkedParams || modelProfile(node.model)?.id !== cap.id ||
             (checked?.prompt ?? composeGeneratorPrompt(node, current)) !== prompt ||
             (checked ? checked.signature !== submission.signature :
                 JSON.stringify(current.flatMap(s => s.refs || []).map(r => r.url)) !== JSON.stringify(allRefs.map(r => r.url)))){
@@ -39646,23 +39958,24 @@ async function runVideoNode(nodeId, opts={}){
     revealGeneratorResultsWhileRunning(node);
     let taskInfos = [];
     try {
-        opts.verifyApproval?.(pendingIds.length);
-        taskInfos = await Promise.all(Array.from({length:count}, () => createCanvasVideoTask(videoBody)));
+        taskInfos = await submitPaidSlots(node, ownership, opts, pendingIds,
+            pendingIds.map(() => videoBody), createCanvasVideoTask, 'canvas-video');
     } catch(err) {
+        if(!ownsCanvas(ownership)) return;
         dropUnboundGenPending(node, pendingIds);
         refreshRunNodes(node, host);
         softAlert(err.message || tr('canvas.videoFailed'));
         if(opts.cascade) throw err;
         return;
     }
-    if(!pendingIds.some(id => isPendingActive(host, id))) return;
-    pendingIds.forEach((id, index) => stampPendingCanvasTask(node, id, taskInfos[index]?.task_id));
-    scheduleSave();
-    if(taskInfos.every(task => task?.task_id)) opts.onSubmitted?.();
+    if(!ownsCanvas(ownership) || !taskInfos.length) return;
     await saveCanvas();
+    if(!ownsCanvas(ownership)) return;
     const pollAll = () => Promise.all(taskInfos.map(task => pollCanvasVideoTask(task.task_id)));
     if(opts.cascade){
         const statuses = await pollAll();
+        if(!ownsCanvas(ownership)) return;
+        if(statuses.some(status => status !== 'succeeded' && status !== 'failed')) throw pendingCascadeTask();
         if(statuses.includes('failed')){
             const message = node.runError || tr('canvas.videoFailed');
             delete node.runStatus;
@@ -39672,6 +39985,7 @@ async function runVideoNode(nodeId, opts={}){
         return;
     }
     void pollAll().then(statuses => {
+        if(!ownsCanvas(ownership)) return;
         const okN = statuses.filter(s => s === 'succeeded').length;
         const failN = statuses.filter(s => s === 'failed').length;
         if(failN > 0){
@@ -40178,7 +40492,10 @@ export function applyServerCanvasMutation(mutation = {}){
         nodes.push(structuredClone(node));
         inserted = true;
     }
-    if(inserted) renderMergedCanvas();
+    if(inserted){
+        serverStructureRevision++;
+        renderMergedCanvas();
+    }
 }
 
 export function applyCanvasAgentActions(rawActions=[], session){
@@ -40263,6 +40580,7 @@ export function applyCanvasAgentActions(rawActions=[], session){
         commitStructureDomPatch({addedIds, refreshIds:[...refreshIds]});
         refreshSelectionVisuals();
         scheduleSave();
+        if(addedIds.length || refreshIds.size) serverStructureRevision++;
         return {createdNodeIds:addedIds, idMap:Object.fromEntries(idMap)};
     } catch(err) {
         undoStack.pop();
@@ -40330,7 +40648,8 @@ function rejectCanvasAgentExecution(node, message){
     return Promise.reject(new Error(message));
 }
 /** 委托既有单节点 runner；不复制或改变手动执行逻辑。 */
-export function executeCanvasAgentNodeSkill(nodeId, onSubmitted, verifyApproval){
+export function executeCanvasAgentNodeSkill(nodeId, onSubmitted, verifyApproval, intentId){
+    const ownership = captureCanvasOwner();
     const id = String(nodeId || '');
     const node = nodes.find(item => item.id === id);
     if(!node) return Promise.reject(new Error(`Canvas node not found: ${nodeId}`));
@@ -40341,7 +40660,7 @@ export function executeCanvasAgentNodeSkill(nodeId, onSubmitted, verifyApproval)
     if(!canvasRunTypes().includes(node.type)){
         return rejectCanvasAgentExecution(node, canvasAgentNotExecutableMessage(node));
     }
-    let settled = false;
+    let settled = false, submitted = false;
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
             if(settled) return;
@@ -40349,19 +40668,23 @@ export function executeCanvasAgentNodeSkill(nodeId, onSubmitted, verifyApproval)
             const seconds = Math.round(canvasAgentExecutionTimeoutMs(node) / 1000);
             const message = `节点 ${id} 的生成在 ${seconds} 秒内未完成，任务可能仍在后台运行。不要重建该节点，稍后检查其产出。`;
             // agentLastError 只表示这次等待失败。后台轮询仍可能写回产出，两者可以同时在。
-            stampCanvasAgentLastError(nodes.find(item => item.id === id), message);
+            if(!ownsCanvas(ownership)) return reject(Object.assign(new Error(message), {code:'CANVAS_CHANGED'}));
+            if(submitted || agentPendingCount(id)) return reject(Object.assign(new Error(message), {code:'TASK_PENDING'}));
+            stampCanvasAgentLastError(node, message);
             reject(new Error(message));
         }, canvasAgentExecutionTimeoutMs(node));
         (async () => {
             // 上报 task_id 已绑定不等于执行成功；原来的等待、超时和失败结算保持不变。
-            const result = await runCascadeNodeByType(node, {cascade:true, agent:true, onSubmitted, verifyApproval});
+            const result = await runCascadeNodeByType(node, {cascade:true, agent:true, verifyApproval, intentId,
+                onSubmitted:() => { submitted = true; if(ownsCanvas(ownership)) onSubmitted?.(); }});
             // 轮询完成回调里，从清掉 _pending 到给 running 赋值之间禁止 await。
             // 这两步之间一旦让出，while 会在产出写回之前判定完成，Agent 读到的仍是旧产出（cascade:false 直接返回的那个缺陷）。
             // 现有测试只在函数返回后拍节点快照，构造不出这个间隙，所以抓不到。
             // 9 个纯文本类型没有 _pending，cascade 时也不写 running，等待判据对它们不起作用，正确性完全依赖 cascade:true。若 Agent 路径改回 cascade:false，它们会全部静默退化。
             // llm、slotsLoopVideoAgent、mxShellPromptAgent、mxShellPolishAgent、deepWhiteShotAgent、screenwritingAgent、viewpointAgent、pixarAdScriptAgent、videoReverse。
             // 九宫格没有 _pending，但有自己的 running，且不接收 opts，所以不受 cascade 参数影响，两条路径行为相同。它的 while 立即通过，是因为 running 在 await 返回前已经清掉。
-            while(!settled && (agentPendingCount(id) > 0 || node.running)) await sleep(1000);
+            while(!settled && ownsCanvas(ownership) && (agentPendingCount(id) > 0 || node.running)) await sleep(1000);
+            if(!ownsCanvas(ownership)) throw Object.assign(new Error('画布已切换，任务由原画布接管'), {code:'CANVAS_CHANGED'});
             if(settled) return;
             return result;
         })().then(result => {
@@ -40374,7 +40697,7 @@ export function executeCanvasAgentNodeSkill(nodeId, onSubmitted, verifyApproval)
             settled = true;
             clearTimeout(timer);
             const message = err instanceof Error ? err.message : String(err || '');
-            if(err?.code !== 'APPROVAL_EXPIRED') stampCanvasAgentLastError(nodes.find(item => item.id === id), message);
+            if(ownsCanvas(ownership) && err?.code !== 'APPROVAL_EXPIRED' && err?.code !== 'TASK_PENDING') stampCanvasAgentLastError(node, message);
             reject(err);
         });
     });
@@ -40538,6 +40861,10 @@ function findSafeAgentMediaPoint(index = 0){
     return { x, y };
 }
 export async function importMediaFilesForAgent(rawFiles){
+    const owner = captureCanvasOwner();
+    return trackCanvasUpload(owner, uploadAgentAttachments(owner, rawFiles));
+}
+async function uploadAgentAttachments(owner, rawFiles){
     if(!ensureCanvas()) throw new Error(langIsEn() ? 'Open a canvas before uploading media' : '请先打开画布后再上传媒体文件');
     const supported = [...(rawFiles || [])].filter(file => {
         if(!file || isPsdUploadFile(file)) return false;
@@ -40552,6 +40879,7 @@ export async function importMediaFilesForAgent(rawFiles){
     const results = [];
     for(const file of supported){
         const uploaded = await uploadFilesToCanvas([file]);
+        if(!ownsCanvas(owner)) return [];
         const info = Array.isArray(uploaded) ? uploaded[0] : null;
         const url = String(info?.url || '').trim();
         if(!url || url.startsWith('blob:')) continue;
@@ -40643,11 +40971,12 @@ function computeConnectedWorkflowOrder(anchorId){
     return order;
 }
 async function runCanvasGenerate(nodeId){
+    const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node || isNodeDisabled(node) || cascadeRunningIds.has(nodeId)) return;
     // 只有手动点击的节点实际提交后才通知面板。切板后丢弃迟到的回调。
     const onSubmitted = () => {
-        if(nodes.includes(node)) window.dispatchEvent(new CustomEvent('canvas-agent:manual-submitted', {
+        if(ownsCanvas(owner) && nodes.includes(node)) window.dispatchEvent(new CustomEvent('canvas-agent:manual-submitted', {
             detail:{ canvasId:canvas?.id, nodeId },
         }));
     };
@@ -40658,8 +40987,10 @@ async function runCanvasGenerate(nodeId){
         try {
             await runOneCascadePass(order, { manualTarget:nodeId, onSubmitted });
         } finally {
-            cascadeRunningIds.delete(nodeId);
-            refreshNodes(order);
+            if(ownsCanvas(owner)){
+                cascadeRunningIds.delete(nodeId);
+                refreshNodes(order);
+            }
         }
         return;
     }
@@ -40724,7 +41055,23 @@ function requestCascadeStop(targetId){
     cascadeStopIds.add(targetId);
     refreshNodes(cascadeUiNodeIds(targetId));
 }
+function pendingCascadeTask(){
+    return Object.assign(new Error(langIsEn()
+        ? 'Task still pending. Downstream steps paused. Do not resubmit.'
+        : '任务结果待确认，已暂停后续步骤，请勿重复提交。'), {code:'TASK_PENDING'});
+}
+function pauseDeferredCascade(order, message){
+    for(const id of order){
+        const node = nodes.find(n => n.id === id);
+        if(!node) continue;
+        if(node.runStatus === 'queued') node.runStatus = '';
+        node._cascadeIdx = '';
+    }
+    refreshNodes(order);
+    setStatus(message);
+}
 async function runNodeCascade(nodeId){
+    const owner = captureCanvasOwner();
     const target = nodes.find(n => n.id === nodeId);
     if(!target) return;
     if(isNodeDisabled(target)){
@@ -40763,21 +41110,31 @@ async function runNodeCascade(nodeId){
             if(n){ n.runStatus = 'queued'; n.runError = ''; n._cascadeFailed = false; n._cascadeIdx = `0/${totalRounds}`; }
         });
         refreshNodes(cascadeUiNodeIds(nodeId, order));
-        let done = 0;
+        let done = 0, deferred = null;
+        const waiting = new Set();
         const rounds = Array.from({length:totalRounds}, (_, idx) => ({idx, index:startIdx + idx * loopBatchSize}));
         const limit = cascadeParallelLimit(order, totalRounds);
         const results = await runLimitedCascadeRounds(rounds, limit, async ({index}) => {
-            if(cascadeStopIds.has(nodeId)) return;
+            if(!ownsCanvas(owner) || deferred || cascadeStopIds.has(nodeId)) return;
             const ctx = {index, total:endIdx, nodeId:loop.node.id};
             for(let i = 0; i < order.length; i++){
-                if(cascadeStopIds.has(nodeId)) return;
+                if(!ownsCanvas(owner) || deferred || cascadeStopIds.has(nodeId)) return;
                 const id = order[i];
                 const node = nodes.find(n => n.id === id);
                 if(!node) continue;
                 node.runStatus = 'running';
                 node._cascadeIdx = `${order.indexOf(id)+1}/${order.length} · ${index}/${endIdx}`;
                 refreshNodes([id]);
-                await runCascadeNodeWithLoopContext(node, ctx);
+                try {
+                    await runCascadeNodeWithLoopContext(node, ctx);
+                } catch(err){
+                    if(err?.code === 'TASK_PENDING'){
+                        waiting.add(node);
+                        deferred = err;
+                    }
+                    throw err;
+                }
+                if(!ownsCanvas(owner) || !nodes.includes(node)) return;
                 node.runStatus = 'done';
                 refreshNodes([id]);
             }
@@ -40788,12 +41145,19 @@ async function runNodeCascade(nodeId){
             });
             refreshNodes(order);
         });
+        if(!ownsCanvas(owner)) return;
         loopContext = null;
         cascadeRunningIds.delete(nodeId);
         cascadeStopIds.delete(nodeId);
         cascadeSerialIds.delete(nodeId);
         refreshNodes(cascadeUiNodeIds(nodeId, order));
-        const failed = results.find(r => r.status === 'rejected');
+        const failed = results.find(r => r.status === 'rejected' && r.reason?.code !== 'TASK_PENDING');
+        if(deferred){
+            // 并行中较晚完成的兄弟轮次可能给同一节点写了 done。
+            for(const node of waiting) if(nodes.includes(node)) node.runStatus = 'running';
+            pauseDeferredCascade(order, deferred.message);
+            if(!failed) return;
+        }
         if(failed){
             const err = failed.reason || new Error('parallel loop failed');
             const node = nodes.find(n => n.id === nodeId) || target;
@@ -40806,6 +41170,7 @@ async function runNodeCascade(nodeId){
             return;
         }
         setTimeout(() => {
+            if(!ownsCanvas(owner)) return;
             order.forEach(id => {
                 const n = nodes.find(x => x.id === id);
                 if(n && n.runStatus === 'done'){ n.runStatus = ''; n._cascadeIdx = ''; }
@@ -40841,13 +41206,19 @@ async function runNodeCascade(nodeId){
             refreshNodes([id]);
             try {
                 await runCascadeNodeWithLoopContext(node, loopContext);
+                if(!ownsCanvas(owner)) return;
                 node.runStatus = 'done';
                 refreshNodes([id]);
             } catch(err){
+                if(!ownsCanvas(owner)) return;
                 loopContext = null;
                 cascadeRunningIds.delete(nodeId);
                 cascadeStopIds.delete(nodeId);
                 cascadeSerialIds.delete(nodeId);
+                if(err?.code === 'TASK_PENDING'){
+                    pauseDeferredCascade(order, err.message);
+                    return;
+                }
                 node.runStatus = 'failed';
                 const errText = humanizeCanvasGenerationError(err.message || String(err));
                 node.runError = `${totalRounds > 1 ? `${tr('canvas.loopRound')} ${round}/${totalRounds}: ` : ''}${errText}`;
@@ -40869,6 +41240,7 @@ async function runNodeCascade(nodeId){
     refreshNodes(cascadeUiNodeIds(nodeId, order));
     // 全部完成：3 秒后清除状态徽章
     setTimeout(() => {
+        if(!ownsCanvas(owner)) return;
         order.forEach(id => {
             const n = nodes.find(x => x.id === id);
             if(n && n.runStatus === 'done'){ n.runStatus = ''; n._cascadeIdx = ''; }
@@ -40877,6 +41249,7 @@ async function runNodeCascade(nodeId){
     }, 3000);
 }
 async function runOneCascadePass(order, options={}){
+    const owner = captureCanvasOwner();
     order.forEach(id => {
         const n = nodes.find(x => x.id === id);
         if(n){ n.runStatus = 'queued'; n.runError = ''; n._cascadeFailed = false; n._cascadeIdx = ''; }
@@ -40894,6 +41267,7 @@ async function runOneCascadePass(order, options={}){
                 cascade:true, ...options,
                 onSubmitted:options.manualTarget && options.manualTarget !== id ? undefined : options.onSubmitted,
             });
+            if(!ownsCanvas(owner) || !nodes.includes(node)) return;
             if(node.runStatus === 'failed'){
                 node._cascadeFailed = true;
                 throw new Error(node.runError || (langIsEn() ? 'Node failed' : '节点失败'));
@@ -40901,6 +41275,11 @@ async function runOneCascadePass(order, options={}){
             node.runStatus = 'done';
             refreshNodes([id]);
         } catch(err) {
+            if(!ownsCanvas(owner) || !nodes.includes(node)) return;
+            if(err?.code === 'TASK_PENDING'){
+                pauseDeferredCascade(order, err.message);
+                return;
+            }
             node.runStatus = 'failed';
             node.runError = err.message || String(err);
             node._cascadeFailed = true;
@@ -40910,6 +41289,7 @@ async function runOneCascadePass(order, options={}){
 }
 // 失败重试：从该节点继续往下游跑
 async function rerunFailedNode(nodeId){
+    const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
     if(!node) return;
     if(node._cascadeFailed) return retryNodeAndDownstream(nodeId);
@@ -40918,9 +41298,10 @@ async function rerunFailedNode(nodeId){
     node._cascadeFailed = false;
     refreshNodes([nodeId]);
     try { await runCascadeNodeByType(node, {cascade:false}); }
-    catch(err) { refreshNodes([nodeId]); }
+    catch(err) { if(ownsCanvas(owner)) refreshNodes([nodeId]); }
 }
 async function retryNodeAndDownstream(nodeId){
+    const owner = captureCanvasOwner();
     const target = nodes.find(n => n.id === nodeId);
     if(!target) return;
     const order = computeCascadeOrder(nodeId);
@@ -40928,8 +41309,9 @@ async function retryNodeAndDownstream(nodeId){
     const idx = order.indexOf(nodeId);
     const remain = idx >= 0 ? order.slice(idx) : [nodeId];
     try { await runOneCascadePass(remain); }
-    catch(err) { refreshNodes(remain); return; }
+    catch(err) { if(ownsCanvas(owner)) refreshNodes(remain); return; }
     setTimeout(() => {
+        if(!ownsCanvas(owner)) return;
         remain.forEach(id => {
             const n = nodes.find(x => x.id === id);
             if(n && n.runStatus === 'done'){ n.runStatus = ''; n._cascadeIdx = ''; }
@@ -40976,12 +41358,14 @@ async function runLLMChat(nodeId){
 }
 
 function purgeNodeFromGroups(nodeId){
-    if(!nodeId) return;
-    nodes.forEach(n => {
-        if((n.type === 'group' || n.type === 'promptGroup' || n.type === 'imageBatch') && Array.isArray(n.items) && n.items.includes(nodeId)){
-            n.items = n.items.filter(id => id !== nodeId);
-        }
-    });
+    const affected = [];
+    if(!nodeId) return affected;
+    for(const group of nodes){
+        if(!isGroupNodeType(group.type)) continue;
+        if(group.handoffLinks) group.handoffLinks = group.handoffLinks.filter(item => item.to !== nodeId);
+        if(detachGroupMember(group, {id:nodeId}, false)) affected.push(group.id);
+    }
+    return affected;
 }
 /** 删除后需内容刷新的邻居：仅「失去上游」的消费者。下游被删时上游只重画连线，避免视频台 remount 闪一下 */
 function consumerNeighborIdsAfterDelete(deletedIds){
@@ -40998,11 +41382,12 @@ function deleteNode(id, event){
     if(!doomed) return;
     try { pushUndo(); } catch(err) { console.warn('[infinite-canvas] undo snapshot failed', err); }
     revokeCanvasPreviewUrl(doomed);
-    const neighborIds = consumerNeighborIdsAfterDelete([id]);
-    const owningGroups = nodes
-        .filter(n => (n.type === 'group' || n.type === 'promptGroup' || n.type === 'imageBatch') && (n.items || []).includes(id))
-        .map(n => n.id);
-    purgeNodeFromGroups(id);
+    const owningGroups = purgeNodeFromGroups(id);
+    const neighborIds = consumerNeighborIdsAfterDelete([id, ...owningGroups]);
+    if(isGroupNodeType(doomed.type)){
+        // 壳上的 × 仅移除组壳，保留子节点。Delete 全选仍走整组删除。
+        neighborIds.push(...releaseGroupMembers(doomed));
+    }
     destroyLTXEditor(nodes.find(n => n.id === id));
     nodes = nodes.filter(n => n.id !== id);
     // 级联摘掉以这颗节点为端点的边
@@ -41043,6 +41428,8 @@ function deleteConnection(id, event){
     if(!removed) return;
     try { pushUndo(); } catch(err) { console.warn('[infinite-canvas] undo snapshot failed', err); }
     connections = connections.filter(c => c.id !== id);
+    const source = nodes.find(n => n.id === removed.from);
+    if(source?.handoffLinks) source.handoffLinks = source.handoffLinks.filter(link => link.edgeId !== id);
     markIntentionalStructureDelete();
     if(hoveredConnectionId === id) hoveredConnectionId = '';
     if(connHoverArmedId === id) clearConnHoverArm();
@@ -41717,7 +42104,7 @@ function syncAgentRunStatusAfterTask(gen, {completed=false, failed=false, error=
 }
 /** 重开画布 / 远端同步：JS 轮询已断，清掉不可恢复的 pending 与卡住的运行徽章 */
 function resetTransientNodeRunState(){
-    const resumable = new Set(['online-image', 'replica-agent', 'image-repair-agent', 'canvas-video', 'runninghub']);
+    const resumable = new Set(['online-image', 'replica-agent', 'image-repair-agent', 'canvas-video', 'runninghub', 'nb3-tool']);
     nodes.forEach(host => {
         // 视频 / msgen / generator / RH 等同构节点都会挂 _pending；只清 output+generator 会留下假「生成中」
         if(host.type === 'output' || isGenConsoleNode(host) || host.type === 'rh'){
@@ -41876,6 +42263,16 @@ function persistCanvasTaskLedger(){
         sessionStorage.setItem(CANVAS_TASK_LEDGER_KEY, JSON.stringify(obj));
     } catch(_){ /* ignore */ }
 }
+// 同一任务的绑定先写后删，防止慢 POST 在清理之后复活已消费的任务。
+const taskBindingWrites = new Map();
+function writeTaskBinding(id, write){
+    const task = (taskBindingWrites.get(id) || Promise.resolve()).then(write).catch(() => {
+        // sessionStorage 与真实任务记录仍可用于恢复。
+    }).finally(() => {
+        if(taskBindingWrites.get(id) === task) taskBindingWrites.delete(id);
+    });
+    taskBindingWrites.set(id, task);
+}
 function registerCanvasTaskLedger(taskId, info){
     const id = String(taskId || '').trim();
     if(!id || !info) return;
@@ -41891,40 +42288,67 @@ function registerCanvasTaskLedger(taskId, info){
     persistCanvasTaskLedger();
     const saved = canvasTaskLedger.get(id);
     if(saved?.canvasId){
-        void apiFetch('/api/canvas-task-ledger', {
+        writeTaskBinding(id, () => apiFetch('/api/canvas-task-ledger', {
+            signal:AbortSignal.timeout(15000),
             method:'POST',
             headers:{'Content-Type':'application/json'},
             body:JSON.stringify({task_id:id, canvas_id:saved.canvasId, info:saved}),
-        }).catch(() => { /* sessionStorage remains the local fallback */ });
+        }));
     }
 }
 function unregisterCanvasTaskLedger(taskId){
     const id = String(taskId || '').trim();
     if(!id) return;
     if(canvasTaskLedger.delete(id)) persistCanvasTaskLedger();
-    void apiFetch(`/api/canvas-task-ledger/${encodeURIComponent(id)}`, {
+    completedCanvasTaskIds.add(id);
+    writeTaskBinding(id, () => apiFetch(`/api/canvas-task-ledger/${encodeURIComponent(id)}`, {
+        signal:AbortSignal.timeout(15000),
         method:'DELETE',
-    }).catch(() => { /* server cleanup also has TTL */ });
+    }));
 }
 async function hydrateServerCanvasTaskLedger(canvasId){
+    const owner = captureCanvasOwner();
     const id = String(canvasId || '').trim();
     if(!id) return;
     try {
-        const res = await apiFetch(`/api/canvas-task-ledger?canvas_id=${encodeURIComponent(id)}`);
+        const missing = updateUnboundSlots(id);
+        const since = Math.min(...Object.values(missing));
+        const query = new URLSearchParams({canvas_id:id});
+        if(Number.isFinite(since)) query.set('since', String(since));
+        const res = await apiFetch(`/api/canvas-task-ledger?${query}`, {signal:AbortSignal.timeout(15000)});
         if(!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if(!ownsCanvas(owner) || owner.canvasId !== id) return;
         (Array.isArray(data?.tasks) ? data.tasks : []).forEach(item => {
             const taskId = String(item?.task_id || '').trim();
             const info = item?.info;
-            if(!taskId || !info || typeof info !== 'object') return;
+            if(!taskId || completedCanvasTaskIds.has(taskId) || !info || typeof info !== 'object') return;
             const local = canvasTaskLedger.get(taskId);
             if(!local || Number(item.updated_at || 0) >= Number(local.updatedAt || 0)){
                 canvasTaskLedger.set(taskId, {...info, canvasId:id});
             }
         });
+        // 浏览器可能在 POST 成功、写 binding 前刷新。只接管查询，终态只匹配本地未收妥的键。
+        for(const row of Array.isArray(data.submissions) ? data.submissions : []){
+            const taskId = String(row.task_id || '');
+            if(!taskId || !row.node_id || canvasTaskLedger.has(taskId) || completedCanvasTaskIds.has(taskId)) continue;
+            if(!['running','queued'].includes(row.status) && !Object.hasOwn(missing, row.idempotencyKey)) continue;
+            if(!['canvas-image','canvas-video'].includes(row.task_type)) continue;
+            const gen = nodes.find(n => n.id === row.node_id);
+            const host = gen && pendingHostForNode(gen);
+            const existing = host?._pending?.find(p => row.idempotencyKey && p.idempotencyKey === row.idempotencyKey);
+            if(existing) existing.canvasTaskId = taskId;
+            canvasTaskLedger.set(taskId, {
+                canvasId:id, genNodeId:row.node_id, hostNodeId:host?.id || row.node_id,
+                canvasTaskType:row.task_type === 'canvas-video' ? 'canvas-video' : 'online-image',
+                pendingId:existing?.id || uid('p'), startedAt:Number(row.created_at), slotIndex:row.slotIndex,
+                idempotencyKey:row.idempotencyKey, appendGenerated:true, run:existing?.run || {node:{id:row.node_id}},
+            });
+            updateUnboundSlots(id, slots => { delete slots[row.idempotencyKey]; });
+        }
         persistCanvasTaskLedger();
     } catch(_){
-        serverLedgerHydratedCanvasIds.delete(id);
+        if(ownsCanvas(owner)) serverLedgerHydratedCanvasIds.delete(id);
         return;
     }
     if(canvas?.id === id) resumeCanvasImageTasks();
@@ -41961,7 +42385,7 @@ function parkCanvasTaskResult(taskId, images, meta={}){
         updatedAt: nowMs(),
     });
     persistCanvasTaskLedger();
-    setStatus(langIsEn()
+    if(canvas?.id === ownerId) setStatus(langIsEn()
         ? 'Result saved — reopen the original canvas to place it'
         : '结果已保留，打开原画布后自动落板');
     return true;
@@ -42002,7 +42426,7 @@ function flushParkedCanvasTaskResults(){
                 applyCompletedCanvasImages(ctx, images, meta, taskId);
             }
         } else if(canOrphanOntoCurrent(info.canvasId, canvas.id)){
-            orphanImagesOntoCanvas(images, { ...meta, taskId, canvasId: info.canvasId });
+            orphanImagesOntoCanvas(images, { ...meta, taskId, canvasId: info.canvasId, canvasTaskType:type });
             unregisterCanvasTaskLedger(taskId);
             scheduleSaveNow();
         } else {
@@ -42012,6 +42436,7 @@ function flushParkedCanvasTaskResults(){
 }
 /** pending 优先；丢失时用 ledger 精确宿主（禁止挂到「当前板随便一个生成节点」） */
 function resolveCanvasTaskContext(taskId){
+    if(shouldParkTaskResult(canvasTaskLedgerRaw(taskId)?.canvasId, canvas?.id)) return null;
     const found = findPendingTask(taskId);
     if(found) return { ...found, recovered: false };
     const rec = canvasTaskLedgerEntry(taskId);
@@ -42028,7 +42453,7 @@ function resolveCanvasTaskContext(taskId){
         canvasTaskId: String(taskId),
         canvasTaskType: String(rec.canvasTaskType || 'online-image'),
         appendGenerated: Boolean(rec.appendGenerated),
-        aspect: rec.aspect || '',
+        aspect: rec.aspect || '', slotIndex:rec.slotIndex, idempotencyKey:rec.idempotencyKey,
         _recovered: true,
     };
     return { out: out || gen, pending, recovered: true, gen };
@@ -42044,14 +42469,15 @@ function orphanImagesOntoCanvas(images, meta={}){
     const base = defaultPoint(0, 0);
     const created = [];
     urls.forEach((url, i) => {
-        const node = addNode({
+        const video = meta.canvasTaskType === 'canvas-video' || isVideoUrl(url);
+        const node = addNode(video ? buildUploadedVideoNode(url, {x:base.x + i*36, y:base.y + i*36}) : {
             id: uid('img'),
             type: 'image',
             x: Number(base?.x || 0) + i * 36,
             y: Number(base?.y || 0) + i * 36,
             url,
             name: outputImageName(url) || `recovered_${Date.now()}_${i + 1}`,
-            mediaKind: 'image',
+            mediaKind: isAudioUrl(url) ? 'audio' : 'image',
         });
         if(node) created.push(node);
     });
@@ -42062,7 +42488,7 @@ function orphanImagesOntoCanvas(images, meta={}){
     });
     setStatus(langIsEn()
         ? `Recovered ${urls.length} image(s) onto canvas`
-        : `已找回 ${urls.length} 张图到画布`);
+        : `已找回 ${urls.length} 个媒体结果到画布`);
     return created;
 }
 function normalizeTaskResultImages(result){
@@ -42094,6 +42520,7 @@ async function createCanvasImageTask(payload){
     const res = await apiFetch('/api/canvas-image-tasks', {
         method:'POST',
         headers:{'Content-Type':'application/json'},
+        signal:AbortSignal.timeout(30000),
         body: raw
     });
     if(!res.ok) throw new Error(await responseErrorMessage(res, tr('canvas.generationFailed')));
@@ -42108,6 +42535,7 @@ async function createCanvasVideoTask(payload){
     const res = await apiFetch('/api/canvas-video-tasks', {
         method:'POST',
         headers:{'Content-Type':'application/json'},
+        signal:AbortSignal.timeout(30000),
         body: JSON.stringify(body),
     });
     if(!res.ok) throw new Error(await responseErrorMessage(res, tr('canvas.videoFailed')));
@@ -42122,14 +42550,15 @@ function syncAgentStageLabel(gen, label){
     if(typeof refreshNodes === 'function') refreshNodes([gen.id]);
 }
 async function pollReplicaAgentTask(taskId){
-    if(!taskId) return 'failed';
-    if(activeCanvasTaskPolls.has(taskId)) return 'running';
-    activeCanvasTaskPolls.add(taskId);
+    if(!taskId) return 'missing';
+    const owner = captureCanvasOwner(), deadline = Date.now() + 3600000;
+    const key = owner.epoch + ':' + taskId;
+    if(activeCanvasTaskPolls.has(key)) return 'running';
+    activeCanvasTaskPolls.add(key);
     try {
         while(true){
-            const res = await apiFetch(`/api/canvas/replica-agent-tasks/${encodeURIComponent(taskId)}`);
-            if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Replica Agent poll failed' : '复刻 Agent 任务查询失败'));
-            const data = await res.json();
+            const data = await readTaskProgress(`/api/canvas/replica-agent-tasks/${encodeURIComponent(taskId)}`, deadline, owner);
+            if(!data || !ownsCanvas(owner)) return 'deferred';
             const found = findPendingTask(taskId);
             if(found?.pending && data.stage_label){
                 found.pending.stageLabel = data.stage_label;
@@ -42151,11 +42580,8 @@ async function pollReplicaAgentTask(taskId){
             if(canvasTaskLedgerRaw(taskId)?.parkedResult) return 'parked';
             await sleep(2000);
         }
-    } catch(err) {
-        failCanvasImageTask(taskId, err.message || String(err));
-        return 'failed';
     } finally {
-        activeCanvasTaskPolls.delete(taskId);
+        activeCanvasTaskPolls.delete(key);
     }
 }
 function completeReplicaAgentTask(taskId, data){
@@ -42259,14 +42685,15 @@ function completeImageRepairAgentTask(taskId, data){
     scheduleSaveNow();
 }
 async function pollImageRepairAgentTask(taskId){
-    if(!taskId) return 'failed';
-    if(activeCanvasTaskPolls.has(taskId)) return 'running';
-    activeCanvasTaskPolls.add(taskId);
+    if(!taskId) return 'missing';
+    const owner = captureCanvasOwner(), deadline = Date.now() + 3600000;
+    const key = owner.epoch + ':' + taskId;
+    if(activeCanvasTaskPolls.has(key)) return 'running';
+    activeCanvasTaskPolls.add(key);
     try {
         while(true){
-            const res = await apiFetch(`/api/canvas/image-repair-agent-tasks/${encodeURIComponent(taskId)}`);
-            if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Repair Agent poll failed' : '修图 Agent 任务查询失败'));
-            const data = await res.json();
+            const data = await readTaskProgress(`/api/canvas/image-repair-agent-tasks/${encodeURIComponent(taskId)}`, deadline, owner);
+            if(!data || !ownsCanvas(owner)) return 'deferred';
             const found = findPendingTask(taskId);
             if(found?.pending && data.stage_label){
                 found.pending.stageLabel = data.stage_label;
@@ -42287,60 +42714,102 @@ async function pollImageRepairAgentTask(taskId){
             if(canvasTaskLedgerRaw(taskId)?.parkedResult) return 'parked';
             await sleep(2000);
         }
-    } catch(err) {
-        failCanvasImageTask(taskId, err.message || String(err));
-        return 'failed';
     } finally {
-        activeCanvasTaskPolls.delete(taskId);
+        activeCanvasTaskPolls.delete(key);
     }
 }
 // 恢复轮询可能抢在 saveCanvas 完成前接手。提交方必须等同一个终态，不能把 running 当完成释放锁。
 const canvasImagePolls = new Map();
+// 临时断流、网关错误和查询超时都不能冒充生成失败。
+async function readTaskProgress(url, deadline, owner){
+    let backoff = 800;
+    while(ownsCanvas(owner)){
+        const remaining = deadline - Date.now();
+        if(remaining <= 0) break;
+        const controller = new AbortController();
+        let timeout;
+        const expired = new Promise((_, reject) => {
+            timeout = setTimeout(() => {
+                controller.abort();
+                reject(controller.signal.reason);
+            }, Math.min(20000, remaining));
+        });
+        try {
+            const res = await Promise.race([apiFetch(url, {signal:controller.signal}), expired]);
+            if(res.ok){
+                const data = await Promise.race([res.json(), expired]);
+                if(!ownsCanvas(owner) || Date.now() >= deadline) return null;
+                if(!controller.signal.aborted && data && typeof data === 'object') return data;
+            } else if(res.status === 401 || res.status === 403) return null;
+        } catch {
+            // 网络和 JSON 解析异常采用相同退避。
+        } finally { clearTimeout(timeout); }
+        const left = deadline - Date.now();
+        if(left <= 0 || !ownsCanvas(owner)) break;
+        await sleep(Math.min(left, backoff));
+        backoff = Math.min(12000, backoff * 2);
+    }
+    return null;
+}
 function pollCanvasImageTask(taskId){
-    const active = canvasImagePolls.get(taskId);
+    return pollPaidTask(taskId, 'image');
+}
+function pollPaidTask(taskId, kind){
+    if(!taskId) return Promise.resolve('missing');
+    const owner = captureCanvasOwner();
+    const raw = canvasTaskLedgerRaw(taskId);
+    if(raw?.canvasId && raw.canvasId !== owner.canvasId) return Promise.resolve('parked');
+    const key = JSON.stringify([owner.canvasId, owner.epoch, kind, taskId]);
+    const active = canvasImagePolls.get(key);
     if(active) return active;
-    const poll = pollCanvasImageTaskUntilSettled(taskId).finally(() => canvasImagePolls.delete(taskId));
-    canvasImagePolls.set(taskId, poll);
+    const poll = pollPaidTaskUntilSettled(taskId, kind, owner).finally(() => canvasImagePolls.delete(key));
+    canvasImagePolls.set(key, poll);
     return poll;
 }
-async function pollCanvasImageTaskUntilSettled(taskId){
-    if(!taskId) return 'failed';
-    if(activeCanvasTaskPolls.has(taskId)) return 'running';
-    activeCanvasTaskPolls.add(taskId);
-    try {
-        while(true){
-            // 先查上游状态：pending 丢了也不能放弃已成功的结果
-            const res = await apiFetch(`/api/canvas-image-tasks/${encodeURIComponent(taskId)}`);
-            if(res.status === 404){
-                unregisterCanvasTaskLedger(taskId);
-                failCanvasImageTask(taskId, langIsEn()
-                    ? 'Task expired (server restarted?)'
-                    : '任务已失效（可能服务已重启）');
-                return 'failed';
-            }
-            if(!res.ok) throw new Error(await responseErrorMessage(res, tr('canvas.generationFailed')));
-            const data = await res.json();
-            if(data.status === 'succeeded'){
-                observeRemoteVersion(data.canvasUpdatedAt, canvasTaskLedgerRaw(taskId)?.canvasId);
-                completeCanvasImageTask(taskId, data.result || {});
+async function pollPaidTaskUntilSettled(taskId, kind, owner){
+    const deadline = Date.now() + (kind === 'rh' ? 1800000 : 3600000);
+    let url = '/api/canvas-' + kind + '-tasks/' + encodeURIComponent(taskId);
+    if(kind === 'rh'){
+        const req = canvasTaskLedgerRaw(taskId)?.run?.request || {};
+        const q = new URLSearchParams({taskId, useWallet:req.useWallet ? '1' : '0', apiKeyId:req.apiKeyId || ''});
+        if(req.version === '2') q.set('version', '2');
+        url = '/api/runninghub/query?' + q;
+    }
+    while(ownsCanvas(owner)){
+        const body = await readTaskProgress(url, deadline, owner);
+        if(!ownsCanvas(owner)) return 'parked';
+        if(!body || Date.now() >= deadline){
+            setStatus('查询暂时中断，已保留任务，重新打开画布可继续查询');
+            return 'deferred';
+        }
+        const data = kind === 'rh' ? body.data || body : body;
+        if(kind === 'rh'){
+            if(data.status === 'SUCCESS'){
+                completeRunningHubTask(taskId, data);
                 return 'succeeded';
             }
-            if(data.status === 'failed'){
-                observeRemoteVersion(data.canvasUpdatedAt, canvasTaskLedgerRaw(taskId)?.canvasId);
-                failCanvasImageTask(taskId, data.error || tr('canvas.generationFailed'));
+            if(data.status === 'FAILED'){
+                failRunningHubTask(taskId, rhSummarizeTaskFail(data.failReason || data.errorMessage || data.raw));
                 return 'failed';
             }
-            const found = findPendingTask(taskId);
-            if(!found && !isCanvasTaskTracked(taskId)) return 'missing';
-            if(canvasTaskLedgerRaw(taskId)?.parkedResult) return 'parked';
-            await sleep(1800);
+        } else if(data.status === 'succeeded' || data.status === 'failed'){
+            observeRemoteVersion(data.canvasUpdatedAt, owner.canvasId);
+            if(data.status === 'failed'){
+                if(kind === 'video') failCanvasVideoTask(taskId, data.error || tr('canvas.videoFailed'));
+                else failCanvasImageTask(taskId, data.error || tr('canvas.generationFailed'));
+                return 'failed';
+            }
+            if(kind === 'video'){
+                completeCanvasVideoTask(taskId, data.result || {});
+                if(data.warning) softAlert(data.warning);
+            } else completeCanvasImageTask(taskId, data.result || {});
+            return 'succeeded';
         }
-    } catch(err) {
-        failCanvasImageTask(taskId, err.message || String(err));
-        return 'failed';
-    } finally {
-        activeCanvasTaskPolls.delete(taskId);
+        if(!isCanvasTaskTracked(taskId)) return 'missing';
+        if(canvasTaskLedgerRaw(taskId)?.parkedResult) return 'parked';
+        await sleep(Math.max(0, Math.min(deadline - Date.now(), kind === 'image' ? 1800 : kind === 'video' ? 2200 : 2500)));
     }
+    return 'parked';
 }
 function normalizeTaskResultVideos(result){
     const seen = new Set();
@@ -42416,7 +42885,11 @@ function completeCanvasVideoTask(taskId, result){
     const ctx = resolveCanvasTaskContext(id);
     if(!ctx){
         // 找不到宿主：停泊，等打开归属画布
-        if(raw?.canvasId){
+        if(raw?.canvasId && canOrphanOntoCurrent(raw.canvasId, canvas?.id)){
+            orphanImagesOntoCanvas(outputUrls, {...raw, taskId:id, canvasTaskType:'canvas-video'});
+            unregisterCanvasTaskLedger(id);
+            scheduleSaveNow();
+        } else if(raw?.canvasId){
             parkCanvasTaskResult(id, outputUrls.map(o => o.url), {
                 canvasId: raw.canvasId,
                 lastFrameUrl: result.lastFrameUrl,
@@ -42471,43 +42944,8 @@ function failCanvasVideoTask(taskId, message){
     unregisterCanvasTaskLedger(taskId);
     scheduleSaveNow();
 }
-async function pollCanvasVideoTask(taskId){
-    if(!taskId) return 'failed';
-    if(activeCanvasTaskPolls.has(taskId)) return 'running';
-    activeCanvasTaskPolls.add(taskId);
-    try {
-        while(true){
-            const res = await apiFetch(`/api/canvas-video-tasks/${encodeURIComponent(taskId)}`);
-            if(res.status === 404){
-                unregisterCanvasTaskLedger(taskId);
-                failCanvasVideoTask(taskId, langIsEn()
-                    ? 'Task expired (server restarted?)'
-                    : '任务已失效（可能服务已重启）');
-                return 'failed';
-            }
-            if(!res.ok) throw new Error(await responseErrorMessage(res, tr('canvas.videoFailed')));
-            const data = await res.json();
-            if(data.status === 'succeeded'){
-                observeRemoteVersion(data.canvasUpdatedAt, canvasTaskLedgerRaw(taskId)?.canvasId);
-                completeCanvasVideoTask(taskId, data.result || {});
-                return 'succeeded';
-            }
-            if(data.status === 'failed'){
-                observeRemoteVersion(data.canvasUpdatedAt, canvasTaskLedgerRaw(taskId)?.canvasId);
-                failCanvasVideoTask(taskId, data.error || tr('canvas.videoFailed'));
-                return 'failed';
-            }
-            const found = findPendingTask(taskId);
-            if(!found && !isCanvasTaskTracked(taskId)) return 'missing';
-            if(canvasTaskLedgerRaw(taskId)?.parkedResult) return 'parked';
-            await sleep(2200);
-        }
-    } catch(err) {
-        failCanvasVideoTask(taskId, err.message || String(err));
-        return 'failed';
-    } finally {
-        activeCanvasTaskPolls.delete(taskId);
-    }
+function pollCanvasVideoTask(taskId){
+    return pollPaidTask(taskId, 'video');
 }
 function rhOutputsFromQueryData(data, runMs=0){
     const typedOutputs = Array.isArray(data?.outputs) ? data.outputs : [];
@@ -42681,55 +43119,8 @@ function failRunningHubTask(taskId, message){
     unregisterCanvasTaskLedger(taskId);
     scheduleSaveNow();
 }
-async function pollRunningHubTask(taskId){
-    if(!taskId) return 'failed';
-    if(activeCanvasTaskPolls.has(taskId)) return 'running';
-    activeCanvasTaskPolls.add(taskId);
-    try {
-        for(let i = 0; i < 720; i++){
-            const raw = canvasTaskLedgerRaw(taskId);
-            const req = raw?.run?.request || {};
-            const q = new URLSearchParams({
-                taskId,
-                useWallet: req.useWallet ? '1' : '0',
-                apiKeyId: req.apiKeyId || '',
-            });
-            if(req.version === '2') q.set('version', '2');
-            const data = await apiFetch(`/api/runninghub/query?${q}`).then(async r => {
-                const json = await r.json();
-                if(!r.ok || json.success === false) throw new Error(json.detail || json.error || tr('canvas.rhFailed'));
-                return json.data || json;
-            });
-            if(data.status === 'SUCCESS'){
-                completeRunningHubTask(taskId, data);
-                return 'succeeded';
-            }
-            if(data.status === 'FAILED'){
-                failRunningHubTask(taskId, rhSummarizeTaskFail(data.failReason || data.errorMessage || data.raw));
-                return 'failed';
-            }
-            if(data.status === 'RUNNING' || data.status === 'QUEUED'){
-                const found = findPendingTask(taskId);
-                if(!found && !isCanvasTaskTracked(taskId)) return 'missing';
-                if(canvasTaskLedgerRaw(taskId)?.parkedResult) return 'parked';
-                await sleep(2500);
-                continue;
-            }
-            const unknownMsg = rhSummarizeTaskFail(data.failReason || data.raw)
-                || (langIsEn()
-                    ? `RunningHub unexpected status ${data.status || 'UNKNOWN'} (code=${data.code ?? '?'})`
-                    : `RunningHub 状态异常 ${data.status || 'UNKNOWN'}（code=${data.code ?? '?'}）`);
-            failRunningHubTask(taskId, unknownMsg);
-            return 'failed';
-        }
-        failRunningHubTask(taskId, tr('canvas.rhTimeout'));
-        return 'failed';
-    } catch(err) {
-        failRunningHubTask(taskId, err.message || String(err));
-        return 'failed';
-    } finally {
-        activeCanvasTaskPolls.delete(taskId);
-    }
+function pollRunningHubTask(taskId){
+    return pollPaidTask(taskId, 'rh');
 }
 function spawnNb3LayerGroupFromImages(gen, images){
     if(!gen || !Array.isArray(images) || !images.length) return null;
@@ -42950,6 +43341,7 @@ function applyCompletedCanvasImages(ctx, images, meta, taskId){
     scheduleSaveNow();
 }
 function completeCanvasImageTask(taskId, result){
+    if(completedCanvasTaskIds.has(String(taskId))) return;
     const images = normalizeTaskResultImages(result);
     if(!images.length){
         failCanvasImageTask(taskId, langIsEn() ? 'No image returned' : '接口未返回图片');
@@ -43053,6 +43445,18 @@ function resumeCanvasImageTasks(){
             if(info.canvasId && info.canvasId !== canvas.id) continue;
             if(info.parkedResult) continue;
             if(completedCanvasTaskIds.has(String(taskId))) continue;
+            if(info.canvasTaskType === 'nb3-tool'){
+                const target = nodes.find(n => n.id === info.hostNodeId);
+                if(target){
+                    if(!target._pending?.some(p => p.canvasTaskId === taskId)){
+                        target._pending = [...(target._pending || []), makePending(info.pendingId, info.run, {
+                            canvasTaskId:taskId, canvasTaskType:'nb3-tool',
+                        })];
+                    }
+                    void pollNb3ToolTask(taskId, target, nodes.find(n => n.id === info.genNodeId), info.pendingId, info.nb3Options);
+                }
+                continue;
+            }
             if(findPendingTask(taskId)) continue;
             const gen = nodes.find(n => n.id === info.genNodeId)
                 || nodes.find(n => n.id === info.run?.node?.id)
@@ -43077,7 +43481,7 @@ function resumeCanvasImageTasks(){
                 canvasTaskType: String(info.canvasTaskType || 'online-image'),
                 appendGenerated: Boolean(info.appendGenerated),
                 startedAt: Number(info.startedAt || nowMs()),
-                aspect: info.aspect || '',
+                aspect: info.aspect || '', slotIndex:info.slotIndex, idempotencyKey:info.idempotencyKey,
             });
             host._pending = [...(host._pending || []), pending];
             if(isGenConsoleNode(gen) && (!generatorPreviewUrls(gen).length || info.appendGenerated)){
@@ -43093,7 +43497,7 @@ function resumeCanvasImageTasks(){
         || (n.type === 'image' && (n._pending || []).some(p => p.canvasTaskId))
     ).forEach(host => {
         (host._pending || []).forEach(p => {
-            if(!p.canvasTaskId) return;
+            if(!p.canvasTaskId || p.canvasTaskType === 'nb3-tool') return;
             // 已停泊完成的任务：由 flush 处理，勿再轮询以免重复落板
             if(canvasTaskLedgerRaw(p.canvasTaskId)?.parkedResult) return;
             const genId = p.run?.node?.id || (host.type !== 'output' ? host.id : '');
@@ -43121,6 +43525,7 @@ function resumeCanvasImageTasks(){
             if(info.parkedResult) continue;
             if(findPendingTask(taskId)) continue;
             const type = String(info.canvasTaskType || 'online-image');
+            if(type === 'nb3-tool') continue;
             if(type === 'replica-agent') pollReplicaAgentTask(taskId);
             else if(type === 'image-repair-agent') pollImageRepairAgentTask(taskId);
             else if(type === 'canvas-video') pollCanvasVideoTask(taskId);
@@ -44576,17 +44981,28 @@ function selectionImagesForBatch(){
 function markManualFrameExit(group, child){
     if(group.type === 'group' && group.agentGroup?.managed === true) child.agentGroupOptOut = true;
 }
+function syncGroupConsumers(group){
+    if(group.type === 'promptGroup') syncPromptGroupDownstreamLoops(group);
+    if(group.type === 'imageBatch'){
+        for(const edge of connections){
+            if(edge.from === group.id) syncLoopCountFromImageBatch(nodes.find(n => n.id === edge.to), group);
+        }
+    }
+}
+function detachGroupMember(group, child, manual){
+    if(!Array.isArray(group.items) || !group.items.includes(child.id)) return false;
+    if(manual) markManualFrameExit(group, child);
+    group.items = group.items.filter(id => id !== child.id);
+    for(const link of group.handoffLinks || []) link.sources = link.sources.filter(id => id !== child.id);
+    syncGroupConsumers(group);
+    return true;
+}
 function detachNodesFromOtherGroups(childNodes, exceptGroupId=''){
     (childNodes || []).forEach(child => {
         if(!child?.id) return;
-        nodes.forEach(g => {
-            if(!g || g.id === exceptGroupId) return;
-            if(!['group', 'imageBatch', 'promptGroup'].includes(g.type) || !Array.isArray(g.items)) return;
-            if(g.items.includes(child.id)){
-                markManualFrameExit(g, child);
-                g.items = g.items.filter(id => id !== child.id);
-            }
-        });
+        for(const g of nodes){
+            if(g.id !== exceptGroupId && isGroupNodeType(g.type)) detachGroupMember(g, child, true);
+        }
     });
 }
 function buildImageBatchFromImages(images, anchor){
@@ -44615,6 +45031,7 @@ function buildImageBatchFromImages(images, anchor){
     return batch;
 }
 function buildPromptGroupFromPrompts(prompts, yOffset=0){
+    detachNodesFromOtherGroups(prompts);
     const box = nodeBounds(prompts.map(n => n.id));
     const promptGroup = addPromptGroupNode({x:box.x - 24, y:box.y - 58 + yOffset});
     promptGroup.items = prompts.map(n => n.id);
@@ -44857,19 +45274,48 @@ function collectFrameGroupMediaItems(group){
     });
     return out;
 }
+function releaseGroupMembers(group){
+    const members = [...new Set(group.items || [])].map(id => nodes.find(n => n.id === id)).filter(Boolean);
+    members.forEach(child => markManualFrameExit(group, child));
+    const memberIds = members.map(child => child.id);
+    const links = connections.filter(c => c.from === group.id || c.to === group.id);
+    if(links.length){
+        connections = connections.filter(c => c.from !== group.id && c.to !== group.id);
+        const restore = (from, to) => {
+            if(!connections.some(c => c.from === from && c.to === to) && canConnect(from, to)){
+                connections.push({id:uid('c'), from, to});
+            }
+        };
+        for(const edge of links){
+            if(edge.to === group.id){
+                memberIds.forEach(id => restore(edge.from, id));
+                continue;
+            }
+            const previous = group.handoffLinks?.find(item => item.edgeId === edge.id && item.to === edge.to);
+            const sources = previous ? previous.sources.filter(id => memberIds.includes(id)) : memberIds;
+            sources.forEach(id => restore(id, edge.to));
+            const target = nodes.find(n => n.id === edge.to);
+            if(Array.isArray(target?.inputs)){
+                const bySource = new Map(sources.map(id => [group.id + ':' + id, id]));
+                target.inputs = [...new Set(target.inputs.map(id => bySource.get(id) || id))];
+            }
+        }
+    }
+    purgeNodeFromGroups(group.id);
+    return memberIds;
+}
 function ungroupFrameGroup(groupId){
     const group = nodes.find(n => n.id === groupId && n.type === 'group');
     if(!group) return;
     pushUndo();
-    const members = (group.items || []).map(id => nodes.find(n => n.id === id)).filter(Boolean);
-    members.forEach(child => markManualFrameExit(group, child));
-    const memberIds = members.map(child => child.id);
-    if(!group.agentGroup) connections = connections.filter(c => c.from !== group.id && c.to !== group.id);
+    const memberIds = releaseGroupMembers(group);
     nodes = nodes.filter(n => n.id !== group.id);
     selected.clear();
     memberIds.forEach(id => selected.add(id));
     closeFrameGroupBgMenu();
     removeFrameGroupActionBar();
+    markIntentionalStructureDelete([groupId]);
+    syncGeneratorInputs();
     // 只卸组壳；成员就地去 group-member，禁止 refreshNodes 闪黑
     commitStructureDomPatch({ removedIds: [groupId] });
     memberIds.forEach(syncNodeGroupMemberClass);
@@ -45007,14 +45453,16 @@ function ungroupImageBatch(batchId){
     const batch = nodes.find(n => n.id === batchId && n.type === 'imageBatch');
     if(!batch) return;
     pushUndo();
-    const memberIds = [...(batch.items || [])].filter(id => nodes.some(n => n.id === id));
-    connections = connections.filter(c => c.from !== batch.id && c.to !== batch.id);
+    const neighbors = consumerNeighborIdsAfterDelete([batchId]);
+    const memberIds = releaseGroupMembers(batch);
     nodes = nodes.filter(n => n.id !== batch.id);
     selected.clear();
     memberIds.forEach(id => selected.add(id));
     removeImageBatchActionBar();
-    // 只卸壳；子图就地去 group-member，禁止整颗重建闪黑
-    commitStructureDomPatch({ removedIds: [batchId] });
+    markIntentionalStructureDelete([batchId]);
+    syncGeneratorInputs();
+    // 组内子图挂载时没有端口 DOM，解组必须恢复实际端口与监听。
+    commitStructureDomPatch({ removedIds:[batchId], refreshIds:[...memberIds, ...neighbors] });
     memberIds.forEach(syncNodeGroupMemberClass);
     refreshSelectionVisuals();
     scheduleSave();
@@ -46548,10 +46996,11 @@ function cloneCanvasHistoryPayload(){
     const connSnap = connections || [];
     try {
         if(typeof structuredClone === 'function'){
-            return { nodes: structuredClone(nodeSnap), connections: structuredClone(connSnap), stacks:structuredClone(canvas?.settings?.stacks || []) };
+            return { serverStructureRevision, nodes: structuredClone(nodeSnap), connections: structuredClone(connSnap), stacks:structuredClone(canvas?.settings?.stacks || []) };
         }
     } catch(_) { /* fall through */ }
     return {
+        serverStructureRevision,
         nodes: JSON.parse(JSON.stringify(nodeSnap)),
         connections: JSON.parse(JSON.stringify(connSnap)),
         stacks: JSON.parse(JSON.stringify(canvas?.settings?.stacks || [])),
@@ -46596,15 +47045,31 @@ function applyCanvasHistoryState(state){
     syncCanvasEmptyGuide();
     scheduleSave();
 }
+function canRestoreCanvasHistory(stack){
+    if(!canvas || !stack.length) return false;
+    // 水位先到、完整快照还在路上时也不能先套用旧全量快照。
+    if(!openingCanvas && canvasSaveState !== 'conflict'
+        && observedVersion <= (lastAcknowledgedSnapshot?.updated_at || 0)
+        && stack.at(-1).serverStructureRevision === serverStructureRevision) return true;
+    canvasRoot.querySelector('.canvas-lock-notice')?.remove();
+    const notice = document.createElement('div');
+    notice.className = 'canvas-lock-notice';
+    notice.setAttribute('role', 'status');
+    notice.textContent = langIsEn() ? 'Canvas changed. Undo or redo stopped to protect newer edits.'
+        : '画布版本已变化，已阻止撤销或重做覆盖新内容。';
+    canvasRoot.appendChild(notice);
+    setTimeout(() => notice.remove(), 2400);
+    return false;
+}
 function performUndo(){
-    if(!canvas || !undoStack.length) return;
+    if(!canRestoreCanvasHistory(undoStack)) return;
     redoStack.push(snapshotCanvasState());
     if(redoStack.length > UNDO_MAX) redoStack.shift();
     const state = undoStack.pop();
     applyCanvasHistoryState(state);
 }
 function performRedo(){
-    if(!canvas || !redoStack.length) return;
+    if(!canRestoreCanvasHistory(redoStack)) return;
     undoStack.push(snapshotCanvasState());
     if(undoStack.length > UNDO_MAX) undoStack.shift();
     const state = redoStack.pop();
@@ -46681,7 +47146,48 @@ function expandWithGroupMembers(sourceNodes){
     sourceNodes.forEach(add);
     return [...expanded.values()];
 }
-function duplicateNodeSet(sourceNodes, dx = 0, dy = 0){
+// 模板、Alt 拖拽、Ctrl+D 和剪贴板都在 idMap 齐备后重写。仅替换完整插桩，保留组外引用。
+function remapClonedReferences(copy, idMap){
+    const remapText = text => text.replace(/\{\{\s*([^{}]+?)\s*\}\}/g, (token, id) =>
+        idMap.has(id) ? '{{' + idMap.get(id) + '}}' : token);
+    for(const key of ['prompt','text']){
+        if(typeof copy[key] === 'string') copy[key] = remapText(copy[key]);
+    }
+    if(Array.isArray(copy.shots)){
+        copy.shots = copy.shots.map(shot => typeof shot?.prompt === 'string'
+            ? {...shot, prompt:remapText(shot.prompt)} : shot);
+    }
+    if(Array.isArray(copy.inputs)){
+        copy.inputs = copy.inputs.map(id => {
+            if(idMap.has(id)) return idMap.get(id);
+            // 图片组、上游主图和帧栈等复合来源的顺序也是提示词的一部分。节点 ID 自身可含冒号。
+            if(typeof id !== 'string') return id;
+            for(let i = id.lastIndexOf(':'); i > 0; i = id.lastIndexOf(':', i-1)){
+                const parent = idMap.get(id.slice(0, i));
+                if(!parent) continue;
+                const suffix = id.slice(i+1);
+                if(idMap.has(suffix)) return parent + ':' + idMap.get(suffix);
+                if(/^(preview|prompts|img:\d+)$/.test(suffix)) return parent + ':' + suffix;
+            }
+            return id;
+        });
+    }
+    for(const key of ['sourceVideoId','sourceAgentId','startFrameImageNodeId','endFrameImageNodeId']){
+        if(idMap.has(copy[key])) copy[key] = idMap.get(copy[key]);
+    }
+    if(Array.isArray(copy.referenceNodeIds)) copy.referenceNodeIds = copy.referenceNodeIds.map(id => idMap.get(id) || id);
+}
+function remapGroupLinks(copies, idMap, edges){
+    for(const copy of copies){
+        if(!Array.isArray(copy.handoffLinks)) continue;
+        copy.handoffLinks = copy.handoffLinks.flatMap(link => {
+            const to = idMap.get(link.to);
+            const via = edges.find(c => c.from === copy.id && c.to === to);
+            return via ? [{edgeId:via.id, to, sources:link.sources.map(id => idMap.get(id)).filter(Boolean)}] : [];
+        });
+    }
+}
+function duplicateNodeSet(sourceNodes, dx = 0, dy = 0, sourceEdges = connections){
     if(!sourceNodes.length) return { copies: [], idMap: new Map() };
     pushUndo();
     const idMap = new Map();
@@ -46691,19 +47197,21 @@ function duplicateNodeSet(sourceNodes, dx = 0, dy = 0){
         return c;
     });
     copies.forEach(c => {
+        remapClonedReferences(c, idMap);
         if(isGroupNodeType(c.type) && c.items){
-            c.items = c.items.map(id => idMap.get(id) || id);
+            c.items = c.items.map(id => idMap.get(id)).filter(Boolean);
         }
     });
     nodes.push(...copies);
     const sourceIds = new Set(sourceNodes.map(n => n.id));
     const newConnections = [];
-    connections.forEach(conn => {
+    sourceEdges.forEach(conn => {
         if(!sourceIds.has(conn.from) || !sourceIds.has(conn.to)) return;
         const from = idMap.get(conn.from);
         const to = idMap.get(conn.to);
         if(from && to) newConnections.push({ id: uid('c'), from, to });
     });
+    remapGroupLinks(copies, idMap, newConnections);
     if(newConnections.length) connections.push(...newConnections);
     return { copies, idMap };
 }
@@ -46792,29 +47300,12 @@ function pasteNodes(){
     if(!canvas) return;
     const sourceNodes = clipboardNodes();
     if(!sourceNodes.length) return;
-    pushUndo();
     const xs = sourceNodes.map(n => n.x), ys = sourceNodes.map(n => n.y);
     const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
     const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
     const dx = lastMouseBoard.x - cx;
     const dy = lastMouseBoard.y - cy;
-    const idMap = new Map();
-    const copies = sourceNodes.map(n => {
-        const c = cloneNode(n, dx, dy);
-        idMap.set(n.id, c.id);
-        return c;
-    });
-    copies.forEach(c => {
-        if(isGroupNodeType(c.type) && c.items){
-            c.items = c.items.map(id => idMap.get(id)).filter(Boolean);
-        }
-    });
-    nodes.push(...copies);
-    clipboardConnections().forEach(conn => {
-        const from = idMap.get(conn.from);
-        const to = idMap.get(conn.to);
-        if(from && to) connections.push({id:uid('c'), from, to});
-    });
+    const { copies } = duplicateNodeSet(sourceNodes, dx, dy, clipboardConnections());
     selected.clear();
     copies.forEach(c => selected.add(c.id));
     render();
@@ -47782,8 +48273,9 @@ function endDrag(event=null){
     if(nodeState && nodeDragMoved){
         if(event) lastMouseBoard = screenToWorld(event.clientX, event.clientY);
         const moved = [nodeState.node, ...(nodeState.children || []).map(c => c.node)].filter(Boolean);
-        const draggedGroup = moved.some(n => n.type === 'group' || n.type === 'promptGroup' || n.type === 'imageBatch');
-        if(!draggedGroup) deferredMembership = moved;
+        // 整组平移不重新吸附原成员，混合多选里随行的独立节点仍需核对归属。
+        const carried = new Set(moved.filter(n => isGroupNodeType(n.type)).flatMap(n => n.items || []));
+        deferredMembership = moved.filter(n => !isGroupNodeType(n.type) && !carried.has(n.id));
     }
     if(resizeMoved && resizeState?.node){
         resizeState.node._userSized = true;
@@ -47820,23 +48312,19 @@ function endDrag(event=null){
         });
     }
     if(nodeDragMoved || resizeMoved || nodeState?.duplicateCreated){
-        // 拖动保存会立即抓取快照，Agent 框组的归属与退出标记必须随坐标一起落盘。
-        const touchesAgentFrame = deferredMembership && nodes.some(g => g.type === 'group' && g.agentGroup
-            && deferredMembership.some(n => g.items?.includes(n.id) || isCenterInGroupRect(nodeRect(n), nodeRect(g))));
-        const settleMembership = () => {
-            if(snapNodesToGroups(deferredMembership, lastMouseBoard)){
+        // 保存会立即抓取快照。所有组的坐标、归属、退出标记与端口须在同一帧结算。
+        if(deferredMembership?.length){
+            if(snapNodesToGroups(deferredMembership, deferredMembership.length === 1 ? lastMouseBoard : null)){
                 scheduleLinkGeometryRefresh(new Set(deferredMembership.map(n => n.id)));
                 scheduleMinimapRender();
             }
             updateGroupMembership(deferredMembership, true);
-        };
-        if(touchesAgentFrame) settleMembership();
+        }
         scheduleNodeDragSave();
         requestAnimationFrame(() => {
             refreshGeometryAfterLayout();
             // 松手后全量一次：重算 bounds（拖动中只挪点不扩图）
             scheduleMinimapRender();
-            if(deferredMembership && !touchesAgentFrame) settleMembership();
         });
     } else if(boardPanMoved) scheduleViewportSave();
 }
@@ -47882,36 +48370,32 @@ function nodeRect(n){
 function handoffExistingInputsToGroup(group, children){
     // 框组没有端口，不能接管成员的输入或输出。
     if(!group || !['promptGroup','imageBatch'].includes(group.type)) return false;
-    const childIds = new Set((children || []).filter(n => {
-        if(group.type === 'promptGroup') return n?.type === 'prompt';
-        return n?.type === 'image';
-    }).map(n => n.id));
-    if(!childIds.size) return false;
-    const targetIds = new Set();
-    connections.forEach(c => {
-        if(!childIds.has(c.from)) return;
-        const target = nodes.find(n => n.id === c.to);
-        if(isGroupHandoffTarget(group.type, target)) targetIds.add(target.id);
-    });
-    if(!targetIds.size) return false;
-    connections = connections.filter(c => !(childIds.has(c.from) && targetIds.has(c.to)));
-    targetIds.forEach(targetId => {
-        const target = nodes.find(n => n.id === targetId);
-        if(group.type === 'promptGroup' && target?.type === 'loop') ensureLoopAcceptsConnection(group, target);
-        if(group.type === 'imageBatch' && target?.type === 'loop') ensureLoopAcceptsConnection(group, target);
-        if(!connections.some(c => c.from === group.id && c.to === targetId) && canConnect(group.id, targetId)){
-            connections.push({id:uid('c'), from:group.id, to:targetId});
+    const childIds = new Set(children.filter(n => n?.type === (group.type === 'promptGroup' ? 'prompt' : 'image')).map(n => n.id));
+    const direct = connections.filter(c => childIds.has(c.from));
+    let changed = false;
+    for(const edge of direct){
+        const target = nodes.find(n => n.id === edge.to);
+        if(!isGroupHandoffTarget(group.type, target)) continue;
+        if(target.type === 'loop') ensureLoopAcceptsConnection(group, target);
+        let via = connections.find(c => c.from === group.id && c.to === target.id);
+        if(!via){
+            if(!canConnect(group.id, target.id)) continue;
+            via = {id:uid('c'), from:group.id, to:target.id};
+            connections.push(via);
+            // 记录收拢前的直连来源。用户另行拉出的组边则在解组时展开全部现有成员。
+            group.handoffLinks = (group.handoffLinks || []).filter(item => item.to !== target.id);
+            group.handoffLinks.push({to:target.id, edgeId:via.id, sources:[]});
         }
-        if(group.type === 'promptGroup'){
-            const target = nodes.find(n => n.id === targetId);
-            syncLoopCountFromPromptGroup(target, group);
+        const link = group.handoffLinks?.find(item => item.edgeId === via.id && item.to === target.id);
+        if(link && !link.sources.includes(edge.from)) link.sources.push(edge.from);
+        if(group.type === 'imageBatch' && Array.isArray(target.inputs)){
+            target.inputs = target.inputs.map(id => id === edge.from ? group.id + ':' + id : id);
         }
-        if(group.type === 'imageBatch'){
-            const target = nodes.find(n => n.id === targetId);
-            syncLoopCountFromImageBatch(target, group);
-        }
-    });
-    return true;
+        connections = connections.filter(c => c !== edge);
+        changed = true;
+    }
+    syncGroupConsumers(group);
+    return changed;
 }
 const GROUP_MEMBERSHIP_PAIRS = [
     {childType:'image', groupType:'group'},
@@ -47926,16 +48410,11 @@ function isCenterInGroupRect(childRect, groupRect){
     return childRect.cx >= groupRect.x && childRect.cx <= groupRect.x + groupRect.w
         && childRect.cy >= groupRect.y && childRect.cy <= groupRect.y + groupRect.h;
 }
-function findGroupByCenter(child, groupType){
-    return findGroupForChild(child, groupType, null);
-}
 function findContainingGroupForChild(child, point=null){
-    for(const {childType, groupType} of GROUP_MEMBERSHIP_PAIRS){
-        if(child.type !== childType) continue;
-        const group = findGroupForChild(child, groupType, point);
-        if(group) return group;
-    }
-    return null;
+    if(!child || isGroupNodeType(child.type)) return null;
+    // 专用组优先于叠在其下的视觉框。与高亮、吸附、写回共用一个归属判定。
+    const type = child.type === 'image' ? 'imageBatch' : child.type === 'prompt' ? 'promptGroup' : '';
+    return (type && findGroupForChild(child, type, point)) || findGroupForChild(child, 'group', point);
 }
 function clearGroupDropHighlights(){
     groupDropHighlightIds.forEach(id => {
@@ -47950,7 +48429,7 @@ function updateGroupDropHighlights(movingNodes, point=null){
     }
     const nextIds = new Set();
     movingNodes.forEach(node => {
-        const group = findContainingGroupForChild(node, point);
+        const group = findContainingGroupForChild(node, movingNodes.length === 1 ? point : null);
         if(group) nextIds.add(group.id);
     });
     groupDropHighlightIds.forEach(id => {
@@ -48003,65 +48482,34 @@ function snapNodesToGroups(movingNodes, point=null){
     return snapped;
 }
 function updateGroupMembership(movedNodes, manualDrag=false){
-    const pairs = GROUP_MEMBERSHIP_PAIRS;
     let changed = false;
     const affectedGroupIds = new Set();
-    const handoffGroupConnections = (group, child) => {
-        if(group.type === 'promptGroup' && child?.type !== 'prompt') return;
-        if(group.type === 'imageBatch' && child?.type !== 'image') return;
-        const directTargets = connections
-            .filter(c => c.from === child.id)
-            .map(c => nodes.find(n => n.id === c.to))
-            .filter(n => isGroupHandoffTarget(group.type, n));
-        const groupTargets = connections
-            .filter(c => c.from === group.id)
-            .map(c => nodes.find(n => n.id === c.to))
-            .filter(n => isGroupHandoffTarget(group.type, n));
-        const targets = new Map([...directTargets, ...groupTargets].map(n => [n.id, n]));
-        targets.forEach(target => {
-            if(group.type === 'promptGroup' && target?.type === 'loop') ensureLoopAcceptsConnection(group, target);
-            if(group.type === 'imageBatch' && target?.type === 'loop') ensureLoopAcceptsConnection(group, target);
-            const before = connections.length;
-            connections = connections.filter(c => !(c.from === child.id && c.to === target.id));
-            if(connections.length !== before) changed = true;
-            if(!connections.some(c => c.from === group.id && c.to === target.id) && canConnect(group.id, target.id)){
-                connections.push({id:uid('c'), from:group.id, to:target.id});
+    const groups = nodes.filter(n => isGroupNodeType(n.type));
+    if(!groups.length) return;
+    const point = manualDrag && movedNodes.length === 1 ? lastMouseBoard : null;
+    for(const child of movedNodes){
+        if(!child || isGroupNodeType(child.type)) continue;
+        const containing = findContainingGroupForChild(child, point);
+        for(const group of groups){
+            if(group !== containing && detachGroupMember(group, child, manualDrag)){
                 changed = true;
+                affectedGroupIds.add(group.id);
             }
-            if(group.type === 'promptGroup') syncLoopCountFromPromptGroup(target, group);
-            if(group.type === 'imageBatch') syncLoopCountFromImageBatch(target, group);
-        });
-    };
-    pairs.forEach(({childType, groupType}) => {
-        const children = movedNodes.filter(n => n?.type === childType);
-        if(!children.length) return;
-        const groups = nodes.filter(n => n.type === groupType && (groupType !== 'group' || childType === 'image' || n.agentGroup));
-        if(!groups.length) return;
-        children.forEach(child => {
-            const containing = findGroupForChild(child, groupType, lastMouseBoard);
-            groups.forEach(g => {
-                if(g === containing) return;
-                const idx = (g.items || []).indexOf(child.id);
-                if(idx >= 0){
-                    if(manualDrag) markManualFrameExit(g, child);
-                    g.items.splice(idx, 1);
-                    changed = true;
-                    affectedGroupIds.add(g.id);
-                    if(g.type === 'promptGroup') syncPromptGroupDownstreamLoops(g);
-                }
-            });
-            if(containing){
-                containing.items = containing.items || [];
-                if(!containing.items.includes(child.id)){
-                    containing.items.push(child.id);
-                    changed = true;
-                    affectedGroupIds.add(containing.id);
-                }
-                if(groupType !== 'group') handoffGroupConnections(containing, child);
+        }
+        if(containing){
+            containing.items = containing.items || [];
+            if(!containing.items.includes(child.id)){
+                containing.items.push(child.id);
+                changed = true;
+                affectedGroupIds.add(containing.id);
             }
-            if(groupType === 'group' && childType !== 'image') syncNodeGroupMemberClass(child.id);
-        });
-    });
+            if(handoffExistingInputsToGroup(containing, [child])){
+                changed = true;
+                affectedGroupIds.add(containing.id);
+            }
+        }
+        syncNodeGroupMemberClass(child.id);
+    }
     if(changed){
         nodes.filter(n => n.type === 'promptGroup').forEach(g => {
             if(prunePromptGroupItems(g)){
@@ -49999,9 +50447,9 @@ function deleteSelectedNodes(){
         }
     };
     selected.forEach(collect);
-    toDelete.forEach(id => purgeNodeFromGroups(id));
+    const affected = new Set([...toDelete].flatMap(id => purgeNodeFromGroups(id)));
     toDelete.forEach(id => destroyLTXEditor(nodes.find(n => n.id === id)));
-    const neighborIds = consumerNeighborIdsAfterDelete(toDelete);
+    const neighborIds = [...affected, ...consumerNeighborIdsAfterDelete([...toDelete, ...affected])];
     nodes = nodes.filter(n => !toDelete.has(n.id));
     connections = connections.filter(c => !toDelete.has(c.from) && !toDelete.has(c.to));
     markIntentionalStructureDelete(toDelete);

@@ -18,6 +18,9 @@ import {
   isNiji7Model,
   normalizeNb3Mode,
   normalizeNb3Resolution,
+  pollRunningHubTask,
+  pollRunningHubAssets,
+  RunningHubPollDeferred,
   RUNNINGHUB_G2_OFFICIAL_I2I_PATH,
   RUNNINGHUB_G2_RATIOS,
   runStoryboardRunningHubG25Job,
@@ -41,11 +44,14 @@ import {
   initCanvasTaskLedger,
   readCanvasTask,
   saveCanvasTask,
+  saveCanvasTaskUpstreamId,
+  reserveCanvasSubmission,
+  type CanvasSlot,
 } from "./canvasTaskLedger.js";
 import { writeCanvasTaskResult } from "./canvasTaskWriteback.js";
 
 /** 与画布引擎 POST /api/canvas-image-tasks 请求体一致 */
-export type CanvasOnlineImagePayload = {
+export type CanvasOnlineImagePayload = CanvasSlot & {
   prompt?: string;
   model?: string;
   provider_id?: string;
@@ -109,6 +115,9 @@ type CanvasImageTask = {
   result: { images: string[]; url?: string; svgUrl?: string; model?: string } | null;
   error: string;
   canvasUpdatedAt?: number;
+  upstreamTaskId?: string;
+  retryPollAt?: number;
+  queryPath?: string;
 };
 
 const tasks = new Map<string, CanvasImageTask>();
@@ -352,6 +361,8 @@ export type CanvasImageBridgeDeps = {
       nodeId?: string;
       channel?: "edit" | "text-to-image";
       referenceCount?: number;
+      taskId?: string;
+      slotIndex?: number;
       params?: Record<string, unknown>;
     }
   ) => Promise<string>;
@@ -412,9 +423,9 @@ async function callSiteEditImage(
  * 无限画布 API 生成：有参考图时与主页「编辑模式 / GPT 编辑」相同（/api/edit-image + RunningHub）。
  * 仅无图纯文案时走文生图（/api/generate-image）。
  */
-function persistMetaFromPayload(req: Request, payload: CanvasOnlineImagePayload) {
+function persistMetaFromPayload(userId: string | undefined, payload: CanvasOnlineImagePayload, taskId?: string) {
   return {
-    userId: req.authUser?.id,
+    userId, taskId, slotIndex: payload.slotIndex,
     prompt: String(payload.prompt || "").trim(),
     model: String(payload.model || "").trim(),
     canvasId: String(payload.canvas_id || "").trim(),
@@ -434,7 +445,8 @@ function persistMetaFromPayload(req: Request, payload: CanvasOnlineImagePayload)
 async function executeCanvasGeneration(
   req: Request,
   payload: CanvasOnlineImagePayload,
-  deps: CanvasImageBridgeDeps
+  deps: CanvasImageBridgeDeps,
+  task?: CanvasImageTask,
 ): Promise<{ images: string[]; url: string; svgUrl?: string }> {
   const rawPrompt = String(payload.prompt || "").trim();
   const model = String(payload.model || "").trim();
@@ -448,7 +460,7 @@ async function executeCanvasGeneration(
     throw Object.assign(new Error("节点提示词包含未解析占位符，已拦截提交避免无效扣费"), { status: 400 });
   }
   const prompt = rawPrompt;
-  const persistMeta = persistMetaFromPayload(req, payload);
+  const persistMeta = persistMetaFromPayload(req.authUser?.id, payload, task?.id);
   const rawRefs = payload.reference_images || [];
   const refItems = rawRefs
     .map((r) => ({
@@ -472,6 +484,11 @@ async function executeCanvasGeneration(
     ? gpt2AspectRatioFromPayload(payload)
     : canvasRatioToAspectRatio(payload);
   const rhEnv = getStoryboardImageEnv();
+  const onUpstreamTaskId = (id: string) => {
+    if (!task) return;
+    task.upstreamTaskId = id;
+    saveCanvasTaskUpstreamId(deps.db, task.id, id, model === "seedream-5.5" ? "" : rhEnv?.queryPath);
+  };
   if (model === "seedream-5.5") {
     const rhEnv = getLayerDecomposeEnv();
     if (!rhEnv) throw new Error("未配置 RUNNINGHUB_API_KEY，无法使用 Seedream 5.5");
@@ -486,6 +503,7 @@ async function executeCanvasGeneration(
       background: payload.canvas_background,
     });
     const submitted = await submitLayerEditTask(rhEnv, body);
+    onUpstreamTaskId(submitted.taskId);
     const final = await waitForSeedreamTask(rhEnv, submitted.taskId);
     if (final.status !== "SUCCESS") throw new Error(final.error || "Seedream 5.5 生成失败");
     const localUrl = await deps.persistImage(final.resultUrl, { ...persistMeta, model });
@@ -511,6 +529,7 @@ async function executeCanvasGeneration(
       images: imageUrls.length,
     });
     const upstreamUrl = await runStoryboardRunningHubNiji7Job({
+      onUpstreamTaskId,
       prompt,
       aspect_ratio,
       chaos: niji.chaos,
@@ -538,6 +557,7 @@ async function executeCanvasGeneration(
       images: imageUrls.length,
     });
     const upstreamUrl = await runStoryboardRunningHubMjV81Job({
+      onUpstreamTaskId,
       prompt,
       aspect_ratio,
       chaos: mj.chaos,
@@ -569,6 +589,7 @@ async function executeCanvasGeneration(
       mode: g25Images.length ? "i2i" : "t2i",
     });
     const upstreamUrl = await runStoryboardRunningHubG25Job({
+      onUpstreamTaskId,
       prompt,
       images: g25Images,
       image_size: gpt2ImageSizeFromPayload(payload),
@@ -619,6 +640,7 @@ async function executeCanvasGeneration(
     });
 
     const nb3Result = await runStoryboardRunningHubNb3Job({
+      onUpstreamTaskId,
       prompt,
       image_inputs: nb3Images,
       video_input: videoInput || undefined,
@@ -636,26 +658,7 @@ async function executeCanvasGeneration(
       projectRoot: deps.projectRoot,
     });
 
-    const persistedImages: string[] = [];
-    for (const upstreamImageUrl of nb3Result.imageUrls) {
-      const localUrl = await deps.persistImage(upstreamImageUrl, persistMeta);
-      if (localUrl) persistedImages.push(localUrl);
-    }
-    let persistedSvgUrl = "";
-    if (nb3Result.svgUrl) {
-      persistedSvgUrl = await deps.persistImage(nb3Result.svgUrl, persistMeta);
-    }
-    if (persistedImages.length === 0 && persistedSvgUrl) {
-      persistedImages.push(persistedSvgUrl);
-    }
-    if (persistedImages.length === 0) {
-      throw new Error("Nano Banana 3 未返回可保存的结果文件");
-    }
-    return {
-      images: persistedImages,
-      url: persistedImages[0],
-      ...(persistedSvgUrl ? { svgUrl: persistedSvgUrl } : {}),
-    };
+    return persistImageAssets(nb3Result, persistMeta, deps);
   }
 
   if (imageUrls.length > 0) {
@@ -676,6 +679,7 @@ async function executeCanvasGeneration(
           g2_path: g2Path || rhEnv.gptPath,
         });
         upstreamUrl = await runStoryboardRunningHubG2Job({
+          onUpstreamTaskId,
           prompt: enrichedPrompt,
           images: imageUrls,
           image_size: gpt2ImageSizeFromPayload(payload),
@@ -699,6 +703,7 @@ async function executeCanvasGeneration(
           path: nanoPath || rhEnv.editPath,
         });
         upstreamUrl = await runStoryboardRunningHubJob({
+          onUpstreamTaskId,
           prompt: enrichedPrompt,
           images: imageUrls,
           image_size,
@@ -744,6 +749,7 @@ async function executeCanvasGeneration(
         aspect_ratio,
       });
       const upstreamUrl = await runStoryboardRunningHubG2TextJob({
+        onUpstreamTaskId,
         prompt,
         image_size: gpt2ImageSizeFromPayload(payload),
         aspect_ratio,
@@ -765,6 +771,7 @@ async function executeCanvasGeneration(
       path: nanoT2i || rhEnv.t2iPath,
     });
     const upstreamUrl = await runStoryboardRunningHubGenerateJob({
+      onUpstreamTaskId,
       prompt,
       image_size,
       aspect_ratio,
@@ -802,20 +809,67 @@ async function executeCanvasGeneration(
   return { images: [url], url };
 }
 
-async function runCanvasImageTask(
-  taskId: string,
-  req: Request,
-  payload: CanvasOnlineImagePayload,
-  deps: CanvasImageBridgeDeps
+async function persistImageAssets(
+  nb3Result: Awaited<ReturnType<typeof pollRunningHubAssets>>,
+  persistMeta: ReturnType<typeof persistMetaFromPayload>, deps: CanvasImageBridgeDeps,
 ) {
-  const task = tasks.get(taskId);
-  if (!task) return;
+  const persistedImages: string[] = [];
+  for (const upstreamImageUrl of nb3Result.imageUrls) {
+    const localUrl = await deps.persistImage(upstreamImageUrl, persistMeta);
+    if (localUrl) persistedImages.push(localUrl);
+  }
+  let persistedSvgUrl = "";
+  if (nb3Result.svgUrl) {
+    persistedSvgUrl = await deps.persistImage(nb3Result.svgUrl, persistMeta);
+  }
+  if (persistedImages.length === 0 && persistedSvgUrl) {
+    persistedImages.push(persistedSvgUrl);
+  }
+  if (persistedImages.length === 0) {
+    throw new Error("Nano Banana 3 未返回可保存的结果文件");
+  }
+  return {
+    images: persistedImages,
+    url: persistedImages[0],
+    ...(persistedSvgUrl ? { svgUrl: persistedSvgUrl } : {}),
+  };
+}
+
+// 恢复入口只查已付费任务，绝不重提。
+async function resumeCanvasImage(task: CanvasImageTask, deps: CanvasImageBridgeDeps) {
+  const { payload, upstreamTaskId } = task;
+  if (!upstreamTaskId) throw new Error("缺少图片上游任务 ID，未自动重提");
+  const model = String(payload.model || "").trim();
+  const meta = persistMetaFromPayload(task.userId, payload, task.id);
+  let url: string;
+  if (model === "seedream-5.5") {
+    const env = getLayerDecomposeEnv();
+    if (!env) throw new RunningHubPollDeferred("暂时无法恢复查询");
+    url = (await waitForSeedreamTask(env, upstreamTaskId)).resultUrl;
+  } else {
+    const env = getStoryboardImageEnv();
+    if (!env) throw new RunningHubPollDeferred("暂时无法恢复查询");
+    if (task.queryPath) env.queryPath = task.queryPath;
+    if (isNanoBanana3Model(model)) {
+      return persistImageAssets(await pollRunningHubAssets(env, upstreamTaskId, "canvas-image/recover"), meta, deps);
+    }
+    url = await pollRunningHubTask(env, upstreamTaskId, "canvas-image/recover");
+  }
+  const saved = await deps.persistImage(url, meta);
+  return { images: [saved], url: saved };
+}
+
+async function runCanvasImageTask(task: CanvasImageTask, deps: CanvasImageBridgeDeps, req?: Request) {
+  const { payload } = task;
+  delete task.retryPollAt;
   task.status = "running";
   task.updated_at = Date.now();
   persistImageTask(task, deps);
 
   try {
-    const result = await executeCanvasGeneration(req, payload, deps);
+    const result = req
+      ? await executeCanvasGeneration(req, payload, deps, task)
+      : await resumeCanvasImage(task, deps);
     task.status = "succeeded";
     task.result = { ...result, model: String(payload.model || "") };
     task.error = "";
@@ -826,7 +880,7 @@ async function runCanvasImageTask(
       userId: task.userId,
       kind: "image",
       urls: result.images,
-      svgUrl: result.svgUrl,
+      svgUrl: "svgUrl" in result ? result.svgUrl : undefined,
       prompt: String(payload.prompt || ""),
       model: String(payload.model || ""),
       taskId: task.id,
@@ -835,6 +889,10 @@ async function runCanvasImageTask(
     task.canvasUpdatedAt = writeback.updatedAt || undefined;
     persistImageTask(task, deps);
   } catch (e) {
+    if (e instanceof RunningHubPollDeferred && task.upstreamTaskId) {
+      task.retryPollAt = Date.now() + 30_000;
+      return;
+    }
     task.status = "failed";
     task.error = e instanceof Error ? e.message : String(e);
     task.updated_at = Date.now();
@@ -857,23 +915,22 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
   if (deps.db) initCanvasTaskLedger(deps.db);
   app.post("/api/canvas-image-tasks", ...(gate ? [gate] : []), (req, res) => {
     const payload = (req.body || {}) as CanvasOnlineImagePayload;
-    const taskId = `canvas_img_${uuidv4().replace(/-/g, "")}`;
-    const now = Date.now();
-    tasks.set(taskId, {
-      id: taskId,
-      userId: req.authUser?.id || "",
-      canvasId: String(payload.canvas_id || ""),
-      nodeId: String(payload.node_id || ""),
-      payload,
-      status: "queued",
-      created_at: now,
-      updated_at: now,
-      result: null,
-      error: "",
-    });
-    persistImageTask(tasks.get(taskId)!, deps);
-    void runCanvasImageTask(taskId, req, payload, deps);
-    res.json({ task_id: taskId, status: "queued" });
+    const userId = req.authUser?.id || "";
+    try {
+      const { task: record, replay } = reserveCanvasSubmission(deps.db, userId, "canvas-image", payload,
+        `canvas_img_${uuidv4().replace(/-/g, "")}`);
+      const active = tasks.get(record.id);
+      if (replay || active) return res.json({ task_id: record.id, status: active?.status ?? record.status });
+      const task: CanvasImageTask = {
+        ...record, payload, result: null, created_at: record.createdAt, updated_at: record.updatedAt,
+      };
+      tasks.set(task.id, task);
+      void runCanvasImageTask(task, deps, req);
+      res.json({ task_id: task.id, status: "queued" });
+    } catch (err) {
+      const status = Number((err as {status?: number}).status) || 500;
+      res.status(status).json({ error: status === 500 ? "无法保存图片任务，未发起付费提交" : (err as Error).message });
+    }
   });
 
   app.get("/api/canvas-image-tasks/:taskId", ...(gate ? [gate] : []), (req, res) => {
@@ -882,11 +939,14 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
     const task = memoryTask?.userId === userId
       ? memoryTask
       : readCanvasTask<CanvasImageTask["result"]>(deps.db, req.params.taskId, userId);
-    if (!task) {
+    if (!task || ("taskType" in task && task.taskType !== "canvas-image")) {
       return res.status(404).json({
         error: "画布任务不存在，可能服务已重启或任务已过期",
         status: "failed",
       });
+    }
+    if ("retryPollAt" in task && task.retryPollAt && Date.now() >= task.retryPollAt) {
+      void runCanvasImageTask(task, deps);
     }
     return res.json({
       id: task.id,
@@ -913,4 +973,21 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
       return res.status(status).json({ error: e instanceof Error ? e.message : "生图失败" });
     }
   });
+
+  return async () => {
+    const { db } = deps;
+    if (!db) return;
+    const rows = db.prepare(`SELECT task_id, user_id, upstream_query_path FROM canvas_tasks
+      WHERE task_type='canvas-image' AND status IN ('running','queued') AND upstream_task_id <> '' ORDER BY rowid`
+    ).all() as Array<{ task_id: string; user_id: string; upstream_query_path: string }>;
+    await Promise.all(rows.map(async row => {
+      if (tasks.has(row.task_id)) return;
+      const saved = readCanvasTask<CanvasImageTask["result"]>(db, row.task_id, row.user_id);
+      if (!saved) return;
+      const task = { ...saved, payload: saved.payload as CanvasOnlineImagePayload,
+        queryPath: row.upstream_query_path, created_at: saved.createdAt, updated_at: saved.updatedAt };
+      tasks.set(task.id, task);
+      await runCanvasImageTask(task, deps);
+    }));
+  };
 }

@@ -110,6 +110,7 @@ export function flushProposalWriteQueue(
 type ApplyBatchResult<T> = {
   skippedCount: number;
   failedExecution?: { nodeId: string; message: string; reason?: string };
+  awaitingTask?: boolean;
   choices: T[];
   droppedConnects?: number;
   idMap?: Record<string, string>;
@@ -128,7 +129,7 @@ export async function runProposalApply<T>(
     queue: ProposalWriteQueue;
   },
   allowRetry = false,
-): Promise<{ choices: T[]; idMap?: Record<string, string> } | 'rejected'> {
+): Promise<{ choices: T[]; idMap?: Record<string, string>; awaitingTask?: boolean } | 'rejected'> {
   if (proposal.status !== 'pending' && !(allowRetry && proposal.status === 'exec_failed')) return 'rejected';
   deps.update(proposal.id, { status: 'applying', error: '' });
   let choices: T[] = [];
@@ -139,6 +140,8 @@ export async function runProposalApply<T>(
     });
     choices = result.choices;
     idMap = result.idMap;
+    // 等待超时没有生成结论。保留 applying，重开由服务端任务账本对账。
+    if (result.awaitingTask && !result.failedExecution) return { choices, idMap, awaitingTask: true };
     const executionCount = proposal.actions.filter((action) => action.type === 'execute_node_skill').length;
     const droppedConnects = Math.max(0, Math.floor(Number(result.droppedConnects) || 0));
     deps.update(

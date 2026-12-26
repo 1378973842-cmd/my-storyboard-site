@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import { v4 as uuidv4 } from "uuid";
+import { remainingRunNodes, type AgentRunRecovery } from "../core/jobPlan";
 import {
-  isActiveAgentJob,
   isTerminalAgentJob,
   nextAgentJobStatus,
   type AgentJobEvent,
@@ -19,6 +19,7 @@ export type AgentJob = {
   request: Record<string, unknown>;
   result: Record<string, unknown>;
   observations: Array<Record<string, unknown>>;
+  recovery?: AgentRunRecovery;
   watching_node_ids: string[];
   watching_started_at: number;
   error: string;
@@ -203,17 +204,53 @@ export function listAgentJobs(
 ): AgentJob[] {
   const limit = Math.min(Math.max(Math.floor(Number(filter.limit) || 20), 1), 100);
   const conversationId = String(filter.conversationId || "").trim();
-  const rows = conversationId
-    ? db.prepare(
-      `SELECT * FROM canvas_agent_jobs WHERE user_id = ? AND conversation_id = ?
-       ORDER BY created_at DESC LIMIT ?`
-    ).all(userId, conversationId, limit) as JobRow[]
-    : db.prepare(
-      `SELECT * FROM canvas_agent_jobs WHERE user_id = ?
-       ORDER BY created_at DESC LIMIT ?`
-    ).all(userId, limit) as JobRow[];
-  const jobs = rows.map(rowToJob);
-  return filter.activeOnly ? jobs.filter((job) => isActiveAgentJob(job.status)) : jobs;
+  // 先过滤再限条数，避免最近的普通问答遮住仍在执行的作业。
+  const rows = db.prepare(`SELECT * FROM canvas_agent_jobs WHERE user_id = ?
+    ${conversationId ? 'AND conversation_id = ?' : ''}
+    ${filter.activeOnly ? "AND status IN ('queued','running','waiting_approval','executing')" : ''}
+    ORDER BY created_at DESC, rowid DESC LIMIT ?`
+  ).all(userId, ...(conversationId ? [conversationId] : []), limit) as JobRow[];
+  return rows.map(rowToJob);
+}
+
+/** 服务重启和刷新共用同一份付费任务证据。只返回本作业目标的状态，不暴露上游编号。 */
+export function reconcileAgentJob(
+  db: InstanceType<typeof Database>, job: AgentJob, boot = false,
+): AgentJob {
+  const interrupted = boot || isStaleAgentJob(job);
+  const settle = (error?: string) => transitionAgentJob(db, job.user_id, job.id, error ? 'fail' : 'finish',
+    { error, result: { recovered: true } }) || job;
+  const reason = boot ? '服务端重启，上一轮已中断' : '太久没有心跳：服务端重启或页面已关闭';
+  if (job.status === 'running' && interrupted) return settle(reason);
+  if (job.status !== 'executing') return job;
+  const targets = Array.isArray(job.result.runNodeIds) ? job.result.runNodeIds.map(String).filter(Boolean) : job.watching_node_ids;
+  if (!targets.length) return interrupted ? settle(reason) : job;
+  // 旧库未就绪时不给出可续跑证明。只有下游已受理、尚未生成观察的窗口也必须防重。
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='canvas_tasks'").get()) {
+    return interrupted ? settle('未能核实媒体任务账本，已停止自动恢复') : job;
+  }
+  const rows = db.prepare(`
+    SELECT node_id, status, upstream_task_id <> '' AS paid FROM canvas_tasks
+    WHERE user_id = ? AND canvas_id = ? AND node_id IN (SELECT value FROM json_each(?))
+      AND (created_at >= ? OR status IN ('queued', 'running')
+        OR (upstream_task_id <> '' AND status NOT IN ('succeeded', 'failed')))`
+  ).all(job.user_id, job.canvas_id, JSON.stringify(targets), job.created_at) as Array<{
+    node_id: string; status: string; paid: number;
+  }>;
+  const recovery: AgentRunRecovery = {
+    submittedNodeIds: [...new Set(rows.filter(row => row.paid || ['queued', 'running', 'succeeded', 'failed'].includes(row.status))
+      .map(row => row.node_id))],
+    pendingNodeIds: [...new Set(rows.filter(row => row.status === 'queued' || row.status === 'running'
+      || (row.paid && row.status !== 'succeeded' && row.status !== 'failed')).map(row => row.node_id))],
+  };
+  if (recovery.pendingNodeIds.length) return { ...job, recovery };
+  const failure = job.observations.find(item => item.outcome === 'failed' && targets.includes(String(item.nodeId)));
+  if (failure || rows.some(row => row.status === 'failed')) {
+    return settle(String(failure?.error || '部分生成任务失败，已提交的任务不会重复提交'));
+  }
+  if (!remainingRunNodes(targets, job.observations, recovery).length) return settle();
+  if (interrupted && (!boot || !rows.length)) return settle(reason);
+  return { ...job, recovery };
 }
 
 /**
@@ -231,6 +268,14 @@ export function transitionAgentJob(
   // 旧面板在普通追问前也会发送 superseded。
   if (event === 'finish' && patch.result?.superseded && current.status === 'waiting_approval'
     && current.result.proposalId) return current;
+  if (event === 'finish' && current.status === 'executing') {
+    if (patch.result?.superseded) return current;
+    const failure = current.observations.find(item => item.outcome === 'failed');
+    if (failure || ['failed', 'exec_failed'].includes(String(patch.result?.status))) {
+      event = 'fail';
+      patch = { ...patch, error: String(patch.error || failure?.error || '生成任务执行失败') };
+    }
+  }
   const next = nextAgentJobStatus(current.status, event);
   if (!next) return null;
   const now = Date.now();

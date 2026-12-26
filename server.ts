@@ -809,6 +809,7 @@ async function startServer() {
           count: 1,
           channel: meta.channel,
           referenceImages: meta.referenceCount,
+          taskId: meta.taskId, slotIndex: meta.slotIndex,
         });
       }
     } catch (error) {

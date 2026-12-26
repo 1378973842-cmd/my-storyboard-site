@@ -15,6 +15,8 @@ import {
   type LayerDecomposeEnv,
 } from "./runningHubLayerDecompose.js";
 
+import { queryRunningHubResult } from "./runningHubStoryboardImage.js";
+
 export const LAYER_EDIT_PATH = "/openapi/v2/seedream-v5.5/image-to-image";
 export const LAYER_EDIT_QUERY_PATH = "/openapi/v2/query";
 export const LAYER_EDIT_RESOLUTIONS = ["1K", "1.5K", "2K"] as const;
@@ -40,21 +42,13 @@ export async function waitForSeedreamTask(
   timeoutMs = 5 * 60 * 1000,
   pollMs = 2500
 ): Promise<{ status: string; resultUrl: string; error?: string }> {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    await new Promise((resolve) => setTimeout(resolve, pollMs));
-    const result = await queryLayerEditTask(env, taskId);
-    if (isLayerEditFailed(result.status)) {
-      return { status: "FAILED", resultUrl: "", error: result.error || "Seedream 任务失败" };
-    }
-    if (isLayerEditSuccess(result.status)) {
-      if (!result.resultUrl) {
-        return { status: "FAILED", resultUrl: "", error: "上游返回 SUCCESS 但没有结果图" };
-      }
-      return { status: "SUCCESS", resultUrl: result.resultUrl };
-    }
-  }
-  return { status: "FAILED", resultUrl: "", error: "Seedream 任务超时（5 分钟）" };
+  const raw = await queryRunningHubResult(
+    rhUrl(env, LAYER_EDIT_QUERY_PATH), rhHeaders(env), taskId, Date.now() + timeoutMs,
+    pollMs, Number(process.env.RUNNINGHUB_LAYER_HTTP_TIMEOUT_MS || 45000),
+  );
+  const resultUrl = pickLayerEditResultUrl(raw);
+  if (!resultUrl) throw new Error("上游返回 SUCCESS 但没有结果图");
+  return { status: "SUCCESS", resultUrl };
 }
 export const LAYER_EDIT_PROMPT_MAX = 5000;
 export const LAYER_EDIT_MAX_IMAGES = 10;

@@ -17,6 +17,8 @@ export type PersistImageMeta = {
   nodeId?: string;
   channel?: 'edit' | 'text-to-image';
   referenceCount?: number;
+  taskId?: string;
+  slotIndex?: number;
   recordGeneration?: boolean;
 };
 

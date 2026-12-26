@@ -24,11 +24,18 @@ export function observedNodeIds(
   return done;
 }
 
-/** 关页或中断之后，从第几步继续。 */
+/** 一个槽位已受理就不能重发整组。任务由画布轮询接管，无须把上游编号交给面板。 */
+export type AgentRunRecovery = {
+  submittedNodeIds: string[];
+  pendingNodeIds: string[];
+};
+
 export function remainingRunNodes(
   runNodeIds: readonly string[],
   observations: ReadonlyArray<Record<string, unknown>> | undefined,
+  recovery?: AgentRunRecovery,
 ): string[] {
   const done = observedNodeIds(observations);
-  return runNodeIds.filter((id) => !done.has(id));
+  for (const id of recovery?.submittedNodeIds || []) done.add(id);
+  return [...new Set(runNodeIds)].filter((id) => !done.has(id));
 }
