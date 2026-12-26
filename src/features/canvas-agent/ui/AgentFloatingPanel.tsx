@@ -54,7 +54,7 @@ import { isInfiniteCanvasEditorOpen, waitForSavedTextNode, applyServerCanvasMuta
 import { CANVAS_GENERATOR_TYPES, approvalNodePreviews, editApprovalParameter, type ApprovalControl, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
 import { referenceClampLabels } from '../core/referencePrompt';
-import { approveRunCard, askUploadReferences, parseAskAnswer, parseAskAnswers } from '../core/askCard';
+import { approveRunCard, askUploadReferences, resolveTaskTitle, parseAskAnswer, parseAskAnswers } from '../core/askCard';
 import { pendingExecutionFeedback, proposalWaitsForClick } from '../core/proposal';
 import {
   deliverProposalDone,
@@ -136,7 +136,7 @@ function TaskProgressCard({ progress, running }: { progress: TaskProgress; runni
       <header>
         <strong title={progress.title}>任务：{progress.title}</strong>
         <span role="status" data-state={status}>
-          · {{ running: '进行中', pending: '待执行', completed: '已完成' }[status]} {count}/{progress.steps.length}
+          · {{ running: '进行中', pending: '待执行', completed: '已完成', cancelled: '已取消' }[status]} {count}/{progress.steps.length}
         </span>
       </header>
       <ol>
@@ -2544,12 +2544,7 @@ export function AgentFloatingPanel({
         historySeq: historySeqRef.current++,
       };
       if (title === '探索创作方向' && text) {
-        const cleanTitle = text
-          .replace(/\{\{[^{}]*\}\}/g, ' ')
-          .replace(/\{\{[^{}]*$/, ' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        if (cleanTitle) setTitle(cleanTitle.slice(0, 28));
+        setTitle(resolveTaskTitle({ text }));
       }
       setMessages((items) => (text && !regenerate ? [...items, userMessage, assistantMessage] : [...items, assistantMessage]));
       if (!isFromQueue) {

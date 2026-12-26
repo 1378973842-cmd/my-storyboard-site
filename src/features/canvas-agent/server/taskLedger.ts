@@ -549,6 +549,15 @@ export function readRefsArtifactStats(
   }
 }
 
+/** 共享画布上的旧稿、其他会话的覆盖、空文件均不能证明本次写作已完成。 */
+export function taskDocumentWritten(conversationId: string, canvasId: string, kind: 'draft' | 'storyboard', since: number) {
+  const name = ARTIFACT_FILES[kind];
+  const loc = resolveArtifactLocation(conversationId, name, canvasId);
+  const version = getFileVersionEntry(loc.dir, name);
+  return version.updatedByConversationId === conversationId && version.updatedAt >= since
+    && !!readTaskArtifact(conversationId, kind, canvasId).trim();
+}
+
 export function readTaskArtifact(
   conversationId: string,
   kind: TaskArtifactKind,

@@ -13,6 +13,7 @@ export function mergeTaskProgress(current?: TaskProgress, incoming?: TaskProgres
 }
 
 export function progressStatus(progress: TaskProgress, running: boolean): TaskProgress['status'] {
+  if (progress.status === 'cancelled') return 'cancelled';
   return progress.steps.every(step => step.done) ? 'completed' : running ? 'running' : 'pending';
 }
 

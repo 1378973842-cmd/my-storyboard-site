@@ -223,7 +223,7 @@ export function formatTaskSpecContext(spec?: TaskSpec): string {
 export function formatPendingProgressContext(
   progress?: TaskProgress, directNodes: CanvasNodeSnapshot[] = [], recovery?: Pick<RecoveryInput, 'media' | 'watch'>,
 ): string {
-  if (!progress || progress.status === 'completed') return '';
+  if (!progress || progress.status === 'completed' || progress.status === 'cancelled') return '';
   const { steps, status } = progress;
   const count = steps.filter(step => step.done).length;
   const title = progressText(progress.title) || '制作任务';

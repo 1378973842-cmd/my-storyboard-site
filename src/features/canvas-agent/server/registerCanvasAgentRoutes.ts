@@ -22,7 +22,7 @@ import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
 
 
 
-import { askUploadReferences, collectAskCards, containsPlan, formatAskAnswerForLlm, normalizeAskCards, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
+import { resolveTaskTitle, stepPhase, askUploadReferences, collectAskCards, containsPlan, formatAskAnswerForLlm, normalizeAskCards, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
 import { actionReasonText, interpretCanvasProposalText, normalizeCanvasActions, recoverCanvasProposalSummary, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
 import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { mediaRunState, parseRunStates } from '../core/effectLedger.js';
@@ -43,7 +43,7 @@ import { turnStatePrefix } from '../core/turnState.js';
 import type { ActionProposal, CanvasAction, CanvasNodeSnapshot } from '../types.js';
 import { appendCanvasAgentMessage, discardPendingRunProposals, getOwnedCanvasAgentConversation, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, setAutoCanvasAgentConversationTitle, type CanvasAgentConversation } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
-import { AssetSpecError, assertCreationSpec, assertAgentCanvasWrite, assertLedgerWriteAllowed, creationTitle, executeLiveTool, groupedCreationOps, hasChangedRunConfig, type LiveToolContext } from './liveToolExecutor.js';
+import { AssetSpecError, assertCreationSpec, assertAgentCanvasWrite, assertLedgerWriteAllowed, creationTitle, executeLiveTool, groupedCreationOps, hasChangedRunConfig, productionDisplaySpec, productionDisplaySteps, type LiveToolContext } from './liveToolExecutor.js';
 import { initCanvasAgentTraceSchema, recordAgentTrace, type AgentTraceInput } from './agentTraceStore.js';
 import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
 import { countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
@@ -826,7 +826,6 @@ export function registerCanvasAgentRoutes(
       notifyArtifactsUpdated();
       return state;
     };
-    const ensureTask = notifying(ensureLedger);
     const completeTaskStep = notifying(completeStep);
     const reopenTaskStep = notifying(reopenStep);
     const setTaskNextAction = notifying(saveNextAction);
@@ -1284,8 +1283,9 @@ export function registerCanvasAgentRoutes(
         : '');
     // 通用编排、旧阶段标记和 videoShape 均不自动立项；普通工程由显式工具启动。
     const autoTask = conversation && explicitProductionSkill && !taskBefore
-      ? ensureTask(conversation.id, {
-        title: turnMessage.replace(/^\[\[自动\]\]\s*/, '').slice(0, 40) || '制作任务',
+      ? ensureLedger(conversation.id, {
+        title: resolveTaskTitle({ title: planAnswer ? stageData.taskSpec?.title : undefined,
+          text: turnMessage || planContext, fallback: '影视作品制作' }),
         goal: turnMessage.slice(0, 2000),
         skill: effectivePlaybookId,
         canvasId: conversation.canvas_id,
@@ -1294,6 +1294,7 @@ export function registerCanvasAgentRoutes(
       })
       : null;
     bindAcceptedPlan(autoTask);
+    if (autoTask) notifyArtifactsUpdated();
     if (autoTask && conversation && Object.keys(gateFacts).length) {
       updateTaskFacts(conversation.id, gateFacts);
       autoTask.facts = { ...gateFacts };
@@ -1814,11 +1815,12 @@ export function registerCanvasAgentRoutes(
     const automatic = turnMessage.startsWith('[[自动]]');
     const wakeResults = automatic ? [...turnMessage.matchAll(/(已生成|生成失败)：(.+?)（id=([\w-]+)，type=([\w-]+)）/g)] : [];
     const failedIds = new Set(wakeResults.filter(m => m[1] === '生成失败').map(m => m[3]));
-    const taskNodes = snapshot?.directNodes || snapshot?.productionNodes || [];
+    const taskCancelled = snapshot?.progress.status === 'cancelled';
+    const taskNodes = taskCancelled ? [] : snapshot?.directNodes || snapshot?.productionNodes || [];
     const taskImages = taskNodes.filter(n => ['generator', 'image'].includes(n.type)
       && !['shot', 'delivery'].includes(String(n.agentAssetKind)) && !n.chatUpload);
     const single = snapshot?.singleMedia;
-    const reviewTask = taskForTurn?.id || (!single && snapshot?.progress.taskId) || stageData.taskSpec?.taskId;
+    const reviewTask = taskCancelled ? undefined : taskForTurn?.id || (!single && snapshot?.progress.taskId) || stageData.taskSpec?.taskId;
     const priorBatch = stageData.facts.referenceBatch as { taskId?: string; rows?: ReferenceReview[] } | undefined;
     const savedRows = reviewTask && priorBatch?.taskId === reviewTask && Array.isArray(priorBatch.rows)
       ? priorBatch.rows.filter(row => typeof row?.id === 'string') : [];
@@ -1828,14 +1830,14 @@ export function registerCanvasAgentRoutes(
     const watchedIds = watch?.watching_node_ids || [];
     const videoTaskId = reviewTask || conversation?.id || '';
     const priorWave = stageData.facts.videoWave as VideoWave | undefined;
-    const wave: VideoWave = !cancelMarker && priorWave?.taskId === videoTaskId && Array.isArray(priorWave.deferred)
+    const wave: VideoWave = !taskCancelled && !cancelMarker && priorWave?.taskId === videoTaskId && Array.isArray(priorWave.deferred)
       && priorWave.deferred.every(row => typeof row?.id === 'string' && Array.isArray(row.upstream))
       ? priorWave : { taskId: videoTaskId, signature: '', deferred: [] };
     const completedSources = watchedIds.filter(id => wakeIds.includes(id) && !failedIds.has(id) && runStates[id] !== 'failed'
       && observedById.get(id)?.type === 'video' && currentMediaReady(observedById.get(id)));
     const wakeSignature = watch && completedSources.length ? reviewStamp([watch.id, ...completedSources.sort()]) : '';
     if (watchedIds.some(id => wakeIds.includes(id))) wakeIds.push(...watchedIds);
-    const batchIds = [
+    const batchIds = taskCancelled ? [] : [
       ...wakeIds, ...(stageData.taskSpec?.taskId === reviewTask ? stageData.taskSpec?.refNodeIds || [] : []),
       ...(taskForTurn && conversation ? [...anchorIds, ...declaredNodeIds(readTaskArtifact(conversation.id, 'anchors'))] : []),
       ...taskImages.map(n => n.id), ...savedRows.map(row => row.id),
@@ -1962,8 +1964,8 @@ export function registerCanvasAgentRoutes(
     const currentVideoContext = isVideoPromptEditTurn
       ? `\n\n[current_video_node]\nid=${String(existingVideoNode?.id || '')}\nprompt=${String(existingVideoNode?.prompt || '')}`
       : '';
-    const confirmedSplit = Boolean(snapshot?.directNodes && snapshot.progress.status !== 'completed'
-      && snapshot.progress.steps.some(step => step.id === 'composite'));
+    const confirmedSplit = Boolean(!taskCancelled && snapshot?.directNodes && snapshot.progress.status !== 'completed'
+      && snapshot.progress.steps.some(step => stepPhase(step) === 'composite'));
     const splitInstruction = confirmedSplit || automatic || firstAnswer || continueJobId || taskForTurn
       || requestedPlaybookId || directIntent || pendingAsks.length ? '' : splitPlanInstruction(turnMessage, videoPlan);
     const splitPlanFirst = Boolean(splitInstruction);
@@ -2522,21 +2524,22 @@ export function registerCanvasAgentRoutes(
     const recoveryJobs = db && conversation
       ? readRecoveryJobs(db, req.authUser?.id || '', conversation.id, conversation.canvas_id, jobId) : undefined;
     const recovery = buildPreviousTurnRecovery({
-      task: conversation ? readTaskState(conversation.id) : null,
-      facts: gateFacts,
+      task: !taskCancelled && conversation ? readTaskState(conversation.id) : null,
+      facts: taskCancelled ? {} : gateFacts,
       nodes: observedById,
       compact: Boolean(compacted.digest),
       ...recoveryJobs,
+      ...(taskCancelled ? { approvals: [] } : {}),
     });
     const spec = activeTaskSpec(stageData.taskSpec, snapshot, liveCanvasForVideoEdit);
     const autoReview = automatic && reviewTurn ? {
       spec,
-      videoAction: spec?.steps?.find(step => step.id === 'video')?.action
-        || (snapshot?.directNodes ? snapshot.progress.steps.find(step => step.id === 'video')?.action : undefined),
+      videoAction: spec?.steps?.filter(step => stepPhase(step) === 'video').map(step => step.action).join('；')
+        || (snapshot?.directNodes ? snapshot.progress.steps.find(step => stepPhase(step) === 'video')?.action : undefined),
     } : undefined;
-    const lightTask = !taskBefore && !autoTask && Boolean(spec || ((snapshot?.directNodes || single) && snapshot.progress.status !== 'completed'));
+    const lightTask = !taskCancelled && !taskBefore && !autoTask && Boolean(spec || ((snapshot?.directNodes || single) && snapshot.progress.status !== 'completed'));
     const earlierText = buildCompactSummaryReminder(compacted.digest, workflowActiveForPrompt, lightTask);
-    const taskSummary = taskStatePrompt(taskForTurn, liveCanvasForVideoEdit?.nodes, [
+    const taskSummary = taskCancelled ? '\n\n[当前任务] 用户已拒绝本次审批，任务已取消，保留节点。不要主动续作或再次送审。' : taskStatePrompt(taskForTurn, liveCanvasForVideoEdit?.nodes, [
       ...recordedNodeIds, ...batchIds, ...wave.deferred.map(row => row.id),
       ...(recoveryJobs?.approvals || []), ...(recoveryJobs?.watch?.watching_node_ids || []),
     ]);
@@ -2546,7 +2549,7 @@ export function registerCanvasAgentRoutes(
       + referenceReviewRules(reviewTurn || reviews.some(r => r.status !== 'ok') ? reviews : [], [...failedIds],
         pendingIds.length ? autoReview : undefined);
     // 计划回执、参考图自动唤醒通常没有视频关键词，仍需沿用已确认的轻量视频策略。
-    const pendingPlanVideo = snapshot?.directNodes && snapshot.progress.steps.some(step => step.id === 'video' && !step.done);
+    const pendingPlanVideo = !taskCancelled && snapshot?.directNodes && snapshot.progress.steps.some(step => stepPhase(step) === 'video' && !step.done);
     const activeMediaIds = new Set([...(single?.ready ? [single.node.id] : []), ...wakeIds]);
     const mediaIds = new Set([...activeMediaIds, ...currentTurnCitedIds, ...selectedNodeIds, ...taskNodes.map(n => n.id)]);
     const deliveryMedia = [...mediaIds].flatMap(id => {
@@ -2572,7 +2575,7 @@ export function registerCanvasAgentRoutes(
     const accepting = answers.length > 0 && !uploadRefs && !single?.versionChanged
       && answers.every(a => !a.skipped && (a.mode === 'single' || a.mode === 'multiple'))
       && !deliveryBlocked(answerText, true);
-    const eligible = single?.ready && snapshot.progress.status !== 'completed' && !cancelMarker
+    const eligible = !taskCancelled && single?.ready && snapshot.progress.status !== 'completed' && !cancelMarker
       && !editedOutputs.has(single.node.id) && !failedIds.size && (!runStates[single.node.id] || runStates[single.node.id] === 'generated');
     const handoff = eligible && (automatic
         ? (single.manual || (watch && watch.watching_started_at >= single.since && watchedIds.includes(single.node.id)))
@@ -2583,6 +2586,10 @@ export function registerCanvasAgentRoutes(
     videoRules += mediaTurnContext(activityCanvasId, deliveryMedia.slice(0, 12),
       Boolean(turnMessage && !automatic && !continueJobId && !answers.length),
       handoff && single.reviewed && !automatic ? single.node.id : undefined);
+    if (!taskCancelled && snapshot?.deliveryVersions?.length && snapshot.progress.status !== 'completed') {
+      const targets = snapshot.deliveryVersions.map(v => `canvas://${activityCanvasId}/${v.id}`);
+      videoRules += '\n仅在正式交付时，在最终正文为每个交付物附 [作品标题](对应地址)，检查、待修或失败时不附。地址：' + targets.join('、');
+    }
     if (handoff) videoRules += `\n正式交付时在最终正文中附一次 [作品标题](${handoff})，标题用实际作品名。只检查、待修或失败时不要附交付链接。`;
     const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}${workspaceSignals}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(model);
@@ -2949,6 +2956,7 @@ export function registerCanvasAgentRoutes(
         }))
         : [];
       const liveToolContext: LiveToolContext = {
+        acceptedPlanId: planAnswer?.selected[0] === '同意开始' ? planAnswer.cardId : undefined,
         styleSentence: spec?.styleSentence,
         userId: req.authUser?.id || '',
         canvasId: conversation?.canvas_id || '',
@@ -3118,7 +3126,7 @@ export function registerCanvasAgentRoutes(
       let executedToolThisTurn = false;
       let continuationRounds = 0;
       let lastSafeAction = '';
-      const rejectedRunCard = askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '拒绝';
+      const rejectedRunCard = answers.some(a => a.mode === 'approve_run_node' && a.selected[0] === '拒绝');
       let liveEngineHandled = false;
       const liveHistoryStart = messages.length;
       if (!isSelfCheckRuntime) {
@@ -3580,8 +3588,9 @@ export function registerCanvasAgentRoutes(
             let label = '';
             if (call.function.name === 'start_production_task') {
               const resolvedSkill = String(args.skill || effectivePlaybookId || '').trim() || 'basic-video-production';
-              const state = ensureTask(conversation.id, {
-                title: String(args.title || ''),
+              const steps = productionDisplaySteps(args);
+              const state = ensureLedger(conversation.id, {
+                title: resolveTaskTitle({ title: String(args.title || ''), text: String(args.goal || args.title || ''), fallback: '影视作品制作' }),
                 goal: String(args.goal || ''),
                 skill: resolvedSkill,
               });
@@ -3591,6 +3600,7 @@ export function registerCanvasAgentRoutes(
               if (db) {
                 try {
                   writeConversationStageData(db, req.authUser?.id || '', conversation.id, {
+                    taskSpec: productionDisplaySpec(db, req.authUser?.id || '', conversation.id, state, steps),
                     stage: TASK_STAGE[state.current] || 'direction',
                     ...(persistedSkill ? { playbookId: persistedSkill } : {}),
                   });
@@ -3601,8 +3611,9 @@ export function registerCanvasAgentRoutes(
                        WHERE id = ? AND user_id = ?`,
                     ).run(persistedSkill, conversation.id, req.authUser?.id || '');
                   }
-                } catch { /* 兼容旧库字段 */ }
+                } catch (error) { if (steps) throw error; /* 兼容旧库字段 */ }
               }
+              notifyArtifactsUpdated();
               label = `任务账本：${state.title}（当前 ${state.preparing ? '准备阶段' : stepLabel(state.current)}）`;
               taskNotice = `任务已建立：${state.title}。当前位置：${state.preparing ? '准备阶段（先确认参数）' : stepLabel(state.current)}。`;
             } else if (call.function.name === 'set_next_action') {
@@ -5703,22 +5714,33 @@ export function registerCanvasAgentRoutes(
           && !persistedToolLogs.some(log => log.state === 'failed') && !completed.toolLogs?.some(log => log.state === 'failed');
         // 自动唤醒只返回孤立预览链接时，仍等正式交付正文。
         const finalText = automatic && !persistedText.replace(/\[[^\]\n]+\]\([^)]+\)/g, '').trim() ? '' : persistedText;
-        if (cleanTurn && eligible && !compositeIds.size && (handoff || completed.toolLogs?.some(log => log.name === 'view_video'))) {
+        const canDeliver = cleanTurn && !taskCancelled && !waiting && !cancelMarker && !failedIds.size && !rejectedRunCard
+          && (!answers.length || accepting) && getAgentJob(db, userId, jobId)?.status === 'running';
+        if (canDeliver && snapshot?.deliveryVersions?.length && !compositeIds.size) {
+          // 同一批交付物必须全部有正式胶囊，核验期间任一输出或配置改变都不发回执。
+          const versions = snapshot.deliveryVersions;
           const fresh = readProgressSnapshot(db, userId, conversation, false);
-          if (fresh?.progress.status !== 'completed' && getAgentJob(db, userId, jobId)?.status === 'running') {
+          if (fresh?.progress.taskId === snapshot.progress.taskId && fresh.progress.status !== 'cancelled'
+            && fresh.deliveryVersions?.length === versions.length && versions.every((v, index) =>
+              !editedOutputs.has(v.id) && sameMediaVersion(v, fresh.deliveryVersions?.[index])
+              && formalDelivery(finalText, `canvas://${conversation.canvas_id}/${v.id}`))) {
+            receipt = { mediaVersion: versions[0], deliveredMediaIds: versions.map(v => v.id),
+              ...(versions.length > 1 ? { mediaVersions: versions } : {}) };
+          }
+        } else if (cleanTurn && eligible && !compositeIds.size && (handoff || completed.toolLogs?.some(log => log.name === 'view_video'))) {
+          const fresh = readProgressSnapshot(db, userId, conversation, false);
+          if (fresh?.progress.status !== 'completed' && fresh?.progress.status !== 'cancelled' && getAgentJob(db, userId, jobId)?.status === 'running') {
             receipt = singleMediaReceipt(single, fresh?.singleMedia, handoff, finalText, completed.toolLogs, waiting);
           }
-        } else if (cleanTurn && !waiting && !cancelMarker && !failedIds.size && !rejectedRunCard
-          && (!answers.length || accepting) && compositeBefore && snapshot?.directNodes
-          && snapshot.progress.steps.some(step => step.id === 'composite')
-          && formalDelivery(finalText, `canvas://${conversation.canvas_id}/${compositeBefore.id}`)
-          && getAgentJob(db, userId, jobId)?.status === 'running') {
+        } else if (canDeliver && compositeBefore && snapshot && (snapshot.directNodes || snapshot.productionNodes)
+          && snapshot.progress.steps.some(step => stepPhase(step) === 'composite')
+          && formalDelivery(finalText, `canvas://${conversation.canvas_id}/${compositeBefore.id}`)) {
           const target = compositeBefore;
           const fresh = readProgressSnapshot(db, userId, conversation, false);
           const current = compositeIds.size
             ? compositeVersion((readCanvasNodes() as CanvasNodeSnapshot[]).find(node => node.id === target.id))
             : fresh?.composite;
-          if (fresh?.progress.taskId === snapshot.progress.taskId && sameMediaVersion(target, current)) {
+          if (fresh?.progress.taskId === snapshot.progress.taskId && fresh.progress.status !== 'cancelled' && sameMediaVersion(target, current)) {
             receipt = { mediaVersion: target, deliveredMediaIds: [target.id] };
           }
         }

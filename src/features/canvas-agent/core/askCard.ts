@@ -9,9 +9,19 @@ export type AskOption =
   | { type: 'text'; label: string }
   | { type: 'input'; placeholder?: string };
 
+// 有 phase 的新步骤按原顺序展示。历史卡只有 id，继续由原投影器推断阶段和顺序。
+export const TASK_PHASES = ['draft', 'storyboard', 'character', 'scene', 'prop', 'generator', 'video', 'composite'] as const;
+export type TaskPhase = typeof TASK_PHASES[number];
+export type DisplayStep = { id: string; phase: TaskPhase; label: string; action: string; count?: number };
+type LegacyStep = { id: 'generator' | 'video' | 'composite'; phase?: undefined; label: string; action: string };
+
+export function stepPhase(step: { id: string; phase?: string }) {
+  return step.phase ?? step.id;
+}
+
 export type PlanSpec = {
   title?: string;
-  steps?: Array<{ id: 'generator' | 'video' | 'composite'; label: string; action: string }>;
+  steps?: DisplayStep[] | LegacyStep[];
   model?: string;
   duration?: number;
   ratio?: string;
@@ -96,6 +106,82 @@ export function planDisplayTitle(value: unknown): string {
   return /^(成片目标|主要步骤|交付规格|执行计划|制作计划|方案概述|项目概述|制作步骤|交付标准)$/.test(title) ? '' : title;
 }
 
+/** 会话首条、计划和任务卡共用。仅处理展示标题，不把清洗后的字串回写用户正文。 */
+export function resolveTaskTitle(input: {
+  title?: string; text?: string; context?: string; nodeTitles?: string[]; fallback?: string; legacy?: boolean;
+}): string {
+  const scrub = (s: string) => s.replace(/\{\{[^{}]*(?:\}\}|$)|https?:\/\/\S+|@\S+|\[\[自动\]\]/gi, ' ')
+    .replace(/(?:使用|采用|用)?(?:模型\s*[:：]?\s*)?(?<![a-z])(?:hailuo|seedance|happywan|kling|veo|sora|wan|gpt-image)[a-z0-9_.-]*(?:\s+(?:standard|pro|fast|prime|\d+(?:\.\d+)?))?/gi, ' ')
+    .replace(/(?:使用|采用|用)?(?:模型\s*[:：]\s*[\w.-]+|海螺|即梦|可灵)(?:\s*[\d.]+)?/gi, ' ')
+    .replace(/(?:时长|分辨率|画幅|比例)?\s*\d+(?:\.\d+)?\s*(?:秒钟?|分钟|s\b|p\b|k\b|[:：x×]\s*\d+)|[*#~]/gi, ' ')
+    .replace(/\s+/g, ' ').trim();
+  const raw = scrub(input.text || '');
+  const fallback = input.fallback || (/动画|短片|视频|成片/.test(raw) ? '动画短片制作'
+    : /分镜/.test(raw) ? '分镜脚本创作' : /剧本|故事/.test(raw) ? '故事剧本创作'
+    : /图片|绘制|插画|生图|图标|海报|立绘|三视图|背景图/.test(raw) ? '创意图片制作' : '创作需求讨论');
+  const usable = (value: string) => {
+    const name = planDisplayTitle(scrub(value).replace(/^[《「“\s]+|[》」”\s。]+$/gu, ''));
+    if (!name || [...name].length > 16 || !/\p{L}/u.test(name) || /\.(?:md|json|txt)\b/i.test(name)
+      || /[，,。！？!?；;:：\/\\_{}]|^(?:请|帮我|我要|我想|未命名|新建|制作任务|探索创作方向)|^(?:图片|视频|生图|生成|修图|文本|分镜|成片|参考图)(?:节点)?\s*\d*$/.test(name)) return '';
+    if (input.legacy || [...name].length >= 6) return name;
+    if ([...name].length < 2) return '';
+    if (/动画|短片|视频|剧本|分镜|图片|图标|海报|立绘|三视图|背景图/.test(name) && [...name].length >= 4) return name + '制作';
+    return name + (/分镜/.test(fallback) ? '分镜设计' : /剧本/.test(fallback) ? '剧本创作'
+      : /图片/.test(fallback) ? '图片制作' : /影视|视频|动画|短片|成片/.test(fallback) ? '短片制作' : '创作计划');
+  };
+  const text = [input.context, input.text].filter(Boolean).join('\n');
+  const named = [input.title, text.match(/《([^》\n]+)》/)?.[1],
+    ...text.split(/\r?\n/).filter(line => /^\s*#{1,4}\s+/.test(line)), ...(input.nodeTitles || [])];
+  for (const value of named) {
+    const title = value && usable(value);
+    if (title) return title;
+  }
+  if (!raw) return input.fallback || '未命名对话';
+  const subject = raw.replace(/^(?:(?:你好|请你?|麻烦你?|帮我|给我|为我|我想要?|需要|我要|能不能|可以|试着|参考|根据|用|做出?|生成|创作|创建|制作|绘制|画|设计|一个|一部|一条|一段|一张|一支|一幅|关于|的)[\s，,、：:。]*)+/, '')
+    .split(/[，,。！？!?；;：:\n]/)[0].replace(/\s+/g, '');
+  const topic = subject.replace(/(?:的)?(?:电影感)?(?:动画短片|短视频|短片|视频|动画|图片|插画|图标|海报|立绘|三视图|背景图|剧本|分镜脚本|分镜)(?:制作|创作)?$/, '');
+  if (!topic || /^(.)\1{5,}$/u.test(topic) || /(?:怎么|什么|看看|适合|能否|一下|帮我|要求|希望|提示词|使用模型)/.test(topic)) return fallback;
+  if (topic !== subject) {
+    const name = usable(subject);
+    if (name && [...subject].length >= 6) return name;
+  }
+  if ([...topic].length > 12) return fallback;
+  if (topic === subject && !/(?:制作|创作|生成|设计|计划)$/.test(topic) && [...topic].length >= 6 && /短片|图片|剧本|分镜/.test(fallback)) {
+    return usable(topic + fallback.slice(-4)) || fallback;
+  }
+  return usable(topic) || fallback;
+}
+
+/** 每个阶段必须能绑定独立的产物集合。整批图与分角色的图不可重复计数。 */
+export function displaySteps(value: unknown): DisplayStep[] | undefined {
+  if (!Array.isArray(value) || !value.length || value.length > 6) return;
+  const steps: DisplayStep[] = [];
+  for (const item of value) {
+    const { id, phase, label, action, count } = record(item);
+    const kind = TASK_PHASES.find(name => name === phase);
+    if (!kind || typeof id !== 'string' || !/^[a-zA-Z][\w-]{0,39}$/.test(id)
+      || steps.some(step => step.id === id)
+      || (['draft', 'storyboard', 'composite'].includes(kind) && (steps.some(step => step.phase === kind) || count != null))
+      || (count != null && (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1))
+      || typeof label !== 'string' || !/^\p{Script=Han}{1,4}$/u.test(label.trim())
+      || typeof action !== 'string' || [...action.trim()].length > 48) return;
+    const text = displayText(action, 48);
+    if (!text || /^(待定|确认|交付|执行|完成|继续|无|讨论方向|确认需求|等待审批|待确认)$/.test(text)) return;
+    steps.push({ id, phase: kind, label: label.trim(), action: text, ...(typeof count === 'number' ? { count } : {}) });
+  }
+  const has = (phase: TaskPhase) => steps.some(s => s.phase === phase);
+  if (has('generator') && (has('character') || has('scene') || has('prop'))) return;
+  const last = steps.at(-1)!.phase;
+  if (has('composite') && last !== 'composite') return;
+  return steps;
+}
+
+export const STEP_GUIDE = '按实际产物顺序列 1–6 步。重复的图片或视频阶段按落板顺序分别计数，文档和拼接不可重复。用唯一 id、phase、1–4 字中文 label 和最多 48 字的具体 action。图片整批用 generator 或按建节点的 assetKind 分列 character/scene/prop，两种方式不能混用。最后一步必须对应交付物，纯出图可用 character、scene 或 prop 收尾，有 composite 时须放最后。';
+
+function usesPhases(steps: unknown) {
+  return Array.isArray(steps) && steps.some(item => 'phase' in record(item));
+}
+
 /** 卡片只提供创作规格与展示文案。任务身份、进度、节点归属和授权均由服务端确定。 */
 export function normalizePlanSpec(input: unknown): PlanSpec {
   const raw = record(input);
@@ -105,8 +191,11 @@ export function normalizePlanSpec(input: unknown): PlanSpec {
     && [...value].length <= limit;
   const title = planDisplayTitle(raw.title);
   if (title) spec.title = title;
-  if (Array.isArray(raw.steps)) {
-    const steps: NonNullable<PlanSpec['steps']> = [];
+  if (usesPhases(raw.steps)) {
+    const steps = displaySteps(raw.steps);
+    if (steps) spec.steps = steps;
+  } else if (Array.isArray(raw.steps)) {
+    const steps: LegacyStep[] = [];
     for (const item of raw.steps) {
       const row = record(item);
       const id = row.id;
@@ -151,6 +240,7 @@ export function readPlanCard(input: unknown): { plan?: AskCard; issue?: string }
   if (!context) return { issue: '计划正文 context 不能为空' };
   if (context.length > 4000) return { issue: '计划正文 context 超过 4000 字符' };
   const spec = normalizePlanSpec(raw.spec);
+  if (usesPhases(record(raw.spec).steps) && !spec.steps) return { issue: STEP_GUIDE };
   return { plan: {
     ...(Object.keys(spec).length ? { spec } : {}),
     id: String(raw.id || 'plan').trim() || 'plan',

@@ -1,3 +1,4 @@
+import { displaySteps, resolveTaskTitle, STEP_GUIDE, type DisplayStep } from '../core/askCard.js';
 import { skipTextAutoEdge } from '../core/referencePrompt.js';
 import { assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../core/operatingModel.js';
 import { createHash } from 'node:crypto';
@@ -28,7 +29,7 @@ import {
   type AgentMemoryRecallScope,
 } from './agentMemoryStore.js';
 import { listAgentJobs } from './agentJobStore.js';
-import { writeConversationStageData } from './conversationStore.js';
+import { readConversationStageData, writeConversationStageData, type TaskSpecInput } from './conversationStore.js';
 import {
   TASK_STAGE,
   completeTaskStep,
@@ -49,6 +50,7 @@ export type LiveToolContext = {
   canvasId: string;
   conversationId: string;
   styleSentence?: string;
+  acceptedPlanId?: string;
   requestedPlaybookId: string;
   effectivePlaybookId: string;
   runtimePlaybooks: AgentPlaybook[];
@@ -332,10 +334,38 @@ async function readTaskArtifactHandler(ctx: LiveToolContext, args: Record<string
     : { status: 'ok', ...slice }) };
 }
 
+export function productionDisplaySteps(args: Record<string, unknown>) {
+  if (args.steps === undefined) {
+    const goal = [args.title, args.goal].filter(v => typeof v === 'string').join(' ');
+    if (!/片|视频|动画|短剧|剧本|分镜|剧集|脚本|故事|文档|广告|海报|插画|图像|图片|绘本|电影|图标|立绘|三视图|背景图|素材|icon|video|film|storyboard|script/i.test(goal)) {
+      throw new Error('请先明确交付物，再立项。可用 steps 指定实际产物链。');
+    }
+    return;
+  }
+  const steps = displaySteps(args.steps);
+  if (!steps) throw new Error(STEP_GUIDE);
+  return steps;
+}
+
+/** 两个立项入口共用。已确认的规格优先，展示字段不得覆盖执行游标或授权。 */
+export function productionDisplaySpec(
+  db: InstanceType<typeof Database>, userId: string, conversationId: string,
+  state: { id: string; title: string }, steps?: DisplayStep[], acceptedPlanId?: string,
+): TaskSpecInput | undefined {
+  if (!steps) return;
+  const current = readConversationStageData(db, userId, conversationId).taskSpec;
+  const prior = current && (current.taskId === state.id || (current.mode === 'light' && current.taskId === acceptedPlanId))
+    ? current : undefined;
+  if (prior?.mode === 'production' && displaySteps(prior.steps)) return;
+  return { ...prior, mode: 'production', taskId: state.id, title: prior?.title || state.title,
+    steps: displaySteps(prior?.steps) || steps };
+}
+
 async function startProductionTaskHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const resolvedSkill = String(args.skill || ctx.effectivePlaybookId || '').trim() || 'basic-video-production';
+  const steps = productionDisplaySteps(args);
   const state = ensureTask(ctx.conversationId, {
-    title: String(args.title || ''),
+    title: resolveTaskTitle({ title: String(args.title || ''), text: String(args.goal || args.title || ''), fallback: '影视作品制作' }),
     goal: String(args.goal || ''),
     skill: resolvedSkill,
     preparing: false,
@@ -346,6 +376,7 @@ async function startProductionTaskHandler(ctx: LiveToolContext, args: Record<str
   if (ctx.db && ctx.conversationId) {
     try {
       writeConversationStageData(ctx.db, ctx.userId, ctx.conversationId, {
+        taskSpec: productionDisplaySpec(ctx.db, ctx.userId, ctx.conversationId, state, steps, ctx.acceptedPlanId),
         stage: TASK_STAGE[state.current] || 'direction',
         ...(persistedSkill ? { playbookId: persistedSkill } : {}),
       });
@@ -356,7 +387,7 @@ async function startProductionTaskHandler(ctx: LiveToolContext, args: Record<str
            WHERE id = ? AND user_id = ?`,
         ).run(persistedSkill, ctx.conversationId, ctx.userId);
       }
-    } catch { /* 兼容旧库字段 */ }
+    } catch (error) { if (steps) throw error; /* 兼容旧库字段 */ }
   }
   ctx.notifyArtifactsUpdated();
   return { content: JSON.stringify({ ok: true, action: 'start_production_task' }) };

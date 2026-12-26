@@ -3,11 +3,12 @@ import { createHash } from 'node:crypto';
 import type { CanvasNodeSnapshot, TaskProgress, TaskProgressStep } from '../types.js';
 import { mediaOutputUrls, mediaRunState } from '../core/effectLedger.js';
 import { runScopeDigest } from '../core/runApproval.js';
-import { isRunApproved, normalizePlanSpec, planDisplayTitle, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
+import { displaySteps, isRunApproved, normalizePlanSpec, resolveTaskTitle, stepPhase,
+  parseAskAnswer, parseAskAnswers, type AskCard, type DisplayStep } from '../core/askCard.js';
 import { VIDEO_MODELS } from '../../../lib/videoModelCapabilities.js';
-import type { TaskSpec, TaskSpecInput } from './conversationStore.js';
+import { readConversationStageData, type TaskSpec, type TaskSpecInput } from './conversationStore.js';
 import { readCanvasSnapshot } from '../../../services/infiniteCanvasStore.js';
-import { progressText, projectTaskProgress, readTaskState } from './taskLedger.js';
+import { progressText, projectTaskProgress, readTaskState, taskDocumentWritten } from './taskLedger.js';
 import { hasChangedRunConfig } from './liveToolExecutor.js';
 
 const videoNames = VIDEO_MODELS.flatMap(m => [m.id, m.label, ...m.aliases]).sort((a, b) => b.length - a.length);
@@ -36,7 +37,7 @@ export function activeTaskSpec(
   snapshot?: ProgressSnapshot,
   canvas?: { nodes: unknown[]; connections: unknown[] } | null,
 ): TaskSpec | undefined {
-  if (!spec || snapshot?.progress.status === 'completed') return;
+  if (!spec || snapshot?.progress.status === 'completed' || snapshot?.progress.status === 'cancelled') return;
   if (!snapshot) return spec.mode === 'light' ? spec : undefined;
   if (snapshot.progress.taskId !== spec.taskId) return;
   const active = (snapshot.directNodes || snapshot.productionNodes || []).filter(n => !n.deprecated && !n.supersededBy && !n.disabled);
@@ -55,7 +56,7 @@ export function activeTaskSpec(
     for (const node of videos) {
       for (const match of String(node.prompt || '').matchAll(/\{\{([^{}]+)\}\}/g)) refs.add(match[1].trim());
     }
-  } else if (spec.duration || spec.mode === 'production' || snapshot.progress.steps.some(step => step.id === 'video')) {
+  } else if (spec.duration || spec.mode === 'production' || snapshot.progress.steps.some(step => stepPhase(step) === 'video')) {
     for (const n of active) if (n.type === 'generator' || n.type === 'image') refs.add(n.id);
   }
   const refNodeIds = canvas ? (canvas.nodes as CanvasNodeSnapshot[])
@@ -79,12 +80,64 @@ function hasProduct(node: CanvasNodeSnapshot) {
     && mediaRunState(node) === 'generated' && mediaOutputUrls({ ...node, history: undefined }).length > 0;
 }
 
+function phaseNodes(chain: DisplayStep[], step: DisplayStep, nodes: CanvasNodeSnapshot[]) {
+  const { phase } = step;
+  const active = nodes.filter(n => !n.deprecated && !n.agentDeprecated && !n.supersededBy && !n.chatUpload);
+  if (phase === 'composite') return active.filter(n => n.type === 'video' && n.model === 'ffmpeg').slice(-1);
+  if (phase === 'draft' || phase === 'storyboard') return [];
+  const candidates = phase === 'video' ? active.filter(n => n.type === 'video' && n.model !== 'ffmpeg')
+    : active.filter(n => ['generator', 'imageRepairAgent', 'image'].includes(n.type)
+      && (phase === 'generator' || n.agentAssetKind === phase));
+  // 只分配本任务的落板记录。同类阶段不可重复使用节点，余下的同类产物都必须在最后一批核验。
+  const peers = chain.filter(s => s.phase === phase);
+  const index = peers.indexOf(step);
+  const offset = peers.slice(0, index).reduce((sum, s) => sum + (s.count ?? 1), 0);
+  return candidates.slice(offset, index + 1 < peers.length ? offset + (step.count ?? 1) : undefined);
+}
+
+function deliveryVersions(steps: DisplayStep[], nodes: CanvasNodeSnapshot[]) {
+  const last = steps.at(-1)!;
+  const targets = phaseNodes(steps, last, nodes);
+  if (last.phase === 'composite' || targets.length < (last.count ?? 1) || targets.some(n => n.pending || !hasProduct(n))) return [];
+  return targets.map(mediaVersion);
+}
+
+type Evidence = {
+  written?: (kind: 'draft' | 'storyboard') => boolean;
+  deliveries?: Map<string, MediaVersion>;
+};
+
+function displayProgress(plan: Plan, chain: DisplayStep[], nodes: CanvasNodeSnapshot[], running: boolean,
+  evidence: Evidence, delivered?: MediaVersion): TaskProgress {
+  const last = chain.at(-1)!;
+  const steps = chain.map(step => {
+    const { phase } = step;
+    let done: boolean;
+    if (phase === 'draft' || phase === 'storyboard') {
+      done = evidence.written?.(phase) === true;
+    } else if (phase === 'composite') {
+      done = sameMediaVersion(latestComposite(nodes), delivered);
+    } else {
+      const batch = phaseNodes(chain, step, nodes);
+      done = batch.length >= (step.count ?? 1) && batch.every(node => !node.pending && hasProduct(node)
+        && (step !== last || sameMediaVersion(mediaVersion(node), evidence.deliveries?.get(node.id) || delivered)));
+    }
+    return { ...step, done };
+  });
+  const fallback = last.phase === 'draft' ? '故事剧本创作' : last.phase === 'storyboard' ? '分镜脚本创作'
+    : ['generator', 'character', 'scene', 'prop'].includes(last.phase) ? '创意图片制作' : '动画短片制作';
+  const title = resolveTaskTitle({ title: plan.spec?.title, text: plan.title, context: plan.context, fallback,
+    nodeTitles: phaseNodes(chain, last, nodes).flatMap(n => [n.floatTitle, n.title, n.name].map(v => String(v || ''))) });
+  return { taskId: plan.id, title, steps, updatedAt: plan.updatedAt,
+    status: steps.every(s => s.done) ? 'completed' : running ? 'running' : 'pending' };
+}
+
 /** Markdown 只提供展示文案，列表勾选标记和任务提交记录都不能证明产物完成。 */
-export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], running: boolean, delivered?: MediaVersion): TaskProgress {
+export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], running: boolean, delivered?: MediaVersion, evidence: Evidence = {}): TaskProgress {
   const lines = plan.context.split(/\r?\n/);
   const spec = normalizePlanSpec(plan.spec);
-  const heading = lines.filter(line => /^#{1,4}\s+/.test(line.trim()))
-    .map(line => planDisplayTitle(progressText(line))).find(Boolean);
+  const chain = displaySteps(spec.steps);
+  if (chain) return displayProgress(plan, chain, nodes, running, evidence, delivered);
   const actions = lines.flatMap(line => {
     const match = line.match(/^\s*(?:[-*+]|\d+[.)、．])\s*(?:\[[ xX]\]\s*)?(.+)$/);
     const action = match && progressText(match[1]);
@@ -138,7 +191,10 @@ export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], run
     step.action = progressText(copy.action) || step.action;
   }
   return {
-    taskId: plan.id, title: progressText(spec.title || '') || heading || progressText(plan.title) || '执行计划',
+    taskId: plan.id, title: resolveTaskTitle({ title: spec.title, text: plan.title, context: plan.context,
+      nodeTitles: [...active.filter(n => composite ? n.model === 'ffmpeg' : n.type === steps.at(-1)?.id)
+        .flatMap(n => [n.floatTitle, n.title, n.name].map(v => progressText(String(v || '')))),
+        progressText(plan.title)], fallback: steps.at(-1)?.id === 'generator' ? '创意图片制作' : '动画短片制作', legacy: true }),
     updatedAt: plan.updatedAt, steps,
     status: steps.every(step => step.done) ? 'completed' : running ? 'running' : 'pending',
   };
@@ -147,46 +203,90 @@ export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], run
 type Thread = { id: string; canvas_id: string; title: string };
 type StoredPlan = { seq: number; id: string; context: string; specJson: string | null };
 
+type MediaBatch = {
+  seq: number; created_at: number; created: string | null; asks: string | null; mapping: string | null;
+  status: string | null; reason: string | null;
+};
+
+function approvalDecision(db: InstanceType<typeof Database>, userId: string, thread: Thread, batch: MediaBatch,
+  nodes: CanvasNodeSnapshot[]) {
+  const cards = (JSON.parse(batch.asks || '[]') as AskCard[]).filter(card => card.mode === 'approve_run_node');
+  // 卡 ID 可跨轮复用。只认最近一批之后、该卡的首次实际答复；无卡的孤立答复无效。
+  const reply = cards.length ? db.prepare(`
+    SELECT a.value AS answer, m.created_at FROM canvas_agent_messages m,
+      json_each(coalesce(json_extract(m.metadata_json,'$.askAnswers'),json_array(json_extract(m.metadata_json,'$.askAnswer')))) a
+    WHERE m.user_id=? AND m.conversation_id=? AND m.rowid>? AND m.role='user'
+      AND json_extract(a.value,'$.mode')='approve_run_node'
+      AND json_extract(a.value,'$.cardId') IN (SELECT value FROM json_each(?))
+    ORDER BY m.rowid LIMIT 1
+  `).get(userId, thread.id, batch.seq, JSON.stringify(cards.map(c => c.id))) as { answer: string; created_at: number } | undefined : undefined;
+  const answer = reply && parseAskAnswer(JSON.parse(reply.answer));
+  const keys = cards.find(c => c.id === answer?.cardId)?.node_keys || [];
+  const mapping = JSON.parse(batch.mapping || '{}');
+  const targets = nodes.filter(n => keys.some(id => (mapping[id] || id) === n.id));
+  const manual = batch.status === 'discarded' && batch.reason === '已手动运行';
+  const ran = targets.some(n => n.running || /^(running|submitted|queued|processing)$/i.test(String(n.runStatus))
+    || Number(n.lastCompletedTaskAt) > batch.created_at);
+  const refused = answer?.selected[0] === '拒绝' && !manual && !ran && targets.length > 0
+    && targets.every(n => !n.deprecated && !n.agentDeprecated && !n.supersededBy)
+    && (!batch.status || ['pending', 'discarded'].includes(batch.status));
+  const rejected = (!manual && ['discarded', 'expired', 'exec_failed', 'failed', 'cancelled'].includes(batch.status || ''))
+    || (reply && !isRunApproved(answer));
+  return { cancelled: !!refused, manual, rejected, updatedAt: reply?.created_at || batch.created_at };
+}
+
 /** 仅查询当前任务范围内的落板和审批记录，不读全会话工具参数或历史正文。 */
-function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Thread, since: number, recordedIds?: Set<string>) {
+function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Thread, since: number, recordedIds?: Set<string>, after = 0) {
   const rows = db.prepare(`
-    SELECT json_extract(metadata_json,'$.createdMediaIds') AS created, json_extract(metadata_json,'$.asks') AS asks,
+    SELECT rowid AS seq, created_at, json_extract(metadata_json,'$.createdMediaIds') AS created, json_extract(metadata_json,'$.asks') AS asks,
+      json_extract(metadata_json,'$.proposal.status') AS status, json_extract(metadata_json,'$.proposal.reason') AS reason,
+      json_extract(metadata_json,'$.mediaVersions') AS versions,
       json_extract(metadata_json,'$.proposal.idMap') AS mapping,
-      json_extract(metadata_json,'$.mediaVersion') AS version, json_extract(metadata_json,'$.deliveredMediaIds[0]') AS delivered
-    FROM canvas_agent_messages WHERE user_id=? AND conversation_id=? AND role='assistant' AND created_at>=?
+      json_extract(metadata_json,'$.mediaVersion') AS version, json_extract(metadata_json,'$.deliveredMediaIds') AS delivered
+    FROM canvas_agent_messages WHERE user_id=? AND conversation_id=? AND role='assistant' AND created_at>=? AND rowid>?
     ORDER BY rowid
-  `).all(userId, thread.id, since) as Array<{ created?: string; asks?: string; mapping?: string; version?: string; delivered?: string }>;
+  `).all(userId, thread.id, since, after) as Array<MediaBatch & { version?: string; versions?: string; delivered?: string }>;
+  let offer: MediaBatch | undefined;
   const ids = new Set<string>();
   const deliveries = new Map<string, MediaVersion>();
   for (const row of rows) {
-    const mapping = recordedIds && row.mapping ? JSON.parse(row.mapping) : {};
+    const mapping = row.mapping ? JSON.parse(row.mapping) : {};
     // 合成可复用旧节点。以最近一次落板顺序为准，旧回执不能跨越重新合成。
-    for (const id of JSON.parse(row.created || '[]')) {
+    for (const raw of JSON.parse(row.created || '[]')) {
+      const id = mapping[raw] || raw;
       ids.delete(id);
       ids.add(id);
       deliveries.delete(id);
-      recordedIds?.add(mapping[id] || id);
+      recordedIds?.add(id);
     }
     const cards: AskCard[] = JSON.parse(row.asks || '[]');
     for (const card of cards) {
-      if (card.mode === 'approve_run_node') for (const id of card.node_keys || []) {
+      if (card.mode === 'approve_run_node') for (const key of card.node_keys || []) {
+        offer = row;
+        const id = mapping[key] || key;
         ids.add(id);
-        recordedIds?.add(mapping[id] || id);
+        deliveries.delete(id);
+        recordedIds?.add(id);
       }
     }
-    if (row.version && row.delivered && !cards.length && ids.has(row.delivered)) {
-      const version = JSON.parse(row.version);
-      if (version?.id === row.delivered) deliveries.set(row.delivered, version);
+    if (row.delivered && !cards.length && (row.version || row.versions)) {
+      const deliveredIds = JSON.parse(row.delivered);
+      const versions: MediaVersion[] = row.versions ? JSON.parse(row.versions) : [JSON.parse(row.version!)];
+      if (Array.isArray(deliveredIds) && Array.isArray(versions)) {
+        for (const v of versions) if (v?.id && ids.has(v.id) && deliveredIds.includes(v.id)) deliveries.set(v.id, v);
+      }
     }
   }
-  if (!ids.size) return { nodes: [], updatedAt: since };
+  if (!ids.size) return { nodes: [], updatedAt: since, deliveries, cancelled: false };
   const snapshot = readCanvasSnapshot(thread.canvas_id, false, { userId });
   const byId = new Map((snapshot.nodes as CanvasNodeSnapshot[]).map(node => [node.id, node]));
   const nodes = [...ids].map(id => byId.get(id)).filter((node): node is CanvasNodeSnapshot => !!node && !node.deprecated)
     .map(node => Number(node.lastCompletedTaskAt) < since && node.lastCompletedTaskAt
       ? { ...node, agentStale: true } : node);
   const composite = latestComposite(nodes);
-  return { nodes, updatedAt: Math.max(since, snapshot.updated_at), composite,
+  const decision = offer && approvalDecision(db, userId, thread, offer, nodes);
+  return { nodes, updatedAt: Math.max(since, snapshot.updated_at, decision?.updatedAt || 0, rows.at(-1)?.created_at || 0),
+    composite, deliveries, cancelled: !!decision?.cancelled,
     delivered: composite && deliveries.get(composite.id) };
 }
 
@@ -209,6 +309,7 @@ type ProgressSnapshot = {
   // 单图不是计划中的参考图，不混入联合验收或七步账本。
   singleMedia?: SingleMedia;
   composite?: MediaVersion;
+  deliveryVersions?: MediaVersion[];
 };
 
 function stamp(value: unknown) {
@@ -251,9 +352,7 @@ function singleMediaProgress(
       AND (json_array_length(metadata_json,'$.createdMediaIds')>0 OR EXISTS (
         SELECT 1 FROM json_each(metadata_json,'$.asks') WHERE json_extract(value,'$.mode')='approve_run_node'))
     ORDER BY rowid DESC LIMIT 1
-  `).get(userId, thread.id, after) as {
-    seq: number; created_at: number; created: string; asks: string; mapping: string; status: string; reason: string;
-  } | undefined;
+  `).get(userId, thread.id, after) as MediaBatch | undefined;
   if (!batch) return;
   const cards = (JSON.parse(batch.asks || '[]') as AskCard[]).filter(card => card.mode === 'approve_run_node');
   const idMap = JSON.parse(batch.mapping || '{}');
@@ -267,19 +366,7 @@ function singleMediaProgress(
   if (!node || !['video', 'generator', 'image', 'imageRepairAgent'].includes(node.type)
     || node.deprecated || node.agentDeprecated || node.supersededBy || node.chatUpload) return;
 
-  const reply = cards.length ? db.prepare(`
-    SELECT a.value AS answer, m.created_at FROM canvas_agent_messages m,
-      json_each(coalesce(json_extract(m.metadata_json,'$.askAnswers'),json_array(json_extract(m.metadata_json,'$.askAnswer')))) a
-    WHERE m.user_id=? AND m.conversation_id=? AND m.rowid>? AND m.role='user'
-      AND json_extract(a.value,'$.mode')='approve_run_node'
-      AND json_extract(a.value,'$.cardId') IN (SELECT value FROM json_each(?))
-    ORDER BY m.rowid DESC LIMIT 1
-  `).get(userId, thread.id, batch.seq, JSON.stringify(cards.map(c => c.id))) as { answer: string; created_at: number } | undefined : undefined;
-  // 用户直接在画布运行时，前端仅关闭旧卡；不能把这种 discarded 当作拒审。
-  const manual = batch.status === 'discarded' && batch.reason === '已手动运行';
-  const rejected = (!manual && ['discarded', 'expired', 'exec_failed', 'failed', 'cancelled'].includes(batch.status))
-    || (reply && !isRunApproved(parseAskAnswer(JSON.parse(reply.answer))));
-
+  const { manual, rejected, cancelled, updatedAt } = approvalDecision(db, userId, thread, batch, [node]);
   // 已看到产物和已交付是两件事。核验后手改参数仍挂旧图时，两步都不能勾选。
   const seen = db.prepare(`
     SELECT rowid AS seq, created_at, json_extract(metadata_json,'$.mediaVersion.output') AS output,
@@ -301,19 +388,36 @@ function singleMediaProgress(
   const reviewed = current && seen.reviewed === 1;
   // 询问发出后用户可能已在画布重跑。不能用旧答复确认另一版成品。
   const versionChanged = !!seen && seen.seq > batch.seq && !current;
-  const title = [node.floatTitle, node.title, node.name, thread.title].map(v => progressText(String(v || '')))
-    .find(v => v && v !== id && !/^(视频|图片|生图|生成|修图)(节点)?$|^未命名/.test(v)) || (video ? '单段视频' : '图片制作');
+  const title = resolveTaskTitle({ nodeTitles: [node.floatTitle, node.title, node.name, thread.title]
+    .map(value => progressText(String(value || ''))).filter(value => value !== id),
+    text: thread.title, fallback: video ? '单段视频制作' : '创意图片制作', legacy: true });
   const steps: TaskProgressStep[] = [];
   if (video) steps.push({ id: 'prep', label: '分镜与提示词', action: '编写「' + title + '」的画面与动作', done: prepared });
   steps.push({ id: video ? 'video' : 'generator', label: video ? '生成视频' : '生成图片', action: '生成「' + title + '」', done: ready });
   steps.push({ id: 'deliver', label: video ? '交付成片' : '交付成品', action: '把「' + title + '」发到对话中', done: delivered });
   return {
     progress: {
-      taskId: 'direct:' + id, title, steps, status: delivered ? 'completed' : running && !rejected ? 'running' : 'pending',
-      updatedAt: Math.max(canvas.updated_at, batch.created_at, reply?.created_at || 0, seen?.created_at || 0),
+      taskId: 'direct:' + id, title, steps, status: cancelled ? 'cancelled' : delivered ? 'completed' : running && !rejected ? 'running' : 'pending',
+      updatedAt: Math.max(canvas.updated_at, updatedAt, seen?.created_at || 0),
     },
     singleMedia: { node, seq: batch.seq, since: batch.created_at, output, config, ready, manual, reviewed, versionChanged },
   };
+}
+
+/** 账本和轻量计划共用产物证明，历史恢复与流式事件不得各算一次语义。 */
+function chainSnapshot(thread: Thread, plan: Plan, media: ReturnType<typeof taskMedia>, since: number,
+  running: boolean, production: boolean): ProgressSnapshot | undefined {
+  const chain = displaySteps(plan.spec?.steps);
+  const progress = projectPlanProgress(plan, media.nodes, running, media.delivered, {
+    deliveries: media.deliveries,
+    written: kind => taskDocumentWritten(thread.id, thread.canvas_id, kind, since),
+  });
+  // 老卡仍可由已创建的实际产物补齐阶段。单纯讨论、确认方向不生成空任务。
+  if (!chain && !plan.spec?.steps?.length && !media.nodes.some(n => ['generator', 'video'].includes(n.type))
+    && (progress.steps.every(step => step.id === 'output') || /^(?:先|仅|只)?(?:讨论|咨询|聊聊|确认方向|探讨)/.test(plan.context.trim()))) return;
+  if (media.cancelled) progress.status = 'cancelled';
+  return { progress, ...(production ? { productionNodes: media.nodes } : { directNodes: media.nodes }),
+    composite: media.composite, ...(chain ? { deliveryVersions: deliveryVersions(chain, media.nodes) } : {}) };
 }
 
 /** 节点仅供动态上下文使用，不传入 SSE 或历史进度。 */
@@ -325,18 +429,27 @@ export function readProgressSnapshot(
   try {
     const state = readTaskState(thread.id);
     if (state) {
+      const stored = spec || readConversationStageData(db, userId, thread.id).taskSpec;
+      const bound = stored?.mode === 'production' && stored.taskId === state.id ? stored : undefined;
+      const since = bound?.afterMessageSeq != null ? Math.max(state.createdAt, bound.updatedAt) : state.createdAt;
+      const media = taskMedia(db, userId, thread, since, recordedIds, bound?.afterMessageSeq);
+      const updatedAt = Math.max(state.updatedAt, media.updatedAt, bound?.updatedAt || 0);
+      if (displaySteps(bound?.steps)) {
+        return chainSnapshot(thread, { id: state.id, context: state.goal, title: state.title, spec: bound, updatedAt },
+          media, since, running, true);
+      }
+      if (state.preparing && !bound && !media.nodes.length && !state.todos.some(todo => todo.done)) return;
       const progress = projectTaskProgress(state, { running });
-      const needNodes = includeReviewNodes || spec?.taskId === state.id;
-      if (!progress.steps[1].done && !needNodes) return { progress };
-      // 账本的完成标记不能覆盖已知的失败或仍在排队的节点。仅修正投影，不改账本。
-      const media = taskMedia(db, userId, thread, state.createdAt, recordedIds);
-      if (!progress.steps[1].done) return { progress, productionNodes: media.nodes };
-      if (media.nodes.some(node => ['generator', 'video'].includes(node.type) && !hasProduct(node))) {
-        progress.steps[1].done = false;
+      progress.title = resolveTaskTitle({ title: bound?.title || progress.title, text: state.goal, fallback: '影视作品制作', legacy: true });
+      // 历史七步投影仍核验真实节点。不可按数组位置猜测生成阶段。
+      const generation = progress.steps.find(step => step.id === 'generation');
+      if (generation?.done && media.nodes.some(node => ['generator', 'video'].includes(node.type) && !hasProduct(node))) {
+        generation.done = false;
         progress.status = running ? 'running' : 'pending';
       }
-      progress.updatedAt = Math.max(progress.updatedAt, media.updatedAt);
-      return { progress, ...(needNodes ? { productionNodes: media.nodes } : {}) };
+      if (media.cancelled) progress.status = 'cancelled';
+      progress.updatedAt = updatedAt;
+      return { progress, ...(includeReviewNodes || bound ? { productionNodes: media.nodes } : {}) };
     }
     const plan = db.prepare(
       "SELECT rowid AS seq, json_extract(metadata_json,'$.asks[0].id') AS id, " +
@@ -357,12 +470,11 @@ export function readProgressSnapshot(
     const answer = parseAskAnswer(meta.askAnswer) || parseAskAnswers(meta.askAnswers)[0];
     if (answer?.mode !== 'plan' || answer.cardId !== plan.id || answer.selected[0] !== '同意开始') return direct();
 
-    const { nodes, updatedAt, composite, delivered } = taskMedia(db, userId, thread, reply.created_at, recordedIds);
-    const progress = projectPlanProgress({
-      id: plan.id, context: plan.context, title: thread.title, updatedAt,
+    const media = taskMedia(db, userId, thread, reply.created_at, recordedIds, reply.seq);
+    return chainSnapshot(thread, {
+      id: plan.id, context: plan.context, title: thread.title, updatedAt: media.updatedAt,
       spec: plan.specJson ? JSON.parse(plan.specJson) : undefined,
-    }, nodes, running, delivered);
-    return { progress, directNodes: nodes, composite };
+    }, media, reply.created_at, running, false);
   } catch {
     // 损坏或暂不可读的账本/画布不应中断聊天，也不能将服务端路径透传给客户端。
     return undefined;

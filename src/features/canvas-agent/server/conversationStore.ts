@@ -4,7 +4,7 @@ import { rmSync } from "node:fs";
 import { v4 as uuidv4 } from "uuid";
 import { mergeEffectedNodes, parseEffectedNodes, type EffectedNode } from "../core/effectLedger";
 import { citationsInUserMessage } from "../core/referencePrompt";
-import { normalizePlanSpec, type AskCard, type PlanSpec } from "../core/askCard";
+import { normalizePlanSpec, resolveTaskTitle, type AskCard, type PlanSpec } from "../core/askCard";
 import type { CanvasAction } from "../types";
 import { getAgentJob, transitionAgentJob } from "./agentJobStore";
 
@@ -167,6 +167,8 @@ export type TaskSpec = PlanSpec & {
   mode: "light" | "production";
   vetoes: string[];
   refNodeIds?: string[];
+  /** 服务端记录本版重型展示计划开始前的消息边界，避免同毫秒旧回执跨版。 */
+  afterMessageSeq?: number;
   updatedAt: number;
 };
 
@@ -178,6 +180,7 @@ function storedTaskSpec(input: TaskSpecInput, revision: number, updatedAt: numbe
     ? input.refNodeIds.filter(id => typeof id === "string" && id.trim()) : [];
   return {
     ...spec, taskId: input.taskId, mode: input.mode, revision, updatedAt,
+    ...(Number.isSafeInteger(input.afterMessageSeq) ? { afterMessageSeq: input.afterMessageSeq } : {}),
     vetoes: [...new Set([...priorVetoes, ...(spec.vetoes || [])])],
     ...(ids.length ? { refNodeIds: [...new Set(ids)] } : {}),
   };
@@ -224,6 +227,11 @@ export function writeConversationStageData(
     const taskSpec = next.taskSpec
       ? storedTaskSpec(next.taskSpec, (current.taskSpec?.revision ?? 0) + 1, now, current.taskSpec?.vetoes)
       : current.taskSpec;
+    if (next.taskSpec && taskSpec?.mode === "production" && taskSpec.steps?.[0]?.phase) {
+      const row = db.prepare("SELECT max(rowid) AS seq FROM canvas_agent_messages WHERE user_id = ? AND conversation_id = ?")
+        .get(userId, conversationId) as { seq: number | null };
+      taskSpec.afterMessageSeq = row.seq || 0;
+    }
     const merged = {
       stage: next.stage ?? current.stage,
       facts: { ...current.facts, ...(next.facts || {}) },
@@ -894,7 +902,7 @@ export function resolveCanvasAgentConversation(
     }
     return existing;
   }
-  return createCanvasAgentConversation(db, userId, canvasId, normalizeTitle(firstMessage).slice(0, 28));
+  return createCanvasAgentConversation(db, userId, canvasId, resolveTaskTitle({ text: firstMessage }));
 }
 
 function normalizeTitle(value: string, fallback = "未命名对话"): string {

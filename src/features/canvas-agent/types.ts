@@ -1,4 +1,4 @@
-import type { AskAnswer, AskCard } from './core/askCard';
+import type { AskAnswer, AskCard, TaskPhase } from './core/askCard';
 
 export type JsonSchema = {
   type: string;
@@ -6,6 +6,8 @@ export type JsonSchema = {
   properties?: Record<string, JsonSchema>;
   required?: string[];
   items?: JsonSchema;
+  minItems?: number;
+  maxItems?: number;
   enum?: string[];
   additionalProperties?: boolean | JsonSchema;
 };
@@ -265,12 +267,12 @@ export type AnchorHistoryEntry = {
 
 export type { PromptIndex, PromptSection } from './core/promptIndex';
 
-export type TaskProgressStep = { id: string; label: string; action: string; done: boolean };
+export type TaskProgressStep = { id: string; phase?: TaskPhase; label: string; action: string; done: boolean };
 export type TaskProgress = {
   taskId: string;
   title: string;
   updatedAt: number;
-  status: 'running' | 'pending' | 'completed';
+  status: 'running' | 'pending' | 'completed' | 'cancelled';
   steps: TaskProgressStep[];
 };
 

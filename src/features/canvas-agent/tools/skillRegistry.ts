@@ -1,6 +1,8 @@
 import type { AIToolDefinition, CanvasAction, JsonSchema } from '../types';
 import { AGENT_CREATABLE_NODE_TYPES } from '../types';
 
+import { STEP_GUIDE, TASK_PHASES } from '../core/askCard';
+
 export type CanvasSkillDefinition = {
   id: string;
   name: string;
@@ -19,6 +21,18 @@ const objectSchema = (
   required,
   additionalProperties: false,
 });
+
+const taskStepsSchema: JsonSchema = {
+  type: 'array', minItems: 1, maxItems: 6,
+  description: '仅在交付物明确时提供，只列实际产物，不列方案确认，不填完成状态。' + STEP_GUIDE,
+  items: objectSchema({
+    id: { type: 'string', description: '稳定短 ID，英文字母开头，只用字母、数字、下划线或短横线，最多 40 字符。' },
+    phase: { type: 'string', enum: [...TASK_PHASES] },
+    count: { type: 'integer', description: '本步预计新建图片或视频的数量，至少 1。文档和合成阶段省略。' },
+    label: { type: 'string', description: '1–4 字中文小标题' },
+    action: { type: 'string', description: '最多 48 字，点名具体资产名称与数量或剧情节拍及交付物。如生成女孩、小橘猫、黄伞、便利店门口与温馨室内五张参考图，避免“两处场景”“全部图片”等泛称。' },
+  }, ['id', 'phase', 'label', 'action']),
+};
 
 export const canvasSkillRegistry: CanvasSkillDefinition[] = [
   {
@@ -289,15 +303,8 @@ export const coreCanvasTools: AIToolDefinition[] = [
                 context: { type: 'string', description: 'Required Markdown summary for plan (1–4000 characters), optional lead-in otherwise.' },
                 spec: {
                   ...objectSchema({
-                    title: { type: 'string', description: '项目短名，最多 24 字，不用成片目标、主要步骤、交付规格、执行计划等小节名。' },
-                    steps: {
-                      type: 'array', description: '只列实际产物阶段，不列方案确认，不填完成状态。单段带参考图列 2 步（参考素材、视频成片），多段拼接列 3 步（参考素材、分段生成、合成成片），纯文生单段只列视频成片。每类至多一条。',
-                      items: objectSchema({
-                        id: { type: 'string', enum: ['generator', 'video', 'composite'] },
-                        label: { type: 'string', description: '1–4 字短标题' },
-                        action: { type: 'string', description: '最多 48 字，点名具体资产名称与数量或剧情节拍及交付物。如生成女孩、小橘猫、黄伞、便利店门口与温馨室内五张参考图，避免“两处场景”“全部图片”等泛称。' },
-                      }, ['id', 'label', 'action']),
-                    },
+                    title: { type: 'string', description: '项目短名，建议 6–16 字，不用成片目标、主要步骤、交付规格、执行计划等小节名。' },
+                    steps: taskStepsSchema,
                     model: { type: 'string', description: 'Delivery model ID' },
                     duration: { type: 'number', description: 'Total duration in seconds' },
                     ratio: { type: 'string', description: 'Delivery aspect ratio, e.g. 16:9' },
@@ -404,6 +411,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
           title: { type: 'string' },
           goal: { type: 'string' },
           skill: { type: 'string' },
+          steps: taskStepsSchema,
         },
         ['title'],
       ),

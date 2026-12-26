@@ -39,7 +39,7 @@ import { assertNoExecutionCycle, sortBatchExecutions } from './core/executionOrd
 import { buildChronologicalHistory, streamCanvasAgent } from './core/agentService';
 import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
-import { ASK_MODES, askUploadReferences, type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseAskAnswers, parseInlineAskCards, withRunApproval } from './core/askCard';
+import { ASK_MODES, displaySteps, resolveTaskTitle, stepPhase, askUploadReferences, type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseAskAnswers, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
 import { actionsReleasedForApproval, approvedSubset, expectedApprovalEdit, matchesApprovalEdit, runScopeDigest, runScopeMatches } from './core/runApproval';
 import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettlement';
@@ -82,7 +82,7 @@ import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
 import { buildCompositeFilterGraph, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace } from './server/agentTraceStore';
-import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, groupedCreationOps, projectWorkspaceBody, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
+import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, groupedCreationOps, productionDisplaySteps, projectWorkspaceBody, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, reasoningTokenCount, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
@@ -570,8 +570,12 @@ async function checkPlanApproval() {
   assert.equal(card.spec, undefined);
   const fields = schema.properties?.cards.items?.properties?.spec?.properties;
   assert.ok(fields?.title && fields.steps);
-  assert.deepEqual(fields.steps.items?.properties?.id.enum, ['generator', 'video', 'composite']);
-  assert.match(fields.steps.description || '', /只列实际产物.*不列方案确认.*单段带参考图列 2 步.*多段拼接列 3 步.*纯文生单段只列视频成片/);
+  assert.deepEqual(fields.steps.items?.properties?.phase.enum,
+    ['draft', 'storyboard', 'character', 'scene', 'prop', 'generator', 'video', 'composite']);
+  assert.deepEqual([fields.steps.minItems, fields.steps.maxItems], [1, 6]);
+  assert.deepEqual(fields.steps.items?.required, ['id', 'phase', 'label', 'action']);
+  assert.deepEqual(allCanvasAITools.find(t => t.function.name === 'start_production_task')!.function.parameters.properties?.steps, fields.steps);
+  assert.match(fields.steps.description || '', /仅在交付物明确.*只列实际产物.*不列方案确认.*最后一步必须/);
   assert.match(fields.steps.items?.properties?.action.description || '', /资产名称与数量.*剧情节拍.*女孩、小橘猫、黄伞/);
   const [named] = normalizeAskCards({ ...plan, spec: { title: '猫'.repeat(30), steps: [
     { id: 'generator', label: '独立参考图', action: '绘制橘猫', done: true },
@@ -1137,9 +1141,82 @@ function checkTaskProgress() {
   assert.doesNotMatch(panel, /server\/(taskProgress|taskLedger)/);
 }
 checkTaskProgress();
+
+function checkDynamicProgress() {
+  const chain = [
+    { id: 'script', phase: 'draft', label: '定稿', action: '写作剧本' },
+    { id: 'places', phase: 'scene', label: '空景', action: '绘制唱片店' },
+    { id: 'actors', phase: 'character', label: '定妆', action: '绘制橘猫' },
+    { id: 'board', phase: 'storyboard', label: '分镜', action: '规划镜头' },
+    { id: 'shots', phase: 'video', label: '拍摄', action: '按 8s+12s 制作两段视频' },
+    { id: 'cut', phase: 'composite', label: '合片', action: '拼接交付秋日唱片店' },
+  ];
+  const context = '### 秋日唱片店短片';
+  const plan = { id: 'p2', context, updatedAt: 1, title: '未命名对话' };
+  const card = (steps: unknown[]) => normalizeAskCards({ mode: 'plan', context, spec: { steps } })[0];
+  for (let n = 1; n <= 6; n++) {
+    const rows = chain.slice(-n);
+    const spec = card(rows.map(row => ({ ...row, done: true }))).spec;
+    assert.deepEqual(spec?.steps, rows);
+    const progress = projectPlanProgress({ ...plan, spec }, [], false);
+    assert.deepEqual(progress.steps.map(s => s.id), rows.map(row => row.id));
+    assert.deepEqual(progress.steps.map(stepPhase), rows.map(row => row.phase));
+    assert.ok(progress.steps.every(step => !step.done));
+  }
+  for (const row of [chain[1], chain[2], { id: 'icons', phase: 'prop', label: '道具', action: '绘制图标' }]) {
+    const spec = card([row]).spec;
+    assert.deepEqual(spec?.steps, [row]);
+    assert.equal(projectPlanProgress({ ...plan, context: '交付图片', spec }, [], false).title, '创意图片制作');
+    assert.equal(displaySteps([{ ...row, id: 'all', phase: 'generator' }, row]), undefined);
+  }
+  for (const kind of ['图标', '海报', '立绘', '三视图', '背景图']) {
+    assert.equal(resolveTaskTitle({ text: '请生成' + kind }), '创意图片制作');
+  }
+  for (const goal of ['图标', '立绘', '三视图', '背景图', '素材', 'icon']) {
+    assert.doesNotThrow(() => productionDisplaySteps({ goal }));
+  }
+  assert.throws(() => productionDisplaySteps({ goal: '讨论方向' }), /明确交付物/);
+  for (const invalid of [[...chain, chain[5]], [chain[1], chain[1], chain[5]], [chain[5], chain[0]],
+    [{ ...chain[0], label: '非常长的标题' }], [{ ...chain[0], label: 'A' }], [{ ...chain[0], action: '文'.repeat(49) }],
+    [{ ...chain[0], phase: 'approve' }], [{ ...chain[0], id: 'bad id' }], [{ ...chain[1], id: 'cut' }, chain[5]]]) {
+    assert.equal(displaySteps(invalid), undefined);
+    assert.equal(card(invalid), undefined);
+  }
+  const split = card([{ ...chain[4], id: 'opening', count: 2 }, chain[4], chain[5]]).spec;
+  const clip = (id: string) => ({ id, type: 'video', url: '/' + id + '.mp4' });
+  const frames = (ids: string[]) => projectPlanProgress({ ...plan, spec: split }, ids.map(clip), false).steps.map(s => s.done);
+  assert.deepEqual(frames(['a']), [false, false, false]);
+  assert.deepEqual(frames(['a', 'b']), [true, false, false]);
+  assert.deepEqual(frames(['a', 'b', 'c']), [true, true, false]);
+  const spec = card(chain).spec;
+  const cut = { id: 'final', type: 'video', model: 'ffmpeg', runStatus: 'done', url: '/final.mp4' };
+  const scene = { id: 'room', type: 'generator', agentAssetKind: 'scene', url: '/room.png' };
+  const nodes = [scene, { id: 'v', type: 'video', runStatus: 'failed' }, cut];
+  const progress = projectPlanProgress({ ...plan, spec }, nodes, true, compositeVersion(cut), { written: k => k === 'draft' });
+  assert.deepEqual(progress.steps.map(s => s.done), [true, true, false, false, false, true]);
+  assert.equal(progress.status, 'running');
+  const cancelled = { ...progress, status: 'cancelled' as const, steps: progress.steps.map(s => ({ ...s, done: true })) };
+  assert.equal(progressStatus(cancelled, true), 'cancelled');
+  assert.equal(progressStatus(cancelled, false), 'cancelled');
+  assert.equal(formatPendingProgressContext(cancelled, nodes), '');
+  const text = '请帮我制作《秋日唱片店奇遇》动画，使用 hailuo-h3 1080p 16:9';
+  const nodeTitles = ['视频节点 1', '暖秋橘猫唱片店'];
+  assert.equal(resolveTaskTitle({ title: '橘猫回家的旅程', text, nodeTitles }), '橘猫回家的旅程');
+  assert.equal(resolveTaskTitle({ title: '主要步骤', text, nodeTitles }), '秋日唱片店奇遇');
+  assert.equal(resolveTaskTitle({ text: '### 成片目标\n## 橘猫回家的旅程', nodeTitles }), '橘猫回家的旅程');
+  assert.equal(resolveTaskTitle({ text: '请做秋日短片', nodeTitles }), '暖秋橘猫唱片店');
+  assert.equal(resolveTaskTitle({ text: '{{img_1}} https://example.org/film 请帮我制作 20秒 1080p 16:9 秋日唱片店动画短片，暖色调' }), '秋日唱片店动画短片');
+  assert.equal(resolveTaskTitle({ text: '请帮我制作一个 1080p 动画短片' }), '动画短片制作');
+  assert.equal(resolveTaskTitle({ text: '请生成图片' }), '创意图片制作');
+  assert.equal(resolveTaskTitle({ text: '麻烦帮我用 hailuo-h3 做一个 20s 16:9 秋日唱片店动画' }), '秋日唱片店动画');
+  assert.equal(resolveTaskTitle({ text: '请用 Seedance 2.0 制作一部《橘猫归家》动画' }), '橘猫归家短片制作');
+  assert.equal(resolveTaskTitle({ text: '分镜' }), '分镜脚本创作');
+  console.log('[U7.2a] 动态 1–6 步、真实产物分阶段校验、取消态和标题优先级通过');
+}
+checkDynamicProgress();
 assert.equal(createdTask.current, 'draft');
 // Layer 2A：真实账本字段、服务端画布和作业联合恢复，不读取摘要正文或自检开关。
-{
+function checkTaskRecovery() {
   const db = new Database(':memory:');
   initCanvasAgentConversationSchema(db);
   initCanvasAgentJobSchema(db);
@@ -1200,6 +1277,7 @@ assert.equal(createdTask.current, 'draft');
   console.log('[Layer 2A] 真实账本、锚点、作业隔离与禁重提、空场景、JSON 和 Skill 回放通过，拥挤恢复块字符数', crowded.length);
   db.close();
 }
+checkTaskRecovery();
 assert.equal(writeTaskArtifact(taskConversation, 'draft', '创作稿正文').chars, 5);
 const draftSlice = readTaskArtifactSlice(taskConversation, 'draft', 1, 2);
 assert.equal(draftSlice.content, '作稿');
@@ -11255,6 +11333,155 @@ try {
       console.log('[U5.7] 合成暂不交付 2/3、正式胶囊交付 3/3、复用版本失效、SSE 与历史恢复一致');
     }
     await checkCompositeDelivery();
+
+    async function checkDynamicHistory() {
+      const userId = 'user-guard-1';
+      const canvas = createCanvas({ title: '秋日短片' }, { userId });
+      const thread = createCanvasAgentConversation(guardDb, userId, canvas.id, '秋日短片');
+      const { history, chat } = mediaFixture(canvas, thread);
+      const clip = { id: 'clip', type: 'video', title: '秋日唱片店之旅', prompt: '暖色调', runStatus: 'idle', url: '' };
+      const save = () => saveCanvas(canvas.id, { nodes: [clip], connections: [] }, { userId });
+      save();
+      const record = (role: 'assistant' | 'user', metadata: Record<string, unknown>) =>
+        appendCanvasAgentMessage(guardDb, userId, thread.id, role, '', metadata);
+      const steps = [{ phase: 'video', id: 'film', label: '短片', action: '生成并交付秋日短片' }];
+      const plan = (context: string, spec?: unknown) => {
+        record('assistant', { asks: normalizeAskCards({ id: 'plan', mode: 'plan', context, spec }) });
+        record('user', { askAnswer: { cardId: 'plan', mode: 'plan', selected: ['同意开始'] } });
+      };
+      plan('先讨论方向');
+      assert.equal(await history(), undefined);
+      plan('生成一段视频', { steps });
+      const card = approveRunCard([clip.id])!;
+      const offer = (proposal?: Record<string, unknown>) => record('assistant', { asks: [card], proposal });
+      const answer = (choice: string) => record('user', { askAnswers: [{ cardId: card.id, mode: card.mode, selected: [choice] }] });
+      offer();
+      const rejected = await chat({ askAnswer: { cardId: card.id, mode: card.mode, selected: ['拒绝'] } }, '已取消，节点已保留。');
+      const cancelled = await history();
+      assert.deepEqual(rejected('done'), cancelled);
+      assert.equal(cancelled?.status, 'cancelled');
+      assert.equal(cancelled?.steps[0].id, 'film');
+      const current = readProgressSnapshot(guardDb, userId, thread, true);
+      assert.deepEqual(current?.progress, cancelled);
+      assert.equal(current?.directNodes?.[0].prompt, clip.prompt);
+      for (const choice of ['已过期', '先改提示词', '批准']) {
+        offer();
+        answer(choice);
+        assert.equal((await history())?.status, 'pending');
+      }
+      offer({ status: 'discarded', reason: '已手动运行' });
+      answer('拒绝');
+      assert.equal((await history())?.status, 'pending');
+      offer({ status: 'expired' });
+      answer('拒绝');
+      assert.equal((await history())?.status, 'pending');
+      offer();
+      answer('批准');
+      Object.assign(clip, { runStatus: 'done', url: '/uploads/film.mp4' });
+      save();
+      const request = { message: '交付当前视频' };
+      const link = '[秋日唱片店之旅](canvas://' + canvas.id + '/clip)';
+      assert.equal((await chat(request, '暂不交付。' + link))('done').status, 'pending');
+      const done = (await chat(request, '已正式交付。' + link))('done');
+      assert.equal(done.status, 'completed');
+      assert.deepEqual(done, await history());
+      clip.prompt = '更换色调';
+      save();
+      assert.equal((await history())?.status, 'pending');
+      plan('交付两段独立视频', { steps: [{ ...steps[0], count: 2 }] });
+      const extra = { ...clip, id: 'extra', url: '/uploads/extra.mp4' };
+      saveCanvas(canvas.id, { nodes: [clip, extra], connections: [] }, { userId });
+      record('assistant', { createdMediaIds: [clip.id, extra.id] });
+      assert.equal((await chat(request, '已交付。' + link))('done').status, 'pending');
+      const pair = await chat(request, '两段已交付。' + link + '[第二段](canvas://' + canvas.id + '/extra)');
+      assert.equal(pair('done').status, 'completed');
+      assert.deepEqual(pair('done'), await history());
+      plan('交付文档', { steps: [{ phase: 'draft', id: 'story', label: '剧本', action: '完成剧本正文' }] });
+      assert.equal((await history())?.status, 'pending');
+      writeTaskArtifact(thread.id, 'draft', '秋日唱片店的故事', { canvasId: canvas.id });
+      assert.equal((await history())?.status, 'completed');
+      const other = createCanvasAgentConversation(guardDb, userId, canvas.id, '另一份故事');
+      writeTaskArtifact(other.id, 'draft', '另一会话的故事', { canvasId: canvas.id });
+      assert.equal((await history())?.status, 'pending');
+      const ledger = ensureTask(thread.id, { title: '秋日短片制作', canvasId: canvas.id });
+      const renew = () => writeConversationStageData(guardDb, userId, thread.id, {
+        taskSpec: { taskId: ledger.id, mode: 'production', steps: displaySteps(steps) },
+      });
+      renew();
+      offer();
+      answer('拒绝');
+      assert.equal((await history())?.status, 'cancelled');
+      renew();
+      assert.equal((await history())?.status, 'pending', '新版生产任务不继承旧审批');
+      for (const kind of ['draft', 'anchors', 'storyboard'] as const) {
+        writeTaskArtifact(thread.id, kind, '秋日短片制作资料', { canvasId: canvas.id });
+      }
+      for (const step of ['draft', 'anchors', 'storyboard', 'review', 'anchor_runs', 'storyboard_runs'] as const) {
+        completeTaskStep(thread.id, step, canvas.id);
+      }
+      assert.equal(readTaskState(thread.id)?.current, 'compose');
+      const cut = { ...clip, id: 'ending', model: 'ffmpeg', url: '/cut.mp4' };
+      saveCanvas(canvas.id, { nodes: [clip, cut], connections: [] }, { userId });
+      writeConversationStageData(guardDb, userId, thread.id, {
+        taskSpec: { taskId: ledger.id, mode: 'production', steps: displaySteps([...steps,
+          { phase: 'composite', id: 'export', label: '合片', action: '拼接交付' }]) },
+      });
+      record('assistant', { createdMediaIds: [clip.id, cut.id] });
+      assert.deepEqual((await history())?.steps.map(s => s.done), [true, false]);
+      const productionDone = await chat(request, '成片已交付。[成片](canvas://' + canvas.id + '/ending)');
+      const delivered = listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)!;
+      assert.deepEqual(delivered.metadata.deliveredMediaIds, [cut.id], delivered.content);
+      assert.equal(productionDone('done').status, 'completed');
+      assert.deepEqual(productionDone('done'), await history());
+      assert.equal(readTaskState(thread.id)?.todos.length, 7);
+      console.log('[U7.2a] 同 ID 复审、拒绝取消与排除、轻量文档归属、动态视频交付 SSE / 历史一致');
+    }
+    await checkDynamicHistory();
+
+    async function checkImageOnlyDelivery() {
+      const userId = 'user-guard-1';
+      const canvas = createCanvas({ title: '界面素材' }, { userId });
+      const thread = createCanvasAgentConversation(guardDb, userId, canvas.id, '请生成图片');
+      const { history, chat } = mediaFixture(canvas, thread);
+      const steps = [
+        { id: 'menu', phase: 'scene', label: '背景', action: '绘制主界面背景', count: 1 },
+        { id: 'icons', phase: 'prop', label: '道具', action: '交付钥匙与宝箱图标', count: 2 },
+      ];
+      const asks = normalizeAskCards({ id: 'plan-images', mode: 'plan', context: '制作主界面背景和两张道具图标', spec: { steps } });
+      appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', { asks });
+      appendCanvasAgentMessage(guardDb, userId, thread.id, 'user', '', {
+        askAnswer: { cardId: 'plan-images', mode: 'plan', selected: ['同意开始'] },
+      });
+      const nodes = ['bg', 'key', 'chest'].map(id => ({
+        id, type: 'generator', agentAssetKind: id === 'bg' ? 'scene' : 'prop', runStatus: 'done', url: '/uploads/' + id + '.png',
+      }));
+      const save = () => saveCanvas(canvas.id, { nodes, connections: [] }, { userId });
+      save();
+      appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', { createdMediaIds: nodes.map(n => n.id) });
+      const snapshot = readProgressSnapshot(guardDb, userId, thread, false)!;
+      assert.equal(snapshot.progress.title, '创意图片制作');
+      assert.deepEqual(snapshot.progress.steps, steps.map(s => ({ ...s, done: s.phase === 'scene' })));
+      assert.deepEqual(snapshot.deliveryVersions?.map(v => v.id), ['key', 'chest']);
+      const request = { message: '交付道具图标' };
+      const link = (id: string) => '[' + id + '](canvas://' + canvas.id + '/' + id + ')';
+      const partial = (await chat(request, '已交付。' + link('bg') + link('key')))('done');
+      assert.equal(partial.status, 'pending');
+      assert.deepEqual(partial.steps, snapshot.progress.steps);
+      assert.deepEqual(partial, await history());
+      const receipt = () => listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)!.metadata;
+      assert.equal(receipt().deliveredMediaIds, undefined);
+      const done = (await chat(request, '两张道具图标已交付。' + link('key') + link('chest')))('done');
+      assert.equal(done.status, 'completed');
+      assert.deepEqual(done.steps, steps.map(s => ({ ...s, done: true })));
+      assert.deepEqual(receipt().deliveredMediaIds, ['key', 'chest']);
+      assert.deepEqual(receipt().mediaVersions, snapshot.deliveryVersions);
+      assert.deepEqual(done, await history());
+      nodes[2].url = '/uploads/chest-v2.png';
+      save();
+      assert.deepEqual((await history())?.steps.map(s => s.done), [true, false]);
+      console.log('[U7.2a] 纯出图 scene × 1 + prop × 2：图片标题、双图版本回执、SSE/历史一致及换版失效通过');
+    }
+    await checkImageOnlyDelivery();
     async function checkSingleMediaProgress(type: 'video' | 'generator') {
       const userId = 'user-guard-1';
       const canvas = createCanvas({ title: '单件制作' }, { userId });
@@ -11288,6 +11515,7 @@ try {
         appendCanvasAgentMessage(guardDb, userId, thread.id, 'user', '', {
           askAnswer: { cardId: card.id, mode: card.mode, selected: ['拒绝'] },
         });
+        assert.equal(read()?.status, 'cancelled');
         save({ prompt: '雨中追车', runStatus: 'done', url: '/old.mp4' });
         assert.deepEqual(read()!.steps.map(s => s.done), [true, false, false]);
         save({ model: 'hailuo-h3', prompt: '雨中追车，车辆停下', runStatus: 'idle', url: '' });
@@ -11768,7 +11996,10 @@ try {
         id: 'call-start-task-1',
         function: {
           name: 'start_production_task',
-          arguments: JSON.stringify({ title: '国漫短片任务', goal: '15秒角色出场与打斗' }),
+          arguments: JSON.stringify({ title: '国漫短片任务', goal: '15秒角色出场与打斗', steps: [
+            { id: 'opening', phase: 'video', label: '拍摄', action: '生成国漫镜头' },
+            { id: 'ending', phase: 'composite', label: '合片', action: '交付打斗短片' },
+          ] }),
         },
       },
       {
@@ -11803,6 +12034,9 @@ try {
     assert.equal(notifiedArtifacts, true);
     assert.equal(readTaskState(wfConv.id)?.skill, 'basic-video-production');
     assert.equal(readTaskState(wfConv.id)?.todos.length, 7);
+    const production = readProgressSnapshot(guardDb, 'user-guard-1', wfConv, false);
+    assert.deepEqual(production?.progress.steps.map(s => s.id), ['opening', 'ending']);
+    assert.deepEqual(production?.progress.steps.map(stepPhase), ['video', 'composite']);
     assert.equal(readConversationStage(guardDb, 'user-guard-1', wfConv.id).playbookId, 'basic-video-production');
     assert.equal(readConversationStageData(guardDb, 'user-guard-1', wfConv.id).stage, 'direction');
 
@@ -14449,7 +14683,7 @@ function runBatchM52Regression(): void {
       const read = () => db.prepare('SELECT title, title_source, updated_at FROM canvas_agent_conversations WHERE id = ?').get(id);
       const auto = (value: string) => setAutoCanvasAgentConversationTitle(db, 'user', id, value);
       db.prepare('UPDATE canvas_agent_conversations SET updated_at = 1 WHERE id = ?').run(id);
-      assert.equal(title, '长'.repeat(28));
+      assert.equal(title, '创作需求讨论', '不再回落到机械截断的原句');
       assert.equal(auto('  “ ”\n。'), false);
       assert.deepEqual(read(), { title, title_source: '', updated_at: 1 });
       assert.equal(auto('： “森林\n冒险。”'), true);
@@ -14467,7 +14701,7 @@ function runBatchM52Regression(): void {
       '',
       '{{img_736161051fc5f8_1797323546695}} 帮我看看这张图适合做什么风格的短片，记住这是女主初版参考',
     );
-    assert.equal(conv.title, '帮我看看这张图适合做什么风格的短片，记住这是女主初版参考');
+    assert.equal(conv.title, '动画短片制作');
     assert.notEqual(conv.title, '未命名对话');
     assert.doesNotMatch(conv.title, /\{\{img_/);
 
@@ -14484,7 +14718,7 @@ function runBatchM52Regression(): void {
   }
 
   const panelSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/AgentFloatingPanel.tsx'), 'utf8');
-  assert.match(panelSrc, /const cleanTitle = text[\s\S]*replace\(\/\\\{\\\{\[/);
+  assert.match(panelSrc, /setTitle\(resolveTaskTitle\(\{ text \}\)\)/);
   assert.match(panelSrc, /setAttachments\(remainingAttachments\)[\s\S]*await sendText\(/);
 }
 
