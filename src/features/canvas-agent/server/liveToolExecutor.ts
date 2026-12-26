@@ -325,13 +325,11 @@ async function loadSkillHandler(ctx: LiveToolContext, args: Record<string, unkno
 }
 
 async function readTaskArtifactHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
-  return {
-    content: JSON.stringify({
-      status: 'ok',
-      ...readTaskArtifactSlice(ctx.conversationId, String(args.kind || ''), args.offset, args.limit ?? args.length, ctx.canvasId,
-        { startLine: args.startLine, endLine: args.endLine }),
-    }),
-  };
+  const slice = readTaskArtifactSlice(ctx.conversationId, String(args.kind || ''), args.offset, args.limit ?? args.length,
+    ctx.canvasId, { startLine: args.startLine, endLine: args.endLine });
+  return { content: JSON.stringify(slice.exists === false
+    ? { ok: true, kind: 'refs', exists: false, content: '' }
+    : { status: 'ok', ...slice }) };
 }
 
 async function startProductionTaskHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {

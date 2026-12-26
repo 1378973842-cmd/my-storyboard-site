@@ -101,10 +101,11 @@ import {
   buildPreviousTurnRecovery,
   buildStaticSystemPrefix,
   formatPendingProgressContext,
+  formatRefsStatsNotice,
   formatTaskSpecContext, referenceReviewRules,
 } from './server/turnContextBuilder';
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
-import { LIVE_DISPATCH_TOOL_NAMES, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
+import { LIVE_DISPATCH_TOOL_NAMES, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
 import { allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, deliveredReferenceIds, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
@@ -1149,6 +1150,7 @@ assert.equal(createdTask.current, 'draft');
   const empty = { nodes, task: null, facts: {}, compact: false, ...snapshot() };
   assert.equal(buildPreviousTurnRecovery(empty), '');
   assert.match(buildPreviousTurnRecovery({ ...empty, compact: true }), /previous_turn_recovery/);
+  assert.doesNotMatch(buildPreviousTurnRecovery({ ...empty, compact: true }), /refs\.md/);
   const media = { userId: 'u', canvasId: 'canvas', nodeId: 'shot', taskType: 'canvas-video',
     payload: {}, result: null, error: '', createdAt: 1, updatedAt: 1, status: 'running' as const };
   saveCanvasTask(db, { ...media, id: 'paid-1' });
@@ -1169,6 +1171,10 @@ assert.equal(createdTask.current, 'draft');
   const input = { ...empty, ...snapshot(), approvals: ['fixed', 'shot', 'old', 'gone', 'ready'], task: readTaskState(cid) };
   nodes.set('ready', {});
   const block = buildPreviousTurnRecovery(input);
+  const summary = taskStatePrompt(input.task, [...nodes.keys()].map(id => ({ id })));
+  assert.match(summary, /已从画布删除\/消失：gone。/);
+  assert.doesNotMatch(summary, /删除\/消失：.*(?:hero|old)/);
+  assert.doesNotMatch(taskStatePrompt(input.task), /删除\/消失/);
   assert.match(block, /\[previous_turn_recovery\]/);
   assert.match(block, /character_anchor=hero 主角三视图 locked/);
   assert.match(block, /locked=fixed 定稿/);
@@ -1213,6 +1219,16 @@ setTaskNextAction('next-action-test', { title: '成片', duration: 15 }, ['gen_a
 assert.match(taskStatePrompt(readTaskState('next-action-test')), /下一步动作（由 current 推）：write_task_artifact/);
 assert.match(taskStatePrompt(readTaskState('next-action-test')), /下一步计划（上一轮落账）：intent=advance/);
 assert.match(taskStatePrompt(readTaskState('next-action-test')), /gen_a、gen_b/);
+{
+  const task = readTaskState('next-action-test');
+  const live = [{ id: 'gen_a', locked: true }, { id: 'old', deprecated: true }, { id: 'off', disabled: true }];
+  const missing = taskStatePrompt(task, live, ['gen_b', 'old', 'off']);
+  assert.match(missing, /已从画布删除\/消失：gen_b。/);
+  assert.match(missing, /依赖:gen_a\n/);
+  assert.equal(missing.match(/gen_b/g)?.length, 1);
+  assert.doesNotMatch(taskStatePrompt(task, [...live, { id: 'gen_b' }]), /删除\/消失/);
+  assert.match(taskStatePrompt(readTaskState('next-action-test')), /gen_a、gen_b/, '只读感知不改账本');
+}
 setTaskNextAction('next-action-test', { question: '贴梗概' }, [], 'answer');
 assert.match(taskStatePrompt(readTaskState('next-action-test')), /intent=answer/);
 writeTaskArtifact('next-action-test', 'draft', '草稿正文');
@@ -11286,6 +11302,11 @@ try {
       save({ agentStale: true });
       assert.equal(read()!.steps.at(-2)?.done, false);
       assert.equal(readTaskState(thread.id), null);
+      saveCanvas(canvas.id, { nodes: [unrelated], connections: [] }, { userId });
+      const recorded = new Set<string>();
+      assert.equal(readProgressSnapshot(guardDb, userId, thread, false, undefined, true, recorded), undefined);
+      assert.match(taskStatePrompt(null, [unrelated], recorded), new RegExp('已从画布删除/消失：' + id));
+      assert.equal(taskStatePrompt(null, [node], recorded), '');
     }
     await checkSingleMediaProgress('video');
     await checkSingleMediaProgress('generator');
@@ -11482,6 +11503,10 @@ try {
       assert.match(block, /统一风格：线描冷调。\n否决：禁霓虹、不加字幕/);
       assert.doesNotMatch(block, /水彩|未确认风格|不得注入|image-model|1080p/);
       assert.deepEqual(read(), revised, '画布覆盖仅作用于只读投影');
+      const recorded = new Set<string>();
+      readProgressSnapshot(guardDb, userId, thread, false, revised, true, recorded);
+      assert.match(taskStatePrompt(null, [nodes[1]], recorded), /已从画布删除\/消失：ref。/);
+      assert.equal(taskStatePrompt(null, nodes, recorded), '');
       const long = formatTaskSpecContext({ ...revised, styleSentence: '猫'.repeat(60), vetoes: Array(100).fill('不加多余物体') });
       assert.ok(long.length <= 260 && long.includes('猫'.repeat(60)));
       const compact = buildCompactSummaryReminder('历史摘要', false, true);
@@ -13428,6 +13453,18 @@ async function runBatchM1Regression(): Promise<void> {
       conversationId: 'm1-live-conv',
       normalizeArtifactKind: (raw: unknown) => String(raw || '').trim().replace(/\.md$/i, ''),
     } as never;
+    // U6.4 无索引不是工具失败，不能把正常执行轮推到 repair/high。
+    const absent = await executeLiveTool({
+      id: 'read-empty-refs', type: 'function', function: { name: 'read_task_artifact', arguments: '{"kind":"refs"}' },
+    }, liveCtx);
+    assert.deepEqual(JSON.parse(absent.content), { ok: true, kind: 'refs', exists: false, content: '' });
+    assert.equal(liveToolFailure(absent.content), null);
+    assert.deepEqual(resolveTurnReasoningEffort({ useTools: true, confirmed: true, failed: !!liveToolFailure(absent.content) }),
+      { phase: 'execute', effort: 'low' });
+    assert.equal(readTaskState('m1-live-conv'), null);
+    assert.throws(() => readTaskArtifactSlice('m1-live-conv', 'refs', -1, 100, 'm1-live-canvas'), /offset/);
+    assert.match(formatRefsStatsNotice(readRefsArtifactStats('m1-live-canvas', 'm1-live-conv')), /尚无 refs\.md.*无需探读/);
+    assert.equal(formatRefsStatsNotice(null), '');
     const liveWrite = JSON.parse((await executeLiveTool({
       id: 'm1-live-write-refs',
       type: 'function',
@@ -13444,6 +13481,8 @@ async function runBatchM1Regression(): Promise<void> {
     }, liveCtx)).content);
     assert.equal(liveRead.status, 'ok');
     assert.equal(liveRead.kind, 'refs');
+    assert.equal(liveRead.exists, true);
+    assert.match(formatRefsStatsNotice(readRefsArtifactStats('m1-live-canvas', 'm1-live-conv')), /workspace_refs_available/);
     assert.match(liveRead.content, /img_2/);
     const viaAlias = async (name: string, args: Record<string, string | number>) => JSON.parse((await executeLiveTool({
       id: 'artifact-alias', function: { name, arguments: JSON.stringify(args) },

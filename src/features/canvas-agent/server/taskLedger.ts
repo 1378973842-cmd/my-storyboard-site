@@ -535,17 +535,17 @@ export function writeTaskArtifact(
 
 /** 轻量探测画布共享 refs.md 是否存在及其字符/字节数，不返回正文内容。 */
 export function readRefsArtifactStats(
-  canvasId: string,
+  canvasId: string, conversationId?: string,
 ): { exists: boolean; chars: number; bytes: number } | null {
   const safeCid = safeCanvasId(canvasId);
   if (!safeCid) return null;
-  const file = path.join(workspaceDir(safeCid), ARTIFACT_FILES.refs);
-  if (!existsSync(file)) return { exists: false, chars: 0, bytes: 0 };
+  const file = conversationId ? resolveArtifactLocation(conversationId, ARTIFACT_FILES.refs, safeCid).file
+    : path.join(workspaceDir(safeCid), ARTIFACT_FILES.refs);
   try {
     const raw = readFileSync(file, 'utf8');
     return { exists: true, chars: raw.length, bytes: Buffer.byteLength(raw, 'utf8') };
-  } catch {
-    return { exists: false, chars: 0, bytes: 0 };
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { exists: false, chars: 0, bytes: 0 } : null;
   }
 }
 
@@ -643,6 +643,7 @@ function lineStarts(text: string): number[] {
 
 export type TaskArtifactSlice = {
   kind: TaskArtifactKind;
+  exists?: boolean;
   offset: number;
   length: number;
   limit: number;
@@ -681,11 +682,15 @@ export function readTaskArtifactSlice(
   if (kind !== 'refs' && !isWorkspaceBody(kind) && !state && !existsSync(loc.file)) {
     throw new Error('当前会话还没有账本。先调用 start_production_task 建账本，再读产物。');
   }
-  if (!existsSync(loc.file)) {
-    throw new Error(`还没有 ${relName}。先用 write_task_artifact 写 ${kind}，再读。`);
+  let raw = '';
+  let exists = true;
+  try {
+    raw = readFileSync(loc.file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if (kind !== 'refs') throw new Error(`还没有 ${relName}。先用 write_task_artifact 写 ${kind}，再读。`);
+    exists = false; // 可选索引未创建是正常状态，仍校验分页参数。
   }
-  const verEntry = getFileVersionEntry(loc.dir, relName);
-  const raw = readFileSync(loc.file, 'utf8');
   let offset = Number(offsetInput ?? 0);
   if (!Number.isInteger(offset) || offset < 0) {
     throw new Error(`read_task_artifact 的 offset 必须是 >=0 的整数（收到 ${String(offsetInput)}）。从 0 开始按字符计。`);
@@ -714,6 +719,7 @@ export function readTaskArtifactSlice(
   const bloatWarning = artifactBloatWarning(relName, bytes);
   return {
     kind,
+    ...(kind === 'refs' ? { exists } : {}),
     offset,
     length,
     limit: length,
@@ -727,7 +733,7 @@ export function readTaskArtifactSlice(
     truncated: nextOffset < raw.length,
     hasMore: nextOffset < raw.length,
     nextOffset,
-    version: verEntry.version > 0 ? verEntry.version : 1,
+    version: exists ? Math.max(1, getFileVersionEntry(loc.dir, relName).version) : 0,
     shared: loc.shared,
   };
 }
@@ -860,8 +866,26 @@ export function updateTaskFacts(
   return state;
 }
 
-export function taskStatePrompt(state: TaskState | null): string {
-  if (!state) return '';
+/** 只比对完整画布，不把摘要裁剪、禁用、锁定或标废当成手删。 */
+export function taskStatePrompt(state: TaskState | null, canvasNodes?: unknown[], recordedIds: Iterable<string> = []): string {
+  const currentPlan = state?.nextAction?.step === state?.current ? state?.nextAction : null;
+  let missing = '';
+  let dependencies = currentPlan?.nodeIds || [];
+  if (Array.isArray(canvasNodes)) {
+    const present = new Set(canvasNodes.map(node => (node as { id?: string })?.id));
+    const anchors = ['character', 'opponent', 'scene'].map(role =>
+      String(state?.facts?.[role + '_anchor'] || '').replace(/^(?:reference|three-view):/, ''));
+    const absent = [...new Set([...dependencies, ...anchors, ...recordedIds])]
+      .filter(id => id !== 'user' && /^[\w.:-]{1,160}$/.test(id) && !present.has(id));
+    dependencies = dependencies.filter(id => present.has(id));
+    if (absent.length) {
+      const shown = absent.slice(0, 12);
+      missing = '\n\n[task_nodes_missing] 已从画布删除/消失：' + shown.join('、')
+        + (absent.length > shown.length ? ` 等 ${absent.length} 个节点` : '')
+        + '。不要引用或排产这些节点，先核对现有画布，勿自动重提付费生成。';
+    }
+  }
+  if (!state) return missing;
   const todo = state.todos.map((item) => `${item.done ? '[x]' : '[ ]'} ${item.label}`).join(' / ');
   const artifacts = (Object.entries(state.artifacts) as Array<[TaskArtifactKind, { chars: number; path: string }]>)
     .map(([kind, info]) => `${kind}:${info.chars}字(${info.path})`)
@@ -892,9 +916,8 @@ export function taskStatePrompt(state: TaskState | null): string {
   const stageRule = state.current === 'anchors'
     ? '\n- 硬性顺序：先 create_canvas_nodes 建真实锚点节点，再把真实节点 id 写进 anchors.md，最后 complete_task_step(\'anchors\')；不要先写文件再完成。'
     : '';
-  const currentPlan = state.nextAction?.step === state.current ? state.nextAction : null;
   const nextAction = currentPlan
-    ? `\n- 下一步动作（由 current 推）：${action.actionType}\n- 下一步计划（上一轮落账）：intent=${currentPlan.intent} ${JSON.stringify(currentPlan.params)} 依赖:${currentPlan.nodeIds.join('、') || '无'}`
+    ? `\n- 下一步动作（由 current 推）：${action.actionType}\n- 下一步计划（上一轮落账）：intent=${currentPlan.intent} ${JSON.stringify(currentPlan.params)} 依赖:${dependencies.join('、') || '无'}`
     : `\n- 下一步动作（由 current 推）：${action.actionType}\n- 下一步计划（上一轮落账）：（上一轮计划属于旧阶段，已忽略）`;
-  return `\n\n[task_state]\n- 任务：${state.title}（${state.id}）\n- 当前位置：${position}\n- todo：${todo}${cursor}${nextAction}${stageRule}\n- 产物：${artifacts || '（尚未写入）'}${reviewStatus}\n- 文件是唯一权威源：写产物用 write_task_artifact，完成一步用 complete_task_step，主动读回用 read_task_artifact（kind + offset/length，单独一批调用）；核对所需的创作稿/分镜会自动附上，不要凭记忆推进。${reviewFiles}`;
+  return missing + `\n\n[task_state]\n- 任务：${state.title}（${state.id}）\n- 当前位置：${position}\n- todo：${todo}${cursor}${nextAction}${stageRule}\n- 产物：${artifacts || '（尚未写入）'}${reviewStatus}\n- 文件是唯一权威源：写产物用 write_task_artifact，完成一步用 complete_task_step，主动读回用 read_task_artifact（kind + offset/length，单独一批调用）；核对所需的创作稿/分镜会自动附上，不要凭记忆推进。${reviewFiles}`;
 }

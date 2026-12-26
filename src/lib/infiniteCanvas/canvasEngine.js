@@ -18388,10 +18388,7 @@ function renderNode(node){
         // 复用 gen-stage 结构/圆角，图台视觉与空生图台一致
         body.innerHTML = `<div class="prompt-editor text-stage-only generator-body gen-stage-only">${nodeFloatTitleHtml(node)}<div class="gen-stage-slot text-stage-slot"><div class="gen-stage text-stage is-empty"><div class="gen-stage-frame text-stage-frame"><div class="text-node-editor ${editing ? 'is-editing' : ''}" contenteditable="${editing ? 'true' : 'false'}" spellcheck="true" data-placeholder="${escapeAttr(tr('canvas.textNodePlaceholder'))}" role="textbox" aria-multiline="true"></div></div></div></div></div>`;
         const editor = body.querySelector('.text-node-editor');
-        if(stageBg !== TEXT_NODE_DEFAULT_BG){
-            editor.parentElement.classList.add('is-tinted');
-            editor.parentElement.style.backgroundColor = stageBg;
-        }
+        syncTextStageBackground(editor.parentElement, stageBg);
         if(editing) editor.innerHTML = textNodeRichHtml(node) || escapeHtml(node.text);
         else paintTextPreview(node, editor);
         const expand = document.createElement('button');
@@ -18421,7 +18418,7 @@ function renderNode(node){
             setTimeout(() => {
                 if(textNodeEditingId !== node.id) return;
                 if(textFormatBarEl?.contains?.(document.activeElement)) return;
-                if(textExpandModalEl?.contains?.(document.activeElement)) return;
+                if(textExpandNodeId === node.id || textExpandModalEl?.contains?.(document.activeElement)) return;
                 if(document.activeElement === editor) return;
                 if(editor.matches?.(':focus')) return;
                 exitTextNodeEdit(node.id);
@@ -35236,6 +35233,7 @@ function enterTextNodeEdit(node){
     }
     editor.contentEditable = 'true';
     editor.classList.add('is-editing');
+    syncTextNodeChrome();
     editor.focus();
     try {
         const sel = window.getSelection?.();
@@ -35262,6 +35260,7 @@ function exitTextNodeEdit(nodeId){
     }
     if(textNodeEditingId === id) textNodeEditingId = '';
     if(node){
+        if(textFormatBarNodeId === id) syncTextNodeChrome();
         scheduleSave();
         syncGeneratorInputs();
         refreshGeneratorInputViews();
@@ -35323,6 +35322,7 @@ function closeTextNodeExpand(){
     textExpandModalEl = null;
     textExpandNodeId = '';
     document.documentElement.classList.remove('canvas-text-expand-open');
+    if(textFormatBarNodeId === id) syncTextNodeChrome();
 }
 function openTextNodeExpand(node){
     if(!node || node.type !== 'prompt' || isNodeDisabled(node)) return;
@@ -35432,6 +35432,31 @@ function runTextFormatCommand(node, cmd, value=''){
     syncGeneratorInputs();
     refreshGeneratorInputViews();
 }
+function syncTextStageBackground(frame, color){
+    if(!frame) return;
+    const tinted = color !== TEXT_NODE_DEFAULT_BG;
+    frame.classList.toggle('is-tinted', tinted);
+    frame.style.backgroundColor = tinted ? color : '';
+}
+function textEditControls(en){
+    return `
+        <div class="text-format-bar" role="toolbar" aria-label="${en ? 'Formatting' : '排版'}">
+            <button class="text-format-bar-btn text-format-bg-btn" data-cmd="background" title="${en ? 'Background' : '背景颜色'}"><span class="text-format-bg-swatch"></span></button>
+            <details class="text-card-heading">
+                <summary class="text-format-bar-btn">${en ? 'Heading' : '标题'}<i data-lucide="chevron-down"></i></summary>
+                <div class="text-card-menu">
+                    <button data-cmd="formatBlock" data-val="h1">H1</button>
+                    <button data-cmd="formatBlock" data-val="h2">H2</button>
+                    <button data-cmd="formatBlock" data-val="h3">H3</button>
+                    <button data-cmd="formatBlock" data-val="p">${en ? 'Body' : '正文'}</button>
+                </div>
+            </details>
+            <button class="text-format-bar-btn" data-cmd="bold" title="${en ? 'Bold' : '加粗'}"><b>B</b></button>
+            <button class="text-format-bar-btn" data-cmd="italic" title="${en ? 'Italic' : '斜体'}"><i>I</i></button>
+            <button class="text-format-bar-btn" data-cmd="insertHorizontalRule" title="${en ? 'Divider' : '分割线'}"><i data-lucide="minus"></i></button>
+            <button class="text-format-bar-btn" data-cmd="expand" title="${en ? 'Expand' : '全屏展开'}"><i data-lucide="maximize-2"></i></button>
+        </div>`;
+}
 function remountTextFormatBar(node){
     const shouldEnter = !(textFormatBarNodeId === node?.id && textFormatBarEl?.isConnected && !textFormatBarEl.hidden);
     removeTextFormatBar();
@@ -35442,9 +35467,13 @@ function remountTextFormatBar(node){
     host.className = 'text-format-bar-host';
     host.dataset.formatBarFor = node.id;
     host.onpointerdown = e => e.stopPropagation();
-    host.onmousedown = e => e.stopPropagation();
+    const editing = textNodeEditingId === node.id;
+    host.dataset.mode = editing ? 'edit' : 'browse';
+    // 鼠标操作排版栏时保留 contenteditable 的焦点和选区。
+    host.onmousedown = e => { if(editing) e.preventDefault(); e.stopPropagation(); };
+    if(editing) host.onfocusout = () => textNodeEditorEl(node.id)?.onblur?.();
     host.onclick = e => e.stopPropagation();
-    host.innerHTML = `
+    host.innerHTML = editing ? textEditControls(en) : `
         <div class="text-format-bar" role="toolbar" aria-label="Markdown">
             <details class="text-card-agent">
                 <summary class="text-format-bar-btn"><i data-lucide="sparkles"></i>Agent<i data-lucide="chevron-down"></i></summary>
@@ -35461,11 +35490,31 @@ function remountTextFormatBar(node){
     const menu = host.querySelector('details');
     menu.onkeydown = e => { if(e.key === 'Escape') menu.open = false; };
     menu.onfocusout = e => { if(!menu.contains(e.relatedTarget)) menu.open = false; };
+    const chip = host.querySelector('.text-format-bg-swatch');
+    if(chip) chip.style.background = canvasBgChipCss(node.stageBg, 'text');
+    if(editing) menu.ontoggle = () => { if(menu.open) closeCanvasBgRailMenu(); };
     host.querySelectorAll('button').forEach(btn => {
         btn.onclick = () => {
             menu.open = false;
-            if(btn.hasAttribute('data-subject')) attachTextCardToAgent(node.id, btn.dataset.subject);
-            else runTextFormatCommand(node, btn.dataset.cmd);
+            const cmd = btn.dataset.cmd;
+            if(btn.hasAttribute('data-subject')) return attachTextCardToAgent(node.id, btn.dataset.subject);
+            if(cmd === 'background'){
+                if(canvasBgRailEl) return closeCanvasBgRailMenu();
+                return openCanvasBgRailMenu(btn, {
+                    mode:'text', current:node.stageBg,
+                    onPick(color){
+                        if(color === node.stageBg) return;
+                        pushUndo();
+                        node.stageBg = color;
+                        syncTextStageBackground(textNodeEditorEl(node.id)?.parentElement, color);
+                        chip.style.background = canvasBgChipCss(color, 'text');
+                        scheduleSave();
+                    }
+                });
+            }
+            if(editing) closeCanvasBgRailMenu();
+            if(cmd === 'expand') return openTextNodeExpand(node);
+            runTextFormatCommand(node, cmd, btn.dataset.val);
         };
     });
     board.appendChild(host);
@@ -35492,7 +35541,8 @@ function syncTextNodeChrome(){
         removeTextFormatBar();
         return;
     }
-    if(textFormatBarNodeId === only.id && textFormatBarEl?.isConnected){
+    if(textFormatBarNodeId === only.id && textFormatBarEl?.isConnected
+        && textFormatBarEl.dataset.mode === (textNodeEditingId === only.id ? 'edit' : 'browse')){
         const wasHidden = Boolean(textFormatBarEl.hidden);
         textFormatBarEl.hidden = false;
         positionTextFormatBar(only);
@@ -44647,7 +44697,7 @@ function openCanvasBgRailMenu(anchorEl, opts={}){
         return `<button type="button" class="canvas-bg-dot ${on ? 'is-on' : ''}" data-bg="${escapeAttr(value)}" style="background:${escapeAttr(p.chip)}" title="${escapeAttr(en ? 'Fill' : '背景')}"></button>`;
     }).join('');
     menu.onpointerdown = e => e.stopPropagation();
-    menu.onmousedown = e => e.stopPropagation();
+    menu.onmousedown = e => { if(mode === 'text') e.preventDefault(); e.stopPropagation(); };
     menu.querySelectorAll('[data-bg]').forEach(btn => {
         btn.onclick = e => {
             e.stopPropagation();

@@ -65,6 +65,7 @@ import {
   buildPreviousTurnRecovery,
   buildStaticSystemPrefix,
   formatPendingProgressContext,
+  formatRefsStatsNotice,
   formatTaskSpecContext,
   mediaTurnContext,
   referenceReviewRules,
@@ -1807,8 +1808,9 @@ export function registerCanvasAgentRoutes(
       ? [syncFacts.character_anchor, syncFacts.opponent_anchor, syncFacts.scene_anchor]
       : [syncFacts.character_anchor, syncFacts.scene_anchor]
     ).map((value) => String(value || '').replace(/^(?:three-view|reference):/, '')).filter(Boolean);
+    const recordedNodeIds = new Set<string>();
     const snapshot = db && conversation
-      ? readProgressSnapshot(db, req.authUser?.id || '', conversation, false, stageData.taskSpec, true) : undefined;
+      ? readProgressSnapshot(db, req.authUser?.id || '', conversation, false, stageData.taskSpec, true, recordedNodeIds) : undefined;
     const automatic = turnMessage.startsWith('[[自动]]');
     const wakeResults = automatic ? [...turnMessage.matchAll(/(已生成|生成失败)：(.+?)（id=([\w-]+)，type=([\w-]+)）/g)] : [];
     const failedIds = new Set(wakeResults.filter(m => m[1] === '生成失败').map(m => m[3]));
@@ -2514,11 +2516,9 @@ export function registerCanvasAgentRoutes(
       ? `\n\n[context_high_watermark] 上下文窗口剩余约 ${lastStoredRemainingPercent}%（≤${highWatermarkThreshold}%）。请优先将现行审美、否决雷区、关键 {{nodeId}} 与当前进度写入 refs.md / 账本文件，并在合适时机提示用户可在同一画布新开会话接力，避免长对话压缩丢失细节。`
       : '';
     const refsStats = !isSelfCheckRuntime && !taskForTurn && conversation?.canvas_id
-      ? readRefsArtifactStats(conversation.canvas_id)
+      ? readRefsArtifactStats(conversation.canvas_id, conversation.id)
       : null;
-    const refsStatsNotice = refsStats?.exists
-      ? `\n\n[workspace_refs_available] 当前画布已存在共享参考图索引 refs.md（${refsStats.chars} 字符 / ${refsStats.bytes} 字节）。需要核对参考图别名、{{nodeId}}、现行审美或否决雷区时，请先调用 read_task_artifact(kind="refs")。`
-      : '';
+    const refsStatsNotice = formatRefsStatsNotice(refsStats);
     const recoveryJobs = db && conversation
       ? readRecoveryJobs(db, req.authUser?.id || '', conversation.id, conversation.canvas_id, jobId) : undefined;
     const recovery = buildPreviousTurnRecovery({
@@ -2536,7 +2536,11 @@ export function registerCanvasAgentRoutes(
     } : undefined;
     const lightTask = !taskBefore && !autoTask && Boolean(spec || ((snapshot?.directNodes || single) && snapshot.progress.status !== 'completed'));
     const earlierText = buildCompactSummaryReminder(compacted.digest, workflowActiveForPrompt, lightTask);
-    const taskStateForPrompt = taskStatePrompt(taskForTurn).slice(0, 5000)
+    const taskSummary = taskStatePrompt(taskForTurn, liveCanvasForVideoEdit?.nodes, [
+      ...recordedNodeIds, ...batchIds, ...wave.deferred.map(row => row.id),
+      ...(recoveryJobs?.approvals || []), ...(recoveryJobs?.watch?.watching_node_ids || []),
+    ]);
+    const taskStateForPrompt = taskSummary.slice(0, 5000)
       + formatPendingProgressContext(snapshot?.progress, single ? [single.node] : snapshot?.directNodes, recoveryJobs)
       + formatTaskSpecContext(spec)
       + referenceReviewRules(reviewTurn || reviews.some(r => r.status !== 'ok') ? reviews : [], [...failedIds],
@@ -2958,7 +2962,7 @@ export function registerCanvasAgentRoutes(
         visionInputs,
         liveCreatedNodeIds,
         visionRoot,
-        taskSummary: taskForTurn ? taskStatePrompt(taskForTurn).slice(0, 4000) : '',
+        taskSummary: taskSummary.slice(0, 4000),
         memoryItems: liveToolMemory,
         gateFacts,
         db,

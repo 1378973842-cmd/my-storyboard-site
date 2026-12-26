@@ -148,25 +148,31 @@ type Thread = { id: string; canvas_id: string; title: string };
 type StoredPlan = { seq: number; id: string; context: string; specJson: string | null };
 
 /** 仅查询当前任务范围内的落板和审批记录，不读全会话工具参数或历史正文。 */
-function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Thread, since: number) {
+function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Thread, since: number, recordedIds?: Set<string>) {
   const rows = db.prepare(`
     SELECT json_extract(metadata_json,'$.createdMediaIds') AS created, json_extract(metadata_json,'$.asks') AS asks,
+      json_extract(metadata_json,'$.proposal.idMap') AS mapping,
       json_extract(metadata_json,'$.mediaVersion') AS version, json_extract(metadata_json,'$.deliveredMediaIds[0]') AS delivered
     FROM canvas_agent_messages WHERE user_id=? AND conversation_id=? AND role='assistant' AND created_at>=?
     ORDER BY rowid
-  `).all(userId, thread.id, since) as Array<{ created?: string; asks?: string; version?: string; delivered?: string }>;
+  `).all(userId, thread.id, since) as Array<{ created?: string; asks?: string; mapping?: string; version?: string; delivered?: string }>;
   const ids = new Set<string>();
   const deliveries = new Map<string, MediaVersion>();
   for (const row of rows) {
+    const mapping = recordedIds && row.mapping ? JSON.parse(row.mapping) : {};
     // 合成可复用旧节点。以最近一次落板顺序为准，旧回执不能跨越重新合成。
     for (const id of JSON.parse(row.created || '[]')) {
       ids.delete(id);
       ids.add(id);
       deliveries.delete(id);
+      recordedIds?.add(mapping[id] || id);
     }
     const cards: AskCard[] = JSON.parse(row.asks || '[]');
     for (const card of cards) {
-      if (card.mode === 'approve_run_node') for (const id of card.node_keys || []) ids.add(id);
+      if (card.mode === 'approve_run_node') for (const id of card.node_keys || []) {
+        ids.add(id);
+        recordedIds?.add(mapping[id] || id);
+      }
     }
     if (row.version && row.delivered && !cards.length && ids.has(row.delivered)) {
       const version = JSON.parse(row.version);
@@ -235,7 +241,7 @@ function latestComposite(nodes: CanvasNodeSnapshot[]) {
 
 /** 只取最近一次落板/送审的范围。rowid 区分同毫秒的重提和旧交付；不从全画布猜目标。 */
 function singleMediaProgress(
-  db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean, after: number,
+  db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean, after: number, recordedIds?: Set<string>,
 ): ProgressSnapshot | undefined {
   const batch = db.prepare(`
     SELECT rowid AS seq, created_at, json_extract(metadata_json,'$.createdMediaIds') AS created,
@@ -253,6 +259,7 @@ function singleMediaProgress(
   const idMap = JSON.parse(batch.mapping || '{}');
   const ids = new Set<string>([...JSON.parse(batch.created || '[]'), ...cards.flatMap(card => card.node_keys || [])]
     .map(id => idMap[id] || id));
+  if (recordedIds) for (const id of ids) recordedIds.add(id);
   if (ids.size !== 1) return;
   const [id] = ids;
   const canvas = readCanvasSnapshot(thread.canvas_id, false, { userId });
@@ -312,6 +319,8 @@ function singleMediaProgress(
 /** 节点仅供动态上下文使用，不传入 SSE 或历史进度。 */
 export function readProgressSnapshot(
   db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean, spec?: TaskSpec, includeReviewNodes = false,
+  // 仅供 Agent 恢复摘要使用，在过滤已删节点前收集本任务真实 ID，不改变历史/SSE 进度。
+  recordedIds?: Set<string>,
 ): ProgressSnapshot | undefined {
   try {
     const state = readTaskState(thread.id);
@@ -320,7 +329,7 @@ export function readProgressSnapshot(
       const needNodes = includeReviewNodes || spec?.taskId === state.id;
       if (!progress.steps[1].done && !needNodes) return { progress };
       // 账本的完成标记不能覆盖已知的失败或仍在排队的节点。仅修正投影，不改账本。
-      const media = taskMedia(db, userId, thread, state.createdAt);
+      const media = taskMedia(db, userId, thread, state.createdAt, recordedIds);
       if (!progress.steps[1].done) return { progress, productionNodes: media.nodes };
       if (media.nodes.some(node => ['generator', 'video'].includes(node.type) && !hasProduct(node))) {
         progress.steps[1].done = false;
@@ -337,7 +346,7 @@ export function readProgressSnapshot(
       "WHERE user_id=? AND conversation_id=? AND role='assistant' AND json_extract(metadata_json,'$.asks[0].mode')='plan' " +
       "ORDER BY rowid DESC LIMIT 1",
     ).get(userId, thread.id) as StoredPlan | undefined;
-    const direct = () => singleMediaProgress(db, userId, thread, running, plan?.seq || 0);
+    const direct = () => singleMediaProgress(db, userId, thread, running, plan?.seq || 0, recordedIds);
     if (!plan?.id || !plan.context) return direct();
     const reply = db.prepare(
       "SELECT rowid AS seq, metadata_json, created_at FROM canvas_agent_messages " +
@@ -348,7 +357,7 @@ export function readProgressSnapshot(
     const answer = parseAskAnswer(meta.askAnswer) || parseAskAnswers(meta.askAnswers)[0];
     if (answer?.mode !== 'plan' || answer.cardId !== plan.id || answer.selected[0] !== '同意开始') return direct();
 
-    const { nodes, updatedAt, composite, delivered } = taskMedia(db, userId, thread, reply.created_at);
+    const { nodes, updatedAt, composite, delivered } = taskMedia(db, userId, thread, reply.created_at, recordedIds);
     const progress = projectPlanProgress({
       id: plan.id, context: plan.context, title: thread.title, updatedAt,
       spec: plan.specJson ? JSON.parse(plan.specJson) : undefined,

@@ -3449,9 +3449,13 @@ html.canvas-text-expand-open { overflow:hidden; }
 .text-stage-frame:hover .text-card-expand, .prompt-node.selected .text-card-expand,
 .text-card-expand:focus-visible { opacity:1; pointer-events:auto; }
 .text-format-bar-host .text-format-bar-btn { gap:6px; white-space:nowrap; }
-.text-card-agent { position:relative; }
-.text-card-agent summary { list-style:none; }
-.text-card-agent summary::-webkit-details-marker { display:none; }
+.text-format-bar details { position:relative; }
+.text-format-bar summary { list-style:none; }
+.text-format-bar summary::-webkit-details-marker { display:none; }
+.text-card-heading .text-card-menu { min-width:86px; }
+.text-format-bar-host[data-mode="edit"] .text-format-bar-btn { font-size:14px; }
+.text-card-heading[open] summary { background:#8882; }
+.infinite-canvas-root:not(.theme-dark) .text-format-bg-swatch { box-shadow:inset 0 0 0 1px #17171740; }
 .text-card-menu {
   position:absolute; z-index:1; left:0; top:calc(100% + 10px);
   min-width:148px; padding:5px; border-radius:14px; background:#28282b; color:#f4f4f5;

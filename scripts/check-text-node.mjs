@@ -71,6 +71,8 @@ function section(start, end) {
 const card = new Function(`
   const nodes = [], editor = {dataset:{}, classList:{add(){},remove(){}}, focus(){}, blur(){}};
   let textNodeEditingId = '';
+  const textFormatBarNodeId = 'page', modes = [];
+  const syncTextNodeChrome = () => modes.push(textNodeEditingId === textFormatBarNodeId ? 'edit' : 'browse');
   const textNodeEditorEl = () => editor, isNodeDisabled = () => false, langIsEn = () => false;
   const window = {}, scheduleSave = () => {}, syncGeneratorInputs = () => {},
     refreshGeneratorInputViews = () => {}, scheduleLinkGeometryRefresh = () => {};
@@ -82,7 +84,7 @@ const card = new Function(`
   ${section('function nodeFloatTitleCustom(', 'function imageEditOriginBadgeHtml(')}
   ${section('function floatTitleKindMeta(', 'function imageMediaFloatTitleHtml(')}
   ${section('function ensureNodeFloatIndex(', 'function groupShellFloatTitleHtml(').replace('export ', '')}
-  return {nodes, editor, paintTextPreview, enterTextNodeEdit, exitTextNodeEdit,
+  return {nodes, editor, modes, paintTextPreview, enterTextNodeEdit, exitTextNodeEdit,
     syncTextNodePlainFromEditor, nodeFloatTitleHtml, applyNodeFloatTitleCustom};
 `)();
 const manuscript = ['# 秋日', '## 分镜', '### 镜头', '| 场景 | 说明 |', '|---|:---:|',
@@ -105,6 +107,7 @@ card.enterTextNodeEdit(page);
 assert.equal(editor.textContent, manuscript);
 editor.innerText = manuscript.replace(/\r\n/g, '\n');
 card.exitTextNodeEdit(page.id);
+assert.deepEqual(card.modes, ['edit','browse']);
 assert.equal(page.text, manuscript);
 assert.equal(page.html, '');
 assert.equal(editor.innerHTML, preview);
@@ -124,7 +127,17 @@ card.applyNodeFloatTitleCustom(page, '');
 assert.ok(card.nodeFloatTitleHtml(page).includes('>文本节点 1</span>'));
 
 const toolbar = section('function remountTextFormatBar(', 'function syncTextNodeChrome(');
+assert.match(toolbar, /editing \? textEditControls\(en\) :/);
 assert.equal(toolbar.match(/class="text-format-bar-btn"/g).length, 3);
+const editControls = new Function(section('function textEditControls(', 'function remountTextFormatBar(')
+  + '\nreturn textEditControls(false);')();
+assert.deepEqual([...editControls.matchAll(/data-cmd="([^"]+)"/g)].map(m => m[1]),
+  ['background','formatBlock','formatBlock','formatBlock','formatBlock','bold','italic','insertHorizontalRule','expand']);
+assert.deepEqual([...editControls.matchAll(/data-val="([^"]+)"/g)].map(m => m[1]), ['h1','h2','h3','p']);
+assert.doesNotMatch(editControls, /data-subject|复制提示词|下载/);
+assert.match(toolbar, /if\(editing\) e\.preventDefault\(\)/);
+assert.match(toolbar, /openCanvasBgRailMenu[\s\S]*node\.stageBg = color[\s\S]*scheduleSave\(\)/);
+assert.match(toolbar, /openTextNodeExpand\(node\)[\s\S]*runTextFormatCommand\(node, cmd, btn\.dataset\.val\)/);
 assert.deepEqual([...toolbar.matchAll(/data-subject="([^"]*)"/g)].map(m => m[1]), ['', '角色', '场景', '道具']);
 assert.match(toolbar, /复制提示词/);
 assert.match(toolbar, /下载.*\.md/);

@@ -257,6 +257,12 @@ function recoveryNodeStatus(node: Record<string, unknown> | undefined, watched: 
   return hasMedia ? '待核验' : 'unknown';
 }
 
+export function formatRefsStatsNotice(stats: { exists: boolean; chars: number; bytes: number } | null): string {
+  if (!stats) return '';
+  if (!stats.exists) return '\n\n[workspace_refs_missing] 当前画布尚无 refs.md，无需探读或为此建账本，直接以画布和本轮输入为准。';
+  return `\n\n[workspace_refs_available] 当前画布已存在共享参考图索引 refs.md（${stats.chars} 字符 / ${stats.bytes} 字节）。需要核对参考图别名、{{nodeId}}、现行审美或否决雷区时，请先调用 read_task_artifact(kind="refs")。`;
+}
+
 export function buildPreviousTurnRecovery(input: RecoveryInput): string {
   const { task, nodes, watch } = input;
   const facts = task?.facts ?? input.facts;
@@ -323,7 +329,7 @@ export function buildPreviousTurnRecovery(input: RecoveryInput): string {
   }
   const files = (['draft', 'index', 'anchors', 'storyboard', 'refs'] as const)
     .filter(kind => task?.artifacts?.[kind]).map(kind => kind + '.md');
-  other.push('按需 read_task_artifact 回读 ' + (files.join('/') || 'refs.md（如有）'));
+  if (files.length) other.push('按需 read_task_artifact 回读 ' + files.join('/'));
 
   let block = '\n\n[previous_turn_recovery]';
   if (urgent.length) block += '\npending/unknown != unsubmitted；严禁自动重提付费生成，先查询画布或作业核实';
