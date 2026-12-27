@@ -1,4 +1,5 @@
 import path from "path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import sharp from "sharp";
 import { readMediaBytes } from "./mediaSafety.js";
 import { readUploadsBytes } from "./ossStore.js";
@@ -450,6 +451,21 @@ export async function resolveInputsToRunningHubUrls(
   return out;
 }
 
+// 发单断流、网关超时或上游回执损坏，均不能证明这笔钱未扣。禁止将其当作可重发的明确失败。
+async function postRunningHubSubmission(env: StoryboardImageEnv, path: string, body: Record<string, unknown>) {
+  const res = await fetch(rhUrl(env, path), {
+    method: "POST", headers: rhHeaders(env), body: JSON.stringify(body),
+  }).catch(() => { throw new RunningHubTaskUnavailable("提交回执中断"); });
+  if (res.status >= 500 || res.status === 408) {
+    void res.body?.cancel().catch(() => {});
+    throw new RunningHubTaskUnavailable("未能确认提交结果（HTTP " + res.status + "）");
+  }
+  const raw = await res.json().catch(() => null) as Record<string, unknown> | null;
+  if (!res.ok) throw new Error("RunningHub 提交失败 (" + res.status + ")：" + String(raw?.message || "").slice(0, 800));
+  if (!raw || typeof raw !== "object") throw new RunningHubTaskUnavailable("提交回执不完整");
+  return raw;
+}
+
 export async function submitAndPollRunningHub(
   env: StoryboardImageEnv,
   submitPath: string,
@@ -466,20 +482,7 @@ export async function submitAndPollRunningHub(
     imageUrlCount: Array.isArray(body.imageUrls) ? body.imageUrls.length : 0,
   });
 
-  const submitRes = await fetch(rhUrl(env, submitPath), {
-    method: "POST",
-    headers: rhHeaders(env),
-    body: JSON.stringify(body),
-  });
-  const submitRaw = await submitRes.json().catch(() => ({}));
-  if (!submitRes.ok) {
-    const msg =
-      typeof (submitRaw as Record<string, unknown>)?.message === "string"
-        ? String((submitRaw as Record<string, unknown>).message)
-        : JSON.stringify(submitRaw).slice(0, 800);
-    throw new Error(`RunningHub 提交失败 (${submitRes.status})：${msg}`);
-  }
-
+  const submitRaw = await postRunningHubSubmission(env, submitPath, body);
   const taskId = extractTaskId(submitRaw);
   if (taskId) hooks?.onUpstreamTaskId?.(taskId);
   const immediate = extractResultUrl(submitRaw);
@@ -488,7 +491,7 @@ export async function submitAndPollRunningHub(
     return immediate;
   }
 
-  if (!taskId) throw new Error(`RunningHub 未返回 taskId：${JSON.stringify(submitRaw).slice(0, 500)}`);
+  if (!taskId) throw new RunningHubTaskUnavailable("未返回 taskId");
   return pollRunningHubTask(env, taskId, logTag, hooks?.onSuccessPayload, deadline);
 }
 
@@ -502,7 +505,7 @@ export async function pollRunningHubTask(
 ): Promise<string> {
   const raw = await queryRunningHubResult(rhUrl(env, env.queryPath), rhHeaders(env), taskId, deadline);
   const url = extractResultUrl(raw);
-  if (!url) throw new Error("RunningHub 任务成功但未解析到输出地址");
+  if (!url) throw new RunningHubTaskUnavailable("任务成功但未解析到输出地址");
   onSuccessPayload?.(raw);
   console.log("[" + logTag + "] success");
   return url;
@@ -510,6 +513,43 @@ export async function pollRunningHubTask(
 
 /** 付费任务尚无终态，只可恢复查询，不允许重新提交。 */
 export class RunningHubPollDeferred extends Error {}
+export class RunningHubTaskUnavailable extends Error {
+  constructor(reason: string) {
+    super(`RunningHub ${reason}，请人工核查上游结果及费用，未自动重提`);
+  }
+}
+
+// 画布单张、多图、Seedream 和视频适配器最终共用同一查询函数。重启或换 worker 不续期。
+const recoveryDeadline = new AsyncLocalStorage<number>();
+export const runningHubDeadline = (createdAt: number) => createdAt + 2 * 60 * 60_000;
+export function withRunningHubDeadline<T>(createdAt: number, work: () => Promise<T>): Promise<T> {
+  const deadline = runningHubDeadline(createdAt);
+  if (Date.now() >= deadline) throw new RunningHubTaskUnavailable("任务已达两小时查询期限");
+  return recoveryDeadline.run(deadline, work);
+}
+
+// 没有客户端 GET 的休眠任务也必须收口。仅持有回查 ID，不保留媒体载荷。
+const expiryTimers = new Map<string, NodeJS.Timeout>();
+export function scheduleRunningHubExpiry(id: string, createdAt: number, expire: () => Promise<void>): void {
+  if (expiryTimers.has(id)) return;
+  expiryTimers.set(id, setTimeout(() => {
+    expiryTimers.delete(id);
+    if (Date.now() < runningHubDeadline(createdAt)) return scheduleRunningHubExpiry(id, createdAt, expire);
+    void expire().catch(() => console.error("[canvas-task] 无法结算过期任务", id));
+  }, Math.max(0, runningHubDeadline(createdAt) - Date.now())).unref());
+}
+export function clearRunningHubExpiry(id: string) {
+  clearTimeout(expiryTimers.get(id));
+  expiryTimers.delete(id);
+}
+
+function missingTask(raw: Record<string, unknown>) {
+  const data = raw.data && typeof raw.data === "object" ? raw.data as Record<string, unknown> : {};
+  const errors = [raw.error, data.error].filter((e): e is Record<string, unknown> => !!e && typeof e === "object");
+  return [raw, data, ...errors].some(row => [row.status, row.state, row.taskStatus, row.task_status, row.code, row.errorCode,
+    row.error_code, row.errorMessage, row.error_message, row.error, row.message, row.msg, row.failedReason].some(value =>
+      /^(?:404|410|EXPIRED|NOT_FOUND|GONE)$|(?:找不到|未找到)(?:该)?任务|任务(?:\s*ID)?\s*(?:已)?(?:不存在|失效|过期|被删除)|(?:task|job)(?:[ _-]*id)?[ _-]+(?:(?:is|has|does)[ _-]+)?(?:not[ _-]+(?:found|exists?)|expired|deleted|invalidated)\b/i.test(String(value ?? "").trim())));
+}
 
 /** 只重试无副作用的查询。超时覆盖连接和响应体，迟到响应无法触发写回。 */
 export async function queryRunningHubResult(
@@ -517,6 +557,8 @@ export async function queryRunningHubResult(
   pollMs = Number(process.env.STORYBOARD_IMAGE_POLL_MS || 2000), requestMs = 45000,
   onStatus?: (status: string, raw: Record<string, unknown>) => void,
 ): Promise<Record<string, unknown>> {
+  const expiresAt = recoveryDeadline.getStore() ?? Infinity;
+  deadline = Math.min(deadline, expiresAt);
   const interval = Number.isFinite(pollMs) ? Math.max(1, pollMs) : 2000;
   let delay = interval;
   while (Date.now() < deadline) {
@@ -530,14 +572,19 @@ export async function queryRunningHubResult(
     try {
       const request = async () => {
         const res = await fetch(url, { method: "POST", headers, body: JSON.stringify({ taskId }), signal: ctrl.signal });
-        if (!res.ok) {
+        if (res.status === 404 || res.status === 410) {
           void res.body?.cancel().catch(() => {});
-          if (res.status < 500 && ![408, 425, 429].includes(res.status)) {
-            throw new RunningHubPollDeferred("查询暂不可用，保留上游任务（HTTP " + res.status + "）");
-          }
+          throw new RunningHubTaskUnavailable(`任务不存在、已失效或过期（HTTP ${res.status}）`);
+        }
+        if (res.status >= 500 || [408, 425, 429].includes(res.status)) {
+          void res.body?.cancel().catch(() => {});
           throw new Error("暂时无法查询");
         }
-        return await res.json() as Record<string, unknown>;
+        const body = await res.json().catch(() => null) as Record<string, unknown> | null;
+        if (body && missingTask(body)) throw new RunningHubTaskUnavailable("任务不存在、已失效或过期");
+        if (!res.ok) throw new RunningHubPollDeferred("查询暂不可用，保留上游任务（HTTP " + res.status + "）");
+        if (!body) throw new Error("查询未返回任务数据");
+        return body;
       };
       raw = await Promise.race([
         request(),
@@ -547,7 +594,7 @@ export async function queryRunningHubResult(
       ]);
       if (ctrl.signal.aborted || Date.now() >= deadline) break;
     } catch (err) {
-      if (err instanceof RunningHubPollDeferred) throw err;
+      if (err instanceof RunningHubPollDeferred || err instanceof RunningHubTaskUnavailable) throw err;
       delay = Math.min(Math.max(interval, 15000), delay * 2);
       continue;
     } finally {
@@ -563,6 +610,7 @@ export async function queryRunningHubResult(
       throw new Error("RunningHub 任务失败" + (code ? " [" + code + "]" : "") + "：" + detail);
     }
   }
+  if (Date.now() >= expiresAt) throw new RunningHubTaskUnavailable("任务已达两小时查询期限");
   throw new RunningHubPollDeferred("查询超时，任务已保留，稍后继续查询");
 }
 
@@ -883,12 +931,7 @@ export async function submitAndPollRunningHubMulti(
   hooks?: { onUpstreamTaskId?: (taskId: string) => void; onSuccessPayload?: (payload: unknown) => void }
 ): Promise<RunningHubMultiResult> {
   const deadline = Date.now() + Math.max(Number(process.env.STORYBOARD_IMAGE_TIMEOUT_MS || 1800000), 360000);
-  // 即使提交响应异常，也无法证明上游未扣费；不自动重发 POST。
-  const res = await fetch(rhUrl(env, submitPath), {
-    method: "POST", headers: rhHeaders(env), body: JSON.stringify(body),
-  });
-  const raw = await res.json().catch(() => ({})) as Record<string, unknown>;
-  if (!res.ok) throw new Error("RunningHub 提交失败 (" + res.status + ")");
+  const raw = await postRunningHubSubmission(env, submitPath, body);
   const taskId = extractTaskId(raw);
   if (taskId) hooks?.onUpstreamTaskId?.(taskId);
   const immediate = extractAllResultAssets(raw);
@@ -896,7 +939,7 @@ export async function submitAndPollRunningHubMulti(
     hooks?.onSuccessPayload?.(raw);
     return immediate;
   }
-  if (!taskId) throw new Error("RunningHub 未返回 taskId：" + String(raw.errorMessage || raw.message || raw.code || "").slice(0, 500));
+  if (!taskId) throw new RunningHubTaskUnavailable("未返回 taskId");
   return pollRunningHubAssets(env, taskId, logTag, hooks?.onSuccessPayload, deadline);
 }
 
@@ -906,7 +949,7 @@ export async function pollRunningHubAssets(
 ): Promise<RunningHubMultiResult> {
   const raw = await queryRunningHubResult(rhUrl(env, env.queryPath), rhHeaders(env), taskId, deadline);
   const assets = extractAllResultAssets(raw);
-  if (!assets.imageUrls.length && !assets.svgUrl) throw new Error("RunningHub 任务成功但未解析到输出资源");
+  if (!assets.imageUrls.length && !assets.svgUrl) throw new RunningHubTaskUnavailable("任务成功但未解析到输出资源");
   success?.(raw);
   console.log("[" + logTag + "] success");
   return assets;

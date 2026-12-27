@@ -8878,7 +8878,7 @@ function checkCanvasTaskBindings() {
   assert.match(nineCell, /hostNodeId: node\.id \|\| ''/);
   assert.match(nineCell, /genNodeId: node\.id \|\| ''/);
   const resumeSource = engineSlice(engineSource, 'function resumeCanvasImageTasks(){', 'function outputMetaPrompt(');
-  assert.match(resumeSource, /if\(!gen \|\| !\(isGenConsoleNode\(gen\) \|\| gen\.type === 'rh'\)\) continue;/);
+  assert.match(resumeSource, /if\(!gen \|\| !\(isGenConsoleNode\(gen\) \|\| gen\.type === 'rh' \|\| agentSlot\)\) continue;/);
   assert.doesNotMatch(resumeSource, /runBatchPosterAgent|runNineGridPhaseB|runNineGridCellEdit|runNineGridFull/);
   const imageToolBinding = engineSlice(engineSource, 'function attachImageToolTask(', 'async function runImageMaskRepaintNb3Job(');
   assert.match(imageToolBinding, /hostNodeId:target\.id/);
@@ -9112,13 +9112,24 @@ registerCanvasTaskLedger('task-gen', {
   appendGenerated: false, startedAt: 1, canvasTaskType: 'online-image',
 });
 resumeCanvasImageTasks();
+const original = {replica: record.replica, repair: record.repair, sync: record.sync};
+record.replica = []; record.repair = []; record.sync = [];
+canvasTaskLedger.clear();
+for(const [id, type, kind] of [['replica-slot','replicaAgent','replica-agent'], ['repair-slot','imageRepairAgent','image-repair-agent']]){
+  nodes.push({id, type});
+  registerCanvasTaskLedger(id, {canvasId:'c1', hostNodeId:id, genNodeId:id, canvasTaskType:kind,
+    pendingId:'pending-' + id, slotIndex:0, idempotencyKey:'job:' + id + ':0'});
+}
+resumeCanvasImageTasks();
 return {
+  keyed: {replica:record.replica, repair:record.repair, sync:record.sync,
+    keys: nodes.slice(-2).map(n => n._pending?.[0]?.idempotencyKey)},
   planA, planB, twenty, afterRewrite, phaseB, cell,
-  replica: record.replica,
-  repair: record.repair,
+  replica: original.replica,
+  repair: original.repair,
   imagePoll: record.atPoll.find(item => item.taskId === 'hold-image'),
   genPoll: record.atPoll.find(item => item.taskId === 'task-gen'),
-  sync: record.sync,
+  sync: original.sync,
   replicaPending: (nodes.find(n => n.id === 'replica')._pending || []).length,
   repairPending: (nodes.find(n => n.id === 'repair')._pending || []).length,
   imagePending: (nodes.find(n => n.id === 'still')._pending || []).length,
@@ -9165,6 +9176,10 @@ assert.doesNotMatch(ledger.cell.panel, /task-cell/);
 assert.equal(ledger.cell.pending, 0);
 assert.equal(ledger.cell.atPoll.pending, false);
 assert.equal(ledger.cell.atPoll.running, false);
+assert.deepEqual(ledger.keyed, {
+  replica: ['replica-slot'], repair: ['repair-slot'], sync: ['replica-slot','repair-slot'],
+  keys: ['job:replica-slot:0','job:repair-slot:0'],
+});
 assert.deepEqual(ledger.replica, ['hold-replica']);
 assert.deepEqual(ledger.repair, ['hold-repair']);
 assert.equal(ledger.imagePoll.pending, false);

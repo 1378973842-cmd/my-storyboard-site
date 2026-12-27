@@ -11,12 +11,13 @@ import {
 import { v4 as uuidv4 } from "uuid";
 import sharp from "sharp";
 import { readUploadsBytes } from "./ossStore.js";
-import { admitMedia, MediaTaskRegistry, type MediaDb } from "./mediaTaskRegistry.js";
+import { AgentMediaRegistry, type AgentMediaSlot, type MediaDb } from "./mediaTaskRegistry.js";
 import { readMediaBytes } from "./mediaSafety.js";
 import {
   getStoryboardImageEnv,
   isPublicRunningHubImageUrl,
   normalizeImageInputForUpload,
+  RunningHubPollDeferred,
   runStoryboardRunningHubG2Job,
   uploadBinaryToRunningHub,
 } from "./runningHubStoryboardImage.js";
@@ -159,7 +160,7 @@ const CANVAS_RATIO_TO_ASPECT: Record<string, string> = {
   wide: "16:9",
 };
 
-export type ReplicaAgentRunBody = {
+export type ReplicaAgentRunBody = AgentMediaSlot & {
   background_url?: string;
   background_image_url?: string;
   character_url?: string;
@@ -210,7 +211,7 @@ type ReplicaAgentTask = {
   error: string;
 };
 
-const tasks = new MediaTaskRegistry<ReplicaAgentTask>("replica-agent");
+const tasks = new AgentMediaRegistry<ReplicaAgentTask>("replica-agent");
 
 export type ReplicaAgentBridgeDeps = {
   projectRoot: string;
@@ -719,6 +720,7 @@ async function runReplicaAgentTask(
     return;
   }
 
+  let receivedImage = false;
   try {
     task.status = "processing_stage1";
     task.stage_label = "正在分析画面…";
@@ -792,6 +794,7 @@ async function runReplicaAgentTask(
       projectRoot: deps.projectRoot,
     });
     if (isReplicaTaskCancelled(task)) return;
+    receivedImage = true;
     task.washed_image_url = await persistOwned(washedUpstream);
     if (isReplicaTaskCancelled(task)) return;
 
@@ -845,7 +848,9 @@ async function runReplicaAgentTask(
     const msg = err instanceof Error ? err.message : String(err);
     console.error("[replica-agent] failed:", taskId, msg);
     task.status = "failed";
-    task.error = msg;
+    // 已有付费阶段成功时，后续失败不能通过重跑整个工作流来恢复。
+    task.error = receivedImage || err instanceof RunningHubPollDeferred
+      ? "复刻子任务已出图或回执未确认，请人工核查，勿重复提交" : msg;
     task.stage_label = "失败";
     task.updated_at = Date.now();
   }
@@ -860,13 +865,9 @@ export function registerCanvasReplicaAgentRoutes(app: Express, deps: ReplicaAgen
       return res.status(400).json({ error: "缺少 background_image_url（图1 背景/构图参考）" });
     }
 
-    const taskId = `replica_${uuidv4().replace(/-/g, "")}`;
-    const now = Date.now();
-    const slot = admitMedia(req.authUser?.id, res);
-    if (!slot) return;
-    const task: ReplicaAgentTask = {
-      id: taskId,
-      userId: slot.userId,
+    const userId = req.authUser?.id || "";
+    return tasks.submit(deps.db, userId, res, body, `replica_${uuidv4().replace(/-/g, "")}`, (id, now) => ({
+      id, userId,
       status: "processing_stage1",
       stage_label: "正在分析画面…",
       route: "wash_only",
@@ -880,16 +881,7 @@ export function registerCanvasReplicaAgentRoutes(app: Express, deps: ReplicaAgen
       washed_image_url: "",
       final_image_url: "",
       error: "",
-    };
-    tasks.start(taskId, task, slot);
-    void runReplicaAgentTask(taskId, req, body, deps).catch(() => {
-      if (isReplicaTaskCancelled(task)) return;
-      task.status = "failed";
-      task.error = "任务初始化失败";
-      task.stage_label = "失败";
-      task.updated_at = Date.now();
-    }).finally(() => tasks.finish(taskId, deps.db, task.status !== "completed"));
-    return res.json({ task_id: taskId, status: "processing_stage1" });
+    }), id => runReplicaAgentTask(id, req, body, deps));
   });
 
   app.get("/api/canvas/replica-agent-tasks/:taskId", ...(gate ? [gate] : []), (req, res) => {

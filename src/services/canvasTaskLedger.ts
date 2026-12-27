@@ -147,18 +147,24 @@ export function registerCanvasTaskLedgerRoutes(
     }>;
     // 提交后客户端可能在保存 binding 前刷新；按真实任务表补齐，不返回上游 ID 或请求正文。
     const since = Number(req.query.since);
+    // 提案重试按原批次对账，包括已结束且已删除前端 binding 的槽位。
+    const batchKey = String(req.query.batch_key || "");
     const submissions = db.prepare(
       `SELECT task_id, node_id, task_type, status, created_at, upstream_task_id <> '' AS paid,
               json_extract(payload_json, '$.idempotencyKey') AS idempotencyKey,
               json_extract(payload_json, '$.batchKey') AS batchKey,
-              json_extract(payload_json, '$.slotIndex') AS slotIndex
-       FROM canvas_tasks WHERE user_id = ? AND canvas_id = ? AND node_id <> ''
-         AND task_type IN ('canvas-image','canvas-video')
-         AND (status IN ('queued','running') OR created_at >= ?)
+              json_extract(payload_json, '$.slotIndex') AS slotIndex, error
+       FROM canvas_tasks WHERE user_id = @user AND canvas_id = @canvas AND node_id <> ''
+         AND task_type IN ('canvas-image','canvas-video','replica-agent','image-repair-agent')
+         AND CASE WHEN @batch <> '' THEN json_extract(payload_json, '$.batchKey') = @batch
+                  ELSE status IN ('queued','running') OR created_at >= @since END
        ORDER BY created_at, rowid`
-    ).all(userId, canvasId, Number.isFinite(since) && since > 0 ? since : Number.MAX_SAFE_INTEGER) as Array<{ paid: number }>;
+    ).all({ user: userId, canvas: canvasId, batch: batchKey,
+      since: Number.isFinite(since) && since > 0 ? since : Number.MAX_SAFE_INTEGER }) as Array<{ paid: number; error: string }>;
     return res.json({
-      submissions: submissions.map(({ paid, ...item }) => ({ ...item, hasUpstream: Boolean(paid) })),
+      submissions: submissions.map(({ paid, error, ...item }) => ({
+        ...item, hasUpstream: Boolean(paid), ...(needsManualCheck(error) ? { manualCheck: true } : {}),
+      })),
       tasks: rows.map((row) => ({
         task_id: row.task_id,
         info: parseJson(row.metadata_json),
@@ -206,21 +212,35 @@ export function registerCanvasTaskLedgerRoutes(
 
 export type CanvasSlot = { idempotencyKey?: string; batchKey?: string; slotIndex?: number };
 
+function needsManualCheck(error: string) {
+  return /人工核查|未自动重试以避免重复扣费|请核对后手动重试/.test(error);
+}
+
+const slotPrefixes = {
+  "canvas-image": "canvas_img_", "canvas-video": "canvas_vid_",
+  "image-repair-agent": "repair_", "replica-agent": "replica_",
+};
+
 /** 付费调用之前同步占槽。以既有主键跨进程去重，不用提示词去重，保留主动重跑。 */
 export function reserveCanvasSubmission(
-  db: InstanceType<typeof Database> | undefined, userId: string, taskType: "canvas-image" | "canvas-video",
+  db: InstanceType<typeof Database> | undefined, userId: string, taskType: keyof typeof slotPrefixes,
   payload: CanvasSlot & { canvas_id?: string; node_id?: string }, fallback: string,
   checkCapacity?: (userId: string) => void,
 ) {
   const key = payload.idempotencyKey;
   const canvasId = String(payload.canvas_id || ""), nodeId = String(payload.node_id || "");
+  const legacyRepair = taskType === "image-repair-agent" && !canvasId && !nodeId && !payload.batchKey
+    && /^p_[0-9a-f]+_\d+$/.test(key || "");
   if (key !== undefined && (typeof key !== "string" || !/^[a-zA-Z0-9_.:-]{1,160}$/.test(key)
-    || !userId || !canvasId || !nodeId || (payload.slotIndex !== undefined
+    || !userId || ((!canvasId || !nodeId) && !legacyRepair) || (payload.slotIndex !== undefined
       && (!Number.isSafeInteger(payload.slotIndex) || payload.slotIndex < 0)))) {
     throw Object.assign(new Error("无效的任务幂等键、槽位或画布归属"), { status: 400 });
   }
-  const id = key ? (taskType === "canvas-image" ? "canvas_img_" : "canvas_vid_")
-    + createHash("sha256").update(JSON.stringify([userId, canvasId, nodeId, taskType, key])).digest("hex") : fallback;
+  const slotId = (k: string) => slotPrefixes[taskType]
+    + createHash("sha256").update(JSON.stringify([userId, canvasId, nodeId, taskType, k])).digest("hex");
+  const id = key ? slotId(key) : fallback;
+  const retry = key?.match(/:retry(\d+)$/);
+  if (retry && !db) throw Object.assign(new Error("无法核对原任务，未重提"), { status: 409 });
   const now = Date.now();
   const task = { id, userId, canvasId, nodeId, taskType, payload, createdAt: now, updatedAt: now,
     status: "queued" as const, result: null, error: "" };
@@ -235,6 +255,16 @@ export function reserveCanvasSubmission(
         throw Object.assign(new Error("任务幂等键与原请求参数不匹配"), { status: 409 });
       }
       return { task: existing, replay: true };
+    }
+    // 仅明确失败的上一代可生成下一代；并发重试同一代仍由上面的主键去重。
+    if (retry) {
+      const index = Number(retry[1]);
+      const root = payload.batchKey + ":" + payload.slotIndex;
+      const prior = readCanvasTask(db, slotId(index === 1 ? root : root + ":retry" + (index - 1)), userId);
+      if (!payload.batchKey || !Number.isSafeInteger(payload.slotIndex) || !Number.isSafeInteger(index) || index < 1
+        || key !== root + ":retry" + index || prior?.status !== "failed" || needsManualCheck(prior.error)) {
+        throw Object.assign(new Error("原槽位未确认失败或需要人工核查，未重提"), { status: 409 });
+      }
     }
     // 回放不占新配额，新提交在事务内先检查，拒绝时不生成孤儿任务。
     checkCapacity?.(userId);

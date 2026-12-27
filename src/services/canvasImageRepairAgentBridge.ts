@@ -2,7 +2,7 @@ import type { Express, Request, RequestHandler } from "express";
 import sharp from "sharp";
 import { v4 as uuidv4 } from "uuid";
 import { readUploadsBytes } from "./ossStore.js";
-import { admitMedia, MediaTaskRegistry, type MediaDb } from "./mediaTaskRegistry.js";
+import { AgentMediaRegistry, type AgentMediaSlot, type MediaDb } from "./mediaTaskRegistry.js";
 import { readMediaBytes } from "./mediaSafety.js";
 import {
   augmentChatCompletionsBody,
@@ -19,6 +19,7 @@ import {
   isPublicRunningHubImageUrl,
   normalizeImageInputForUpload,
   RUNNINGHUB_G2_OFFICIAL_I2I_PATH,
+  RunningHubPollDeferred,
   runStoryboardRunningHubG2Job,
   runStoryboardRunningHubJob,
   uploadBinaryToRunningHub,
@@ -72,7 +73,7 @@ function isImageRepairTaskCancelled(task: ImageRepairTask): boolean {
   return (task as { status: string }).status === "cancelled";
 }
 
-export type ImageRepairAgentRunBody = {
+export type ImageRepairAgentRunBody = AgentMediaSlot & {
   source_image_url?: string;
   text_model?: string;
   image_model?: string;
@@ -91,7 +92,7 @@ export type ImageRepairAgentBridgeDeps = {
   db?: MediaDb;
 };
 
-const tasks = new MediaTaskRegistry<ImageRepairTask>("repair-agent");
+const tasks = new AgentMediaRegistry<ImageRepairTask>("image-repair-agent");
 
 const VISION_MAX_EDGE = Math.max(512, Number(process.env.GEMINI_VISION_MAX_EDGE || 1536) || 1536);
 const VISION_JPEG_QUALITY = Math.min(95, Math.max(50, Number(process.env.GEMINI_VISION_JPEG_QUALITY || 82) || 82));
@@ -338,6 +339,7 @@ async function runImageRepairTask(
     return;
   }
 
+  let receivedImage = false;
   try {
     task.status = "processing_reverse";
     task.stage_label = "正在反推生成逻辑…";
@@ -365,6 +367,7 @@ async function runImageRepairTask(
       projectRoot: deps.projectRoot,
     });
     if (isImageRepairTaskCancelled(task)) return;
+    receivedImage = true;
     task.lineart_image_url = await persistOwned(lineartUpstream);
     if (isImageRepairTaskCancelled(task)) return;
 
@@ -407,7 +410,9 @@ async function runImageRepairTask(
     const msg = err instanceof Error ? err.message : String(err);
     console.error("[image-repair-agent] failed:", taskId, msg);
     task.status = "failed";
-    task.error = msg;
+    // 已有付费阶段成功时，后续失败不能通过重跑整个工作流来恢复。
+    task.error = receivedImage || err instanceof RunningHubPollDeferred
+      ? "修图子任务已出图或回执未确认，请人工核查，勿重复提交" : msg;
     task.stage_label = "失败";
     task.updated_at = Date.now();
   }
@@ -422,13 +427,9 @@ export function registerCanvasImageRepairAgentRoutes(app: Express, deps: ImageRe
       return res.status(400).json({ error: "缺少 source_image_url（待修复图片）" });
     }
 
-    const taskId = `repair_${uuidv4().replace(/-/g, "")}`;
-    const now = Date.now();
-    const slot = admitMedia(req.authUser?.id, res);
-    if (!slot) return;
-    const task: ImageRepairTask = {
-      id: taskId,
-      userId: slot.userId,
+    const userId = req.authUser?.id || "";
+    return tasks.submit(deps.db, userId, res, body, `repair_${uuidv4().replace(/-/g, "")}`, (id, now) => ({
+      id, userId,
       status: "processing_reverse",
       stage_label: "正在反推生成逻辑…",
       created_at: now,
@@ -438,16 +439,7 @@ export function registerCanvasImageRepairAgentRoutes(app: Express, deps: ImageRe
       blur_image_url: "",
       final_image_url: "",
       error: "",
-    };
-    tasks.start(taskId, task, slot);
-    void runImageRepairTask(taskId, req, body, deps).catch(() => {
-      if (isImageRepairTaskCancelled(task)) return;
-      task.status = "failed";
-      task.error = "任务初始化失败";
-      task.stage_label = "失败";
-      task.updated_at = Date.now();
-    }).finally(() => tasks.finish(taskId, deps.db, task.status !== "completed"));
-    return res.json({ task_id: taskId, status: "processing_reverse" });
+    }), id => runImageRepairTask(id, req, body, deps));
   });
 
   app.get("/api/canvas/image-repair-agent-tasks/:taskId", ...(gate ? [gate] : []), (req, res) => {

@@ -91,7 +91,8 @@ const makePayment = new Function(`
     bound.push([id, task]); update(task, {canvasId:canvas.id}); return true;
   };
   const softAlert = text => notices.push(text), setStatus = softAlert, scheduleSave = () => {};
-  const dropUnboundGenPending = (_, ids) => deleted.push(...ids), hydrateServerCanvasTaskLedger = () => {};
+  let hydrateServerCanvasTaskLedger = () => {};
+  const dropUnboundGenPending = (_, ids) => deleted.push(...ids);
   const completed = id => terminal.push(['success',id]), failed = id => terminal.push(['failed',id]);
   const completeCanvasImageTask = completed, completeCanvasVideoTask = completed, completeRunningHubTask = completed;
   const failCanvasImageTask = failed, failCanvasVideoTask = failed, failRunningHubTask = failed;
@@ -104,11 +105,69 @@ const makePayment = new Function(`
   return {
     submit:(create,taskType='online-image') => submitPaidSlots(node,captureCanvasOwner(),{intentId:'job'},
       ['p0','p1','p2'],[{}, {}, {}],create,taskType),
+    retry:(create,verifyApproval,taskType='online-image') => submitPaidSlots(node,captureCanvasOwner(),
+      {intentId:{retryOf:'job'},verifyApproval}, ['p0','p1','p2'],[{}, {}, {}],create,taskType),
     poll:pollPaidTask, read:url => readTaskProgress(url,Date.now()+40,captureCanvasOwner()),
     net: fn => { apiFetch=fn; }, switchTo:id => {canvas={id}; canvasMediaEpoch++;},
+    hydrate:fn=>{hydrateServerCanvasTaskLedger=()=>fn(node);},
     bound, ledger, terminal, delays, deleted, notices
   };
 `);
+{
+  const h = makePayment(), wait = Promise.withResolvers();
+  let settled = false;
+  h.hydrate(async node => {
+    await wait.promise;
+    node._pending[1].canvasTaskId = 'already-paid';
+  });
+  const pending = h.submit(async () => {throw Error('POST 回执中断');}, 'canvas-video')
+    .finally(()=>{settled=true;});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(settled,false);
+  wait.resolve();
+  assert.deepEqual(await pending,[{task_id:'already-paid'}]);
+  assert.deepEqual(h.deleted,['p0','p2']);
+}
+// 丢回执和明确失败是两种状态。只对明确失败槽位推进一代，已受理的直接查，未知的复用原键。
+for(const type of ['canvas-image','canvas-video','image-repair-agent','replica-agent']){
+  const h = makePayment(), posted = [];
+  const create = async body => { posted.push(body.idempotencyKey); return {task_id:'new'+body.slotIndex}; };
+  const retry = verify => h.retry(create, verify, type === 'canvas-image' ? 'online-image' : type);
+  const slot = (slotIndex,status,generation = 0) => ({
+    node_id:'gen',task_type:type,slotIndex,status,task_id:'old'+slotIndex,
+    batchKey:'job:gen',idempotencyKey:'job:gen:'+slotIndex+(generation ? ':retry'+generation : ''),
+  });
+  let submissions = [slot(0,'succeeded'),slot(1,'failed'),slot(2,'running')];
+  h.net(async (url,{signal}) => {
+    assert.equal(url,'/api/canvas-task-ledger?canvas_id=A&batch_key=job%3Agen');
+    assert.ok(signal instanceof AbortSignal);
+    return {ok:true,json:async()=>({submissions})};
+  });
+  const tasks = await retry(count => assert.equal(count,3));
+  assert.deepEqual(posted,['job:gen:1:retry1']);
+  assert.deepEqual(tasks.map(t=>t.task_id),['new1','old2']);
+  assert.deepEqual(h.deleted,['p0']);
+  submissions = [slot(1,'queued',1),slot(1,'failed'),slot(2,'succeeded')];
+  posted.length = 0;
+  await retry();
+  assert.deepEqual(posted,['job:gen:0']);
+  submissions = [slot(0,'succeeded'),slot(1,'failed',1),slot(1,'failed'),slot(2,'succeeded')];
+  await retry();
+  assert.deepEqual(posted,['job:gen:0','job:gen:1:retry2']);
+  posted.length = 0;
+  submissions = [0,1,2].map(i=>slot(i,'succeeded'));
+  assert.deepEqual(await retry(),[]);
+  submissions = [{...slot(0,'failed'),manualCheck:true}];
+  await assert.rejects(retry(),/人工核查/);
+  submissions = [slot(0,'failed')];
+  await assert.rejects(retry(()=>{throw Error('审批变化');}),/审批变化/);
+  h.net(async()=>({ok:false,status:503}));
+  await assert.rejects(retry(),/无法核对/);
+  h.net(async()=>({ok:true,json:async()=>{h.switchTo('B');return {submissions};}}));
+  await assert.rejects(retry(),/画布/);
+  assert.deepEqual(posted,[]);
+}
+console.log('[U7.4.1] 已受理接管、已成功跳过、未知沿用原键、仅失败槽换代、失联和切板禁止新提交通过');
 for(const kind of ['image','video']){
   const h = makePayment(), late = Promise.withResolvers(), keys = [];
   const work = h.submit(async payload => {
@@ -216,14 +275,20 @@ console.log('[U7.4b] 槽位幂等、部分成功即时入账、断线退避、�
   const row = {node_id:'g',task_type:'canvas-video',status:'succeeded',hasUpstream:true,created_at:456};
   const response = {tasks:[{task_id:'consumed',info:{}}],submissions:[
     {...row,task_id:'live',status:'running',slotIndex:0}, {...row,task_id:'absent',slotIndex:1,idempotencyKey:'intent:g:1'},
-    {...row,task_id:'old',idempotencyKey:'other'}]};
+    {...row,task_id:'old',idempotencyKey:'other'},
+    ...['replica-agent','image-repair-agent'].map(type => ({...row,task_id:type,task_type:type,
+      node_id:type,status:'running',slotIndex:0,idempotencyKey:'job:'+type+':0'}))]};
   h.net(async (url,opts)=>{
     assert.match(url,/canvas_id=A&since=123/);
     assert.equal(opts.method,undefined);
     return {ok:true,json:async()=>response};
   });
   await h.hydrate('A');
-  assert.deepEqual([...h.ledger.keys()],['live','absent']);
+  assert.deepEqual([...h.ledger.keys()],['live','absent','replica-agent','image-repair-agent']);
+  for(const type of ['replica-agent','image-repair-agent']){
+    assert.equal(h.ledger.get(type).canvasTaskType,type);
+    assert.equal(h.ledger.get(type).idempotencyKey,'job:'+type+':0');
+  }
   assert.equal(h.ledger.get('absent').slotIndex,1);
   assert.deepEqual(h.missing,{});
   assert.equal(h.resumed(),1);

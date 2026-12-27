@@ -22,6 +22,10 @@ import {
   pollRunningHubTask,
   pollRunningHubAssets,
   RunningHubPollDeferred,
+  runningHubDeadline,
+  withRunningHubDeadline,
+  scheduleRunningHubExpiry,
+  clearRunningHubExpiry,
   RUNNINGHUB_G2_OFFICIAL_I2I_PATH,
   RUNNINGHUB_G2_RATIOS,
   runStoryboardRunningHubG25Job,
@@ -860,6 +864,22 @@ async function resumeCanvasImage(task: CanvasImageTask, deps: CanvasImageBridgeD
   return { images: [saved], url: saved };
 }
 
+function watchImageExpiry(deps: CanvasImageBridgeDeps, id: string, userId: string, createdAt: number) {
+  scheduleRunningHubExpiry(id, createdAt, async () => {
+    if (deps.db && !deps.db.open) return;
+    const task = tasks.get(id);
+    if (task) {
+      if (task.retryPollAt) await runCanvasImageTask(task, deps);
+      return;
+    }
+    const row = readCanvasTask<CanvasImageTask["result"]>(deps.db, id, userId);
+    if (row?.taskType === "canvas-image" && ["queued", "running"].includes(row.status)) {
+      await runCanvasImageTask({ ...row, payload: row.payload as CanvasOnlineImagePayload,
+        created_at: row.createdAt, updated_at: row.updatedAt }, deps);
+    }
+  });
+}
+
 async function runCanvasImageTask(task: CanvasImageTask, deps: CanvasImageBridgeDeps, req?: Request) {
   const { payload } = task;
   tasks.setWaiting(task.id, false);
@@ -868,9 +888,9 @@ async function runCanvasImageTask(task: CanvasImageTask, deps: CanvasImageBridge
   task.updated_at = Date.now();
   try {
     persistImageTask(task, deps);
-    const result = req
-      ? await executeCanvasGeneration(req, payload, deps, task)
-      : await resumeCanvasImage(task, deps);
+    const result = await withRunningHubDeadline(task.created_at, () => req
+      ? executeCanvasGeneration(req, payload, deps, task)
+      : resumeCanvasImage(task, deps));
     task.status = "succeeded";
     task.result = { ...result, model: String(payload.model || "") };
     task.error = "";
@@ -891,7 +911,8 @@ async function runCanvasImageTask(task: CanvasImageTask, deps: CanvasImageBridge
     persistImageTask(task, deps);
   } catch (e) {
     if (e instanceof RunningHubPollDeferred && task.upstreamTaskId) {
-      task.retryPollAt = Date.now() + 30_000;
+      task.retryPollAt = Math.min(Date.now() + 30_000, runningHubDeadline(task.created_at));
+      watchImageExpiry(deps, task.id, task.userId, task.created_at);
       if (deps.db) tasks.setWaiting(task.id, true);
       return;
     }
@@ -911,6 +932,7 @@ async function runCanvasImageTask(task: CanvasImageTask, deps: CanvasImageBridge
     persistImageTask(task, deps);
   } finally {
     if (task.status === "succeeded" || task.status === "failed") {
+      clearRunningHubExpiry(task.id);
       tasks.finish(task.id);
       // 大图与参考素材已经入账，轮询回执只需结果。
       task.payload = {};
@@ -944,7 +966,7 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
   app.get("/api/canvas-image-tasks/:taskId", ...(gate ? [gate] : []), (req, res) => {
     const userId = req.authUser?.id || "";
     const memoryTask = tasks.get(req.params.taskId);
-    const task = memoryTask?.userId === userId
+    let task = memoryTask?.userId === userId
       ? memoryTask
       : readCanvasTask<CanvasImageTask["result"]>(deps.db, req.params.taskId, userId);
     if (!task || ("taskType" in task && task.taskType !== "canvas-image")) {
@@ -954,11 +976,14 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
       });
     }
     if (!memoryTask && "taskType" in task && task.upstreamTaskId && ["queued", "running"].includes(task.status)) {
-      const slot = admitMedia(userId, res);
-      if (!slot) return;
       const recovered: CanvasImageTask = { ...task, payload: task.payload as CanvasOnlineImagePayload,
         created_at: task.createdAt, updated_at: task.updatedAt };
-      tasks.start(task.id, recovered, slot);
+      if (Date.now() < runningHubDeadline(task.createdAt)) {
+        const slot = admitMedia(userId, res);
+        if (!slot) return;
+        tasks.start(task.id, recovered, slot);
+      }
+      task = recovered;
       void runCanvasImageTask(recovered, deps);
     } else if ("retryPollAt" in task && task.retryPollAt && Date.now() >= task.retryPollAt) {
       void runCanvasImageTask(task, deps);
@@ -1002,10 +1027,13 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
       const saved = readCanvasTask<CanvasImageTask["result"]>(db, row.task_id, row.user_id);
       if (!saved || !["queued", "running"].includes(saved.status)) return;
       // 启动时避免全量抢占，未放行的付费记录在用户下一次 GET 继续接管。
-      if (saved.upstreamTaskId && !mediaBudget.available(saved.userId)) return;
+      const expired = Date.now() >= runningHubDeadline(saved.createdAt);
+      if (!expired && saved.upstreamTaskId && !mediaBudget.available(saved.userId)) {
+        return watchImageExpiry(deps, saved.id, saved.userId, saved.createdAt);
+      }
       const task = { ...saved, payload: saved.payload as CanvasOnlineImagePayload,
         queryPath: row.upstream_query_path, created_at: saved.createdAt, updated_at: saved.updatedAt };
-      tasks.start(task.id, task);
+      if (!expired) tasks.start(task.id, task);
       await runCanvasImageTask(task, deps);
     }));
   };

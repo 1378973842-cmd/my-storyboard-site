@@ -50,6 +50,7 @@ const engineFns = [
     'async function runNineGridFull(nodeId, opts={}){',
     'async function runNineGridCrop(nodeId){',
     'async function runNineGridCellEdit(nodeId, idx){',
+    'async function startImageAgentTask(path, payload){',
     'async function runReplicaAgent(nodeId, opts={}){',
     'async function runImageRepairAgent(nodeId, opts={}){',
     'async function runVideoReverseNode(nodeId, opts={}){',
@@ -57,11 +58,13 @@ const engineFns = [
     'function captureCanvasOwner(){',
     'function ownsCanvas(owner){',
     'function updateUnboundSlots(canvasId, change){',
+    'async function reconcilePaidSlots(canvasId, nodeId, taskType, batchKey, count){',
     'async function submitPaidSlots(node, owner, opts, pendingIds, payloads, createTask, taskType){',
     'async function runGeneratorSingle(gen, prompt, refs, opts={}){',
     'async function runGenerator(genId, opts={}){',
     'async function submitGeneratorJobs(gen, prompt, refs, batchPlan, promptOptional, opts){',
     'async function executeBatchPosterRun(nodeId, runToken, ctx, run, out, llmPendingIds, cascade){',
+    'function activeVideoSlots(canvasId, nodeId){',
     'async function runVideoNode(nodeId, opts={}){',
     'async function runLLMNode(nodeId, opts={}){',
     'function runCascadeNodeByType(node, opts={}){',
@@ -98,6 +101,7 @@ const gate = {
 
 const harness = new Function('modelProfile', 'videoIssue', 'nodes', 'connections', 'alerts', 'reached', 'diskBox', 'gate', `
 var loopContext = null;
+const submittingVideoSlots = new Map(), canvasTaskLedger = new Map();
 var MS_GEN_MODELS = { zimage: { supportsImage: false }, img: { supportsImage: true } };
 var NINE_GRID_SHOT_PROMPT_MIN_CHARS = 150;
 function softAlert(message){ alerts.push(String(message)); }
@@ -204,8 +208,9 @@ function videoReverseInputVideos(node){ return node._videos || []; }
 function canvasAgentExecutionTimeoutMs(){ return 120000; }
 function agentPendingCount(){ return 0; }
 function sleep(){ throw new Error('LEAK sleep'); }
-async function apiFetch(url){
+async function apiFetch(url, options){
     reached.push('api');
+    if(gate.posts && /replica-agent-run|image-repair-agent-run/.test(url)) gate.posts.push(JSON.parse(options.body));
     const path = String(url || '');
     if(path.includes('replica-agent-run') && (gate.replicaRun || gate.replicaFail)){
         return { ok: true, json: async () => ({ task_id: 'rep1' }) };
@@ -867,6 +872,24 @@ for(const mode of ['pass', 'serial', 'parallel']){
     assert.equal(reached.includes('video'), false);
 }
 
+// Ctrl+Z 替换运行对象后，轮询更新新节点，Agent 不得空等旧对象的 running。
+{
+    const stale = fresh('video');
+    armPrompt();
+    gate.videoOk = true;
+    const poll = Promise.withResolvers();
+    gate.holdPoll = poll.promise;
+    const execution = api.executeCanvasAgentNodeSkill(stale.id);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(reached.includes('video-poll'));
+    stale.running = true;
+    nodes.splice(0, 1, blank('video', {id:stale.id}));
+    poll.resolve();
+    await execution;
+    delete gate.holdPoll;
+    assert.equal(nodes[0].runStatus, 'done');
+    assert.equal(stale.running, true);
+}
 // 混合图/视频批准：人为挂起所有轮询，超过 5 路和旧 12 节点预算也要先拿齐 task_id。
 {
     fresh('generator');
@@ -905,6 +928,19 @@ for(const mode of ['pass', 'serial', 'parallel']){
     assert.equal(reports.length, 1);
 }
 
+// 真入口传递 Agent 的稳定意图，不能拿刷新后变化的 pendingId 当付费幂等键。
+for(const type of ['replicaAgent','imageRepairAgent']){
+    const count = type === 'replicaAgent' ? 1 : 2;
+    const n = fresh(type, {count});
+    gate.repair = gate.background = {id:'img',url:'/a.png'};
+    gate.repairRun = gate.replicaRun = true;
+    gate.repairFail = '模拟失败';
+    gate.posts = [];
+    await api.executeCanvasAgentNodeSkill(n.id, undefined, undefined, 'job-A');
+    assert.deepEqual(gate.posts.map(p => [p.canvas_id,p.node_id,p.batchKey,p.slotIndex,p.idempotencyKey]),
+        Array.from({length:count}, (_,i) => ['c1',n.id,'job-A:'+n.id,i,'job-A:'+n.id+':'+i]));
+    delete gate.posts;
+}
 const replicaNode = fresh('replicaAgent');
 gate.background = { id: 'img', url: '/a.png' };
 gate.replicaRun = true;

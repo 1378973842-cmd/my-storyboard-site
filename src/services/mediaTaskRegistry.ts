@@ -1,5 +1,6 @@
 import type { Response } from "express";
-import { readCanvasTask, saveCanvasTask } from "./canvasTaskLedger.js";
+import { hashCanonicalParams, readCanvasTask, reserveCanvasSubmission, saveCanvasTask, type CanvasSlot } from "./canvasTaskLedger.js";
+import { assertOwnedCanvas } from "./resourceAccess.js";
 
 export type MediaDb = Parameters<typeof readCanvasTask>[0];
 
@@ -154,6 +155,82 @@ export class MediaTaskRegistry<T extends {userId: string}> {
       this.entries.set(id, { task: row.result, started: row.createdAt, touched: now, polled: true,
         release: mediaBudget.acquire(userId) });
     }
+    return row.result;
+  }
+}
+
+export type AgentMediaSlot = CanvasSlot & { canvas_id?: string; node_id?: string };
+type AgentTask = {
+  id: string; userId: string; status: string; stage_label: string; error: string;
+  created_at: number; updated_at: number;
+};
+
+/** 修图/复刻是多阶段本地工作流。先登记整个槽位，恢复时只读回执，不启动第二个工作流。 */
+export class AgentMediaRegistry<T extends AgentTask> extends MediaTaskRegistry<T> {
+  constructor(private readonly taskType: "image-repair-agent" | "replica-agent") {
+    super(taskType === "image-repair-agent" ? "repair-agent" : taskType); // 兼容旧版带前缀的终态回执
+  }
+
+  submit(
+    db: MediaDb, userId: string, res: Response, body: AgentMediaSlot, fallback: string,
+    init: (id: string, now: number) => T, execute: (id: string) => Promise<void>,
+  ) {
+    const { canvas_id, node_id, batchKey, slotIndex, idempotencyKey, ...params } = body;
+    if (!userId) return res.status(401).json({ error: "请先登录" });
+    if ((idempotencyKey || canvas_id || node_id) && !db)
+      return res.status(503).json({ error: "任务账本不可用，未发起付费提交" });
+    if ((canvas_id || node_id) && (!canvas_id || !node_id || !idempotencyKey))
+      return res.status(400).json({ error: "缺少画布、节点或任务幂等键" });
+
+    const reserve = () => {
+      if (canvas_id && db) assertOwnedCanvas(canvas_id, { db, userId });
+      // 回放只需核对参数，避免把图像、提示词和参考素材写入请求账本。
+      const payload = { canvas_id, node_id, batchKey, slotIndex, idempotencyKey, paramsHash: hashCanonicalParams(params) };
+      const { task: row, replay } = reserveCanvasSubmission(db, userId, this.taskType, payload, fallback,
+        owner => mediaBudget.check(owner));
+      if (replay || this.has(row.id)) return { row, task: null };
+      const task = init(row.id, row.createdAt);
+      saveCanvasTask(db, { ...row, status: "running", result: task });
+      return { row, task };
+    };
+    try {
+      const { row, task } = db ? db.transaction(reserve).immediate() : reserve();
+      if (!task) return res.json({ task_id: row.id, status: this.owned(db, row.id, userId)?.status || row.status });
+      this.start(row.id, task);
+      const initialStatus = task.status;
+      void execute(row.id).catch(() => {
+        if (task.status === "cancelled") return;
+        task.status = "failed";
+        task.error = "任务初始化失败";
+        task.stage_label = "失败";
+        task.updated_at = Date.now();
+      }).finally(() => {
+        try {
+          // 原行收口，勿另写缺少画布、节点归属的缓存行。
+          saveCanvasTask(db, { ...row, result: task, updatedAt: task.updated_at, error: task.error,
+            status: task.status === "completed" ? "succeeded" : "failed" });
+        } catch {
+          console.error("[media-task] 无法持久化工作流终态", this.taskType);
+        } finally {
+          this.finish(row.id);
+        }
+      });
+      return res.json({ task_id: row.id, status: initialStatus });
+    } catch (err) {
+      const status = Number((err as { status?: number }).status) || 500;
+      return res.status(status).json({ error: status === 500 ? "任务登记失败，未发起付费提交" : (err as Error).message });
+    }
+  }
+
+  override owned(db: MediaDb, id: string, userId?: string): T | undefined {
+    if (!userId || !id) return;
+    const cached = super.owned(db, id, userId);
+    if (cached) return cached;
+    const row = readCanvasTask<T>(db, id, userId);
+    if (row?.taskType !== this.taskType || row.result?.userId !== userId) return;
+    // 服务重启时账本已将中断的工作流结算为失败，不能回放旧的 processing 阶段。
+    if (row.status === "failed" && row.result.status !== "cancelled")
+      return { ...row.result, status: "failed", stage_label: "失败", error: row.error, updated_at: row.updatedAt };
     return row.result;
   }
 }

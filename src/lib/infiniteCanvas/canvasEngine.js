@@ -1526,6 +1526,11 @@ let saveCanvasAgain = false;
 let applyingRemoteCanvas = false;
 /** openCanvas 拉详情期间禁止保存，避免用空/半截内存覆盖磁盘 */
 let openingCanvas = false;
+function setOpeningCanvas(opening){
+    openingCanvas = opening;
+    // 等待新板数据时旧板仍可见，不允许再聚焦输入未纳入保存队列的内容。
+    if(board) board.inert = opening;
+}
 /** 切板世代：过期 onload / 几何刷新全部作废 */
 let canvasMediaEpoch = 0;
 let imageFitFlushRaf = 0;
@@ -6618,9 +6623,16 @@ function queueCanvasWrite(id, write){
 async function flushBeforeCanvasSwitch(ticket){
     if(!canvas || openingCanvas) return true;
     const owner = captureCanvasOwner();
-    pullFocusedEditableIntoModel();
     for(let attempt=0; attempt<6; attempt++){
         if(ticket !== canvasSwitchTicket || !ownsCanvas(owner)) return false;
+        // 文本卡的 blur 会延迟退出。旧板仍是保存目标时同步收尾，等待写入期间重新编辑也会复核。
+        pullFocusedEditableIntoModel();
+        if(typeof document !== 'undefined'){
+            const active = document.activeElement;
+            if(canvasRoot?.contains(active) && (editingFocusContext() || textExpandModalEl?.contains(active))) active.blur?.();
+            if(textExpandNodeId) closeTextNodeExpand();
+            if(textNodeEditingId) exitTextNodeEdit(textNodeEditingId);
+        }
         const writes = canvasWriteQueues.get(owner.canvasId);
         const uploads = canvasUploads.get(owner.canvasId);
         if(!writes && !uploads && !saveCanvasAgain && !localCanvasDirty && !saveTimer) return true;
@@ -7938,7 +7950,7 @@ async function createCanvas(options = {}){
         const ticket = ++canvasSwitchTicket;
         if(!await flushBeforeCanvasSwitch(ticket) || ticket !== canvasSwitchTicket) return;
         abortCanvasMediaLoads();
-        openingCanvas = false;
+        setOpeningCanvas(false);
         undoStack = [];
         redoStack = [];
         canvas = data.canvas;
@@ -8228,7 +8240,7 @@ async function openCanvas(id, options = {}){
     // 移除 no-canvas 交给 setCanvasMode(true) 在数据就绪后执行：过早移除会让 gate 先消失、
     // 旧/空 board 以 opacity:1 闪现一帧，造成「切项目闪一下」。这里保持 gate 直到新板数据到位。
     setStatus('Opening...');
-    openingCanvas = true;
+    setOpeningCanvas(true);
     try {
         const res = await apiFetch(`/api/canvases/${id}`);
         if(!res.ok) throw new Error(tr('canvas.openFailed'));
@@ -8312,7 +8324,7 @@ async function openCanvas(id, options = {}){
         );
         console.error(e);
     } finally {
-        if(openEpoch === canvasMediaEpoch) openingCanvas = false;
+        if(openEpoch === canvasMediaEpoch) setOpeningCanvas(false);
     }
 }
 function remoteCanvasContentEquals(remote){
@@ -8630,7 +8642,7 @@ async function returnToCanvasManager(){
     const ticket = ++canvasSwitchTicket;
     if(!await flushBeforeCanvasSwitch(ticket) || ticket !== canvasSwitchTicket) return;
     abortCanvasMediaLoads();
-    openingCanvas = false;
+    setOpeningCanvas(false);
     clearTimeout(saveTimer);
     saveTimer = null;
     clearTimeout(viewportSaveTimer);
@@ -17994,8 +18006,14 @@ function render(options = {}){
     syncCanvasEmptyGuide();
     if(!options.force && (isCanvasInteracting() || isCanvasTextEditing())) return;
     if(!nodesEl || !world) return;
-    // 非 defer 全量渲染时，取消尚未跑完的视口外分帧补齐，避免跨板残留
-    if(!options.deferOffViewport) offViewportRenderToken++;
+    // 节点 ID 只在板内唯一。切板时连同待补绘的旧节点一起丢弃，禁止复用同名编辑器。
+    const canvasId = canvas?.id || '';
+    const switched = nodesEl.dataset.renderedCanvasId !== canvasId;
+    if(switched || !options.deferOffViewport) offViewportRenderToken++;
+    if(switched){
+        nodesEl.replaceChildren();
+        nodesEl.dataset.renderedCanvasId = canvasId;
+    }
     const outputScrolls = captureOutputScrolls();
     const mediaStates = captureMediaPlaybackStates();
     const reusableMediaNodes = new Map();
@@ -18003,6 +18021,10 @@ function render(options = {}){
     const editing = editingFocusContext();
     nodesEl.querySelectorAll('.node').forEach(el => {
         const node = nodeMap.get(el.dataset.id);
+        if(!node){
+            el.remove();
+            return;
+        }
         if(nodeHasLiveMedia(node)) reusableMediaNodes.set(node.id, el);
         // 正在编辑的节点整颗保留，避免 textarea/input 被拆掉丢字与焦点
         if(editing?.nodeId && el.dataset.id === editing.nodeId && !editing.inDock){
@@ -25172,6 +25194,14 @@ async function replicaAgentRatioForRun(node, background){
         return {canvas_ratio:node?.ratio || 'wide'};
     }
 }
+async function startImageAgentTask(path, payload){
+    const res = await apiFetch(path, {
+        method:'POST', signal:AbortSignal.timeout(30000),
+        headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload),
+    });
+    if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Agent failed to start' : 'Agent 启动失败'));
+    return res.json();
+}
 async function runReplicaAgent(nodeId, opts={}){
     const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
@@ -25212,45 +25242,28 @@ async function runReplicaAgent(nodeId, opts={}){
     const refs = [background, ...characters].filter(r => r?.url).map(r => ({url:r.url, name:r.name || 'image'}));
     const run = runSnapshot(node, node.style_prompt ? `复刻 Agent：${node.style_prompt}` : '复刻 Agent 双阶段生图', refs);
     const pendingId = uid('p');
-    let host = null;
+    const host = pushNodePending(node, [makePending(pendingId, run, {
+        canvasTaskType:'replica-agent', appendGenerated:Boolean(opts.cascade),
+        stageLabel:langIsEn() ? 'Analyzing frame…' : '正在分析画面…',
+    })]);
     try {
-        const res = await apiFetch('/api/canvas/replica-agent-run', {
-            method:'POST',
-            headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({
-                background_image_url:canvasLocalUploadPath(background.url),
-                character_image_urls:characters.map(r => canvasLocalUploadPath(r.url)),
-                style_prompt:node.style_prompt || '',
-                upstream_prompts:upstreamPrompts,
-                canvas_resolution:node.resolution || '2k',
-                canvas_ratio:ratioPayload.canvas_ratio,
-                canvas_custom_ratio:ratioPayload.canvas_custom_ratio || '',
-                replica_target_markers:normalizeReplicaTargetMarkers(node),
-                gemini_model:resolveReplicaAgentTextModel(node),
-            })
-        });
-        if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Replica Agent failed to start' : '复刻 Agent 启动失败'));
-        const data = await res.json();
-        if(!data.task_id) throw new Error(tr('canvas.rhNoTaskId'));
-        if(!ownsCanvas(owner) || !nodes.includes(node)){
-            registerCanvasTaskLedger(data.task_id, {
-                canvasId:owner.canvasId, hostNodeId:node.id, genNodeId:node.id, pendingId, run,
-                appendGenerated:Boolean(opts.cascade), startedAt:nowMs(), canvasTaskType:'replica-agent',
-            });
-            return;
-        }
-        host = pushNodePending(node, [makePending(pendingId, run, {
-            canvasTaskId:data.task_id,
-            canvasTaskType:'replica-agent',
-            stageLabel:langIsEn() ? 'Analyzing frame…' : '正在分析画面…',
-            appendGenerated:Boolean(opts.cascade)
-        })]);
+        const [data] = await submitPaidSlots(node, owner, opts, [pendingId], [{
+            background_image_url:canvasLocalUploadPath(background.url),
+            character_image_urls:characters.map(r => canvasLocalUploadPath(r.url)),
+            style_prompt:node.style_prompt || '',
+            upstream_prompts:upstreamPrompts,
+            canvas_resolution:node.resolution || '2k',
+            canvas_ratio:ratioPayload.canvas_ratio,
+            canvas_custom_ratio:ratioPayload.canvas_custom_ratio || '',
+            replica_target_markers:normalizeReplicaTargetMarkers(node),
+            gemini_model:resolveReplicaAgentTextModel(node),
+        }], body => startImageAgentTask('/api/canvas/replica-agent-run', body), 'replica-agent');
+        if(!ownsCanvas(owner) || !nodes.includes(node) || !data) return;
         refreshRunNodes(node, host);
         scheduleSave();
         await saveCanvas();
         if(!ownsCanvas(owner) || !nodes.includes(node)) return;
         if(opts.cascade){
-            if(data.task_id) opts.onSubmitted?.();
             const status = await pollReplicaAgentTask(data.task_id);
             if(!ownsCanvas(owner) || !nodes.includes(node)) return;
             if(status !== 'completed' && status !== 'failed') throw pendingCascadeTask();
@@ -25264,6 +25277,7 @@ async function runReplicaAgent(nodeId, opts={}){
     } catch(err) {
         if(err?.code === 'TASK_PENDING') throw err;
         if(!ownsCanvas(owner) || !nodes.includes(node)) return;
+        clearNodePending(host, host._pending?.filter(p => p.id === pendingId && !p.canvasTaskId).map(p => p.id));
         if(!opts.cascade){
             syncAgentRunStatusAfterTask(node, {failed:agentPendingCount(node.id) === 0, error:err.message || String(err)});
         } else {
@@ -25325,45 +25339,21 @@ async function runImageRepairAgent(nodeId, opts={}){
         canvas_ratio:ratioPayload.canvas_ratio,
         canvas_custom_ratio:ratioPayload.canvas_custom_ratio || '',
     };
-    let host = null;
-    const polls = [];
+    const pendingIds = Array.from({length:count}, () => uid('p'));
+    const host = pushNodePending(node, pendingIds.map(id => makePending(id, run, {
+        canvasTaskType:'image-repair-agent', appendGenerated:true,
+        stageLabel:langIsEn() ? 'Reversing prompt…' : '正在反推生成逻辑…',
+    })));
     try {
-        const results = await Promise.allSettled(Array.from({length:count}, async (_, slotIndex) => {
-            const pendingId = uid('p');
-            const res = await apiFetch('/api/canvas/image-repair-agent-run', {
-                method:'POST',
-                headers:{'Content-Type':'application/json'},
-                body:JSON.stringify({...taskPayload, slotIndex, idempotencyKey:pendingId})
-            });
-            if(!res.ok) throw new Error(await responseErrorMessage(res, langIsEn() ? 'Repair Agent failed to start' : '修图 Agent 启动失败'));
-            const data = await res.json();
-            if(!data.task_id) throw new Error(tr('canvas.rhNoTaskId'));
-            if(!ownsCanvas(owner) || !nodes.includes(node)){
-                registerCanvasTaskLedger(data.task_id, {
-                    canvasId:owner.canvasId, hostNodeId:node.id, genNodeId:node.id, pendingId, run,
-                    appendGenerated:true, startedAt:nowMs(), canvasTaskType:'image-repair-agent',
-                    slotIndex, idempotencyKey:pendingId,
-                });
-                return;
-            }
-            host = pushNodePending(node, [makePending(pendingId, run, {
-                canvasTaskId:data.task_id,
-                canvasTaskType:'image-repair-agent', slotIndex, idempotencyKey:pendingId,
-                stageLabel:langIsEn() ? 'Reversing prompt…' : '正在反推生成逻辑…',
-                appendGenerated:true
-            })]);
-            scheduleSave();
-            polls.push(pollImageRepairAgentTask(data.task_id));
-        }));
-        if(!ownsCanvas(owner) || !nodes.includes(node)) return;
-        const failed = results.filter(entry => entry.status === 'rejected');
-        if(failed.length === results.length) throw failed[0].reason;
-        const queued = results.length - failed.length;
+        const tasks = await submitPaidSlots(node, owner, opts, pendingIds, pendingIds.map(() => taskPayload),
+            body => startImageAgentTask('/api/canvas/image-repair-agent-run', body), 'image-repair-agent');
+        if(!ownsCanvas(owner) || !nodes.includes(node) || !tasks.length) return;
+        const queued = tasks.length;
+        const polls = tasks.map(task => pollImageRepairAgentTask(task.task_id));
         refreshRunNodes(node, host);
         scheduleSave();
         await saveCanvas();
         if(!ownsCanvas(owner) || !nodes.includes(node)) return;
-        opts.onSubmitted?.();
         setStatus(langIsEn() ? `Repair Agent queued ${queued}/${count}` : `已排队 ${queued}/${count} 个修图任务`);
         if(opts.cascade && !opts.agent){
             const statuses = await Promise.all(polls);
@@ -25374,6 +25364,7 @@ async function runImageRepairAgent(nodeId, opts={}){
     } catch(err) {
         if(err?.code === 'TASK_PENDING') throw err;
         if(!ownsCanvas(owner) || !nodes.includes(node)) return;
+        clearNodePending(host, host._pending?.filter(p => pendingIds.includes(p.id) && !p.canvasTaskId).map(p => p.id));
         syncAgentRunStatusAfterTask(node, {failed:!opts.cascade, error: err.message || String(err)});
         refreshRunNodes(node, host);
         scheduleSave();
@@ -39473,20 +39464,63 @@ function updateUnboundSlots(canvasId, change){
         return slots;
     } catch { return {}; }
 }
+// 重试只能推进服务端明确失败的槽位。回执不确定时，仍由原键的事务占槽去重。
+async function reconcilePaidSlots(canvasId, nodeId, taskType, batchKey, count){
+    const query = new URLSearchParams({canvas_id:canvasId, batch_key:batchKey});
+    const res = await apiFetch('/api/canvas-task-ledger?' + query, {signal:AbortSignal.timeout(15000)});
+    const rows = res.ok && (await res.json())?.submissions;
+    if(!Array.isArray(rows)) throw new Error('无法核对原批次，未重新提交');
+    const type = taskType === 'online-image' ? 'canvas-image' : taskType;
+    const latest = new Map();
+    for(const row of rows){
+        if(row.batchKey !== batchKey || row.node_id !== nodeId || row.task_type !== type) continue;
+        const root = batchKey + ':' + row.slotIndex;
+        const key = String(row.idempotencyKey || '');
+        const generation = key === root ? 0 : Number(key.match(/:retry([1-9]\d*)$/)?.[1]);
+        if(!Number.isSafeInteger(generation) || (generation && key !== root + ':retry' + generation)
+            || !Number.isSafeInteger(row.slotIndex) || row.slotIndex < 0 || row.slotIndex >= count
+            || !row.task_id || !['queued','running','succeeded','failed'].includes(row.status)){
+            throw new Error('原批次槽位或份数不匹配，请核查任务');
+        }
+        if((latest.get(row.slotIndex)?.generation ?? -1) < generation) latest.set(row.slotIndex, {...row, generation});
+    }
+    const missing = updateUnboundSlots(canvasId);
+    return Array.from({length:count}, (_, index) => {
+        const root = batchKey + ':' + index;
+        const row = latest.get(index);
+        if(!row) return {idempotencyKey:root};
+        if(row.manualCheck) throw new Error('原任务状态未确认，请人工核查，未重复提交');
+        if(row.status === 'failed') return {idempotencyKey:root + ':retry' + (row.generation + 1)};
+        return {idempotencyKey:row.idempotencyKey, task_id:row.task_id,
+            skip:row.status === 'succeeded' && !Object.hasOwn(missing, row.idempotencyKey)};
+    });
+}
 async function submitPaidSlots(node, owner, opts, pendingIds, payloads, createTask, taskType){
+    if(!ownsCanvas(owner) || !nodes.includes(node)) throw new Error('画布或目标节点已变更');
+    const retryOf = opts.intentId?.retryOf;
+    const intent = retryOf || opts.intentId;
+    const batchKey = intent && !opts.loopContext
+        ? intent + ':' + node.id : (globalThis.crypto?.randomUUID?.() || uid('batch'));
+    const plan = retryOf
+        ? await reconcilePaidSlots(owner.canvasId, node.id, taskType, batchKey, pendingIds.length)
+        : pendingIds.map((_, i) => ({idempotencyKey:batchKey + ':' + i}));
     if(!ownsCanvas(owner) || !nodes.includes(node)) throw new Error('画布或目标节点已变更');
     opts.verifyApproval?.(pendingIds.length);
     const host = pendingHostForNode(node);
-    const batchKey = opts.intentId && !opts.loopContext
-        ? opts.intentId + ':' + node.id : (globalThis.crypto?.randomUUID?.() || uid('batch'));
-    updateUnboundSlots(owner.canvasId, slots => pendingIds.forEach((_, i) => {
-        slots[batchKey + ':' + i] = Date.now() - 60000;
+    updateUnboundSlots(owner.canvasId, slots => plan.forEach(slot => {
+        if(!slot.task_id) slots[slot.idempotencyKey] = Date.now() - 60000;
     }));
     const settled = await Promise.allSettled(pendingIds.map(async (id, slotIndex) => {
-        const idempotencyKey = batchKey + ':' + slotIndex;
+        const slot = plan[slotIndex];
+        const {idempotencyKey} = slot;
+        if(slot.skip) return null;
+        if(slot.task_id && host?._pending?.some(p => p.canvasTaskId === slot.task_id)){
+            dropUnboundGenPending(node, [id]);
+            return slot;
+        }
         const pending = host?._pending?.find(item => item.id === id);
         if(pending) Object.assign(pending, {idempotencyKey, slotIndex});
-        const task = await createTask({...payloads[slotIndex], canvas_id:owner.canvasId,
+        const task = slot.task_id ? slot : await createTask({...payloads[slotIndex], canvas_id:owner.canvasId,
             node_id:node.id, batchKey, idempotencyKey, slotIndex});
         if(!task?.task_id) throw new Error('未收到任务 ID');
         // 兄弟请求可能失败、页面可能已切换。先逐槽登记，不能等整批返回。
@@ -39500,14 +39534,27 @@ async function submitPaidSlots(node, owner, opts, pendingIds, payloads, createTa
         updateUnboundSlots(owner.canvasId, slots => { delete slots[idempotencyKey]; });
         return task;
     }));
-    const tasks = [], failed = [];
+    const tasks = [], failed = [], skipped = [];
     settled.forEach((result, i) => {
-        if(result.status === 'fulfilled') tasks.push(result.value);
-        else failed.push(pendingIds[i]);
+        if(result.status === 'rejected') failed.push(pendingIds[i]);
+        else if(result.value) tasks.push(result.value);
+        else skipped.push(pendingIds[i]);
     });
     if(!ownsCanvas(owner)) return [];
-    if(failed.length) void hydrateServerCanvasTaskLedger(owner.canvasId);
-    if(!tasks.length) throw settled[0]?.reason || new Error('没有任务成功提交');
+    if(skipped.length) dropUnboundGenPending(node, skipped);
+    if(failed.length){
+        // POST 回执丢失时保持提交锁，等账本补绑结束再撤掉确实没收到的占位。
+        await hydrateServerCanvasTaskLedger(owner.canvasId);
+        if(!ownsCanvas(owner)) return [];
+        for(let i = failed.length - 1; i >= 0; i--){
+            const taskId = host?._pending?.find(p => p.id === failed[i])?.canvasTaskId;
+            if(taskId){
+                tasks.push({task_id:taskId});
+                failed.splice(i, 1);
+            }
+        }
+        if(!tasks.length) throw settled.find(item => item.status === 'rejected').reason;
+    }
     if(failed.length){
         dropUnboundGenPending(node, failed);
         softAlert(`已提交 ${tasks.length} 份，另有 ${failed.length} 份未确认。请先核对任务，勿重复提交整批。`);
@@ -39610,7 +39657,7 @@ async function runGeneratorBatchParallel(gen, prompt, perItemJobs, opts={}){
         const payloads = await Promise.all(specs.map(item => buildGeneratorTaskPayload(gen, promptText, item.refs)));
         submitted = await submitPaidSlots(gen, ownership, opts, specs.map(item => item.pendingId),
             payloads, createCanvasImageTask, 'online-image');
-        if(ownsCanvas(ownership) && opts.cascade) gen.generatedOutputs = [];
+        if(ownsCanvas(ownership) && opts.cascade && !opts.intentId?.retryOf) gen.generatedOutputs = [];
     } catch(err) {
         if(!ownsCanvas(ownership)) return out;
         dropUnboundGenPending(gen, specs.map(item => item.pendingId));
@@ -39909,6 +39956,49 @@ function referenceSeconds(ref, kind){
         el.src = ref.url;
     });
 }
+// POST 在途的占位独立于撤销快照，受理后按原画布和节点交给任务账本，直至终态注销。
+const submittingVideoSlots = new Map();
+function activeVideoSlots(canvasId, nodeId){
+    const slots = new Map();
+    const matches = info => info.canvasId === canvasId && (!nodeId || info.genNodeId === nodeId);
+    for(const [id, info] of submittingVideoSlots){
+        if(matches(info)) slots.set(id, info);
+    }
+    for(const [taskId, info] of canvasTaskLedger){
+        if(info.canvasTaskType !== 'canvas-video' || info.parkedResult || !matches(info)) continue;
+        const id = info.pendingId || taskId;
+        const pending = makePending(id, info.run || {node:{id:info.genNodeId}}, {
+            canvasTaskType:'canvas-video', canvasTaskId:taskId, startedAt:info.startedAt,
+            aspect:info.aspect, appendGenerated:info.appendGenerated, slotIndex:info.slotIndex,
+            idempotencyKey:info.idempotencyKey,
+        });
+        slots.set(id, {genNodeId:info.genNodeId, hostNodeId:info.hostNodeId, pending});
+    }
+    return slots;
+}
+function restoreVideoRuntime(){
+    const byId = new Map(nodes.map(n => [n.id, n]));
+    const pendingIds = new Map();
+    // 也覆盖撤销发生在发单与回执之间的情况，去掉旧的无回执占位，再恢复真实槽位。
+    for(const host of nodes){
+        if(host._pending?.length) host._pending = host._pending.filter(p => p.canvasTaskType !== 'canvas-video');
+    }
+    for(const [id, info] of activeVideoSlots(canvas.id)){
+        const gen = byId.get(info.genNodeId);
+        if(gen?.type !== 'video') continue;
+        const host = byId.get(info.hostNodeId) || gen;
+        (host._pending ||= []).push(info.pending);
+        if(!pendingIds.has(gen.id)) pendingIds.set(gen.id, []);
+        pendingIds.get(gen.id).push(id);
+    }
+    for(const gen of nodes){
+        if(gen.type !== 'video') continue;
+        const ids = pendingIds.get(gen.id);
+        if(gen._stageSlots) gen._stageSlots = gen._stageSlots.filter(s => s.kind !== 'pending');
+        if(ids) reserveGeneratorPendingSlots(gen, ids);
+        if(ids || gen.running || gen.runStatus === 'running' || gen.runStatus === 'queued') syncAppendableNodeRunState(gen);
+    }
+}
 const checkingVideoInputs = new WeakMap();
 async function runVideoNode(nodeId, opts={}){
     const ownership = captureCanvasOwner();
@@ -40033,6 +40123,10 @@ async function runVideoNode(nodeId, opts={}){
         }
     }
     const pendingIds = Array.from({length:count}, () => uid('p'));
+    if(!(opts.cascade && opts.loopContext) && activeVideoSlots(ownership.canvasId, nodeId).size){
+        if(opts.cascade) throw pendingCascadeTask();
+        return;
+    }
     const batchStartedAt = nowMs();
     const appendGenerated = count > 1 || Boolean(opts.cascade);
     if(count > 1) node.historyOpen = true;
@@ -40047,6 +40141,11 @@ async function runVideoNode(nodeId, opts={}){
     refreshRunNodes(node, host);
     revealGeneratorResultsWhileRunning(node);
     let taskInfos = [];
+    for(const pending of host._pending){
+        if(pendingIds.includes(pending.id)) submittingVideoSlots.set(pending.id, {
+            canvasId:ownership.canvasId, genNodeId:nodeId, hostNodeId:host.id, pending,
+        });
+    }
     try {
         taskInfos = await submitPaidSlots(node, ownership, opts, pendingIds,
             pendingIds.map(() => videoBody), createCanvasVideoTask, 'canvas-video');
@@ -40057,6 +40156,12 @@ async function runVideoNode(nodeId, opts={}){
         softAlert(err.message || tr('canvas.videoFailed'));
         if(opts.cascade) throw err;
         return;
+    } finally {
+        pendingIds.forEach(id => submittingVideoSlots.delete(id));
+        if(ownsCanvas(ownership) && !nodes.includes(node)){
+            restoreVideoRuntime();
+            refreshNodes([nodeId, host.id]);
+        }
     }
     if(!ownsCanvas(ownership) || !taskInfos.length) return;
     await saveCanvas();
@@ -40773,7 +40878,8 @@ export function executeCanvasAgentNodeSkill(nodeId, onSubmitted, verifyApproval,
             // 9 个纯文本类型没有 _pending，cascade 时也不写 running，等待判据对它们不起作用，正确性完全依赖 cascade:true。若 Agent 路径改回 cascade:false，它们会全部静默退化。
             // llm、slotsLoopVideoAgent、mxShellPromptAgent、mxShellPolishAgent、deepWhiteShotAgent、screenwritingAgent、viewpointAgent、pixarAdScriptAgent、videoReverse。
             // 九宫格没有 _pending，但有自己的 running，且不接收 opts，所以不受 cascade 参数影响，两条路径行为相同。它的 while 立即通过，是因为 running 在 await 返回前已经清掉。
-            while(!settled && ownsCanvas(ownership) && (agentPendingCount(id) > 0 || node.running)) await sleep(1000);
+            // 撤销可能替换整组节点对象。轮询写回的是当前对象，旧对象的 running 不会再更新。
+            while(!settled && ownsCanvas(ownership) && (agentPendingCount(id) > 0 || nodes.find(item => item.id === id)?.running)) await sleep(1000);
             if(!ownsCanvas(ownership)) throw Object.assign(new Error('画布已切换，任务由原画布接管'), {code:'CANVAS_CHANGED'});
             if(settled) return;
             return result;
@@ -42424,14 +42530,14 @@ async function hydrateServerCanvasTaskLedger(canvasId){
             const taskId = String(row.task_id || '');
             if(!taskId || !row.node_id || canvasTaskLedger.has(taskId) || completedCanvasTaskIds.has(taskId)) continue;
             if(!['running','queued'].includes(row.status) && !Object.hasOwn(missing, row.idempotencyKey)) continue;
-            if(!['canvas-image','canvas-video'].includes(row.task_type)) continue;
+            if(!['canvas-image','canvas-video','replica-agent','image-repair-agent'].includes(row.task_type)) continue;
             const gen = nodes.find(n => n.id === row.node_id);
             const host = gen && pendingHostForNode(gen);
             const existing = host?._pending?.find(p => row.idempotencyKey && p.idempotencyKey === row.idempotencyKey);
             if(existing) existing.canvasTaskId = taskId;
             canvasTaskLedger.set(taskId, {
                 canvasId:id, genNodeId:row.node_id, hostNodeId:host?.id || row.node_id,
-                canvasTaskType:row.task_type === 'canvas-video' ? 'canvas-video' : 'online-image',
+                canvasTaskType:row.task_type === 'canvas-image' ? 'online-image' : row.task_type,
                 pendingId:existing?.id || uid('p'), startedAt:Number(row.created_at), slotIndex:row.slotIndex,
                 idempotencyKey:row.idempotencyKey, appendGenerated:true, run:existing?.run || {node:{id:row.node_id}},
             });
@@ -42858,7 +42964,8 @@ function pollPaidTask(taskId, kind){
     return poll;
 }
 async function pollPaidTaskUntilSettled(taskId, kind, owner){
-    const deadline = Date.now() + (kind === 'rh' ? 1800000 : 3600000);
+    // 图/视频服务端按创建后两小时收口，留一分钟接收最后一次查询回执。
+    const deadline = Date.now() + (kind === 'rh' ? 1800000 : 121 * 60000);
     let url = '/api/canvas-' + kind + '-tasks/' + encodeURIComponent(taskId);
     if(kind === 'rh'){
         const req = canvasTaskLedgerRaw(taskId)?.run?.request || {};
@@ -43552,15 +43659,14 @@ function resumeCanvasImageTasks(){
             const gen = nodes.find(n => n.id === info.genNodeId)
                 || nodes.find(n => n.id === info.run?.node?.id)
                 || null;
-            // 海报、九宫格登记之后走的是本函数末尾那段按 task_type 的轮询，
-            // 加上 resolveCanvasTaskContext 按 id 找节点，不依赖这里重建占位。
-            // 扩闸要处理重建占位的 UI 语义（假 running 那一类），是另一个量级的改动，而它不丢钱。
-            // replicaAgent、imageRepairAgent、挂在 image 上的任务已经登记，这段轮询会跑，结果能回来，缺的只是占位。本轮不补。
-            // 待办：resumable 白名单和这道类型闸是两份清单。2763ccb7 同一笔提交里 resumable 已有 replica-agent 和 image-repair-agent，闸写成 isGenConsoleNode 不覆盖它们；8640a032 只加了 rh。找不到把这两类排除出闸的提交说明。
-            if(!gen || !(isGenConsoleNode(gen) || gen.type === 'rh')) continue;
+            // 仅给有稳定槽位、类型匹配的修图和复刻恢复运行态。旧绑定仍只接管查询。
+            const agentSlot = info.idempotencyKey && (
+                (gen?.type === 'replicaAgent' && info.canvasTaskType === 'replica-agent')
+                || (gen?.type === 'imageRepairAgent' && info.canvasTaskType === 'image-repair-agent'));
+            if(!gen || !(isGenConsoleNode(gen) || gen.type === 'rh' || agentSlot)) continue;
             // 历史里已有该 pending 对应结果：勿再挂假 pending
             const pendingId = String(info.pendingId || '');
-            if(gen.type !== 'rh' && pendingId && generatorHistoryItems(gen).some(item => String(item.pendingId || '') === pendingId)){
+            if(!agentSlot && gen.type !== 'rh' && pendingId && generatorHistoryItems(gen).some(item => String(item.pendingId || '') === pendingId)){
                 unregisterCanvasTaskLedger(taskId);
                 completedCanvasTaskIds.add(String(taskId));
                 continue;
@@ -43585,7 +43691,7 @@ function resumeCanvasImageTasks(){
     // 从节点 pending 重建 ledger，并恢复轮询
     nodes.filter(n =>
         n.type === 'output' || isGenConsoleNode(n) || n.type === 'rh'
-        || (n.type === 'image' && (n._pending || []).some(p => p.canvasTaskId))
+        || (['image','replicaAgent','imageRepairAgent'].includes(n.type) && (n._pending || []).some(p => p.canvasTaskId))
     ).forEach(host => {
         (host._pending || []).forEach(p => {
             if(!p.canvasTaskId || p.canvasTaskType === 'nb3-tool') return;
@@ -43597,6 +43703,7 @@ function resumeCanvasImageTasks(){
                 hostNodeId: host.id || '',
                 genNodeId: genId || '',
                 pendingId: p.id || '',
+                idempotencyKey:p.idempotencyKey, slotIndex:p.slotIndex,
                 run: p.run || null,
                 appendGenerated: Boolean(p.appendGenerated),
                 startedAt: Number(p.startedAt || nowMs()),
@@ -47124,6 +47231,7 @@ function applyCanvasHistoryState(state){
     nodes = Array.isArray(state?.nodes) ? state.nodes : [];
     connections = Array.isArray(state?.connections) ? state.connections : [];
     if(canvas && state?.stacks) canvas.settings = {...canvas.settings, stacks:state.stacks};
+    restoreVideoRuntime();
     if(nodes.length > 0) dismissCurrentEmptyGuide();
     selected.clear();
     // 回滚后立刻丢掉孤儿边，避免随后 save 把无效连线写盘
@@ -48572,12 +48680,12 @@ function snapNodesToGroups(movingNodes, point=null){
     });
     return snapped;
 }
-function updateGroupMembership(movedNodes, manualDrag=false){
+function updateGroupMembership(movedNodes, manualDrag=false, dropPoint=lastMouseBoard){
     let changed = false;
     const affectedGroupIds = new Set();
     const groups = nodes.filter(n => isGroupNodeType(n.type));
     if(!groups.length) return;
-    const point = manualDrag && movedNodes.length === 1 ? lastMouseBoard : null;
+    const point = manualDrag && movedNodes.length === 1 ? dropPoint : null;
     for(const child of movedNodes){
         if(!child || isGroupNodeType(child.type)) continue;
         const containing = findContainingGroupForChild(child, point);
@@ -50408,10 +50516,13 @@ onCanvasInput(window, 'keydown', e => {
             }
             lastArrowNudgeUndoAt = now;
             lastArrowNudgeSelKey = selKey;
-            getSelectedLayoutNodes().forEach(node => {
+            const roots = getSelectedLayoutNodes();
+            expandWithGroupMembers(roots).forEach(node => {
                 node.x = Number(node.x || 0) + dx;
                 node.y = Number(node.y || 0) + dy;
             });
+            // 整组平移保留原归属，独立成员按新位置判定，不能沿用鼠标所在的组。
+            updateGroupMembership(roots.filter(n => !isGroupNodeType(n.type)), true, null);
             render();
             scheduleSave();
         }
@@ -50527,14 +50638,24 @@ on(window, 'blur', () => {
 function deleteSelectedNodes(){
     if(!canvas || selected.size === 0) return;
     try { pushUndo(); } catch(err) { console.warn('[infinite-canvas] undo snapshot failed', err); }
-    // 收集所有需要删除的 id（含 group 的 items 一并删除）
+    // 旧画布可能残留跨组、已移出的成员 ID。仅级联删除当前明确属于此组的成员。
     const toDelete = new Set();
+    const byId = new Map(nodes.map(n => [n.id, n]));
+    const owner = new Map();
+    for(const group of nodes){
+        if(!isGroupNodeType(group.type)) continue;
+        for(const id of new Set(group.items || [])) owner.set(id, owner.has(id) ? null : group);
+    }
     const collect = id => {
         if(toDelete.has(id)) return;
         toDelete.add(id);
-        const n = nodes.find(x => x.id === id);
-        if(n && (n.type === 'group' || n.type === 'promptGroup' || n.type === 'imageBatch')){
-            (n.items || []).forEach(collect);
+        const n = byId.get(id);
+        if(!n || !isGroupNodeType(n.type)) return;
+        const frame = nodeRect(n);
+        for(const childId of n.items || []){
+            const child = byId.get(childId);
+            if(child && owner.get(childId) === n && isCenterInGroupRect(nodeRect(child), frame)
+                && findContainingGroupForChild(child) === n) collect(childId);
         }
     };
     selected.forEach(collect);

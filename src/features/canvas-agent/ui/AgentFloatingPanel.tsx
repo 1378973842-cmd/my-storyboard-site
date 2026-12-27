@@ -1949,7 +1949,10 @@ export function AgentFloatingPanel({
         wokenBatchSignaturesRef.current.delete([...runNodeIds].sort().join(','));
       }
       // 作业账本：批准即从「等用户」进「执行中」。失败不影响画布操作。
-      const proposalJobId = retryingFailed ? '' : jobIdOfProposal(proposal);
+      // 重试不推进旧 Job，但必须复用原 Job（本地提案用提案 ID）核对每个收费槽位。
+      const originalJobId = jobIdOfProposal(proposal);
+      const proposalJobId = retryingFailed ? '' : originalJobId;
+      const intentId = originalJobId || proposal.id;
       // 答卡会结束旧 job。由提交后的批准请求给新 job 登记监听，避免 execute 和 finish 竞争。
       if (proposalJobId && !onSubmitted) {
         void ackAgentJob(proposalJobId, 'execute', {
@@ -1987,7 +1990,7 @@ export function AgentFloatingPanel({
             },
             onSubmitted,
             guard,
-            retryingFailed ? uid('retry') : proposalJobId || proposal.id,
+            retryingFailed ? { retryOf: intentId } : intentId,
           );
           if (active() && (result.effected.length || result.changelog)) {
             updateProposal(proposal.id, { effectedNodes: result.effected, changelog: result.changelog });

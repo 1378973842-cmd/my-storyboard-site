@@ -13,7 +13,8 @@ import {
 import type { Express } from "express";
 import { initCanvasMediaUsageSchema, recordMediaUsage } from "../src/features/canvas-agent/server/llmUsageStore.js";
 import { registerCanvasSiteImageRoutes } from "../src/services/canvasSiteImageBridge.js";
-import { queryRunningHubResult, RunningHubPollDeferred } from "../src/services/runningHubStoryboardImage.js";
+import { recoverInterruptedCanvasTasks } from "../src/services/canvasVideoBridge.js";
+import { queryRunningHubResult, RunningHubPollDeferred, RunningHubTaskUnavailable, submitAndPollRunningHub, submitAndPollRunningHubMulti } from "../src/services/runningHubStoryboardImage.js";
 import { MediaBudget, mediaBudget, MediaTaskRegistry } from "../src/services/mediaTaskRegistry.js";
 import { registerCanvasImageRepairAgentRoutes } from "../src/services/canvasImageRepairAgentBridge.js";
 import { registerCanvasReplicaAgentRoutes } from "../src/services/canvasReplicaAgentBridge.js";
@@ -173,6 +174,79 @@ try {
   for (let i = 0; i < 50 && sleepRead()?.status === "running"; i++) await new Promise(resolve => setTimeout(resolve, 2));
   assert.equal(sleepRead()?.status, "succeeded");
   assert.equal(adopted, 1);
+
+  // U7.4.1：404/410 和明确失效不可无限延后，429 仍可恢复。
+  for (const [status, body] of [[404, {}], [410, {}], [200, { msg: "任务已失效" }],
+    [400, { data: { error: { code: "TASK_NOT_FOUND" } } }]] as const) {
+    let attempts = 0;
+    globalThis.fetch = async () => { attempts++; return Response.json(body, { status }); };
+    await assert.rejects(queryRunningHubResult("mock", {}, "task", Date.now() + 500, 1), RunningHubTaskUnavailable);
+    assert.equal(attempts, 1);
+  }
+  const fixture = { apiBase: "https://mock.invalid", apiKey: "", editPath: "", gptPath: "", t2iPath: "", queryPath: "", uploadPath: "", gptQuality: "" };
+  for (const submit of [submitAndPollRunningHub, submitAndPollRunningHubMulti]) {
+    for (const receipt of [null, new Response("{"), new Response("", {status: 502}), Response.json({})]) {
+      let attempts = 0;
+      globalThis.fetch = async () => { attempts++; if (!receipt) throw Error("offline"); return receipt; };
+      await assert.rejects(submit(fixture, "/submit", {}, "test"), /人工核查/);
+      assert.equal(attempts, 1);
+    }
+  }
+  let throttled = 0;
+  globalThis.fetch = async () => ++throttled === 1
+    ? new Response("", { status: 429 }) : Response.json({ status: "SUCCESS" });
+  assert.equal((await queryRunningHubResult("mock", {}, "task", Date.now() + 500, 1)).status, "SUCCESS");
+  assert.equal(throttled, 2);
+
+  const recoveryDb = new Database(":memory:");
+  try {
+    initCanvasTaskLedger(recoveryDb);
+    const deps = { db: recoveryDb, projectRoot: "" };
+    const recoverImages = registerCanvasSiteImageRoutes({ post() {}, get() {} } as unknown as Express,
+      { ...deps, persistImage: async () => assert.fail("失效任务不可落图") });
+    const recoverBoth = () => Promise.all([recoverImages(), recoverInterruptedCanvasTasks(deps)]);
+    const ids: string[] = [];
+    const requests: string[] = [];
+    let killed = false;
+    globalThis.fetch = async (url, init) => {
+      const upstream = JSON.parse(String(init?.body)).taskId;
+      requests.push(String(url) + "#" + upstream);
+      if (upstream === "up-hanging") return new Promise<Response>(() => {
+        init?.signal?.addEventListener("abort", () => { killed = true; });
+      });
+      return new Response("", { status: 403 });
+    };
+    const seed = (id: string, taskType: string, remaining: number) => {
+      ids.push(id);
+      saveCanvasTask(recoveryDb, { ...a.task, id, taskType, canvasId: "", nodeId: "", status: "running",
+        payload: { model: "fixture" }, createdAt: Date.now() - 7_200_000 + remaining });
+      saveCanvasTaskUpstreamId(recoveryDb, id, "up-" + id, "/saved/query");
+    };
+    for (const type of ["canvas-image", "canvas-video"]) {
+      seed("expired-" + type, type, -1);
+      seed("sleep-" + type, type, 350);
+    }
+    await recoverBoth();
+    for (const type of ["canvas-image", "canvas-video"]) {
+      assert.equal(readCanvasTask(recoveryDb, "sleep-" + type, "u")?.status, "running");
+      assert.equal(readCanvasTask(recoveryDb, "expired-" + type, "u")?.status, "failed");
+    }
+    seed("hanging", "canvas-video", 200);
+    await recoverBoth();
+    assert.ok(killed);
+    // 没有客户端 GET，退避休眠中的任务仍应到期收口。重启也不得续期或付费重提。
+    await new Promise(resolve => setTimeout(resolve, 400));
+    for (const id of ids) {
+      const row = readCanvasTask(recoveryDb, id, "u");
+      assert.equal(row?.status, "failed");
+      assert.match(row?.error || "", /人工核查/);
+      assert.equal(row?.upstreamTaskId, "up-" + id);
+    }
+    await recoverBoth();
+    assert.deepEqual(requests.sort(), ["hanging", "sleep-canvas-image", "sleep-canvas-video"]
+      .map(id => "https://mock.invalid/saved/query#up-" + id));
+  } finally { recoveryDb.close(); }
+  console.log("[U7.4.1] permanent RH errors, backoff, paid image/video recovery expiry and no resubmit: ok");
 
   // TTL 和容量只淘汰终态与停止轮询的任务，过期后按用户和类型回读回执。
   globalThis.fetch = async () => assert.fail("授权和配额拒绝必须先于任何上游请求");

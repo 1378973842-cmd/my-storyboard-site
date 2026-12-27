@@ -13,7 +13,10 @@ import {
   runSparkVideo20Job,
 } from "./runningHubSparkVideo.js";
 import { getRunningHubEnv, runHailuoH3VideoJob } from "./runningHubHailuoVideo.js";
-import { pollRunningHubTask, RunningHubPollDeferred } from "./runningHubStoryboardImage.js";
+import {
+  pollRunningHubTask, RunningHubPollDeferred, RunningHubTaskUnavailable,
+  runningHubDeadline, withRunningHubDeadline, scheduleRunningHubExpiry, clearRunningHubExpiry,
+} from "./runningHubStoryboardImage.js";
 import {
   initCanvasTaskLedger,
   type CanvasSlot,
@@ -291,7 +294,7 @@ async function runCanvasVideoTask(
   task.updated_at = Date.now();
   try {
     persistVideoTask(task, deps);
-    const result = await execute();
+    const result = await withRunningHubDeadline(task.created_at, execute);
     task.status = "succeeded";
     task.result = result;
     task.error = "";
@@ -315,12 +318,13 @@ async function runCanvasVideoTask(
     persistVideoTask(task, deps);
   } catch (e) {
     if (e instanceof RunningHubPollDeferred && task.upstreamTaskId) {
-      task.retryPollAt = Date.now() + 30_000;
+      task.retryPollAt = Math.min(Date.now() + 30_000, runningHubDeadline(task.created_at));
+      watchVideoExpiry(deps, task.id, task.userId, task.created_at);
       if (deps.db) tasks.setWaiting(task.id, true);
       return;
     }
     task.status = "failed";
-    task.error = payload.operation === 'upgrade'
+    task.error = payload.operation === 'upgrade' && !(e instanceof RunningHubTaskUnavailable)
       ? (/expired|invalid|过期|失效|不存在/i.test(videoErrorText(e))
         ? '样片任务已失效或过期，无法升级，未重新生成'
         : '正片升级失败，请核查上游任务状态及费用，未重新生成')
@@ -341,6 +345,7 @@ async function runCanvasVideoTask(
     console.error("[canvas-video-task] failed:", task.id, task.error);
   } finally {
     if (task.status === "succeeded" || task.status === "failed") {
+      clearRunningHubExpiry(task.id);
       tasks.finish(task.id);
       // 大图与参考素材已经入账，轮询回执只需结果。
       task.payload = {};
@@ -348,12 +353,30 @@ async function runCanvasVideoTask(
   }
 }
 
+function watchVideoExpiry(deps: CanvasVideoBridgeDeps, id: string, userId: string, createdAt: number) {
+  scheduleRunningHubExpiry(id, createdAt, async () => {
+    if (deps.db && !deps.db.open) return;
+    const task = tasks.get(id);
+    if (task) {
+      if (task.retryPollAt) await resumeCanvasVideo(task, deps);
+      return;
+    }
+    const row = readCanvasTask<CanvasVideoResult>(deps.db, id, userId);
+    if (row?.taskType === "canvas-video" && ["queued", "running"].includes(row.status)) {
+      await resumeCanvasVideo({ ...row, payload: row.payload as CanvasVideoPayload,
+        created_at: row.createdAt, updated_at: row.updatedAt }, deps);
+    }
+  });
+}
+
 function resumeCanvasVideo(task: CanvasVideoTask, deps: CanvasVideoBridgeDeps) {
   return runCanvasVideoTask(task, deps, async () => {
     const upstreamId = task.upstreamTaskId?.trim();
     if (!upstreamId) throw new Error("服务重启中断，缺少上游任务 ID。请核对后手动重试，未自动重提。");
     // 两种视频模型共用 RunningHub 查询接口。旧记录没有路径时沿用服务端配置。
-    const env = getRunningHubEnv();
+    let env;
+    try { env = getRunningHubEnv(); }
+    catch { throw new RunningHubPollDeferred("暂时无法恢复查询"); }
     if (task.queryPath) env.queryPath = task.queryPath;
     let response: unknown;
     const url = await pollRunningHubTask(env, upstreamId, "canvas-video/recover", raw => { response = raw; });
@@ -374,12 +397,15 @@ export async function recoverInterruptedCanvasTasks(deps: CanvasVideoBridgeDeps)
       const saved = readCanvasTask<CanvasVideoResult>(db, row.task_id, row.user_id);
       if (!saved || !["queued", "running"].includes(saved.status)) return;
       // 启动时避免全量抢占，未放行的付费记录在用户下一次 GET 继续接管。
-      if (saved.upstreamTaskId && !mediaBudget.available(saved.userId)) return;
+      const expired = Date.now() >= runningHubDeadline(saved.createdAt);
+      if (!expired && saved.upstreamTaskId && !mediaBudget.available(saved.userId)) {
+        return watchVideoExpiry(deps, saved.id, saved.userId, saved.createdAt);
+      }
       const task: CanvasVideoTask = {
         ...saved, payload: (saved.payload || {}) as CanvasVideoPayload,
         created_at: saved.createdAt, updated_at: saved.updatedAt,
       };
-      if (saved.upstreamTaskId) tasks.start(task.id, task);
+      if (saved.upstreamTaskId && !expired) tasks.start(task.id, task);
       task.queryPath = row.upstream_query_path;
       await resumeCanvasVideo(task, deps);
     } catch {
@@ -476,7 +502,7 @@ export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeD
   app.get("/api/canvas-video-tasks/:taskId", ...(gate ? [gate] : []), (req, res) => {
     const userId = req.authUser?.id || "";
     const memoryTask = tasks.get(req.params.taskId);
-    const task = memoryTask?.userId === userId
+    let task = memoryTask?.userId === userId
       ? memoryTask
       : readCanvasTask<CanvasVideoTask["result"]>(deps.db, req.params.taskId, userId);
     if (!task || ("taskType" in task && task.taskType !== "canvas-video")) {
@@ -486,11 +512,14 @@ export function registerCanvasVideoRoutes(app: Express, deps: CanvasVideoBridgeD
       });
     }
     if (!memoryTask && "taskType" in task && task.upstreamTaskId && ["queued", "running"].includes(task.status)) {
-      const slot = admitMedia(userId, res);
-      if (!slot) return;
       const recovered: CanvasVideoTask = { ...task, payload: task.payload as CanvasVideoPayload,
         created_at: task.createdAt, updated_at: task.updatedAt };
-      tasks.start(task.id, recovered, slot);
+      if (Date.now() < runningHubDeadline(task.createdAt)) {
+        const slot = admitMedia(userId, res);
+        if (!slot) return;
+        tasks.start(task.id, recovered, slot);
+      }
+      task = recovered;
       void resumeCanvasVideo(recovered, deps);
     } else if ("retryPollAt" in task && task.retryPollAt && Date.now() >= task.retryPollAt) {
       void resumeCanvasVideo(task, deps);

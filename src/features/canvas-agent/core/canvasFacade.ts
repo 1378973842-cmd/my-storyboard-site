@@ -9,6 +9,7 @@ import {
   approvalParameterOptions,
   editApprovalParameter,
   type ApprovalControl,
+  type CanvasExecutionIntent,
   executeCanvasAgentNodeSkill,
   flattenCanvasAgentParameters,
   getCanvasAgentSnapshot,
@@ -317,7 +318,7 @@ function assertCanvasOwner(owner: ReturnType<typeof captureCanvasOwner>) {
   if (!ownsCanvas(owner)) throw Object.assign(new Error('画布已切换，已提交的任务由原画布接管。'), { code: 'CANVAS_CHANGED' });
 }
 
-async function executeAndSettle(nodeId: string, onSubmitted?: () => void, verify?: (copies: number) => void, intentId?: string): Promise<any> {
+async function executeAndSettle(nodeId: string, onSubmitted?: () => void, verify?: (copies: number) => void, intentId?: CanvasExecutionIntent): Promise<any> {
   const owner = captureCanvasOwner();
   try {
     const result = await executeCanvasAgentNodeSkill(nodeId, onSubmitted, verify, intentId);
@@ -438,7 +439,7 @@ export async function batchApplyChanges(
   onStep?: (step: BatchStepEvent) => void,
   onBatchSubmitted?: (nodeIds: string[]) => void,
   approval?: ReturnType<typeof submissionGuard>,
-  intentId?: string,
+  intentId?: CanvasExecutionIntent,
 ): Promise<{
   choices: ImpactChoice[];
   skippedCount: number;

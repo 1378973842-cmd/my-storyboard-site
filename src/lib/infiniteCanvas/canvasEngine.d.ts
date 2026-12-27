@@ -128,7 +128,8 @@ export function applyServerCanvasMutation(mutation:
 ): void;
 export function captureCanvasOwner(): {canvasId:string; epoch:number};
 export function ownsCanvas(owner: ReturnType<typeof captureCanvasOwner>): boolean;
-export function executeCanvasAgentNodeSkill(nodeId: string, onSubmitted?: () => void, verifyApproval?: (copies: number) => void, intentId?: string): Promise<unknown>;
+export type CanvasExecutionIntent = string | { retryOf: string };
+export function executeCanvasAgentNodeSkill(nodeId: string, onSubmitted?: () => void, verifyApproval?: (copies: number) => void, intentId?: CanvasExecutionIntent): Promise<unknown>;
 export function withCanvasAgentNode(
   nodeId: string,
   mutate: (node: Record<string, unknown> & { id: string }) => void,
