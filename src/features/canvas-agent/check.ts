@@ -110,7 +110,7 @@ import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, form
 import { LIVE_DISPATCH_TOOL_NAMES, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
 import { allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
-import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
+import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, deliveryReceiptText, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
 import { buildDigest, diffDigest } from './server/proactiveObservation';
 import { buildGroupMembershipIndex, canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -800,6 +800,15 @@ async function checkPlanApproval() {
   await assert.rejects(runLiveReactEngine({
     ...runDeps, canRequestTools: () => false, callTurnModel: async () => assert.fail('空目标纠偏不得突破预算'),
   }), /运行审批失败/);
+  for (const [text, manual] of [['请勿点击下方批准。', true], ['是否确认运行？', true], ['请点击下方批准。', false]] as const) {
+    let requests = 0;
+    const result = await runLiveReactEngine({
+      ...retryDeps, first: response([create]), messages: [], canRepairRunApproval: () => manual,
+      executeTool: async () => ({ content: '{"ok":true}' }), visibleText: () => text,
+      callTurnModel: async () => { assert.equal(++requests, 1, '禁止因否定、询问或自动模式补发审批'); return response([]); },
+    });
+    assert.equal(result.stopReason, 'none');
+  }
   const route = readFileSync('src/features/canvas-agent/server/registerCanvasAgentRoutes.ts', 'utf8');
   assert.match(route, /splitPlanFirst \|\| feedback\?\.repairPlan\s*\? allCanvasAITools\.filter\(tool => tool\.function\.name === 'ask_user'\)/);
   assert.match(route, /onBatchChecked:[^]*?if \(issue\)[^]*?state: 'dismissed'[^]*?return;\s*\}\s*if \(calls\.some[^\n]*terminalToolSeen = true/);
@@ -1288,6 +1297,11 @@ function checkDynamicProgress() {
   assert.equal(resolveTaskTitle({ text: '{{img_1}} https://example.org/film 请帮我制作 20秒 1080p 16:9 秋日唱片店动画短片，暖色调' }), '秋日唱片店动画短片');
   assert.equal(resolveTaskTitle({ text: '请帮我制作一个 1080p 动画短片' }), '动画短片制作');
   assert.equal(resolveTaskTitle({ text: '请生成图片' }), '创意图片制作');
+  for (const negative of ['不要视频', '不做视频', '无需视频', '禁止视频', '不要生成视频']) {
+    assert.match(resolveTaskTitle({ text: '帮我弄张横版封面吧，只要静态图片，' + negative }), /图片制作$/);
+  }
+  assert.equal(resolveTaskTitle({ text: '不要动画，做成视频' }), '动画短片制作');
+  assert.equal(resolveTaskTitle({ text: '请做雨夜视频，不要视频水印' }), '雨夜短片制作');
   assert.equal(resolveTaskTitle({ text: '麻烦帮我用 hailuo-h3 做一个 20s 16:9 秋日唱片店动画' }), '秋日唱片店动画');
   assert.equal(resolveTaskTitle({ text: '请用 Seedance 2.0 制作一部《橘猫归家》动画' }), '橘猫归家短片制作');
   assert.equal(resolveTaskTitle({ text: '分镜' }), '分镜脚本创作');
@@ -12442,6 +12456,59 @@ try {
           assert.ok(events.some(e => e.log?.name === name && e.log.state === 'failed' && e.log.label === meta.error));
         }
       }
+      // 复现改参成功后只口头指引批准。只允许第三轮补发审批，不能重复写节点或执行生成。
+      async function checkReissue(video: boolean, repeatClaim = false) {
+        const canvasId = createCanvas({ title: '改参重审' }, { userId }).id;
+        const conversationId = createCanvasAgentConversation(guardDb, userId, canvasId).id;
+        const ids = video ? ['v1', 'v2', 'v3'] : ['gen1'];
+        const nodes = ids.map(id => video
+          ? { id, type: 'video', model: 'seedance-2.0', prompt: '原镜头' + id, duration: 10, ratio: '16:9', resolution: '720p' }
+          : { id, type: 'generator', model: 'gpt-image-2', prompt: '雨夜咖啡馆', ratio: '1:1', resolution: '1k' });
+        saveCanvas(canvasId, { nodes, connections: [] }, { userId });
+        const card = approveRunCard(ids)!;
+        appendCanvasAgentMessage(guardDb, userId, conversationId, 'assistant', '', {
+          asks: [card], proposal: { id: 'before', status: video ? 'pending' : 'discarded',
+            actions: ids.map(nodeId => ({ type: 'execute_node_skill', nodeId })) },
+        });
+        if (!video) appendCanvasAgentMessage(guardDb, userId, conversationId, 'user', '', {
+          askAnswer: { cardId: card.id, mode: card.mode, selected: ['拒绝'] },
+        });
+        const patch = video ? { prompt: '低机位近景，信贴胸口' } : { ratio: '9:16' };
+        const claim = (video ? '3 条视频' : '参考图') + '已准备好，点击下方「批准」开始生成。';
+        const call = (name: string, args: object) => [{ id: name, type: 'function', function: { name, arguments: JSON.stringify(args) } }];
+        let attempts = 0;
+        globalThis.Response = class extends original {
+          constructor(data?: BodyInit | null, init?: ResponseInit) {
+            if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
+              assert.ok(++attempts <= 3, '审批纠偏不得循环');
+              const tool_calls = attempts === 1 ? call('update_node_config', { updates: [{ nodeId: video ? 'v2' : 'gen1', patch }] })
+                : attempts === 3 && !repeatClaim ? call('trigger_skill_execution', { nodeIds: ids }) : undefined;
+              const content = !tool_calls ? claim : attempts === 1 ? '' : '已按要求重新提请审批，请核对下方审批卡中的节点、参数与份数。只有您手动批准后才会开始生成。';
+              data = JSON.stringify({ choices: [{ finish_reason: tool_calls ? 'tool_calls' : 'stop', message: { content, tool_calls } }] });
+            }
+            super(data, init);
+          }
+        };
+        const response = await fetch(baseUrl + '/api/canvas-agent/chat', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ canvasId, conversationId, approvalMode: 'manual', model: 'moonshot:kimi-k3.1-pro',
+            message: video ? '只改第2镜为低机位近景，三镜一起重发审批' : '刚才拒绝的方图原地改为9:16竖版，重新送审' }),
+        });
+        const events = (await response.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+        assert.equal(attempts, 3, JSON.stringify(events.filter(e => e.type === 'error')));
+        const asks = events.filter(e => e.type === 'ask');
+        const proposals = events.filter(e => e.type === 'proposal');
+        const job = getAgentJob(guardDb, userId, events.find(e => e.type === 'meta').jobId);
+        assert.equal(job?.status, repeatClaim ? 'failed' : 'waiting_approval');
+        assert.equal(asks.length, repeatClaim ? 0 : 1);
+        assert.equal(proposals.length, asks.length);
+        if (repeatClaim) return assert.match(events.at(-1).error, /运行审批失败/);
+        assert.notEqual(proposals[0].proposal.id, 'before');
+        assert.equal(asks[0].asks[0].mode, 'approve_run_node');
+        assert.deepEqual(asks[0].asks[0].node_keys, ids);
+        const saved = getCanvas(canvasId, true, { userId }).nodes as CanvasNodeSnapshot[];
+        assert.deepEqual(saved.map(n => video ? n.prompt : n.ratio), video ? ['原镜头v1', patch.prompt, '原镜头v3'] : ['9:16']);
+      }
       try {
         // 仅此内存库用例退出 check.ts 的简化路由；所有文件副作用隔离在测试目录。
         assert.equal(process.env.TEXT_LLM_PROVIDER, 'fake');
@@ -12456,6 +12523,10 @@ try {
         await run([{}, { nodeIds: ['  '] }], false, true, 'invalid');
         await run([{ nodeIds: ['off'] }], false, true, 'blocked');
         console.log('[U7.4a] 空运行目标纠偏、连续无效失败、全量过滤拦截、决策 Trace 与历史状态通过');
+        await checkReissue(false);
+        await checkReissue(true);
+        await checkReissue(false, true);
+        console.log('[U7.4.3] 拒审后改规格、仅改第二镜整批重审、重复空承诺只纠偏一次通过');
       } finally {
         globalThis.Response = original;
         process.argv = argv;
@@ -12799,6 +12870,28 @@ try {
       save({ lastCompletedTaskId: 'second', lastCompletedTaskAt: Date.now() });
       assert.equal(readProgressSnapshot(guardDb, userId, thread, false)!.singleMedia!.reviewed, false);
       assert.deepEqual(read()!.steps.slice(-2).map(s => s.done), [true, false]);
+      if (!video) {
+        const snapshot = readProgressSnapshot(guardDb, userId, thread, false)!.singleMedia!;
+        const finish = '已完成复核与验收，雨夜细节符合要求。';
+        const receipt = (lead: string, tail = finish, pending = false, waiting = false) => {
+          const seen = advanceExecutionTrace({ content: lead }, { type: 'tool', round: 1, log: {
+            id: 'view', name: 'view_image', state: 'done', label: '查看原图', media: [{ kind: 'image', nodeId: id, url }],
+          } });
+          const turn = advanceExecutionTrace(seen, { type: 'done', content: tail });
+          const text = deliveryReceiptText(turn, true, [{ status: pending ? 'pending_ai' : 'ok' }]);
+          return singleMediaReceipt(snapshot, snapshot, 'canvas://' + canvas.id + '/' + id, text, turn.toolLogs, waiting);
+        };
+        for (const missing of [receipt(''), receipt('只看原图'), receipt(handoff, '正在检查'), receipt(handoff, '已完成初检，仍待验收。'),
+          receipt(handoff, finish, true), receipt(handoff, finish, false, true), receipt(handoff, '验收完成，暂不交付。'),
+          receipt(handoff.replace(id, 'other')), receipt('`' + handoff + '`')]) {
+          assert.equal(missing.deliveredMediaIds, undefined);
+        }
+        const record = receipt(handoff);
+        assert.deepEqual(record.deliveredMediaIds, [id]);
+        appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', finish, record);
+        assert.equal((await history())?.status, 'completed');
+        console.log('[U7.4.3] 同轮可见胶囊验收后交付，单独看图、待审、错绑和代码示例不算交付');
+      }
       save({ agentStale: true });
       assert.equal(read()!.steps.at(-2)?.done, false);
       assert.equal(readTaskState(thread.id), null);

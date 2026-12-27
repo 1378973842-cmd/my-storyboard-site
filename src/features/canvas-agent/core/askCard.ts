@@ -119,7 +119,8 @@ export function resolveTaskTitle(input: {
     .replace(/(?:使用|采用|用)?(?:模型\s*[:：]\s*[\w.-]+|海螺|即梦|可灵)(?:\s*[\d.]+)?/gi, ' ')
     .replace(/(?:时长|分辨率|画幅|比例)?\s*\d+(?:\.\d+)?\s*(?:秒钟?|分钟|s\b|p\b|k\b|[:：x×]\s*\d+)|[*#~]/gi, ' ')
     .replace(/\s+/g, ' ').trim();
-  const raw = scrub(input.text || '');
+  const raw = scrub(input.text || '')
+    .replace(/(?:不要|不用|不需要|无需|禁止|不做|不生成)\s*(?:制作|生成|做|生)?\s*(?:短视频|视频|动画短片|短片|动画|成片)(?=$|[\s，,。！？!?；;：:、]|只|仅)/g, ' ').trim();
   const fallback = input.fallback || (/动画|短片|视频|成片/.test(raw) ? '动画短片制作'
     : /分镜/.test(raw) ? '分镜脚本创作' : /剧本|故事/.test(raw) ? '故事剧本创作'
     : /图片|绘制|插画|生图|图标|海报|立绘|三视图|背景图/.test(raw) ? '创意图片制作' : '创作需求讨论');

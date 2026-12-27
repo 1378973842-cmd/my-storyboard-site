@@ -122,6 +122,7 @@ export type LiveReactDeps = {
   ) => Promise<void>;
   closingPrompt: string | ((waitingApproval: boolean) => string);
   pendingRunCount?: () => number;
+  canRepairRunApproval?: () => boolean;
   isProductionWorkflow?: boolean | (() => boolean);
   guardUnexecutedClaims?: boolean;
   guardUnfulfilledNarration?: boolean;
@@ -247,6 +248,13 @@ export function hasUnexecutedCanvasActionClaim(text: string): boolean {
   return UNEXECUTED_ACTION_CLAIM_RE.test(trimmed);
 }
 
+/** 只匹配明确指向运行审批的操作指引，不追推否定、条件句或征询。 */
+function directsRunApproval(text: string): boolean {
+  return text.replace(/[ \t*「」“”‘’【】"']/g, '').split(/(?<=[。！？!?；;\n])/).some(sentence =>
+    !/不要|请勿|无需|不用|禁止|暂不|先不|不能|如果|若需|如需|是否|要不要|[？?]/.test(sentence)
+    && /(?:点[击选]?|请[您你]?在?)(?:下方|下面|上方|这里)?的?(?:运行)?(?:审批卡|确认卡)?[里内中上]?(?:批准|确认运行(?!时间|参数)|审批(?!卡|记录|状态))/.test(sentence));
+}
+
 const TRAILING_QUESTION_RE = /[?？]\s*[”"’'）)】\]]*$/;
 const CONDITIONAL_OR_WAIT_RE =
   /等你|等待确认|等您|如果你|要是你|若你|确认[^，。；\n]{0,4}后|同意后|批准后|点头后|说完后|提供后|需要的话|如需|要不要|是否|可以吗|行不行|好不好|请先确认|请你确认|你决定|由你/;
@@ -324,7 +332,8 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   let first = deps.first;
   let usedActionRounds = 0;
   let executedToolThisTurn = false;
-  let mutatedOrApprovedThisTurn = false;
+  let mutatedThisTurn = false;
+  let preparedNodes = false;
   let closingText = '';
   let stopReason: LiveReactResult['stopReason'] = 'none';
   let truncatedRetried = false;
@@ -449,6 +458,22 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     }
     if (calls.length) deps.onBatchChecked?.(calls);
     if (!calls.length) {
+      const candidateText = deps.visibleText(first).trim();
+      const review = deps.autoReferenceReview;
+      const pending = review?.rows.filter(row => row.status === 'pending_ai').map(row => row.id) ?? [];
+      // 有效 trigger 会在决策分支直接收口。改参成功本身不能证明本轮已经发卡。
+      if (preparedNodes && !pending.length && finishReason !== 'length' && deps.guardUnexecutedClaims !== false
+        && directsRunApproval(candidateText) && deps.canRepairRunApproval?.() !== false) {
+        if (hardLimit || usedActionRounds >= 5 || round === maxRounds - 1 || deps.canRequestTools?.() === false) {
+          failBatch('运行审批未发出：本轮预算不足，请重新提请审批。');
+        }
+        repairingDecision = 'trigger_skill_execution';
+        if (!await requestNext({ hasImages: false, failed: true, repairTrigger: true }, [
+          { role: 'assistant', content: candidateText },
+          { role: 'user', content: '本轮节点已更新，但尚未发出审批卡。只调用一次 trigger_skill_execution，用 nodeIds 列出本次要求送审的全部真实节点 ID。整批送审时须包含未改动的镜头。不得扩大范围、重复改参或直接运行。' },
+        ])) throw new Error('运行审批未发出：本轮上下文预算不足，请重新提请审批。');
+        continue;
+      }
       if (hardLimit) {
         // 已有完整正文时直接结束，不再启动纠偏重试或重复输出。
         if (!deps.visibleText(first).trim() || finishReason === 'length') {
@@ -472,13 +497,10 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         if (!await requestNext()) break;
         continue;
       }
-      const candidateText = deps.visibleText(first).trim();
-      const review = deps.autoReferenceReview;
-      const pending = review?.rows.filter(row => row.status === 'pending_ai').map(row => row.id) ?? [];
       if (
         !pending.length && deps.guardUnexecutedClaims !== false
         && round < maxRounds - 1
-        && !mutatedOrApprovedThisTurn
+        && !mutatedThisTurn
         && !unexecutedClaimRetried
         && hasUnexecutedCanvasActionClaim(candidateText)
       ) {
@@ -527,7 +549,6 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     const inlineCalls = calls.filter((call) => !isLiveStopTool(call.function.name));
     if (!inlineCalls.length) {
       stopReason = stopCalls.some((call) => call.function.name === 'ask_user') ? 'ask' : 'run';
-      if (stopReason === 'run') mutatedOrApprovedThisTurn = true;
       break;
     }
 
@@ -579,7 +600,8 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       const failure = liveToolFailure(outcome.content);
       if (failure === null) {
         failures.delete(name);
-        if (CANVAS_MUTATION_TOOL_NAMES.has(name)) mutatedOrApprovedThisTurn = true;
+        if (CANVAS_MUTATION_TOOL_NAMES.has(name)) mutatedThisTurn = true;
+        if (name === 'update_node_config' || name === 'update_node_params' || name === 'create_canvas_nodes') preparedNodes = true;
       } else {
         failed = true;
         const category = failureCategory(failure);
@@ -633,7 +655,6 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     }
     if (stopCalls.length) {
       stopReason = stopCalls.some((call) => call.function.name === 'ask_user') ? 'ask' : 'run';
-      if (stopReason === 'run') mutatedOrApprovedThisTurn = true;
       break;
     }
     // 最后一次工具回填后只收口，不再请求下一批无法执行的调用。

@@ -95,6 +95,7 @@ type ChatBody = {
   playbookId?: string;
   /** 客户端的提案模式：auto 立即落板，confirm 等点击。 */
   mode?: string;
+  approvalMode?: 'manual' | 'auto';
   visionImages?: unknown;
   runStates?: unknown;
   watchingNodeIds?: unknown;
@@ -478,6 +479,19 @@ function formalDelivery(text: string, href: string): boolean {
   const links = visible.matchAll(/(?<![!\\])\[([^\[\]\n]+)\]\((canvas:\/\/[\w.-]+\/[\w.:-]+)\)/g);
   if (![...links].some(([, label, url]) => label.trim() && url === href)) return false;
   return !deliveryBlocked(visible);
+}
+
+/** 只补验本轮用户可见的正文，不把工具回显、思考或历史消息当成交付。 */
+export function deliveryReceiptText(turn: ExecutionTrace, automatic: boolean, reviews: Pick<ReferenceReview, 'status'>[]) {
+  const tail = turn.content;
+  const statement = tail.replace(/\[[^\]\n]+\]\([^)]+\)/g, '').trim();
+  if (automatic && !statement) return ''; // 自动唤醒只返回孤立预览链接时仍等正式正文。
+  if (reviews.some(row => row.status !== 'ok') || deliveryBlocked(tail)
+    || /(?:待|尚未|还需|未完成)(?:复核|审片|验收)|验收未通过/.test(statement)
+    || !/已(?:经)?(?:完成(?:复核|审片|验收|交付|制作|[。！!]|$)|交付|通过验收)|(?:验收|复核|审片|交付|制作)(?:均|已)?(?:通过|完成|完毕)/.test(statement)) return tail;
+  const earlier = turn.traceBlocks?.flatMap(block => block.type === 'text' && block.text.includes('canvas://')
+    && !deliveryBlocked(block.text) ? [block.text] : []) || [];
+  return [tail, ...earlier].join('\n\n');
 }
 
 /** 看过画面与交付分开记。即使在等用户选择，也可复用同一产物的成功抽帧。 */
@@ -3408,6 +3422,9 @@ export function registerCanvasAgentRoutes(
           isProductionWorkflow: () => isProductionWorkflow(),
           closingPrompt: waiting => buildClosingPrompt(isProductionWorkflow(), waiting),
           pendingRunCount: () => pendingLiveRuns().length,
+          // 新建与返修已有确定性补卡。口头指引仅在手动审批时纠偏，绝不触发自动付费。
+          canRepairRunApproval: () => body.approvalMode !== 'auto' && !automatic && !rejectedRunCard
+            && !repairId && !liveCreatedNodeIds.length,
           signal: controller.signal,
         });
         first = liveResult.first;
@@ -5898,8 +5915,7 @@ export function registerCanvasAgentRoutes(
         const cleanTurn = !controller.signal.aborted && !persistedProposal && !runCardPending
           && !toolArgNotice && !guardNotice && !liveCreatedNodeIds.length
           && !persistedToolLogs.some(log => log.state === 'failed') && !completed.toolLogs?.some(log => log.state === 'failed');
-        // 自动唤醒只返回孤立预览链接时，仍等正式交付正文。
-        const finalText = automatic && !persistedText.replace(/\[[^\]\n]+\]\([^)]+\)/g, '').trim() ? '' : persistedText;
+        const finalText = deliveryReceiptText(completed, automatic, reviews);
         const canDeliver = cleanTurn && !taskCancelled && !waiting && !cancelMarker && !failedIds.size && !rejectedRunCard
           && (!answers.length || accepting) && getAgentJob(db, userId, jobId)?.status === 'running';
         if (canDeliver && snapshot?.deliveryVersions?.length && !compositeIds.size) {
