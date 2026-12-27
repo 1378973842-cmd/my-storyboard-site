@@ -49,6 +49,7 @@ export type CompositeFilterGraphInput = {
   height: number;
   fps: number;
   keepVideoAudio?: boolean;
+  timelineCuts?: boolean;
 };
 export type CompositeFilterGraphResult = {
   filterComplex: string;
@@ -152,11 +153,11 @@ async function probe(input: string, signal?: AbortSignal): Promise<ProbedVideoIn
   ], 30_000, signal);
   const data = JSON.parse(stdout) as {
     format?: { duration?: string };
-    streams?: Array<{ codec_type?: string; width?: number; height?: number }>;
+    streams?: Array<{ codec_type?: string; width?: number; height?: number; duration?: string }>;
   };
   const streams = data.streams || [];
   const video = streams.find((stream) => stream.codec_type === 'video');
-  const duration = Number(data.format?.duration) || 0;
+  const duration = Number(video?.duration) || Number(data.format?.duration) || 0;
   if (!video || !duration) throw new Error('无法读取视频时长/画面信息');
   return {
     duration,
@@ -236,17 +237,20 @@ export function buildCompositeFilterGraph(input: CompositeFilterGraphInput): Com
     const start = Number.isFinite(Number(item.startPosition))
       ? (Number(item.startPosition) < 0 ? Math.max(0, info.duration + Number(item.startPosition)) : Number(item.startPosition))
       : 0;
-    const end = Number.isFinite(Number(item.endPosition))
-      ? Math.min(info.duration, Math.max(start, Number(item.endPosition)))
+    const stop = Number(item.endPosition);
+    const end = Number.isFinite(stop)
+      ? Math.min(info.duration, stop < 0 ? info.duration + stop : stop)
       : info.duration;
     // 普通拼接由 timelineCursor 自动排段。容纳源片帧率造成的标称秒数偏差。
     const timelineOffset = index > 0 && item.endPosition == null
       && Math.abs(start - timelineCursor) <= 0.25 && videoTrimArgs.every(clip => clip.start === 0);
-    if (Number(item.startPosition) > 0 && (end - start < 0.5 || start >= info.duration - 0.5 || timelineOffset)) {
+    // TimelineSpec 已明确使用源内入点，允许精确短剪。保留旧工具防误填成片轴的保护。
+    if (!input.timelineCuts && Number(item.startPosition) > 0 && (end - start < 0.5 || start >= info.duration - 0.5 || timelineOffset)) {
       throw new Error(`第 ${index + 1} 段源片长 ${info.duration}s，startPosition=${start} 会截掉源片内容。`
         + 'startPosition 是源片内部裁入点，不是成片时间轴位置。完整顺序拼接请每段省略 startPosition 或设为 0 后重试；有意裁剪请明确源片起止秒数。');
     }
-    const dur = Math.max(0.1, end - start);
+    if (input.timelineCuts && end - start < 1 / fps - 1e-8) throw new Error(`第 ${index + 1} 段裁切后不足一帧，请检查源片出入点`);
+    const dur = input.timelineCuts ? end - start : Math.max(0.1, end - start);
     videoTrimArgs.push({ start, dur });
     videoTimeline.push({ timelineStart: timelineCursor, dur });
     timelineCursor += dur;
@@ -283,7 +287,8 @@ export function buildCompositeFilterGraph(input: CompositeFilterGraphInput): Com
       steps.push(`volume=${gain}`);
       const offsetSec = Number.isFinite(Number(item.audioOffsetSec)) ? Number(item.audioOffsetSec) : 0;
       const delayMs = Math.round(Math.max(0, timelineStart + offsetSec) * 1000);
-      if (delayMs > 0) steps.push(`adelay=${delayMs}|${delayMs}`);
+      // 首段静音时，延后进入的原声可能是 amix 的首路。统一采样块，避免 seek 后原声提前截断。
+      if (delayMs > 0) steps.push(`adelay=${delayMs}|${delayMs}`, 'asetnsamples=n=1024:p=0');
       audioFilters.push(`[${index}:a]${steps.join(',')}[va${index}]`);
       audioMixLabels.push(`[va${index}]`);
     });
@@ -335,11 +340,11 @@ export function buildCompositeFilterGraph(input: CompositeFilterGraphInput): Com
   });
 
   let audioLabel = '';
-  if (audioMixLabels.length === 1) {
-    audioFilters.push(`${audioMixLabels[0]}anull[aout]`);
-    audioLabel = '[aout]';
-  } else if (audioMixLabels.length > 1) {
-    audioFilters.push(`${audioMixLabels.join('')}amix=inputs=${audioMixLabels.length}:duration=longest:dropout_transition=0:normalize=0[aout]`);
+  if (audioMixLabels.length) {
+    const mix = audioMixLabels.length > 1
+      ? `amix=inputs=${audioMixLabels.length}:duration=longest:dropout_transition=0:normalize=0,` : '';
+    // 延迟补偿后统一裁至画面结束。单独外挂长音轨也不能拉长容器时长。
+    audioFilters.push(`${audioMixLabels.join('')}${mix}alimiter=limit=0.95:level=disabled:latency=1,atrim=end=${totalVideoDurationSec.toFixed(3)}[aout]`);
     audioLabel = '[aout]';
   }
   if (audioFilters.length) filterParts.push(...audioFilters);
@@ -362,6 +367,7 @@ type CompositeOptions = {
   height?: number;
   fps?: number;
   keepVideoAudio?: boolean;
+  timelineCuts?: boolean;
 };
 
 export function compositeVideos(params: CompositeOptions) {
@@ -378,9 +384,15 @@ async function compositeVideosUnlocked(params: CompositeOptions, signal: AbortSi
   await assertFfmpegAvailable(signal);
   const infos: ProbedVideoInfo[] = [];
   for (const input of videoPaths) infos.push(await probe(input, signal));
-  const width = Math.max(2, Math.round(Number(params.width) || infos[0].width));
-  const height = Math.max(2, Math.round(Number(params.height) || infos[0].height));
-  const fps = Math.max(1, Math.round(Number(params.fps) || 30));
+  const finite = (value: number | undefined, fallback: number) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n !== 0 ? n : fallback;
+  };
+  const even = (value: number | undefined, fallback: number) => Math.max(2, 2 * Math.round(finite(value, fallback) / 2));
+  const width = even(params.width, infos[0].width);
+  const height = even(params.height, infos[0].height);
+  const rate = finite(params.fps, 30);
+  const fps = Math.max(1, params.timelineCuts ? rate : Math.round(rate));
 
   const graph = buildCompositeFilterGraph({
     videoList: videos,
@@ -390,6 +402,7 @@ async function compositeVideosUnlocked(params: CompositeOptions, signal: AbortSi
     height,
     fps,
     keepVideoAudio: params.keepVideoAudio,
+    timelineCuts: params.timelineCuts,
   });
 
   const inputArgs: string[] = [];

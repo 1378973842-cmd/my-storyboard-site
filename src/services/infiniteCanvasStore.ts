@@ -742,7 +742,7 @@ type StoredNode = Record<string, unknown>;
 
 /** PUT 使用整板基线，PATCH 的工程改动只能从当前修订前进一版。整批校验后才写盘。 */
 function checkTimelineWrites(previous: StoredNode[], next: StoredNode[], ctx: CanvasAccessContext | null | undefined,
-  mode: 'put' | 'unversioned' | 'patch') {
+  mode: 'put' | 'unversioned' | 'patch', exportingProject?: string) {
   const hasTimeline = (n: StoredNode) => n?.type === 'timeline' || n?.timelineSpec !== undefined
     || n?.sourceTimelineId !== undefined || n?.exportedRevision !== undefined || n?.exportDigest !== undefined;
   if (!previous.some(hasTimeline) && !next.some(hasTimeline)) return;
@@ -755,7 +755,11 @@ function checkTimelineWrites(previous: StoredNode[], next: StoredNode[], ctx: Ca
     const node = after.get(old.id);
     if (mode === 'unversioned' && JSON.stringify(timelineState(old)) !== JSON.stringify(timelineState(node))) conflict();
     if (node && old.sourceTimelineId && !node.sourceTimelineId && after.has(old.sourceTimelineId)) conflict();
-    if (node && old.type === 'timeline' && old.outputNodeId && old.outputNodeId !== node.outputNodeId && after.has(old.outputNodeId)) conflict();
+    if (node && old.type === 'timeline' && old.outputNodeId && old.outputNodeId !== node.outputNodeId && after.has(old.outputNodeId)) {
+      // 仅服务端导出可从锁定成片分叉，且只能指向本次新建的成片。
+      if (exportingProject !== old.id || old.locked === true || before.get(old.outputNodeId)?.locked !== true
+        || !node.outputNodeId || before.has(node.outputNodeId)) conflict();
+    }
   }
   for (const node of next) {
     const old = before.get(node?.id);
@@ -776,13 +780,16 @@ function checkTimelineWrites(previous: StoredNode[], next: StoredNode[], ctx: Ca
     } else if (node.timelineSpec !== undefined) throw new Error('仅剪辑工程可存储 TimelineSpec');
     if (node.sourceTimelineId !== undefined || node.exportedRevision !== undefined || node.exportDigest !== undefined) {
       const project = after.get(node.sourceTimelineId);
-      if (node.type !== 'video' || node.model !== 'ffmpeg' || project?.type !== 'timeline' || project.outputNodeId !== node.id) conflict();
+      if (node.type !== 'video' || node.model !== 'ffmpeg' || project?.type !== 'timeline') return conflict();
+      // 分叉后旧成片保留来源与历史回执。未绑定的副本不能伪造来源或改写回执。
+      if (project.outputNodeId !== node.id && (!old?.sourceTimelineId
+        || JSON.stringify(timelineState(old)) !== JSON.stringify(timelineState(node)))) conflict();
       if (node.exportedRevision !== undefined || node.exportDigest !== undefined) {
         if (!Number.isSafeInteger(node.exportedRevision) || Number(node.exportedRevision) < 1
           || Number(node.exportedRevision) > Number(project.revision) || typeof node.exportDigest !== 'string' || !node.exportDigest.trim()) conflict();
         // 旧成片可留在画布上对照。覆盖既有回执时，同时复核工程版本和有序素材版本。
-        if (old?.sourceTimelineId && (old.exportDigest !== node.exportDigest
-          || old.exportedRevision !== node.exportedRevision || old.url !== node.url)) {
+        if ((!old && exportingProject === project.id) || (old?.sourceTimelineId && (old.exportDigest !== node.exportDigest
+          || old.exportedRevision !== node.exportedRevision || old.url !== node.url))) {
           const spec = normalizeTimelineSpec(project.timelineSpec);
           const versions = [...spec.clips, ...spec.audioTracks].map(item =>
             'sourcePath' in item && item.sourcePath || timelineSourceVersion(after.get(item.sourceNodeId)));
@@ -911,8 +918,12 @@ export function patchCanvas(
   id: string,
   ops: CanvasPatchOp[],
   ctx?: CanvasAccessContext | null,
+  timelineExport?: { projectId: string; baseUpdatedAt: number },
 ) {
   const doc = getCanvas(id, true, ctx);
+  if (timelineExport && (doc.deleted_at || doc.updated_at !== timelineExport.baseUpdatedAt)) {
+    throw Object.assign(new Error('导出写回前画布已变化，请重新导出'), { status: 409 });
+  }
   const baseUpdatedAt = doc.updated_at;
   const nodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
   const previous = nodes.map(n => timelineState(n) ? { ...n } : { id:n?.id, type:n?.type });
@@ -1005,7 +1016,23 @@ export function patchCanvas(
   if (removedNodeIds.length) {
     for (const item of detachTimelineBindings(nodes, new Set(removedNodeIds))) mutated.set(String(item.id), item);
   }
-  checkTimelineWrites(previous, nodes, ctx, 'patch');
+  checkTimelineWrites(previous, nodes, ctx, 'patch', timelineExport?.projectId);
+  if (timelineExport) {
+    // 只维护本工程出边，保留其余连线（包括不同端口的同源同目标连线）。
+    const from = timelineExport.projectId;
+    const to = nodes.find(node => node.id === from)?.outputNodeId;
+    let linked = false;
+    for (let i = connections.length - 1; i >= 0; i--) {
+      const edge = edgeEndpoints(connections[i]);
+      if (edge.from !== from) continue;
+      if (!linked && edge.to === to) linked = true;
+      else { connections.splice(i, 1); edgesMutated = true; }
+    }
+    if (!linked) {
+      appendEdges([{ from, to }]);
+      edgesMutated = true;
+    }
+  }
   doc.nodes = nodes;
   doc.connections = connections;
   const saved = writeDoc(doc);

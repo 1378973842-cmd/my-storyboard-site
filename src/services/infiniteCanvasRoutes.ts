@@ -84,6 +84,7 @@ import {
 } from "./runningHubWorkflows.js";
 import type Database from "better-sqlite3";
 import { registerCanvasTaskLedgerRoutes } from "./canvasTaskLedger.js";
+import { exportCanvasTimeline } from "./timelineExport.js";
 
 export const canvasMediaUpload: RequestHandler[] = [mediaUpload("files")];
 
@@ -204,6 +205,35 @@ export function readPlaybookForAgent(projectRoot: string, playbookId: string): s
   return [orchestration, skeleton, inputs].filter(Boolean).join("\n\n");
 }
 
+export function registerTimelineExportRoute(
+  app: Express, projectRoot: string, db: InstanceType<typeof Database>, gate: RequestHandler,
+) {
+  app.post("/api/canvases/:id/timelines/:nodeId/export", gate, async (req, res) => {
+    const userId = req.authUser?.id;
+    if (!userId) return res.status(401).json({ error: "请先登录" });
+    const controller = new AbortController();
+    const cancel = () => { if (!res.writableEnded) controller.abort(); };
+    res.once("close", cancel);
+    try {
+      const receipt = await exportCanvasTimeline({
+        projectRoot, canvasId: req.params.id, projectId: req.params.nodeId,
+        access: { db, userId, signal: controller.signal },
+      });
+      res.json(receipt);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      const e = error as Error & { status?: number };
+      if (e.status === 409) return canvasError(res, e);
+      if (e.status && [400, 403, 404, 429].includes(e.status)) return res.status(e.status).json({ error: e.message });
+      if (e.message === "画布不存在" || e.message === "画布已在回收站") return res.status(404).json({ error: e.message });
+      // FFmpeg 诊断信息包含服务器文件路径，不直接透传。
+      res.status(400).json({ error: "剪辑导出失败，请检查工程参数与素材" });
+    } finally {
+      res.off("close", cancel);
+    }
+  });
+}
+
 export function registerInfiniteCanvasRoutes(
   app: Express,
   projectRoot: string,
@@ -221,6 +251,7 @@ export function registerInfiniteCanvasRoutes(
   // multipart 的字段在上传中间件完成后才可见。
   const checkForm: RequestHandler = (req, res, next) => deps?.db ? resourceGuard(deps.db)(req, res, next) : next();
   if (deps?.db) registerCanvasTaskLedgerRoutes(app, deps.db, gate);
+  if (deps?.db) registerTimelineExportRoute(app, projectRoot, deps.db, gate);
   console.log(
     "[infinite-canvas] routes ready: /api/canvases, /api/canvas-collections, /api/asset-library, /api/canvas-workflow-templates, /api/config (login required)"
   );

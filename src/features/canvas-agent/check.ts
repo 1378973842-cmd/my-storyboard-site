@@ -84,7 +84,8 @@ import { allCanvasAITools } from './tools/skillRegistry';
 import { runtimeInspectionTools, executeInspectionTool, extractNodeImageUrl, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
 import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
-import { buildCompositeFilterGraph, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
+import { buildCompositeFilterGraph, compositeVideos, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
+import { exportCanvasTimeline } from '../../services/timelineExport';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace, turnLatency, updateVisibleTimings } from './server/agentTraceStore';
 import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, groupedCreationOps, productionDisplaySteps, projectWorkspaceBody, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, reasoningTokenCount, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
@@ -230,7 +231,7 @@ import { deliveredVersions, verifiedVideoUrl, videoPreviewInput } from './core/e
 import { AssistantMarkdown, InlineVideoCard, mediaNodeResolver } from './ui/assistantMarkdown';
 import { proposalDefaultOpen, PROPOSAL_OPEN_CAP, sortProposalsForDisplay } from './ui/proposalOrder';
 import { agentPlaybooks, convertSkillToAITool, canvasSkillRegistry, coreCanvasTools, CREATE_PARAM_KEYS, UPDATE_PARAM_KEYS, describeCreateCanvasNodes, describeUpdateNodeConfig, isCombatPlaybookId, isProductionPlaybook, rejectUnknownCanvasParamKeys } from './tools/skillRegistry';
-import { canvasMediaUpload, readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText } from '../../services/infiniteCanvasRoutes';
+import { canvasMediaUpload, readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText, registerTimelineExportRoute } from '../../services/infiniteCanvasRoutes';
 import { downstreamImpactPaths, invalidationActions, nodeHasGeneratedOutput, upstreamDigest } from './core/invalidation';
 import {
   applyRebuildGuards,
@@ -12040,6 +12041,7 @@ try {
   guardDb.exec("CREATE TABLE users (id TEXT PRIMARY KEY); INSERT INTO users VALUES ('user-guard-1'), ('user-guard-2');");
   initCanvasGenerationsSchema(guardDb);
   registerProtectedUploadRoutes(guardApp, guardDb, guardRoot, guardGate);
+  registerTimelineExportRoute(guardApp, guardRoot, guardDb, resourceGuard(guardDb));
   guardApp.post('/probe-limit', mediaUpload('files', false, 100, 10), (_req, res) => { res.sendStatus(204); });
   guardApp.post('/probe-media', resourceGuard(guardDb), (req, res) => {
     try { assertMediaRead(req.body.source); res.sendStatus(204); }
@@ -12184,6 +12186,7 @@ try {
       console.log('[U7.4c] canvas, conversation, document, private media, SVG sandbox and upload/download limits: ok');
     }
     await checkResourceIsolation();
+    await checkTimelineExport(guardRoot, guardDb, baseUrl);
 
     async function checkTurnSettlement() {
       const { activeTurnControllers } = await import('./server/agentTurnStore');
@@ -15918,6 +15921,202 @@ function runBatchM3Regression(): void {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
+/** P1.1b：临时画布、内存归属库、真实本机 FFmpeg 与回环 HTTP，不接生成服务。 */
+async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof Database>, base: string) {
+  const require = createRequire(import.meta.url);
+  const ffmpeg = process.env.FFMPEG_PATH || require('ffmpeg-static') || 'ffmpeg';
+  const ffprobe = process.env.FFPROBE_PATH || require('ffprobe-static').path || 'ffprobe';
+  const userId = 'user-guard-1', other = 'user-guard-2', access = { db, userId };
+  const dir = path.join(projectRoot, 'public', 'uploads', 'canvas');
+  const file = (url: string) => path.join(projectRoot, 'public', url);
+  const video = '/uploads/canvas/test.mp4', audio = '/uploads/canvas/test.wav';
+  mkdirSync(dir, { recursive: true });
+  execFileSync(ffmpeg, ['-v','error','-f','lavfi','-i','color=s=96x64:r=24:d=2',
+    '-f','lavfi','-i','sine=f=440:r=48000:d=2','-c:v','libx264','-c:a','aac',file(video)]);
+  execFileSync(ffmpeg, ['-v','error','-f','lavfi','-i','sine=f=880:r=48000:d=8',file(audio)]);
+  for (const url of [video, audio]) recordFileOwnership(db, url, userId);
+  const probe = (url: string) => JSON.parse(execFileSync(ffprobe, ['-v','error','-show_format','-show_streams',
+    '-of','json',file(url)], { encoding:'utf8' }));
+  function inspect(url: string, width: number, height: number, fps: string) {
+    const { format, streams } = probe(url);
+    const v = streams.find((s: {codec_type:string}) => s.codec_type === 'video');
+    const a = streams.find((s: {codec_type:string}) => s.codec_type === 'audio');
+    assert.deepEqual([v.width, v.height, v.avg_frame_rate], [width, height, fps]);
+    assert.ok(Math.abs(Number(format.duration) - 2) < 0.05 && Math.abs(Number(a.duration) - 2) < 0.05);
+    assert.equal(a.codec_name, 'aac');
+    return Number(format.duration);
+  }
+  const mixed = await compositeVideos({ projectRoot, access, videoList:[{ sourceVideoPath:video }],
+    audioList:[{ sourceAudioPath:audio, decibel:20 }], width:127, height:71, fps:25 });
+  assert.equal(Number(probe(audio).format.duration), 8);
+  const seconds = inspect(mixed.videoUrl, 128, 72, '25/1');
+  const bgmOnly = await compositeVideos({ projectRoot, access, keepVideoAudio:true,
+    videoList:[{ sourceVideoPath:video, volume:0 }], audioList:[{ sourceAudioPath:audio }] });
+  inspect(bgmOnly.videoUrl, 96, 64, '30/1');
+  console.log('[P1.1b] 8s + 2s 混音、限幅后 MP4', seconds, 's, AAC, 128x72 @25');
+
+  const canvasId = createCanvas({ title:'timeline-export' }, { userId }).id;
+  const projectId = 'edit';
+  const spec = timeline.normalizeTimelineSpec({
+    schemaVersion:1, width:160, height:90, fps:24, keepVideoAudio:true,
+    clips:[{ clipId:'head', sourceNodeId:'v', inSec:0, outSec:-1, volume:0 },
+      { clipId:'tail', sourceNodeId:'v', inSec:-1, audioOffsetSec:0 }],
+    audioTracks:[{ trackId:'music', sourceNodeId:'a', role:'bgm', startTime:0, volume:0.5 },
+      { trackId:'effect', sourcePath:audio, role:'sfx', startTime:1, sourceStartSec:2, sourceEndSec:2.5, fadeOutSec:0.1 }],
+  });
+  const source = { id:'v', type:'video', previewRoundUrls:[video], version:1 };
+  const track = { id:'a', type:'image', mediaKind:'audio', url:audio };
+  const project = { id:projectId, type:'timeline', x:1800, y:150, revision:1, timelineSpec:spec };
+  const edges = [source, track].map(n => ({ id:'e'+n.id, from:n.id, to:projectId }));
+  saveCanvas(canvasId, { nodes:[source, track, project], connections:edges }, { userId });
+  const read = () => getCanvas(canvasId, false, { userId });
+  const node = (id: string) => (read().nodes as Record<string, any>[]).find(n => n.id === id)!;
+  const patch = (nodeId: string, patch: Record<string, unknown>) =>
+    patchCanvas(canvasId, [{ op:'patch_node', nodeId, patch }], { userId });
+  const render = (signal?: AbortSignal) => exportCanvasTimeline({
+    projectRoot, canvasId, projectId, access:{ ...access, signal },
+  });
+  const post = () => fetch(base + '/api/canvases/' + canvasId + '/timelines/edit/export', { method:'POST' });
+  const verify = (receipt: Awaited<ReturnType<typeof render>>, revision: number) => {
+    const id = receipt.outputNodeId, out = node(id);
+    assert.equal(node(projectId).outputNodeId, id);
+    assert.deepEqual([out.type, out.model, out.noGenConsole, out.sourceTimelineId, out.exportedRevision],
+      ['video','ffmpeg',true,projectId,revision]);
+    assert.equal(out.exportDigest, timeline.computeTimelineExportDigest(node(projectId).timelineSpec,
+      [source, source, track].map(timeline.timelineSourceVersion).concat(audio)));
+    assert.equal(out.exportDigest, receipt.exportDigest);
+    assert.equal(out.url, receipt.videoUrl);
+    assert.equal(timeline.timelineSourceUrl(out), receipt.videoUrl);
+    assert.equal(out.previewRoundUrls[out.previewIndex], receipt.videoUrl);
+    assert.equal(out.history.at(-1).url, receipt.videoUrl);
+    assert.equal(canAccessUploadPath(db, receipt.videoUrl, userId), true);
+    assert.equal(canAccessUploadPath(db, receipt.videoUrl, other), false);
+    assert.deepEqual((read().connections as {from:string;to:string}[]).map(e => [e.from,e.to]),
+      [['v',projectId],['a',projectId],[projectId,id]]);
+    assert.ok(out.x > project.x);
+    return out;
+  };
+  const response = await post();
+  assert.equal(response.status, 200);
+  const first = await response.json() as Awaited<ReturnType<typeof render>>;
+  verify(first, 1);
+  inspect(first.videoUrl, 160, 90, '24/1');
+  // 解码两个片段的中间区间。首段只有 880Hz 外挂，后段恢复 440Hz 原声。
+  const samples = execFileSync(ffmpeg, ['-v','error','-i',file(first.videoUrl),'-vn','-ac','1','-ar','8000','-f','f32le','-']);
+  function magnitude(start: number, hz: number) {
+    let x = 0, y = 0;
+    for (let i = start; i < start + 4000; i++) {
+      const sample = samples.readFloatLE(i * 4), phase = 2 * Math.PI * hz * i / 8000;
+      x += sample * Math.cos(phase); y += sample * Math.sin(phase);
+    }
+    return Math.hypot(x, y) / 2000;
+  }
+  const levels = [magnitude(2000,440), magnitude(2000,880), magnitude(10000,440)];
+  console.log('[P1.1b] 首段原声/叠加音轨/后段原声幅值', levels);
+  assert.ok(levels[0] < 0.005 && levels[1] > 0.04 && levels[2] > 0.08);
+  const oldId = first.outputNodeId;
+  patch(oldId, { primaryPinned:true, primaryUrl:first.videoUrl });
+  patch(projectId, { revision:2, timelineSpec:{ ...spec, fps:30 } });
+  const board = read();
+  saveCanvas(canvasId, { base_updated_at:board.updated_at,
+    connections:[...board.connections, { id:'dup', from:projectId, to:oldId }] }, { userId });
+  const updating = render();
+  patch('v', { title:'同步保留用户改名' });
+  const second = await updating;
+  assert.equal(node('v').title, '同步保留用户改名');
+  assert.equal(second.outputNodeId, oldId);
+  assert.notEqual(first.exportDigest, second.exportDigest);
+  assert.notEqual(first.videoUrl, second.videoUrl);
+  const refreshed = verify(second, 2);
+  assert.deepEqual(refreshed.previewRoundUrls, [first.videoUrl, second.videoUrl]);
+  assert.equal(refreshed.primaryPinned, false);
+  inspect(second.videoUrl, 160, 90, '30/1');
+  patch(oldId, { locked:true });
+  const locked = node(oldId);
+  assert.throws(() => patchCanvas(canvasId, [
+    { op:'upsert_node', node:{ ...locked, id:'stolen' } },
+    { op:'patch_node', nodeId:projectId, patch:{ outputNodeId:'stolen' } },
+  ], { userId }), { status:409 });
+  const fork = await render();
+  assert.notEqual(fork.outputNodeId, oldId);
+  const active = verify(fork, 2);
+  assert.notEqual(active.y, locked.y);
+  assert.deepEqual(node(oldId), locked);
+  assert.deepEqual(active.previewRoundUrls, [fork.videoUrl]);
+  const reopened = read();
+  saveCanvas(canvasId, { ...reopened, base_updated_at:reopened.updated_at }, { userId });
+  assert.deepEqual(node(oldId), locked);
+  console.log('[P1.1b] HTTP 200、负出入点与重复剪入、静音段频谱、首次绑定、原位重导、锁定分叉与再保存通过');
+
+  const inventory = () => [readdirSync(dir).filter(f => f.startsWith('composite_')).sort(),
+    db.prepare("SELECT relative_path FROM file_ownership WHERE relative_path GLOB '/uploads/canvas/composite_*' ORDER BY 1").all()];
+  const good = inventory();
+  const unchanged = () => {
+    assert.deepEqual(inventory(), good);
+    assert.deepEqual(node(fork.outputNodeId), active);
+    assert.deepEqual(node(oldId), locked);
+  };
+  // 首个 await 前已经完成快照并占用 compose 队列，此时模拟用户编辑。
+  const stale = async (change: () => void) => {
+    const pending = render();
+    assert.equal(ffmpegQueueSnapshot('compose').active, 1);
+    change();
+    const edited = read();
+    await assert.rejects(pending, { status:409 });
+    assert.deepEqual(read(), edited);
+    assert.deepEqual(inventory(), good);
+  };
+  await stale(() => patch(projectId, { revision:3, timelineSpec:spec }));
+  await stale(() => patch('v', { version:2 }));
+  await stale(() => patch('a', { version:2 }));
+  await stale(() => patchCanvas(canvasId, [{ op:'replace_edges', edges }], { userId }));
+  assert.deepEqual(read().connections, edges);
+  unchanged();
+  const controller = new AbortController();
+  const aborted = render(controller.signal);
+  await Promise.resolve(); // 队列已放行，取消正在执行的媒体进程。
+  controller.abort();
+  await assert.rejects(aborted, /取消|abort/i);
+  unchanged();
+  const bad = '/uploads/canvas/broken.mp4';
+  recordFileOwnership(db, bad, userId);
+  writeFileSync(file(bad), 'not a video');
+  patch('v', { previewRoundUrls:[bad] });
+  const failed = await post();
+  assert.equal(failed.status, 400);
+  assert.ok(!(await failed.text()).includes(projectRoot));
+  unchanged();
+  const owner = (url: string, user: string) => db.prepare('UPDATE file_ownership SET user_id=? WHERE relative_path=?').run(user,url);
+  patch('v', { previewRoundUrls:[video] });
+  for (const url of [video, audio]) {
+    owner(url, other);
+    const denied = render();
+    assert.equal(ffmpegQueueSnapshot('compose').active, 0);
+    await assert.rejects(denied, { status:403 });
+    assert.equal((await post()).status, 403);
+    owner(url, userId);
+    unchanged();
+  }
+  patch(projectId, { revision:4, timelineSpec:{ ...spec, audioTracks:spec.audioTracks.slice(1) } });
+  owner(audio, other);
+  assert.equal((await post()).status, 403);
+  owner(audio, userId);
+  patch('v', { disabled:true });
+  assert.equal((await post()).status, 404);
+  patch('v', { disabled:false });
+  patch(projectId, { revision:5, timelineSpec:{ schemaVersion:1, clips:[] } });
+  assert.equal((await post()).status, 400);
+  patch(projectId, { revision:6, timelineSpec:spec });
+  patch(projectId, { locked:true });
+  assert.equal((await post()).status, 409);
+  patch(projectId, { locked:false });
+  unchanged();
+  await stale(() => patchCanvas(canvasId, [{ op:'remove_node', nodeId:fork.outputNodeId }], { userId }));
+  await stale(() => patchCanvas(canvasId, [{ op:'remove_node', nodeId:projectId }], { userId }));
+  assert.deepEqual(ffmpegQueueSnapshot('compose'), { active:0, pending:0, limit:1 });
+  console.log('[P1.1b] 工程、视频、音轨换版及删除绑定/工程 409、取消与坏媒体回滚、跨用户视频/音轨/路径 403，文件及归属无残留');
+}
+
 /** 批次 M4 回归：验证 composite_video 5 处 FFmpeg 混音/J-L cut 错位修复与 reuseNodeId 原地更新 */
 function runBatchM4Regression(): void {
   const splice = (startPosition?: number, endPosition?: number, duration = 5.167) => buildCompositeFilterGraph({
@@ -15985,9 +16184,9 @@ function runBatchM4Regression(): void {
     keepVideoAudio: true,
   });
   assert.doesNotMatch(multiMixGraph.filterComplex, /\[0:a\]/, '静音第 0 段不得强行映射不存在的 [0:a]');
-  assert.match(multiMixGraph.filterComplex, /\[1:a\]atrim=start=0:end=5\.000,asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0\.300,afade=t=out:st=4\.600:d=0\.400,volume=1,adelay=2500\|2500\[va1\]/);
+  assert.match(multiMixGraph.filterComplex, /\[1:a\]atrim=start=0:end=5\.000,asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0\.300,afade=t=out:st=4\.600:d=0\.400,volume=1,adelay=2500\|2500,asetnsamples=n=1024:p=0\[va1\]/);
   assert.match(multiMixGraph.filterComplex, /\[2:a\]volume=0\.177\d*\[a2\]/);
-  assert.match(multiMixGraph.filterComplex, /\[va1\]\[a2\]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0\[aout\]/);
+  assert.match(multiMixGraph.filterComplex, /\[va1\]\[a2\]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0\.95:level=disabled:latency=1,atrim=end=8\.000\[aout\]/);
 
   // 4) Schema、liveToolExecutor.reuseNodeId 与工具数不变量
   const compositeSchema = postProductionTools.find((t) => t.function.name === 'composite_video');
