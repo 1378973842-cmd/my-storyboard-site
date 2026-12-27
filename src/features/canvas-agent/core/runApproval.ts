@@ -1,4 +1,5 @@
 import type { CanvasEdgeSnapshot, CanvasNodeSnapshot } from '../types';
+import { videoCapability } from '../../../lib/videoModelCapabilities.js';
 
 /**
  * 审批卡发出去那一刻，用户看到的节点内容。
@@ -58,6 +59,7 @@ export function approvalInputs(node: CanvasNodeSnapshot, parentIds: string[], by
 export type RunScope = {
   nodeIds: string[];
   digest: string;
+  restored?: boolean;
 };
 
 function contentOf(
@@ -87,15 +89,27 @@ export function runScopeDigest(
   const parts = [...nodeIds].sort().map((id) => {
     const node = byId.get(id);
     const parentIds = connections.filter((edge) => edge.to === id).map((edge) => edge.from);
-    const parents = parentIds.map((parentId) => [
-      parentId,
-      byId.get(parentId)?.type || '',
-      contentOf(byId.get(parentId), UPSTREAM_OUTPUT_KEYS),
-    ]);
+    const parents = parentIds.map((parentId) => {
+      const parent = byId.get(parentId);
+      const prompts = parent && ['group', 'promptGroup'].includes(parent.type) && Array.isArray(parent.items)
+        ? parent.items.map(id => byId.get(id)).filter(p => p?.type === 'prompt' && !p.disabled).map(p => [p!.id, p!.text])
+        : undefined;
+      return [parentId, parent?.type || '', contentOf(parent, UPSTREAM_OUTPUT_KEYS), prompts];
+    });
     const content = contentOf(node);
     if (node && content) {
       const { count, groups, ordered } = approvalInputs(node, parentIds, byId);
       content.count = count;
+      content.locked = Boolean(node.locked);
+      content.disabled = Boolean(node.disabled);
+      content.apiProvider = node.apiProvider;
+      content.quality = node.quality;
+      if (node.type === 'video') {
+        content.realPersonMode = node.realPersonMode !== false;
+        content.seed = node.seed;
+        for (const key of ['enhancePrompt','enableUpsample','watermark','cameraFixed']) content[key] = Boolean(node[key]);
+      }
+      if (node.type === 'generator' && node.resolution) content.resolution = String(node.resolution).trim().toLowerCase();
       if (parentIds.length || ordered.length) content.inputs = { ordered, groups };
     }
     return [id, node ? node.type : '', content, parents];
@@ -103,10 +117,48 @@ export function runScopeDigest(
   return JSON.stringify(parts);
 }
 
-/**
- * 只有节点集一致、目标内容没变、上游也没变，这张卡才还代表用户当时看到的内容。
- * 刷新后内存里没有这份记录，旧卡自然不成立。
- */
+/** 持久化画布没有引擎临时派生的 agentSources。对齐两端原始字段，保留实际引用顺序及产物版本。 */
+export function approvalBaseline(snapshot: ApprovalSnapshot, ids: readonly string[]): string | undefined {
+  const targets = new Set(ids);
+  const edges = snapshot.connections.filter(edge => targets.has(edge.to));
+  const nodes = snapshot.nodes.map(original => {
+    if (!targets.has(original.id)) return original;
+    const { agentSources: _, ...node } = original;
+    const parents = edges.filter(e => e.to === node.id).map(e => e.from);
+    if (Array.isArray(node.inputs) && node.inputs.length === parents.length
+      && node.inputs.every((key, i) => key === parents[i] || key === parents[i] + ':preview')) delete node.inputs;
+    // 打开视频 Dock 会补齐缺省参数，等价初始化不算用户改参。
+    const cap = node.type === 'video' && videoCapability(node.model);
+    if (cap) {
+      node.duration ??= 5;
+      node.resolution ??= cap.defaultResolution;
+      node.aspectRatio ||= node.ratio || 'adaptive';
+      node.generateAudio ??= cap.audio;
+    }
+    return node;
+  });
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  if (!ids.length || targets.size !== ids.length || ids.some(id => {
+    const node = byId.get(id);
+    return !node || node.locked || node.disabled;
+  })) return;
+  if (edges.some(edge => !byId.has(edge.from))) return;
+  return JSON.stringify([runScopeDigest(nodes, ids, edges), ids.map(id => {
+    const node = byId.get(id)!;
+    return [node.inputs || [], node.lastCompletedTaskId, node.reference_nodes];
+  }), edges.map(edge => {
+    const parent = byId.get(edge.from)!;
+    return [edge.from, edge.to, parent.images, parent.generatedOutputs, parent.outputText];
+  })]);
+}
+
+/** 重开必须先匹配服务端核验过的签发基线，才能恢复包含引擎来源的实时提交保护。 */
+export function restoreRunScope(snapshot: ApprovalSnapshot, nodeIds: string[], verified?: string): RunScope | undefined {
+  if (!verified || approvalBaseline(snapshot, nodeIds) !== verified) return;
+  return { nodeIds, digest: runScopeDigest(snapshot.nodes, nodeIds, snapshot.connections), restored: true };
+}
+
+/** 只有节点集一致、目标内容没变、上游也没变，这张卡才还代表用户当时看到的内容。 */
 export function runScopeMatches(
   scope: RunScope | undefined,
   nodes: readonly CanvasNodeSnapshot[],

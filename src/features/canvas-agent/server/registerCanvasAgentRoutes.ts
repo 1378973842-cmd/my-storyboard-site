@@ -1,13 +1,13 @@
 import type { Express, RequestHandler } from 'express';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import type { DeliveredVersion } from '../core/effectLedger.js';
 import { referenceBatchIds, readyVideoWake, type VideoWave } from '../core/autoWake.js';
 import type Database from 'better-sqlite3';
 import { extractNodeImageUrl, extractVideoFramesForVision, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, runtimeInspectionTools } from './mediaInspector.js';
 import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 
 import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
-import { availableInputBudget, modelContextProfile, realInputTokens, TurnPreflight } from './visionPreflight.js';
+import { availableInputBudget, modelContextProfile, realInputTokens, referenceImageVersion, reviewStamp, TurnPreflight, type VisionInput } from './visionPreflight.js';
 import { checkPlanBatch, validAskCount, isLiveStopTool, liveToolFailure, resolveTurnReasoningEffort, runLiveReactEngine, type RoundFeedback } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
 import { compositeVideos, extractVideoFrame, postProductionTools, scopedPostProduction } from '../../../services/ffmpegMediaTools.js';
@@ -234,11 +234,7 @@ export function autoAnchorReviews(facts: Record<string, unknown>, combat: boolea
 }
 
 type ReviewState = 'pending_ai' | 'ok' | 'rework' | 'failed' | 'changed' | 'waiting';
-type ReferenceReview = { id: string; output: string; config: string; status: ReviewState };
-
-function reviewStamp(values: unknown[]) {
-  return createHash('sha256').update(JSON.stringify(values)).digest('hex');
-}
+type ReferenceReview = DeliveredVersion & { status: ReviewState };
 
 /** 同一 ID 重跑后，旧产物的验收结论失效。只存摘要，不保存图片或提示词。 */
 export function referenceReviews(
@@ -250,8 +246,7 @@ export function referenceReviews(
     const node = byId.get(id)!;
     const url = extractNodeImageUrl({ url: node.url, imageUrl: node.imageUrl, mediaUrl: node.mediaUrl,
       resultUrl: node.resultUrl, previewRoundUrls: node.previewRoundUrls, previewIndex: node.previewIndex, generatedOutputs: node.generatedOutputs });
-    const output = reviewStamp([node.lastCompletedTaskId, node.lastCompletedTaskAt, url]);
-    const config = reviewStamp([node.prompt, node.model, node.ratio, node.aspectRatio, node.resolution, node.params]);
+    const { output, config } = referenceImageVersion(node, url);
     const previous = prior.get(id);
     const same = previous?.output === output;
     const status: ReviewState = failed.has(id) || mediaRunState(node) === 'failed' ? 'failed'
@@ -262,25 +257,20 @@ export function referenceReviews(
   });
 }
 
-/** 只信本轮预检最终送达的整图，不把候选 URL、未送达清单或局部裁剪当作凭据。 */
-export function deliveredReferenceIds(content: unknown, ids: string[]) {
-  if (!Array.isArray(content) || !content.some(part => part?.type === 'image_url')) return [];
-  const order = String(content[0]?.text || '').match(/实际附图顺序(?:以此为准)?：([^\n]+)$/)?.[1] || '';
-  const labels = order.replace(/。$/, '').split('、');
-  return ids.filter(id => labels.some(label => label === id || label.endsWith('（id=' + id + '）')));
-}
-
 export function recordReferenceReview(
-  row: ReferenceReview, verdict: unknown, delivered: Set<string>, current: CanvasNodeSnapshot | undefined,
+  row: ReferenceReview, verdict: unknown, delivered: ReadonlyMap<string, DeliveredVersion>, current: CanvasNodeSnapshot | undefined,
 ) {
-  if (!delivered.has(row.id) || (verdict !== 'ok' && verdict !== 'rework')) {
+  const receipt = delivered.get(row.id);
+  if (!receipt || (verdict !== 'ok' && verdict !== 'rework')) {
     throw new Error('请先用 view_image 查看该参考图真实像素，再按节点提交 ok 或 rework。');
   }
   const fresh = current && referenceReviews([current], [row.id], [row], new Set(), new Set())[0];
-  if (!fresh || fresh.output !== row.output || fresh.config !== row.config
-    || !['pending_ai', 'ok', 'rework'].includes(fresh.status) || ['failed', 'changed', 'waiting'].includes(row.status)) {
+  // 并行任务可能在本轮开始后才回填。允许等候中的图凭新回执登记，但改参、换版或未送达均不得沿用旧凭据。
+  if (!fresh || !sameMediaVersion(fresh, receipt) || fresh.config !== row.config
+    || !['pending_ai', 'ok', 'rework'].includes(fresh.status) || ['failed', 'changed'].includes(row.status)) {
     throw new Error('参考图尚未就绪或已变化，不能沿用旧图验收。');
   }
+  row.output = fresh.output;
   row.status = verdict;
 }
 
@@ -1993,7 +1983,7 @@ export function registerCanvasAgentRoutes(
       }
     };
     if (JSON.stringify(savedRows) !== JSON.stringify(reviews)) saveReviews();
-    const delivered = new Set<string>();
+    const delivered = new Map<string, DeliveredVersion>();
     const pendingIds = reviews.filter(row => row.status === 'pending_ai' || row.status === 'rework').map(row => row.id);
     const reviewTurn = Boolean(reviews.length && (automatic || (reviewTask && !directIntent && pendingIds.length)));
     const needsDecision = reviews.some(row => row.status === 'changed' || row.status === 'failed');
@@ -2305,13 +2295,10 @@ export function registerCanvasAgentRoutes(
           .finally(() => { streamFilter.flush(); })
           .then((result) => {
             recordLlmTrace(startedAt, round, useToolsFlag, firstTextMs, result);
-            // 只记录本次实际发送的预检消息。工具图片在进入下一次推理前不能算已看。
-            const visual = turnMessages.at(-1);
-            if (visual === initial || visual === supplement) {
-              for (const id of deliveredReferenceIds(visual?.content, pendingIds)) delivered.add(id);
-            }
-            if (supplement && visual === supplement && !signal.aborted) {
-              for (const url of preflight.confirmedToolImages(supplement, result)) confirmedFrames.add(url);
+            // 按成功出站的整图累计凭据。轮首 pendingIds 只用于规划，不可过滤并行回填后新看的图。
+            if (!signal.aborted) {
+              for (const ref of preflight.confirmedReferences(result)) delivered.set(ref.id, ref);
+              if (supplement) for (const url of preflight.confirmedToolImages(supplement, result)) confirmedFrames.add(url);
             }
             contextUsageReporter?.(result);
             return result;
@@ -2453,14 +2440,19 @@ export function registerCanvasAgentRoutes(
     }));
     const autoWakeById = new Map(autoWakeGenerated.map((item) => [item.id, item]));
     const mediaAccess = { db, userId: req.authUser?.id || '', signal: controller.signal };
-    const visionEntries: Array<{ url: string; label: string }> = [];
-    const seenVisionKeys = new Set<string>();
-    const pushVisionEntry = (rawUrl: string, label: string) => {
+    const visionEntries: VisionInput[] = [];
+    const seenVisionKeys = new Map<string, VisionInput>();
+    const pushVisionEntry = (rawUrl: string, label: string, nodeId?: string) => {
       const url = String(rawUrl || '').trim();
       if (!url || url.startsWith('blob:')) return;
-      if (seenVisionKeys.has(url)) return;
-      seenVisionKeys.add(url);
-      visionEntries.push({ url, label });
+      let entry = seenVisionKeys.get(url);
+      if (!entry) {
+        entry = { url, label };
+        seenVisionKeys.set(url, entry);
+        visionEntries.push(entry);
+      }
+      const node = nodeId && observedById.get(nodeId);
+      if (node) (entry.references ??= []).push(referenceImageVersion(node, url));
     };
     if (
       conversation
@@ -2538,7 +2530,7 @@ export function registerCanvasAgentRoutes(
         });
         for (const picked of prioritized) {
           const resolved = resolveVisionEntry(picked.id, picked.tier);
-          if (resolved) pushVisionEntry(resolved.url, resolved.label);
+          if (resolved) pushVisionEntry(resolved.url, resolved.label, picked.id);
         }
         const hasScreenshot = hasTurnScreenshot(prioritized, currentTurnCitedIds, body.visionImages);
         if (shouldAutoExtractVideoFrames(turnMessage, hasScreenshot, taskForTurn?.current)) {
@@ -3238,7 +3230,7 @@ export function registerCanvasAgentRoutes(
               const bindings = (value: unknown) => (String(value || '').match(/\{\{[^{}]+\}\}/g) || []).sort().join();
               if (bindings(patch.prompt) !== bindings(nodes.find(n => n.id === id)?.prompt)) throw new Error('换参考须新建独立版本。');
             }
-            if (!current || repairId || updates.length !== 1 || !delivered.has(id) || !canRepairReference(current, nodes, doc.connections)) {
+            if (!current || repairId || updates.length !== 1 || !sameMediaVersion(current, delivered.get(id)) || !canRepairReference(current, nodes, doc.connections)) {
               throw new Error('仅允许对已核验明确违规、未锁且无已生效下游的单个参考节点原地修参。');
             }
             repairing = id;

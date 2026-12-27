@@ -1,11 +1,14 @@
 import type Database from "better-sqlite3";
 import path from "node:path";
 import { rmSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { v4 as uuidv4 } from "uuid";
 import { mergeEffectedNodes, parseEffectedNodes, type EffectedNode } from "../core/effectLedger";
 import { citationsInUserMessage } from "../core/referencePrompt";
 import { normalizePlanSpec, resolveTaskTitle, type AskCard, type AskAnswer, type PlanSpec } from "../core/askCard";
-import type { CanvasAction } from "../types";
+import type { ActionProposal, CanvasAction, CanvasEdgeSnapshot, CanvasNodeSnapshot } from "../types";
+import { approvalBaseline } from "../core/runApproval";
+import { readCanvasSnapshot } from "../../../services/infiniteCanvasStore";
 import { getAgentJob, transitionAgentJob } from "./agentJobStore";
 
 export type CanvasAgentConversation = {
@@ -844,6 +847,60 @@ export function listCanvasAgentMessages(
   }));
 }
 
+// 只给已落板的纯运行提案签发凭据。逐目标存摘要，允许手动执行后缩小原卡，不能扩大或换绑。
+function runTargets(metadata: Record<string, unknown>) {
+  const proposal = metadata.proposal as ActionProposal | undefined;
+  const binding = metadata.askBinding as { jobId: string; turnId: string } | undefined;
+  const card = (metadata.asks as AskCard[] | undefined)?.find(c => c.mode === 'approve_run_node');
+  const ids = card?.node_keys;
+  if (!binding?.turnId || !binding.jobId || proposal?.status !== 'pending' || proposal.jobId !== binding.jobId
+    || !ids?.length || !proposal.actions?.length || new Set(ids).size !== ids.length
+    || proposal.actions.length !== ids.length || proposal.actions.some(a => a.type !== 'execute_node_skill')
+    || !ids.every(id => proposal.actions.some(a => a.type === 'execute_node_skill' && a.nodeId === id))) return;
+  return { proposal, binding, ids };
+}
+
+function approvalSnapshot(userId: string, canvasId: string) {
+  try {
+    const doc = readCanvasSnapshot(canvasId, false, { userId });
+    return { nodes: doc.nodes as CanvasNodeSnapshot[], connections: doc.connections as CanvasEdgeSnapshot[] };
+  } catch {
+    // 已删除、无法读取或无权访问的画布绝不补签，也不阻断历史读取。
+    return { nodes: [], connections: [] };
+  }
+}
+
+function runFingerprints(snapshot: ReturnType<typeof approvalSnapshot>, ids: string[]) {
+  return Object.fromEntries(ids.map(id => {
+    const baseline = approvalBaseline(snapshot, [id]);
+    return [id, baseline && createHash('sha256').update(baseline).digest('hex')];
+  }));
+}
+
+/** 仅 /messages 返回当前待审批卡的可比对基线。不能用重开时的内容给历史卡补签。 */
+export function verifiedRunApproval(
+  db: InstanceType<typeof Database>, userId: string, thread: CanvasAgentConversation, messages: CanvasAgentStoredMessage[],
+) {
+  const message = [...messages].reverse().find(m => m.role === 'assistant'
+    && (m.metadata.asks as AskCard[] | undefined)?.some(c => c.mode === 'approve_run_node'));
+  if (!message) return;
+  const target = runTargets(message.metadata);
+  const issued = message.metadata.runFingerprints as Record<string, string> | undefined;
+  if (!target || !issued) return;
+  const { proposal, binding, ids } = target;
+  const job = getAgentJob(db, userId, binding.jobId);
+  if (job?.status !== 'waiting_approval' || job.canvas_id !== thread.canvas_id || job.conversation_id !== thread.id
+    || job.result.proposalId !== proposal.id || !job.result.asks || job.result.answered) return;
+  const turn = db.prepare(`SELECT id, status FROM canvas_agent_turns WHERE job_id=? AND user_id=?
+    AND conversation_id=? AND canvas_id=? ORDER BY rowid DESC LIMIT 1`)
+    .get(job.id, userId, thread.id, thread.canvas_id) as { id:string; status:string } | undefined;
+  if (turn?.id !== binding.turnId || turn.status !== 'ok') return;
+  const snapshot = approvalSnapshot(userId, thread.canvas_id);
+  const current = runFingerprints(snapshot, ids);
+  if (ids.some(id => !current[id] || issued[id] !== current[id])) return;
+  return { messageId: message.id, baseline: approvalBaseline(snapshot, ids) };
+}
+
 export function appendCanvasAgentMessage(
   db: InstanceType<typeof Database>,
   userId: string,
@@ -852,8 +909,13 @@ export function appendCanvasAgentMessage(
   content: string,
   metadata: Record<string, unknown> = {}
 ): string {
-  if (!getOwnedCanvasAgentConversation(db, userId, conversationId)) {
+  const thread = getOwnedCanvasAgentConversation(db, userId, conversationId);
+  if (!thread) {
     throw Object.assign(new Error("Agent 会话不存在"), { status: 404 });
+  }
+  const targets = role === 'assistant' && runTargets(metadata);
+  if (targets) {
+    metadata = { ...metadata, runFingerprints: runFingerprints(approvalSnapshot(userId, thread.canvas_id), targets.ids) };
   }
   const id = uuidv4();
   const now = Date.now();
@@ -946,7 +1008,7 @@ export function updateCanvasAgentProposalOutcome(
     outcome.idMap ? JSON.stringify(outcome.idMap) : null,
     userId,
     proposalId,
-    outcome.reason === '已手动运行' ? 1 : 0,
+    outcome.reason === '已手动运行' || outcome.status === 'expired' ? 1 : 0,
   ];
   return db.transaction(() => {
     const rows = update.all(...params) as SettledProposal[];

@@ -3032,8 +3032,9 @@ function ratioPartsFromDimensions(width, height){
     return {width:best.width / g, height:best.height / g};
 }
 function apiImageSize(ratioValue, resolutionValue, customRatioValue = '', customSizeValue = ''){
-    if(resolutionValue === 'custom') return String(customSizeValue || '').trim();
-    const resolutionKey = resolutionValue || '1k';
+    const resolutionKey = String(resolutionValue || '1k').trim().toLowerCase();
+    if(resolutionKey === 'custom') return String(customSizeValue || '').trim();
+    if(!RES_LONG_SIDE[resolutionKey]) return '';
     let ratio = String(ratioValue || 'square').trim();
     if(/^\d+:\d+$/.test(ratio) && ASPECT_TO_LEGACY_RATIO[ratio] && SIZE_MAP[ASPECT_TO_LEGACY_RATIO[ratio]]){
         ratio = ASPECT_TO_LEGACY_RATIO[ratio];
@@ -3044,15 +3045,15 @@ function apiImageSize(ratioValue, resolutionValue, customRatioValue = '', custom
         const longSide = RES_LONG_SIDE[resolutionKey] || 1024;
         if(parsed){
             const pixelLimit = RES_PIXEL_LIMIT[resolutionKey] || (longSide * longSide);
-            const rawWidth = parsed >= 1 ? longSide : Math.min(longSide * parsed, Math.sqrt(pixelLimit * parsed));
-            const rawHeight = parsed >= 1 ? Math.min(longSide / parsed, Math.sqrt(pixelLimit / parsed)) : longSide;
+            // 长边和总像素限制需要等比缩放两边，单独压短边会把 1K 的 4:5 / 5:4 变成其他画幅。
+            const rawWidth = Math.min(longSide, longSide * parsed, Math.sqrt(pixelLimit * parsed));
+            const rawHeight = rawWidth / parsed;
             const width = Math.floor(rawWidth / 16) * 16;
             const height = Math.floor(rawHeight / 16) * 16;
             return `${Math.max(64, width)}x${Math.max(64, height)}`;
         }
     }
-    const ratioKey = ratio && SIZE_MAP[ratio] ? ratio : 'square';
-    return SIZE_MAP[ratioKey]?.[resolutionKey] || SIZE_MAP.square[resolutionKey] || SIZE_MAP.square['1k'];
+    return SIZE_MAP[ratio]?.[resolutionKey] || '';
 }
 function parseSizePair(value){
     const match = String(value || '').match(/(\d+)\s*x\s*(\d+)/i);
@@ -3276,6 +3277,7 @@ function normalizeApiNodeSizeChoice(node){
     if(!node || node.type !== 'generator') return;
     const caps = generatorModelCaps(node.model);
     ensureYouchuanNodeDefaults(node);
+    if(node.resolution) node.resolution = String(node.resolution).trim().toLowerCase();
     if(caps.showNb3Panel){
         node.nb3Mode = normalizeNb3Mode(node.nb3Mode);
         const mode = node.nb3Mode;
@@ -3294,8 +3296,7 @@ function normalizeApiNodeSizeChoice(node){
         const th = String(node.nb3ThinkingLevel || (mode === 'layer_decompose' ? 'high' : 'medium')).trim().toLowerCase();
         node.nb3ThinkingLevel = ['minimal','medium','high'].includes(th) ? th : 'medium';
     }
-    const resolution = String(node.resolution || '1k').trim().toLowerCase();
-    if(caps.resolutionKeys.length && !caps.resolutionKeys.includes(resolution)){
+    if(caps.resolutionKeys.length && !caps.resolutionKeys.includes(node.resolution || '1k')){
         node.resolution = caps.resolutionKeys.includes('2k') ? '2k' : (caps.resolutionKeys[0] || '1k');
         node.customSize = '';
         node.customWidth = '';
@@ -3305,7 +3306,7 @@ function normalizeApiNodeSizeChoice(node){
         node.ratio = '';
         return;
     }
-    const ratio = resolveRatioForCaps(node.ratio, caps);
+    const ratio = resolveRatioForCaps(node.ratio || node.aspectRatio, caps);
     if(ratio !== String(node.ratio || '').trim()){
         node.ratio = ratio;
         if(!/^\d+:\d+$/.test(ratio) && ratio !== 'custom' && ratio !== 'source'){
@@ -3331,6 +3332,21 @@ function normalizeApiNodeSizeChoice(node){
         node.customHeight = '';
     }
 }
+// 审批与发单按同一快照计算，不改写活节点。跟随原图在发单时读取本槽位的参考图。
+export function generatorImageSpec(node, caps = generatorModelCaps(node.model)){
+    const upscale = caps.showNb3Panel && ['upsample','layer_decompose'].includes(normalizeNb3Mode(node.nb3Mode));
+    const defaultRes = node.model === 'seedream-5.5' ? '1.5k' : '1k';
+    const key = String(node.resolution || defaultRes).trim().toLowerCase();
+    const resolution = upscale && (key === '1k' || key === 'custom') ? '2k' : key;
+    const raw = String(node.ratio || node.aspectRatio || '').trim();
+    const choice = resolveRatioForCaps(raw, caps);
+    // 无法无损迁移的旧参数不得悄悄改成 1:1。
+    const ratio = !raw || (LEGACY_RATIO_TO_ASPECT[raw] || raw) === (LEGACY_RATIO_TO_ASPECT[choice] || choice) ? choice : raw;
+    const size = apiImageSize(ratio, resolution, node.customRatio, node.customSize);
+    const aspectRatio = resolution === 'custom' ? '' : ratio === 'custom' ? node.customRatio
+        : ratio === 'source' ? '原图比例' : LEGACY_RATIO_TO_ASPECT[ratio] || ratio;
+    return {ratio, resolution, size, aspectRatio};
+}
 /** 跟随原图：用板上已经解码的那张（含缩略图）的宽高比，不再先下整张原图。 */
 function displayedImageDimensions(url){
     const want = String(url || '').split('?')[0];
@@ -3347,26 +3363,37 @@ function displayedImageDimensions(url){
     return null;
 }
 async function generatorSizeForRun(gen, refs){
-    if((gen.ratio || 'square') === 'source'){
+    let {ratio, resolution, size} = generatorImageSpec(gen);
+    let customRatio = gen.customRatio || '';
+    if(ratio === 'source'){
         const ref = refs?.[0];
         if(ref?.url){
             let dims = displayedImageDimensions(ref.url);
             if(!dims){
                 try { dims = await getImageDimensions(canvasThumbUrl(ref.url)); }
-                catch(_){ /* 缩略图还没有就退回方图 */ }
+                catch(_){ /* 未能读取时仅接受已有的明确比例 */ }
             }
             if(dims?.width && dims?.height){
                 const parts = ratioPartsFromDimensions(dims.width, dims.height);
-                gen.customRatioWidth = String(parts.width);
-                gen.customRatioHeight = String(parts.height);
-                gen.customRatio = `${parts.width}:${parts.height}`;
+                customRatio = `${parts.width}:${parts.height}`;
+                size = apiImageSize(ratio, resolution, customRatio, gen.customSize);
             }
         }
     }
-    const ratio = (gen.ratio === 'source' && !gen.customRatio)
-        ? 'square'
-        : (gen.ratio ?? 'square');
-    return apiImageSize(ratio, gen.resolution || '1k', gen.customRatio || '', gen.customSize || '');
+    // NB3 自动比例、8K 和 Seedream 1.5K 由模型自行定尺寸，不能伪造 1024x1024。
+    const modelSized = (isNanoBanana3Model(gen.model) && (ratio === 'auto' || resolution === '8k'))
+        || (gen.model === 'seedream-5.5' && resolution === '1.5k');
+    const px = parseSizeValue(size);
+    const aspect = parseRatioValue(LEGACY_RATIO_TO_ASPECT[ratio] || (['source','custom'].includes(ratio) ? customRatio : ratio));
+    // 固定尺寸表和自定义画幅允许向下取整到 16px 的误差。
+    const validSize = Number(px?.width) > 0 && Number(px?.height) > 0;
+    const pixelsOnly = resolution === 'custom' && (!gen.ratio || gen.ratio === 'custom');
+    const agrees = pixelsOnly || (aspect && validSize && Math.abs(px.width - aspect * px.height) <= 16 * Math.max(1, aspect));
+    if(!modelSized && (!validSize || !agrees)){
+        throw new Error('生图画幅与尺寸不一致或无法确定，请重新选择画幅和分辨率后再提交。');
+    }
+    if(resolution === 'custom') customRatio = px.width + ':' + px.height;
+    return {size, canvas_resolution:resolution, canvas_ratio:resolution === 'custom' ? 'custom' : ratio, canvas_custom_ratio:customRatio};
 }
 function normalizeApiNodeLayout(node){
     if(!node || node.type !== 'generator') return;
@@ -22755,15 +22782,14 @@ async function buildBatchPosterImagePayload(node, prompt, posterRef, opts={}){
     const imageModel = opts.modelOverride ? resolveImageModel(opts.modelOverride) : resolveBatchPosterImageModel(node);
     const genStub = {...node, model:imageModel, apiProvider: node.apiProvider || 'comfly'};
     const refs = posterRef ? [posterRef] : [];
-    const ratioMeta = await replicaAgentRatioForRun(genStub, {url: posterRef?.url});
+    if(!genStub.resolution) genStub.resolution = '2k';
+    if(!genStub.ratio) genStub.ratio = 'source';
+    if(!posterRef?.url && genStub.ratio === 'source' && !genStub.customRatio) genStub.ratio = node.selectedAspectRatio || 'wide';
     return {
         prompt,
         provider_id: resolveImageProviderId(genStub.apiProvider),
         model: imageModel,
-        size: await generatorSizeForRun({...genStub, ...ratioMeta}, refs),
-        canvas_resolution: node.resolution || '2k',
-        canvas_ratio: ratioMeta.canvas_ratio || 'wide',
-        canvas_custom_ratio: ratioMeta.canvas_custom_ratio || node.customRatio || '',
+        ...await generatorSizeForRun(genStub, refs),
         reference_images: refs,
     };
 }
@@ -22774,16 +22800,14 @@ async function buildBatchPosterTypographyEditPayload(node, draftUrl, posterRef, 
         {url:draftUrl, name:'draft', kind:'image'},
         {url:posterRef.url, name:posterRef.name || 'poster', kind:'image'},
     ];
-    const ratioMeta = await replicaAgentRatioForRun(genStub, {url:posterRef?.url});
+    if(!genStub.ratio) genStub.ratio = 'source';
+    if(!genStub.resolution) genStub.resolution = '2k';
     const prompt = buildBatchPosterTypographyEditPrompt(titleStyle, titleCopy, basePrompt, opts);
     const payload = {
         prompt,
         provider_id: resolveImageProviderId(genStub.apiProvider),
         model: imageModel,
-        size: await generatorSizeForRun({...genStub, ...ratioMeta}, refs),
-        canvas_resolution: node.resolution || '2k',
-        canvas_ratio: ratioMeta.canvas_ratio || 'wide',
-        canvas_custom_ratio: ratioMeta.canvas_custom_ratio || node.customRatio || '',
+        ...await generatorSizeForRun(genStub, refs),
         reference_images: refs,
     };
     const quality = normalizedImageQuality(genStub.quality);
@@ -39372,18 +39396,13 @@ async function buildGeneratorTaskPayload(source, prompt, refs){
     // 尺寸计算（含跟随原图）只改本次请求副本，未打开控制台也使用相同模型默认值。
     const gen = {...source};
     const caps = generatorModelCaps(gen.model);
-    if(!gen.ratio && gen.resolution !== 'custom') gen.ratio = resolveRatioForCaps('', caps);
-    if(!gen.resolution && caps.showNb3Panel && ['upsample','layer_decompose'].includes(gen.nb3Mode)) gen.resolution = '2k';
     if(!gen.quality && caps.showQuality) gen.quality = caps.defaultQuality;
     const rawPrompt = prompt || 'Edit the reference images.';
     const payload = {
         prompt: rawPrompt,
         provider_id:resolveImageProviderId(gen.apiProvider || 'comfly'),
         model:resolveImageModel(gen.model),
-        size:await generatorSizeForRun(gen, refs),
-        canvas_resolution: gen.resolution || '1k',
-        canvas_ratio: gen.ratio || 'square',
-        canvas_custom_ratio: gen.customRatio || '',
+        ...await generatorSizeForRun(gen, refs),
         reference_images:refs,
         canvas_id: canvas?.id || '',
         node_id: gen?.id || '',
@@ -39401,7 +39420,6 @@ async function buildGeneratorTaskPayload(source, prompt, refs){
                 : 'Seedream 5.5 最多支持 10 张参考图');
         }
         payload.canvas_background = gen.seedreamBackground || 'auto';
-        payload.canvas_resolution = gen.resolution || '1.5k';
     }
     const quality = normalizedImageQuality(gen.quality);
     if(quality) payload.quality = quality;
@@ -39884,10 +39902,7 @@ async function runGeneratorLegacy(genId, opts={}){
             prompt: rawPrompt,
             provider_id:resolveImageProviderId(gen.apiProvider || 'comfly'),
             model:resolveImageModel(gen.model),
-            size:await generatorSizeForRun(gen, refs),
-            canvas_resolution: gen.resolution || '1k',
-            canvas_ratio: gen.ratio || 'square',
-            canvas_custom_ratio: gen.customRatio || '',
+            ...await generatorSizeForRun(gen, refs),
             reference_images:refs
         };
         const quality = normalizedImageQuality(gen.quality);
@@ -40931,14 +40946,16 @@ export function approvalParameterOptions(node){
     } else {
         const models = providerImageModels(resolveImageProviderId(node.apiProvider || ''));
         const caps = generatorModelCaps(node.model);
+        const {ratio, resolution, size} = generatorImageSpec(node, caps);
         add('model','生图模型',node.model,models);
-        if(node.resolution !== 'custom'){
+        if(resolution !== 'custom'){
             const ratios = caps.ratioKeys.filter(v => v !== 'custom' || node.customRatio);
-            add('ratio','画幅',resolveRatioForCaps(node.ratio,caps),ratios, v => v === 'custom' ? node.customRatio : genRatioShortLabel(v));
+            add('ratio','画幅',ratio,ratios, v => v === 'custom' ? node.customRatio : genRatioShortLabel(v));
         }
         const res = caps.showNb3Panel && ['upsample','layer_decompose'].includes(node.nb3Mode)
             ? ['2k','4k','8k'] : caps.resolutionKeys;
-        add('resolution','分辨率',node.resolution || res[0],res.filter(v => v !== 'custom' || node.customSize),
+        const label = size && ratio !== 'source' ? '分辨率 · ' + size.replace('x','×') : '分辨率';
+        add('resolution',label,resolution,res.filter(v => v !== 'custom' || node.customSize),
             v => v === 'custom' ? node.customSize : v.toUpperCase());
     }
     return controls;

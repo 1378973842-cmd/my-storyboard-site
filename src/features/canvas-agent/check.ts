@@ -41,7 +41,7 @@ import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, execut
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
 import { ASK_MODES, displaySteps, resolveTaskTitle, stepPhase, askUploadReferences, type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseAskAnswers, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
-import { actionsReleasedForApproval, approvedSubset, expectedApprovalEdit, matchesApprovalEdit, runScopeDigest, runScopeMatches } from './core/runApproval';
+import { actionsReleasedForApproval, approvedSubset, expectedApprovalEdit, matchesApprovalEdit, restoreRunScope, runScopeDigest, runScopeMatches } from './core/runApproval';
 import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettlement';
 import { turnStatePrefix } from './core/turnState';
 import { checkStoryboardAgainstDraft } from './core/planCheck';
@@ -109,7 +109,7 @@ import {
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
-import { allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, deliveredReferenceIds, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
+import { allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
 import { buildDigest, diffDigest } from './server/proactiveObservation';
 import { buildGroupMembershipIndex, canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
@@ -3223,12 +3223,7 @@ function checkReferenceBatch() {
   assert.match(rules, /主观审美分歧先展示成品图再 ask_user/);
   assert.match(rules, /先问是否重新生成/);
   assert.equal(referenceReviewRules([], []), '');
-  const sent = new Set(deliveredReferenceIds([
-    { type: 'text', text: '未送达：橘猫（id=gen_ref_1）。实际附图顺序以此为准：女孩（id=gen_ref_0）、便利店（id=gen_ref_2）。' },
-    { type: 'image_url' }, { type: 'image_url' },
-  ], ids));
-  assert.deepEqual([...sent], [ids[0], ids[2]]);
-  assert.deepEqual(deliveredReferenceIds([{ type: 'text', text: '实际附图顺序：gen_ref_1 裁剪 [0,0,1,1]。' }, { type: 'image_url' }], ids), []);
+  const sent = new Map([0, 2].map(i => [ids[i], { ...rows[i] }]));
   const runs = [...ids, video.id].map(nodeId => ({ type: 'execute_node_skill' as const, nodeId }));
   const options = { automatic: true, failedWake: false, retryRequested: false, repairId: '' };
   const approve = (repairId = '') => filterReviewedRuns(runs, nodes, rows, { ...options, repairId });
@@ -3236,7 +3231,7 @@ function checkReferenceBatch() {
   assert.throws(() => recordReferenceReview(rows[1], 'ok', sent, refs[1]), /真实像素/);
   assert.equal(referencesReady(rows, nodes), false);
   assert.deepEqual(approve(), [], '待验收的第二名主体阻止视频补卡');
-  sent.add(ids[1]);
+  sent.set(ids[1], { ...rows[1] });
   recordReferenceReview(rows[1], 'rework', sent, refs[1]);
   assert.ok(canRepairReference(rows[1], nodes, []));
   assert.deepEqual(approve(ids[1]), [runs[1]]);
@@ -3253,6 +3248,8 @@ function checkReferenceBatch() {
   assert.equal(rows[1].status, 'pending_ai');
   refs[1] = refreshed;
   nodes[1] = refreshed;
+  assert.throws(() => recordReferenceReview(rows[1], 'ok', sent, refreshed), /已变化/, '同一 URL 重跑也需要新版本回执');
+  sent.set(ids[1], { ...rows[1] });
   recordReferenceReview(rows[1], 'ok', sent, refreshed);
   assert.deepEqual(approve(), [runs[3]]);
   const changed = referenceReviews([{ ...refreshed, ratio: '3:4' }], ids, rows, new Set(), new Set());
@@ -3265,7 +3262,7 @@ checkReferenceBatch();
 function checkVideoWaves() {
   const anchor = { id: 'ref', type: 'generator', url: '/uploads/ref.png', runStatus: 'done' };
   const reviews = referenceReviews([anchor], ['ref'], [], new Set(), new Set());
-  recordReferenceReview(reviews[0], 'ok', new Set(['ref']), anchor);
+  recordReferenceReview(reviews[0], 'ok', new Map([['ref', reviews[0]]]), anchor);
   const shots = ['a', 'b', 'c'].map(id => ({ id, type: 'video', prompt: '{{ref}}' }));
   const nodes = [anchor, ...shots];
   const runs = shots.map(n => ({ type: 'execute_node_skill' as const, nodeId: n.id }));
@@ -4589,7 +4586,7 @@ async function checkTurnStreaming() {
     { loader: 'ts' }).code;
   const run = new Function('createStreamTextFilter', 'reasoningTokenCount', `
     const modelArg='fake', requestModel=modelArg, turnMessages=[{}], budget={phase:'execute'}, res={locals:{}};
-    const signal={}, ask=false, turnTools=[], stage='', onUsage=null, preflight={visionMs:0}, execution={};
+    const signal={}, ask=false, turnTools=[], stage='', onUsage=null, preflight={visionMs:0,confirmedReferences:()=>[]}, execution={};
     const latency={timings:{routePrepMs:null,firstVisibleDeltaMs:null,firstAskMs:null}}, routeStartedAt=-7;
     let visionStartMs=0;
     const initial=null, supplement=null, contextUsageReporter=null, reasoningEffort='low';
@@ -4742,7 +4739,7 @@ function checkApprovalComposer() {
     assert.equal(answered.showComposer, true);
   }
   assert.match(approvalPanelSource, /canvas-agent-run-approval[\s\S]*aria-expanded=\{!approvalCollapsed\}[\s\S]*submitAsk\(approvalId, answer, selectedIds\)[\s\S]*<div className="canvas-agent-composer" hidden=\{!showComposer\} inert=\{!showComposer\}/);
-  assert.match(approvalPanelSource, /if \(!pendingRun\) void ackAgentJob\(previousJob, 'finish'/);
+  assert.match(approvalPanelSource, /if \(!pendingRun\) void readAgentJob\(previousJob\)/);
   assert.match(approvalPanelSource, /<fieldset disabled=\{approvalBusy\} inert=\{approvalCollapsed\}>/);
   const header = approvalPanelSource.split('canvas-agent-ask-dock canvas-agent-run-approval"')[1].split('<fieldset')[0];
   assert.match(header, /<div className="canvas-agent-ask-dock-head">\s*<span>运行审批待确认[^<]+<\/span>\s*<button[^>]*aria-expanded=\{!approvalCollapsed\}\s+onClick=/);
@@ -5211,6 +5208,38 @@ assert.equal(shouldAutoExpireRunApproval(approvalNodes, ['gen-pending'], 'discar
 assert.match(approvalPanelSource, /latestActiveConversationError\(data\.messages\)/);
 assert.match(approvalPanelSource, /shouldAutoExpireRunApproval/);
 assert.match(approvalPanelSource, /expireRunApproval/);
+
+// 取实际渲染分支，验证草稿、附件和空输入三种流式状态都能直接停下。
+async function checkStreamingComposerActions() {
+  const source = engineSlice(approvalPanelSource, 'const hasDraftToQueue =', 'const isRightDockedPanel =');
+  const buttons = engineSlice(approvalPanelSource.replace(/\r\n/g,'\n'), '{streaming && (\n                    <button type="button" className="canvas-agent-send is-streaming"', '</div>');
+  const render = new Function('React','input','attachments','streaming',esbuildTransformSync(`
+    const stopStreaming = () => {}, enqueueComposerMessage = () => {}, sendMessage = () => {}, playbookId = '', ArrowUp = () => null;
+    ${source}
+    return <div>${buttons}</div>;
+  `, {loader:'tsx'}).code);
+  for (const [input, attachments] of [['', []], ['未发草稿', []], ['', [{}]]] as const) {
+    const html = renderToStaticMarkup(render({createElement}, input, attachments, true));
+    assert.equal((html.match(/aria-label="停止生成"/g) || []).length, 1);
+    assert.equal(html.includes('加入待发送队列'), Boolean(input || attachments.length));
+  }
+  assert.doesNotMatch(engineSlice(approvalPanelSource, 'const stopStreaming =', 'const enqueueComposerMessage ='),
+    /setInput\(|setAttachments\(|replaceComposerText\(/);
+  assert.doesNotMatch(approvalPanelSource, /\[\?\] /);
+  const previous = engineSlice(approvalPanelSource, 'const previousJob = jobIdRef.current;', 'setActiveJob(null);');
+  const replay = new Function('readAgentJob', 'ackAgentJob', `
+    const jobIdRef={current:'previous'}, proposalsRef={current:[]}, conversationIdRef={current:'chat'}, continueJobId='';
+    ${esbuildTransformSync(previous,{loader:'ts'}).code}
+  `);
+  for (const status of ['done','completed','cancelled','failed','superseded','waiting_approval']) {
+    let calls = 0;
+    replay(async () => ({status,conversation_id:'chat'}), () => { calls++; });
+    await Promise.resolve();
+    assert.equal(calls, Number(status === 'waiting_approval'));
+  }
+  console.log('[U7.4.2] stop with draft/attachment, queue, approval labels and terminal Job suppression: ok');
+}
+await checkStreamingComposerActions();
 
 // 主页 → Agent 一次性交接：不能误消费其它画布，也不能重复消费。
 assert.equal(AGENT_MODEL_STORAGE_KEY, 'canvas-agent:agent-model');
@@ -6981,6 +7010,14 @@ async function checkApprovalPreviewsAndBatch() {
       return approvalReferenceData;
     `)(buildVideoReferenceIndex, bindLegacyVideoPrompt, videoPromptParts),
     approvalParameterOptions: () => [],
+    generatorImageSpec: new Function(`
+      const resolveImageModel = String;
+      ${engineSlice(engineSource, 'const SIZE_MAP =', 'const CUSTOM_IMAGE_MODELS_KEY')}
+      ${engineSlice(engineSource, 'function parseRatioValue(', 'function parseSizePair(')}
+      ${engineSlice(engineSource, 'const GENERATOR_ALL_RATIO_KEYS', 'function generatorNanoBananaProModel(')}
+      ${engineSlice(engineSource, 'function resolveRatioForCaps(', 'function displayedImageDimensions(')}
+      return generatorImageSpec;
+    `)(),
     getCanvasAgentSnapshot: () => {
       reads++;
       return structuredClone({ ...snapshot, nodes, connections: [], selectedNodeIds: [] });
@@ -7044,7 +7081,8 @@ async function checkApprovalPreviewsAndBatch() {
   for (const patch of [{ aspectRatio: '9:16' }, { resolution: '720p' }, { generateAudio: true }]) {
     assert.notEqual(runScopeDigest([{ ...video, ...patch }], [video.id]), digest);
   }
-  const ref = { id: 'ref_a', type: 'generator', title: '小狐狸', prompt: '角色图', history: [{ url: '/fox.png' }] };
+  const ref = { id: 'ref_a', type: 'generator', title: '小狐狸', prompt: '角色图', history: [{ url: '/fox.png' }],
+    model: 'gpt-image-2', ratio: '16:9', resolution: '1K', size: '1024x1024' };
   const previews = mod.exports.approvalNodePreviews(['vid_a', 'ref_a'], [video, ref],
     [{ id: 'link', from: ref.id, to: video.id }]);
   const html = renderToStaticMarkup(createElement(AskCardView, {
@@ -7052,6 +7090,8 @@ async function checkApprovalPreviewsAndBatch() {
   }));
   assert.match(html, /查看提示词.*双击定位到「小狐狸」.*图片 1.*走向.*引用已失效.*HappyWan Standard.*16:9.*1080p.*智能时长.*声音关/);
   assert.match(html, /canvas-agent-ref-thumb.*fox.png.*canvas-agent-ref-pill/);
+  assert.match(html, /1K · 1280×720/);
+  assert.doesNotMatch(html, /1024x1024/);
   assert.doesNotMatch(html, /vid_a|ref_a|missing|\{\{/);
   assert.equal(previews.get('ref_a')?.generateAudio, undefined);
   assert.equal(previews.get('ref_a')?.editablePrompt, true);
@@ -7246,7 +7286,8 @@ function checkApprovalSubset() {
   const image = { id: 'g', type: 'generator', prompt: '原文' };
   const bridge = compileClamp('videoIssue', 'nodes', 'buildVideoReferenceIndex', 'videoPromptParts', `
     ${clampHelpers}
-    ${engineSlice(engineSource, 'const LEGACY_RATIO_TO_ASPECT', 'const RES_LONG_SIDE')}
+    ${engineSlice(engineSource, 'const SIZE_MAP =', 'const CUSTOM_IMAGE_MODELS_KEY')}
+    ${engineSlice(engineSource, 'function parseRatioValue(', 'function parseSizePair(')}
     ${engineSlice(engineSource, 'const GENERATOR_ALL_RATIO_KEYS', 'function generatorNanoBananaProModel(')}
     ${engineSlice(engineSource, 'function resolveRatioForCaps(', 'function displayedImageDimensions(')}
     ${engineSlice(engineSource, 'const mediaPromptSources =', 'function isGenConsoleNode(')}
@@ -9351,6 +9392,45 @@ async function checkVisionPreflight(root: string) {
   assert.equal(batchImages([normal, await crop(0.1), await crop(0.2), high]).length, 3);
   const make = (workingLimit = 200000, maxBytes = 10_000_000) =>
     new TurnPreflight(root, () => ({ ...profile, hardLimit: 200000, workingLimit, maxBytes }));
+  // U7.4.2：并发出图时第二张晚于轮首回填，不能再用轮首 pendingIds 或可见标签过滤其送达凭据。
+  {
+    const ids = ['gen_01', 'gen_02'];
+    const nodes = ids.map((id, i) => ({ id, type: 'generator', url: i ? '/uploads/canvas/second.png' : url,
+      lastCompletedTaskId: 'task-' + id, runStatus: 'done' }));
+    await sharp({ create: { width: 100, height: 90, channels: 3, background: '#166741' } })
+      .png().toFile(path.join(dir, 'second.png'));
+    const opening = [nodes[0], { ...nodes[1], url: '', runStatus: 'running', lastCompletedTaskId: '' }];
+    const rows = referenceReviews(opening, ids, [], new Set(), new Set());
+    assert.deepEqual(rows.map(row => row.status), ['pending_ai', 'waiting']);
+    const read = traceInspection(root, nodes);
+    const images = (await Promise.all(ids.map(nodeId => read('view_image', { nodeIds: [nodeId] }))))
+      .flatMap(outcome => outcome.images!);
+    const plan = make();
+    const msg = { role: 'user', content: '补充图片' };
+    const result = { choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [{ id: 'confirm' }] } }] };
+    const messages = [msg, { role: 'user', content: '上下文预算提醒' }];
+    plan.attach(msg, msg.content, images.map(image => ({ ...image, label: '同名、标题（id=无关）' })));
+    assert.deepEqual(plan.confirmedReferences(result), []);
+    await plan.prepare(model, messages, 4096, () => ({ messages }));
+    assert.deepEqual(plan.confirmedReferences({ choices: [{ finish_reason: 'length', message: { content: '半截' } }] }), []);
+    const sent = new Map(plan.confirmedReferences(result).map(ref => [ref.id, ref]));
+    assert.deepEqual([...sent.keys()], ids);
+    plan.recordInput(6000);
+    assert.deepEqual(plan.confirmedReferences(result), []);
+    for (const i of [0, 1]) recordReferenceReview(rows[i], 'rework', sent, nodes[i]);
+    assert.deepEqual(rows.map(row => row.status), ['rework', 'rework']);
+    assert.throws(() => recordReferenceReview(rows[1], 'ok', sent, { ...nodes[1], ratio: '9:16' }), /已变化/);
+    assert.throws(() => recordReferenceReview(rows[1], 'ok', sent, { ...nodes[1], lastCompletedTaskId: 'new' }), /已变化/);
+    // 补图已返回 URL，但出站丢图、预算降级、局部裁剪、仅伪造顺序文字都不能授权。
+    const partial = (await read('view_image', { nodeId: ids[1], crop: [0, 0, 0.5, 0.5] })).images!;
+    for (const mode of ['crop', 'wire', 'budget', 'initial']) {
+      const probe = make(200000, mode === 'budget' ? 500 : 10_000_000);
+      probe.attach(msg, '实际附图顺序：gen_02。', mode === 'crop' ? partial : images, mode !== 'initial');
+      await probe.prepare(model, [msg], 4096, () => ({ messages: [msg] }), body => mode === 'wire' ? { messages: [] } : body);
+      assert.deepEqual(probe.confirmedReferences(result).map(ref => ref.id), mode === 'initial' ? ids : []);
+    }
+    console.log('[U7.4.2] 并行 view_image、延迟回填逐图验收、版本失效与降级/裁剪门禁通过');
+  }
   const sizes = (messages: Record<string, unknown>[]) => Promise.all(messages.flatMap(m =>
     Array.isArray(m.content) ? m.content.filter(part => part.type === 'image_url').map(async part => {
       const bytes = Buffer.from(part.image_url.url.split(',')[1], 'base64');
@@ -9918,6 +9998,37 @@ for (const count of [2, 3, 4]) {
 }
 console.log('[U1.4] 批量创建 2–4 张混合画幅、换行留空及下游视频避让通过');
 
+// 返工只引用原生成图，不依赖 replacesNodeId，也不能移动或标废锁定的原图。
+{
+  const original = { id: 'old', type: 'generator', x: 1122, y: 1735, ratio: '16:9', locked: true, url: '/old.png' };
+  const x = original.x + 882 + 120;
+  const create = async (occupied: boolean) => {
+    const nodes: CanvasNodeSnapshot[] = [{ ...original }];
+    if (occupied) nodes.push({ id: 'busy', type: 'prompt', x, y: original.y });
+    const ctx = {
+      ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+      turnIdMap: {}, liveCreatedNodeIds: [], resolveCleanNodePosition: resolveLanePosition,
+      readCanvasDoc: () => ({ nodes, connections: [] }),
+      patchCanvas(ops: CanvasPatchOp[]) {
+        for (const op of ops) {
+          if (op.op === 'upsert_node') nodes.push(op.node as CanvasNodeSnapshot);
+          else assert.equal(op.op, 'add_edges');
+        }
+        return { updated_at: 1, nodes, connections: [] };
+      },
+    } as unknown as Parameters<typeof executeLiveTool>[1];
+    await executeLiveTool({ id: 'revision', function: { name: 'create_canvas_nodes', arguments: JSON.stringify({
+      nodes: [{ nodeType: 'generator', initialParams: { ratio: '16:9', prompt: '将 {{old}} 纸鹤改白' } }],
+    }) } }, ctx);
+    assert.deepEqual(nodes[0], original);
+    return nodes.find(n => n.type === 'generator' && n.id !== original.id)!;
+  };
+  const next = await create(false);
+  assert.deepEqual([next.x, next.y], [x, original.y]);
+  const fallback = await create(true);
+  assert.ok(Number(fallback.x) + estimateNodeSize(fallback).w < original.x);
+}
+
 async function checkTextNodeTruth() {
   const nodes: CanvasNodeSnapshot[] = [
     { id: 'prompt_1', type: 'prompt', text: '新稿\n雨后书店', prompt: '旧稿火车站', html: '<b>旧稿</b>' },
@@ -10065,7 +10176,7 @@ async function checkBatchOneGuards() {
   const checks = referenceReviews(nodes, [source.id], [], new Set(), new Set());
   assert.equal(autoAnchorReviews({ character_anchor: 'three-view:' + source.id, character_reviewed: 'ok' },
     false, checks).character_reviewed, 'pending_ai', '不能继承旧槽位结论');
-  recordReferenceReview(checks[0], 'rework', new Set([source.id]), source);
+  recordReferenceReview(checks[0], 'rework', new Map([[source.id, checks[0]]]), source);
   assert.ok(canRepairReference(checks[0], nodes, []));
   const beforeRepair = writes.length;
   await run('update_node_config', { updates: [{ nodeId: source.id, patch: { prompt: '空手', reason: '误持独立道具，移除雨伞' } }] });
@@ -11996,6 +12107,104 @@ try {
     }
     await checkTurnSettlement();
 
+    async function checkApprovalReopen() {
+      const userId = 'user-guard-1';
+      const canvasId = createCanvas({ title: '三镜审批切板' }, {userId}).id;
+      const conversationId = createCanvasAgentConversation(guardDb, userId, canvasId).id;
+      const ids = ['v01','v02','v03'];
+      const nodes = [{id:'ref', type:'image', url:'/uploads/ref.png'}, ...ids.map(id => ({
+        id, type:'video', model:'seedance-2.0', prompt:'{{ref}} ' + id, count:1, duration:6, ratio:'16:9',
+      }))];
+      const connections = ids.map(to => ({id:'e'+to, from:'ref', to}));
+      saveCanvas(canvasId, {nodes, connections}, {userId});
+      const issue = (id: string) => {
+        const jobId = createAgentJob(guardDb, { userId, canvasId, conversationId, request:{} }).id;
+        transitionAgentJob(guardDb, userId, jobId, 'start');
+        const turnId = startAgentTurn(guardDb, {userId,canvasId,conversationId,jobId,model:'fake'});
+        const proposal = { id, jobId, status:'pending', actions:ids.map(nodeId => ({type:'execute_node_skill',nodeId})) };
+        const messageId = appendCanvasAgentMessage(guardDb,userId,conversationId,'assistant','待确认',{
+          proposal, asks:[approveRunCard(ids)], askBinding:{jobId,turnId},
+        });
+        transitionAgentJob(guardDb,userId,jobId,'ask',{result:{asks:1,proposalId:id}});
+        finishAgentTurn(guardDb,turnId,{status:'ok'});
+        return { jobId, proposal, messageId };
+      };
+      const load = async () => {
+        const response = await fetch(baseUrl+'/api/canvas-agent/conversations/'+conversationId+'/messages');
+        assert.equal(response.status,200);
+        return await response.json() as {verifiedApproval?:{messageId:string;baseline:string}};
+      };
+      const history = async () => (await load()).verifiedApproval;
+      // 执行面板恢复分支，回写走隔离库真实 PATCH。不给测试装配任何收费 runner。
+      const restoreUi = new Function('data','live','restoreRunScope','shouldAutoExpireRunApproval','diskProposalOutcome',
+        'parseAskAnswers','parseAskAnswer','persistProposalOutcome','readAgentJob','ackAgentJob','id',
+        esbuildTransformSync(`
+          const historySeqRef={}, lastIdMapRef={current:{}}, runScopeRef={current:new Map()}, liveNodes=live.nodes;
+          const epoch=1, loadStream=1, sessionEpochRef={current:1}, activeStreamIdRef={current:1};
+          const setActiveJob=()=>{}, setError=message=>{throw new Error(message)};
+          ${engineSlice(approvalPanelSource, 'function approvalTargetIds(', 'function runBatchSignature(')}
+          ${engineSlice(approvalPanelSource, 'const restoredAnswers:', 'askHistoryRef.current = restoredHistory;')}
+          return {verifiedProposalId, restoredAnswers, scopes:[...runScopeRef.current.values()]};
+        `,{loader:'ts'}).code);
+      const first = issue('restore-three');
+      const verified = await history();
+      assert.equal(verified?.messageId,first.messageId);
+      const live = {nodes:nodes.map(n=>({...n,x:900,agentSources:n.id==='ref'?[]:[{id:'ref',type:'image',label:'参考图',refs:['/uploads/ref.png']}]})),connections};
+      const reopen = async () => {
+        const writes: Promise<void>[] = [];
+        const patch = (id:string, outcome:unknown) => {
+          const request = fetch(baseUrl+'/api/canvas-agent/proposals/'+id,{
+            method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(outcome),
+          }).then(r=>assert.equal(r.status,200));
+          writes.push(request);
+          return request;
+        };
+        const ui = restoreUi(await load(),live,restoreRunScope,shouldAutoExpireRunApproval,diskProposalOutcome,
+          parseAskAnswers,parseAskAnswer,patch,async (id:string)=>getAgentJob(guardDb,userId,id),
+          (id:string,event:'finish',args:{result:Record<string,unknown>})=>transitionAgentJob(guardDb,userId,id,event,args),conversationId);
+        await Promise.all(writes);
+        return ui;
+      };
+      const restored = await reopen();
+      assert.equal(restored.verifiedProposalId,first.proposal.id);
+      assert.deepEqual(restored.restoredAnswers,{});
+      assert.deepEqual(approvedSubset(restored.scopes[0],live,ids,[ids[1]]),[ids[1]]);
+      assert.equal(getAgentJob(guardDb,userId,first.jobId)?.status,'waiting_approval');
+      const scope = restoreRunScope(live,ids,verified?.baseline);
+      assert.ok(scope);
+      assert.equal(proposalOnReopen(first.proposal,!!scope).status,'pending');
+      assert.deepEqual(approvedSubset(scope,live,ids,ids),ids);
+      assert.equal(restoreRunScope(live,ids,undefined),undefined);
+      assert.equal(restoreRunScope({...live,connections:connections.slice(1)},ids,verified?.baseline),undefined);
+      const dock = {...live,nodes:live.nodes.map(n=>n.id==='v02'?{
+        ...n,inputs:['ref'],aspectRatio:'16:9',realPersonMode:true,generateAudio:true,
+      }:n)};
+      assert.ok(restoreRunScope(dock,ids,verified?.baseline));
+      for (const patch of [{duration:7},{count:2},{locked:true},{prompt:'新稿'},{realPersonMode:false},{seed:2}]) {
+        const edited = {...live,nodes:live.nodes.map(n=>n.id==='v02'?{...n,...patch}:n)};
+        assert.equal(restoreRunScope(edited,ids,verified?.baseline),undefined);
+        assert.deepEqual(approvedSubset(scope,edited,ids,ids),[]);
+      }
+      saveCanvas(canvasId,{nodes:nodes.map(n=>n.id==='ref'?{...n,url:'/uploads/new.png'}:n),connections},{userId});
+      assert.equal(await history(),undefined);
+      assert.match(JSON.stringify((await reopen()).restoredAnswers),/已过期/);
+      const settled = getAgentJob(guardDb,userId,first.jobId)!;
+      assert.equal(settled.status,'done');
+      assert.equal(settled.result.proposalStatus,'expired');
+      const second = issue('restore-terminal');
+      transitionAgentJob(guardDb,userId,second.jobId,'finish');
+      assert.equal(await history(),undefined);
+      assert.equal((await reopen()).scopes.length,0);
+      const third = issue('restore-in-flight');
+      await fetch(baseUrl+'/api/canvas-agent/proposals/'+third.proposal.id,{
+        method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({status:'applying'}),
+      });
+      assert.equal((await reopen()).scopes.length,0);
+      assert.equal(getAgentJob(guardDb,userId,third.jobId)?.status,'done');
+      console.log('[U7.4.2] persisted approval, live drift, reference replacement, expiry and terminal Job: ok');
+    }
+    await checkApprovalReopen();
+
     async function checkProgressHistory() {
       const owner = 'user-guard-1';
       const thread = createCanvasAgentConversation(guardDb, owner, board.id, '计划进度');
@@ -12439,6 +12648,30 @@ try {
       console.log('[U7.2a] 纯出图 scene × 1 + prop × 2：图片标题、双图版本回执、SSE/历史一致及换版失效通过');
     }
     await checkImageOnlyDelivery();
+    {
+      const userId = 'user-guard-1';
+      const canvas = createCanvas({ title: '旧账本目标投影' }, { userId });
+      saveCanvas(canvas.id, { nodes: [{ id: 'ref', type: 'generator' }, { id: 'shot', type: 'video' },
+        { id: 'other', type: 'video', model: 'ffmpeg' }], connections: [] }, { userId });
+      for (const [goal, id, label] of [
+        ['本次只交付两张剧情静帧，不做视频和音频', 'ref', '图片交付'],
+        ['邮差机器人', 'ref', '图片交付'],
+        ['只交付分镜编排与待审节点，三镜审批卡即停止', 'shot', '提交审批'],
+        ['三段视频节点，审批卡弹出后立即停止，不生成视频', 'shot', '提交审批'],
+        ['先做定妆图，再制作短片并合成交付成片', 'ref', '成片交付'],
+      ]) {
+        const thread = createCanvasAgentConversation(guardDb, userId, canvas.id, goal);
+        const ledger = ensureTask(thread.id, { goal, canvasId: canvas.id });
+        appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', { createdMediaIds: [id] });
+        const progress = (await mediaFixture(canvas, thread).history())!;
+        assert.equal(progress.taskId, ledger.id);
+        assert.equal(progress.steps.at(-1)?.label, label);
+        if (label !== '成片交付') assert.doesNotMatch(JSON.stringify(progress.steps), /分镜视频|合成|成片/);
+        assert.ok(progress.steps.every(s => !s.done));
+        assert.equal(ledger.todos.length, 7);
+      }
+      console.log('[U7.4.2] 旧账本仅按本任务目标投影静帧、待审编排及成片，保留七步完成门禁');
+    }
     async function checkSingleMediaProgress(type: 'video' | 'generator') {
       const userId = 'user-guard-1';
       const canvas = createCanvas({ title: '单件制作' }, { userId });
@@ -14624,6 +14857,18 @@ async function checkWorkspaceProjections() {
     },
   } as unknown as Parameters<typeof executeLiveTool>[1];
 
+  // 同一参考图下面连续投影两份文档，按浏览器实际展示高度保留间距。
+  nodes.push({ id: 'ref', type: 'image', x: 96, y: 105, w: 320, h: 218, url: '/ref.png' });
+  const layoutCtx = { ...ctx, resolveCleanNodePosition: resolveLanePosition };
+  projectWorkspaceBody(layoutCtx, 'draft', '剧本', 1);
+  projectWorkspaceBody(layoutCtx, 'storyboard', '分镜', 1);
+  assert.deepEqual(estimateNodeSize(nodes[1]), { w: 496, h: 620 });
+  assert.ok(Number(nodes[1].y) >= 105 + 496 + 80);
+  assert.ok(Number(nodes[2].y) >= Number(nodes[1].y) + 620 + 80);
+  assert.deepEqual(estimateNodeSize({ type: 'prompt', _userSized: true, w: 700, h: 880 }), { w: 700, h: 880 });
+  nodes.length = 0;
+  console.log('[U7.4.2] 参考图与连续文档按实际高度避让，单张返工优先右侧且保留旧图');
+
   // 纯内存检查同一画布键的稳定性、富文本失效和锁保护。
   const first = projectWorkspaceBody(ctx, 'draft', '初稿', 1);
   assert.equal(first.projectedNodeId, nodes[0].id);
@@ -16015,7 +16260,7 @@ async function runBatchM55Regression(): Promise<void> {
       executed.push(call.function.name);
       if (call.function.name === 'confirm_character_anchor') {
         const index = ids.indexOf(JSON.parse(call.function.arguments).nodeId);
-        recordReferenceReview(rows[index], 'ok', new Set(ids), refs[index]);
+        recordReferenceReview(rows[index], 'ok', new Map([[ids[index], rows[index]]]), refs[index]);
       }
       return { content: '{"ok":true}' };
     },

@@ -209,7 +209,7 @@ function canvasResolutionToImageSize(res?: string): "1K" | "2K" | "4K" {
 function canvasRatioToAspectRatio(payload: CanvasOnlineImagePayload): string {
   const key = String(payload.canvas_ratio || "square").trim();
   if (/^\d+:\d+$/.test(key)) return key;
-  if (key === "custom" && payload.canvas_custom_ratio) {
+  if ((key === "custom" || key === "source") && payload.canvas_custom_ratio) {
     const raw = String(payload.canvas_custom_ratio).trim();
     if (raw.includes(":")) return raw;
     const m = raw.match(/^(\d+)\s*x\s*(\d+)$/i);
@@ -256,19 +256,32 @@ function aspectRatioFromWxH(size: unknown): string | null {
   if (!m) return null;
   const w = Number(m[1]);
   const h = Number(m[2]);
-  if (w <= 0 || h <= 0) return null;
+  if (!Number.isSafeInteger(w) || !Number.isSafeInteger(h) || w <= 0 || h <= 0) return null;
   const g = gcdInt(w, h);
   return `${Math.round(w / g)}:${Math.round(h / g)}`;
 }
 
-/** gpt-image-2：优先用画布已算好的 WxH 推导比例，避免 resolution 档位覆盖 aspectRatio */
+/** G2 的预设画幅与 WxH 必须映射到同一上游枚举。自定义像素和旧版仅传尺寸的请求仍以 WxH 为准。 */
 function gpt2AspectRatioFromPayload(payload: CanvasOnlineImagePayload): string {
   const fromWxH = aspectRatioFromWxH(payload.size);
-  if (fromWxH) return nearestG2AspectRatio(fromWxH);
-  return nearestG2AspectRatio(canvasRatioToAspectRatio(payload));
+  const declared = String(payload.canvas_ratio || "").trim();
+  const flexible = ["source", "custom", "auto"].includes(declared);
+  const custom = flexible && aspectRatioFromWxH(String(payload.canvas_custom_ratio || "").replace(":", "x"));
+  const preset = flexible ? (custom && nearestG2AspectRatio(custom)) : CANVAS_RATIO_TO_ASPECT[declared] || declared;
+  const inferred = fromWxH && nearestG2AspectRatio(fromWxH);
+  if ((flexible && !inferred && !preset)
+    || (String(payload.canvas_resolution || "").trim().toLowerCase() === "custom" && !inferred)
+    || (preset && (!(RUNNINGHUB_G2_RATIOS as readonly string[]).includes(preset) || (inferred && inferred !== preset)))) {
+    throw Object.assign(new Error("生图画幅与提交尺寸不一致或画幅不受支持，请重新核对后提交。"), { status: 400 });
+  }
+  return inferred || preset || nearestG2AspectRatio(canvasRatioToAspectRatio(payload));
 }
 
 function gpt2ImageSizeFromPayload(payload: CanvasOnlineImagePayload): string {
+  // 预设档位由审批选定，不能按长边把 2880×2880 的 4K 方图误判为 2K。
+  if (/^[124]k$/i.test(String(payload.canvas_resolution || "").trim())) {
+    return canvasResolutionToImageSize(payload.canvas_resolution);
+  }
   const explicit = String(payload.size || "").trim();
   if (/^\d+\s*x\s*\d+$/i.test(explicit)) return explicit;
   return canvasResolutionToImageSize(payload.canvas_resolution);
@@ -948,7 +961,11 @@ export function registerCanvasSiteImageRoutes(app: Express, deps: CanvasImageBri
     const userId = req.authUser?.id || "";
     try {
       const { task: record, replay } = reserveCanvasSubmission(deps.db, userId, "canvas-image", payload,
-        `canvas_img_${uuidv4().replace(/-/g, "")}`, owner => mediaBudget.check(owner));
+        `canvas_img_${uuidv4().replace(/-/g, "")}`, owner => {
+          // 只校验新发单，不妨碍旧槽位按原请求对账。
+          if (isGptImage2(payload.model) || isGptImage25Model(payload.model)) gpt2AspectRatioFromPayload(payload);
+          mediaBudget.check(owner);
+        });
       const active = tasks.get(record.id);
       if (replay || active) return res.json({ task_id: record.id, status: active?.status ?? record.status });
       const task: CanvasImageTask = {

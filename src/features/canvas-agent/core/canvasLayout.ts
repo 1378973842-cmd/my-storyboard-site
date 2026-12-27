@@ -14,6 +14,12 @@ const legacyRatios: Record<string, string> = {
 
 export function estimateNodeSize(node: LayoutNode): { w: number; h: number } {
   const type = autoNodeType(node);
+  if (type === 'prompt') {
+    // 与 syncTextNodeFrame 一致，未手动缩放的正文节点固定按 4:5 展示。
+    if (!node._userSized) return { w: 496, h: 620 };
+    const w = Math.max(96, Math.round(Number(node.w) || 496));
+    return { w, h: Number(node.h) > 0 ? Math.round(Number(node.h)) : w };
+  }
   const params = node.initialParams as LayoutNode | undefined;
   const imageRatio = node.ratio || params?.ratio;
   const videoRatio = node.aspectRatio || params?.aspectRatio;
@@ -22,13 +28,15 @@ export function estimateNodeSize(node: LayoutNode): { w: number; h: number } {
     // 自动图台的 w=260 是数据层基宽。与 genStageTileAspectCss / canvasFitByMinEdge 同步。
     const w = Number(node.w), h = Number(node.h);
     const sized = Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0;
-    if (sized && (node._userSized || type !== 'video')) return { w, h: Math.max(96, h) };
+    // 未手动缩放的参考图加载后按短边重算，落库的小占位框不能作为最终高度。
+    const autoImage = type === 'image' && node.url && !node._userSized;
+    if (sized && !autoImage && (node._userSized || type !== 'video')) return { w, h: Math.max(96, h) };
     if (type === 'image' && !ratio && !node.url) return { w: w > 0 ? w : 260, h: 260 };
     if (ratio === 'custom' || ratio === 'source') ratio = String(node.customRatio || params?.customRatio || '');
     if (Object.hasOwn(legacyRatios, ratio)) ratio = legacyRatios[ratio];
     const pair = ratio.match(/^(\d+)\s*[:/]\s*(\d+)$/);
     const natural = node._stageAspect as LayoutNode | undefined;
-    const fallback = type === 'video' ? 16 / 9 : type === 'generator' ? 2 / 3 : 1;
+    const fallback = type === 'video' ? 16 / 9 : type === 'generator' ? 2 / 3 : sized ? w / h : 1;
     const aspect = Number(natural?.nw) / Number(natural?.nh) || (pair ? Number(pair[1]) / Number(pair[2]) : fallback);
     const ar = Number.isFinite(aspect) && aspect > 0 ? aspect : fallback;
     const edge = type === 'image' && Number(node._fitMinEdge) > 0 ? Math.max(48, Number(node._fitMinEdge)) : 496;
@@ -183,6 +191,21 @@ export function positionCreatedNodes(
     const to = String(edge.to || edge.targetNodeId);
     if (!parents.has(to)) parents.set(to, []);
     parents.get(to)!.push(String(edge.from || edge.sourceNodeId));
+  }
+  // 单图返工沿用唯一参考时无需标废原图。右侧被占用则继续按原泳道避让。
+  if (created.length === 1 && created[0].type === 'generator') {
+    const node = created[0];
+    const refs = parents.get(String(node.id));
+    const sourceId = String(node.replacesNodeId || '').split(':').pop() || (refs?.length === 1 ? refs[0] : '');
+    const source = sourceId && existing.find(n => n.id === sourceId);
+    if (source && ['generator', 'image', 'imageRepairAgent'].includes(autoNodeType(source))) {
+      const x = Number(source.x) + autoNodeSize(source).w + LAYOUT_GAP_X;
+      const y = Number(source.y);
+      if (Number.isFinite(x) && Number.isFinite(y) && !overlaps(x, y, autoNodeSize(node), existing)) {
+        Object.assign(node, { x, y });
+        return;
+      }
+    }
   }
   for (const type of ['image', 'prompt', 'generator', 'video']) {
     const group = created.filter(n => n.type === type && !parents.has(String(n.id))

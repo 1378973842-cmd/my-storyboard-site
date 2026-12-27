@@ -439,7 +439,7 @@ export function readProgressSnapshot(
           media, since, running, true);
       }
       if (state.preparing && !bound && !media.nodes.length && !state.todos.some(todo => todo.done)) return;
-      const progress = projectTaskProgress(state, { running });
+      const progress = projectTaskProgress(state, { running, nodes: media.nodes });
       progress.title = resolveTaskTitle({ title: bound?.title || progress.title, text: state.goal, fallback: '影视作品制作', legacy: true });
       // 历史七步投影仍核验真实节点。不可按数组位置猜测生成阶段。
       const generation = progress.steps.find(step => step.id === 'generation');

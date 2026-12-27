@@ -7,6 +7,7 @@ import {
   approvalReferenceData,
   isPlainApprovalPrompt,
   approvalParameterOptions,
+  generatorImageSpec,
   editApprovalParameter,
   type ApprovalControl,
   type CanvasExecutionIntent,
@@ -244,7 +245,8 @@ export function approvalNodePreviews(ids: readonly string[], nodes: CanvasSnapsh
     const content = approvalMedia(node, String(node.prompt || node.text || ''), byId, upstream);
     const quantity = media ? approvalInputs(node, upstream, byId) : undefined;
     const duration = String(node.duration ?? '').trim() || '5';
-    const ratio = String(node.aspectRatio || (video ? 'adaptive' : ''));
+    const image = node.type === 'generator' ? generatorImageSpec(node) : undefined;
+    const ratio = image ? image.aspectRatio : String(node.aspectRatio || (video ? 'adaptive' : ''));
     previews.set(id, {
       title: media ? approvalNodeTitle(node) : previewName(node) || content.prompt.slice(0, 14) || '生成节点',
       rawPrompt,
@@ -257,7 +259,9 @@ export function approvalNodePreviews(ids: readonly string[], nodes: CanvasSnapsh
       ...content,
       model: cap?.label || String(node.model || ''),
       aspectRatio: ratio === 'adaptive' ? '自适应' : ratio,
-      resolution: String(node.resolution || cap?.defaultResolution || '').replace(/^native/i, '原生 '),
+      resolution: image ? [image.resolution === 'custom' ? '' : image.resolution.toUpperCase(),
+        image.ratio === 'source' ? '' : image.size.replace('x','×')].filter(Boolean).join(' · ')
+        : String(node.resolution || cap?.defaultResolution || '').replace(/^native/i, '原生 '),
       duration: video ? (duration === '-1' || duration === 'auto' ? '智能时长' : `${duration} 秒`) : undefined,
       generateAudio: video && cap?.audio !== false
         ? (typeof node.generateAudio === 'boolean' ? node.generateAudio : cap?.audio) : undefined,

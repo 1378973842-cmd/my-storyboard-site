@@ -35,7 +35,7 @@ import { ARTIFACT_MAX_CHARS, saveUploadedScript, listTaskArtifacts, readTaskStat
 
 
 import type { CanvasAction } from '../types.js';
-import { createCanvasAgentConversation, deleteCanvasAgentConversation, getOwnedCanvasAgentConversation, listCanvasAgentConversations, listCanvasAgentMessages, setConversationCancelMarker, readConversationCitedNodes, readConversationEffected, readConversationStage, readConversationStageData, writeConversationStageData, readProposalRollbackContext, recordConversationEffected, recordConversationStage, renameCanvasAgentConversation, updateCanvasAgentProposalOutcome } from './conversationStore.js';
+import { createCanvasAgentConversation, deleteCanvasAgentConversation, getOwnedCanvasAgentConversation, listCanvasAgentConversations, listCanvasAgentMessages, verifiedRunApproval, setConversationCancelMarker, readConversationCitedNodes, readConversationEffected, readConversationStage, readConversationStageData, writeConversationStageData, readProposalRollbackContext, recordConversationEffected, recordConversationStage, renameCanvasAgentConversation, updateCanvasAgentProposalOutcome } from './conversationStore.js';
 import { queryBillingSummary } from './llmUsageStore.js';
 
 import { listRecentTraces, listTurnTraces, type AgentTraceRow } from './agentTraceStore.js';
@@ -721,9 +721,10 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
         const userId = req.authUser?.id || '';
         const conversation = getOwnedCanvasAgentConversation(db, userId, req.params.id);
         if (!conversation) return res.status(404).json({ error: 'Agent 会话不存在' });
+        const messages = listCanvasAgentMessages(db, userId, conversation.id);
         return res.json({
-          conversation,
-          messages: listCanvasAgentMessages(db, userId, conversation.id),
+          conversation, messages,
+          verifiedApproval: verifiedRunApproval(db, userId, conversation, messages),
           taskProgress: readConversationProgress(db, userId, conversation, false),
           citedNodes: readConversationCitedNodes(db, userId, conversation.id),
           effectedNodes: readConversationEffected(db, userId, conversation.id),

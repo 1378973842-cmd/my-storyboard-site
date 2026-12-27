@@ -17,7 +17,7 @@ import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/asse
 import type { CanvasNodeLike } from '../core/declaredNodes.js';
 import { IMMUTABLE_NODE_MEDIA_FIELDS, UPDATE_PARAM_KEYS, type AgentPlaybook } from '../tools/skillRegistry.js';
 import type { LiveToolCall, LiveToolOutcome } from './liveReactEngine.js';
-import type { VisionInput } from './visionPreflight.js';
+import { referenceImageVersion, type VisionInput } from './visionPreflight.js';
 import { safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
 import type { AgentToolMedia } from '../types.js';
 import { authorizedMediaSource, downloadVisionMedia, executeInspectionTool, validateImageCrop, validateSaveAssetNode } from './mediaInspector.js';
@@ -1205,15 +1205,18 @@ async function inspectionFallback(ctx: LiveToolContext, args: Record<string, unk
   const media: AgentToolMedia[] = [];
   const inputs: string[] = [];
   const images: VisionInput[] = [];
+  const nodes = ctx.readCanvasNodes() as Array<Record<string, unknown>>;
   const content = await executeInspectionTool(
     call as unknown as { function: { name: string; arguments: string } },
-    ctx.readCanvasNodes() as unknown as Array<Record<string, unknown>>,
+    nodes,
     inputs,
     ctx.visionRoot,
     ctx.memoryItems,
     { root: process.cwd(), access: ctx.db || ctx.signal ? ctx : undefined, canvasId: ctx.canvasId, taskSummary: ctx.taskSummary, media,
       onImage(url, source, nodeId, crop) {
+        const node = !args.crop && !crop && nodes.find(item => item.id === nodeId);
         images.push({ url, source, crop, high: args.detail === 'high',
+          ...(node ? { references: [referenceImageVersion(node, source)] } : {}),
           label: nodeId + (crop ? ' 裁剪 ' + JSON.stringify(crop) : '') });
       },
     },

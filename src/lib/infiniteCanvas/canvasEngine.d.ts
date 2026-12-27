@@ -39,6 +39,9 @@ export function approvalReferenceData(
 };
 export function isPlainApprovalPrompt(text: string): boolean;
 export function approvalParameterOptions(node: Record<string, unknown>): ApprovalControl[];
+export function generatorImageSpec(node: Record<string, unknown>): {
+  ratio: string; resolution: string; size: string; aspectRatio: string;
+};
 export function editApprovalParameter(nodeId: string, key: ApprovalControl['key'], value: string): Record<string, unknown>;
 export function isCanvasMinimapVisible(): boolean;
 export function setCanvasMinimapVisible(visible: boolean): boolean;

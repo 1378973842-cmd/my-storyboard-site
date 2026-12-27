@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync, copyFil
 import path from 'node:path';
 import { assertOwnedCanvas, assertOwnedConversation } from '../../../services/resourceAccess.js';
 import { checkStoryboardAgainstDraft } from '../core/planCheck.js';
-import type { TaskProgress, TaskProgressStep } from '../types.js';
+import type { CanvasNodeSnapshot, TaskProgress, TaskProgressStep } from '../types.js';
 
 /**
  * 制作任务账本：文件是权威源，数据库只做渲染缓存。
@@ -279,15 +279,38 @@ function atomicWrite(filePath: string, content: string): void {
   renameSync(tmp, filePath);
 }
 
+/** 旧账本只调整展示文案，不改变七步完成标记或执行门禁。 */
+function legacyDelivery(goal: string, nodes: readonly CanvasNodeSnapshot[]) {
+  const active = nodes.filter(n => !n.deprecated && !n.agentDeprecated && !n.supersededBy && !n.chatUpload);
+  // 用本任务的目标区分静帧与成片的中间定妆图，不能从全画布的历史视频推断。
+  const positive = goal.replace(/(?:不做|不要|无需|不用|不生成|禁止|不含|不合成)[^，。；\n]*/g, '');
+  if (active.some(n => n.type === 'video' && n.model === 'ffmpeg')
+    || /(?:交付|合成|拼接|导出)[^，。；\n]{0,6}成片/.test(positive)) return 'film';
+  const video = active.some(n => n.type === 'video');
+  if (!video && /[仅只][^，。；\n]{0,18}(?:静帧|出图|生图|图片|海报|插画)/.test(positive)) return 'images';
+  if (/[仅只][^，。；\n]{0,16}(?:编排|待审|审批卡)|(?:审批卡|待审节点|节点就绪)[^，。；\n]{0,8}(?:停|为止|结束)/.test(positive)) return 'review';
+  if (video || /视频|动画|短片|成片|拼接|剪辑/.test(positive)) return 'film';
+  return active.some(n => ['generator', 'image', 'imageRepairAgent'].includes(n.type))
+    || /静帧|出图|生图|图片|海报|插画|立绘|定妆图|图标|三视图|背景图/.test(positive) ? 'images' : 'film';
+}
+
 /** 只投影完成标记。current 在全部完成和等待交付时都可能是 compose。 */
-export function projectTaskProgress(state: TaskState, { running }: { running: boolean }): TaskProgress {
+export function projectTaskProgress(state: TaskState, { running, nodes = [] }: {
+  running: boolean; nodes?: readonly CanvasNodeSnapshot[];
+}): TaskProgress {
   const done = new Set(state.todos.filter(todo => todo.done === true).map(todo => todo.step));
+  const target = legacyDelivery(state.goal || '', nodes);
+  const [generateLabel, generateAction, deliverLabel, deliverAction] = target === 'images'
+    ? ['图片生成', '按参考设定生成图片', '图片交付', '核对画面细节并交付图片']
+    : target === 'review'
+      ? ['节点编排', '按分镜配置节点并连接参考素材', '提交审批', '核对节点参数与份数并发出审批卡']
+      : ['素材生成', '生成角色、场景参考图和分镜视频', '成片交付', '合成并交付最终成片'];
   const steps: TaskProgressStep[] = [
     { id: 'planning', label: '方案规划', action: '定稿、确定参考素材并核对分镜',
       done: done.has('draft') && done.has('anchors') && done.has('storyboard') && done.has('review') },
-    { id: 'generation', label: '素材生成', action: '生成角色、场景参考图和分镜视频',
+    { id: 'generation', label: generateLabel, action: generateAction,
       done: done.has('anchor_runs') && done.has('storyboard_runs') },
-    { id: 'delivery', label: '成片交付', action: '合成并交付最终成片', done: done.has('compose') },
+    { id: 'delivery', label: deliverLabel, action: deliverAction, done: done.has('compose') },
   ];
   return {
     taskId: state.id, title: progressText(state.title) || '制作任务', updatedAt: state.updatedAt,

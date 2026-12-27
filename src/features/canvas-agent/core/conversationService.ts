@@ -40,7 +40,7 @@ export async function createAgentConversation(
 
 export async function loadAgentConversation(
   conversationId: string,
-): Promise<{ conversation: AgentConversation; messages: AgentStoredMessage[]; citedNodes?: string[]; effectedNodes?: EffectedNode[]; anchorHistory?: AnchorHistoryEntry[]; hasActiveWorkflow?: boolean; taskProgress?: TaskProgress }> {
+): Promise<{ conversation: AgentConversation; messages: AgentStoredMessage[]; verifiedApproval?: { messageId: string; baseline?: string }; citedNodes?: string[]; effectedNodes?: EffectedNode[]; anchorHistory?: AnchorHistoryEntry[]; hasActiveWorkflow?: boolean; taskProgress?: TaskProgress }> {
   return requestJson(`/api/canvas-agent/conversations/${encodeURIComponent(conversationId)}/messages`);
 }
 

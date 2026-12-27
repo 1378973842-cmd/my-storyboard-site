@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import type { MediaAccess } from '../../../services/ffmpegMediaTools.js';
+import type { DeliveredVersion } from '../core/effectLedger.js';
 import { isAnthropicTextModel, parseTextLlmModel } from '../../../services/canvasTextLlmBridge.js';
 import { VISION_IMAGE_CAP } from '../core/contextSerializer.js';
 import { compressImageForGeminiVision } from '../../../services/canvasReplicaAgentBridge.js';
@@ -7,7 +9,20 @@ import { compressedVisionUrls, userContentWithImages } from './routeHelpers.js';
 type Message = Record<string, unknown>;
 export type VisionInput = {
   url: string; source?: string; crop?: number[] | null; label: string; high?: boolean;
+  references?: DeliveredVersion[];
 };
+export function reviewStamp(values: unknown[]) {
+  return createHash('sha256').update(JSON.stringify(values)).digest('hex');
+}
+
+/** 与验收账本同口径。在取图的那份画布快照上签名，避免用回包时的新版本认领旧图。 */
+export function referenceImageVersion(node: Record<string, unknown>, url: string): DeliveredVersion {
+  return {
+    id: String(node.id),
+    output: reviewStamp([node.lastCompletedTaskId, node.lastCompletedTaskAt, url]),
+    config: reviewStamp([node.prompt, node.model, node.ratio, node.aspectRatio, node.resolution, node.params]),
+  };
+}
 export type ModelContextProfile = {
   hardLimit: number; workingLimit: number; maxOutputTokens: number;
   closingOutputTokens: number; maxBytes: number;
@@ -53,7 +68,10 @@ export function batchImages(inputs: VisionInput[]) {
     const key = JSON.stringify([item.source || item.url, item.crop || null]);
     const existing = unique.get(key);
     if (!existing) unique.set(key, { ...item });
-    else existing.high ||= item.high;
+    else {
+      existing.high ||= item.high;
+      if (item.references?.length) existing.references = [...(existing.references || []), ...item.references];
+    }
   }
   return [...unique.values()];
 }
@@ -65,18 +83,19 @@ function estimateText(value: unknown) {
 }
 
 type Batch = { message: Message; images: VisionInput[]; text: string; temporary: boolean };
-type Snapshot = { model: string; messages: Message[]; temporary?: Message; imageTokens: number; sentUrls: string[] };
+type Snapshot = { model: string; messages: Message[]; temporary?: Message; imageTokens: number; images: VisionInput[] };
 
 /** 校验最终出站的视觉块，不能把工具返回的 URL、降级提示文字当作图像。 */
-function wireImages(body: Message): Set<string> {
+function wireImages(body: Message, tail: number): string[] {
   const messages = body.input ?? body.messages;
-  const content = Array.isArray(messages) ? messages.at(-1)?.content : undefined;
-  const images = new Set<string>();
-  if (Array.isArray(content)) for (const part of content) {
-    if (part?.type === 'image_url') images.add(part.image_url?.url);
-    if (part?.type === 'input_image') images.add(part.image_url);
+  // 视觉消息之后可能还有本轮的上下文预算提醒。不能回溯到历史轮次中相同的图片。
+  const content = Array.isArray(messages) ? messages.slice(-tail).flatMap(m => m?.content) : [];
+  const images: string[] = [];
+  for (const part of content) {
+    if (part?.type === 'image_url') images.push(part.image_url?.url);
+    if (part?.type === 'input_image') images.push(part.image_url);
     if (part?.type === 'image' && part.source?.type === 'base64') {
-      images.add('data:' + part.source.media_type + ';base64,' + part.source.data);
+      images.push('data:' + part.source.media_type + ';base64,' + part.source.data);
     }
   }
   return images;
@@ -96,14 +115,23 @@ export class TurnPreflight {
     this.batch = { message, text, images: batchImages(images), temporary };
   }
 
-  /** 只在当前请求得到完整回复时确认临时工具图片，失败/截断/被预算丢弃均无回执。 */
-  confirmedToolImages(message: Message, result: Message): readonly string[] {
-    if (!this.pending || this.pending.temporary !== message || result.error) return [];
+  /** 只在当前请求得到完整回复时确认，失败/截断/被预算丢弃均无回执。 */
+  private confirmedImages(result: Message): readonly VisionInput[] {
+    if (!this.pending || result.error) return [];
     const choice = Array.isArray(result.choices) ? result.choices[0] : undefined;
     if (choice?.finish_reason !== 'stop' && choice?.finish_reason !== 'tool_calls') return [];
     const reply = choice.message;
     if (reply?.refusal || (!reply?.tool_calls?.length && !String(reply?.content || '').trim())) return [];
-    return this.pending.sentUrls;
+    return this.pending.images;
+  }
+
+  confirmedToolImages(message: Message, result: Message): readonly string[] {
+    if (this.pending?.temporary !== message) return [];
+    return this.confirmedImages(result).map(image => image.url);
+  }
+
+  confirmedReferences(result: Message): DeliveredVersion[] {
+    return this.confirmedImages(result).flatMap(image => image.crop ? [] : image.references || []);
   }
 
   recordInput(tokens: number) {
@@ -205,10 +233,16 @@ export class TurnPreflight {
       }
       if (fits) {
         // 移除时的抵扣不能超过实际输入增量，避免小图按最大分辨率过度返还。
-        const images = batch?.temporary && messages.at(-1) === batch.message ? wireImages(outbound) : undefined;
+        const wireData = batch ? wireImages(outbound, messages.length - messages.lastIndexOf(batch.message)) : [];
+        const images: VisionInput[] = [];
+        for (const item of chosen) {
+          const i = wireData.indexOf(item.data);
+          if (i < 0) continue;
+          wireData.splice(i, 1);
+          images.push(item.image);
+        }
         this.pending = { model, messages: messages.slice(), temporary: batch?.temporary ? batch.message : undefined,
-          sentUrls: chosen.filter(item => images?.has(item.data)).map(item => item.image.url),
-          imageTokens: Math.floor(pixels / 2) };
+          images, imageTokens: Math.floor(pixels / 2) };
         return body;
       }
       const normal = lowerFirst.find(c => !c.image.high && c.edge > 512);

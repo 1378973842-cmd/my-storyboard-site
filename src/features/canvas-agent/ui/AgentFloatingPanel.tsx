@@ -118,7 +118,7 @@ import type {
   PromptIndex,
 } from '../types';
 import type { AskAnswer, AskCard } from '../core/askCard';
-import { approvedSubset, expectedApprovalEdit, runScopeDigest, runScopeMatches, actionsReleasedForApproval, type RunScope } from '../core/runApproval';
+import { approvedSubset, expectedApprovalEdit, restoreRunScope, runScopeDigest, runScopeMatches, actionsReleasedForApproval, type RunScope } from '../core/runApproval';
 import { settleRunCardAnswer } from '../core/runCardSettlement';
 import { AGENT_MODEL_OPTIONS, readStoredAgentModel, writeStoredAgentModel, type AgentModelId } from '../core/agentModelOptions';
 import { DgSelect } from '../../../components/DgSelect';
@@ -1000,7 +1000,7 @@ export function AgentFloatingPanel({
   const jobIdOfProposal = useCallback((proposal: ActionProposal) => (
     proposal.jobId || proposalJobRef.current.get(proposal.id) || ''
   ), []);
-  /** 审批卡发出时记下的节点集与内容。只在这一次会话的内存里，刷新即失效。 */
+  /** 刷新后仅从服务端核实过的签发基线恢复，提交时仍复核当前实时来源。 */
   const runScopeRef = useRef<Map<string, RunScope>>(new Map());
   const [savingEdit, setSavingEdit] = useState<{
     key: string; canvasId: string; epoch: number; expected: RunScope;
@@ -1603,10 +1603,12 @@ export function AgentFloatingPanel({
     if (id !== conversationIdRef.current) setTaskProgress(undefined);
     const data = await loadAgentConversation(id);
     if (sessionEpochRef.current !== epoch || activeStreamIdRef.current !== loadStream) return;
+    const live = getCanvasSnapshot();
+    if (live.canvasId !== data.conversation.canvas_id) return;
     setTaskProgress(current => mergeTaskProgress(current, data.taskProgress));
     runScopeRef.current.clear();
     lastIdMapRef.current = {};
-    const liveNodes = getCanvasSnapshot().nodes;
+    const liveNodes = live.nodes;
     conversationIdRef.current = data.conversation.id;
     citedNodesRef.current = Array.isArray(data.citedNodes) ? data.citedNodes : [];
     effectedRef.current = Array.isArray(data.effectedNodes) ? data.effectedNodes : [];
@@ -1623,6 +1625,7 @@ export function AgentFloatingPanel({
     const restoredAnswers: Record<string, AskAnswer> = {};
     const restoredHistory: ChatTurn[] = [];
     const expiredProposalIds = new Set<string>();
+    let verifiedProposalId = '';
     const askMessageIds = new Map<string, string>();
     historySeqRef.current = data.messages.length;
     data.messages.forEach((message, historySeq) => {
@@ -1662,7 +1665,17 @@ export function AgentFloatingPanel({
           proposal,
           (nodeId) => lastIdMapRef.current[nodeId] || nodeId,
         );
-        if (message.id === lastApprovalId && !shouldAutoExpireRunApproval(liveNodes, targetIds, proposal?.status)) return;
+        if (message.id === lastApprovalId && !shouldAutoExpireRunApproval(liveNodes, targetIds, proposal?.status)) {
+          const verified = data.verifiedApproval;
+          if (proposal?.status === 'pending' && verified?.messageId === message.id) {
+            const scope = restoreRunScope(live, targetIds, verified.baseline);
+            if (scope) {
+              runScopeRef.current.set(key, scope);
+              verifiedProposalId = proposal.id;
+              return;
+            }
+          }
+        }
         restoredAnswers[key] = {
           cardId: card.id,
           mode: 'approve_run_node',
@@ -1672,7 +1685,22 @@ export function AgentFloatingPanel({
         if (proposal?.status === 'pending') {
           expiredProposalIds.add(proposal.id);
           void persistProposalOutcome(proposal.id, diskProposalOutcome({ status: 'expired' }))
-            .catch(() => { /* 重开会话时会再次核对 */ });
+            .then(() => {
+              if (epoch === sessionEpochRef.current && activeStreamIdRef.current === loadStream)
+                setActiveJob(current => current?.id === proposal.jobId ? null : current);
+            }).catch(() => {
+              if (epoch === sessionEpochRef.current && activeStreamIdRef.current === loadStream)
+                setError('审批过期状态同步失败，请重新打开会话核对。');
+            });
+        } else if (proposal?.jobId && message.id === lastApprovalId && proposal.status !== 'discarded' && proposal.status !== 'expired') {
+          // 已批准、答卡请求尚未送达时刷新：只收口原作业的等待，不回退执行状态或重提媒体。
+          void readAgentJob(proposal.jobId).then(job => {
+            if (job.status === 'waiting_approval' && job.conversation_id === id && job.result?.proposalId === proposal.id)
+              return ackAgentJob(job.id, 'finish', { result: { proposalId: proposal.id, proposalStatus: proposal.status } });
+          }).catch(() => {
+            if (epoch === sessionEpochRef.current && activeStreamIdRef.current === loadStream)
+              setError('未能核实已处理的审批，请重新打开会话核对。');
+          });
         }
       });
     });
@@ -1716,7 +1744,7 @@ export function AgentFloatingPanel({
       data.messages.flatMap((message) => {
         const proposal = message.metadata?.proposal;
         if (!proposal) return [];
-        const reopened = proposalOnReopen(proposal);
+        const reopened = proposalOnReopen(proposal, proposal.id === verifiedProposalId);
         return [{
           ...reopened,
           ...(expiredProposalIds.has(proposal.id) && reopened.status === 'pending'
@@ -1728,10 +1756,9 @@ export function AgentFloatingPanel({
     );
     const lastUsage = [...data.messages].reverse().find((message) => message.role === 'assistant' && message.metadata?.contextUsage)?.metadata?.contextUsage;
     setContextUsage(lastUsage || null);
-    // 历史记录没有签发时的指纹。不能拿刷新后的画布给旧卡重新授权。
     const latestError = latestActiveConversationError(data.messages);
     setError(latestError);
-    setNotice('');
+    setNotice(expiredProposalIds.size ? '原审批已过期，节点或作业状态无法核对，请重新发起审批。' : '');
     setMenu('');
     hydratedConversationRef.current = data.conversation.id;
   }, [clearQueuedMessages, consumeSelection]);
@@ -2594,7 +2621,11 @@ export function AgentFloatingPanel({
         const pendingRun = proposalsRef.current.some((proposal) => proposal.status === 'pending'
           && jobIdOfProposal(proposal) === previousJob
           && proposal.actions.some((action) => action.type === 'execute_node_skill'));
-        if (!pendingRun) void ackAgentJob(previousJob, 'finish', { result: { superseded: true } }).catch(() => {});
+        if (!pendingRun) void readAgentJob(previousJob).then(job => {
+          if (job.conversation_id !== conversationIdRef.current || job.result?.superseded
+            || (job.status !== 'running' && job.status !== 'waiting_approval')) return;
+          return ackAgentJob(previousJob, 'finish', { result: { superseded: true } });
+        }).catch(() => { /* 未核实作业仍在等待时不重复结算 */ });
       }
       setActiveJob(null);
       setJobNoticeHidden(false);
@@ -2995,7 +3026,7 @@ export function AgentFloatingPanel({
       }
       if (settlement.expired) {
         setAskAnswers((current) => ({ ...current, [key]: effectiveAnswer }));
-        setNotice('这张审批卡已过期：页面刷新过，或节点内容在批准前变过。已按「已过期」结算，Agent 可以重新提交运行。');
+        setNotice('这张审批卡已过期，节点或引用内容已变化，请重新发起审批。');
         runNodes = [];
       } else if (settlement.discard) {
         setAskAnswers((current) => ({ ...current, [key]: effectiveAnswer }));
@@ -3042,6 +3073,13 @@ export function AgentFloatingPanel({
     void (async () => {
       let watchingNodeIds: string[] | undefined;
       if (runNodes.length && approvedScope && snapshot) {
+        if (approvedScope.restored) {
+          const latest = (await loadAgentConversation(conversationIdRef.current)).verifiedApproval;
+          if (!current()) return;
+          if (latest?.messageId !== messageId || !restoreRunScope(snapshot, cardNodeKeys, latest.baseline)) {
+            throw new Error('原审批或节点已变化，本次未提交，请重新打开会话核对。');
+          }
+        }
         const guard = submissionGuard(approvedScope, runNodes, snapshot.canvasId, current);
         const pending = proposalsRef.current.find((proposal) => (
           proposal.messageId === messageId && proposal.status === 'pending'
@@ -4167,14 +4205,14 @@ export function AgentFloatingPanel({
     const ids = approvals.flatMap(card => card.node_keys || []);
     const { nodes, connections } = getCanvasSnapshot();
     const previews = approvalNodePreviews(ids, nodes, connections);
-    // 生图节点另有 ratio / size 等字段，只补充本次预览，不写回画布。
+    // 其他类型沿用旧预览，生图不能用历史 node.size 覆盖本次任务的尺寸。
     const ratios = new Map([
       ['square', '1:1'], ['portrait', '2:3'], ['landscape', '3:2'], ['portrait43', '3:4'],
       ['landscape43', '4:3'], ['story', '9:16'], ['wide', '16:9'], ['source', '原图比例'],
     ]);
     for (const node of nodes) {
       const preview = previews.get(node.id);
-      if (!preview || node.type === 'video') continue;
+      if (!preview || node.type === 'video' || node.type === 'generator') continue;
       const ratio = preview.aspectRatio.trim() || String(node.ratio || '').trim();
       const size = node.resolution === 'custom' ? node.customSize || node.size : node.size;
       const resolution = preview.resolution === 'custom' ? '' : preview.resolution.trim();
@@ -4315,7 +4353,6 @@ export function AgentFloatingPanel({
   const contextRingCircumference = 2 * Math.PI * contextRingRadius;
   const hasDraftToQueue = Boolean(input.trim() || attachments.length > 0);
   const showQueueAction = streaming && hasDraftToQueue;
-  const showStopAction = streaming && !hasDraftToQueue;
   const isRightDockedPanel = !floating && !expanded;
   const panelEase = [0.22, 1, 0.36, 1] as const;
 
@@ -4859,9 +4896,7 @@ export function AgentFloatingPanel({
                     return (
                       <>
                         <p className={`canvas-agent-turn-kicker${pending ? ' is-asking' : ''}`}>
-                          {pending
-                            ? `[?] ${approval ? APPROVAL_WAITING_LABEL : '询问中'}`
-                            : `[?] ${approval ? outcome : '已询问'}`}
+                          {pending ? (approval ? APPROVAL_WAITING_LABEL : '询问中') : (approval ? outcome : '已询问')}
                         </p>
                         {!pending && answeredCards.length ? (
                           <details className="canvas-agent-ask-summary">
@@ -5592,21 +5627,25 @@ export function AgentFloatingPanel({
                       ) : null}
                     </span>
                   </span>
-                  <button
-                    type="button"
-                    className={`canvas-agent-send${showStopAction ? ' is-streaming' : ''}${showQueueAction ? ' is-enqueue' : ''}`}
-                    onClick={showStopAction ? stopStreaming : showQueueAction ? enqueueComposerMessage : sendMessage}
-                    disabled={!streaming && !input.trim() && !playbookId && attachments.length === 0}
-                    aria-label={showStopAction ? '停止生成' : showQueueAction ? '加入待发送队列' : '发送'}
-                    title={showStopAction ? '点击停止生成' : showQueueAction ? '加入待发送队列' : '发送'}
-                  >
-                    {showStopAction ? (
-                      <>
-                        <span className="canvas-agent-send-spinner" aria-hidden="true" />
-                        <span className="canvas-agent-send-stop" aria-hidden="true" />
-                      </>
-                    ) : <ArrowUp aria-hidden="true" />}
-                  </button>
+                  {streaming && (
+                    <button type="button" className="canvas-agent-send is-streaming"
+                      onClick={stopStreaming} aria-label="停止生成" title="停止生成，保留草稿">
+                      <span className="canvas-agent-send-spinner" aria-hidden="true" />
+                      <span className="canvas-agent-send-stop" aria-hidden="true" />
+                    </button>
+                  )}
+                  {(!streaming || showQueueAction) && (
+                    <button
+                      type="button"
+                      className={`canvas-agent-send${showQueueAction ? ' is-enqueue' : ''}`}
+                      onClick={showQueueAction ? enqueueComposerMessage : sendMessage}
+                      disabled={!streaming && !input.trim() && !playbookId && attachments.length === 0}
+                      aria-label={showQueueAction ? '加入待发送队列' : '发送'}
+                      title={showQueueAction ? '加入待发送队列' : '发送'}
+                    >
+                      <ArrowUp aria-hidden="true" />
+                    </button>
+                  )}
                 </div>
               </div>
               </div>

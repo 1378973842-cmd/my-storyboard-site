@@ -64,16 +64,16 @@ export function noteUnpersistedProposal(
 
 /**
  * 只有「已经开始落板」的提案才过期：applying 表示客户端报过开始、结果没写回来，
- * 再应用可能重复建节点；只剩运行的提案没有结构可复用，也收成 expired。
+ * 再应用可能重复建节点。纯运行提案仅在签发指纹与原等待作业均核对通过时恢复。
  * pending 表示一次都没开始（applyProposal 先写 applying 再动画布），重开时留着，用户还能点。
  */
 export function proposalOnReopen<T extends { status: string; actions?: ReadonlyArray<{ type: string }> }>(
-  proposal: T,
+  proposal: T, verifiedRun = false,
 ): T {
   if (proposal.status === 'applying') return { ...proposal, status: 'expired' };
   if (proposal.status !== 'pending') return proposal;
   const hasStructure = (proposal.actions || []).some((action) => action.type !== 'execute_node_skill');
-  return hasStructure ? proposal : { ...proposal, status: 'expired' };
+  return hasStructure || verifiedRun ? proposal : { ...proposal, status: 'expired' };
 }
 
 export function deliverProposalDone(
