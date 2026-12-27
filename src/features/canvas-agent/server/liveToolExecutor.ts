@@ -741,6 +741,10 @@ export function creationTitle(type: string, params: Record<string, unknown>, ass
 export function assertCreationSpec(
   type: string, params: Record<string, unknown>, assetKind: unknown, styleSentence?: string,
 ) {
+  if (type === 'timeline' || ['timelineSpec', 'outputNodeId', 'sourceTimelineId', 'exportedRevision', 'exportDigest']
+    .some(key => Object.hasOwn(params, key))) {
+    throw new AssetSpecError('通用建节点工具不可创建剪辑工程或写入成片绑定。');
+  }
   const prompt = String(params.prompt || '');
   const image = type === 'generator' || type === 'image';
   if (!image && type !== 'video') return;

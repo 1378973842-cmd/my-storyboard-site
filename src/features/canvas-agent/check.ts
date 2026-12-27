@@ -10,6 +10,8 @@ import { createRequire } from 'node:module';
 import { nextCanvasSaveState, canvasSaveKind } from '../../lib/infiniteCanvas/canvasSaveState';
 import { remoteMutationCandidate } from '../../lib/infiniteCanvas/canvasMutationMerge';
 import { mergeCanvasThreeWay, normalizeNodeStacks } from '../../lib/infiniteCanvas/canvasConflictMerge.js';
+import * as timeline from '../../lib/timelineSpec';
+import { TIMELINE_SIZE } from './core/canvasLayout';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
@@ -10777,6 +10779,160 @@ const patchRoot = mkdtempSync(path.join(tmpdir(), 'canvas-patch-'));
 try {
   initInfiniteCanvasStore(patchRoot);
   const patchCtx = { userId: 'patch-user' };
+  async function checkTimelineFoundation() {
+    const { normalizeTimelineSpec: normalize, validateTimelineSpec: valid, computeTimelineExportDigest: digest } = timeline;
+    const v = { id:'v', type:'video', x:2600, y:200, url:'/uploads/v.mp4', version:1 };
+    const a = { id:'a', type:'image', mediaKind:'audio', x:0, y:0, url:'/uploads/a.wav' };
+    const clip = { clipId:'first', sourceNodeId:v.id, inSec:0, outSec:4, audioOffsetSec:-0.4 };
+    const track = { trackId:'bg', sourceNodeId:a.id, role:'bgm', startTime:2, sourceStartSec:1, sourceEndSec:9, decibel:-60 };
+    const spec = normalize({ schemaVersion:1, width:1920, height:1080, clips:[
+      clip, { ...clip, clipId:'again', inSec:-4, outSec:-1, volume:0, decibel:20, fadeInSec:0.2 },
+    ], audioTracks:[track] });
+    assert.deepEqual([spec.fps, spec.keepVideoAudio, spec.clips[0].volume, spec.clips[1].volume], [30,true,1,0]);
+    assert.deepEqual(normalize(JSON.parse(JSON.stringify(spec))), spec);
+    assert.ok(valid({ ...spec, clips:[{ ...clip, outSec:-1 }], fps:15 }));
+    assert.ok(valid({ ...spec, fps:60, keepVideoAudio:false }));
+    for (const change of [{ schemaVersion:2 }, { width:0 }, { width:601 }, { height:-2 }, { height:1.5 },
+      { fps:61 }, { fps:14 }, { keepVideoAudio:1 }, { cache:new Blob() }, { clips:[clip,clip] },
+      ...[{ inSec:4 }, { outSec:0 }, { outSec:-3, inSec:-2 }, { volume:-1 }, { decibel:21 }, { fadeOutSec:-1 },
+        { clipId:'' }, { sourceNodeId:'blob:a' }, { audioOffsetSec:Infinity }, { frames:[] }].map(p => ({ clips:[{...clip,...p}] })),
+      ...[{ role:'other' }, { startTime:-1 }, { sourceStartSec:-1 }, { sourceEndSec:-1 }, { decibel:-61 }, { sourceEndSec:1 }, { sourcePath:'/uploads/a.wav' },
+        { sourceNodeId:undefined, sourcePath:'/uploads/../a.wav' }].map(p => ({ audioTracks:[{...track,...p}] })),
+    ]) assert.equal(valid({ ...spec,...change }), false, JSON.stringify(change));
+    const versions = [v,v,a].map(timeline.timelineSourceVersion);
+    assert.equal(timeline.timelineSourceUrl({previewRoundUrls:[v.url],history:[{url:v.url}]}),v.url);
+    assert.equal(timeline.timelineSourceUrl({previewRoundUrls:['blob:upload']}),'');
+    assert.equal(timeline.timelineSourceUrl({previewIndex:0,previewRoundUrls:[v.url,'/uploads/new.mp4']}),v.url);
+    const receipt = digest(spec, versions);
+    assert.equal(digest(normalize({ ...spec, fps:undefined }), versions), receipt);
+    for (const changed of [{ ...spec, clips:[...spec.clips].reverse() }, { ...spec, fps:25 },
+      { ...spec, audioTracks:[{...spec.audioTracks[0], volume:0}] }]) assert.notEqual(digest(changed, versions), receipt);
+    versions.forEach((_, i) => assert.notEqual(digest(spec, versions.map((x, j) => i === j ? 'new' : x)), receipt));
+    assert.throws(() => digest(spec, versions.slice(1)), /orderedSourceVersions/);
+    assert.throws(() => assertCreationSpec('timeline', {}, undefined), /剪辑工程/);
+    assert.throws(() => assertCreationSpec('video', { timelineSpec:spec }, undefined), /剪辑工程/);
+
+    const p: timeline.TimelineProject = { id:'p', type:'timeline', title:'智能剪辑', revision:1, outputNodeId:'o', timelineSpec:spec };
+    const out = { id:'o', type:'video', model:'ffmpeg', sourceTimelineId:'p', exportedRevision:1, exportDigest:receipt, url:'/uploads/out.mp4' };
+    const edges = [['v','p'],['a','p'],['p','o']].map(([from,to]) => ({ id:from+to, from, to }));
+    const pos = resolveLanePosition(p, [v,a], edges);
+    const project = { ...p, ...pos };
+    const output = { ...out, ...resolveLanePosition(out, [v,a,project], edges) };
+    assert.ok(pos.x >= v.x + estimateNodeSize(v).w + 120 && output.x >= pos.x + TIMELINE_SIZE.w + 120);
+    assert.equal(timeline.reviseTimeline(project, spec), project);
+    const group = { id:'g', type:'group', x:0, y:0, items:['v','p','o','a'] };
+    const data = [v, a, project, output, group];
+    // 抽取真实引擎函数。只替代 DOM、保存和网络出口，付费入口一旦越过前置保护就会失败。
+    const fns = ['menuAdd','serializableCanvasNode','serializableCanvasNodes','timelineMediaKind','mediaKindForNode',
+      'appendTimelineSource','timelineSummary','canConnect','wouldCreateGeneratorCycle','sanitizeConnections',
+      'cloneCanvasHistoryPayload','pushUndo','canRestoreCanvasHistory','snapshotCanvasState','performUndo','performRedo',
+      'applyCanvasHistoryState','cloneNode','remapClonedReferences','remapGroupLinks','duplicateNodeSet','isGroupNodeType',
+      'expandWithGroupMembers','isGenConsoleNode','nodeShowsGenDock','runVideoNode'].map(name => {
+      const start = engineSource.indexOf((name === 'runVideoNode' ? 'async ' : '') + 'function ' + name + '(');
+      assert.ok(start >= 0, name);
+      return engineSource.slice(start, engineSource.indexOf('\n}', start) + 2);
+    }).join('\n');
+    const harness = new Function('nodes','connections','timeline','TIMELINE_SIZE', `
+      const {normalizeTimelineSpec, reviseTimeline, computeTimelineExportDigest, timelineSourceVersion, timelineSourceUrl} = timeline;
+      const isMissingAssetUrl = url => url === '/uploads/missing.mp4';
+      const canvas = {settings:{}}, selected = new Set(), canvasSaveState = 'clean', openingCanvas = false;
+      const observedVersion=1, serverStructureRevision=1, lastAcknowledgedSnapshot={updated_at:1}, UNDO_MAX=10;
+      let seq=0, undoStack=[], redoStack=[], lastArrowNudgeUndoAt, lastArrowNudgeSelKey;
+      const uid = () => 'copy'+(++seq), noop=()=>{}, render=noop, scheduleSave=noop, refreshNodes=noop, closeCreateMenu=noop;
+      const dismissCurrentEmptyGuide=noop, syncCanvasEmptyGuide=noop, restoreVideoRuntime=noop, captureCanvasOwner=noop;
+      const menuPoint={x:1,y:2}, addNode=n=>n;
+      ${fns}
+      return { sanitizeConnections, timelineSummary, duplicateNodeSet, expandWithGroupMembers, runVideoNode, nodeShowsGenDock,
+        read:()=>({nodes:serializableCanvasNodes(), connections}), get:id=>nodes.find(n=>n.id===id),
+        performUndo, performRedo, appendTimelineSource, menuAdd };
+    `);
+    const make = (list: unknown[], links: unknown[]) => harness(structuredClone(list), structuredClone(links), timeline, TIMELINE_SIZE);
+    const api = make([...data, {id:'upload',type:'video',noGenConsole:true}],
+      [...edges, {id:'bad',from:'p',to:'upload'}, {id:'cycle',from:'o',to:'p'}]);
+    // 不能因无效反向边误删有效依赖。
+    api.sanitizeConnections();
+    assert.deepEqual(api.read().connections, edges);
+    const ports: string[] = [];
+    new Function('node', 'el', 'tr', engineSlice(engineSource, 'const canInput = [', '// 生成类节点（生图/生视频 Gen Console'))(
+      project, {insertAdjacentHTML: (_:string, html:string) => ports.push(html)}, (s:string) => s);
+    assert.equal(ports.length, 2);
+    assert.match(ports[0], /port in/);
+    assert.match(ports[1], /port out/);
+    assert.equal(api.timelineSummary(api.get('p')).status, '已同步');
+    api.get('v').version++;
+    assert.equal(api.timelineSummary(api.get('p')).status, '工程已更新待重导');
+    api.get('v').url = '/uploads/missing.mp4';
+    assert.equal(api.timelineSummary(api.get('p')).missing, 1);
+    api.get('v').url = '';
+    assert.equal(api.timelineSummary(api.get('p')).missing, 1);
+    for (const id of ['o','upload']) {
+      assert.equal(api.nodeShowsGenDock(api.get(id)), false);
+      await api.runVideoNode(id, { agent:true, cascade:true });
+      await api.runVideoNode(id);
+    }
+    assert.equal(api.nodeShowsGenDock(api.get('v')), true);
+    const edit = make(data, edges);
+    const empty = edit.menuAdd('timeline');
+    assert.deepEqual([empty.title,empty.revision,empty.timelineSpec.clips.length,edit.timelineSummary(empty).status], ['智能剪辑',1,0,'未导出']);
+    edit.appendTimelineSource(edit.get('p'), edit.get('v'));
+    assert.equal(edit.get('p').revision, 2);
+    edit.performUndo();
+    assert.deepEqual(edit.get('p').timelineSpec, spec);
+    assert.equal(edit.get('p').revision, 3);
+    edit.performRedo();
+    assert.equal(edit.get('p').revision, 4);
+    assert.equal(edit.get('p').timelineSpec.clips.length, 3);
+    assert.deepEqual(edit.read().connections, edges);
+    const single = edit.duplicateNodeSet([edit.get('p')]).copies[0];
+    assert.equal(single.outputNodeId, undefined);
+    assert.equal(single.revision, 1);
+    assert.equal(edit.duplicateNodeSet([edit.get('o')]).copies[0].sourceTimelineId, undefined);
+    const {idMap} = edit.duplicateNodeSet(edit.expandWithGroupMembers([edit.get('g')]));
+    const copy = edit.get(idMap.get('p'));
+    assert.deepEqual(copy.timelineSpec.clips.map((c: timeline.TimelineClip) => c.sourceNodeId), Array(3).fill(idMap.get('v')));
+    assert.equal(copy.timelineSpec.audioTracks[0].sourceNodeId, idMap.get('a'));
+    assert.equal(copy.outputNodeId, idMap.get('o'));
+    assert.equal(edit.get(copy.outputNodeId).sourceTimelineId, copy.id);
+    assert.equal(edit.get(copy.outputNodeId).exportDigest, undefined);
+    assert.deepEqual(edit.get(idMap.get('g')).items, group.items.map(id => idMap.get(id)));
+    edit.sanitizeConnections();
+    for (const edge of edges) assert.ok(edit.read().connections.some((e: typeof edge) => e.from === idMap.get(edge.from) && e.to === idMap.get(edge.to)));
+
+    const board = createCanvas({title:'timeline'},patchCtx);
+    const saved = saveCanvas(board.id, make(data, edges).read(), patchCtx);
+    const reopened = getCanvas(board.id, false, patchCtx);
+    const restored = make(reopened.nodes,reopened.connections);
+    restored.sanitizeConnections();
+    assert.deepEqual(restored.read().connections, edges);
+    assert.equal(restored.get('o').noGenConsole, true);
+    assert.deepEqual(restored.get('p'), project);
+    const next = timeline.reviseTimeline(project, {...spec,fps:25});
+    const update = (patch: Record<string, unknown>) => patchCanvas(board.id, [{op:'patch_node',nodeId:'p',patch}],patchCtx);
+    assert.throws(() => update({timelineSpec:next.timelineSpec}), {status:409});
+    assert.throws(() => update({timelineSpec:{ ...spec, width:7 }}), /width/);
+    update({revision:next.revision, timelineSpec:next.timelineSpec});
+    assert.throws(() => saveCanvas(board.id, { ...saved, base_updated_at:saved.updated_at },patchCtx), {status:409});
+    assert.throws(() => saveCanvas(board.id, { nodes:saved.nodes },patchCtx), {status:409});
+    assert.throws(() => update({revision:1, timelineSpec:spec}), {status:409});
+    assert.throws(() => update({revision:2, timelineSpec:spec}), {status:409});
+    const writeReceipt = (exportedRevision:number, exportDigest:string) => patchCanvas(board.id,
+      [{op:'patch_node',nodeId:'o',patch:{exportedRevision,exportDigest}}],patchCtx);
+    assert.throws(() => writeReceipt(2,receipt), {status:409});
+    writeReceipt(2,digest(next.timelineSpec,versions));
+    assert.throws(() => writeReceipt(1,receipt), {status:409});
+    const base = {id:'board',nodes:[project,output],connections:[]};
+    const variant = (projectChange = {}, outputChange = {}) => ({...base,nodes:[{...project,...projectChange},{...output,...outputChange}]});
+    assert.equal(mergeCanvasThreeWay(base,variant(next),variant({outputNodeId:'other'})),null);
+    assert.equal(mergeCanvasThreeWay(base,variant(next),variant({revision:2,timelineSpec:{...spec,fps:50}})),null);
+    assert.equal(mergeCanvasThreeWay(base,variant(),variant({revision:0})),null);
+    assert.equal(mergeCanvasThreeWay(base,variant({}, {exportedRevision:2,exportDigest:'new'}),variant({}, {sourceTimelineId:'other'})),null);
+    assert.equal(mergeCanvasThreeWay(base,variant({}, {exportDigest:'a'}),variant({}, {exportDigest:'b'})),null);
+    assert.deepEqual(mergeCanvasThreeWay(base,variant({x:99}),variant(next))?.nodes[0],{...project,...next,x:99});
+    patchCanvas(board.id,[{op:'remove_node',nodeId:'o'}],patchCtx);
+    assert.equal((getCanvas(board.id,false,patchCtx).nodes[2] as timeline.TimelineProject).outputNodeId,undefined);
+    console.log('[P1.1a] 契约、版本摘要、工程状态、连线、撤销重做、框组克隆、禁止付费、真实临时落盘与并发冲突通过');
+  }
+  await checkTimelineFoundation();
   async function checkGroupedCanvasWrites() {
     // U3.4：真实工具入口 → 单次增量写入 → 重新读取临时画布。
     const board = createCanvas({ title: 'asset-groups' }, patchCtx);
@@ -11946,6 +12102,16 @@ try {
 
     async function checkResourceIsolation() {
       const owner = 'user-guard-1', other = 'user-guard-2';
+      const audioBoard = createCanvas({ title:'timeline-auth' }, {userId:owner});
+      const saveTrack = (sourcePath: string) => saveCanvas(audioBoard.id, {nodes:[{
+        id:'edit', type:'timeline', revision:1, timelineSpec:{schemaVersion:1, clips:[], audioTracks:[
+          {trackId:'t', role:'voice', startTime:0, sourcePath},
+        ]},
+      }]}, {userId:owner});
+      recordFileOwnership(guardDb, '/uploads/canvas/other.wav', other);
+      recordFileOwnership(guardDb, '/uploads/canvas/mine.wav', owner);
+      assert.throws(() => saveTrack('/uploads/canvas/other.wav'), {status:403});
+      assert.equal(saveTrack('/uploads/canvas/mine.wav').nodes.length, 1);
       const privateBoard = createCanvas({ title:'私有画布' }, { userId:other });
       const thread = createCanvasAgentConversation(guardDb, other, privateBoard.id, '私有会话');
       const post = (url: string, body: unknown) => fetch(baseUrl + url, {

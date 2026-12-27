@@ -37,10 +37,11 @@ import { coerceReferenceImageModel, referenceCapsuleLabel, referenceConnectionOr
 import { canvasSaveKind, nextCanvasSaveState } from './canvasSaveState.ts';
 import { bumpCanvasMutation, resetCanvasBridge, setCanvasAgentActivity, syncCanvasBridge } from '../../stores/useCanvasBridgeStore.ts';
 import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../../features/canvas-agent/core/operatingModel.ts';
-import { isNodeExplicitlyDeprecated, LAYOUT_GAP_X, LAYOUT_GAP_Y } from '../../features/canvas-agent/core/canvasLayout.ts';
+import { isNodeExplicitlyDeprecated, LAYOUT_GAP_X, LAYOUT_GAP_Y, TIMELINE_SIZE } from '../../features/canvas-agent/core/canvasLayout.ts';
+import { normalizeTimelineSpec, reviseTimeline, computeTimelineExportDigest, timelineSourceUrl, timelineSourceVersion } from '../timelineSpec.ts';
 import { assetFrameGeometry } from '../../features/canvas-agent/core/assetGrouping.ts';
 import { remoteMutationCandidate } from './canvasMutationMerge.ts';
-import { mergeCanvasThreeWay, normalizeNodeStacks } from './canvasConflictMerge.js';
+import { detachTimelineBindings, mergeCanvasThreeWay, normalizeNodeStacks } from './canvasConflictMerge.js';
 import {
     canOrphanOntoCurrent,
     shouldParkTaskResult,
@@ -1514,6 +1515,8 @@ let structureRevisionAtLastSuccessfulSave = 0;
 let saveCarriesIntentionalDelete = false;
 const deletedCanvasNodeIds = new Set();
 function markIntentionalStructureDelete(ids = []){
+    const removed = new Set(ids);
+    if(removed.size) detachTimelineBindings(nodes, removed);
     for(const id of ids) deletedCanvasNodeIds.add(id);
     saveCarriesIntentionalDelete = true;
 }
@@ -6487,6 +6490,8 @@ function scrubGeneratorHistoryBloat(gen){
 }
 function serializableCanvasNode(node){
     const copy = {...(node || {})};
+    if(copy.type === 'timeline') copy.timelineSpec = normalizeTimelineSpec(copy.timelineSpec);
+    if(copy.type === 'video' && copy.model === 'ffmpeg') copy.noGenConsole = true;
     if(copy.pinColor) copy.pinColor = normalizePinColor(copy.pinColor);
     if(typeof copy.locked !== 'boolean') delete copy.locked;
     // 运行时字段禁止落盘，否则重开会出现假「运行中」/编辑态残留
@@ -12074,6 +12079,13 @@ function createNodeByType(type, point, opts){
 }
 function menuAdd(type){
     closeCreateMenu();
+    if(type === 'timeline'){
+        pushUndo();
+        return addNode({
+            id:uid('timeline'), type, title:'智能剪辑', revision:1, ...menuPoint, ...TIMELINE_SIZE,
+            timelineSpec:normalizeTimelineSpec({schemaVersion:1, clips:[], audioTracks:[]}),
+        });
+    }
     if(type === 'image') addImageNode(menuPoint);
     if(type === 'imageBatch') addImageBatchNode(menuPoint);
     if(type === 'prompt') addPromptNode(menuPoint);
@@ -12173,6 +12185,7 @@ function audioRefsOnly(refs){
     return (refs || []).filter(ref => ref?.url && mediaKindForRef(ref) === 'audio');
 }
 function mediaKindForNode(node){
+    if(node?.type === 'audio') return 'audio';
     if(node?.mediaKind) return node.mediaKind;
     if(isVideoUrl(node?.url)) return 'video';
     if(isAudioUrl(node?.url)) return 'audio';
@@ -18152,6 +18165,14 @@ function refreshNodes(ids=[]){
     const nodeMap = refreshDeprecatedView();
     const uniqueIds = [...new Set((ids || []).filter(Boolean))];
     if(!uniqueIds.length) return;
+    const changed = new Set(uniqueIds);
+    for(const project of nodes){
+        if(project.type !== 'timeline' || changed.has(project.id)) continue;
+        const {clips, audioTracks} = project.timelineSpec;
+        if(changed.has(project.outputNodeId) || [...clips, ...audioTracks].some(item => changed.has(item.sourceNodeId))){
+            uniqueIds.push(project.id);
+        }
+    }
     const outputScrolls = captureOutputScrolls();
     const editing = editingFocusContext();
     applyViewport();
@@ -18401,7 +18422,7 @@ const NODE_TYPE_ICON = {
     imageRepairAgent:'wrench', batchPosterAgent:'layout-grid', nineGridAgent:'grid-3x3',
     slotsLoopVideoAgent:'clapperboard', mxShellPromptAgent:'film', mxShellPolishAgent:'wand-sparkles', mxShellPromptView:'file-text', textOutput:'file-output', deepWhiteShotAgent:'clapperboard', deepWhiteShotView:'book-open', screenwritingAgent:'pen-line', viewpointAgent:'camera', pixarAdScriptAgent:'sparkles', videoReverse:'rewind',
     rh:'cloud', msgen:'sparkles', video:'video', output:'layout-grid',
-    layerGroup:'layers'
+    layerGroup:'layers', timeline:'clapperboard'
 };
 function renderNode(node){
     normalizeApiNodeLayout(node);
@@ -18456,7 +18477,8 @@ function renderNode(node){
         else openGeneratorNodeMenu(node.id, e.clientX, e.clientY);
     };
     const title = node.type === 'image' ? 'Image' : node.type === 'prompt' ? tr('canvas.textNode') : node.type === 'loop' ? tr('canvas.loopNode') : node.type === 'promptGroup' ? (langIsEn() ? 'Prompt group' : '提示词组') : node.type === 'group' ? (langIsEn() ? 'New group' : '新建组') : node.type === 'output' ? 'Output' : node.type === 'imageBatch' ? (langIsEn() ? 'Image group' : '图片组') : node.type === 'frameStack' ? (langIsEn() ? 'Frame Stack' : '截帧集') : node.type === 'llm' ? 'LLM' : node.type === 'replicaAgent' ? '复刻 Agent' : node.type === 'imageRepairAgent' ? (langIsEn() ? 'Repair Agent' : '修图 Agent') : node.type === 'batchPosterAgent' ? 'Batch Poster Agent' : node.type === 'nineGridAgent' ? (langIsEn() ? 'Nine Grid Agent' : '九宫格 Agent') : node.type === 'slotsLoopVideoAgent' ? (langIsEn() ? 'Slots Loop Video Agent' : 'Slots 循环视频 Agent') : node.type === 'mxShellPromptAgent' ? (langIsEn() ? 'Mx-Shell Prompt Agent' : 'Mx-Shell 提示词 Agent') : node.type === 'mxShellPolishAgent' ? (langIsEn() ? 'Mx-Shell Polish Agent' : 'Mx-Shell 润色 Agent') : node.type === 'textOutput' ? textOutputKindLabel(node.kind) : node.type === 'mxShellPromptView' ? textOutputKindLabel('mxShell') : node.type === 'deepWhiteShotAgent' ? (langIsEn() ? 'DeepWhite Shot Agent' : 'DeepWhite 导演分镜 Agent') : node.type === 'deepWhiteShotView' ? textOutputKindLabel('deepWhite') : node.type === 'viewpointAgent' ? (langIsEn() ? 'Viewpoint Agent' : '视角 Agent') : node.type === 'screenwritingAgent' ? (langIsEn() ? 'Screenwriting Agent' : '编剧 Agent') : node.type === 'pixarAdScriptAgent' ? (langIsEn() ? 'Story Anim Storyboard Agent' : '故事动画分镜 Agent') : node.type === 'videoReverse' ? '视频反推' : node.type === 'rh' ? 'RunningHub' : node.type === 'msgen' ? tr('canvas.modelscopeGenerate') : node.type === 'video' ? tr('canvas.videoGenerateNode') : tr('canvas.apiGenerate');
-    const displayTitle = node.type === 'layerGroup' ? layerGroupTitle(node) : node.type === 'image' && node.url ? nodeTitleForMedia(node) : title;
+    const displayTitle = node.type === 'timeline' ? escapeHtml(node.title || '智能剪辑')
+        : node.type === 'layerGroup' ? layerGroupTitle(node) : node.type === 'image' && node.url ? nodeTitleForMedia(node) : title;
     // 运行状态徽章：含单节点失败与级联失败
     const showStatus = ['generator','msgen','llm','rh','replicaAgent','imageRepairAgent','batchPosterAgent','nineGridAgent','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','deepWhiteShotAgent','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','videoReverse','layerGroup'].includes(node.type) && node.runStatus
         && node.runStatus !== 'idle'
@@ -18519,7 +18541,7 @@ function renderNode(node){
     }
     const body = document.createElement('div');
     body.className = 'node-body';
-    if(node.type === 'image') {
+    if(node.type === 'image' || node.type === 'audio') {
         const pendingOnly = !node.url && (node._pending || []).length;
         if(pendingOnly) {
             const pendingHtml = (node._pending || []).map(p => outputPendingHtml(p)).join('');
@@ -18794,6 +18816,7 @@ function renderNode(node){
     if(node.type === 'videoReverse') body.appendChild(renderVideoReverseBody(node));
     if(node.type === 'msgen') body.appendChild(renderMsGenBody(node));
     if(node.type === 'video') body.appendChild(renderVideoBody(node));
+    if(node.type === 'timeline') renderTimelineBody(body, node);
     if(node.type === 'rh') body.appendChild(renderRhBody(node));
     if(node.type === 'layerGroup') {
         body.classList.add('layer-group-body');
@@ -18890,9 +18913,9 @@ function renderNode(node){
         if(!isNodeDragSurface(e.target)) return;
         startNodeDrag(e, node);
     };
-    const canInput = ['generator','output','llm','msgen','video','rh','replicaAgent','imageRepairAgent','batchPosterAgent','nineGridAgent','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','deepWhiteShotAgent','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','textOutput','videoReverse','frameStack','loop','imageBatch','layerGroup'].includes(node.type);
+    const canInput = ['timeline','generator','output','llm','msgen','video','rh','replicaAgent','imageRepairAgent','batchPosterAgent','nineGridAgent','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','deepWhiteShotAgent','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','textOutput','videoReverse','frameStack','loop','imageBatch','layerGroup'].includes(node.type);
     // 框组只做视觉框选，无左右端口；连线走框内节点自身
-    const canOutput = ['image','prompt','loop','promptGroup','generator','llm','msgen','video','rh','replicaAgent','imageRepairAgent','videoReverse','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','textOutput','mxShellPromptView','deepWhiteShotAgent','deepWhiteShotView','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','frameStack','imageBatch','layerGroup'].includes(node.type);
+    const canOutput = ['timeline','audio','image','prompt','loop','promptGroup','generator','llm','msgen','video','rh','replicaAgent','imageRepairAgent','videoReverse','slotsLoopVideoAgent','mxShellPromptAgent','mxShellPolishAgent','textOutput','mxShellPromptView','deepWhiteShotAgent','deepWhiteShotView','screenwritingAgent','viewpointAgent','pixarAdScriptAgent','frameStack','imageBatch','layerGroup'].includes(node.type);
     // 图片组内子图：连线走组节点，子图两侧不显示端口圆点
     const hidePorts = node.type === 'image' && Boolean(imageBatchOwningImage(node.id));
     if(hidePorts) el.classList.add('in-image-batch');
@@ -19334,6 +19357,7 @@ function syncOutputNodeThumbVars(el, node){
     el.style.setProperty('--output-thumb-min', `${thumbMin}px`);
 }
 function defaultNodeSize(type){
+    if(type === 'timeline') return {...TIMELINE_SIZE};
     if(type === 'image') return {w:260, h:260};
     if(type === 'prompt') return {w:260, h:0};
     if(type === 'loop') return {w:336, h:0};
@@ -25584,7 +25608,7 @@ function isGenConsoleNode(node){
 }
 /** 上传视频节点：仍是 video 图台，但不弹出底栏生成控制台 */
 function nodeShowsGenDock(node){
-    return Boolean(isGenConsoleNode(node) && !node?.noGenConsole);
+    return Boolean(isGenConsoleNode(node) && !node.noGenConsole && node.model !== 'ffmpeg');
 }
 const MAX_GEN_PREVIEW = 120;
 const MAX_GEN_HISTORY = 120;
@@ -26402,6 +26426,7 @@ function showGenHistoryPendingDetail(node, pending){
 // Upgrades are server-authored history entries. Never echo them through a second local PUT.
 const upgradingVideos = new Set();
 async function watchVideoUpgrade(node, source, resolution, taskId){
+    if(!taskId && (node.noGenConsole || node.model === 'ffmpeg')) return;
     const key = source.artifactId + ':' + resolution;
     if(upgradingVideos.has(key)) return;
     const ownership = captureCanvasOwner();
@@ -29010,7 +29035,7 @@ function remountImageGenDock(node){
         };
     })();
     removeImageGenDock();
-    if(!board || !node || !isGenConsoleNode(node)) return;
+    if(!board || !nodeShowsGenDock(node)) return;
     const host = document.createElement('div');
     host.className = 'image-gen-dock-host';
     host.dataset.imageDockFor = node.id;
@@ -35864,6 +35889,74 @@ function syncTextNodeChrome(){
         remountTextFormatBar(only);
     }
 }
+function timelineMediaKind(node){
+    if(node?.type === 'video' || node?.type === 'audio') return node.type;
+    return node?.type === 'image' ? mediaKindForNode(node) : '';
+}
+function timelineSummary(project){
+    const spec = project.timelineSpec;
+    const byId = new Map(nodes.map(n => [n.id, n]));
+    const output = byId.get(project.outputNodeId);
+    const missing = new Set();
+    const versions = [...spec.clips, ...spec.audioTracks].map(item => {
+        if(item.sourcePath){
+            if(isMissingAssetUrl(item.sourcePath)) missing.add(item.sourcePath);
+            return item.sourcePath;
+        }
+        const source = byId.get(item.sourceNodeId);
+        const version = timelineSourceVersion(source);
+        if(!version || isMissingAssetUrl(timelineSourceUrl(source))
+            || timelineMediaKind(source) !== ('clipId' in item ? 'video' : 'audio')) missing.add(item.sourceNodeId);
+        return version;
+    });
+    const exported = output?.type === 'video' && output.model === 'ffmpeg' && output.sourceTimelineId === project.id
+        && output.url && !isMissingAssetUrl(output.url);
+    const synced = exported && !missing.size && output.exportedRevision === project.revision
+        && output.exportDigest === computeTimelineExportDigest(spec, versions);
+    return { missing:missing.size, status:!exported ? '未导出' : synced ? '已同步' : '工程已更新待重导' };
+}
+// 连线不改片段顺序。用户可重复选择同一素材，每次明确追加才生成新的片段或音轨。
+function appendTimelineSource(project, source){
+    if(project.locked || !timelineSourceVersion(source) || !nodes.includes(project) || !nodes.includes(source)
+        || !connections.some(c => c.from === source.id && c.to === project.id)) return;
+    const kind = timelineMediaKind(source);
+    if(!['video','audio'].includes(kind)) return;
+    const spec = normalizeTimelineSpec(project.timelineSpec);
+    if(kind === 'video') spec.clips.push({clipId:uid('clip'), sourceNodeId:source.id, inSec:0});
+    else spec.audioTracks.push({trackId:uid('track'), sourceNodeId:source.id, role:'bgm', startTime:0});
+    const updated = reviseTimeline(project, spec);
+    pushUndo();
+    Object.assign(project, updated);
+    refreshNodes([project.id]);
+    scheduleSave();
+}
+function renderTimelineBody(body, project){
+    const {clips, audioTracks, fps} = project.timelineSpec;
+    const {status, missing} = timelineSummary(project);
+    const connected = new Set(connections.filter(c => c.to === project.id).map(c => c.from));
+    const sources = nodes.filter(n => connected.has(n.id) && ['video','audio'].includes(timelineMediaKind(n))
+        && timelineSourceVersion(n) && !isMissingAssetUrl(timelineSourceUrl(n)));
+    body.classList.add('timeline-summary');
+    body.innerHTML = `<strong>${clips.length} 个片段　${audioTracks.length} 条音轨</strong>
+        <div>版本 ${project.revision} · ${fps} fps　${status}</div>
+        ${missing ? `<div class="timeline-missing" role="status">缺失源素材 · ${missing} 项</div>` : ''}`;
+    if(project.locked) return;
+    if(!sources.length){
+        body.insertAdjacentHTML('beforeend','<div>从左侧连入视频或音频后可追加素材</div>');
+        return;
+    }
+    const row = document.createElement('div');
+    row.className = 'timeline-append';
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', '已连接素材');
+    sources.forEach((n, i) => select.add(new Option(n.title || n.name || n.id, String(i))));
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = '追加素材';
+    button.onclick = () => appendTimelineSource(project, sources[select.selectedIndex]);
+    row.append(select, button);
+    body.appendChild(row);
+}
 function renderVideoBody(node){
     const wrap = document.createElement('div');
     wrap.className = 'generator-body gen-stage-only';
@@ -40018,7 +40111,7 @@ const checkingVideoInputs = new WeakMap();
 async function runVideoNode(nodeId, opts={}){
     const ownership = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
-    if(!node || isNodeDisabled(node)) return;
+    if(!node || node.model === 'ffmpeg' || node.noGenConsole || isNodeDisabled(node)) return;
     // 防连点/重入：进行中勿再开一批
     if(!opts.cascade && (agentPendingCount(nodeId) > 0 || node.running)) return;
     if(!opts.agent){
@@ -40129,7 +40222,7 @@ async function runVideoNode(nodeId, opts={}){
             try { checked = videoSubmission(node, current, cap.mentionSyntax); }
             catch(error){ rejectCanvasAgentPrecondition(node, error.message, opts); return; }
         }
-        if(parameterVersion() !== checkedParams || modelProfile(node.model)?.id !== cap.id ||
+        if(node.noGenConsole || node.model === 'ffmpeg' || parameterVersion() !== checkedParams || modelProfile(node.model)?.id !== cap.id ||
             (checked?.prompt ?? composeGeneratorPrompt(node, current)) !== prompt ||
             (checked ? checked.signature !== submission.signature :
                 JSON.stringify(current.flatMap(s => s.refs || []).map(r => r.url)) !== JSON.stringify(allRefs.map(r => r.url)))){
@@ -40437,6 +40530,7 @@ function canvasRunTypes(){
 }
 // reason 只给提案卡片看。写进节点会变成画布状态，和「只展示」相反。
 const CANVAS_AGENT_PROTECTED_NODE_KEYS = new Set([
+    'timelineSpec','revision','outputNodeId','sourceTimelineId','exportedRevision','exportDigest','noGenConsole',
     'id','type','x','y','locked','running','runStatus','runError','_pending','_cascadeIdx',
     '_cascadeFailed','_agentStopRequested','_batchProgress','reason','agentConversationId',
     '__proto__','prototype','constructor',
@@ -40867,7 +40961,7 @@ export function executeCanvasAgentNodeSkill(nodeId, onSubmitted, verifyApproval,
         try { assertAgentNodeUnlocked(node, '重新运行或重抽'); }
         catch(error) { return Promise.reject(error); }
     }
-    if(!canvasRunTypes().includes(node.type)){
+    if(!canvasRunTypes().includes(node.type) || (node.type === 'video' && (node.model === 'ffmpeg' || node.noGenConsole))){
         return rejectCanvasAgentExecution(node, canvasAgentNotExecutableMessage(node));
     }
     let settled = false, submitted = false;
@@ -41145,13 +41239,13 @@ function canvasWorkflowEdges(){
     connections.forEach(c => {
         const from = nodes.find(n => n.id === c.from);
         const to = nodes.find(n => n.id === c.to);
-        if(!from || !to || !runTypes.includes(from.type)) return;
+        if(!from || !to || !runTypes.includes(from.type) || (from.type === 'video' && !nodeShowsGenDock(from))) return;
         // gen→gen 只作参考图连线，不进工作流级联（避免「一键运行 2 个节点」）
         if(runTypes.includes(to.type)) return;
         if(to.type === 'output'){
             connections.filter(cc => cc.from === to.id).forEach(cc => {
                 const next = nodes.find(n => n.id === cc.to);
-                if(next && runTypes.includes(next.type)) direct.push([from.id, next.id]);
+                if(next && runTypes.includes(next.type) && (next.type !== 'video' || nodeShowsGenDock(next))) direct.push([from.id, next.id]);
             });
         }
     });
@@ -41187,6 +41281,7 @@ function computeConnectedWorkflowOrder(anchorId){
 async function runCanvasGenerate(nodeId){
     const owner = captureCanvasOwner();
     const node = nodes.find(n => n.id === nodeId);
+    if(node?.type === 'video' && (node.noGenConsole || node.model === 'ffmpeg')) return;
     if(!node || isNodeDisabled(node) || cascadeRunningIds.has(nodeId)) return;
     // 只有手动点击的节点实际提交后才通知面板。切板后丢弃迟到的回调。
     const onSubmitted = () => {
@@ -41218,7 +41313,7 @@ function computeCascadeOrder(targetId){
         if(visited.has(id)) return;
         visited.add(id);
         const node = nodes.find(n => n.id === id);
-        if(!node) return;
+        if(!node || (node.type === 'video' && !nodeShowsGenDock(node))) return;
         // 找该节点的上游：跳过 gen→gen 参考连线，只把经 Output/非生成节点桥接的当真工作流依赖
         connections.filter(c => c.to === id).forEach(c => {
             const from = nodes.find(n => n.id === c.from);
@@ -41585,6 +41680,10 @@ function purgeNodeFromGroups(nodeId){
 function consumerNeighborIdsAfterDelete(deletedIds){
     const del = deletedIds instanceof Set ? deletedIds : new Set([...(deletedIds || [])].filter(Boolean));
     const out = new Set();
+    for(const n of nodes){
+        if(n.type === 'timeline' && (del.has(n.outputNodeId)
+            || [...n.timelineSpec.clips, ...n.timelineSpec.audioTracks].some(s => del.has(s.sourceNodeId)))) out.add(n.id);
+    }
     connections.forEach(c => {
         if(del.has(c.from) && c.to && !del.has(c.to)) out.add(c.to);
     });
@@ -41651,7 +41750,7 @@ function deleteConnection(id, event){
     syncGeneratorInputs();
     const refreshIds = [removed.from, removed.to].filter(nid => {
         const n = nodes.find(x => x.id === nid);
-        return n && (isGeneratorLikeNode(n) || n.type === 'loop');
+        return n && (isGeneratorLikeNode(n) || n.type === 'loop' || n.type === 'timeline');
     });
     commitStructureDomPatch({ refreshIds });
     if(removed.to) resyncGenFrameAfterLinkChange(removed.to);
@@ -47245,7 +47344,13 @@ function applyCanvasHistoryState(state){
     try { removeSelectionActionBar(); } catch(_) {}
     try { closeGenHistoryPanel(); } catch(_) {}
     try { closeLinkCreateMenu(); } catch(_) {}
+    const previous = new Map(nodes.filter(n => n.type === 'timeline').map(n => [n.id, n]));
     nodes = Array.isArray(state?.nodes) ? state.nodes : [];
+    // 撤销的是剪辑内容，不能把工程版本号回退到已导出的旧版本。
+    for(const n of nodes){
+        if(n.type !== 'timeline' || !previous.has(n.id)) continue;
+        n.revision = reviseTimeline(previous.get(n.id), n.timelineSpec).revision;
+    }
     connections = Array.isArray(state?.connections) ? state.connections : [];
     if(canvas && state?.stacks) canvas.settings = {...canvas.settings, stacks:state.stacks};
     restoreVideoRuntime();
@@ -47294,6 +47399,16 @@ function performRedo(){
 function cloneNode(n, dx, dy){
     const copy = JSON.parse(JSON.stringify(serializableCanvasNode(n)));
     copy.id = uid(n.type);
+    // 单独复制不继承原工程的写回目标。整组复制在 ID 映射齐备后再绑定。
+    if(copy.type === 'timeline'){
+        copy.revision = 1;
+        delete copy.outputNodeId;
+    }
+    if(copy.sourceTimelineId){
+        delete copy.sourceTimelineId;
+        delete copy.exportedRevision;
+        delete copy.exportDigest;
+    }
     for(const field of ['workspaceDocKey','workspaceDocPath','workspaceDocVersion','projectedFromWorkspace']){
         delete copy[field];
         if(copy.scriptMeta && typeof copy.scriptMeta === 'object') delete copy.scriptMeta[field];
@@ -47324,6 +47439,7 @@ function duplicateNodeKeepingUpstream(nodeId){
     nodes.push(copy);
     connections.forEach(conn => {
         if(conn.to !== node.id) return;
+        if(node.sourceTimelineId === conn.from) return;
         connections.push({id: uid('c'), from: conn.from, to: copy.id});
     });
     selected.clear();
@@ -47363,7 +47479,25 @@ function expandWithGroupMembers(sourceNodes){
     return [...expanded.values()];
 }
 // 模板、Alt 拖拽、Ctrl+D 和剪贴板都在 idMap 齐备后重写。仅替换完整插桩，保留组外引用。
-function remapClonedReferences(copy, idMap){
+function remapClonedReferences(copy, idMap, original = copy){
+    if(copy.type === 'timeline'){
+        copy.revision = 1;
+        copy.timelineSpec = normalizeTimelineSpec(copy.timelineSpec);
+        for(const item of [...copy.timelineSpec.clips, ...copy.timelineSpec.audioTracks]){
+            if(idMap.has(item.sourceNodeId)) item.sourceNodeId = idMap.get(item.sourceNodeId);
+        }
+        const target = idMap.get(original.outputNodeId);
+        if(target) copy.outputNodeId = target;
+        else delete copy.outputNodeId;
+    }
+    if(original.sourceTimelineId){
+        const project = idMap.get(original.sourceTimelineId);
+        if(project) copy.sourceTimelineId = project;
+        else delete copy.sourceTimelineId;
+        // 素材 ID 和工程身份变化后，旧回执不再证明副本已同步。
+        delete copy.exportedRevision;
+        delete copy.exportDigest;
+    }
     const remapText = text => text.replace(/\{\{\s*([^{}]+?)\s*\}\}/g, (token, id) =>
         idMap.has(id) ? '{{' + idMap.get(id) + '}}' : token);
     for(const key of ['prompt','text']){
@@ -47412,8 +47546,8 @@ function duplicateNodeSet(sourceNodes, dx = 0, dy = 0, sourceEdges = connections
         idMap.set(n.id, c.id);
         return c;
     });
-    copies.forEach(c => {
-        remapClonedReferences(c, idMap);
+    copies.forEach((c, index) => {
+        remapClonedReferences(c, idMap, sourceNodes[index]);
         if(isGroupNodeType(c.type) && c.items){
             c.items = c.items.map(id => idMap.get(id)).filter(Boolean);
         }
@@ -47422,6 +47556,12 @@ function duplicateNodeSet(sourceNodes, dx = 0, dy = 0, sourceEdges = connections
     const sourceIds = new Set(sourceNodes.map(n => n.id));
     const newConnections = [];
     sourceEdges.forEach(conn => {
+        if(!sourceIds.has(conn.from) && sourceIds.has(conn.to)
+            && nodes.some(n => n.id === conn.to && n.type === 'timeline')
+            && nodes.some(n => n.id === conn.from)){
+            newConnections.push({id:uid('c'), from:conn.from, to:idMap.get(conn.to)});
+            return;
+        }
         if(!sourceIds.has(conn.from) || !sourceIds.has(conn.to)) return;
         const from = idMap.get(conn.from);
         const to = idMap.get(conn.to);
@@ -48341,6 +48481,16 @@ function canConnect(fromId, toId){
     if(!from || !to) return false;
     // 框组无端口，不能作为连线端点
     if(from.type === 'group' || to.type === 'group') return false;
+    if(to.type === 'timeline'){
+        return ['video','audio'].includes(timelineMediaKind(from)) && from.id !== to.outputNodeId
+            && from.sourceTimelineId !== to.id && !wouldCreateGeneratorCycle(fromId, toId);
+    }
+    if(from.type === 'timeline'){
+        return to.type === 'video' && to.model === 'ffmpeg'
+            && (!from.outputNodeId || from.outputNodeId === to.id)
+            && (!to.sourceTimelineId || to.sourceTimelineId === from.id)
+            && !wouldCreateGeneratorCycle(fromId, toId);
+    }
     if(to.type === 'replicaAgent'){
         if(['image','prompt','llm','frameStack','imageBatch','output','group','loop'].includes(from.type)) return true;
         if(['batchPosterAgent','nineGridAgent'].includes(from.type)) return !wouldCreateGeneratorCycle(fromId, toId);
@@ -48471,6 +48621,13 @@ function canConnect(fromId, toId){
     return CANVAS_GENERATOR_TYPES.includes(to.type) && ['image','prompt','loop','group','promptGroup','output','llm','frameStack','imageBatch'].includes(from.type);
 }
 function sanitizeConnections(){
+    // 先排除成片回接自身工程的非法边，避免环检测连同合法的工程出边一起过滤。
+    const projects = new Map(nodes.filter(n => n.type === 'timeline').map(n => [n.id, n]));
+    if(projects.size){
+        const outputs = new Map(nodes.filter(n => n.sourceTimelineId).map(n => [n.id, n.sourceTimelineId]));
+        connections = (connections || []).filter(c => !projects.has(c.to)
+            || (projects.get(c.to).outputNodeId !== c.from && outputs.get(c.from) !== c.to));
+    }
     connections = (connections || []).filter(c => canConnect(c.from, c.to));
 }
 function endDrag(event=null){

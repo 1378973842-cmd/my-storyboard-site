@@ -7,6 +7,7 @@ export const LAYOUT_TOP = 220;
 export const LAYOUT_COL_ANCHOR = 120;
 export const LAYOUT_COL_VIDEO = 1122;
 export const LAYOUT_COL_POST = 2124;
+export const TIMELINE_SIZE = { w: 400, h: 224 };
 
 const legacyRatios: Record<string, string> = {
   square: '1:1', portrait: '2:3', landscape: '3:2', portrait43: '3:4', landscape43: '4:3', story: '9:16', wide: '16:9',
@@ -14,6 +15,7 @@ const legacyRatios: Record<string, string> = {
 
 export function estimateNodeSize(node: LayoutNode): { w: number; h: number } {
   const type = autoNodeType(node);
+  if (type === 'timeline') return { ...TIMELINE_SIZE };
   if (type === 'prompt') {
     // 与 syncTextNodeFrame 一致，未手动缩放的正文节点固定按 4:5 展示。
     if (!node._userSized) return { w: 496, h: 620 };
@@ -118,6 +120,7 @@ export function deprecatedRowPosition(
 }
 
 function isPostNode(node: LayoutNode): boolean {
+  if (autoNodeType(node) === 'timeline' || (node.type === 'video' && node.model === 'ffmpeg')) return true;
   const producer = String(node.producedBy || node.toolName || node.agentTool || node.title || '');
   return /extract_video_frames|composite_video|后期|成片|合成/i.test(producer);
 }
@@ -140,7 +143,13 @@ export function resolveLanePosition(
     .filter((edge) => String(edge.to || edge.targetNodeId || '') === tempId)
     .map((edge) => findNode(String(edge.from || edge.sourceNodeId || '')))
     .filter((item): item is LayoutNode => Boolean(item));
-  const sourceVideo = upstream.find((item) => String(item.type || '') === 'video');
+  if (type === 'timeline' || node.sourceTimelineId) {
+    const spec = node.timelineSpec as { clips?: LayoutNode[]; audioTracks?: LayoutNode[] } | undefined;
+    const refs = new Set([node.sourceTimelineId, ...(spec?.clips || []).map(c => c.sourceNodeId),
+      ...(spec?.audioTracks || []).map(t => t.sourceNodeId)].filter(Boolean));
+    for (const item of nodes) if (refs.has(item.id) && !upstream.includes(item)) upstream.push(item);
+  }
+  const sourceVideo = upstream.find(item => item.type === 'timeline') || upstream.find(item => item.type === 'video');
   const isPost = isPostNode(node);
 
   let x = LAYOUT_COL_ANCHOR;
@@ -308,6 +317,7 @@ const AUTO_FLOW_NODE_ORDER: Record<string, number> = {
   pixarAdScriptAgent: 5,
   msgen: 5,
   video: 5,
+  timeline: 6,
   rh: 5,
   textOutput: 6,
   mxShellPromptView: 6,

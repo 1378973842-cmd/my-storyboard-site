@@ -67,6 +67,8 @@ export default defineConfig(({ mode }) => {
               return 'vendor-react';
             }
             if (normId.includes('/node_modules/')) {
+              // TimelineSpec uses UUID v5. Keep the home page's UUID v4 import out of canvas-engine.
+              if (normId.includes('/node_modules/uuid/')) return 'vendor-uuid';
               if (/\/node_modules\/(react|react-dom|scheduler|zustand|use-sync-external-store)\//.test(normId)) {
                 return 'vendor-react';
               }

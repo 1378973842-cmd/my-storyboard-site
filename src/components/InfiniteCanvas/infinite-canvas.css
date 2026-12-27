@@ -2841,6 +2841,12 @@ html[data-theme="light"] .nine-grid-shot-inspector-btn {
 .node-stop-btn:hover { color:var(--strong); }
 .infinite-canvas-root.theme-dark .node-stop-btn { border:none; outline:0.5px solid rgba(255,255,255,.14); background:rgba(255,255,255,.04); }
 .node-body { padding:12px; scrollbar-width:thin; }
+.timeline-node .timeline-summary { display:grid; gap:10px; align-content:start; color:var(--muted); font-size:14px; }
+.timeline-summary strong { font-size:18px; font-weight:650; color:var(--strong); }
+.timeline-summary .timeline-missing { color:#d97706; }
+.timeline-append { display:flex; align-items:center; gap:8px; }
+.timeline-append > :first-child { min-width:0; flex:1; }
+.timeline-append > button { border:1px solid currentColor; border-radius:8px; padding:6px 12px; color:var(--strong); cursor:pointer; }
 /* 远缩略鸟瞰：保留封面/状态，收起表单和次要操作，优先保证几十上百节点的可读性 */
 .infinite-canvas-root.is-zoom-far .node .node-head { height:36px; flex-basis:36px; padding:0 10px; }
 .infinite-canvas-root.is-zoom-far .node .node-title { font-size:13px; letter-spacing:.08em; }

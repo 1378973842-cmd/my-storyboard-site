@@ -68,7 +68,7 @@ export function mergeCanvasNodeLists(localList, remoteList) {
   for (const local of Array.isArray(localList) ? localList : []) {
     if (!local?.id) continue;
     const remote = remoteMap.get(local.id);
-    if (!remote || canvasNodeMergeScore(local) >= canvasNodeMergeScore(remote)) {
+    if (!remote || timelineState(local) || timelineState(remote) || canvasNodeMergeScore(local) >= canvasNodeMergeScore(remote)) {
       out.push(local);
       continue;
     }
@@ -99,7 +99,7 @@ export function enrichLiveNodesFromRemote(liveNodes, remoteList) {
   for (const local of list) {
     if (!local?.id) continue;
     const remote = remoteMap.get(local.id);
-    if (!remote || canvasNodeMergeScore(local) >= canvasNodeMergeScore(remote)) continue;
+    if (!remote || timelineState(local) || timelineState(remote) || canvasNodeMergeScore(local) >= canvasNodeMergeScore(remote)) continue;
     const keep = pickLocalEditorFields(local);
     Object.assign(local, remote, keep);
     delete local.running;
@@ -110,6 +110,42 @@ export function enrichLiveNodesFromRemote(liveNodes, remoteList) {
 }
 
 const same = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+
+// 工程与修订号、成片与回执分别是一个整体。不能按字段拼出一份从未存在过的版本。
+export function timelineState(node) {
+  if (node?.type === 'timeline') return [node.type, node.revision, node.timelineSpec, node.outputNodeId];
+  if (node?.sourceTimelineId) return [node.type, node.model, node.sourceTimelineId, node.exportedRevision, node.exportDigest, node.url];
+  return null;
+}
+
+export function validTimelineTransition(before, after) {
+  if (before?.type === 'timeline') {
+    return after.type === 'timeline' && (after.revision > before.revision ||
+      (after.revision === before.revision && same(after.timelineSpec, before.timelineSpec)));
+  }
+  if (before?.sourceTimelineId && after.sourceTimelineId) {
+    return before.sourceTimelineId === after.sourceTimelineId && after.model === 'ffmpeg'
+      && (after.exportedRevision ?? 0) >= (before.exportedRevision ?? 0);
+  }
+  return true;
+}
+
+// 删素材保留片段以便提示缺源。删工程或成片只解除另一端的绑定，不级联删媒体。
+export function detachTimelineBindings(nodes, removedIds) {
+  const changed = [];
+  for (const node of nodes) {
+    if (node?.type === 'timeline' && removedIds.has(node.outputNodeId)) {
+      delete node.outputNodeId;
+      changed.push(node);
+    } else if (node?.sourceTimelineId && removedIds.has(node.sourceTimelineId)) {
+      delete node.sourceTimelineId;
+      delete node.exportedRevision;
+      delete node.exportDigest;
+      changed.push(node);
+    }
+  }
+  return changed;
+}
 const mediaLists = new Set(['history', 'generatedOutputs', 'previewRoundUrls', 'images']);
 const mediaKey = item => item?.url || item?.id || JSON.stringify(item);
 
@@ -194,6 +230,7 @@ export function mergeCanvasThreeWay(base, local, remote, deletedNodeIds = new Se
       const right = theirs.get(id);
       if (!old) {
         // Agent 增量事件可能已提前送达同一新增项。
+        if (!edge && right && !same(timelineState(left), timelineState(right))) return null;
         if (right && Object.keys(right).some(k => Object.hasOwn(left, k) && !same(left[k], right[k]))) return null;
         result.push(right ? {...right, ...left} : left);
         continue;
@@ -201,6 +238,11 @@ export function mergeCanvasThreeWay(base, local, remote, deletedNodeIds = new Se
       if (!right) {
         if (!same(left, old)) return null;
         continue;
+      }
+      if (!edge) {
+        const original = timelineState(old), a = timelineState(left), b = timelineState(right);
+        if (!validTimelineTransition(old, left) || !validTimelineTransition(old, right)) return null;
+        if (!same(original, a) && !same(original, b) && !same(a, b)) return null;
       }
       const merged = { ...left };
       for (const field of new Set([...Object.keys(old), ...Object.keys(right)])) {
@@ -223,7 +265,8 @@ export function mergeCanvasThreeWay(base, local, remote, deletedNodeIds = new Se
       if (!before.has(id)) {
         if (!edge && deletedNodeIds.has(id)) return null;
         result.push(right);
-      } else if (edge ? !same(before.get(id), right) : !deletedNodeIds.has(id)) return null;
+      } else if (edge ? !same(before.get(id), right)
+        : !deletedNodeIds.has(id) || !same(timelineState(before.get(id)), timelineState(right))) return null;
     }
   }
   const ids = new Set(nodes.map(node => node.id));

@@ -808,6 +808,13 @@ export const InfiniteCanvasShell = memo(function InfiniteCanvasShell({
                               <span className="menu-btn-desc">从视频反推提示词</span>
                           </span>
                       </button>
+                      <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('timeline')}>
+                          <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="clapperboard" className="w-4 h-4"></i></span>
+                          <span className="menu-btn-copy">
+                              <span className="menu-btn-title">智能剪辑</span>
+                              <span className="menu-btn-desc">新建剪辑工程</span>
+                          </span>
+                      </button>
                       <div className="menu-section-title">专精工作流</div>
                       <button className="menu-btn" type="button" onClick={() => canvasWin["menuAdd"]?.('replicaAgent')}>
                           <span className="menu-btn-icon" aria-hidden="true"><i data-lucide="bot" className="w-4 h-4"></i></span>

@@ -3,6 +3,9 @@ import path from "path";
 import type Database from "better-sqlite3";
 import { v4 as uuidv4 } from "uuid";
 import { canvasEventBus } from "./canvasEventBus.js";
+import { computeTimelineExportDigest, normalizeTimelineSpec, timelineSourceVersion } from "../lib/timelineSpec.js";
+import { detachTimelineBindings, timelineState, validTimelineTransition } from "../lib/infiniteCanvas/canvasConflictMerge.js";
+import { canAccessUploadPath } from "./canvasGenerations.js";
 
 const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -735,6 +738,64 @@ export function getCanvasMeta(id: string, ctx?: CanvasAccessContext | null) {
   };
 }
 
+type StoredNode = Record<string, unknown>;
+
+/** PUT 使用整板基线，PATCH 的工程改动只能从当前修订前进一版。整批校验后才写盘。 */
+function checkTimelineWrites(previous: StoredNode[], next: StoredNode[], ctx: CanvasAccessContext | null | undefined,
+  mode: 'put' | 'unversioned' | 'patch') {
+  const hasTimeline = (n: StoredNode) => n?.type === 'timeline' || n?.timelineSpec !== undefined
+    || n?.sourceTimelineId !== undefined || n?.exportedRevision !== undefined || n?.exportDigest !== undefined;
+  if (!previous.some(hasTimeline) && !next.some(hasTimeline)) return;
+  const before = new Map(previous.map(n => [n?.id, n]));
+  const after = new Map(next.map(n => [n?.id, n]));
+  const conflict = () => { throw Object.assign(new Error('剪辑工程或成片版本冲突，请刷新后再试'), { status: 409 }); };
+  if (after.size !== next.length) conflict();
+  for (const old of previous) {
+    if (!timelineState(old)) continue;
+    const node = after.get(old.id);
+    if (mode === 'unversioned' && JSON.stringify(timelineState(old)) !== JSON.stringify(timelineState(node))) conflict();
+    if (node && old.sourceTimelineId && !node.sourceTimelineId && after.has(old.sourceTimelineId)) conflict();
+    if (node && old.type === 'timeline' && old.outputNodeId && old.outputNodeId !== node.outputNodeId && after.has(old.outputNodeId)) conflict();
+  }
+  for (const node of next) {
+    const old = before.get(node?.id);
+    if (!hasTimeline(node) && !timelineState(old)) continue;
+    if (typeof node.id !== 'string' || !node.id.trim()) throw new Error('剪辑节点 ID 无效');
+    if (node.type === 'timeline') {
+      const spec = normalizeTimelineSpec(node.timelineSpec);
+      if (!Number.isSafeInteger(node.revision) || Number(node.revision) < 1) throw new Error('剪辑工程版本无效');
+      if (old && (old.type !== 'timeline' || (mode === 'patch' && Number(node.revision) > Number(old.revision) + 1))) conflict();
+      if (node.outputNodeId !== undefined && (typeof node.outputNodeId !== 'string' || after.get(node.outputNodeId)?.sourceTimelineId !== node.id)) conflict();
+      for (const track of spec.audioTracks) {
+        if (track.sourcePath && (!metaDb || !ctx?.userId || !canAccessUploadPath(metaDb, track.sourcePath, ctx.userId))) {
+          throw Object.assign(new Error('剪辑音轨无权访问'), { status: 403 });
+        }
+      }
+      node.timelineSpec = spec;
+      node.title = String(node.title || '').trim() || '智能剪辑';
+    } else if (node.timelineSpec !== undefined) throw new Error('仅剪辑工程可存储 TimelineSpec');
+    if (node.sourceTimelineId !== undefined || node.exportedRevision !== undefined || node.exportDigest !== undefined) {
+      const project = after.get(node.sourceTimelineId);
+      if (node.type !== 'video' || node.model !== 'ffmpeg' || project?.type !== 'timeline' || project.outputNodeId !== node.id) conflict();
+      if (node.exportedRevision !== undefined || node.exportDigest !== undefined) {
+        if (!Number.isSafeInteger(node.exportedRevision) || Number(node.exportedRevision) < 1
+          || Number(node.exportedRevision) > Number(project.revision) || typeof node.exportDigest !== 'string' || !node.exportDigest.trim()) conflict();
+        // 旧成片可留在画布上对照。覆盖既有回执时，同时复核工程版本和有序素材版本。
+        if (old?.sourceTimelineId && (old.exportDigest !== node.exportDigest
+          || old.exportedRevision !== node.exportedRevision || old.url !== node.url)) {
+          const spec = normalizeTimelineSpec(project.timelineSpec);
+          const versions = [...spec.clips, ...spec.audioTracks].map(item =>
+            'sourcePath' in item && item.sourcePath || timelineSourceVersion(after.get(item.sourceNodeId)));
+          if (node.exportedRevision !== project.revision || versions.includes('')
+            || node.exportDigest !== computeTimelineExportDigest(spec, versions)) conflict();
+        }
+      }
+      node.noGenConsole = true;
+    }
+    if (!validTimelineTransition(old, node)) conflict();
+  }
+}
+
 export function saveCanvas(
   id: string,
   payload: {
@@ -810,6 +871,8 @@ export function saveCanvas(
         `[canvas-store] blocked suspicious shrink for ${id} (nodes ${existingNodeCount}->${incomingCount}, urls ${existingUrlCount}->${incomingUrlCount})`
       );
     } else {
+      checkTimelineWrites(doc.nodes as StoredNode[], incomingNodes as StoredNode[], ctx,
+        payload.base_updated_at === current ? 'put' : 'unversioned');
       doc.nodes = incomingNodes;
     }
   }
@@ -852,6 +915,7 @@ export function patchCanvas(
   const doc = getCanvas(id, true, ctx);
   const baseUpdatedAt = doc.updated_at;
   const nodes = Array.isArray(doc.nodes) ? doc.nodes as Array<Record<string, unknown>> : [];
+  const previous = nodes.map(n => timelineState(n) ? { ...n } : { id:n?.id, type:n?.type });
   const connections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
   const mutated = new Map<string, Record<string, unknown>>();
   const removedNodeIds: string[] = [];
@@ -938,6 +1002,10 @@ export function patchCanvas(
     }
   }
 
+  if (removedNodeIds.length) {
+    for (const item of detachTimelineBindings(nodes, new Set(removedNodeIds))) mutated.set(String(item.id), item);
+  }
+  checkTimelineWrites(previous, nodes, ctx, 'patch');
   doc.nodes = nodes;
   doc.connections = connections;
   const saved = writeDoc(doc);
