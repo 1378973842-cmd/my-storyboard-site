@@ -10414,11 +10414,28 @@ async function checkVideoFrameContext() {
   const video = { duration: 5, currentTime: 0, dataset: {}, pause: () => actions.push('pause') };
   player.bindVideoFrameControls(shell, video, { id: 'vid_source' });
   const click = (button: unknown) => bar.onclick({ stopPropagation() {}, target: { closest: () => button } });
+  assert.equal(rate.textContent, '≈ 第1帧 · 24 fps');
   await click(rate);
   await click({ dataset: { frameStep: '1' } });
   assert.deepEqual(actions, ['pause', 'seek', 'paint']);
   assert.equal(video.currentTime, 1 / 25);
   assert.equal(rate.textContent, '≈ 第2帧 · 25 fps');
+
+  const editing = { id:'edit', type:'timeline', timelineSpec:{fps:30} };
+  player.nodes.push(editing);
+  for (const [fields, fps] of [
+    [{ fps:30 }, 30], [{ sourceTimelineId:'edit' }, 30], [{ fps:0, sourceTimelineId:'edit' }, 30],
+    [{ fps:20, sourceTimelineId:'edit' }, 20], [{ fps:29.97 }, 29.97],
+  ] as const) {
+    const output = { ...video, currentTime:0, dataset:{} };
+    player.bindVideoFrameControls(shell, output, { id:'out', type:'video', model:'ffmpeg', ...fields });
+    await click(rate);
+    await click({ dataset: { frameStep:'1' } });
+    assert.ok(Math.abs(output.currentTime - 1 / fps) < 1e-6);
+    assert.equal(rate.textContent, '第2帧 · ' + fps + ' fps');
+  }
+  player.nodes.pop();
+  console.log('[P1.1.1] 播放器成片 / 工程回退 30 fps、节点优先 20 fps、29.97 fps 逐帧与普通视频 24 fps 估算通过');
 
   const context = frame(82 / 24);
   assert.deepEqual(context, { nodeId: 'vid_source', timecode: '00:03.417', sourceFrame: 83, fps: 24 });
@@ -10825,7 +10842,7 @@ try {
     const group = { id:'g', type:'group', x:0, y:0, items:['v','p','o','a'] };
     const data = [v, a, project, output, group];
     // 抽取真实引擎函数。只替代 DOM、保存和网络出口，付费入口一旦越过前置保护就会失败。
-    const fns = ['menuAdd','serializableCanvasNode','serializableCanvasNodes','timelineMediaKind','mediaKindForNode',
+    const fns = ['menuAdd','slimHistoryEntryForSave','serializableCanvasNode','serializableCanvasNodes','timelineMediaKind','mediaKindForNode',
       'appendTimelineSource','timelineSummary','canConnect','wouldCreateGeneratorCycle','sanitizeConnections',
       'cloneCanvasHistoryPayload','pushUndo','canRestoreCanvasHistory','snapshotCanvasState','performUndo','performRedo',
       'applyCanvasHistoryState','cloneNode','remapClonedReferences','remapGroupLinks','duplicateNodeSet','isGroupNodeType',
@@ -10846,7 +10863,7 @@ try {
       ${fns}
       return { sanitizeConnections, timelineSummary, duplicateNodeSet, expandWithGroupMembers, runVideoNode, nodeShowsGenDock,
         read:()=>({nodes:serializableCanvasNodes(), connections}), get:id=>nodes.find(n=>n.id===id),
-        performUndo, performRedo, appendTimelineSource, menuAdd };
+        pushUndo, applyCanvasHistoryState, performUndo, performRedo, appendTimelineSource, menuAdd };
     `);
     const make = (list: unknown[], links: unknown[]) => harness(structuredClone(list), structuredClone(links), timeline, TIMELINE_SIZE);
     const api = make([...data, {id:'upload',type:'video',noGenConsole:true}],
@@ -10933,8 +10950,9 @@ try {
     patchCanvas(board.id,[{op:'remove_node',nodeId:'o'}],patchCtx);
     assert.equal((getCanvas(board.id,false,patchCtx).nodes[2] as timeline.TimelineProject).outputNodeId,undefined);
     console.log('[P1.1a] 契约、版本摘要、工程状态、连线、撤销重做、框组克隆、禁止付费、真实临时落盘与并发冲突通过');
+    return make;
   }
-  await checkTimelineFoundation();
+  const makeHistory = await checkTimelineFoundation();
   async function checkGroupedCanvasWrites() {
     // U3.4：真实工具入口 → 单次增量写入 → 重新读取临时画布。
     const board = createCanvas({ title: 'asset-groups' }, patchCtx);
@@ -10968,7 +10986,7 @@ try {
       assert.equal(writes.length, count + 1);
       assert.equal(receipt.createdNodes.length, nodes.length);
       assert.deepEqual(ctx.liveCreatedNodeIds, Object.values(receipt.idMap));
-      const ops = writes[count];
+      const ops = writes[count].filter(op => op.op !== 'add_edges');
       assert.ok(ops.every(op => op.op === 'upsert_node' || op.op === 'patch_node'));
       assert.deepEqual(notices.at(-1)!.map(n => n.id), ops.map(op => op.op === 'upsert_node' ? op.node.id : op.nodeId));
       return receipt.idMap as Record<string, string>;
@@ -11021,6 +11039,69 @@ try {
     await assert.rejects(create(shot('x'), shot('y')), error => error === conflict);
     assert.equal(notices.length, count);
     assert.deepEqual(read(), saved);
+    rejectWrite = false;
+    // 同一次真实工具写入中切换框成员、重新排版和保留旧图。手动框与托管框均可换位。
+    const v1 = { ...first, id:'v1', x:144, y:276, prompt:'旧图', url:'/uploads/v1.png', history:['/uploads/v1.png'] };
+    const peer = { ...first, id:'peer', x:760, y:276 };
+    const group = { ...frame, id:'group', items:['v1','peer'], x:120, y:220, w:1300, h:824 };
+    const replace = { ...character('v2'), initialParams:{ prompt:'返工', replacesNodeId:'image:v1', ratio:'1:1' } };
+    const reset = (nodes:AssetNode[]) => saveCanvas(board.id, { nodes, connections:[] }, patchCtx);
+    const find = (id:string) => read().nodes.find(n => n.id === id)!;
+    for (const owner of [group, { ...group, name:'手工框', agentGroup:undefined }]) {
+      reset([v1,peer,owner]);
+      const before = {id:board.id,...read()};
+      const {v2} = await create(replace);
+      const after = {id:board.id,...read()};
+      const old = find('v1'), next = find(v2), g = find('group');
+      assert.deepEqual(g.items,[v2,'peer']);
+      assert.equal(g.agentGroup?.key,owner.agentGroup?.key);
+      assert.deepEqual([old.prompt,old.url,old.history,old.deprecated,old.supersededBy],['旧图',v1.url,v1.history,true,v2]);
+      const expected = assetFrameGeometry(new Map(after.nodes.map(n => [n.id,n])),owner,[next,find('peer')]);
+      assert.deepEqual([g.x,g.y,g.w,g.h],[expected.x,expected.y,expected.w,expected.h]);
+      assert.notEqual(g.w,owner.w);
+      assert.ok(next.x >= g.x && next.y >= g.y && next.x + estimateNodeSize(next).w <= g.x + g.w
+        && next.y + estimateNodeSize(next).h <= g.y + g.h && next.x + estimateNodeSize(next).w <= find('peer').x);
+      assert.ok(old.y >= g.y + g.h || old.y + estimateNodeSize(old).h <= g.y
+        || old.x >= g.x + g.w || old.x + estimateNodeSize(old).w <= g.x);
+      const local = structuredClone(before);
+      local.nodes[1].title = '手动改名';
+      const merged = mergeCanvasThreeWay(before,local,after);
+      assert.equal(merged.nodes[1].title,'手动改名');
+      assert.deepEqual(merged.nodes.find(n => n.id === g.id).items,[v2,'peer']);
+      const deleted = { ...before, nodes:before.nodes.filter(n => n.id !== 'peer') };
+      assert.equal(mergeCanvasThreeWay(before,deleted,after,new Set(['peer'])),null);
+      local.nodes[2].items = ['peer'];
+      assert.equal(mergeCanvasThreeWay(before,local,after),null);
+      const history = makeHistory(before.nodes,[]);
+      history.pushUndo();
+      history.applyCanvasHistoryState(after);
+      history.performUndo();
+      assert.deepEqual(history.get('group').items,['v1','peer']);
+      assert.equal(history.get(v2),undefined);
+      history.performRedo();
+      assert.deepEqual(history.get('group').items,[v2,'peer']);
+      assert.ok(history.get(v2) && history.get('v1'));
+    }
+    reset([v1,peer,group]);
+    const { shotRef } = await create({ ...character('shotRef'), initialParams:{prompt:'{{v1}} 的新镜头'} });
+    assert.deepEqual(find('group'),group);
+    assert.deepEqual(find('v1'),v1);
+    assert.ok(read().connections.some(e => e.from === 'v1' && e.to === shotRef));
+    reset([v1,{ ...peer, x:2300 }]);
+    const {v2} = await create(replace);
+    assert.ok(!read().nodes.some(n => n.type === 'group'));
+    assert.deepEqual([find(v2).x,find(v2).y],[v1.x + estimateNodeSize(v1).w + 120,v1.y]);
+    const lockedFrame = { ...group,locked:true };
+    reset([v1,peer,lockedFrame]);
+    await create(replace);
+    assert.deepEqual(find('group'),lockedFrame);
+    assert.deepEqual(find('v1'),v1);
+    reset([v1,{ ...peer,locked:true },group]);
+    await create(replace);
+    assert.deepEqual(find('group'),group);
+    assert.deepEqual(find('v1'),v1);
+    assert.deepEqual(find('peer'),{ ...peer,locked:true });
+    console.log('[P1.1.1] 托管/手动框换位、旧图保留与避让、仅引用、未分组、锁定回退、三方合并与撤销重做通过');
     assert.match(liveRouteSource, /patchOps\.push\(\.\.\.groupedCreationOps\([\s\S]*?patchAgentCanvas\(conversation\.canvas_id, patchOps/);
     assert.match(liveRouteSource, /status === 409\) throw error;\s*console\.warn\('\[canvas-agent\] direct canvas write failed/);
     console.log('[U3.4] 分组原子落板、最小差量、手动保护、指纹与连线、校验失败及 409 通过');
@@ -16029,6 +16110,8 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
   assert.notEqual(first.exportDigest, second.exportDigest);
   assert.notEqual(first.videoUrl, second.videoUrl);
   const refreshed = verify(second, 2);
+  assert.equal(refreshed.fps, 30);
+  assert.equal(second.fps, 30);
   assert.deepEqual(refreshed.previewRoundUrls, [first.videoUrl, second.videoUrl]);
   assert.equal(refreshed.primaryPinned, false);
   inspect(second.videoUrl, 160, 90, '30/1');
@@ -16041,6 +16124,7 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
   const fork = await render();
   assert.notEqual(fork.outputNodeId, oldId);
   const active = verify(fork, 2);
+  assert.equal(active.fps, 30);
   assert.notEqual(active.y, locked.y);
   assert.deepEqual(node(oldId), locked);
   assert.deepEqual(active.previewRoundUrls, [fork.videoUrl]);
@@ -16262,6 +16346,8 @@ async function checkTimelineAgent(projectRoot: string, db: InstanceType<typeof D
   const info = JSON.parse(execFileSync(probe,['-v','error','-select_streams','v:0','-show_streams','-of','json',
     path.join(projectRoot,'public',legacy.videoUrl)],{encoding:'utf8'})).streams[0];
   assert.deepEqual([info.width,info.height,info.avg_frame_rate],[128,80,'20/1']);
+  assert.equal(nodes().find(n => n.id === legacy.nodeId)?.fps,20);
+  console.log('[P1.1.1] FFprobe 与落盘帧率一致，工程重导及锁定分叉 30 fps、legacy 20 fps');
   console.log('[P1.1c] 双向详情、依赖去重与摘除、403/409、同节点 v3 重导、新旧回执及 legacy 128×80 @20 通过');
 }
 

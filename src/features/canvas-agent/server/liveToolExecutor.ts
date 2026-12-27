@@ -704,9 +704,9 @@ export function groupedCreationOps(
   const before = new Map(existing.map(node => [node.id, node]));
   const ops: CanvasPatchOp[] = [];
   // 实时路径已有真实连线；兼容路径的连线已插桩到提示词，只在副本上解析。
-  const sourcesOf = (video: AssetNode) => autoEdges
-    ? autoEdges.filter(edge => edge.to === video.id).map(edge => String(edge.from))
-    : collectReferencedNodeIds({ ...video }, {});
+  const sourcesOf = (node: AssetNode) => autoEdges
+    ? autoEdges.filter(edge => edge.to === node.id).map(edge => String(edge.from))
+    : collectReferencedNodeIds({ ...node }, {});
   for (const node of planAssetGroups(existing as AssetNode[], assets, sourcesOf)) {
     const old = before.get(node.id);
     if (!old) {
@@ -791,6 +791,7 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
       const replaced = nodes.find(node => node.id === replacedId);
       if (!replaced) throw missingNode(replacedId, nodes);
       assertAgentNodeUnlocked(replaced, '替换或标废');
+      if (ctx.turnIdMap[key]) params.replacesNodeId = replacedId;
     }
     return { raw, params, replacedId };
   });
@@ -1241,6 +1242,7 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
     duration: composite.durationSec,
     width: composite.width,
     height: composite.height,
+    fps: composite.fps,
   };
   const existingReuseNode = resolvedReuseId
     ? nodes.find((item) => String(item.id || '') === resolvedReuseId && String(item.type || item.nodeType || '') === 'video')

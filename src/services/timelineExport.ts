@@ -112,7 +112,7 @@ export async function exportCanvasTimeline(request: ExportRequest) {
       model: 'ffmpeg', noGenConsole: true, sourceTimelineId: projectId,
       exportedRevision: project.revision, exportDigest, runStatus: 'done', running: false,
       url: result.videoUrl, videoUrl: result.videoUrl, duration: result.durationSec,
-      width: result.width, height: result.height, ...nextPreview(reuse ? output : undefined, result.videoUrl),
+      width: result.width, height: result.height, fps: result.fps, ...nextPreview(reuse ? output : undefined, result.videoUrl),
     };
     const ops: CanvasPatchOp[] = [];
     if (reuse) {
@@ -124,7 +124,7 @@ export async function exportCanvasTimeline(request: ExportRequest) {
     }
     const saved = patchCanvas(canvasId, ops, { userId: access.userId }, { projectId, baseUpdatedAt: current.updatedAt });
     return { outputNodeId, exportedRevision: project.revision, exportDigest, videoUrl: result.videoUrl,
-      durationSec: result.durationSec, width: result.width, height: result.height, updated_at: saved.updated_at };
+      durationSec: result.durationSec, width: result.width, height: result.height, fps: result.fps, updated_at: saved.updated_at };
   } catch (error) {
     // 仅回收本次由 compositeVideos 分配的独立文件与归属，不动旧成片。
     rmSync(result.filePath, { force: true });

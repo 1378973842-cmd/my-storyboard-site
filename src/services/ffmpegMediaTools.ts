@@ -39,6 +39,7 @@ export type ProbedVideoInfo = {
   duration: number;
   width: number;
   height: number;
+  fps?: number;
   hasAudio: boolean;
 };
 export type CompositeFilterGraphInput = {
@@ -153,16 +154,19 @@ async function probe(input: string, signal?: AbortSignal): Promise<ProbedVideoIn
   ], 30_000, signal);
   const data = JSON.parse(stdout) as {
     format?: { duration?: string };
-    streams?: Array<{ codec_type?: string; width?: number; height?: number; duration?: string }>;
+    streams?: Array<{ codec_type?: string; width?: number; height?: number; duration?: string; avg_frame_rate?: string }>;
   };
   const streams = data.streams || [];
   const video = streams.find((stream) => stream.codec_type === 'video');
   const duration = Number(video?.duration) || Number(data.format?.duration) || 0;
   if (!video || !duration) throw new Error('无法读取视频时长/画面信息');
+  const [frames, seconds] = (video.avg_frame_rate || '').split('/').map(Number);
+  const fps = frames / seconds;
   return {
     duration,
     width: Number(video.width) || 0,
     height: Number(video.height) || 0,
+    fps: Number.isFinite(fps) && fps > 0 ? fps : undefined,
     hasAudio: streams.some((stream) => stream.codec_type === 'audio'),
   };
 }
@@ -432,7 +436,8 @@ async function compositeVideosUnlocked(params: CompositeOptions, signal: AbortSi
     const outInfo = await probe(output, signal);
     signal.throwIfAborted();
     registerDerivedFile(videoUrl, params.access);
-    return { videoUrl, durationSec: outInfo.duration, width: outInfo.width, height: outInfo.height, filePath: output };
+    return { videoUrl, durationSec: outInfo.duration, width: outInfo.width, height: outInfo.height,
+      fps: outInfo.fps ?? fps, filePath: output };
   } catch (error) {
     rmSync(output, { force: true });
     throw error;

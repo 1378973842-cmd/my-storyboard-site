@@ -251,6 +251,11 @@ export function positionCreatedNodes(
   }
 }
 
+export function isImageAsset(node: LayoutNode | undefined) {
+  return node?.type === 'generator' || node?.type === 'imageRepairAgent'
+    || (node?.type === 'image' && (!node.mediaKind || node.mediaKind === 'image'));
+}
+
 /** 自动标废 v1，并把它下沉到废片横排。未运行节点不会命中。 */
 export function markReplacedNodeDeprecated(
   nodes: LayoutNode[],
@@ -259,6 +264,16 @@ export function markReplacedNodeDeprecated(
 ): LayoutNode | null {
   const oldNode = nodes.find((node) => String(node.id || '') === oldId);
   if (!shouldDeprecateReplacedNode(oldNode)) return null;
+  // 分组无法安全重排时，也不能提前将旧图移入废片行。
+  if (isImageAsset(oldNode) && isImageAsset(nodes.find(n => n.id === newId))) {
+    const frames = nodes.filter(n => n.type === 'group' && Array.isArray(n.items) && n.items.includes(oldId));
+    const frame = frames[0];
+    if (frames.length > 1 || frame?.locked) return null;
+    if (frame) {
+      const ids = new Set(frame.items as string[]);
+      if (nodes.some(n => ids.has(String(n.id)) && (n.locked || ['group','imageBatch','promptGroup'].includes(String(n.type))))) return null;
+    }
+  }
   oldNode.deprecated = true;
   oldNode.supersededBy = newId;
   oldNode.deprecatedAt = Date.now();

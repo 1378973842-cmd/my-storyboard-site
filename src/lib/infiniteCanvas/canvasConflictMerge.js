@@ -268,6 +268,10 @@ export function mergeCanvasThreeWay(base, local, remote, deletedNodeIds = new Se
       } else if (edge ? !same(before.get(id), right)
         : !deletedNodeIds.has(id) || !same(timelineState(before.get(id)), timelineState(right))) return null;
     }
+    // 换员与另一端删除并发时，变更过的框不能引用合并后已不存在的成员。
+    if (!edge && nodes.some(n => n.type === 'group' && Array.isArray(n.items)
+      && !same(n.items, before.get(n.id)?.items)
+      && n.items.some(id => before.has(id) && (!ours.has(id) || !theirs.has(id))))) return null;
   }
   const ids = new Set(nodes.map(node => node.id));
   if (connections.some(edge => !ids.has(edge.from) || !ids.has(edge.to))) return null;

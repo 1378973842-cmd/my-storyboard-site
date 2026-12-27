@@ -4029,7 +4029,7 @@ export function registerCanvasAgentRoutes(
                   volume: item.volume === undefined ? 1 : Number(item.volume),
                 })),
               });
-              result = { videoUrl: composite.videoUrl, durationSec: composite.durationSec, width: composite.width, height: composite.height };
+              result = { videoUrl: composite.videoUrl, durationSec: composite.durationSec, width: composite.width, height: composite.height, fps: composite.fps };
               nodeType = 'video';
               title = '成片拼接';
               sourcePath = String(rawVideos[0].sourceVideoPath || '');
@@ -4050,6 +4050,7 @@ export function registerCanvasAgentRoutes(
               url: result.videoUrl,
               previewRoundUrls: [result.videoUrl],
               duration: result.durationSec,
+              fps: result.fps,
               model: 'ffmpeg',
               runStatus: 'done',
             } : {

@@ -27009,6 +27009,8 @@ function genStageMediaHtml(url, className=''){
 }
 const VIDEO_FRAME_RATES = [24, 25, 30, 50, 60];
 function videoFrameFps(video){
+    const known = Number(video.dataset.exportFps);
+    if(Number.isFinite(known) && known > 0) return known;
     const fps = Number(video.dataset.frameFps);
     return VIDEO_FRAME_RATES.includes(fps) ? fps : 24;
 }
@@ -27051,6 +27053,17 @@ function bindVideoFrameControls(shell, video, node, controlsLocked = () => false
     const clock = bar.querySelector('.gen-stage-video-tcur');
     const clip = bar.querySelector('.video-frame-clip');
     const rate = bar.querySelector('.video-frame-fps');
+    // 已导出的成片以自身帧率为准。旧成片缺少该字段才读工程，手选估算值只用于未知帧率。
+    const validFps = fps => Number.isFinite(fps) && fps > 0;
+    let fps = node.fps;
+    if(!validFps(fps) && node.sourceTimelineId){
+        fps = nodes.find(n => n.id === node.sourceTimelineId && n.type === 'timeline')?.timelineSpec?.fps;
+    }
+    const known = validFps(fps);
+    if(known) video.dataset.exportFps = String(fps);
+    else delete video.dataset.exportFps;
+    rate.disabled = known;
+    if(known) rate.title = langIsEn() ? 'Export frame rate' : '成片帧率';
     const seek = shell.querySelector('.gen-stage-video-seek');
     const range = () => videoTrimState?._previewVideo === video ? videoTrimRangeSecs() : null;
     const syncTime = () => {
@@ -27064,7 +27077,7 @@ function bindVideoFrameControls(shell, video, node, controlsLocked = () => false
         const prefix = trim ? (en ? 'Source ' : '源 ') : '';
         clock.textContent = `${prefix}${frame.timecode} / ${formatGenStageVideoTime(duration)}`;
         clip.textContent = trim ? `${en ? 'Clip' : '选区'} ${formatGenStageVideoTime(Math.min(cur, length))} / ${formatGenStageVideoTime(length)}` : '';
-        rate.textContent = `≈ ${en ? '#' + frame.sourceFrame : '第' + frame.sourceFrame + '帧'} · ${frame.fps} fps`;
+        rate.textContent = `${known ? '' : '≈ '}${en ? '#' + frame.sourceFrame : '第' + frame.sourceFrame + '帧'} · ${frame.fps} fps`;
         if(seek && Number.isFinite(length) && length > 0 && !seek.matches(':active')){
             seek.value = String(Math.round(cur / length * 1000));
         }
@@ -27075,6 +27088,7 @@ function bindVideoFrameControls(shell, video, node, controlsLocked = () => false
         const button = e.target.closest('button');
         if(!button || controlsLocked()) return;
         if(button === rate){
+            if(known) return;
             const index = VIDEO_FRAME_RATES.indexOf(videoFrameFps(video));
             video.dataset.frameFps = String(VIDEO_FRAME_RATES[(index + 1) % VIDEO_FRAME_RATES.length]);
             syncTime();

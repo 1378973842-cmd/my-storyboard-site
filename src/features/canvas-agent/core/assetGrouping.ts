@@ -1,5 +1,5 @@
 import type { CanvasNodeSnapshot } from '../types.js';
-import { estimateNodeSize, isNodeExplicitlyDeprecated, LAYOUT_GAP_X, LAYOUT_GAP_Y, LAYOUT_SAFE } from './canvasLayout.js';
+import { estimateNodeSize, isImageAsset, isNodeExplicitlyDeprecated, LAYOUT_GAP_X, LAYOUT_GAP_Y, LAYOUT_SAFE } from './canvasLayout.js';
 
 const LABELS = {
   character: '角色资产', scene: '场景资产', prop: '道具资产',
@@ -112,9 +112,11 @@ function layoutFrame(board: Map<string, AssetNode>, frame: AssetNode, members: A
   const { positions, ...bounds } = assetFrameGeometry(board, frame, members);
   members.forEach((node, i) => board.set(node.id, {
     ...node, ...positions[i],
-    // 混合组只共享布局，参考图不能被改成 delivery。
-    agentAssetKind: frame.agentGroup.key.startsWith('production:') ? node.agentAssetKind : frame.agentGroup.kind,
-    agentGroupKey: frame.agentGroup.key,
+    // 手动框不转为托管框。混合组只共享布局，参考图不能被改成 delivery。
+    ...(frame.agentGroup && {
+      agentAssetKind: frame.agentGroup.key.startsWith('production:') ? node.agentAssetKind : frame.agentGroup.kind,
+      agentGroupKey: frame.agentGroup.key,
+    }),
   }));
   board.set(frame.id, { ...frame, ...bounds, items: members.map(node => node.id) });
 }
@@ -122,7 +124,7 @@ function layoutFrame(board: Map<string, AssetNode>, frame: AssetNode, members: A
 /** 输入为已分配真实 ID 的节点。返回完整节点列表，仅整理本批触及的类别，不接收或改写连线。 */
 export function planAssetGroups(
   existing: readonly AssetNode[], created: readonly CreatedAsset[],
-  sourcesOf?: (video: AssetNode) => readonly string[],
+  sourcesOf?: (node: AssetNode) => readonly string[],
 ): AssetNode[] {
   const board = new Map(existing.map(n => [n.id, n]));
   const containers = [...existing, ...created].filter(isContainer);
@@ -134,16 +136,39 @@ export function planAssetGroups(
   }
   const touched = new Map<string, GroupSpec>();
   const candidates = new Map<string, AssetNode[]>();
+  const replacements = new Map<string, string>();
+  const reservedFrames = new Set<string>();
   const singleVideo = created.filter(n => n.type === 'video').length === 1;
   for (const input of created) {
     if (!input.id || board.has(input.id)) continue;
     const { assetKind, groupLabel, ...node } = input;
+    const oldId = String(node.replacesNodeId || '').trim().split(':').pop();
+    const original = oldId && board.get(oldId);
+    if (original && isImageAsset(original) && isImageAsset(node)) {
+      // 只有显式替换才继承原槽位。未分组、锁定或归属不唯一时保留返工布局，不按类别另组。
+      const owner = owners.get(original.id);
+      const frame = owner && board.get(owner);
+      if (frame && frame.type === 'group' && !frame.locked && !original.locked && !replacements.has(original.id)) {
+        replacements.set(original.id, node.id);
+        reservedFrames.add(frame.id);
+        node.agentAssetKind = original.agentAssetKind;
+        node.agentGroupKey = original.agentGroupKey;
+      }
+      owners.set(node.id, owner || '');
+      board.set(node.id, node);
+      continue;
+    }
+    // 同类提示也不能把新镜头塞回它所引用的角色或素材框。
+    const sources = new Set(isImageAsset(node) || node.type === 'video' ? sourcesOf?.(node) : []);
+    for (const id of sources) {
+      const owner = owners.get(id);
+      if (owner && isImageAsset(board.get(id))) reservedFrames.add(owner);
+    }
     const spec = !isContainer(node) && movable(node) && !owners.has(node.id) && groupSpec(input);
     if (spec) {
       node.agentAssetKind = spec.kind;
       node.agentGroupKey = spec.key;
       if (sourcesOf && singleVideo && node.type === 'video' && spec.kind === 'delivery') {
-        const sources = new Set(sourcesOf(node));
         const images = [...existing, ...created].filter(n =>
           sources.has(n.id) && ['image', 'generator', 'imageRepairAgent'].includes(n.type));
         const ref = images[0];
@@ -161,6 +186,13 @@ export function planAssetGroups(
     }
     board.set(node.id, node);
   }
+  // 同一批替换按原成员顺序一次排完。旧图仍在 board 中，作为避让障碍保留。
+  for (const frame of containers) {
+    if (frame.type !== 'group' || !Array.isArray(frame.items) || !frame.items.some(id => replacements.has(id))) continue;
+    const members = frame.items.map(id => board.get(replacements.get(id) ?? id)).filter(Boolean);
+    if (members.some(n => n.locked || isContainer(n) || owners.get(n.id) !== frame.id)) continue;
+    layoutFrame(board, frame, members);
+  }
   for (const node of board.values()) {
     if (isContainer(node) || !movable(node) || owners.has(node.id)) continue;
     const key = groupSpec(node)?.key;
@@ -173,7 +205,7 @@ export function planAssetGroups(
     if (!loose?.length) continue;
     for (const frame of containers) {
       const meta = frame.agentGroup;
-      if (frame.type !== 'group' || !movable(frame) || meta?.key !== spec.key || meta.kind !== spec.kind || meta.managed === false
+      if (frame.type !== 'group' || reservedFrames.has(frame.id) || !movable(frame) || meta?.key !== spec.key || meta.kind !== spec.kind || meta.managed === false
         || (!frame.name && !frame.floatTitle)
         || [frame.name, frame.floatTitle].some(value => value != null && value !== meta.label)
         || !Array.isArray(frame.items) || frame.items.length >= MAX_ITEMS) continue;
