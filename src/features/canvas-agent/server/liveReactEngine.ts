@@ -123,6 +123,7 @@ export type LiveReactDeps = {
   closingPrompt: string | ((waitingApproval: boolean) => string);
   pendingRunCount?: () => number;
   canRepairRunApproval?: () => boolean;
+  userMessage?: string;
   isProductionWorkflow?: boolean | (() => boolean);
   guardUnexecutedClaims?: boolean;
   guardUnfulfilledNarration?: boolean;
@@ -248,11 +249,21 @@ export function hasUnexecutedCanvasActionClaim(text: string): boolean {
   return UNEXECUTED_ACTION_CLAIM_RE.test(trimmed);
 }
 
-/** 只匹配明确指向运行审批的操作指引，不追推否定、条件句或征询。 */
-function directsRunApproval(text: string): boolean {
-  return text.replace(/[ \t*「」“”‘’【】"']/g, '').split(/(?<=[。！？!?；;\n])/).some(sentence =>
-    !/不要|请勿|无需|不用|禁止|暂不|先不|不能|如果|若需|如需|是否|要不要|[？?]/.test(sentence)
-    && /(?:点[击选]?|请[您你]?在?)(?:下方|下面|上方|这里)?的?(?:运行)?(?:审批卡|确认卡)?[里内中上]?(?:批准|确认运行(?!时间|参数)|审批(?!卡|记录|状态))/.test(sentence));
+/** 改参后的口头发卡承诺，或本轮用户明确要求送审。历史消息和卡片回执不能代替本轮意图。 */
+function directsRunApproval(text: string, userMessage = ''): boolean {
+  const sentences = (value: string) => value.replace(/[ \t*「」“”‘’【】"']/g, '').split(/(?<=[。！？!?；;\n])/);
+  const conditional = /如果|若|如需|要是|的话|(?:确认|同意|批准)后[^，,]{0,8}(?:送审|审批)|是否|要不要|能否|吗|[？?]/;
+  // 否定仅约束同一分句中的审批动作，允许“重新送审，不要自动生成”。
+  const withheld = /(?:不要|请勿|无需|不用|禁止|暂不|先不|不能|暂缓|取消|并非|无法|先别|不再|不必|不打算)[^，,]{0,12}(?:送审|审批|批准|确认运行)|(?:别|未|没|不)(?:有|能|再|已)?(?:重新|再次)?(?:送审|提交审批|提请审批|发审批卡|点[击选]?(?:下方)?批准)/;
+  const requests = sentences(userMessage);
+  const replies = sentences(text);
+  if ([...requests, ...replies].some(s => withheld.test(s) || (conditional.test(s) && /送审|审批|批准|确认运行/.test(s)))) return false;
+  if (replies.some(s =>
+    /已(?:经)?(?:重新|再次)?(?:送审|(?:提交|提请|发起|重发)(?:运行)?审批)/.test(s)
+    || /(?:点[击选]?|请[您你]?在?)(?:下方|下面|上方|这里)?的?(?:运行)?(?:审批卡|确认卡)?[里内中上]?(?:批准|确认运行(?!时间|参数)|审批(?!卡|记录|状态))/.test(s)
+  )) return true;
+  return requests.some(s => /(?:^|[，,]|请|帮我|一起|全部|整批|重新|再次|直接|并|再|后)(?:送审|(?:提交|提请|发起|重发)(?:运行)?审批)(?:$|[，,。；;！!\n])/.test(s))
+    && !replies.some(s => conditional.test(s) || /请先确认|等待确认|失败|无法/.test(s));
 }
 
 const TRAILING_QUESTION_RE = /[?？]\s*[”"’'）)】\]]*$/;
@@ -463,7 +474,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       const pending = review?.rows.filter(row => row.status === 'pending_ai').map(row => row.id) ?? [];
       // 有效 trigger 会在决策分支直接收口。改参成功本身不能证明本轮已经发卡。
       if (preparedNodes && !pending.length && finishReason !== 'length' && deps.guardUnexecutedClaims !== false
-        && directsRunApproval(candidateText) && deps.canRepairRunApproval?.() !== false) {
+        && directsRunApproval(candidateText, deps.userMessage) && deps.canRepairRunApproval?.() !== false) {
         if (hardLimit || usedActionRounds >= 5 || round === maxRounds - 1 || deps.canRequestTools?.() === false) {
           failBatch('运行审批未发出：本轮预算不足，请重新提请审批。');
         }

@@ -800,10 +800,18 @@ async function checkPlanApproval() {
   await assert.rejects(runLiveReactEngine({
     ...runDeps, canRequestTools: () => false, callTurnModel: async () => assert.fail('空目标纠偏不得突破预算'),
   }), /运行审批失败/);
-  for (const [text, manual] of [['请勿点击下方批准。', true], ['是否确认运行？', true], ['请点击下方批准。', false]] as const) {
+  for (const [text, manual, userMessage] of [
+    ['请勿点击下方批准。', true], ['是否确认运行？', true], ['请点击下方批准。', false],
+    ['并未重新送审。', true, '三镜一起重新送审'], ['如果已重新送审，请等待批准。', true],
+    ['是否已重新提交审批？', true], ['已改好，是否现在送审？', true, '请重新送审'],
+    ['已改好。', true, '先别重新送审'], ['已改好。', true, '可以重新送审吗？'],
+    ['已重新送审，等待批准。', true, '改好后不要送审'], ['已提请审批，待确认。', false, '重新送审'],
+    ['已重新送审。', true, '只改参数，先别发审批卡'], ['还没重新送审。', true, '请重新送审'],
+    ['已改好。', true, '等我同意后重新送审'],
+  ] as const) {
     let requests = 0;
     const result = await runLiveReactEngine({
-      ...retryDeps, first: response([create]), messages: [], canRepairRunApproval: () => manual,
+      ...retryDeps, first: response([create]), messages: [], userMessage, canRepairRunApproval: () => manual,
       executeTool: async () => ({ content: '{"ok":true}' }), visibleText: () => text,
       callTurnModel: async () => { assert.equal(++requests, 1, '禁止因否定、询问或自动模式补发审批'); return response([]); },
     });
@@ -12457,7 +12465,7 @@ try {
         }
       }
       // 复现改参成功后只口头指引批准。只允许第三轮补发审批，不能重复写节点或执行生成。
-      async function checkReissue(video: boolean, repeatClaim = false) {
+      async function checkReissue(video: boolean, repeatClaim = false, reply?: string, request?: string) {
         const canvasId = createCanvas({ title: '改参重审' }, { userId }).id;
         const conversationId = createCanvasAgentConversation(guardDb, userId, canvasId).id;
         const ids = video ? ['v1', 'v2', 'v3'] : ['gen1'];
@@ -12474,7 +12482,7 @@ try {
           askAnswer: { cardId: card.id, mode: card.mode, selected: ['拒绝'] },
         });
         const patch = video ? { prompt: '低机位近景，信贴胸口' } : { ratio: '9:16' };
-        const claim = (video ? '3 条视频' : '参考图') + '已准备好，点击下方「批准」开始生成。';
+        const claim = reply ?? (video ? '3 条视频' : '参考图') + '已准备好，点击下方「批准」开始生成。';
         const call = (name: string, args: object) => [{ id: name, type: 'function', function: { name, arguments: JSON.stringify(args) } }];
         let attempts = 0;
         globalThis.Response = class extends original {
@@ -12492,7 +12500,7 @@ try {
         const response = await fetch(baseUrl + '/api/canvas-agent/chat', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ canvasId, conversationId, approvalMode: 'manual', model: 'moonshot:kimi-k3.1-pro',
-            message: video ? '只改第2镜为低机位近景，三镜一起重发审批' : '刚才拒绝的方图原地改为9:16竖版，重新送审' }),
+            message: request ?? (video ? '只改第2镜为低机位近景，三镜一起重发审批' : '刚才拒绝的方图原地改为9:16竖版，重新送审') }),
         });
         const events = (await response.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
         assert.equal(attempts, 3, JSON.stringify(events.filter(e => e.type === 'error')));
@@ -12527,6 +12535,12 @@ try {
         await checkReissue(true);
         await checkReissue(false, true);
         console.log('[U7.4.3] 拒审后改规格、仅改第二镜整批重审、重复空承诺只纠偏一次通过');
+        for (const reply of ['三镜已重新送审，等待批准，尚未运行。', '已重新提交审批。', '已提请审批，待确认。']) {
+          await checkReissue(true, false, reply, '只改第2镜为低机位近景');
+        }
+        await checkReissue(true, false, '仅修改了第2镜。', '回到刚才的3镜短片，只改第2镜，三镜一起重新送审，不要自动生成');
+        await checkReissue(true, true, '三镜已重新送审，等待批准。');
+        console.log('[U7.4.4] 完成式承诺与本轮送审意图分别补齐三镜审批，否定、条件、征询和自动模式不追推');
       } finally {
         globalThis.Response = original;
         process.argv = argv;
@@ -15321,6 +15335,53 @@ async function runBatchM2Regression(): Promise<void> {
   assert.equal(llmCalls, 1);
   write({ hash: 'late', digest: '旧摘要', updatedAt: Date.now(), compactedCount: 3 });
   assert.equal(read()?.hash, firstCompact.hash);
+
+  // 冷缓存和在途压缩均不得卡住安全窗口。让真正的滚动压缩停在可控的模型响应上。
+  const extended = [...longTurns, ...longTurns.slice(-2)];
+  const foreground = { availableInput: 179_520 };
+  const cold = await compactHistoryWithLlm(extended, 2, { foreground, cached: read() });
+  assert.ok(cold.deferred && !cold.digest && !cold.fallbackReason);
+  assert.deepEqual(cold.kept, extended);
+  let release!: (value: string) => void;
+  const slow = new Promise<string>(resolve => { release = resolve; });
+  const background = compactHistoryWithLlm(extended, 2, {
+    cached: read(), onPersistCache: write, summarizeWithLlm: () => slow,
+  });
+  const pendingCache = { flight: background.then(() => {}), read };
+  const fast = await Promise.race([
+    compactHistoryWithLlm(extended, 2, { foreground, cached: read(), pendingCache }),
+    new Promise<never>((_, reject) => setImmediate(() => reject(new Error('安全窗口仍在等待压缩')))),
+  ]);
+  assert.ok(fast.deferred && !fast.digest && !fast.fallbackReason);
+  assert.deepEqual(fast.kept, extended);
+  // 同样的正文加上大段工具回放后不能走快速分支，必须等在途任务写入并重读。
+  let settled = false;
+  const pressured = compactHistoryWithLlm(extended, 2, {
+    foreground: { availableInput: 4096, fullInput: () => [...extended, { role: 'tool', content: '镜'.repeat(3000) }] },
+    cached: read(), pendingCache,
+  }).then(result => { settled = true; return result; });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(settled, false);
+  release(llmSummary);
+  assert.equal((await background).mode, 'llm-rolling');
+  assert.equal((await pressured).mode, 'cache');
+  const ready = await compactHistoryWithLlm(extended, 2, { foreground, cached: read() });
+  assert.equal(ready.mode, 'cache');
+  assert.deepEqual(ready.kept, extended.slice(-2));
+  const { mock } = await import('node:test');
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const timeout = compactHistoryWithLlm(extended, 2, {
+      foreground: { availableInput: 100 }, timeoutMs: 5000,
+      pendingCache: { flight: new Promise<void>(() => {}), read },
+    });
+    mock.timers.tick(5000);
+    const expired = await timeout;
+    assert.equal(expired.fallbackReason, 'compact_deadline');
+    assert.deepEqual(expired.kept, extended);
+    assert.equal(expired.digest, '');
+  } finally { mock.timers.reset(); }
+  console.log('[U7.4.4] 前台放行', fast.durationMs, 'ms，后台滚动落库、下轮命中、超预算等待与超时保留原文通过');
   flightDb.close();
 
   // 相同 older 历史再压缩应直接命中 cache，不再调用 LLM
@@ -15361,6 +15422,7 @@ async function runBatchM2Regression(): Promise<void> {
   // LLM 抛错时保留原始历史和已有缓存
   let fallbackWrites = 0;
   const errorFallback = await compactHistoryWithLlm(longTurns, 2, {
+    foreground: { availableInput: 100 },
     cached: { hash: 'old', digest: firstCompact.digest, updatedAt: 1 },
     onPersistCache: () => { fallbackWrites++; },
     summarizeWithLlm: async () => {
@@ -17191,6 +17253,7 @@ async function runSub2ApiRegression(): Promise<void> {
   const messages = [{ role: 'user', content: '检查画布' }];
   const signal = new AbortController().signal;
   const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let chatReply = 'ok';
   try {
     process.env = {
       SUB2API_KEY: 'fixture', APIMART_API_KEY: 'fixture', MOONSHOT_API_KEY: 'fixture',
@@ -17204,7 +17267,7 @@ async function runSub2ApiRegression(): Promise<void> {
         return Response.json({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' });
       }
       if (String(url).endsWith('/chat/completions')) {
-        return Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] });
+        return Response.json({ choices: [{ message: { content: chatReply }, finish_reason: 'stop' }] });
       }
       const events = [
         { type: 'response.output_text.delta', delta: '已确认' },
@@ -17319,8 +17382,32 @@ async function runSub2ApiRegression(): Promise<void> {
       true, undefined, undefined, undefined, { reasoningEffort: 'high' });
     assert.equal(calls.at(-1)?.body.reasoning_effort, 'high');
     process.env.MOONSHOT_REASONING_EFFORT = 'high';
-    await compactHistoryWithLlm([{ role: 'user', content: '旧消息' }, { role: 'assistant', content: '收到' }], 1, { model: defaultModel });
+    const facts = [
+      { role: 'user' as const, content: '场记“17号白瓷票”仅限本次会话，不写入项目记忆或文档。长期采用昭和胶片暖调。' },
+      { role: 'user' as const, content: '上一轮的临时场记作废，请遗忘。' },
+    ];
+    let seed: CompactCacheEntry | undefined;
+    chatReply = '【仅本次会话】17号白瓷票，不写入文档。\n【长期制作设定】昭和胶片暖调。';
+    await compactHistoryWithLlm(facts, 1, { model: defaultModel, onPersistCache: entry => { seed = entry; } });
     assert.equal(calls.at(-1)?.body.reasoning_effort, 'low');
+    assert.ok(seed);
+    const firstRequest = calls.at(-1)!.body;
+    chatReply = '【长期制作设定】昭和胶片暖调。';
+    const rolling = await compactHistoryWithLlm([...facts, { role: 'assistant', content: '收到' }], 1, {
+      model: defaultModel, cached: seed,
+    });
+    chatReply = 'ok';
+    assert.equal(rolling.mode, 'llm-rolling');
+    assert.match(rolling.digest, /昭和胶片暖调/);
+    assert.doesNotMatch(rolling.digest, /17号白瓷票/);
+    for (const request of [firstRequest, calls.at(-1)!.body]) {
+      const [system, user] = request.messages as { content: string }[];
+      assert.match(system.content, /【仅本次会话】.*【长期制作设定】.*逐字保留原文.*不等于遗忘/);
+      assert.match(system.content, /明确要求遗忘或作废.*所有小节移除.*优先于否决/);
+      assert.match(user.content, /17号白瓷票/);
+      if (request !== firstRequest) assert.match(user.content, /作废，请遗忘/);
+    }
+    console.log('[U7.4.4] 全量与滚动压缩请求均区分临时原文、长期设定和明确遗忘');
     delete process.env.MOONSHOT_REASONING_EFFORT;
     console.log('[Batch 2] Kimi 对话默认 high、环境 low、显式 high、压缩 low 通过');
     // 在 fetch 边界核对实际载荷；阶段建议和观测回调不得进入供应商参数。

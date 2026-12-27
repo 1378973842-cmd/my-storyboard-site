@@ -44,6 +44,7 @@ export type CompactHistoryLlmResult = CompactedHistory & {
   keptCount: number;
   digestChars: number;
   durationMs: number;
+  deferred?: boolean;
   fallbackReason?: string;
   outboundModel?: string;
 };
@@ -54,6 +55,8 @@ export type CompactHistoryLlmOptions = {
   model?: string;
   cached?: CompactCacheEntry | null;
   pendingCache?: { flight: Promise<void>; read: () => CompactCacheEntry | null };
+  /** 仅前台传入。按完整回放（含工具）和本轮输入判断是否可不等摘要。 */
+  foreground?: { availableInput: number; fullInput?: () => readonly unknown[] };
   timeoutMs?: number;
   onPersistCache?: (entry: CompactCacheEntry) => void;
   summarizeWithLlm?: (transcript: string, model: string, timeoutMs: number) => Promise<string>;
@@ -65,6 +68,10 @@ const DEFAULT_KEEP_LAST = 16;
 // v2 的非 Responses 摘要未验证 finish_reason，不能继续作为滚动种子。
 const COMPACT_CACHE_VERSION = 'v3';
 
+function estimateTokens(message: unknown): number {
+  return Math.ceil(Buffer.byteLength(JSON.stringify(message)) / 2) + 8;
+}
+
 /** 前台与后台预压缩共用同一边界。只缩短原有保留窗口，至少留下最近 4 条。 */
 export function resolveCompactKeep(turns: readonly HistoryTurn[], stage: string, availableInput: number): number {
   const countKeep = stage === 'storyboard_runs' ? 6
@@ -73,7 +80,7 @@ export function resolveCompactKeep(turns: readonly HistoryTurn[], stage: string,
   const softLimit = Math.max(8_192, availableInput * 0.5);
   let tokens = 0;
   for (let kept = 0; kept < Math.min(countKeep, turns.length); kept++) {
-    tokens += Math.ceil(Buffer.byteLength(JSON.stringify(turns[turns.length - 1 - kept])) / 2) + 8;
+    tokens += estimateTokens(turns[turns.length - 1 - kept]);
     if (tokens > softLimit) return Math.max(4, kept);
   }
   return countKeep;
@@ -255,6 +262,9 @@ function formatLlmCompactDigest(rawSummary: string, omitted: boolean): string {
   return full.length <= DIGEST_MAX ? full : '';
 }
 
+const COMPACT_SCOPE_RULE = `- 在本节区分【仅本次会话】与【长期制作设定】。仅限本对话的临时约定、场记和细节必须逐字保留原文（含编号、名称）及使用限制，滚动合并时继续保留。“不写入项目记忆或文档、不主动复述”是使用限制，不等于遗忘，不能只记限制或升级为长期设定。
+- 用户明确要求遗忘或作废的内容从所有小节移除，不复述原文，此规则优先于否决条目的只追加规则。否决创作方案本身仍须记录。`;
+
 const COMPACT_SYSTEM_PROMPT = `你是长对话语义压缩器。请把给定的早期对话历史压缩为紧凑、可核对的 4 段结构化中文摘要，总字数严格控制在 1800 字以内。
 必须严格按以下 4 个小节输出（若某小节无内容写“- 无”）：
 ## 现行审美偏好与调性
@@ -263,6 +273,7 @@ const COMPACT_SYSTEM_PROMPT = `你是长对话语义压缩器。请把给定的�
 - 列出用户明确拒绝、禁止或要求删除的元素、风格、写法或失败教训（注明具体描述、轮次与范围）。
 ## 已拍板关键决定
 - 列出已确认的创作方向、改动取舍与关键参数决定（以较晚轮次覆盖较早轮次）。
+${COMPACT_SCOPE_RULE}
 ## 涉及节点 ID
 - 原样保留对话中出现过的真实节点 ID（如 {{nodeId}}、img_*、gen_*、vid_*、prompt_*），不要编造 ID。
 
@@ -276,6 +287,7 @@ const COMPACT_ROLLING_SYSTEM_PROMPT = `你是长对话滚动增量语义压缩�
 - **只追加、永不删除原条目**：保留上一版全部否决条目，并把新滑入对话中的否定/禁用项追加到末尾（注明轮次、理由与范围）；仅当新轮次明确解禁某旧条目时，在该原条末尾追加“（已解禁：<原因/轮次>）”注记，不得静默删条。
 ## 已拍板关键决定
 - 合并并更新关键决定，以较晚轮次覆盖较早轮次。
+${COMPACT_SCOPE_RULE}
 ## 涉及节点 ID
 - 合并去重上一版与新轮次中出现过的真实节点 ID（如 {{nodeId}}、img_*、gen_*、vid_*、prompt_*），不要编造 ID。
 
@@ -308,20 +320,32 @@ export async function compactHistoryWithLlm(
   const budgetMs = resolveCompactTimeoutMs(options.timeoutMs);
   let outboundModel: string | undefined;
   // 不把残句、异常或正则猜测写回缓存，也不据此丢弃当前请求的早期历史。
-  const preserveHistory = (fallbackReason: string): CompactHistoryLlmResult => ({
+  const preserveHistory = (fallbackReason?: string): CompactHistoryLlmResult => ({
     kept: [...turns], digest: '', source: 'none', mode: 'none', hash,
     olderCount: older.length, keptCount: turns.length, digestChars: 0,
     durationMs: elapsed(), fallbackReason, outboundModel,
   });
   const pending = options.pendingCache;
-  if (pending && !(options.cached?.hash === hash && options.cached.digest.trim())) {
+  const cacheHit = options.cached?.hash === hash && options.cached.digest.trim();
+  if (!cacheHit && options.foreground) {
+    // 与 resolveCompactKeep 共用半窗水位，另半窗留给系统、工具定义和视觉输入。小窗口不抬高安全线。
+    try {
+      const input = options.foreground.fullInput?.() ?? turns;
+      const tokens = input.reduce<number>((sum, item) => sum + estimateTokens(item), 0);
+      if (tokens <= options.foreground.availableInput * 0.5) {
+        return { ...preserveHistory(), deferred: true };
+      }
+    } catch { /* 回放预算无法估算时，沿用下方有界压缩。 */ }
+  }
+  if (pending && !cacheHit) {
     // 前台等待和后续补压缩共用一个截止时间，后台只负责落库，不直接复用它的 kept。
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([
-        pending.flight,
-        new Promise<void>(resolve => { timer = setTimeout(resolve, budgetMs); }),
+      const ready = await Promise.race([
+        pending.flight.then(() => true),
+        new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, budgetMs - elapsed())); }),
       ]);
+      if (!ready) return preserveHistory('compact_deadline');
       options = { ...options, cached: pending.read() };
     } catch {
       return preserveHistory('cache_unavailable');

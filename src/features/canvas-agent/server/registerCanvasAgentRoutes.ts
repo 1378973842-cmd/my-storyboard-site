@@ -49,7 +49,7 @@ import { initCanvasAgentTraceSchema, recordAgentTrace, turnLatency, updateVisibl
 import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, pruneDeletedWatchTargets, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
 import { activeTurnControllers, countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
 import { deleteAgentMemory, initCanvasAgentMemorySchema, listScopedAgentMemory, upsertAgentMemory } from './agentMemoryStore.js';
-import { compactHistoryWithLlm, resolveCompactKeep } from '../core/history.js';
+import { compactHistoryWithLlm, resolveCompactKeep, type HistoryTurn } from '../core/history.js';
 import { resolveAgentTextModel } from '../core/agentModelOptions.js';
 import { citationsInUserMessage } from '../core/referencePrompt.js';
 import { COMBAT_ANCHOR_NOTICE, COMBAT_OPPONENT_NOTICE, COMBAT_REVIEW_NOTICE, COMBAT_SCENE_NOTICE, combatStageDecision } from '../core/combatStage.js';
@@ -307,28 +307,27 @@ export function filterReviewedRuns(
   });
 }
 
-const preCompactInFlight = new Map<string, Promise<void>>();
-
-type PreCompactHistoryTurn = { role: 'user' | 'assistant' | 'system'; content: string };
-
-/**
- * 响应结束后的 fire-and-forget 异步预压缩：
- * 提前把已滑出 compactKeep 窗口的前缀算好写入 agent_compact_cache，
- * 使下一轮开局直接命中 mode='cache'，消除同步 LLM 压缩阻塞。
- */
-function scheduleBackgroundPreCompact(params: {
+type PreCompactRequest = {
   db: InstanceType<typeof Database>;
   userId: string;
   conversationId: string;
   model: string;
-  nextMappedHistory: PreCompactHistoryTurn[];
+  nextMappedHistory: HistoryTurn[];
   compactKeep: number;
-}): void {
+};
+const preCompactInFlight = new Map<string, { flight: Promise<void>; next?: PreCompactRequest }>();
+
+/** 同一会话只跑一份摘要。前台先结束时，仅保留最新的下一轮窗口，避免漏压或排长队。 */
+function scheduleBackgroundPreCompact(params: PreCompactRequest): Promise<void> | undefined {
   const { db, userId, conversationId, model, nextMappedHistory, compactKeep } = params;
   if (!db || !conversationId || !userId) return;
   if (process.env.TEXT_LLM_PROVIDER === 'fake') return;
   if (nextMappedHistory.length <= compactKeep) return;
-  if (preCompactInFlight.has(conversationId)) return;
+  const running = preCompactInFlight.get(conversationId);
+  if (running) {
+    running.next = params;
+    return running.flight;
+  }
 
   const flight = (async () => {
     try {
@@ -355,9 +354,14 @@ function scheduleBackgroundPreCompact(params: {
     } catch (error) {
       console.warn('[canvas-agent] pre-compact skipped:', error instanceof Error ? error.message : String(error));
     }
-  })();
-  preCompactInFlight.set(conversationId, flight);
-  void flight.finally(() => preCompactInFlight.delete(conversationId));
+  })().then(() => {
+    const next = preCompactInFlight.get(conversationId)?.next;
+    preCompactInFlight.delete(conversationId);
+    // 高水位前台若在等这批结果，共用同一个截止时间，不与下一份在途摘要重复请求。
+    if (next) return scheduleBackgroundPreCompact(next);
+  });
+  preCompactInFlight.set(conversationId, { flight });
+  return flight;
 }
 
 // Live 的写操作只在执行器内落盘。路由只接手明确停在用户决策上的调用。
@@ -1023,7 +1027,18 @@ export function registerCanvasAgentRoutes(
     const readCompact = () => db && conversation
       ? readConversationCompactCache(db, req.authUser?.id || '', conversation.id)
       : null;
-    const flight = conversation && preCompactInFlight.get(conversation.id);
+    const flight = conversation && preCompactInFlight.get(conversation.id)?.flight;
+    const replayHistory = (items: HistoryTurn[]) => {
+      const replayIds = new Set(items.map(m => m.id));
+      const storedGroups = storedMessages.flatMap(message => {
+        if (message.role !== 'assistant' || !replayIds.has(message.id)) return [];
+        const { turnToolMessages, traceBlocks } = message.metadata;
+        if (!Array.isArray(turnToolMessages)) return [];
+        return [storedTurnToolGroup(message.id, turnToolMessages, traceBlocks, !message.content.trim())];
+      });
+      return replayTurnToolHistory(items, storedGroups);
+    };
+    let fullReplay: TurnToolMessage[] | undefined;
     // 压缩历史、模型和媒体工具都会让出执行权。基线只在轮首建立，不随后台重读漂移。
     let openingDoc = conversation ? getCanvas(conversation.canvas_id, false, { userId: req.authUser?.id || '' }) : undefined;
     const canvasWrites = new AgentCanvasWrites((openingDoc?.nodes || []) as Record<string, unknown>[]);
@@ -1044,6 +1059,13 @@ export function registerCanvasAgentRoutes(
       model,
       cached: readCompact(),
       pendingCache: flight ? { flight, read: readCompact } : undefined,
+      foreground: {
+        availableInput: Math.min(contextLimit, Math.floor(profile.maxBytes / 2)),
+        fullInput: () => {
+          fullReplay = replayHistory(mappedHistory);
+          return [...fullReplay, { turnMessage, askAnswer, askBatch, planContext, context: body.context }];
+        },
+      },
       onPersistCache: (entry) => {
         if (db && conversation) {
           writeConversationCompactCache(db, req.authUser?.id || '', conversation.id, entry);
@@ -1051,6 +1073,12 @@ export function registerCanvasAgentRoutes(
       },
     });
     controller.signal.throwIfAborted();
+    if (compacted.deferred && !flight && db && conversation) {
+      scheduleBackgroundPreCompact({
+        db, userId: req.authUser?.id || '', conversationId: conversation.id, model,
+        nextMappedHistory: mappedHistory, compactKeep,
+      });
+    }
     if (compacted.olderCount > 0) {
       openingDoc = undefined;
       console.log('[canvas-agent] compact', {
@@ -1061,6 +1089,7 @@ export function registerCanvasAgentRoutes(
         keptCount: compacted.keptCount,
         digestChars: compacted.digestChars,
         durationMs: compacted.durationMs,
+        ...(compacted.deferred ? { deferred: true } : {}),
         ...(compacted.fallbackReason ? { fallbackReason: compacted.fallbackReason } : {}),
       });
       appendTrace({
@@ -1076,6 +1105,7 @@ export function registerCanvasAgentRoutes(
         },
         resultSummary: JSON.stringify({
           mode: compacted.mode,
+          ...(compacted.deferred ? { deferred: true } : {}),
           keptCount: compacted.keptCount,
           digestChars: compacted.digestChars,
           ...(compacted.fallbackReason ? { fallbackReason: compacted.fallbackReason } : {}),
@@ -2590,14 +2620,8 @@ export function registerCanvasAgentRoutes(
           );
           if (Number.isFinite(pct)) lastStoredRemainingPercent = pct;
         }
-        const replayIds = new Set(historyForPrompt.map(m => m.id));
-        const storedGroups = storedMessages.flatMap(message => {
-          if (message.role !== 'assistant' || !replayIds.has(message.id)) return [];
-          const { turnToolMessages, traceBlocks } = message.metadata;
-          if (!Array.isArray(turnToolMessages)) return [];
-          return [storedTurnToolGroup(message.id, turnToolMessages, traceBlocks, !message.content.trim())];
-        });
-        historyForReplay = replayTurnToolHistory(historyForPrompt, storedGroups);
+        historyForReplay = compacted.deferred && !isStoryboardRunsStage && fullReplay
+          ? fullReplay : replayHistory(historyForPrompt);
       } catch (error) {
         console.warn('[canvas-agent] turn tool replay skipped:', error instanceof Error ? error.message : String(error));
       }
@@ -3283,6 +3307,7 @@ export function registerCanvasAgentRoutes(
       if (!isSelfCheckRuntime) {
         const liveResult = await runLiveReactEngine({
           revisingPlan: planAnswer?.selected[0] === '修改意见',
+          userMessage: message,
           first,
           messages,
           contextRemaining: () => contextRemaining,
@@ -6002,7 +6027,7 @@ export function registerCanvasAgentRoutes(
       sendEvent(res, { type: 'done', ...(completed.traceBlocks?.length || rejectedRunCard ? { content: persistedText } : {}) });
       res.end();
       if (!isSelfCheckRuntime && !controller.signal.aborted && db && conversation) {
-        let thisTurnUserEntry: PreCompactHistoryTurn | null = null;
+        let thisTurnUserEntry: HistoryTurn | null = null;
         if (!regenerate) {
           if (askBatch.length) {
             thisTurnUserEntry = { role: 'user', content: askBatch.map(formatAskAnswerForLlm).join('\n') };
@@ -6021,7 +6046,7 @@ export function registerCanvasAgentRoutes(
           }
         }
         const assistantEntryContent = persistedText.slice(0, 6000);
-        const nextMappedHistory: PreCompactHistoryTurn[] = [
+        const nextMappedHistory: HistoryTurn[] = [
           ...mappedHistory,
           ...(thisTurnUserEntry ? [thisTurnUserEntry] : []),
           { role: 'assistant' as const, content: assistantEntryContent },
