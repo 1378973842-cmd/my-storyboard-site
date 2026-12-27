@@ -14,6 +14,7 @@ import { recallFromMemoryItems } from './agentMemoryStore.js';
 import { mediaDeadline, runFfmpegTask, runMediaProcess } from './mediaTaskQueue.js';
 import { checkedUploadPath, LOCAL_MEDIA_ARGS, registerDerivedFile, resolveUploadsMediaPath, type MediaAccess } from '../../../services/ffmpegMediaTools.js';
 import { MAX_MEDIA_BYTES, readMediaBytes } from '../../../services/mediaSafety.js';
+import { timelineProjectState } from '../../../lib/timelineSpec.js';
 import type { AgentToolMedia, AIToolDefinition } from '../types.js';
 
 type NodeLike = Record<string, unknown>;
@@ -832,6 +833,24 @@ export async function executeInspectionTool(
     : selectedKey ? [selectedKey] : [];
   const selected = nodeIds.length ? canvasNodes.filter((n) => nodeIds.includes(String(n.id || ''))) : canvasNodes;
   const details = call.function.name === 'get_node_details';
+  const availability = new Map<string, boolean>();
+  const available = (url: string) => {
+    if (!context.access) return true;
+    if (!availability.has(url)) {
+      try { availability.set(url, statSync(resolveUploadsMediaPath(visionRoot, url, context.access)).size > 0); }
+      catch { availability.set(url, false); }
+    }
+    return availability.get(url);
+  };
+  const timelineDetails = (node: NodeLike) => {
+    if (!details) return;
+    if (node.type === 'video' && node.model === 'ffmpeg' && node.sourceTimelineId) {
+      return { sourceTimelineId:node.sourceTimelineId, exportedRevision:node.exportedRevision, exportDigest:node.exportDigest };
+    }
+    if (node.type !== 'timeline') return;
+    const { timelineSpec, syncStatus, missingSources } = timelineProjectState(node, canvasNodes, available);
+    return { revision:node.revision, outputNodeId:node.outputNodeId ?? null, timelineSpec, syncStatus, missingSources };
+  };
   const readBody = workspaceBodyReader(context.canvasId);
   const summary = (includePrompt = true) => selected.slice(0, 100).map((n) => {
     const summaryUrl = n.type === 'video'
@@ -840,6 +859,7 @@ export async function executeInspectionTool(
     return {
       id: n.id, type: n.type, title: nodeText(n.title, 160), model: nodeText(n.model, 120), duration: n.duration,
       ratio: n.ratio, resolution: n.resolution, runStatus: n.runStatus,
+      ...timelineDetails(n),
       ...membership.fields(String(n.id)),
       ...workspaceDifference(n, readBody),
       ...(includePrompt ? { prompt: nodeText(nodePromptForRead(n), details ? 6000 : 240) } : {}),
@@ -1059,7 +1079,9 @@ export async function executeInspectionTool(
         visionImagesAttached,
       });
     }
-    const nodes = fitRows(summary(), 23_000);
+    // 单独点名工程时须返回可完整回写的规范 JSON，不能截成前几个片段。
+    const rows = summary();
+    const nodes = nodeIds.length === 1 && first?.type === 'timeline' ? rows : fitRows(rows, 23_000);
     return JSON.stringify({ nodes, visionImagesAttached, ...(nodes.length < selected.length
       ? { truncated: true, totalNodes: selected.length, hint: '请按单个 nodeId 查询余下节点。' } : {}) });
   }

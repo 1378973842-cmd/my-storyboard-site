@@ -460,10 +460,34 @@ export const postProductionTools = [
     type: 'function' as const,
     function: {
       name: 'composite_video',
-      description: 'Composite/trim/mix videos locally with FFmpeg. Free, no paid approval.',
+      description: '免费本地剪辑，无付费审批。legacy 传 videoList；save_project 保存工程后可继续检查或 export；export 按 projectNodeId 导出，若同时传 timelineSpec 则先保存。',
       parameters: {
         type: 'object',
         properties: {
+          operation: { type: 'string', enum: ['legacy', 'save_project', 'export'], default: 'legacy' },
+          projectNodeId: { type: 'string', description: '不填则用 timelineSpec 新建工程；更新已有工程须同时传 expectedRevision' },
+          expectedRevision: { type: 'integer', minimum: 1 },
+          title: { type: 'string' },
+          width: { type: 'integer' }, height: { type: 'integer' }, fps: { type: 'number' },
+          timelineSpec: {
+            type: 'object', description: '完整工程。clips 顺序为剪入顺序，允许重复使用素材；负出入点相对片尾。',
+            properties: {
+              schemaVersion: { type: 'integer', minimum: 1, maximum: 1, description: '固定为 1' },
+              width: { type: 'integer', minimum: 2, multipleOf: 2 }, height: { type: 'integer', minimum: 2, multipleOf: 2 },
+              fps: { type: 'number', minimum: 15, maximum: 60 }, keepVideoAudio: { type: 'boolean' },
+              clips: { type: 'array', items: { type: 'object', properties: {
+                clipId: { type: 'string' }, sourceNodeId: { type: 'string' },
+                inSec: { type: 'number' }, outSec: { type: 'number' }, audioOffsetSec: { type: 'number' },
+                volume: { type: 'number' }, decibel: { type: 'number' }, fadeInSec: { type: 'number' }, fadeOutSec: { type: 'number' },
+              }, required: ['clipId', 'sourceNodeId', 'inSec'] } },
+              audioTracks: { type: 'array', items: { type: 'object', description: 'sourceNodeId 或已授权 sourcePath 二选一', properties: {
+                trackId: { type: 'string' }, sourceNodeId: { type: 'string' }, sourcePath: { type: 'string' },
+                role: { type: 'string', enum: ['bgm', 'voice', 'sfx'] }, startTime: { type: 'number' },
+                sourceStartSec: { type: 'number' }, sourceEndSec: { type: 'number' },
+                volume: { type: 'number' }, decibel: { type: 'number' }, fadeInSec: { type: 'number' }, fadeOutSec: { type: 'number' },
+              }, required: ['trackId', 'role', 'startTime'] } },
+            }, required: ['schemaVersion', 'clips'],
+          },
           videoList: {
             type: 'array',
             items: {
@@ -502,7 +526,6 @@ export const postProductionTools = [
             },
           },
         },
-        required: ['videoList'],
       },
     },
   },

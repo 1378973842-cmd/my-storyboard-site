@@ -8,10 +8,12 @@ import { detectMedia } from '../../../services/mediaSafety.js';
 import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
 import type { CanvasPatchOp } from '../../../services/infiniteCanvasStore.js';
 import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
-import { extractVideoFrame, compositeVideos, registerDerivedFile, scopedPostProduction } from '../../../services/ffmpegMediaTools.js';
+import { checkedUploadPath, extractVideoFrame, compositeVideos, registerDerivedFile, scopedPostProduction } from '../../../services/ffmpegMediaTools.js';
+import { exportCanvasTimeline } from '../../../services/timelineExport.js';
+import { normalizeTimelineSpec, reviseTimeline, timelineSourceKind, type TimelineProject } from '../../../lib/timelineSpec.js';
 import { videoCapability, videoIssue } from '../../../lib/videoModelCapabilities.js';
 import { groundedSearch } from '../core/groundedSearch.js';
-import { computeCanvasAutoLayout, markReplacedNodeDeprecated, positionCreatedNodes } from '../core/canvasLayout.js';
+import { computeCanvasAutoLayout, markReplacedNodeDeprecated, positionCreatedNodes, resolveLanePosition } from '../core/canvasLayout.js';
 import { planAssetGroups, type AssetNode, type CreatedAsset } from '../core/assetGrouping.js';
 import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/assetImport.js';
 import type { CanvasNodeLike } from '../core/declaredNodes.js';
@@ -119,6 +121,8 @@ export function assertAgentCanvasWrite(nodes: Record<string, unknown>[], ops: Ca
       assertAgentNodeUnlocked(byId.get(String(op.node.id).trim()), '覆盖');
       const oldId = String(op.node.replacesNodeId || '').trim().split(':').pop();
       if (oldId) assertAgentNodeUnlocked(byId.get(oldId), '替换或标废');
+    } else if (op.op === 'sync_timeline_inputs') {
+      assertAgentNodeUnlocked(byId.get(op.nodeId), '修改工程入边');
     } else if (op.op === 'add_edges') {
       for (const edge of op.edges) {
         const target = String(edge.to ?? edge.targetNodeId ?? edge.target ?? '').trim();
@@ -1136,15 +1140,77 @@ async function extractVideoFramesHandler(ctx: LiveToolContext, args: Record<stri
   return { content: JSON.stringify({ ok: true, nodeId: node.id, type: 'image', ...media }) };
 }
 
+function saveTimelineProject(ctx: LiveToolContext, args: Record<string, unknown>, projectNodeId: string) {
+  const { nodes, connections } = readCanvasDoc(ctx);
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const old = byId.get(projectNodeId) as (TimelineProject & { locked?: boolean }) | undefined;
+  if (projectNodeId && old?.type !== 'timeline') throw Object.assign(new Error('剪辑工程不存在'), { status:404 });
+  if (old?.locked === true) throw new CanvasWriteConflict('剪辑工程已锁定，不能修改。');
+  if (old && args.expectedRevision !== old.revision) throw new CanvasWriteConflict('请先读取工程，按当前版本传 expectedRevision。');
+  const spec = normalizeTimelineSpec(args.timelineSpec);
+  for (const item of [...spec.clips, ...spec.audioTracks]) {
+    if ('sourcePath' in item && item.sourcePath) {
+      checkedUploadPath(item.sourcePath, ctx);
+      continue;
+    }
+    item.sourceNodeId = ctx.turnIdMap[item.sourceNodeId] || item.sourceNodeId;
+    const source = byId.get(item.sourceNodeId);
+    if (!source || timelineSourceKind(source) !== ('clipId' in item ? 'video' : 'audio')
+      || (projectNodeId && source.sourceTimelineId === projectNodeId)) {
+      throw new Error('工程素材节点不存在、类型不符或引用了自己的成片：' + item.sourceNodeId);
+    }
+  }
+  const id = old?.id || nextRuntimeId('timeline');
+  const revision = old ? reviseTimeline(old, spec).revision : 1;
+  const title = typeof args.title === 'string' ? args.title.trim() : '';
+  const node = { id, type:'timeline', title:title || old?.title || '智能剪辑', revision, timelineSpec:spec };
+  const write: CanvasPatchOp = old
+    ? { op:'patch_node', nodeId:id, patch:{ revision, timelineSpec:spec, ...(title ? { title } : {}) } }
+    : { op:'upsert_node', node:{ ...node, ...resolveLanePosition(node, nodes, connections) } };
+  ctx.signal?.throwIfAborted();
+  const saved = ctx.patchCanvas([write, { op:'sync_timeline_inputs', nodeId:id }]);
+  ctx.notifyCanvasMutation(saved.nodes, saved.connections, saved.updated_at);
+  return { projectNodeId:id, revision, outputNodeId:old?.outputNodeId };
+}
+
 async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  const operation = args.operation === undefined ? 'legacy' : args.operation;
+  if (operation === 'save_project' || operation === 'export') {
+    const rawId = String(args.projectNodeId ?? '').trim();
+    if (args.projectNodeId !== undefined && !rawId) throw new Error('projectNodeId 不能为空');
+    const id = ctx.turnIdMap[rawId] || rawId;
+    if (operation === 'export' && !ctx.db) throw Object.assign(new Error('缺少媒体授权上下文'), { status:403 });
+    const saved = operation === 'save_project' || args.timelineSpec !== undefined
+      ? saveTimelineProject(ctx, args, id) : undefined;
+    if (operation === 'save_project') {
+      return { content: JSON.stringify({ ok:true, operation, type:'timeline', ...saved }) };
+    }
+    const projectNodeId = saved?.projectNodeId || id;
+    if (!projectNodeId) throw new Error('导出需要 projectNodeId 或 timelineSpec');
+    const result = await exportCanvasTimeline({
+      projectRoot:ctx.visionRoot, canvasId:ctx.canvasId, projectId:projectNodeId,
+      expectedRevision:saved?.revision ?? (args.expectedRevision as number | undefined),
+      access:{ db:ctx.db!, userId:ctx.userId, signal:ctx.signal },
+    });
+    const fresh = readCanvasDoc(ctx);
+    ctx.notifyCanvasMutation(fresh.nodes.filter(n => n.id === projectNodeId || n.id === result.outputNodeId),
+      fresh.connections, result.updated_at);
+    return { content:JSON.stringify({ ok:true, operation, type:'video', projectNodeId, nodeId:result.outputNodeId, ...result }) };
+  }
+  if (operation !== 'legacy') throw new Error('composite_video 的 operation 无效');
   const { nodes, connections } = readCanvasDoc(ctx);
   const rawReuseId = String(args.reuseNodeId || '').trim();
   const resolvedReuseId = rawReuseId ? (ctx.turnIdMap[rawReuseId] || rawReuseId) : '';
-  if (resolvedReuseId) assertAgentNodeUnlocked(nodes.find(node => node.id === resolvedReuseId), '合成覆盖');
+  if (resolvedReuseId) {
+    const target = nodes.find(node => node.id === resolvedReuseId);
+    assertAgentNodeUnlocked(target, '合成覆盖');
+    if (target?.sourceTimelineId) throw new CanvasWriteConflict('请通过绑定的剪辑工程重新导出。');
+  }
   const rawVideos = objectArgs(args, 'videoList');
   if (!rawVideos.length) throw new Error('composite_video 需要 videoList');
   const composite = await compositeVideos({
     ...scopedPostProduction(ctx.visionRoot, ctx),
+    width:Number(args.width), height:Number(args.height), fps:Number(args.fps),
     keepVideoAudio: args.keepVideoAudio === undefined ? true : Boolean(args.keepVideoAudio),
     videoList: rawVideos.map((item) => ({
       sourceVideoPath: String(item.sourceVideoPath || ''),
@@ -1310,11 +1376,12 @@ export function isConcurrencySafeLiveTool(name: string): boolean {
 const TOOL_TEXT_LIMIT = 24_000;
 const INLINE_IMAGE_RE = /data:image\/[^;,\s]+;base64,[A-Za-z0-9+/=\s]+/gi;
 
-function sanitizeToolContent(content: string): string {
+function sanitizeToolContent(content: string, completeProject = false): string {
   const text = content.replace(INLINE_IMAGE_RE, '[inline-image]');
   if (text.length <= TOOL_TEXT_LIMIT) return text;
   // 账本、节点详情等已在源头分页。其他工具的兜底只收短字段，绝不剪断 JSON。
   const value = JSON.parse(text);
+  if (completeProject && value.nodes?.length === 1 && value.nodes[0].type === 'timeline') return text;
   const compact = JSON.stringify({ ...value, truncated: true }, (_key, item) => {
     if (typeof item === 'string' && item.length > 1000) return item.slice(0, 1000) + '…';
     return Array.isArray(item) ? item.slice(0, 20) : item;
@@ -1379,5 +1446,5 @@ export async function executeLiveTool(call: LiveToolCall, ctx: LiveToolContext):
     };
   }
   if (call.function.name === 'load_skill' || call.function.name === 'read_skill_file') return outcome;
-  return { ...outcome, content: sanitizeToolContent(outcome.content) };
+  return { ...outcome, content: sanitizeToolContent(outcome.content, call.function.name === 'get_node_details') };
 }

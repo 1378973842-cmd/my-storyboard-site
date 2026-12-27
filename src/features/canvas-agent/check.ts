@@ -43,7 +43,7 @@ import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, execut
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
 import { ASK_MODES, displaySteps, resolveTaskTitle, stepPhase, askUploadReferences, type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseAskAnswers, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
-import { actionsReleasedForApproval, approvedSubset, expectedApprovalEdit, matchesApprovalEdit, restoreRunScope, runScopeDigest, runScopeMatches } from './core/runApproval';
+import { actionsReleasedForApproval, approvedSubset, deliveryConfigDigest, expectedApprovalEdit, matchesApprovalEdit, restoreRunScope, runScopeDigest, runScopeMatches } from './core/runApproval';
 import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettlement';
 import { turnStatePrefix } from './core/turnState';
 import { checkStoryboardAgainstDraft } from './core/planCheck';
@@ -3343,6 +3343,7 @@ function checkVideoWaves() {
   assert.throws(() => assertLocalComposite({ videoList: clips }, [done], 'a'), /保留源素材/);
   assert.throws(() => assertLocalComposite({ videoList: clips }, [{ ...final, locked: true }], 'final'), /锁定/);
   assert.throws(() => assertLocalComposite({ videoList: [clips[0]] }, [done], ''), /单条成片无需拼接/);
+  assert.doesNotThrow(() => assertLocalComposite({ videoList: [clips[0]], fps:20 }, [done], ''));
   assert.doesNotThrow(() => assertLocalComposite({ videoList: [{ ...clips[0], startPosition: -5 }] }, [done], ''));
   assert.doesNotThrow(() => assertLocalComposite({ videoList: [clips[0]], keepVideoAudio: false }, [done], ''));
   assert.equal(cards(planVideoApprovals([{ type: 'execute_node_skill', nodeId: 'final' }], [final], [], empty, '', [], false)).length, 0);
@@ -10834,7 +10835,7 @@ try {
       return engineSource.slice(start, engineSource.indexOf('\n}', start) + 2);
     }).join('\n');
     const harness = new Function('nodes','connections','timeline','TIMELINE_SIZE', `
-      const {normalizeTimelineSpec, reviseTimeline, computeTimelineExportDigest, timelineSourceVersion, timelineSourceUrl} = timeline;
+      const {normalizeTimelineSpec, reviseTimeline, timelineProjectState, timelineSourceVersion, timelineSourceUrl} = timeline;
       const isMissingAssetUrl = url => url === '/uploads/missing.mp4';
       const canvas = {settings:{}}, selected = new Set(), canvasSaveState = 'clean', openingCanvas = false;
       const observedVersion=1, serverStructureRevision=1, lastAcknowledgedSnapshot={updated_at:1}, UNDO_MAX=10;
@@ -12048,7 +12049,7 @@ try {
     catch { res.sendStatus(403); }
   });
   guardApp.post('/api/ai/upload', ...canvasMediaUpload, (_req, res) => { res.sendStatus(204); });
-  registerCanvasAgentRoutes(guardApp, guardGate, guardDb);
+  registerCanvasAgentRoutes(guardApp, guardGate, guardDb, undefined, undefined, undefined, guardRoot);
   const guardServer = createServer(guardApp);
 
   try {
@@ -16115,6 +16116,210 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
   await stale(() => patchCanvas(canvasId, [{ op:'remove_node', nodeId:projectId }], { userId }));
   assert.deepEqual(ffmpegQueueSnapshot('compose'), { active:0, pending:0, limit:1 });
   console.log('[P1.1b] 工程、视频、音轨换版及删除绑定/工程 409、取消与坏媒体回滚、跨用户视频/音轨/路径 403，文件及归属无残留');
+  await checkTimelineAgent(projectRoot, db, base, spec, [source, track]);
+  await checkTimelineButton();
+}
+
+async function checkTimelineAgent(projectRoot: string, db: InstanceType<typeof Database>, base: string,
+  spec: timeline.TimelineSpec, sources: CanvasNodeSnapshot[]) {
+  const userId = 'user-guard-1';
+  const canvasId = createCanvas({ title:'剪辑工作台' }, { userId }).id;
+  const thread = createCanvasAgentConversation(db, userId, canvasId, '本地剪辑');
+  saveCanvas(canvasId, { nodes:sources, connections:[] }, { userId });
+  const read = () => getCanvas(canvasId, false, { userId });
+  const nodes = () => read().nodes as CanvasNodeSnapshot[];
+  const project = () => nodes().find(n => n.type === 'timeline')!;
+  const output = () => nodes().find(n => n.id === project().outputNodeId)!;
+  const progress = () => readProgressSnapshot(db, userId, thread, false)!;
+  // 真实聊天路由与工具循环，只有模型响应为离线夹具。回读上轮刚创建的工程 ID。
+  async function deliver(message:string, calls: Array<() => object>) {
+    const original = globalThis.Response, argv = process.argv, cwd = process.cwd();
+    let round = 0;
+    try {
+      assert.equal(process.env.TEXT_LLM_PROVIDER, 'fake');
+      process.chdir(projectRoot);
+      process.argv = argv.filter(arg => !arg.includes('check.ts'));
+      globalThis.Response = class extends original {
+        constructor(data?: BodyInit | null, init?: ResponseInit) {
+          if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
+            assert.ok(round <= calls.length);
+            const args = calls[round++]?.();
+            const tool_calls = args ? [{ id:'edit-'+round, type:'function',
+              function:{ name:'composite_video', arguments:JSON.stringify(args) } }] : undefined;
+            const content = args ? '' : '已完成剪辑并交付。[成片](canvas://' + canvasId + '/' + output().id + ')';
+            data = JSON.stringify({ choices:[{ finish_reason:args ? 'tool_calls' : 'stop', message:{ content, tool_calls } }] });
+          }
+          super(data, init);
+        }
+      };
+      const res = await fetch(base+'/api/canvas-agent/chat', { method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({ canvasId, conversationId:thread.id, model:'moonshot:kimi-k3.1-pro', approvalMode:'manual', message }) });
+      assert.equal(res.status, 200);
+      const events = (await res.text()).split('\n').filter(s => s.startsWith('data: ')).map(s => JSON.parse(s.slice(6)));
+      assert.deepEqual(events.filter(e => ['ask','proposal','error'].includes(e.type)), []);
+      assert.equal(round, calls.length + 1);
+      assert.equal(events.filter(e => e.type === 'tool' && e.log.name === 'composite_video' && e.log.state === 'done').length, calls.length);
+      assert.equal(events.find(e => e.type === 'done')?.taskProgress?.status, 'completed');
+    } finally {
+      globalThis.Response = original;
+      process.argv = argv;
+      process.chdir(cwd);
+    }
+  }
+  await deliver('用画布现有素材保存剪辑工程，再本地导出并交付成片', [
+    () => ({ operation:'save_project', title:'测试工程', timelineSpec:spec }),
+    () => ({ operation:'export', projectNodeId:project().id }),
+  ]);
+  const id = project().id, first = output();
+  assert.equal(project().revision, 1);
+  assert.equal(project().title, '测试工程');
+  assert.equal(first.prompt, undefined);
+  assert.deepEqual(progress().progress.steps.map(s => [s.id,s.done]), [['composite',true],['deliver',true]]);
+  const delivery = listCanvasAgentMessages(db, userId, thread.id).at(-1)!.metadata;
+  assert.deepEqual(delivery.createdMediaIds, [first.id]);
+  assert.deepEqual(delivery.deliveredMediaIds, [first.id]);
+  const receipt = compositeVersion(first, nodes())!;
+  assert.deepEqual(delivery.mediaVersion, receipt);
+  assert.equal(await verifiedVideoUrl(videoPreviewInput(first, receipt, nodes())), first.url);
+  console.log('[P1.1c] 真实离线聊天路由 save_project → export → 正式交付，同轮 3 轮模型响应，0 审批，SSE 与历史进度 2/2');
+
+  const ctx: Parameters<typeof executeLiveTool>[1] = {
+    ...(liveToolSanitizerContext as unknown as Parameters<typeof executeLiveTool>[1]),
+    db, userId, canvasId, conversationId:thread.id, visionRoot:projectRoot, liveCreatedNodeIds:[],
+    readCanvasNodes:nodes, readCanvasDoc:() => ({ nodes:nodes(), connections:read().connections as Record<string, unknown>[] }),
+    patchCanvas:ops => {
+      assertAgentCanvasWrite(nodes(), ops);
+      const result = patchCanvas(canvasId, ops, {userId});
+      return { ...result, nodes:result.mutatedNodes };
+    },
+  };
+  const run = async (args:object, name = 'composite_video') => JSON.parse((await executeLiveTool({
+    id:'edit', function:{ name, arguments:JSON.stringify(args) },
+  }, ctx)).content);
+  const details = async () => (await run({ nodeIds:[id,first.id], includeImages:false }, 'get_node_details')).nodes;
+  const [p,v] = await details();
+  assert.deepEqual([p.revision,p.outputNodeId,p.timelineSpec,p.syncStatus,p.missingSources], [1,first.id,spec,'已同步',[]]);
+  assert.deepEqual([v.sourceTimelineId,v.exportedRevision,v.exportDigest], [id,1,first.exportDigest]);
+  const inputs = () => (read().connections as {from:string;to:string}[]).filter(e => e.to === id).map(e => e.from).sort();
+  assert.deepEqual(inputs(), ['a','v']);
+  const patch = (nodeId:string, change:Record<string,unknown>) =>
+    patchCanvas(canvasId, [{op:'patch_node',nodeId,patch:change}], {userId});
+  const digest = () => deliveryConfigDigest(output(),nodes());
+  const originalDigest = digest();
+  patch('v', {version:2});
+  assert.notEqual(digest(), originalDigest);
+  assert.equal(progress().progress.status,'pending');
+  assert.equal(videoPreviewInput(first,receipt,nodes()),undefined);
+  assert.equal((await details())[0].syncStatus,'工程已更新待重导');
+  patch('v', {version:1,disabled:true});
+  assert.deepEqual((await details())[0].missingSources,['v']);
+  patch('v', {disabled:false});
+  const change = { operation:'save_project', projectNodeId:id, expectedRevision:1,
+    timelineSpec:{ ...spec, fps:25, audioTracks:[] } };
+  patch(id, {locked:true});
+  await assert.rejects(run(change), {status:409});
+  patch(id, {locked:false});
+  const foreign = '/uploads/canvas/foreign-cut.wav';
+  recordFileOwnership(db, foreign, 'user-guard-2');
+  const before = read();
+  await assert.rejects(run({ ...change, expectedRevision:undefined }), {status:409});
+  await assert.rejects(run({ ...change, timelineSpec:{ ...spec, audioTracks:[
+    { trackId:'bg',role:'bgm',startTime:0,sourcePath:foreign }] } }), {status:403});
+  assert.deepEqual(read(), before);
+  const saved = await run(change);
+  assert.deepEqual([saved.projectNodeId,saved.revision,saved.videoUrl], [id,2,undefined]);
+  assert.deepEqual(inputs(), ['v']);
+  assert.equal(progress().singleMedia?.ready,false);
+  await assert.rejects(run(change), {status:409});
+  await assert.rejects(run({operation:'export',projectNodeId:id,expectedRevision:1}), {status:409});
+  const stale = await fetch(base+'/api/canvases/'+canvasId+'/timelines/'+id+'/export', {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({expectedRevision:1}),
+  });
+  assert.equal(stale.status,409);
+  await assert.rejects(run({operation:'legacy',reuseNodeId:first.id,videoList:[{sourceVideoPath:'/uploads/canvas/test.mp4'}]}), {status:409});
+  assert.deepEqual(output(),first);
+  const exported = await run({operation:'export',projectNodeId:id,expectedRevision:2,timelineSpec:spec});
+  assert.deepEqual([exported.projectNodeId,exported.outputNodeId,exported.exportedRevision,exported.exportDigest,
+    exported.width,exported.height], [id,first.id,3,output().exportDigest,160,90]);
+  assert.ok(Math.abs(exported.durationSec - 2) < 0.05);
+  assert.notEqual(exported.videoUrl,first.url);
+  assert.deepEqual(inputs(), ['a','v']);
+  assert.notEqual(digest(),originalDigest);
+  assert.equal(progress().progress.status,'pending');
+  const next = compositeVersion(output(),nodes())!;
+  assert.notDeepEqual(next,receipt);
+  await deliver('按当前工程重新导出成片并交付新版', [() => ({ operation:'export', projectNodeId:id })]);
+  const redelivered = listCanvasAgentMessages(db,userId,thread.id).at(-1)!.metadata;
+  assert.deepEqual(redelivered.deliveredMediaIds,[first.id]);
+  assert.deepEqual(redelivered.mediaVersion,compositeVersion(output(),nodes()));
+  assert.notEqual(output().url,exported.videoUrl);
+  assert.equal(progress().progress.status,'completed');
+  assert.equal(await verifiedVideoUrl(videoPreviewInput(output(),next,nodes())),undefined);
+  assert.equal(await verifiedVideoUrl(videoPreviewInput(output(),compositeVersion(output(),nodes())!,nodes())),output().url);
+  assert.deepEqual(ctx.liveCreatedNodeIds,[]);
+  const legacy = await run({videoList:[{sourceVideoPath:'/uploads/canvas/test.mp4'}],width:128,height:80,fps:20});
+  const probe = process.env.FFPROBE_PATH || createRequire(import.meta.url)('ffprobe-static').path;
+  const info = JSON.parse(execFileSync(probe,['-v','error','-select_streams','v:0','-show_streams','-of','json',
+    path.join(projectRoot,'public',legacy.videoUrl)],{encoding:'utf8'})).streams[0];
+  assert.deepEqual([info.width,info.height,info.avg_frame_rate],[128,80,'20/1']);
+  console.log('[P1.1c] 双向详情、依赖去重与摘除、403/409、同节点 v3 重导、新旧回执及 legacy 128×80 @20 通过');
+}
+
+async function checkTimelineButton() {
+  // 直接执行引擎渲染、保存屏障和点击处理，仅替代 DOM 与网络。
+  const harness = new Function('timeline', `
+    const {timelineProjectState,timelineSourceUrl,timelineSourceVersion} = timeline;
+    const canvas={id:'test'}, connections=[], nodes=[{id:'v',type:'video',url:'/uploads/v.mp4'}];
+    const project={id:'p',type:'timeline',revision:1,timelineSpec:{schemaVersion:1,clips:[],audioTracks:[],fps:30}};
+    nodes.push(project);
+    const events=[], noop=()=>{}, isMissingAssetUrl=()=>false, openingCanvas=false;
+    let canvasMediaEpoch=1, canvasSaveState='clean', savingCanvasNow=false, canvasSaveInFlight=false,
+      saveTimer=null, saveCanvasAgain=false, localCanvasDirty=true, lastAcknowledgedSnapshot={nodes:[]}, status=200;
+    const saveCanvas=()=>{events.push('save');localCanvasDirty=false;lastAcknowledgedSnapshot={nodes:structuredClone(nodes)}};
+    const apiFetch=async(path,opts)=>{
+      events.push([opts.method,path,JSON.parse(opts.body).expectedRevision]);
+      return {ok:status===200,status,json:async()=>({updated_at:3})};
+    };
+    const observeRemoteVersion=(n,id)=>events.push([n,id]), syncRemoteCanvasNow=async()=>events.push('sync'),
+      softAlert=noop, showErrorModal=msg=>events.push(msg), refreshNodes=noop;
+    const document={createElement:()=>({append(...items){this.children=items}})};
+    ${engineSlice(engineSource,'export function captureCanvasOwner()', 'function trackCanvasUpload(')}
+    ${engineSlice(engineSource,'async function waitForSavedNode(', 'export function flushCanvasAgentSave(')}
+    ${engineSlice(engineSource,'function timelineSummary(', 'function appendTimelineSource(')}
+    ${engineSlice(engineSource,'const exportingTimelines =', 'function renderVideoBody(')}
+    function render(){
+      const body={classList:{add:noop},insertAdjacentHTML:noop,appendChild(row){this.row=row}};
+      renderTimelineBody(body,project);
+      return body.row?.children.at(-1);
+    }
+    return {render,events,project,fail:()=>{status=409;localCanvasDirty=true},switchBoard:()=>{canvas.id='other';canvasMediaEpoch++}};
+  `);
+  const ui = harness(timeline);
+  const empty = ui.render();
+  assert.ok(empty.disabled);
+  await empty.onclick();
+  ui.project.timelineSpec.clips.push({clipId:'c',sourceNodeId:'v',inSec:0});
+  ui.project.locked = true;
+  assert.equal(ui.render(),undefined);
+  ui.project.locked = false;
+  const button = ui.render();
+  assert.equal(button.textContent,'导出成片');
+  const first = button.onclick();
+  assert.equal(ui.render().textContent,'导出中…');
+  assert.ok(button.disabled);
+  await Promise.all([first,button.onclick()]);
+  assert.deepEqual(ui.events,['save',['POST','/api/canvases/test/timelines/p/export',1],[3,'test'],'sync']);
+  ui.project.outputNodeId = 'out';
+  assert.equal(ui.render().textContent,'重新导出');
+  ui.fail();
+  await ui.render().onclick();
+  assert.match(ui.events.at(-1),/变化/);
+  assert.equal(ui.render().disabled,false);
+  const interrupted = ui.render().onclick();
+  ui.switchBoard();
+  await interrupted;
+  assert.equal(ui.events.length,7);
+  console.log('[P1.1c] 引擎按钮空工程/锁定、防重、保存后 POST、版本同步、409 提示及切板隔离通过');
 }
 
 /** 批次 M4 回归：验证 composite_video 5 处 FFmpeg 混音/J-L cut 错位修复与 reuseNodeId 原地更新 */

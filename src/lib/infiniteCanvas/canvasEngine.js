@@ -38,7 +38,7 @@ import { canvasSaveKind, nextCanvasSaveState } from './canvasSaveState.ts';
 import { bumpCanvasMutation, resetCanvasBridge, setCanvasAgentActivity, syncCanvasBridge } from '../../stores/useCanvasBridgeStore.ts';
 import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../../features/canvas-agent/core/operatingModel.ts';
 import { isNodeExplicitlyDeprecated, LAYOUT_GAP_X, LAYOUT_GAP_Y, TIMELINE_SIZE } from '../../features/canvas-agent/core/canvasLayout.ts';
-import { normalizeTimelineSpec, reviseTimeline, computeTimelineExportDigest, timelineSourceUrl, timelineSourceVersion } from '../timelineSpec.ts';
+import { normalizeTimelineSpec, reviseTimeline, timelineProjectState, timelineSourceUrl, timelineSourceVersion } from '../timelineSpec.ts';
 import { assetFrameGeometry } from '../../features/canvas-agent/core/assetGrouping.ts';
 import { remoteMutationCandidate } from './canvasMutationMerge.ts';
 import { detachTimelineBindings, mergeCanvasThreeWay, normalizeNodeStacks } from './canvasConflictMerge.js';
@@ -35894,26 +35894,8 @@ function timelineMediaKind(node){
     return node?.type === 'image' ? mediaKindForNode(node) : '';
 }
 function timelineSummary(project){
-    const spec = project.timelineSpec;
-    const byId = new Map(nodes.map(n => [n.id, n]));
-    const output = byId.get(project.outputNodeId);
-    const missing = new Set();
-    const versions = [...spec.clips, ...spec.audioTracks].map(item => {
-        if(item.sourcePath){
-            if(isMissingAssetUrl(item.sourcePath)) missing.add(item.sourcePath);
-            return item.sourcePath;
-        }
-        const source = byId.get(item.sourceNodeId);
-        const version = timelineSourceVersion(source);
-        if(!version || isMissingAssetUrl(timelineSourceUrl(source))
-            || timelineMediaKind(source) !== ('clipId' in item ? 'video' : 'audio')) missing.add(item.sourceNodeId);
-        return version;
-    });
-    const exported = output?.type === 'video' && output.model === 'ffmpeg' && output.sourceTimelineId === project.id
-        && output.url && !isMissingAssetUrl(output.url);
-    const synced = exported && !missing.size && output.exportedRevision === project.revision
-        && output.exportDigest === computeTimelineExportDigest(spec, versions);
-    return { missing:missing.size, status:!exported ? '未导出' : synced ? '已同步' : '工程已更新待重导' };
+    const state = timelineProjectState(project, nodes, url => !isMissingAssetUrl(url));
+    return { missing:state.missingSources.length, status:state.syncStatus };
 }
 // 连线不改片段顺序。用户可重复选择同一素材，每次明确追加才生成新的片段或音轨。
 function appendTimelineSource(project, source){
@@ -35930,6 +35912,41 @@ function appendTimelineSource(project, source){
     refreshNodes([project.id]);
     scheduleSave();
 }
+const exportingTimelines = new Set();
+async function exportTimelineNode(project, button){
+    const owner = captureCanvasOwner();
+    const key = owner.canvasId + ':' + project.id;
+    if(!ownsCanvas(owner) || exportingTimelines.has(key) || project.locked || !project.timelineSpec.clips.length) return;
+    const revision = project.revision;
+    exportingTimelines.add(key);
+    button.disabled = true;
+    button.textContent = '导出中…';
+    try {
+        const ready = await waitForSavedNode(owner.canvasId, project.id, (live, saved) =>
+            live?.type === 'timeline' && !live.locked && live.revision === revision
+            && saved?.revision === revision && saved.outputNodeId === live.outputNodeId);
+        if(!ownsCanvas(owner)) return;
+        if(!ready) throw new Error('工程已变化或尚未保存，请核对后重试。');
+        const path = '/api/canvases/' + encodeURIComponent(owner.canvasId) + '/timelines/' + encodeURIComponent(project.id) + '/export';
+        const response = await apiFetch(path, {
+            method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({expectedRevision:revision}),
+        });
+        if(!response.ok){
+            if(response.status === 409) throw new Error('工程、绑定或素材已变化，请核对最新版本再导出。');
+            throw new Error(await responseErrorMessage(response, '请检查剪辑参数和源素材。'));
+        }
+        const result = await response.json();
+        if(!ownsCanvas(owner)) return;
+        observeRemoteVersion(result.updated_at, owner.canvasId);
+        await syncRemoteCanvasNow();
+        if(ownsCanvas(owner)) softAlert('成片已导出');
+    } catch(error) {
+        if(ownsCanvas(owner)) showErrorModal(error.message || '请稍后重试。', '成片导出失败');
+    } finally {
+        exportingTimelines.delete(key);
+        if(canvas?.id === owner.canvasId && !openingCanvas) refreshNodes([project.id]);
+    }
+}
 function renderTimelineBody(body, project){
     const {clips, audioTracks, fps} = project.timelineSpec;
     const {status, missing} = timelineSummary(project);
@@ -35941,12 +35958,20 @@ function renderTimelineBody(body, project){
         <div>版本 ${project.revision} · ${fps} fps　${status}</div>
         ${missing ? `<div class="timeline-missing" role="status">缺失源素材 · ${missing} 项</div>` : ''}`;
     if(project.locked) return;
-    if(!sources.length){
-        body.insertAdjacentHTML('beforeend','<div>从左侧连入视频或音频后可追加素材</div>');
-        return;
-    }
     const row = document.createElement('div');
     row.className = 'timeline-append';
+    const busy = exportingTimelines.has(canvas.id + ':' + project.id);
+    const submit = document.createElement('button');
+    submit.type = 'button';
+    submit.textContent = busy ? '导出中…' : project.outputNodeId ? '重新导出' : '导出成片';
+    submit.disabled = busy || !clips.length || !!missing;
+    submit.onclick = () => exportTimelineNode(project, submit);
+    body.appendChild(row);
+    if(!sources.length){
+        row.append(submit);
+        if(!clips.length) body.insertAdjacentHTML('beforeend','<div>从左侧连入视频或音频后可追加素材</div>');
+        return;
+    }
     const select = document.createElement('select');
     select.setAttribute('aria-label', '已连接素材');
     sources.forEach((n, i) => select.add(new Option(n.title || n.name || n.id, String(i))));
@@ -35954,8 +35979,7 @@ function renderTimelineBody(body, project){
     button.type = 'button';
     button.textContent = '追加素材';
     button.onclick = () => appendTimelineSource(project, sources[select.selectedIndex]);
-    row.append(select, button);
-    body.appendChild(row);
+    row.append(select, button, submit);
 }
 function renderVideoBody(node){
     const wrap = document.createElement('div');
@@ -41112,6 +41136,10 @@ export function withCanvasAgentNode(nodeId, mutate){
     if(node && typeof mutate === 'function') mutate(node);
 }
 export async function waitForSavedTextNode(canvasId, nodeId){
+    return waitForSavedNode(canvasId, nodeId, (live, saved) =>
+        live?.type === 'prompt' && saved?.type === 'prompt' && saved.text === live.text);
+}
+async function waitForSavedNode(canvasId, nodeId, matches){
     const epoch = canvasMediaEpoch;
     const deadline = Date.now() + 15000;
     if(canvas?.id !== canvasId || canvasSaveState === 'conflict') return false;
@@ -41121,7 +41149,7 @@ export async function waitForSavedTextNode(canvasId, nodeId){
         if(!savingCanvasNow && !canvasSaveInFlight && !saveTimer && !saveCanvasAgain && !localCanvasDirty){
             const live = nodes.find(n => n.id === nodeId);
             const saved = lastAcknowledgedSnapshot?.nodes?.find(n => n.id === nodeId);
-            return live?.type === 'prompt' && saved?.type === 'prompt' && saved.text === live.text;
+            return matches(live, saved);
         }
         await new Promise(resolve => setTimeout(resolve, 50));
     }

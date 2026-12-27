@@ -1,5 +1,6 @@
 import type { CanvasEdgeSnapshot, CanvasNodeSnapshot } from '../types';
 import { videoCapability } from '../../../lib/videoModelCapabilities.js';
+import { timelineProjectState } from '../../../lib/timelineSpec.js';
 
 /**
  * 审批卡发出去那一刻，用户看到的节点内容。
@@ -75,8 +76,16 @@ function contentOf(
 }
 
 /** U7.2 的历史交付回执只核验单个产物及其配置，不随付费审批的份数和批次规则变化。 */
-export function deliveryConfigDigest(node: CanvasNodeSnapshot): string {
-  return JSON.stringify([[node.id, node.type, contentOf(node), []]]);
+export function deliveryConfigDigest(node: CanvasNodeSnapshot, nodes?: readonly CanvasNodeSnapshot[]): string {
+  // exportDigest 已包含规范化工程和有序源版本（含重复剪入）。有整板时再核对当前工程。
+  const content = contentOf(node);
+  if (node.type === 'timeline' || (node.model === 'ffmpeg' && node.sourceTimelineId)) {
+    const project = node.type === 'timeline' ? node : nodes?.find(n => n.id === node.sourceTimelineId);
+    const live = project && nodes ? timelineProjectState(project, nodes).digest : node.exportDigest;
+    return JSON.stringify([[node.id, node.type, content, [node.sourceTimelineId, node.exportedRevision,
+      node.exportDigest, project?.revision ?? node.exportedRevision, live]]]);
+  }
+  return JSON.stringify([[node.id, node.type, content, []]]);
 }
 
 /** 缺节点写 null：这张卡指向的节点还没落板，落板后要重新记一次。 */

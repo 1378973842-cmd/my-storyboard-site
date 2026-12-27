@@ -217,6 +217,7 @@ export function registerTimelineExportRoute(
     try {
       const receipt = await exportCanvasTimeline({
         projectRoot, canvasId: req.params.id, projectId: req.params.nodeId,
+        expectedRevision: req.body?.expectedRevision,
         access: { db, userId, signal: controller.signal },
       });
       res.json(receipt);

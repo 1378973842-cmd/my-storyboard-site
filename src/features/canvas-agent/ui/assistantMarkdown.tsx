@@ -134,7 +134,7 @@ export function AssistantMarkdown({ text, delivery, ...links }: { text: string; 
       if (previews.has(id)) return;
       const version = delivery.versions.find(v => v.id === id);
       if (!version) return;
-      const input = videoPreviewInput(delivery.nodes.find(node => node.id === id), version);
+      const input = videoPreviewInput(delivery.nodes.find(node => node.id === id), version, delivery.nodes);
       if (!input || (href.startsWith('/uploads/') && href !== input.url)) return;
       // 当前产物或配置一变立即卸载旧播放器，异步比对期间只展示定位胶囊。
       previews.set(id, <VerifiedVideo key={id + ':' + version.output + ':' + version.config} input={input} label={label} />);

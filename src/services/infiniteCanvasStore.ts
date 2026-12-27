@@ -48,6 +48,7 @@ export type CanvasPatchOp =
   | { op: "upsert_node"; node: Record<string, unknown> }
   | { op: "patch_node"; nodeId: string; patch: Record<string, unknown> }
   | { op: "remove_node"; nodeId: string }
+  | { op: "sync_timeline_inputs"; nodeId: string }
   | { op: "add_edges"; edges: Array<Record<string, unknown>> }
   | { op: "replace_edges"; edges: Array<Record<string, unknown>> };
 
@@ -999,6 +1000,20 @@ export function patchCanvas(
           edgesMutated = true;
         }
       }
+      continue;
+    }
+    if (op.op === "sync_timeline_inputs") {
+      // 只按已校验的工程内容维护入边，不允许 Agent 替换整板连线。
+      const project = nodes.find(n => n.id === op.nodeId && n.type === 'timeline');
+      if (!project || project.locked === true) throw Object.assign(new Error('剪辑工程不存在或已锁定'), { status:409 });
+      const spec = normalizeTimelineSpec(project.timelineSpec);
+      const missing = new Set([...spec.clips, ...spec.audioTracks].map(item => item.sourceNodeId).filter(Boolean));
+      for (let i = connections.length - 1; i >= 0; i--) {
+        const { from, to } = edgeEndpoints(connections[i]);
+        if (to === op.nodeId && !missing.delete(from)) connections.splice(i, 1);
+      }
+      appendEdges([...missing].map(from => ({ from, to:op.nodeId })));
+      edgesMutated = true;
       continue;
     }
     if (op.op === "add_edges") {

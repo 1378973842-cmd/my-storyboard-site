@@ -207,6 +207,7 @@ export function formatCompletedToolLabel(
 ): string {
   const name = String(toolName || '').trim();
   const args = toolArgs || {};
+  if (name === 'composite_video' && args.operation === 'save_project') return '已保存剪辑工程';
   if (name === 'load_skill') {
     const skillId = String(args.name || '').trim();
     const skillCn = COMPLETED_SKILL_CN_LABELS[skillId];
@@ -306,6 +307,7 @@ const READ_ARTIFACT_LABELS: Record<string, string> = {
 export function extractStreamingToolLabel(toolName: string, accumulatedArgs = ''): string {
   const name = String(toolName || '').trim();
   const rawArgs = String(accumulatedArgs || '');
+  if (name === 'composite_video' && extractJsonStringValues(rawArgs, ['operation'])[0] === 'save_project') return '正在保存剪辑工程…';
   if (name === 'create_canvas_nodes') {
     const titles = extractJsonStringValues(rawArgs, ['title', 'name']);
     if (!titles.length) return '正在构思画布节点…';

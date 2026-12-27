@@ -151,3 +151,47 @@ export function timelineSourceVersion(node?: Record<string, unknown>): string {
   if (!url || !node) return '';
   return JSON.stringify([url, node.version, node.lastCompletedTaskId, node.lastCompletedTaskAt, node.exportDigest]);
 }
+
+type MediaNode = Record<string, unknown>;
+
+export function timelineSourceKind(node?: MediaNode) {
+  if (node?.type !== 'image') return node?.type;
+  if (node.mediaKind) return node.mediaKind;
+  const url = timelineSourceUrl(node);
+  if (/\.(mp4|webm|mov|m4v|mkv)(\?|$)/i.test(url)) return 'video';
+  if (/\.(mp3|wav|m4a|aac|ogg|flac)(\?|$)/i.test(url)) return 'audio';
+}
+
+/** 同步状态比较实际绑定和有序素材版本。只对缺失清单去重。 */
+export function timelineProjectState(project: MediaNode, nodes: readonly MediaNode[],
+  available: (url: string) => boolean = () => true) {
+  const timelineSpec = normalizeTimelineSpec(project.timelineSpec);
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const missing = new Set<string>();
+  const versions = [...timelineSpec.clips, ...timelineSpec.audioTracks].map(item => {
+    if ('sourcePath' in item && item.sourcePath) {
+      if (!available(item.sourcePath)) missing.add(item.sourcePath);
+      return item.sourcePath;
+    }
+    const node = byId.get(item.sourceNodeId);
+    const version = timelineSourceVersion(node);
+    if (!version || timelineSourceKind(node) !== ('clipId' in item ? 'video' : 'audio')
+      || !available(timelineSourceUrl(node))) missing.add(item.sourceNodeId);
+    return version;
+  });
+  const output = byId.get(project.outputNodeId);
+  const exported = output?.type === 'video' && output.model === 'ffmpeg' && output.sourceTimelineId === project.id
+    && typeof output.url === 'string' && output.url && available(output.url);
+  const digest = !missing.size && timelineSpec.clips.length ? computeTimelineExportDigest(timelineSpec, versions) : '';
+  const syncStatus = !exported ? '未导出' : digest && output.exportedRevision === project.revision && output.exportDigest === digest
+    ? '已同步' : '工程已更新待重导';
+  return { timelineSpec, syncStatus, missingSources: [...missing], digest };
+}
+
+export function currentTimelineOutput(node: MediaNode, nodes: readonly MediaNode[]) {
+  if (!node.sourceTimelineId) return true;
+  const project = nodes.find(n => n.id === node.sourceTimelineId && n.type === 'timeline');
+  if (!project || project.outputNodeId !== node.id || timelineSourceUrl(node) !== node.url) return false;
+  try { return timelineProjectState(project, nodes).syncStatus === '已同步'; }
+  catch { return false; }
+}

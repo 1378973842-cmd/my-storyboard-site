@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { rmSync, statSync } from 'node:fs';
 import { resolveLanePosition } from '../features/canvas-agent/core/canvasLayout.js';
 import {
-  computeTimelineExportDigest, normalizeTimelineSpec, timelineSourceUrl, timelineSourceVersion,
+  computeTimelineExportDigest, normalizeTimelineSpec, timelineSourceKind, timelineSourceUrl, timelineSourceVersion,
   type TimelineProject,
 } from '../lib/timelineSpec.js';
 import { compositeVideos, resolveUploadsMediaPath, type MediaAccess } from './ffmpegMediaTools.js';
@@ -13,6 +13,7 @@ type ExportRequest = {
   projectRoot: string;
   canvasId: string;
   projectId: string;
+  expectedRevision?: number;
   access: Required<Pick<MediaAccess, 'db'>> & MediaAccess;
 };
 
@@ -46,15 +47,8 @@ function snapshot({ canvasId, projectId, projectRoot, access }: ExportRequest) {
     if (!url) fail(404, '剪辑源素材缺失');
     const file = statSync(resolveUploadsMediaPath(projectRoot, url, access));
     if (!file.size) fail(404, '剪辑源文件为空');
-    if (!sourcePath) {
-      // 上传的音视频也可存为带 mediaKind 的 image 节点，与画布的 timelineMediaKind 一致。
-      let mediaKind = node?.type;
-      if (mediaKind === 'image') {
-        mediaKind = node.mediaKind;
-        if (!mediaKind && /\.(mp4|webm|mov|m4v|mkv)(\?|$)/i.test(url)) mediaKind = 'video';
-        if (!mediaKind && /\.(mp3|wav|m4a|aac|ogg|flac)(\?|$)/i.test(url)) mediaKind = 'audio';
-      }
-      if (mediaKind !== kind || node?.sourceTimelineId === projectId) fail(400, '剪辑素材类型错误或引用了本工程成片');
+    if (!sourcePath && (timelineSourceKind(node) !== kind || node?.sourceTimelineId === projectId)) {
+      fail(400, '剪辑素材类型错误或引用了本工程成片');
     }
     orderedSourceVersions.push(sourcePath || timelineSourceVersion(node));
     files.push([file.size, file.mtimeMs, file.ctimeMs]);
@@ -92,7 +86,10 @@ function nextPreview(previous: Node | undefined, url: string) {
 export async function exportCanvasTimeline(request: ExportRequest) {
   const { projectRoot, canvasId, projectId, access } = request;
   access.signal?.throwIfAborted();
-  const { baseline, videoList, audioList, spec, output: previous } = snapshot(request);
+  const { baseline, videoList, audioList, spec, output: previous, project: initial } = snapshot(request);
+  if (request.expectedRevision !== undefined && request.expectedRevision !== initial.revision) {
+    fail(409, '剪辑工程版本已变化，请核对后重新导出');
+  }
   const { width, height, fps, keepVideoAudio } = spec;
   // compositeVideos 已负责 compose 队列、总超时、子进程取消和失败清理，不二次入队。
   const result = await compositeVideos({

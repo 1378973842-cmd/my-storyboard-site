@@ -387,6 +387,13 @@ export function liveDecisionCalls(calls: ToolCall[], stoppedForDecision: boolean
   return stoppedForDecision ? calls.filter(call => isLiveStopTool(call.function.name)) : [];
 }
 
+// 保存工程只是一笔画布编辑。必须让模型读到真实 ID 和修订号，再决定是否导出。
+export function terminalAgentCall(call: Pick<ToolCall, 'function'>) {
+  const name = call.function.name;
+  return name === 'ask_user' || name === 'trigger_skill_execution'
+    || (name === 'composite_video' && safeArgs(call as ToolCall).operation !== 'save_project');
+}
+
 /** 原素材只读；单条无剪裁、混音等操作时直接交付原片。 */
 export function assertLocalComposite(
   args: Record<string, unknown>, nodes: Record<string, unknown>[], reuseId: string,
@@ -394,12 +401,13 @@ export function assertLocalComposite(
   const clips = Array.isArray(args.videoList) ? args.videoList : [];
   const target = reuseId ? nodes.find(n => n.id === reuseId) : undefined;
   assertAgentNodeUnlocked(target, '合成覆盖');
-  if (target && (target.model !== 'ffmpeg' || clips.some(clip =>
+  if (target && (target.model !== 'ffmpeg' || target.sourceTimelineId || clips.some(clip =>
     [target.url, target.videoUrl, target.mediaUrl].includes(clip.sourceVideoPath)))) {
     throw new Error('请保留源素材，仅可复用非输入的未锁定合成节点。');
   }
   const [clip] = clips;
-  if (clips.length === 1 && args.keepVideoAudio !== false && !(Array.isArray(args.audioList) && args.audioList.length)
+  if (clips.length === 1 && !args.width && !args.height && !args.fps
+    && args.keepVideoAudio !== false && !(Array.isArray(args.audioList) && args.audioList.length)
     && !Number(clip.startPosition) && clip.endPosition == null && Number(clip.volume ?? 1) === 1
     && !Number(clip.decibel) && !Number(clip.audioOffsetSec) && !Number(clip.fadeInSec) && !Number(clip.fadeOutSec)) {
     throw new Error('单条成片无需拼接，请直接交付原视频。');
@@ -2150,7 +2158,6 @@ export function registerCanvasAgentRoutes(
     let usedToolCalls = 0;
     let terminalToolSeen = false;
     let contextUsageReporter: ((result: Record<string, unknown>) => void) | null = null;
-    const TERMINAL_TOOL_NAMES = new Set(['ask_user', 'trigger_skill_execution', 'composite_video']);
     const execution = startTurnTrace(res);
     let liveThinkingStreamed = false;
     const callTurnModel = (
@@ -2363,7 +2370,7 @@ export function registerCanvasAgentRoutes(
           && kept.every((call) => READ_ONLY_TOOL_NAMES.has(call.function.name));
         if (!readOnlyRound) usedToolCalls += 1;
         // 实际 ReAct 请求等整批预检通过后再收口，避免错误计划卡封死纠偏轮。
-        if (isSelfCheckRuntime && kept.some(call => TERMINAL_TOOL_NAMES.has(call.function.name))
+        if (isSelfCheckRuntime && kept.some(terminalAgentCall)
           && !checkPlanBatch(kept).issue) terminalToolSeen = true;
         if (kept.length < calls.length) {
           const choices = (result as { choices?: Array<{ message?: Record<string, unknown> }> }).choices;
@@ -3100,8 +3107,9 @@ export function registerCanvasAgentRoutes(
       const recordComposite = (id: string, url: string) => {
         compositeIds.delete(id);
         compositeIds.add(id);
-        const node = (readCanvasNodes() as CanvasNodeSnapshot[]).find(n => n.id === id);
-        compositeBefore = node?.url === url ? compositeVersion(node) : undefined;
+        const nodes = readCanvasNodes() as CanvasNodeSnapshot[];
+        const node = nodes.find(n => n.id === id);
+        compositeBefore = node?.url === url ? compositeVersion(node, nodes) : undefined;
       };
       const assertShotsReady = (step: string) => {
         if (!['storyboard_runs', 'compose'].includes(step)) return;
@@ -3224,7 +3232,8 @@ export function registerCanvasAgentRoutes(
             outstanding: reviews.filter(r => r.status !== 'ok').map(r => r.id) }) };
         }
         if (name === 'complete_task_step') assertShotsReady(normalizeTaskStep(args.step));
-        if (name === 'composite_video') {
+        if (name === 'composite_video' && args.operation === 'export' && automatic) assertShotsReady('compose');
+        if (name === 'composite_video' && (!args.operation || args.operation === 'legacy')) {
           if (automatic && Array.isArray(args.videoList) && args.videoList.length > 1) assertShotsReady('compose');
           const key = String(args.reuseNodeId || '').trim();
           assertLocalComposite(args, liveToolContext.readCanvasDoc().nodes, turnIdMap[key] || key);
@@ -3276,8 +3285,12 @@ export function registerCanvasAgentRoutes(
         }
         controller.signal.throwIfAborted();
         const outcome = await executeLiveTool(call as unknown as Parameters<typeof executeLiveTool>[0], liveToolContext);
-        if (name === 'composite_video') {
+        if (name === 'composite_video' && args.operation !== 'save_project') {
           const result = JSON.parse(outcome.content);
+          if (result.projectNodeId && conversation) {
+            const doc = liveToolContext.readCanvasDoc();
+            writeDigest(process.cwd(), conversation.id, buildDigest(doc.nodes, doc.connections), conversation.canvas_id);
+          }
           if (result.ok && result.nodeId && result.videoUrl) recordComposite(result.nodeId, result.videoUrl);
         }
         // 同轮后续工具也必须等待刚落板的参考图，不能等下轮从消息历史恢复才拦。
@@ -3348,7 +3361,7 @@ export function registerCanvasAgentRoutes(
               }
               return;
             }
-            if (calls.some(call => TERMINAL_TOOL_NAMES.has(call.function.name))) terminalToolSeen = true;
+            if (calls.some(terminalAgentCall)) terminalToolSeen = true;
           },
           executeTool: async (call, context) => {
             const startedAt = Date.now();
@@ -3963,6 +3976,13 @@ export function registerCanvasAgentRoutes(
         for (const call of postCalls) {
           const args = safeArgs(call);
           try {
+            if (call.function.name === 'composite_video' && args.operation && args.operation !== 'legacy') {
+              const result = await executeLiveInlineTool(call);
+              const log = { id:call.id, name:call.function.name, label:result.content, state:'done' as const };
+              persistedToolLogs.push(log);
+              sendEvent(res, { type:'tool', log });
+              continue;
+            }
             const liveDoc = getCanvas(conversation.canvas_id, true, { userId: req.authUser?.id || '' });
             const liveNodes = Array.isArray(liveDoc.nodes) ? liveDoc.nodes as Array<Record<string, unknown>> : [];
             const reuseKey = String(args.reuseNodeId || '').trim();
@@ -3999,6 +4019,7 @@ export function registerCanvasAgentRoutes(
               const rawAudios = Array.isArray(args.audioList) ? args.audioList as Array<Record<string, unknown>> : [];
               const composite = await compositeVideos({
                 ...mediaRoot,
+                width:Number(args.width), height:Number(args.height), fps:Number(args.fps),
                 keepVideoAudio: args.keepVideoAudio !== false,
                 videoList,
                 audioList: rawAudios.map((item) => ({
@@ -5959,15 +5980,17 @@ export function registerCanvasAgentRoutes(
           if (fresh?.progress.status !== 'completed' && fresh?.progress.status !== 'cancelled' && getAgentJob(db, userId, jobId)?.status === 'running') {
             receipt = singleMediaReceipt(single, fresh?.singleMedia, handoff, finalText, completed.toolLogs, waiting, confirmedFrames);
           }
-        } else if (canDeliver && compositeBefore && snapshot && (snapshot.directNodes || snapshot.productionNodes)
-          && snapshot.progress.steps.some(step => stepPhase(step) === 'composite')
+        } else if (canDeliver && compositeBefore && (
+          (compositeIds.size === 1 && (!snapshot || snapshot.singleMedia))
+          || ((snapshot?.directNodes || snapshot?.productionNodes) && snapshot.progress.steps.some(step => stepPhase(step) === 'composite')))
           && formalDelivery(finalText, `canvas://${conversation.canvas_id}/${compositeBefore.id}`)) {
           const target = compositeBefore;
           const fresh = readProgressSnapshot(db, userId, conversation, false);
-          const current = compositeIds.size
-            ? compositeVersion((readCanvasNodes() as CanvasNodeSnapshot[]).find(node => node.id === target.id))
+          const nodes = compositeIds.size ? readCanvasNodes() as CanvasNodeSnapshot[] : undefined;
+          const current = nodes
+            ? compositeVersion(nodes.find(node => node.id === target.id), nodes)
             : fresh?.composite;
-          if (fresh?.progress.taskId === snapshot.progress.taskId && fresh.progress.status !== 'cancelled' && sameMediaVersion(target, current)) {
+          if (fresh?.progress.taskId === snapshot?.progress.taskId && fresh?.progress.status !== 'cancelled' && sameMediaVersion(target, current)) {
             receipt = { mediaVersion: target, deliveredMediaIds: [target.id] };
           }
         }

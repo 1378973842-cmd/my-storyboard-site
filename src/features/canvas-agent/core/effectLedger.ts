@@ -1,5 +1,6 @@
 import type { CanvasAction, CanvasNodeSnapshot } from '../types';
 import { deliveryConfigDigest } from './runApproval';
+import { currentTimelineOutput } from '../../../lib/timelineSpec.js';
 import { actionReasonText } from './proposal';
 
 // 本会话落板后还在的节点。语义名按 title、floatTitle、name，文件名不算。
@@ -176,8 +177,9 @@ export function deliveredVersions(metadata: unknown): DeliveredVersion[] {
 }
 
 /** 对齐 taskProgress.mediaVersion，绝不从 history 猜测某轮的成片。 */
-export function videoPreviewInput(node: CanvasNodeSnapshot | undefined, receipt: DeliveredVersion) {
+export function videoPreviewInput(node: CanvasNodeSnapshot | undefined, receipt: DeliveredVersion, board?: readonly CanvasNodeSnapshot[]) {
   if (!node || node.type !== 'video' || node.id !== receipt.id || node.pending || node.agentStale
+    || (board && !currentTimelineOutput(node, board))
     || node.deprecated || node.agentDeprecated || node.supersededBy || node.agentLifecycle === 'discarded'
     || (node.runStatus && node.runStatus !== 'done') || mediaRunState(node) !== 'generated') return;
   const urls = mediaOutputUrls({ ...node, history: undefined });
@@ -192,7 +194,7 @@ export function videoPreviewInput(node: CanvasNodeSnapshot | undefined, receipt:
   return {
     url, receipt,
     output: JSON.stringify([node.lastCompletedTaskId, node.lastCompletedTaskAt, urls]),
-    config: JSON.stringify(deliveryConfigDigest(node)),
+    config: JSON.stringify(deliveryConfigDigest(node, board)),
   };
 }
 
