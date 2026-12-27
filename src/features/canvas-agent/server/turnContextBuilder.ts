@@ -79,7 +79,7 @@ If native tool calling is unavailable, return strict JSON shaped as {"actions":[
 
 export function referenceReviewRules(
   rows: readonly { id: string; status: string }[], failed: readonly string[],
-  confirmed?: { spec?: TaskSpec; videoAction?: string },
+  confirmed?: { spec?: TaskSpec; videoAction?: string; reviewOnly?: boolean },
 ) {
   if (!rows.length && !failed.length) return '';
   const states = rows.map(r => r.id + '=' + r.status).join('、');
@@ -87,12 +87,14 @@ export function referenceReviewRules(
   const video = !confirmed?.videoAction && !spec?.duration ? '' : [spec?.model, spec?.duration && `总长${spec.duration}s`, spec?.resolution, spec?.ratio,
     confirmed?.videoAction].filter(Boolean).join('｜');
   return '\n\n[参考图联合验收] ' + states
-    + (video ? '\n已确认视频规格：' + video + '。全部通过后建视频节点，除非用户明确修改，严格沿用已确认的模型、分段数量和每段时长、分辨率与画幅，不自行换模型或均分时长。' : '')
+    + (video && !confirmed?.reviewOnly ? '\n已确认视频规格：' + video + '。全部通过后建视频节点，除非用户明确修改，严格沿用已确认的模型、分段数量和每段时长、分辨率与画幅，不自行换模型或均分时长。' : '')
     + (failed.length ? '\n生成失败：' + failed.join('、') + '。只报告失败节点与真实原因，等待用户决定，绝不自动重试。' : '')
     + '\n按真实 ID 逐张核对身份、花纹、背景、手脚道具及跨图风格。已实际送达的附图直接看，缺图同轮并发 view_image（共最多 6 张，detail=normal；仅局部争议再 high + crop）。未送达不得判通过。'
-    + '\n看过像素后同批逐 ID 调 confirm_character_anchor(nodeId,kind=three-view,role,review)，主体用 protagonist，场景用 scene。合格填 ok，明确违规填 rework。pending_ai 不等于通过；全部通过才继续既定计划，完整制片再完成 anchor_runs。'
+    + '\n看过像素后同批逐 ID 调 confirm_character_anchor(nodeId,kind=three-view,role,review)，主体用 protagonist，场景用 scene。合格填 ok，明确违规填 rework。pending_ai 不等于通过。'
+    + (confirmed?.reviewOnly ? '\n用户要求本阶段结束后暂停。逐张验收后展示结果，瑕疵仅说明问题并给出返工建议，等待用户决定。不得改参、建节点、送审或继续下一阶段。'
+    : '全部通过才继续既定计划，完整制片再完成 anchor_runs。'
     + '\n明确违规（如手持或脚边多出可变道具、背景不纯、身份跑偏）且未锁无已生效下游，原地 update_node_config，在正文和 patch.reason 说明违规和改动，只提交该节点重跑审批。仅已生效下游、需对照、换参考或首尾帧、锁定时建独立版本；锁定只读，不标废。'
-    + '\n主观审美分歧先展示成品图再 ask_user，不改参。changed 表示参数已改但仍挂旧图，先问是否重新生成，禁止静默沿用。waiting 等待出图。';
+    + '\n主观审美分歧先展示成品图再 ask_user，不改参。changed 表示参数已改但仍挂旧图，先问是否重新生成，禁止静默沿用。waiting 等待出图。');
 }
 
 /** 只有明确的新片制作才限制首轮工具；问答、编辑和续跑只注入通用策略。 */

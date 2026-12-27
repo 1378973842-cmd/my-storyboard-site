@@ -132,6 +132,7 @@ export type LiveReactDeps = {
   autoReferenceReview?: {
     rows: readonly { id: string; status: string }[];
     videoAction?: string;
+    reviewOnly?: boolean;
   };
   signal: AbortSignal;
   onBatchChecked?: (calls: LiveToolCall[], issue?: string, terminalFailure?: boolean) => void;
@@ -509,7 +510,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         continue;
       }
       if (
-        !pending.length && deps.guardUnexecutedClaims !== false
+        !pending.length && !review?.reviewOnly && deps.guardUnexecutedClaims !== false
         && round < maxRounds - 1
         && !mutatedThisTurn
         && !unexecutedClaimRetried
@@ -531,7 +532,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         && unfulfilledNarrationNudgeCount < 1
         && usedActionRounds < 5
         && round < maxRounds - 1
-        && (pending.length > 0 || isUnfulfilledActionNarration(candidateText))
+        && (pending.length > 0 || (!review?.reviewOnly && isUnfulfilledActionNarration(candidateText)))
       ) {
         unfulfilledNarrationNudgeCount += 1;
         console.warn('[canvas-agent] react unfulfilled-narration nudge', {
@@ -542,7 +543,9 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         if (candidateText) deps.messages.push({ role: 'assistant', content: candidateText });
         deps.messages.push({
           role: 'user',
-          content: pending.length
+          content: review?.reviewOnly
+            ? '只用 view_image 核验并逐张用 confirm_character_anchor 登记以下图片：' + pending.join('、') + '。报告问题和建议后暂停，等用户决定。'
+            : pending.length
             ? '【系统纠偏】参考图仍待验收：' + pending.join('、') + '。立即调用工具，不要只口头宣布通过或预告下一步。'
               + '未看到实图先用 view_image，看到后逐节点调用 confirm_character_anchor 记录 ok 或 rework。需用户决定时用 ask_user。'
               + '仅在全部验收通过且已确认计划要求制作视频时，严格遵循计划的分段数量和每段时长，不得擅自均分或改时长。'

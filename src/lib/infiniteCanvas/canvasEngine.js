@@ -18901,7 +18901,8 @@ function renderNode(node){
     el.querySelectorAll('button, select, textarea, input').forEach(control => {
         if(control.classList.contains('node-delete-btn')) return;
         control.addEventListener('mousedown', e => e.stopPropagation());
-        control.addEventListener('click', e => e.stopPropagation());
+        // 逐帧按钮由控制条统一处理 click，并在控制条阻止事件传入画布。
+        if(!control.closest('.video-frame-controls')) control.addEventListener('click', e => e.stopPropagation());
     });
     el.onmousedown = e => {
         if(e.button !== 0) return;

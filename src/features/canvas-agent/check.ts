@@ -112,7 +112,7 @@ import {
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
-import { allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady } from './server/registerCanvasAgentRoutes';
+import { allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady, pauseAfterReview } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, deliveryReceiptText, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
 import { buildDigest, diffDigest } from './server/proactiveObservation';
 import { buildGroupMembershipIndex, canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
@@ -3248,6 +3248,11 @@ function checkReferenceBatch() {
   assert.match(rules, /主观审美分歧先展示成品图再 ask_user/);
   assert.match(rules, /先问是否重新生成/);
   assert.equal(referenceReviewRules([], []), '');
+  const pause = (content: string) => pauseAfterReview([{ role: 'user', content },
+    { role: 'user', content: '', metadata: { askAnswer: {} } }, { role: 'user', content: '[[自动]] 已生成' }]);
+  assert.ok(pause('出完双角色后暂停') && pause('先看结果再决定') && !pause('不要暂停，自动返工'));
+  assert.ok(!pauseAfterReview([{ role: 'user', content: '出完暂停' }, { role: 'user', content: '重画沈秋' }]));
+  assert.doesNotMatch(referenceReviewRules(rows, [], { reviewOnly: true, videoAction: '拍摄' }), /update_node_config|全部通过后建视频/);
   const sent = new Map([0, 2].map(i => [ids[i], { ...rows[i] }]));
   const runs = [...ids, video.id].map(nodeId => ({ type: 'execute_node_skill' as const, nodeId }));
   const options = { automatic: true, failedWake: false, retryRequested: false, repairId: '' };
@@ -4615,7 +4620,7 @@ async function checkTurnStreaming() {
     const signal={}, ask=false, turnTools=[], stage='', onUsage=null, preflight={visionMs:0,confirmedReferences:()=>[]}, execution={};
     const latency={timings:{routePrepMs:null,firstVisibleDeltaMs:null,firstAskMs:null}}, routeStartedAt=-7;
     let visionStartMs=0;
-    const initial=null, supplement=null, contextUsageReporter=null, reasoningEffort='low';
+    const initial=null, supplement=null, contextUsageReporter=null, reasoningEffort='low', reviewOnly=false;
     const traces=[], appendTrace=row=>traces.push(row), sendEvent=()=>{}, parseToolCalls=()=>[];
     let now=0, llmTraceRound=0, liveThinkingStreamed=false, chunks;
     const Date={now:()=>now};
@@ -10408,15 +10413,40 @@ async function checkVideoFrameContext() {
       assert.equal(frame(time, fps).sourceFrame, i);
     }
   }
-  const rate = { textContent: '' };
+  // 同时挂上节点通用拦截器和播放器委托，按 button → bar → node 顺序冒泡。
+  const intercept = new Function('el', engineSlice(engineSource,
+    "el.querySelectorAll('button, select, textarea, input').forEach(control => {", 'el.onmousedown = e => {'));
+  function frameButton(frameStep?: string) {
+    const listeners = new Map<string, (e: { stopPropagation(): void }) => void>();
+    return {
+      dataset: { frameStep }, textContent: '', disabled: false, listeners,
+      classList: { contains: () => false },
+      closest(selector: string): unknown { return selector === 'button' ? this : selector === '.video-frame-controls' ? bar : null; },
+      addEventListener: listeners.set.bind(listeners),
+    };
+  }
+  const rate = frameButton(), next = frameButton('1'), prev = frameButton('-1');
   const bar = { querySelector: (s: string) => s === '.video-frame-fps' ? rate : {}, onclick: null as any };
   const shell = { querySelector: (s: string) => s === '.video-frame-controls' ? bar : null };
   const video = { duration: 5, currentTime: 0, dataset: {}, pause: () => actions.push('pause') };
   player.bindVideoFrameControls(shell, video, { id: 'vid_source' });
-  const click = (button: unknown) => bar.onclick({ stopPropagation() {}, target: { closest: () => button } });
+  intercept({ querySelectorAll: () => [prev, next, rate] });
+  const click = async (button: typeof rate) => {
+    for (const type of ['mousedown', 'click'] as const) {
+      let stopped = false;
+      const e = { stopPropagation() { stopped = true; }, target: button };
+      button.listeners.get(type)?.(e);
+      if (!stopped) await (bar as any)['on' + type](e);
+      assert.ok(stopped, type + ' 不得传到画布节点');
+    }
+  };
   assert.equal(rate.textContent, '≈ 第1帧 · 24 fps');
-  await click(rate);
-  await click({ dataset: { frameStep: '1' } });
+  assert.equal(rate.disabled, false);
+  for (const fps of [25, 30, 50, 60, 24, 25]) {
+    await click(rate);
+    assert.equal(rate.textContent, '≈ 第1帧 · ' + fps + ' fps');
+  }
+  await click(next);
   assert.deepEqual(actions, ['pause', 'seek', 'paint']);
   assert.equal(video.currentTime, 1 / 25);
   assert.equal(rate.textContent, '≈ 第2帧 · 25 fps');
@@ -10429,11 +10459,16 @@ async function checkVideoFrameContext() {
   ] as const) {
     const output = { ...video, currentTime:0, dataset:{} };
     player.bindVideoFrameControls(shell, output, { id:'out', type:'video', model:'ffmpeg', ...fields });
+    assert.equal(rate.disabled, true);
     await click(rate);
-    await click({ dataset: { frameStep:'1' } });
+    await click(next);
     assert.ok(Math.abs(output.currentTime - 1 / fps) < 1e-6);
     assert.equal(rate.textContent, '第2帧 · ' + fps + ' fps');
+    await click(prev);
+    assert.equal(Math.abs(output.currentTime), 0);
+    assert.equal(rate.textContent, '第1帧 · ' + fps + ' fps');
   }
+  console.log('[P1.1.2] 节点按钮冒泡、成片前后步进、精确帧率锁定及估算五档切换通过');
   player.nodes.pop();
   console.log('[P1.1.1] 播放器成片 / 工程回退 30 fps、节点优先 20 fps、29.97 fps 逐帧与普通视频 24 fps 估算通过');
 
@@ -12799,6 +12834,134 @@ try {
       }
     }
     await checkAskRecovery();
+    // P1.1.2：真实路由 + 本地 PNG + 假模型，覆盖自动验收、混合越界调用及刷新回读。
+    async function checkStillWake(skill: boolean) {
+      const userId = 'user-guard-1';
+      const canvas = createCanvas({ title: '静帧核验' }, { userId });
+      const goal = skill ? '只交付角色定妆图与分镜静帧，完成两张后暂停等我改版，分镜等我单独通知。' : '只做一张窗边静帧';
+      const thread = createCanvasAgentConversation(guardDb, userId, canvas.id, goal);
+      const { history } = mediaFixture(canvas, thread);
+      const read = () => readProgressSnapshot(guardDb, userId, thread, false)!.progress;
+      const nodes: CanvasNodeSnapshot[] = [];
+      const save = () => saveCanvas(canvas.id, { nodes, connections: [] }, { userId });
+      const original = globalThis.Response, argv = process.argv, cwd = process.cwd();
+      async function wake(request: string, ids: string[], rework = false) {
+        appendCanvasAgentMessage(guardDb, userId, thread.id, 'user', request);
+        const card = approveRunCard(ids)!;
+        appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', { createdMediaIds: ids, asks: [card] });
+        appendCanvasAgentMessage(guardDb, userId, thread.id, 'user', '', {
+          askAnswer: { cardId: card.id, mode: card.mode, selected: ['批准'] },
+        });
+        const job = createAgentJob(guardDb, { userId, conversationId: thread.id, canvasId: canvas.id, request: {} });
+        setAgentJobWatchingNodeIds(guardDb, userId, job.id, ids);
+        for (const id of ids) {
+          const url = '/uploads/canvas/' + id + '.png';
+          await sharp({ create: { width: 96, height: 54, channels: 3, background: '#246980' } })
+            .png().toFile(path.join(guardRoot, 'public', url));
+          recordFileOwnership(guardDb, url, userId);
+          nodes.push({ id, title: id === 'shot' ? '窗边守候' : id, type: 'generator', runStatus: 'done', url,
+            prompt: '原始设定', agentAssetKind: id === 'shot' ? 'shot' : 'character',
+            lastCompletedTaskId: 'render-' + id, lastCompletedTaskAt: Date.now() });
+        }
+        save();
+        assert.equal(read().steps.at(-1)?.done, false);
+        const call = (name: string, args: object, id: string) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
+        const calls = ids.map(nodeId => call('confirm_character_anchor', {
+          nodeId, kind: 'three-view', role: 'protagonist', review: rework && nodeId === ids[0] ? 'rework' : 'ok',
+        }, 'confirm_' + nodeId));
+        if (rework) calls.push(
+          call('update_node_config', { updates: [{ nodeId: ids[0], patch: { prompt: '擅自修改' } }] }, 'unsafe_patch'),
+          call('trigger_skill_execution', { nodeIds: [ids[0]] }, 'unsafe_run'));
+        const link = '[窗边守候](canvas://' + canvas.id + '/shot)';
+        const lead = skill && ids.includes('shot') ? link + ' 已生成并核验。已停止，未自动返工或重跑，未创建视频。' : '';
+        const tail = rework ? '袖口轻微偏差，建议调整，按要求暂停。' : lead ? '已记录验收 ok，待验收项已清零。'
+          : '已通过工具记录验收通过，符合要求。没有视频制作计划，保持停止。';
+        let rounds = 0;
+        globalThis.Response = class extends original {
+          constructor(data?: BodyInit | null, init?: ResponseInit) {
+            if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
+              const first = ++rounds === 1;
+              data = JSON.stringify({ choices: [{ finish_reason: first ? 'tool_calls' : 'stop',
+                message: first ? { content: lead, tool_calls: calls } : { content: tail } }] });
+            }
+            super(data, init);
+          }
+        };
+        const response = await fetch(baseUrl + '/api/canvas-agent/chat', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ canvasId: canvas.id, conversationId: thread.id, approvalMode: 'manual', model: 'moonshot:kimi-k3.1-pro',
+            message: '[[自动]] ' + ids.map(id => '已生成：静帧（id=' + id + '，type=generator）').join('；')
+              + buildAutoWakeSuffix({ hasFailed: false, isWorkflowWakeup: skill }),
+            runStates: Object.fromEntries(ids.map(id => [id, 'generated'])) }),
+        });
+        const events = (await response.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+        assert.deepEqual(events.filter(e => ['error', 'proposal', 'ask'].includes(e.type)), []);
+        assert.equal(rounds, 2, JSON.stringify(events.filter(e => e.type === 'tool')));
+        assert.deepEqual(events.at(-1).taskProgress, await history());
+        assert.deepEqual(read(), await history());
+        const last = listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)!;
+        if (rework) {
+          assert.ok((getCanvas(canvas.id, true, { userId }).nodes as CanvasNodeSnapshot[]).every(n => n.prompt === '原始设定'));
+          const batch = readConversationStageData(guardDb, userId, thread.id).facts.referenceBatch as { rows: { status: string }[] };
+          assert.deepEqual(batch.rows.map(r => r.status).sort(), ['ok', 'rework']);
+          assert.equal(last.metadata.deliveredMediaIds, undefined);
+          assert.equal(read().status, 'pending');
+          return;
+        }
+        if (ids.includes('shot')) {
+          assert.ok(JSON.stringify(last).includes(link));
+          assert.deepEqual(last.metadata.deliveredMediaIds, ['shot']);
+          assert.equal(read().steps.length, skill ? 3 : 2);
+          assert.ok(read().steps.every(s => s.done));
+          assert.equal(read().status, 'completed');
+        }
+      }
+      try {
+        assert.equal(process.env.TEXT_LLM_PROVIDER, 'fake');
+        process.chdir(guardRoot);
+        process.argv = argv.filter(arg => !arg.includes('check.ts'));
+        if (skill) {
+          ensureTask(thread.id, { goal, canvasId: canvas.id, skill: 'ai-short-drama-production' });
+          writeTaskArtifact(thread.id, 'draft', '雨夜来信：沈秋，林岚。', { canvasId: canvas.id });
+          await wake(goal, ['shen', 'lin'], true);
+          Object.assign(nodes[0], { deprecated: true, supersededBy: 'shen2' });
+          await wake('重画沈秋，保留旧版，出完先让我看结果再决定。', ['shen2']);
+        }
+        await wake('参考林岚做一张静帧，出完暂停。', ['shot']);
+        if (skill) {
+          const batch = readConversationStageData(guardDb, userId, thread.id).facts.referenceBatch as { rows: { id: string; status: string }[] };
+          const row = batch.rows.find(r => r.id === 'shot')!;
+          for (const status of ['rework', 'ok']) {
+            row.status = status;
+            writeConversationStageData(guardDb, userId, thread.id, { facts: { referenceBatch: batch } });
+            assert.equal((await history())?.status, status === 'ok' ? 'completed' : 'pending');
+          }
+          saveCanvas(canvas.id, { nodes: nodes.filter(n => n.id !== 'lin'), connections: [] }, { userId });
+          assert.equal(read().status, 'pending', '不能按删掉一张后剩余的图谎报完成');
+        }
+        const shot = nodes.at(-1)!;
+        shot.prompt = '用户改参';
+        save();
+        assert.deepEqual(read().steps.slice(-2).map(s => s.done), [false, false]);
+        shot.prompt = '原始设定';
+        save();
+        assert.equal(read().status, 'completed');
+        shot.lastCompletedTaskId = 'another-render';
+        save();
+        assert.equal((await history())?.status, 'pending');
+        shot.lastCompletedTaskId = 'render-shot';
+        save();
+        appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', { asks: [approveRunCard(['shot'])!] });
+        assert.equal(read().status, 'pending', '重提审批后旧交付失效');
+        console.log('[P1.1.2] ' + (skill ? 'B 双角色暂停无改参/送审、换版与分镜 3/3' : 'A 单分镜可见交付 2/2') + '，刷新一致、改参和换版失效');
+      } finally {
+        globalThis.Response = original;
+        process.argv = argv;
+        process.chdir(cwd);
+      }
+    }
+    await checkStillWake(false);
+    await checkStillWake(true);
     async function checkCompositeDelivery() {
       const userId = 'user-guard-1';
       const canvas = createCanvas({ title: '江南灯笼' }, { userId });
@@ -13148,6 +13311,7 @@ try {
         };
         for (const missing of [receipt(''), receipt('只看原图'), receipt(handoff, '正在检查'), receipt(handoff, '已完成初检，仍待验收。'),
           receipt(handoff, finish, true), receipt(handoff, finish, false, true), receipt(handoff, '验收完成，暂不交付。'),
+          receipt('', finish + '仍待验收。' + handoff), receipt('', finish + '建议返工。' + handoff),
           receipt(handoff.replace(id, 'other')), receipt('`' + handoff + '`')]) {
           assert.equal(missing.deliveredMediaIds, undefined);
         }

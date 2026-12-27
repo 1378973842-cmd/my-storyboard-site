@@ -9,7 +9,7 @@ import { displaySteps, isRunApproved, normalizePlanSpec, resolveTaskTitle, stepP
 import { VIDEO_MODELS } from '../../../lib/videoModelCapabilities.js';
 import { readConversationStageData, type TaskSpec, type TaskSpecInput } from './conversationStore.js';
 import { readCanvasSnapshot } from '../../../services/infiniteCanvasStore.js';
-import { progressText, projectTaskProgress, readTaskState, taskDocumentWritten } from './taskLedger.js';
+import { legacyDelivery, progressText, projectTaskProgress, readTaskState, taskDocumentWritten } from './taskLedger.js';
 import { hasChangedRunConfig } from './liveToolExecutor.js';
 
 const videoNames = VIDEO_MODELS.flatMap(m => [m.id, m.label, ...m.aliases]).sort((a, b) => b.length - a.length);
@@ -249,6 +249,7 @@ function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Th
   `).all(userId, thread.id, since, after) as Array<MediaBatch & { version?: string; versions?: string; delivered?: string }>;
   let offer: MediaBatch | undefined;
   const ids = new Set<string>();
+  const offeredAt = new Map<string, number>();
   const deliveries = new Map<string, MediaVersion>();
   for (const row of rows) {
     const mapping = row.mapping ? JSON.parse(row.mapping) : {};
@@ -266,6 +267,7 @@ function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Th
         offer = row;
         const id = mapping[key] || key;
         ids.add(id);
+        offeredAt.set(id, row.created_at);
         deliveries.delete(id);
         recordedIds?.add(id);
       }
@@ -287,7 +289,8 @@ function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Th
       ? { ...node, agentStale: true } : node);
   const composite = latestComposite(nodes);
   const decision = offer && approvalDecision(db, userId, thread, offer, nodes);
-  return { nodes, updatedAt: Math.max(since, snapshot.updated_at, decision?.updatedAt || 0, rows.at(-1)?.created_at || 0),
+  const missing = [...ids].some(id => !byId.has(id) && !nodes.some(n => n.replacesNodeId === id));
+  return { nodes, missing, offeredAt, updatedAt: Math.max(since, snapshot.updated_at, decision?.updatedAt || 0, rows.at(-1)?.created_at || 0),
     composite, deliveries, cancelled: !!decision?.cancelled,
     delivered: composite && deliveries.get(composite.id) };
 }
@@ -312,6 +315,7 @@ type ProgressSnapshot = {
   singleMedia?: SingleMedia;
   composite?: MediaVersion;
   deliveryVersions?: MediaVersion[];
+  stills?: boolean;
 };
 
 function stamp(value: unknown) {
@@ -436,7 +440,8 @@ export function readProgressSnapshot(
   try {
     const state = readTaskState(thread.id);
     if (state) {
-      const stored = spec || readConversationStageData(db, userId, thread.id).taskSpec;
+      const stage = readConversationStageData(db, userId, thread.id);
+      const stored = spec || stage.taskSpec;
       const bound = stored?.mode === 'production' && stored.taskId === state.id ? stored : undefined;
       const since = bound?.afterMessageSeq != null ? Math.max(state.createdAt, bound.updatedAt) : state.createdAt;
       const media = taskMedia(db, userId, thread, since, recordedIds, bound?.afterMessageSeq);
@@ -448,6 +453,32 @@ export function readProgressSnapshot(
       if (state.preparing && !bound && !media.nodes.length && !state.todos.some(todo => todo.done)) return;
       const progress = projectTaskProgress(state, { running, nodes: media.nodes });
       progress.title = resolveTaskTitle({ title: bound?.title || progress.title, text: state.goal, fallback: '影视作品制作', legacy: true });
+      // 无动态计划的静帧任务不要求视频七步。按本任务仍有效的每张图累积回执，换版或重提后重新核验。
+      if (legacyDelivery(state.goal || '', media.nodes) === 'images') {
+        const images = media.nodes.filter(n => ['generator', 'imageRepairAgent', 'image'].includes(n.type)
+          && !n.agentDeprecated && !n.supersededBy && !n.chatUpload);
+        const versions = images.map(n => mediaVersion(n));
+        const ready = !media.missing && images.length > 0 && images.every((n, i) => {
+          const prior = media.deliveries.get(n.id);
+          return !n.pending && hasProduct(n) && /^(done|completed|success|generated)$/i.test(String(n.runStatus || ''))
+            && (!n.lastCompletedTaskAt || Number(n.lastCompletedTaskAt) >= (media.offeredAt?.get(n.id) ?? since))
+            && !(prior?.output === versions[i].output && prior.config !== versions[i].config);
+        });
+        const review = stage.facts.referenceBatch as { taskId?: string; rows?: { id: string; status: string }[] } | undefined;
+        const outstanding = ready ? versions.filter(v => !sameMediaVersion(v, media.deliveries.get(v.id))
+          || (review?.taskId === state.id && review.rows?.some(r => r.id === v.id && r.status !== 'ok'))) : [];
+        const planned = taskDocumentWritten(thread.id, thread.canvas_id, 'draft', since)
+          || taskDocumentWritten(thread.id, thread.canvas_id, 'storyboard', since)
+          || state.todos.some(todo => todo.step === 'draft' && todo.done);
+        for (const step of progress.steps) {
+          if (step.id === 'planning') step.done = planned;
+          if (step.id === 'generation') step.done = ready;
+          if (step.id === 'delivery') step.done = ready && !outstanding.length;
+        }
+        progress.status = media.cancelled ? 'cancelled' : progress.steps.every(step => step.done) ? 'completed' : running ? 'running' : 'pending';
+        progress.updatedAt = updatedAt;
+        return { progress, productionNodes: images, stills: true, deliveryVersions: outstanding };
+      }
       // 历史七步投影仍核验真实节点。不可按数组位置猜测生成阶段。
       const generation = progress.steps.find(step => step.id === 'generation');
       if (generation?.done && media.nodes.some(node => ['generator', 'video'].includes(node.type) && !hasProduct(node))) {

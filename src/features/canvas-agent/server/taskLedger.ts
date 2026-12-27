@@ -279,8 +279,8 @@ function atomicWrite(filePath: string, content: string): void {
   renameSync(tmp, filePath);
 }
 
-/** 旧账本只调整展示文案，不改变七步完成标记或执行门禁。 */
-function legacyDelivery(goal: string, nodes: readonly CanvasNodeSnapshot[]) {
+/** 旧账本的交付类型仅用于进度投影，不改变七步完成标记或执行门禁。 */
+export function legacyDelivery(goal: string, nodes: readonly CanvasNodeSnapshot[]) {
   const active = nodes.filter(n => !n.deprecated && !n.agentDeprecated && !n.supersededBy && !n.chatUpload);
   // 用本任务的目标区分静帧与成片的中间定妆图，不能从全画布的历史视频推断。
   const positive = goal.replace(/(?:不做|不要|无需|不用|不生成|禁止|不含|不合成)[^，。；\n]*/g, '');

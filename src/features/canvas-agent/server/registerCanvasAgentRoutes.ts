@@ -275,6 +275,16 @@ export function recordReferenceReview(
   row.status = verdict;
 }
 
+/** 只看本阶段最近的用户原话。空审批回执、续跑和自动通知不解除暂停，下一条新要求可以解除。 */
+export function pauseAfterReview(history: readonly { role: string; content: string; metadata?: Record<string, unknown> }[]) {
+  const request = [...history].reverse().find(m => m.role === 'user' && !m.metadata?.askAnswer && !m.metadata?.askAnswers
+    && m.content.trim() && !/^(?:\[\[自动\]\]|（继续）)/.test(m.content.trim()))?.content || '';
+  const intent = request.replace(/\s+/g, '').replace(/(?:不要|不需要|不用|无需|不必|禁止|别|不)(?:再|先)?(?:暂停|停下|停|等我)/g, '');
+  return /暂停|(?:出完|生成完|完成|验收|审片|出图|之后|以后|然后|先|就|后)(?:后|先|就)?停(?:止|下|一下|在|[，。；！]|$)|等我(?:看|确认|决定|通知|改版)|先(?:给我|让我)?看(?:看)?(?:图|结果|效果|成品).{0,8}再(?:决定|说|定)|(?:不要|禁止|别|不)(?:擅自|自行|自动)?(?:返工|重跑|重画|改参)/.test(intent);
+}
+
+const REVIEW_ONLY_TOOLS = new Set(['get_node_details', 'view_image', 'read_task_artifact', 'read_skill_file', 'confirm_character_anchor']);
+
 export function canRepairReference(row: ReferenceReview, nodes: CanvasNodeSnapshot[], edges: Record<string, unknown>[]) {
   const node = nodes.find(n => n.id === row.id);
   return row.status === 'rework' && node?.type === 'generator' && !node.locked
@@ -493,14 +503,22 @@ function formalDelivery(text: string, href: string): boolean {
   return !deliveryBlocked(visible);
 }
 
+function pendingReview(statement: string) {
+  return /(?:待|尚未|还需|未完成)(?:复核|审片|验收)|验收未通过|(?:待|需要|建议)(?:重跑|返工)/.test(statement.replace(/待验收项?已清零/g, ''));
+}
+
+function deliveryConfirmed(text: string) {
+  return !deliveryBlocked(text) && !pendingReview(text)
+    && /已(?:经)?(?:完成(?:复核|审片|验收|交付|制作|[。！!]|$)|交付|通过验收)|(?:验收|核验|复核|审片|交付|制作)(?:均|已)?(?:通过|完成|完毕|\s*ok\b)/i.test(text);
+}
+
 /** 只补验本轮用户可见的正文，不把工具回显、思考或历史消息当成交付。 */
 export function deliveryReceiptText(turn: ExecutionTrace, automatic: boolean, reviews: Pick<ReferenceReview, 'status'>[]) {
   const tail = turn.content;
   const statement = tail.replace(/\[[^\]\n]+\]\([^)]+\)/g, '').trim();
   if (automatic && !statement) return ''; // 自动唤醒只返回孤立预览链接时仍等正式正文。
-  if (reviews.some(row => row.status !== 'ok') || deliveryBlocked(tail)
-    || /(?:待|尚未|还需|未完成)(?:复核|审片|验收)|验收未通过/.test(statement)
-    || !/已(?:经)?(?:完成(?:复核|审片|验收|交付|制作|[。！!]|$)|交付|通过验收)|(?:验收|复核|审片|交付|制作)(?:均|已)?(?:通过|完成|完毕)/.test(statement)) return tail;
+  if (pendingReview(statement) || reviews.some(row => row.status === 'rework' || row.status === 'changed' || row.status === 'failed')) return '';
+  if (reviews.some(row => row.status !== 'ok') || !deliveryConfirmed(statement)) return tail;
   const earlier = turn.traceBlocks?.flatMap(block => block.type === 'text' && block.text.includes('canvas://')
     && !deliveryBlocked(block.text) ? [block.text] : []) || [];
   return [tail, ...earlier].join('\n\n');
@@ -2000,7 +2018,7 @@ export function registerCanvasAgentRoutes(
     const taskCancelled = snapshot?.progress.status === 'cancelled';
     const taskNodes = taskCancelled ? [] : snapshot?.directNodes || snapshot?.productionNodes || [];
     const taskImages = taskNodes.filter(n => ['generator', 'image'].includes(n.type)
-      && !['shot', 'delivery'].includes(String(n.agentAssetKind)) && !n.chatUpload);
+      && (snapshot?.stills || !['shot', 'delivery'].includes(String(n.agentAssetKind))) && !n.chatUpload);
     const single = snapshot?.singleMedia;
     const reviewTask = taskCancelled ? undefined : taskForTurn?.id || (!single && snapshot?.progress.taskId) || stageData.taskSpec?.taskId;
     const priorBatch = stageData.facts.referenceBatch as { taskId?: string; rows?: ReferenceReview[] } | undefined;
@@ -2036,8 +2054,10 @@ export function registerCanvasAgentRoutes(
     };
     if (JSON.stringify(savedRows) !== JSON.stringify(reviews)) saveReviews();
     const delivered = new Map<string, DeliveredVersion>();
+    const acceptedImages = new Set<string>();
     const pendingIds = reviews.filter(row => row.status === 'pending_ai' || row.status === 'rework').map(row => row.id);
     const reviewTurn = Boolean(reviews.length && (automatic || (reviewTask && !directIntent && pendingIds.length)));
+    const reviewOnly = automatic && reviewTurn && pauseAfterReview(storedMessages);
     const needsDecision = reviews.some(row => row.status === 'changed' || row.status === 'failed');
     const allAnchorsGenerated = isProductionWorkflow() && reviews.length > 0
       && reviews.every(row => ['ok', 'pending_ai', 'rework'].includes(row.status));
@@ -2176,7 +2196,8 @@ export function registerCanvasAgentRoutes(
       const postNames = new Set(postProductionTools.map((tool) => tool.function.name));
       const postToolsEnabled = !process.argv.some((arg) => arg.includes('check.ts'));
       const allTurnTools = [...allCanvasAITools, ...runtimeInspectionTools, ...(postToolsEnabled ? postProductionTools : [])];
-      const turnTools = feedback?.repairAsk || splitPlanFirst || feedback?.repairPlan
+      const turnTools = reviewOnly ? allTurnTools.filter(tool => REVIEW_ONLY_TOOLS.has(tool.function.name))
+        : feedback?.repairAsk || splitPlanFirst || feedback?.repairPlan
         ? allCanvasAITools.filter(tool => tool.function.name === 'ask_user')
         : feedback?.repairTrigger
         ? allCanvasAITools.filter(tool => tool.function.name === 'trigger_skill_execution')
@@ -2314,7 +2335,7 @@ export function registerCanvasAgentRoutes(
           sendEvent(res, { type: 'thinking', text });
         }, (toolDelta) => {
           // 缺 ID 时等解析后的 onToolStart，避免同一步产生两条记录。
-          if (!toolDelta.name || !toolDelta.id) return;
+          if (!toolDelta.name || !toolDelta.id || (reviewOnly && !REVIEW_ONLY_TOOLS.has(toolDelta.name))) return;
           const toolKey = toolDelta.id;
           const label = extractStreamingToolLabel(toolDelta.name, toolDelta.argumentsAccumulated);
           if (lastEmittedLabelByToolKey.get(toolKey) === label) return;
@@ -2346,6 +2367,19 @@ export function registerCanvasAgentRoutes(
           .finally(() => { streamFilter.flush(); })
           .then((result) => {
             recordLlmTrace(startedAt, round, useToolsFlag, firstTextMs, result);
+            // 即使供应商越过工具列表返回混合调用，也只让本批看图、登记结论进入 ReAct 和终态决策。
+            if (reviewOnly) {
+              const calls = parseToolCalls(result);
+              const kept = calls.filter(call => {
+                if (call.function.name !== 'confirm_character_anchor') return REVIEW_ONLY_TOOLS.has(call.function.name);
+                const args = safeArgs(call);
+                return args.review && reviews.some(row => row.id === args.nodeId);
+              });
+              if (kept.length !== calls.length) {
+                const choices = result.choices as Array<{ message: Record<string, unknown> }>;
+                choices[0].message.tool_calls = kept;
+              }
+            }
             // 按成功出站的整图累计凭据。轮首 pendingIds 只用于规划，不可过滤并行回填后新看的图。
             if (!signal.aborted) {
               for (const ref of preflight.confirmedReferences(result)) delivered.set(ref.id, ref);
@@ -2364,18 +2398,13 @@ export function registerCanvasAgentRoutes(
       }
       return invokeModel(useTools, includeThinking).then((result) => {
         if (!useTools) return result;
-        const calls = parseToolCalls(result);
-        const kept = calls;
+        const kept = parseToolCalls(result);
         const readOnlyRound = kept.length > 0
           && kept.every((call) => READ_ONLY_TOOL_NAMES.has(call.function.name));
         if (!readOnlyRound) usedToolCalls += 1;
         // 实际 ReAct 请求等整批预检通过后再收口，避免错误计划卡封死纠偏轮。
         if (isSelfCheckRuntime && kept.some(terminalAgentCall)
           && !checkPlanBatch(kept).issue) terminalToolSeen = true;
-        if (kept.length < calls.length) {
-          const choices = (result as { choices?: Array<{ message?: Record<string, unknown> }> }).choices;
-          if (choices?.[0]?.message) choices[0].message.tool_calls = kept;
-        }
         console.log('[canvas-agent] react budget', {
           used: usedToolCalls,
           max: MAX_TURN_TOOL_CALLS,
@@ -2727,6 +2756,7 @@ export function registerCanvasAgentRoutes(
     });
     const spec = activeTaskSpec(stageData.taskSpec, snapshot, liveCanvasForVideoEdit);
     const autoReview = automatic && reviewTurn ? {
+      reviewOnly,
       spec,
       videoAction: spec?.steps?.filter(step => stepPhase(step) === 'video').map(step => step.action).join('；')
         || (snapshot?.directNodes ? snapshot.progress.steps.find(step => stepPhase(step) === 'video')?.action : undefined),
@@ -2741,7 +2771,7 @@ export function registerCanvasAgentRoutes(
       + formatPendingProgressContext(snapshot?.progress, single ? [single.node] : snapshot?.directNodes, recoveryJobs)
       + formatTaskSpecContext(spec)
       + referenceReviewRules(reviewTurn || reviews.some(r => r.status !== 'ok') ? reviews : [], [...failedIds],
-        pendingIds.length ? autoReview : undefined);
+        pendingIds.length || reviewOnly ? autoReview : undefined);
     // 计划回执、参考图自动唤醒通常没有视频关键词，仍需沿用已确认的轻量视频策略。
     const pendingPlanVideo = !taskCancelled && snapshot?.directNodes && snapshot.progress.steps.some(step => stepPhase(step) === 'video' && !step.done);
     const activeMediaIds = new Set([...(single?.ready ? [single.node.id] : []), ...wakeIds]);
@@ -2808,7 +2838,9 @@ export function registerCanvasAgentRoutes(
           ? askBatch.map(formatAskAnswerForLlm).join('\n')
           : askAnswer
             ? formatAskAnswerForLlm(askAnswer)
-            : turnMessage },
+            : reviewOnly && wakeResults.length
+              ? '[[自动]] ' + wakeResults.map(m => m[0]).join('；') + '。按用户要求，核验后暂停，等用户决定。'
+              : turnMessage },
     ];
     let supplement: Record<string, unknown> | null = null;
     const initial = messages[messages.length - 1];
@@ -3220,6 +3252,8 @@ export function registerCanvasAgentRoutes(
           if (issue || !args.kind || !args.role) throw new Error(issue || '请指定 kind 和 role。');
           // 多个主体可以同属 protagonist；验收不换绑或覆盖另一个同类节点。
           recordReferenceReview(row, args.review, delivered, readCanvasNodes().find(n => n.id === row.id) as CanvasNodeSnapshot);
+          if (row.status === 'ok') acceptedImages.add(row.id);
+          else acceptedImages.delete(row.id);
           saveReviews();
           if (taskForTurn) {
             for (const role of ['character', 'opponent', 'scene']) {
@@ -3229,6 +3263,7 @@ export function registerCanvasAgentRoutes(
             }
           }
           return { content: JSON.stringify({ ok: true, nodeId: row.id, reviewed: row.status,
+            ...(reviewOnly ? { instruction: '用户要求本阶段暂停。只报告验收结果和返工建议，等待用户决定，不改参、不送审。' } : {}),
             outstanding: reviews.filter(r => r.status !== 'ok').map(r => r.id) }) };
         }
         if (name === 'complete_task_step') assertShotsReady(normalizeTaskStep(args.step));
@@ -3325,7 +3360,7 @@ export function registerCanvasAgentRoutes(
           messages,
           contextRemaining: () => contextRemaining,
           canRequestTools: () => !terminalToolSeen && usedToolCalls < MAX_TURN_TOOL_CALLS,
-          autoReferenceReview: autoReview ? { rows: reviews, videoAction: autoReview.videoAction } : undefined,
+          autoReferenceReview: autoReview ? { rows: reviews, videoAction: autoReview.videoAction, reviewOnly } : undefined,
           callTurnModel: (nextMessages, useTools, signal, includeThinking, feedback) =>
             callTurnModel(model, nextMessages, useTools, signal, false, includeThinking, feedback),
           parseToolCalls,
@@ -5038,6 +5073,7 @@ export function registerCanvasAgentRoutes(
       const questionOnlyTurn = !process.argv.some((arg) => arg.includes('check.ts'))
         && (actionCalls.some((call) => call.function.name === 'ask_user') || inlineAsks.length > 0)
         && (!hasAnchor && !hasDetailedBrief || Boolean(taskForTurn?.preparing));
+      if (reviewOnly) actions = []; // 同时拦住从账本推导出的补卡或补建。
       if (questionOnlyTurn) {
         actions = actions.filter((action) => action.type !== 'create_node' && action.type !== 'execute_node_skill');
       }
@@ -5254,7 +5290,7 @@ export function registerCanvasAgentRoutes(
           }
         }
       }
-      const resumeWave = Boolean(wakeSignature && wave.deferred.length && !runCardPending && !pendingAsks.length
+      const resumeWave = Boolean(!reviewOnly && wakeSignature && wave.deferred.length && !runCardPending && !pendingAsks.length
         && !repairId && !cancelMarker && !actionCalls.some(call => call.function.name === 'ask_user'));
       const approvalDoc = conversation && (resumeWave || actions.some(a => a.type === 'execute_node_skill'))
         ? liveToolContext.readCanvasDoc() : { nodes: [], connections: [] };
@@ -5354,7 +5390,7 @@ export function registerCanvasAgentRoutes(
         asks = asks.map(card => card.mode === 'approve_run_node' ? { ...card, question: repairReason + '。批准重新生成此图？' } : card);
       }
       const changedRef = reviews.find(r => r.status === 'changed' && !observedById.get(r.id)?.locked);
-      if (changedRef && !failedWake && !retryRequested && !asks.length && !actions.length
+      if (changedRef && !reviewOnly && !failedWake && !retryRequested && !asks.length && !actions.length
         && (automatic || batchNotice || /继续|生成视频|出片/.test(turnMessage))) {
         const title = String(observedById.get(changedRef.id)?.title || '参考图');
         asks.push({
@@ -5962,23 +5998,49 @@ export function registerCanvasAgentRoutes(
         const cleanTurn = !controller.signal.aborted && !persistedProposal && !runCardPending
           && !toolArgNotice && !guardNotice && !liveCreatedNodeIds.length
           && !persistedToolLogs.some(log => log.state === 'failed') && !completed.toolLogs?.some(log => log.state === 'failed');
-        const finalText = deliveryReceiptText(completed, automatic, reviews);
+        let finalText = deliveryReceiptText(completed, automatic, reviews);
         const canDeliver = cleanTurn && !taskCancelled && !waiting && !cancelMarker && !failedIds.size && !rejectedRunCard
           && (!answers.length || accepting) && getAgentJob(db, userId, jobId)?.status === 'running';
+        // 本轮真实看图、登记通过且明确交付时，补发缺失的可见胶囊，不能只在元数据里打勾。
+        const publishStills = (ids: string[]) => {
+          if (!canDeliver || !automatic || !deliveryConfirmed(completed.content) || reviews.some(r => r.status !== 'ok')
+            || !ids.some(id => acceptedImages.has(id) && wakeIds.includes(id))) return;
+          const links = ids.flatMap(id => {
+            const url = `canvas://${activityCanvasId}/${id}`;
+            if (formalDelivery(finalText, url)) return [];
+            const title = String(observedById.get(id)?.title || '').replace(/[\[\]\r\n]/g, '').trim() || '查看成品';
+            return [`[${title}](${url})`];
+          });
+          if (!links.length) return;
+          persistedText += '\n\n' + links.join('\n\n');
+          streamText(res, persistedText);
+          finalText = deliveryReceiptText({ ...completed, content: persistedText }, automatic, reviews);
+        };
         if (canDeliver && snapshot?.deliveryVersions?.length && !compositeIds.size) {
           // 同一批交付物必须全部有正式胶囊，核验期间任一输出或配置改变都不发回执。
           const versions = snapshot.deliveryVersions;
           const fresh = readProgressSnapshot(db, userId, conversation, false);
           if (fresh?.progress.taskId === snapshot.progress.taskId && fresh.progress.status !== 'cancelled'
             && fresh.deliveryVersions?.length === versions.length && versions.every((v, index) =>
-              !editedOutputs.has(v.id) && sameMediaVersion(v, fresh.deliveryVersions?.[index])
-              && formalDelivery(finalText, `canvas://${conversation.canvas_id}/${v.id}`))) {
-            receipt = { mediaVersion: versions[0], deliveredMediaIds: versions.map(v => v.id),
-              ...(versions.length > 1 ? { mediaVersions: versions } : {}) };
+              !editedOutputs.has(v.id) && sameMediaVersion(v, fresh.deliveryVersions?.[index]))) {
+            if (snapshot.stills) {
+              const ids = versions.map(v => v.id);
+              if (!fresh.stills || !ids.every(id => reviews.some(r => r.id === id && r.status === 'ok'))
+                || !referencesReady(reviews, readCanvasNodes() as CanvasNodeSnapshot[])) finalText = '';
+              else publishStills(ids);
+            }
+            if (versions.every(v => formalDelivery(finalText, `canvas://${conversation.canvas_id}/${v.id}`))) {
+              receipt = { mediaVersion: versions[0], deliveredMediaIds: versions.map(v => v.id),
+                ...(versions.length > 1 ? { mediaVersions: versions } : {}) };
+            }
           }
         } else if (cleanTurn && eligible && !compositeIds.size && (handoff || confirmedFrames.size)) {
           const fresh = readProgressSnapshot(db, userId, conversation, false);
           if (fresh?.progress.status !== 'completed' && fresh?.progress.status !== 'cancelled' && getAgentJob(db, userId, jobId)?.status === 'running') {
+            if (handoff && fresh?.singleMedia?.ready && fresh.singleMedia.seq === single.seq
+              && single.output === fresh.singleMedia.output && single.config === fresh.singleMedia.config) {
+              publishStills([single.node.id]);
+            }
             receipt = singleMediaReceipt(single, fresh?.singleMedia, handoff, finalText, completed.toolLogs, waiting, confirmedFrames);
           }
         } else if (canDeliver && compositeBefore && (
