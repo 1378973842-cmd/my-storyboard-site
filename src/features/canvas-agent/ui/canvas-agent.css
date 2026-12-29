@@ -3580,6 +3580,9 @@ button.canvas-agent-ref-pill:hover {
   box-shadow: none;
   outline: 0;
 }
+.canvas-agent-ask-dock .canvas-agent-ask.is-pager {
+  border-radius: 0;
+}
 .canvas-agent-ask-dock .canvas-agent-ask + .canvas-agent-ask {
   padding-top: 8px;
   border-top: 0.5px solid rgba(229, 226, 225, 0.1);

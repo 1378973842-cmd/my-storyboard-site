@@ -2,6 +2,10 @@ import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { Paperclip, X } from 'lucide-react';
 import { ASK_DEFAULT, defaultAskAnswer, type AskAnswer, type AskCard } from '../core/askCard';
 
+const requiresImage = (card: AskCard) => card.mode === 'upload' && card.required;
+const hasAnswer = (card: AskCard, answer?: AskAnswer, images?: File[]) =>
+  Boolean(images?.length || (!requiresImage(card) && (answer?.selected.length || answer?.input?.trim())));
+
 function ImagePreview({ file, onRemove }: { file: File; onRemove: () => void }) {
   const image = useRef<HTMLImageElement>(null);
   useEffect(() => {
@@ -69,11 +73,22 @@ export function AskPager({
   const write = card.options.find((item) => item.type === 'input');
   const placeholder = write?.placeholder?.trim();
   const show = (page: number) => {
+    setError('');
     setIndex(page);
     setWriting(Boolean(chosen[page]?.input));
   };
-  const finish = async (batch: AskAnswer[]) => {
+  const finish = async (drafts: AskAnswer[]) => {
     if (uploading) return;
+    // 翻页可能留下空位。先查必填图片，普通题只有用户明确跳过才算已处理。
+    const missing = cards.findIndex((item, i) => requiresImage(item) && !files[i]?.length);
+    const blank = missing >= 0 ? missing : cards.findIndex((item, i) =>
+      !drafts[i]?.skipped && !hasAnswer(item, drafts[i], files[i]));
+    if (blank >= 0) {
+      show(blank);
+      setError(missing >= 0 ? `请为第 ${blank + 1} 题上传必填图片。` : `请回答第 ${blank + 1} 题，或点击「跳过」。`);
+      return;
+    }
+    const batch = cards.map((_, i) => ({ ...drafts[i], input: drafts[i].input?.trim() || undefined }));
     const pending = batch.flatMap((answer, i) => answer.skipped ? [] : files[i] || []);
     if (!pending.length) return onSubmit(batch);
     if (!onUpload) return;
@@ -97,23 +112,23 @@ export function AskPager({
     }
   };
   const remember = (answer: AskAnswer, advance = false) => {
+    setError('');
     const next = [...chosen];
     next[index] = answer;
     setChosen(next);
     if (!advance) return;
     if (index + 1 >= cards.length) {
-      void finish(next.map(item => ({ ...item, input: item.input?.trim() || undefined })));
+      void finish(next);
       return;
     }
     show(index + 1);
   };
   const current = { cardId: card.id, mode: card.mode, question: card.question };
-  const required = card.mode === 'upload' && card.required;
-  const canContinue = Boolean(images.length || (!required && (picked.length || draft.trim())));
+  const required = requiresImage(card);
+  const canContinue = hasAnswer(card, chosen[index], images);
   const addImages = (incoming: File[]) => {
     const added = incoming.filter(file => file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name));
     if (!added.length) return setError('请选择图片文件。');
-    setError('');
     setFiles({ ...files, [index]: [...images, ...added] });
     remember({ ...current, selected: picked, input: draft });
   };
@@ -171,10 +186,10 @@ export function AskPager({
           {chosen[index]?.skipped ? '已跳过' : '询问中…'}
         </span>
         <div className="canvas-agent-ask-pager">
-          <button type="button" onClick={() => show(index - 1)} disabled={!index} aria-label="上一题">‹</button>
+          <button type="button" onClick={() => show(index - 1)} disabled={index <= 0 || uploading} aria-label="上一题">‹</button>
           <span>{index + 1}/{cards.length}</span>
           <button type="button" onClick={() => show(index + 1)}
-            disabled={(!canContinue && !chosen[index]?.skipped) || index + 1 >= cards.length} aria-label="下一题">›</button>
+            disabled={index + 1 >= cards.length || uploading} aria-label="下一题">›</button>
         </div>
       </div>
       {onUpload && <input hidden ref={picker} type="file" accept="image/*" multiple disabled={uploading}

@@ -5296,6 +5296,93 @@ assert.match(approvalPanelSource, /consumePendingHomeAgentLaunch/);
 assert.match(approvalPanelSource, /HOME_AGENT_LAUNCH_EVENT/);
 const askPagerSource = readFileSync(new URL('./ui/AskPager.tsx', import.meta.url), 'utf8');
 assert.match(askPagerSource, /询问中…/);
+// P1.2.1：执行实际 JSX 的翻页、输入与提交回调。只模拟本地 hooks 和文件选择器，不访问网络。
+async function checkAskPagerNavigation() {
+  assert.match(proposalCss, /\.canvas-agent-ask-dock \.canvas-agent-ask\.is-pager\s*\{\s*border-radius: 0;/);
+  const load = createRequire(new URL('./ui/AskPager.tsx', import.meta.url));
+  const state: unknown[] = [];
+  let cursor = 0;
+  const hooks = {
+    useRef: () => ({ current: {} }),
+    useState(initial: unknown) {
+      const i = cursor++;
+      if (i === state.length) state.push(initial);
+      return [state[i], (value: unknown) => { state[i] = value; }];
+    },
+  };
+  const fields = new Map<string, Record<string, any>>();
+  function capture(tag: string, props: Record<string, any> | null, child: unknown) {
+    if (!props || tag === 'section') return;
+    const key = props['aria-label'] || props.role || (props['aria-pressed'] != null ? '选项' : props.type);
+    if (key) fields.set(key === 'button' ? String(child) : key, { ...props, child });
+  }
+  const mod = { exports: {} as { AskPager: typeof AskPager } };
+  const code = esbuildTransformSync(askPagerSource, { loader: 'tsx', format: 'cjs' }).code;
+  new Function('module', 'require', 'React', code)(mod, (id: string) => id === 'react' ? hooks : load(id), { createElement: capture });
+  const cards: AskCard[] = [
+    { id: 'a', mode: 'upload', required: true, question: '上传主角', options: [] },
+    { id: 'b', mode: 'single', question: '场景', options: [] },
+    { id: 'c', mode: 'multiple', question: '风格', options: [{ type: 'text', label: '胶片' }] },
+  ];
+  const submissions: ReturnType<typeof parseAskAnswers>[] = [];
+  const uploads: File[][] = [];
+  const render = () => {
+    cursor = 0;
+    fields.clear();
+    mod.exports.AskPager({ cards, onSubmit: answers => submissions.push(answers), onUpload: async files => {
+      uploads.push(files);
+      return files.map((file, i) => ({ id: 'img_' + i, title: file.name }));
+    } });
+  };
+  const click = (key: string) => {
+    const button = fields.get(key)!;
+    assert.ok(button && !button.disabled, key);
+    button.onClick();
+    render();
+  };
+  render();
+  assert.equal(fields.get('上一题')!.disabled, true);
+  click('下一题');
+  click('上一题');
+  click('下一题');
+  click('下一题');
+  assert.equal(fields.get('下一题')!.disabled, true);
+  assert.equal(fields.get('提交')!.disabled, true);
+  click('选项');
+  fields.get('自己写')!.onChange({ target: { value: '  暖调  ' } });
+  render();
+  const photo = new File(['ref'], 'ref.png', { type: 'image/png' });
+  fields.get('file')!.onChange({ currentTarget: { files: [photo] } });
+  render();
+  click('提交');
+  assert.match(fields.get('alert')!.child, /第 1 题.*图片/);
+  assert.equal(uploads.length + submissions.length, 0);
+  fields.get('上传主角')!.onChange({ target: { value: '文字不能替代图片' } });
+  render();
+  assert.equal(fields.get('继续')!.disabled, true);
+  const hero = new File(['hero'], 'hero.png', { type: 'image/png' });
+  fields.get('file')!.onChange({ currentTarget: { files: [hero] } });
+  render();
+  click('下一题');
+  click('下一题');
+  click('提交');
+  assert.match(fields.get('alert')!.child, /第 2 题.*跳过/);
+  assert.equal(uploads.length + submissions.length, 0);
+  click('跳过');
+  assert.equal(fields.get('选项')!['aria-pressed'], true);
+  assert.equal(fields.get('自己写')!.value, '  暖调  ');
+  click('提交');
+  assert.equal(fields.get('上一题')!.disabled, true);
+  assert.deepEqual(uploads, [[hero, photo]]);
+  await Promise.resolve();
+  assert.deepEqual(submissions[0]?.map(a => [a.cardId, a.selected, a.input, a.skipped, a.uploads?.[0].title]), [
+    ['a', [], '文字不能替代图片', undefined, 'hero.png'],
+    ['b', [], undefined, true, undefined],
+    ['c', ['胶片'], '暖调', undefined, 'ref.png'],
+  ]);
+  console.log('[P1.2.1] 询问卡自由翻页、跨页选项/文本/图片、必填拦截与整组提交通过');
+}
+await checkAskPagerNavigation();
 // 自己写：点一下先点亮再输入，单选时清掉其它选项
 assert.match(askPagerSource, /writing \|\| draft\.trim\(\)/);
 assert.match(askPagerSource, /setWriting\(true\)/);
