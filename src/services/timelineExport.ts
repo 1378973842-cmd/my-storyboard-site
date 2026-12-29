@@ -22,7 +22,7 @@ function fail(status: number, message: string): never {
 }
 
 /** 只信任所属画布上的工程。按剪入顺序取版本，不能按连线去重或使用请求中的路径。 */
-function snapshot({ canvasId, projectId, projectRoot, access }: ExportRequest) {
+export function readTimelineSnapshot({ canvasId, projectId, projectRoot, access }: ExportRequest) {
   const doc = readCanvasSnapshot(canvasId, false, { userId: access.userId });
   const nodes = doc.nodes as Node[];
   const byId = new Map(nodes.map(n => [n.id, n]));
@@ -86,7 +86,7 @@ function nextPreview(previous: Node | undefined, url: string) {
 export async function exportCanvasTimeline(request: ExportRequest) {
   const { projectRoot, canvasId, projectId, access } = request;
   access.signal?.throwIfAborted();
-  const { baseline, videoList, audioList, spec, output: previous, project: initial } = snapshot(request);
+  const { baseline, videoList, audioList, spec, output: previous, project: initial } = readTimelineSnapshot(request);
   if (request.expectedRevision !== undefined && request.expectedRevision !== initial.revision) {
     fail(409, '剪辑工程版本已变化，请核对后重新导出');
   }
@@ -99,8 +99,8 @@ export async function exportCanvasTimeline(request: ExportRequest) {
   try {
     access.signal?.throwIfAborted();
     // 从重读到单次原子落盘全程同步，不带回导出开始时的整板或旧节点。
-    let current: ReturnType<typeof snapshot>;
-    try { current = snapshot(request); }
+    let current: ReturnType<typeof readTimelineSnapshot>;
+    try { current = readTimelineSnapshot(request); }
     catch { fail(409, '剪辑工程、绑定或源素材已失效，请核对后重新导出'); }
     if (baseline !== current.baseline || (previous?.locked === true && current.output?.locked !== true)) {
       fail(409, '剪辑工程、绑定或源素材已变化，请重新导出');

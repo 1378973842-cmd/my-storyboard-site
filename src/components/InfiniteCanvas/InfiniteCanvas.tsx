@@ -5,6 +5,7 @@ import { InfiniteCanvasShell } from './InfiniteCanvasShell';
 import { CanvasBootSplash } from './CanvasBootSplash';
 import { installStudioI18n } from '../../lib/infiniteCanvas/studioI18n';
 import {
+  captureCanvasOwner,
   disposeInfiniteCanvasEngine,
   consumeQueuedCanvasFavoriteNavigation,
   isInfiniteCanvasEngineMountedOn,
@@ -115,7 +116,9 @@ export const InfiniteCanvas = memo(function InfiniteCanvas({
   useLayoutEffect(() => {
     const root = rootRef.current;
     if (!root || !shellActive) { closeTimeline(); return; }
-    const open = (e: Event) => setTimeline((e as CustomEvent<TimelineSession>).detail);
+    const open = (e: Event) => setTimeline({
+      ...(e as CustomEvent<Omit<TimelineSession, 'canvasId'>>).detail, canvasId: captureCanvasOwner().canvasId,
+    });
     root.addEventListener('canvas-open-timeline', open);
     return () => root.removeEventListener('canvas-open-timeline', open);
   }, [shellActive, closeTimeline]);

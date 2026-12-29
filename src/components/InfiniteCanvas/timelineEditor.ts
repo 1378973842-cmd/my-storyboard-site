@@ -3,6 +3,7 @@ import { buildTimelineTimecodeMap, normalizeTimelineSpec, timelineSourceRange,
 
 export type Source = { id: string; kind: 'video' | 'audio'; title: string; url: string };
 export type TimelineSession = {
+  canvasId: string;
   project: TimelineProject;
   sources: Source[];
   read(): { revision: number; status: string; busy: boolean; blocked: string } | null;

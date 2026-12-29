@@ -110,17 +110,18 @@ export function mediaDeadline(signal: AbortSignal | undefined, timeoutMs: number
 }
 
 /** Abort 时等到进程关闭再归还队列槽，避免 Windows 上清理仍被占用的临时文件。 */
-export function runMediaProcess(bin: string, args: string[], timeout: number, signal?: AbortSignal, cwd?: string) {
+export function runMediaProcess(bin: string, args: string[], timeout: number, signal?: AbortSignal, cwd?: string,
+  output: 'stdout' | 'stderr' = 'stdout') {
   return new Promise<string>((resolve, reject) => {
     signal?.throwIfAborted();
     const child = execFile(cwd && /[\\/]/.test(bin) ? resolvePath(bin) : bin, args, {
       cwd,
       timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024, killSignal: 'SIGKILL',
-    }, (error, stdout) => {
+    }, (error, stdout, stderr) => {
       signal?.removeEventListener('abort', abort);
       if (signal?.aborted) reject(signal.reason);
       else if (error) reject(error);
-      else resolve(stdout);
+      else resolve(output === 'stderr' ? stderr : stdout);
     });
     const abort = () => child.kill('SIGKILL');
     signal?.addEventListener('abort', abort, { once: true });

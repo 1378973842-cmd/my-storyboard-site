@@ -13,8 +13,8 @@ const require = createRequire(import.meta.url);
 const ffmpegStatic = require('ffmpeg-static') as string | null;
 const ffprobeStatic = require('ffprobe-static') as { path?: string };
 
-const FFMPEG = process.env.FFMPEG_PATH || ffmpegStatic || 'ffmpeg';
-const FFPROBE = process.env.FFPROBE_PATH || ffprobeStatic?.path || 'ffprobe';
+export const FFMPEG = process.env.FFMPEG_PATH || ffmpegStatic || 'ffmpeg';
+export const FFPROBE = process.env.FFPROBE_PATH || ffprobeStatic?.path || 'ffprobe';
 
 export type VideoSegment = {
   sourceVideoPath: string;

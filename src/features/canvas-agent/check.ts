@@ -90,6 +90,8 @@ import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
 import { buildAssSubtitleScript, buildCompositeFilterGraph, compositeVideos, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
 import { exportCanvasTimeline } from '../../services/timelineExport';
+import { buildCaptionsFromTranscript, createTranscriber, parseVerboseTranscript, probeAudioLoudness,
+  transcribeCanvasTimeline } from '../../services/audioTranscription';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace, turnLatency, updateVisibleTimings } from './server/agentTraceStore';
 import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, groupedCreationOps, productionDisplaySteps, projectWorkspaceBody, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, reasoningTokenCount, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
@@ -12344,7 +12346,7 @@ try {
   guardDb.exec("CREATE TABLE users (id TEXT PRIMARY KEY); INSERT INTO users VALUES ('user-guard-1'), ('user-guard-2');");
   initCanvasGenerationsSchema(guardDb);
   registerProtectedUploadRoutes(guardApp, guardDb, guardRoot, guardGate);
-  registerTimelineExportRoute(guardApp, guardRoot, guardDb, resourceGuard(guardDb));
+  registerTimelineExportRoute(guardApp, guardRoot, guardDb, resourceGuard(guardDb), null);
   guardApp.post('/probe-limit', mediaUpload('files', false, 100, 10), (_req, res) => { res.sendStatus(204); });
   guardApp.post('/probe-media', resourceGuard(guardDb), (req, res) => {
     try { assertMediaRead(req.body.source); res.sendStatus(204); }
@@ -16399,6 +16401,136 @@ function checkCaptionContract() {
 }
 
 /** P1.1b：临时画布、内存归属库、真实本机 FFmpeg 与回环 HTTP，不接生成服务。 */
+async function checkAudioTranscription(projectRoot: string, db: InstanceType<typeof Database>, base: string,
+  ffmpeg: string, source: string) {
+  const userId = 'user-guard-1';
+  const file = (url: string) => path.join(projectRoot, 'public', url);
+  const silentVideo = '/uploads/canvas/no-stream.mp4', silent = '/uploads/canvas/zero.wav', tone = '/uploads/canvas/tone.wav';
+  const generate = (filter: string, url: string, ...args: string[]) => {
+    execFileSync(ffmpeg, ['-v','error','-f','lavfi','-i',filter,...args,file(url)]);
+    recordFileOwnership(db, url, userId);
+  };
+  generate('color=s=96x64:r=10:d=1', silentVideo, '-an','-c:v','libx264');
+  generate('anullsrc=r=16000:cl=mono:d=1', silent);
+  generate('sine=f=440:r=16000:d=1', tone, '-af','adelay=500');
+  const none = await probeAudioLoudness(file(silentVideo));
+  const zero = await probeAudioLoudness(file(silent));
+  const sound = await probeAudioLoudness(file(tone), undefined, { startSec:0.5, endSec:1.25 });
+  assert.deepEqual(none, { hasAudioStream:false, hasSignal:false, meanVolumeDb:null, maxVolumeDb:null });
+  assert.deepEqual(zero, { ...none, hasAudioStream:true });
+  assert.deepEqual(await probeAudioLoudness(file(tone), undefined, { endSec:0.25 }), zero);
+  assert.ok(sound.hasAudioStream && sound.hasSignal && Math.abs(sound.meanVolumeDb! + 21.07) < 0.1 &&
+    Math.abs(sound.maxVolumeDb! + 18.06) < 0.1);
+  console.log('[P2.2] 无音轨 / 数字静音 / 分区 440 Hz 正弦波 RMS、峰值 dB', sound.meanVolumeDb, sound.maxVolumeDb);
+
+  const words = [{ word:'微', start:0.125, end:0.375 }, { word:'风', start:0.5, end:0.75 }];
+  const verbose = { language:'zh', segments:[{ start:0, end:1, text:' 微风。' }], words };
+  const parsed = parseVerboseTranscript({ ...verbose, words:[...words.slice().reverse(),
+    ...[[-1,1],[1,1],[0,NaN],[0,Infinity],['0',1]].map(([start,end]) => ({word:'错',start,end}))] });
+  assert.deepEqual(parsed.wordLines, ['微@0.125-0.375 风@0.5-0.75']);
+  assert.deepEqual(parseVerboseTranscript({language:'zh',segments:[{ ...verbose.segments[0], words }]}),parsed);
+  assert.throws(() => parseVerboseTranscript({text:'没有时间信息'}), {status:502});
+  const [line] = buildCaptionsFromTranscript(parsed.segments, { timeOffsetSec:1 });
+  assert.deepEqual([line.text,line.startSec,line.endSec],['微风。',1.125,1.75]);
+  assert.equal(buildCaptionsFromTranscript([{text:'边界',startSec:0.1,endSec:1}],{timeOffsetSec:0.2})[0].startSec,0.3);
+  const long = '风'.repeat(180) + '，' + '雨'.repeat(170);
+  for (const withWords of [true,false]) {
+    const captions = buildCaptionsFromTranscript([{text:long,startSec:0,endSec:3,words:withWords
+      ? [{word:'风'.repeat(180),startSec:0.1,endSec:1},{word:'雨'.repeat(170),startSec:1.5,endSec:2}] : undefined},
+      {text:'错',startSec:-1,endSec:0},{text:'错',startSec:2,endSec:1}]);
+    assert.equal(captions.map(c => c.text).join(''),long);
+    assert.ok(captions.every(c => [...c.text].length <= 300));
+    assert.deepEqual(captions.map(c => [c.startSec,c.endSec]),withWords ? [[0.1,1],[1.5,2]] : [[0,3],[0,3]]);
+  }
+
+  const projectId = 'speech', canvasId = createCanvas({title:'离线字幕'}, {userId}).id;
+  const spec = timeline.normalizeTimelineSpec({schemaVersion:1,clips:[
+    {clipId:'empty',sourceNodeId:'a',inSec:0}, {clipId:'talk',sourceNodeId:'b',inSec:-1.25,outSec:-0.25},
+  ]});
+  saveCanvas(canvasId,{nodes:[{id:'a',type:'video',url:silentVideo},{id:'b',type:'video',url:source},
+    {id:projectId,type:'timeline',revision:1,timelineSpec:spec}],connections:[]},{userId});
+  const body = {expectedRevision:1,expectedVideoDigest:timeline.computeTimelineExportDigest(spec,[silentVideo,source])};
+  const access = { db, userId };
+  const request = { ...body, projectRoot, projectId, canvasId, access };
+  const post = (fields:object) => fetch(base + '/api/canvases/' + canvasId + '/timelines/speech/transcribe',{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,...fields}),
+  });
+  const saved = JSON.stringify(getCanvas(canvasId,false,{userId}));
+  const scratch = mkdtempSync(path.join(projectRoot,'asr-check-'));
+  const key = process.platform === 'win32' ? 'TEMP' : 'TMPDIR', previous = process.env[key];
+  process.env[key] = scratch;
+  try {
+    assert.equal(createTranscriber({}),null);
+    const missing = await post({clipId:'talk'});
+    assert.equal(missing.status,503);
+    const data = await missing.json();
+    assert.ok(!data.configured && data.loudness.hasSignal && !data.captions.length && data.error.includes('ASR'));
+    assert.deepEqual(readdirSync(scratch),[]);
+    assert.equal((await post({expectedRevision:2})).status,409);
+    assert.equal((await post({expectedVideoDigest:'stale'})).status,409);
+    assert.equal((await post({clipId:'missing'})).status,404);
+    await assert.rejects(transcribeCanvasTimeline({...request,access:{db,userId:'user-guard-2'}},null), {status:403});
+    const changeOwner = db.prepare('UPDATE file_ownership SET user_id=? WHERE relative_path=?');
+    changeOwner.run('user-guard-2', silentVideo);
+    assert.equal((await post({})).status,403);
+    changeOwner.run(userId, silentVideo);
+
+    let calls = 0;
+    const mock = createTranscriber({ ASR_BASE_URL:'https://offline.invalid/v1/', ASR_MODEL:'test', ASR_API_KEY:'offline' },
+      async (url, init) => {
+        calls++;
+        assert.equal(String(url),'https://offline.invalid/v1/audio/transcriptions');
+        const form = init!.body as FormData;
+        assert.deepEqual(form.getAll('timestamp_granularities[]'),['segment','word']);
+        assert.equal(form.get('response_format'),'verbose_json');
+        const wav = Buffer.from(await (form.get('file') as Blob).arrayBuffer());
+        assert.equal(wav.toString('ascii',0,4),'RIFF');
+        assert.deepEqual([wav.readUInt16LE(22),wav.readUInt32LE(24),wav.readUInt16LE(34)],[1,16000,16]);
+        assert.ok(Math.abs(wav.length-32000)<200);
+        return Response.json(verbose);
+      })!;
+    const result = await transcribeCanvasTimeline(request,mock);
+    assert.equal(calls,1);
+    assert.deepEqual(result.captions,[line]);
+    assert.deepEqual(result.wordLines,['微@1.125-1.375 风@1.5-1.75']);
+    const music = await transcribeCanvasTimeline({...request,clipId:'talk'},async()=>({segments:[],words:[]}));
+    assert.ok(music.configured && music.loudness.hasSignal && !music.hasSpeech && !music.captions.length);
+    const abort = new AbortController();
+    await assert.rejects(transcribeCanvasTimeline({...request,access:{...access,signal:abort.signal}},async()=>{
+      abort.abort();return verbose;
+    }), {name:'AbortError'});
+    await assert.rejects(transcribeCanvasTimeline({...request,clipId:'talk'},async()=>{throw new Error('stub failure');}),/stub failure/);
+    assert.deepEqual(readdirSync(scratch),[]);
+    assert.equal(JSON.stringify(getCanvas(canvasId,false,{userId})),saved);
+
+    const normalized = timeline.normalizeTimelineSpec({...spec,captions:result.captions});
+    assert.match(buildAssSubtitleScript(normalized.captions!,320,180),/微风/);
+    const burnt = await compositeVideos({projectRoot,access,width:320,height:180,
+      videoList:[{sourceVideoPath:source}],captions:normalized.captions});
+    const pixels = (sec:string) => execFileSync(ffmpeg,['-v','error','-ss',sec,'-i',file(burnt.videoUrl),
+      '-frames:v','1','-pix_fmt','gray','-f','rawvideo','pipe:1']);
+    const before = pixels('0.5'), after = pixels('1.5');
+    const changed = after.filter((v,i)=>Math.abs(v-before[i])>48).length;
+    assert.ok(changed>10);
+    assert.deepEqual(readdirSync(scratch),[]);
+    await assert.rejects(transcribeCanvasTimeline({...request,clipId:'talk'},async()=>{
+      patchCanvas(canvasId,[{op:'patch_node',nodeId:projectId,patch:{locked:true}}],{userId});
+      return verbose;
+    }),{status:409});
+    assert.equal((await post({})).status,409);
+    const longVideo = '/uploads/canvas/long-silent.mp4';
+    generate('color=s=32x32:r=1:d=301', longVideo, '-an','-c:v','libx264');
+    patchCanvas(canvasId,[{op:'patch_node',nodeId:projectId,patch:{locked:false}},
+      {op:'patch_node',nodeId:'a',patch:{url:longVideo}}],{userId});
+    assert.equal((await post({expectedVideoDigest:timeline.computeTimelineExportDigest(spec,[longVideo,source])})).status,413);
+    assert.deepEqual(readdirSync(scratch),[]);
+    console.log('[P2.2] 503/403/409/413、WAV 16k 单声道、模拟转写与成片轴、无对白、中止和失败零残留；ASS 亮度差像素',changed);
+  } finally {
+    if (previous === undefined) delete process.env[key]; else process.env[key] = previous;
+    rmSync(scratch,{recursive:true,force:true});
+  }
+}
+
 async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof Database>, base: string) {
   const require = createRequire(import.meta.url);
   const ffmpeg = process.env.FFMPEG_PATH || require('ffmpeg-static') || 'ffmpeg';
@@ -16412,6 +16544,7 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
     '-f','lavfi','-i','sine=f=440:r=48000:d=2','-c:v','libx264','-c:a','aac',file(video)]);
   execFileSync(ffmpeg, ['-v','error','-f','lavfi','-i','sine=f=880:r=48000:d=8',file(audio)]);
   for (const url of [video, audio]) recordFileOwnership(db, url, userId);
+  await checkAudioTranscription(projectRoot, db, base, ffmpeg, video);
   const probe = (url: string) => JSON.parse(execFileSync(ffprobe, ['-v','error','-show_format','-show_streams',
     '-of','json',file(url)], { encoding:'utf8' }));
   function inspect(url: string, width: number, height: number, fps: string) {

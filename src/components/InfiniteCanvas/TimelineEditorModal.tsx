@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
 import { ArrowDownToLine, Captions, ChevronLeft, ChevronRight, Clapperboard, Film, LockKeyhole,
-  Minus, Music2, Pause, Play, Plus, Save, SkipBack, SkipForward, Trash2, X } from 'lucide-react';
+  AudioLines, Minus, Music2, Pause, Play, Plus, Save, SkipBack, SkipForward, Trash2, X } from 'lucide-react';
 import { v4 as uuid } from 'uuid';
-import { captionLayout, normalizeTimelineSpec, type TimelineAudioTrack, type TimelineCaption,
+import { captionLayout, computeTimelineExportDigest, normalizeTimelineCaptions, normalizeTimelineSpec, type TimelineAudioTrack, type TimelineCaption,
   type TimelineClip, type TimelineSpec } from '../../lib/timelineSpec';
 import { audioSource, clock, prepareTimeline, stackBlocks, type Metadata, type Selection,
   type Source, type TimelineSession, type TimeMap } from './timelineEditor';
@@ -322,7 +322,9 @@ export default function TimelineEditorModal({ session, onClose }: { session: Tim
   const [zoom, setZoom] = useState(1);
   const [notice, setNotice] = useState('');
   const [failure, setFailure] = useState('');
-  const [working, setWorking] = useState<'save' | 'export' | null>(null);
+  const [working, setWorking] = useState<'save' | 'export' | 'transcribe' | null>(null);
+  const analysis = useRef<AbortController | null>(null);
+  const selectedClip = selected.lane === 'video' ? draft.clips[selected.index] : undefined;
   const [dirty, setDirty] = useState(false);
   const metadata = useMetadata(draft, sources);
   const { spec, map, error, total, pending } = useMemo(() => prepareTimeline(draft, sources, metadata), [draft, sources, metadata]);
@@ -342,7 +344,7 @@ export default function TimelineEditorModal({ session, onClose }: { session: Tim
       setState(old => old && old.revision === live.revision && old.status === live.status
         && old.blocked === live.blocked && old.busy === live.busy ? old : live);
     }, 500);
-    return () => { clearInterval(timer); el.close(); delete root.dataset.timelineEditor; };
+    return () => { analysis.current?.abort(); clearInterval(timer); el.close(); delete root.dataset.timelineEditor; };
   }, [session, onClose]);
   function close() {
     if (working || !dirty || window.confirm('放弃尚未保存的时间线修改？')) onClose();
@@ -374,6 +376,55 @@ export default function TimelineEditorModal({ session, onClose }: { session: Tim
     setTime(startSec);
     pick({lane:'caption',index:captions.length});
     update({captions:[...captions,{id:uuid(),text:'新字幕',startSec,endSec,style:'standard',position:'bottom'}]});
+  }
+  async function autoCaptions() {
+    const live = session.read();
+    if (disabled || !live || live.blocked || live.busy || !spec || !total || analysis.current) return;
+    if (dirty) { setNotice('请先保存工程，再生成自动字幕。'); return; }
+    const controller = new AbortController();
+    analysis.current = controller;
+    setWorking('transcribe');
+    setPlaying(false);
+    setFailure('');
+    setNotice('正在分析视频原声…');
+    try {
+      const expectedVideoDigest = computeTimelineExportDigest({ ...spec, audioTracks: [] },
+        spec.clips.map(c => sources.get(c.sourceNodeId)!.url));
+      const endpoint = '/api/canvases/' + encodeURIComponent(session.canvasId)
+        + '/timelines/' + encodeURIComponent(session.project.id) + '/transcribe';
+      const response = await fetch(endpoint, {
+        method: 'POST', credentials: 'same-origin', signal: controller.signal, headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedRevision: live.revision, expectedVideoDigest, clipId: selectedClip?.clipId }),
+      });
+      const result = await response.json();
+      if (controller.signal.aborted) return;
+      if (!response.ok && !(response.status === 503 && result.configured === false)) {
+        setNotice(result.error || '自动字幕暂不可用，请稍后重试。');
+        return;
+      }
+      const now = session.read();
+      if (!now || now.blocked || now.busy || now.revision !== live.revision || result.revision !== live.revision) {
+        setNotice('工程状态已变化，未添加字幕，请重新打开时间线。');
+        return;
+      }
+      const quiet = !result.loudness.hasAudioStream ? '视频没有音轨。' : !result.loudness.hasSignal ? '该片段无明显声音。' : '';
+      if (!result.configured) { setNotice(quiet + '尚未配置 ASR 转写服务，可手动添加字幕。'); return; }
+      if (!result.hasSpeech) { setNotice(quiet || '未检测到对白，可能是音乐或环境声。'); return; }
+      const existing = draft.captions || [];
+      const added = normalizeTimelineCaptions(result.captions)
+        .filter(c => !existing.some(old => old.text === c.text && old.startSec === c.startSec && old.endSec === c.endSec))
+        .map(c => ({ ...c, id: uuid() }));
+      if (!added.length) { setNotice('字幕已在草稿中。'); return; }
+      update({ captions: [...existing, ...added] });
+      pick({ lane: 'caption', index: existing.length });
+      seek(added[0].startSec);
+      setNotice('已添加 ' + added.length + ' 条字幕草稿，请校对后保存工程。');
+    } catch {
+      if (!controller.signal.aborted) setNotice('自动字幕暂不可用，可继续手动添加字幕。');
+    } finally {
+      analysis.current = null;
+      setWorking(null);
+    }
   }
   async function save(render: boolean) {
     if (!spec || disabled) return;
@@ -469,6 +520,10 @@ export default function TimelineEditorModal({ session, onClose }: { session: Tim
             </label>;
           })}
           <button disabled={disabled || outputSec + 0.001 >= total} title="在播放头处新增字幕" onClick={addCaption}><Plus />新增字幕</button>
+          {working === 'transcribe'
+            ? <button onClick={() => { analysis.current?.abort(); setNotice('已取消转写。'); }}><X />取消转写</button>
+            : <button disabled={disabled || !spec || !total} title={dirty ? '请先保存工程' : '转写已保存的视频原声，仅追加字幕草稿'}
+                onClick={autoCaptions}><AudioLines />自动字幕 · {selectedClip ? '片段 ' + (selected.index + 1) : '全部'}</button>}
         </div>
         <Tracks tracks={tracks} total={total} time={outputSec} selected={selected} pick={pick}
           seek={seek} zoom={zoom} playing={playing} />

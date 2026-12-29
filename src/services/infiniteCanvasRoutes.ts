@@ -86,6 +86,7 @@ import {
 import type Database from "better-sqlite3";
 import { registerCanvasTaskLedgerRoutes } from "./canvasTaskLedger.js";
 import { exportCanvasTimeline } from "./timelineExport.js";
+import { transcribeCanvasTimeline, type Transcriber } from "./audioTranscription.js";
 
 export const canvasMediaUpload: RequestHandler[] = [mediaUpload("files")];
 
@@ -208,7 +209,35 @@ export function readPlaybookForAgent(projectRoot: string, playbookId: string): s
 
 export function registerTimelineExportRoute(
   app: Express, projectRoot: string, db: InstanceType<typeof Database>, gate: RequestHandler,
+  transcribe?: Transcriber | null,
 ) {
+  app.post("/api/canvases/:id/timelines/:nodeId/transcribe", gate, async (req, res) => {
+    const userId = req.authUser?.id;
+    if (!userId) return res.status(401).json({ error: "请先登录" });
+    const controller = new AbortController();
+    const cancel = () => { if (!res.writableEnded) controller.abort(); };
+    res.once("close", cancel);
+    res.set("Cache-Control", "private, no-store");
+    try {
+      const result = await transcribeCanvasTimeline({
+        projectRoot, canvasId: req.params.id, projectId: req.params.nodeId,
+        expectedRevision: req.body?.expectedRevision, expectedVideoDigest: req.body?.expectedVideoDigest,
+        clipId: req.body?.clipId, access: { db, userId, signal: controller.signal },
+      }, transcribe);
+      if (!result.configured) return res.status(503).json({ ...result, error: "尚未配置 ASR 转写服务，可继续手动添加字幕。" });
+      res.json(result);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      const e = error as Error & { status?: number };
+      if (e.status && [400, 403, 404, 409, 413, 422, 429, 502, 504].includes(e.status)) {
+        return res.status(e.status).json({ error: e.message });
+      }
+      if (e.message === "画布不存在" || e.message === "画布已在回收站") return res.status(404).json({ error: e.message });
+      res.status(400).json({ error: "音频分析失败，请检查工程参数与素材" });
+    } finally {
+      res.off("close", cancel);
+    }
+  });
   app.post("/api/canvases/:id/timelines/:nodeId/export", gate, async (req, res) => {
     const userId = req.authUser?.id;
     if (!userId) return res.status(401).json({ error: "请先登录" });
