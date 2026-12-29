@@ -1,4 +1,6 @@
-import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import type { TimelineSession } from './timelineEditor';
 import { InfiniteCanvasShell } from './InfiniteCanvasShell';
 import { CanvasBootSplash } from './CanvasBootSplash';
 import { installStudioI18n } from '../../lib/infiniteCanvas/studioI18n';
@@ -13,6 +15,8 @@ import {
 import { CanvasLeftDock } from './CanvasBoardColorPicker';
 import { CanvasMaterialLibrary } from './CanvasMaterialLibrary';
 import { AgentFloatingPanel } from '../../features/canvas-agent/ui/AgentFloatingPanel';
+
+const TimelineEditorModal = lazy(() => import('./TimelineEditorModal'));
 
 function loadScript(src: string): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -92,6 +96,7 @@ export const InfiniteCanvas = memo(function InfiniteCanvas({
 }) {
   const [error, setError] = useState<string | null>(null);
   const [materialLibraryOpen, setMaterialLibraryOpen] = useState(false);
+  const [timeline, setTimeline] = useState<TimelineSession | null>(null);
   const [engineReady, setEngineReady] = useState(false);
   /** 仅画布页整页刷新：轻量静态过渡；就绪或超时即揭开 */
   const [bootSplash, setBootSplash] = useState(
@@ -105,6 +110,15 @@ export const InfiniteCanvas = memo(function InfiniteCanvas({
   const dismissBootSplash = useCallback(() => {
     setBootSplash(false);
   }, []);
+
+  const closeTimeline = useCallback(() => setTimeline(null), []);
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root || !shellActive) { closeTimeline(); return; }
+    const open = (e: Event) => setTimeline((e as CustomEvent<TimelineSession>).detail);
+    root.addEventListener('canvas-open-timeline', open);
+    return () => root.removeEventListener('canvas-open-timeline', open);
+  }, [shellActive, closeTimeline]);
 
   const applyShellActiveState = useCallback((active: boolean) => {
     const root = rootRef.current;
@@ -234,6 +248,11 @@ export const InfiniteCanvas = memo(function InfiniteCanvas({
         active={shellActive}
       />
       <AgentFloatingPanel rootRef={rootRef} active={shellActive} />
+      {shellActive && timeline && rootRef.current && createPortal(
+        <Suspense fallback={null}>
+          <TimelineEditorModal session={timeline} onClose={closeTimeline} />
+        </Suspense>, rootRef.current,
+      )}
       <CanvasBootSplash
         visible={bootSplash && shellActive}
         ready={engineReady}

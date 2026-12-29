@@ -11,6 +11,7 @@ import { nextCanvasSaveState, canvasSaveKind } from '../../lib/infiniteCanvas/ca
 import { remoteMutationCandidate } from '../../lib/infiniteCanvas/canvasMutationMerge';
 import { mergeCanvasThreeWay, normalizeNodeStacks } from '../../lib/infiniteCanvas/canvasConflictMerge.js';
 import * as timeline from '../../lib/timelineSpec';
+import { prepareTimeline, stackBlocks } from '../../components/InfiniteCanvas/timelineEditor';
 import { TIMELINE_SIZE } from './core/canvasLayout';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -5509,6 +5510,10 @@ function checkCanvasForegroundInput() {
   assert.deepEqual(paused, ['video', 'audio']);
   assert.deepEqual([...api.selected], ['one']);
   assert.deepEqual(api.effects, []);
+  Object.assign(root.dataset, { shellActive:'1', shellSuspended:'0', timelineEditor:'1' });
+  for (const key of ['Delete','Backspace','ArrowLeft',' ','z']) api.send('keydown',key,key === 'z');
+  api.send('paste');
+  assert.deepEqual(api.effects, []);
   root.dataset = { shellActive: '1' };
   api.send('keydown', 'a', true);
   api.send('keydown', 'Delete');
@@ -10889,7 +10894,7 @@ try {
     const harness = new Function('nodes','connections','timeline','TIMELINE_SIZE', `
       const {normalizeTimelineSpec, reviseTimeline, timelineProjectState, timelineSourceVersion, timelineSourceUrl} = timeline;
       const isMissingAssetUrl = url => url === '/uploads/missing.mp4';
-      const canvas = {settings:{}}, selected = new Set(), canvasSaveState = 'clean', openingCanvas = false;
+      const canvas = {settings:{}}, selected = new Set(), canvasSaveState = 'clean', openingCanvas = false, exportingTimelines = new Set();
       const observedVersion=1, serverStructureRevision=1, lastAcknowledgedSnapshot={updated_at:1}, UNDO_MAX=10;
       let seq=0, undoStack=[], redoStack=[], lastArrowNudgeUndoAt, lastArrowNudgeSelKey;
       const uid = () => 'copy'+(++seq), noop=()=>{}, render=noop, scheduleSave=noop, refreshNodes=noop, closeCreateMenu=noop;
@@ -16662,11 +16667,15 @@ async function checkTimelineAgent(projectRoot: string, db: InstanceType<typeof D
 async function checkTimelineButton() {
   // 直接执行引擎渲染、保存屏障和点击处理，仅替代 DOM 与网络。
   const harness = new Function('timeline', `
-    const {timelineProjectState,timelineSourceUrl,timelineSourceVersion} = timeline;
-    const canvas={id:'test'}, connections=[], nodes=[{id:'v',type:'video',url:'/uploads/v.mp4'}];
+    const {timelineProjectState,timelineSourceUrl,timelineSourceVersion,normalizeTimelineSpec,reviseTimeline} = timeline;
+    const canvas={id:'test'}, nodes=[{id:'v',type:'video',url:'/uploads/v.mp4'}];
+    let connections=[], editor;
     const project={id:'p',type:'timeline',revision:1,timelineSpec:{schemaVersion:1,clips:[],audioTracks:[],fps:30}};
     nodes.push(project);
     const events=[], noop=()=>{}, isMissingAssetUrl=()=>false, openingCanvas=false;
+    const canvasRoot={dispatchEvent:e=>{editor=e.detail}}, resetCanvasModifiers=noop, renderLinks=noop;
+    const applyingRemoteCanvas=false, canConnect=()=>true, timelineMediaKind=n=>n.type;
+    const uid=()=>String(events.length), pushUndo=()=>events.push('undo'), scheduleSave=()=>{localCanvasDirty=true};
     let canvasMediaEpoch=1, canvasSaveState='clean', savingCanvasNow=false, canvasSaveInFlight=false,
       saveTimer=null, saveCanvasAgain=false, localCanvasDirty=true, lastAcknowledgedSnapshot={nodes:[]}, status=200;
     const saveCanvas=()=>{events.push('save');localCanvasDirty=false;lastAcknowledgedSnapshot={nodes:structuredClone(nodes)}};
@@ -16681,12 +16690,13 @@ async function checkTimelineButton() {
     ${engineSlice(engineSource,'async function waitForSavedNode(', 'export function flushCanvasAgentSave(')}
     ${engineSlice(engineSource,'function timelineSummary(', 'function appendTimelineSource(')}
     ${engineSlice(engineSource,'const exportingTimelines =', 'function renderVideoBody(')}
-    function render(){
-      const body={classList:{add:noop},insertAdjacentHTML:noop,appendChild(row){this.row=row}};
+    function render(edit=false){
+      const body={classList:{add:noop},insertAdjacentHTML:noop,appendChild(row){if(row.className==='timeline-edit')this.edit=row;else this.row=row}};
       renderTimelineBody(body,project);
+      if(edit){body.edit.onclick();return editor}
       return body.row?.children.at(-1);
     }
-    return {render,events,project,fail:()=>{status=409;localCanvasDirty=true},switchBoard:()=>{canvas.id='other';canvasMediaEpoch++}};
+    return {render,events,project,edges:()=>connections,fail:()=>{status=409;localCanvasDirty=true},switchBoard:()=>{canvas.id='other';canvasMediaEpoch++}};
   `);
   const ui = harness(timeline);
   const empty = ui.render();
@@ -16714,6 +16724,46 @@ async function checkTimelineButton() {
   await interrupted;
   assert.equal(ui.events.length,7);
   console.log('[P1.1c] 引擎按钮空工程/锁定、防重、保存后 POST、版本同步、409 提示及切板隔离通过');
+
+  const board = harness(timeline);
+  const session = board.render(true);
+  const sources = new Map<string, typeof session.sources[number]>(session.sources.map(s => [s.id,s]));
+  const metadata = new Map([['/uploads/v.mp4',{duration:4}]]);
+  const clips = [{ clipId:'c1', sourceNodeId:'v', inSec:1, outSec:2 }, { clipId:'c2', sourceNodeId:'v', inSec:-2 }];
+  const draft = { ...session.project.timelineSpec, clips, captions:[] };
+  const prepared = prepareTimeline(draft, sources, metadata);
+  assert.equal(prepared.total,3);
+  assert.equal(prepared.spec.captions,undefined);
+  assert.equal(prepareTimeline(draft,sources,new Map()).pending,true);
+  assert.equal(prepareTimeline({...draft,clips:[{...clips[0],outSec:1}]},sources,metadata).spec,undefined);
+  const caption = { id:'sub', startSec:0.5, endSec:2.3, text:' 雨停了 ', secondaryText:'After rain' };
+  assert.match(prepareTimeline({...draft,captions:[{...caption,text:''}]},sources,metadata).error,/主文案/);
+  assert.equal(stackBlocks([{start:1,end:2},{start:0,end:1},{start:0,end:3}]).rows,2);
+  const value = prepareTimeline({...draft,captions:[caption]},sources,metadata).spec;
+  await session.save(value,false);
+  assert.deepEqual(board.events,['undo','save']);
+  assert.deepEqual(board.project.timelineSpec,timeline.normalizeTimelineSpec({...draft,captions:[caption]}));
+  assert.equal(board.project.revision,2);
+  assert.equal(board.edges().length,1);
+  await session.save(value,false);
+  assert.equal(board.project.revision,2);
+  const exporting = session.save({...value,fps:24},true);
+  assert.equal(session.read().busy,true);
+  await assert.rejects(session.save(value,false),/导出/);
+  await exporting;
+  assert.deepEqual(board.events.slice(2),['undo','save',['POST','/api/canvases/test/timelines/p/export',3],[3,'test'],'sync']);
+  board.fail();
+  await assert.rejects(session.save({...value,fps:24},true),/409/);
+  await session.save({...draft,clips:[]},false);
+  assert.equal(board.edges().length,0);
+  board.project.locked=true;
+  await assert.rejects(session.save(value,true),/锁定/);
+  board.project.locked=false;
+  board.project.revision++;
+  await assert.rejects(session.save(value,false),/版本/);
+  board.switchBoard();
+  assert.equal(session.read(),null);
+  console.log('[P1.2b] 草稿校验与回写、字幕往返、重复素材依赖、撤销快照、保存后导出、锁定/冲突/切板保护通过');
 }
 
 /** 批次 M4 回归：验证 composite_video 5 处 FFmpeg 混音/J-L cut 错位修复与 reuseNodeId 原地更新 */

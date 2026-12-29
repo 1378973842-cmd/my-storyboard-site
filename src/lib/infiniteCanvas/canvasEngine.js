@@ -832,7 +832,7 @@ function clearBoardPanListeners(){
 }
 function isCanvasForeground(){
     return Boolean(canvasRoot?.isConnected && canvasRoot.dataset.shellActive === '1'
-        && canvasRoot.dataset.shellSuspended !== '1');
+        && canvasRoot.dataset.shellSuspended !== '1' && !canvasRoot.dataset.timelineEditor);
 }
 // KeepAlive leaves window/document listeners mounted. Check ownership at dispatch, not at mount.
 function onCanvasInput(target, type, handler, opts){
@@ -35914,7 +35914,8 @@ function timelineSummary(project){
 }
 // 连线不改片段顺序。用户可重复选择同一素材，每次明确追加才生成新的片段或音轨。
 function appendTimelineSource(project, source){
-    if(project.locked || !timelineSourceVersion(source) || !nodes.includes(project) || !nodes.includes(source)
+    if(project.locked || exportingTimelines.has(canvas.id + ':' + project.id)
+        || !timelineSourceVersion(source) || !nodes.includes(project) || !nodes.includes(source)
         || !connections.some(c => c.from === source.id && c.to === project.id)) return;
     const kind = timelineMediaKind(source);
     if(!['video','audio'].includes(kind)) return;
@@ -35931,36 +35932,106 @@ const exportingTimelines = new Set();
 async function exportTimelineNode(project, button){
     const owner = captureCanvasOwner();
     const key = owner.canvasId + ':' + project.id;
-    if(!ownsCanvas(owner) || exportingTimelines.has(key) || project.locked || !project.timelineSpec.clips.length) return;
+    if(!ownsCanvas(owner) || exportingTimelines.has(key) || project.locked || !project.timelineSpec.clips.length){
+        if(!button) throw new Error('画布已切换、工程已锁定、正在导出或缺少片段。');
+        return;
+    }
     const revision = project.revision;
     exportingTimelines.add(key);
-    button.disabled = true;
-    button.textContent = '导出中…';
     try {
+        if(button){
+            button.disabled = true;
+            button.textContent = '导出中…';
+        } else refreshNodes([project.id]);
         const ready = await waitForSavedNode(owner.canvasId, project.id, (live, saved) =>
             live?.type === 'timeline' && !live.locked && live.revision === revision
             && saved?.revision === revision && saved.outputNodeId === live.outputNodeId);
-        if(!ownsCanvas(owner)) return;
+        if(!ownsCanvas(owner)) throw new Error('画布已切换，已停止导出。');
         if(!ready) throw new Error('工程已变化或尚未保存，请核对后重试。');
         const path = '/api/canvases/' + encodeURIComponent(owner.canvasId) + '/timelines/' + encodeURIComponent(project.id) + '/export';
         const response = await apiFetch(path, {
             method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({expectedRevision:revision}),
         });
         if(!response.ok){
-            if(response.status === 409) throw new Error('工程、绑定或素材已变化，请核对最新版本再导出。');
+            if(response.status === 409) throw new Error('409 · 工程已锁定或工程、绑定、素材已变化，请核对最新版本再导出。');
             throw new Error(await responseErrorMessage(response, '请检查剪辑参数和源素材。'));
         }
         const result = await response.json();
-        if(!ownsCanvas(owner)) return;
+        if(!ownsCanvas(owner)) throw new Error('画布已切换，请回原画布查看成片。');
         observeRemoteVersion(result.updated_at, owner.canvasId);
         await syncRemoteCanvasNow();
-        if(ownsCanvas(owner)) softAlert('成片已导出');
+        if(button && ownsCanvas(owner)) softAlert('成片已导出');
+        return result;
     } catch(error) {
+        if(!button) throw error;
         if(ownsCanvas(owner)) showErrorModal(error.message || '请稍后重试。', '成片导出失败');
     } finally {
         exportingTimelines.delete(key);
         if(canvas?.id === owner.canvasId && !openingCanvas) refreshNodes([project.id]);
     }
+}
+function openTimelineEditor(project){
+    const owner = captureCanvasOwner();
+    const id = project.id, key = owner.canvasId + ':' + id;
+    const versions = new Map(), sources = [];
+    for(const node of nodes){
+        const kind = timelineMediaKind(node);
+        if(!['video','audio'].includes(kind)) continue;
+        const url = timelineSourceUrl(node);
+        if(!url || isMissingAssetUrl(url) || !canConnect(node.id, id)) continue;
+        versions.set(node.id, timelineSourceVersion(node));
+        sources.push({id:node.id, kind, title:node.title || node.name || node.id, url});
+    }
+    let revision = project.revision;
+    const current = () => ownsCanvas(owner) && nodes.find(n => n.id === id && n.type === 'timeline');
+    const read = () => {
+        const live = current();
+        if(!live) return null;
+        const conflict = canvasSaveState === 'conflict' || live.revision !== revision;
+        return { revision:live.revision, status:timelineSummary(live).status, busy:exportingTimelines.has(key),
+            blocked:conflict ? '工程版本已变化，请关闭后重新打开。' : live.locked ? '工程已锁定，仅可预览。' : '' };
+    };
+    async function save(value, exportAfterSave){
+        const state = read(), live = current();
+        if(!live || !state || state.blocked || state.busy || applyingRemoteCanvas){
+            throw new Error(state?.blocked || '工程不可用或正在导出，请稍后重试。');
+        }
+        const next = reviseTimeline(live, value);
+        const needed = new Set();
+        for(const item of [...next.timelineSpec.clips, ...next.timelineSpec.audioTracks]){
+            const sourceId = item.sourceNodeId;
+            if(!sourceId) continue; // 已授权的路径音轨无节点入边。
+            const source = nodes.find(n => n.id === sourceId);
+            if(!versions.has(sourceId) || versions.get(sourceId) !== timelineSourceVersion(source)
+                || timelineMediaKind(source) !== ('clipId' in item ? 'video' : 'audio')
+                || isMissingAssetUrl(timelineSourceUrl(source)) || !canConnect(sourceId, id)){
+                throw new Error('源素材已变化、缺失或无法连线，请重新打开工程。');
+            }
+            needed.add(sourceId);
+        }
+        // 仅更新本工程入边，重复剪入保留一条依赖。工程与入边共用一次撤销。
+        const edges = connections.filter(c => c.to !== id || needed.delete(c.from));
+        if(next !== live || needed.size || edges.length !== connections.length){
+            pushUndo();
+            Object.assign(live, next);
+            revision = live.revision;
+            connections = edges.concat([...needed].map(from => ({id:uid('c'), from, to:id})));
+            scheduleSave();
+            refreshNodes([id]);
+            renderLinks();
+        }
+        if(exportAfterSave) await exportTimelineNode(live);
+        else if(!await waitForSavedNode(owner.canvasId, id, (local, saved) =>
+            local?.revision === revision && saved?.revision === revision && !local.locked)){
+            throw new Error('保存未确认，请检查画布版本、锁定状态或网络后重试。');
+        }
+        if(!current() || current().revision !== revision) throw new Error('画布或工程已变化，请重新打开。');
+    }
+    resetCanvasModifiers();
+    canvasRoot.dispatchEvent(new CustomEvent('canvas-open-timeline', {detail:{
+        project:{ id, title:project.title, revision, timelineSpec:normalizeTimelineSpec(project.timelineSpec) },
+        sources, read, save,
+    }}));
 }
 function renderTimelineBody(body, project){
     const {clips, audioTracks, fps} = project.timelineSpec;
@@ -35969,9 +36040,15 @@ function renderTimelineBody(body, project){
     const sources = nodes.filter(n => connected.has(n.id) && ['video','audio'].includes(timelineMediaKind(n))
         && timelineSourceVersion(n) && !isMissingAssetUrl(timelineSourceUrl(n)));
     body.classList.add('timeline-summary');
-    body.innerHTML = `<strong>${clips.length} 个片段　${audioTracks.length} 条音轨</strong>
+    body.innerHTML = `<strong>${clips.length} 个片段　${audioTracks.length} 条音轨　${project.timelineSpec.captions?.length || 0} 条字幕</strong>
         <div>版本 ${project.revision} · ${fps} fps　${status}</div>
         ${missing ? `<div class="timeline-missing" role="status">缺失源素材 · ${missing} 项</div>` : ''}`;
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'timeline-edit';
+    edit.textContent = '编辑时间线';
+    edit.onclick = () => openTimelineEditor(project);
+    body.appendChild(edit);
     if(project.locked) return;
     const row = document.createElement('div');
     row.className = 'timeline-append';
@@ -35993,6 +36070,7 @@ function renderTimelineBody(body, project){
     const button = document.createElement('button');
     button.type = 'button';
     button.textContent = '追加素材';
+    button.disabled = busy;
     button.onclick = () => appendTimelineSource(project, sources[select.selectedIndex]);
     row.append(select, button, submit);
 }

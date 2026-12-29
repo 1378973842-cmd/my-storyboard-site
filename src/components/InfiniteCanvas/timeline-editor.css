@@ -1,0 +1,137 @@
+/* Native dialog stays under the canvas theme in the DOM, above the board in the top layer. */
+dialog.dg-timeline {
+  --te-accent: #f3b468;
+  --te-fill: color-mix(in srgb, var(--text) 5%, transparent);
+  --te-rule: color-mix(in srgb, var(--text) 13%, transparent);
+  width: min(1260px, 95vw); height: min(870px, 93dvh); max-width: none; max-height: none;
+  padding: 0; margin: auto; overflow: hidden; overscroll-behavior: contain;
+  background: var(--card-solid); color: var(--text); border: 1px solid var(--te-rule); border-radius: 18px;
+  box-shadow: 0 24px 96px #0006; font: 13px/1.45 system-ui, "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums; color-scheme: light;
+}
+.theme-dark .dg-timeline { color-scheme: dark; background: #202023; }
+.dg-timeline[open] { display: grid; grid-template-rows: auto minmax(0,1fr) auto; }
+.dg-timeline::backdrop { background: #080a10ad; backdrop-filter: blur(5px); }
+.dg-timeline :is(button, input, select, textarea) { color: inherit; font: inherit; min-width: 0; }
+.dg-timeline :is(button, select, input[type=checkbox]) { cursor: pointer; }
+.dg-timeline :is(button, select, .te-number, textarea, .te-add label) {
+  background: var(--te-fill); border: 1px solid var(--te-rule); border-radius: 8px; padding: 7px 11px;
+}
+.dg-timeline :is(button, .te-add label, .te-mark) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; font-weight: 550;
+}
+.dg-timeline :is(button, .te-add label):hover:not(:disabled) { background: color-mix(in srgb,var(--text) 11%,transparent); }
+.dg-timeline :is(button:disabled, .te-settings :disabled, .te-fields:disabled, .te-add label:has(select:disabled)) { opacity: .45; cursor: not-allowed; }
+.dg-timeline .te-add select:disabled { cursor: not-allowed; }
+.dg-timeline :is(select, textarea):focus, .dg-timeline .te-number:focus-within { outline: 2px solid #dc963b99; }
+.dg-timeline svg { width: 16px; height: 16px; flex: none; }
+.dg-timeline :is(header, footer, .te-settings, .te-section, .te-add, .te-controls > div, .te-settings label, footer span) {
+  display: flex; gap: 10px; align-items: center;
+}
+.dg-timeline :is(header, footer) { padding: 14px 20px; }
+.dg-timeline header { border-bottom: 1px solid var(--te-rule); }
+.dg-timeline .te-mark { width: 34px; height: 34px; background: #f3b46824; color: #ae6213; border-radius: 10px; flex: none; }
+.theme-dark .dg-timeline .te-mark { color: var(--te-accent); }
+.dg-timeline .te-mark svg { width: 20px; height: 20px; }
+.dg-timeline :is(h2,h3) { color: inherit; font-weight: 650; margin: 0; }
+.dg-timeline h2 { font-size: 16px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.dg-timeline h3 { font-size: 14px; }
+.dg-timeline :is(.te-rev,.te-state) { padding: 3px 8px; background: var(--te-fill); border-radius: 6px; font-size: 12px; white-space: nowrap; }
+.dg-timeline .te-state[data-ok=true] { color: #178266; background: #24bd8b1c; }
+.theme-dark .dg-timeline .te-state[data-ok=true] { color: #71dcba; }
+.dg-timeline .te-settings { margin-left: auto; white-space: nowrap; }
+.dg-timeline .te-settings label { gap: 6px; margin: 0 8px; }
+.dg-timeline input[type=checkbox] { accent-color: #cc862c; width: 15px; height: 15px; }
+.dg-timeline :is(.te-icon, .te-controls button, .te-remove) { background: transparent; border: 0; padding: 7px; }
+.dg-timeline .te-workspace { display: grid; grid-template-columns: minmax(0,1fr) 284px; min-height: 0; }
+.dg-timeline main { min-width: 0; min-height: 0; display: grid; grid-template-rows: minmax(0,1fr) auto auto minmax(176px,auto); }
+.dg-timeline .te-stage { background: #101114; display: grid; place-items: center; position: relative; container-type: size; overflow: hidden; }
+.dg-timeline .te-image { background: #000; container-type: size; position: relative; }
+.dg-timeline .te-image video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.dg-timeline .te-placeholder { display: grid; justify-items: center; gap: 12px; color: #b4b4bd; }
+.dg-timeline .te-placeholder svg { width: 32px; height: 32px; }
+.dg-timeline .te-captions {
+  position: absolute; inset-inline: 0; pointer-events: none; display: flex; flex-direction: column;
+  align-items: center; text-align: center; color: white; white-space: pre; line-height: 1.12;
+  font-family: "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+}
+.dg-timeline .te-bottom { justify-content: flex-end; }
+.dg-timeline .te-center { justify-content: center; }
+.dg-timeline .te-sub { paint-order: stroke fill; -webkit-text-stroke: .092em #101010; }
+.dg-timeline .te-sub.te-title { font-weight: 700; }
+.dg-timeline .te-sub.te-outline { -webkit-text-stroke-width: .17em; }
+.dg-timeline .te-sub span { display: block; color: #dfdfdf; }
+.dg-timeline .te-controls { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 8px 16px; border-bottom: 1px solid var(--te-rule); }
+.dg-timeline :is(.te-zoom, .te-controls time span, .te-inspector p, small, header time, footer span) { color: var(--muted); }
+.dg-timeline .te-controls .te-zoom { justify-self: end; gap: 5px; }
+.dg-timeline .te-controls .te-play { background: var(--text); color: var(--page); border-radius: 50%; padding: 9px; }
+.dg-timeline .te-controls .te-play:hover:not(:disabled) { background: var(--te-accent); color: #201707; }
+.dg-timeline .te-play svg { fill: currentColor; }
+.dg-timeline .te-add { padding: 9px 14px; gap: 7px; }
+.dg-timeline .te-add :is(button,label) { position: relative; font-size: 12px; padding: 5px 10px; }
+.dg-timeline .te-add select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }
+.dg-timeline .te-add label:focus-within { outline: 2px solid var(--te-accent); }
+.dg-timeline .te-tracks { min-height: 0; max-height: 30dvh; overflow: auto; display: grid; grid-template-columns: 82px minmax(0,1fr); align-items: start; background: var(--page); border-top: 1px solid var(--te-rule); }
+.dg-timeline .te-names { border-right: 1px solid var(--te-rule); }
+.dg-timeline .te-names > div { height: 30px; display: flex; align-items: center; gap: 6px; padding-left: 15px; font-size: 12px; color: var(--muted); }
+.dg-timeline .te-scroll { overflow-x: auto; min-width: 0; scrollbar-width: thin; }
+.dg-timeline .te-grid { position: relative; user-select: none; overflow: hidden; }
+.dg-timeline .te-scale { height: 30px; position: relative; touch-action: none; cursor: crosshair; }
+.dg-timeline .te-scale span { position: absolute; color: var(--muted); font-size: 10px; padding: 6px 5px; }
+.dg-timeline .te-scale span::after { content: ""; position: absolute; left: 0; height: 7px; top: 23px; border-left: 1px solid var(--te-rule); }
+.dg-timeline .te-handle { position: absolute; top: 17px; width: 12px; height: 13px; transform: translateX(-50%); clip-path: polygon(0 0,100% 0,100% 60%,50% 100%,0 60%); background: #f35558; cursor: ew-resize; }
+.dg-timeline .te-head { position: absolute; top: 28px; bottom: 0; width: 2px; background: #f35558; margin-left: -1px; pointer-events: none; }
+.dg-timeline [data-lane] { border-top: 1px solid var(--te-rule); }
+.dg-timeline [data-lane=video] { --lane: #478eea; }
+.dg-timeline [data-lane=audio] { --lane: #19aa88; }
+.dg-timeline [data-lane=caption] { --lane: #b083eb; }
+.dg-timeline .te-names svg { color: var(--lane); }
+.dg-timeline .te-track { position: relative; }
+.dg-timeline .te-track small { padding-left: 10px; line-height: 46px; pointer-events: none; }
+.dg-timeline button.te-block {
+  position: absolute; height: 40px; display: flex; flex-direction: column; gap: 0; padding: 3px 7px; align-items: start;
+  border: 1px solid color-mix(in srgb,var(--lane) 64%,transparent); border-radius: 6px;
+  background: color-mix(in srgb,var(--lane) 21%,var(--page)); overflow: hidden; font-size: 12px;
+}
+.dg-timeline button.te-block:hover:not(:disabled) { background: color-mix(in srgb,var(--lane) 32%,var(--page)); }
+.dg-timeline .te-block[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--lane); border-color: var(--lane); }
+.dg-timeline .te-block :is(b,span) { width: 100%; text-align: left; overflow: hidden; text-overflow: ellipsis; }
+.dg-timeline .te-block span { font-size: 10px; font-weight: 400; }
+.dg-timeline .te-inspector { min-width: 0; min-height: 0; overflow-y: auto; border-left: 1px solid var(--te-rule); padding: 16px; }
+.dg-timeline .te-section { justify-content: space-between; margin-bottom: 16px; }
+.dg-timeline .te-remove { color: var(--muted); font-size: 12px; }
+.dg-timeline .te-remove:hover { color: #da5252; }
+.dg-timeline .te-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px 10px; border: 0; padding: 0; min-width: 0; }
+.dg-timeline .te-wide { grid-column: 1/-1; }
+.dg-timeline .te-source { font-weight: 550; overflow-wrap: anywhere; }
+.dg-timeline .te-fields label { display: block; font-size: 12px; color: var(--muted); }
+.dg-timeline .te-fields label > small { float: right; }
+.dg-timeline .te-number { display: flex; align-items: center; padding-inline: 8px; }
+.dg-timeline .te-number input { outline: none; background: transparent; border: none; width: 100%; }
+.dg-timeline .te-fields :is(.te-number,select,textarea) { width: 100%; margin-top: 6px; color: var(--text); font-size: 13px; }
+.dg-timeline textarea { resize: vertical; user-select: text; }
+.dg-timeline footer { border-top: 1px solid var(--te-rule); }
+.dg-timeline footer span { margin-right: auto; font-size: 12px; }
+.dg-timeline footer [data-error=true] { color: #d55b3e; }
+.dg-timeline footer .te-primary { background: var(--te-accent); color: #231806; }
+.dg-timeline footer .te-primary:hover:not(:disabled) { background: #ffc782; }
+@media (max-width: 900px) {
+  .dg-timeline .te-workspace { grid-template-columns: minmax(0,1fr) 238px; }
+  .dg-timeline header { flex-wrap: wrap; }
+  .dg-timeline header time { margin-left: auto; }
+  .dg-timeline .te-settings { order: 1; margin: 0; width: 100%; }
+  .dg-timeline .te-icon { padding: 5px; }
+}
+@media (max-width: 760px), (max-height: 600px) {
+  .dg-timeline .te-workspace { display: block; overflow: auto; }
+  .dg-timeline main { min-height: 500px; grid-template-rows: 220px auto auto auto; }
+  .dg-timeline .te-tracks { max-height: none; grid-template-columns: 64px minmax(0,1fr); }
+  .dg-timeline .te-names > div { padding-left: 5px; }
+  .dg-timeline :is(header,footer) { padding: 9px; gap: 6px; flex-wrap: wrap; }
+  .dg-timeline[open] > header { display: grid; grid-template-columns: auto minmax(0,1fr) auto auto auto auto; }
+  .dg-timeline .te-settings { grid-column: 1/-1; }
+  .dg-timeline .te-settings { gap: 4px; flex-wrap: wrap; }
+  .dg-timeline .te-controls { padding: 6px; font-size: 11px; }
+  .dg-timeline .te-controls > div { gap: 0; }
+  .dg-timeline footer span { width: 100%; }
+}

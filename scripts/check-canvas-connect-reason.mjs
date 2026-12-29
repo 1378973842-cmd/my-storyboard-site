@@ -54,7 +54,11 @@ assert.equal(canConnectDefs.length, 1);
 // 32 → 36：批量拆图、单图各 1 处；图生视频 2 处（锚点 → 首帧 → 视频）。
 // 36 → 38：NB3 生成器 → 多结果图片、生成器 → 拆分图层组各 1 处。
 // U6.3 移除了文本内嵌聊天上传建立图片入边的一处调用，手动文本出边仍须通过清理。
-assert.equal(canConnectCalls.length - canConnectDefs.length, 37);
+// P1.2b：候选素材过滤和提交前复核各一处，不能抵消原有 37 处守卫。
+const editor = source.slice(source.indexOf('function openTimelineEditor('), source.indexOf('function renderTimelineBody('));
+const timelineGuards = [...editor.matchAll(/!canConnect\(([^)]+)\)/g)].map(match => match[1]);
+assert.deepEqual(timelineGuards, ['node.id, id', 'sourceId, id']);
+assert.equal(canConnectCalls.length - canConnectDefs.length - timelineGuards.length, 37);
 assert.ok(!source.includes('function attachFilesToTextNode('));
 const edgeRules = source.slice(source.indexOf('function canConnect(fromId, toId){'), source.indexOf('function endDrag('));
 const keepLinks = new Function('nodes', 'connections', 'CANVAS_GENERATOR_TYPES', 'isMxShellFamilyAgent',

@@ -2841,7 +2841,8 @@ html[data-theme="light"] .nine-grid-shot-inspector-btn {
 .node-stop-btn:hover { color:var(--strong); }
 .infinite-canvas-root.theme-dark .node-stop-btn { border:none; outline:0.5px solid rgba(255,255,255,.14); background:rgba(255,255,255,.04); }
 .node-body { padding:12px; scrollbar-width:thin; }
-.timeline-node .timeline-summary { display:grid; gap:10px; align-content:start; color:var(--muted); font-size:14px; }
+.timeline-node .timeline-summary { display:grid; gap:6px; align-content:start; color:var(--muted); font-size:14px; }
+.timeline-summary .timeline-edit { background:var(--strong); color:var(--strong-text); border-radius:8px; padding:6px 12px; font-weight:600; cursor:pointer; }
 .timeline-summary strong { font-size:18px; font-weight:650; color:var(--strong); }
 .timeline-summary .timeline-missing { color:#d97706; }
 .timeline-append { display:flex; align-items:center; gap:8px; }

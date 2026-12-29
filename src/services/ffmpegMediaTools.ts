@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { mediaDeadline, runFfmpegTask, runMediaProcess } from '../features/canvas-agent/server/mediaTaskQueue.js';
 import { canAccessUploadPath, recordFileOwnership } from './canvasGenerations.js';
 import { assertMediaRead } from './resourceAccess.js';
-import { normalizeTimelineCaptions, timelineSourceRange, type TimelineCaption } from '../lib/timelineSpec.js';
+import { captionLayout, normalizeTimelineCaptions, timelineSourceRange, type TimelineCaption } from '../lib/timelineSpec.js';
 
 const require = createRequire(import.meta.url);
 const ffmpegStatic = require('ffmpeg-static') as string | null;
@@ -242,21 +242,9 @@ function assTime(cs: number) {
   return Math.floor(cs / 360000) + ':' + two(Math.floor(cs / 6000) % 60) + ':' + two(Math.floor(cs / 100) % 60) + '.' + two(cs % 100);
 }
 
-function assLines(text: string, maxColumns: number) {
-  // 原生 ASS 对无空格的中文不一定折行。先按可用宽度折行，再转义每行，只有程序可以插入控制码。
-  const lines: string[] = [];
-  for (const line of text.replace(/[\r\n\u2028\u2029]+/g, '\n').split('\n')) {
-    let row = '', columns = 0;
-    for (const ch of line.replace(/[\x00-\x1f\x7f]/g, ' ')) {
-      const size = ch.charCodeAt(0) < 128 ? 0.6 : 1;
-      if (columns + size > maxColumns && row) { lines.push(row); row = ''; columns = 0; }
-      // libass 仍会识别双反斜线后的 N/n/h，用零宽分隔符保留字面反斜线。
-      row += ch === '\\' ? '\\\u200b' : ch === '{' || ch === '}' ? '\\' + ch : ch;
-      columns += size;
-    }
-    lines.push(row);
-  }
-  return lines;
+function assLine(text: string) {
+  // libass 仍会识别双反斜线后的 N/n/h，用零宽分隔符保留字面反斜线。
+  return text.replace(/[\\{}]/g, ch => ch === '\\' ? '\\\u200b' : '\\' + ch);
 }
 
 export function buildAssSubtitleScript(captions: readonly TimelineCaption[], width: number, height: number,
@@ -264,10 +252,7 @@ export function buildAssSubtitleScript(captions: readonly TimelineCaption[], wid
   if (![width, height].every(v => Number.isSafeInteger(v) && v >= 2)) throw new RangeError('字幕分辨率无效');
   const font = options.fontName ?? 'Microsoft YaHei';
   if (!['Microsoft YaHei', 'SimHei', 'Noto Sans CJK SC'].includes(font)) throw new TypeError('字幕字体无效');
-  const portrait = height > width;
-  const size = Math.max(2, Math.round(height * (portrait ? 0.038 : 0.056)));
-  const margin = Math.round(width * 0.06), vertical = Math.round(height * (portrait ? 0.10 : 0.065));
-  const sizes = { standard: size, title: Math.round(size * 1.28), bilingual: Math.round(size * 0.94), outline: size };
+  const { sizes, margin, vertical, measure } = captionLayout(width, height);
   const lines = [
     '[Script Info]', 'ScriptType: v4.00+', 'WrapStyle: 0', 'ScaledBorderAndShadow: yes',
     'PlayResX: ' + width, 'PlayResY: ' + height, '', '[V4+ Styles]',
@@ -283,19 +268,10 @@ export function buildAssSubtitleScript(captions: readonly TimelineCaption[], wid
     const start = Math.round(c.startSec * 100), end = Math.max(start + 1, Math.round(c.endSec * 100));
     const style = c.style ?? 'standard';
     const align = c.position === 'top' ? 8 : c.position === 'center' ? 5 : 2;
-    // 竖屏长文案按主副行总高度缩小字号，尽量留出画面中部。
-    const fit = (px: number) => {
-      const sub = Math.max(1, Math.round(px * 0.76));
-      const main = assLines(c.text, (width - 2 * margin) / px);
-      const second = c.secondaryText ? assLines(c.secondaryText, (width - 2 * margin) / sub) : [];
-      return { px, sub, main, second, height: (main.length * px + second.length * sub) * 1.2 };
-    };
-    let block = fit(sizes[style]);
-    while (block.height > height * 0.32 && block.px > 1) block = fit(Math.floor(block.px * 0.9));
-    const { px, sub, main, second } = block;
+    const { px, sub, main, second } = measure(c);
     const scale = px === sizes[style] ? '' : '\\fs' + px + '\\bord' + Math.max(0.5, px * 0.05).toFixed(2);
-    let text = '{\\an' + align + scale + '}' + main.join('\\N');
-    if (second.length) text += '\\N{\\fs' + sub + '\\1c&HDFDFDF&}' + second.join('\\N');
+    let text = '{\\an' + align + scale + '}' + main.map(assLine).join('\\N');
+    if (second.length) text += '\\N{\\fs' + sub + '\\1c&HDFDFDF&}' + second.map(assLine).join('\\N');
     lines.push('Dialogue: 0,' + assTime(start) + ',' + assTime(end) + ',' + style + ',,0,0,0,,' + text);
   }
   return lines.join('\n') + '\n';

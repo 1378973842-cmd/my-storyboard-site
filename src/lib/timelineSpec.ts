@@ -93,6 +93,40 @@ export function normalizeTimelineCaptions(value: unknown): TimelineCaption[] {
   }).sort((a, b) => a.startSec - b.startSec);
 }
 
+/** 预览和 ASS 共用输出像素下的断行、字号与安全区。这里始终返回纯文本。 */
+export function captionLayout(width: number, height: number) {
+  const portrait = height > width;
+  const size = Math.max(2, Math.round(height * (portrait ? 0.038 : 0.056)));
+  const margin = Math.round(width * 0.06), vertical = Math.round(height * (portrait ? 0.10 : 0.065));
+  const sizes = { standard: size, title: Math.round(size * 1.28), bilingual: Math.round(size * 0.94), outline: size };
+  function wrap(text: string, px: number) {
+    const lines: string[] = [];
+    for (const line of text.replace(/[\r\n\u2028\u2029]+/g, '\n').split('\n')) {
+      let row = '', columns = 0;
+      for (const ch of line.replace(/[\x00-\x1f\x7f]/g, ' ')) {
+        const units = ch.charCodeAt(0) < 128 ? 0.6 : 1;
+        if (columns + units > (width - 2 * margin) / px && row) { lines.push(row); row = ''; columns = 0; }
+        row += ch;
+        columns += units;
+      }
+      lines.push(row);
+    }
+    return lines;
+  }
+  function measure(c: TimelineCaption) {
+    const fit = (px: number) => {
+      const sub = Math.max(1, Math.round(px * 0.76));
+      const main = wrap(c.text, px);
+      const second = c.secondaryText ? wrap(c.secondaryText, sub) : [];
+      return { px, sub, main, second, height: (main.length * px + second.length * sub) * 1.2 };
+    };
+    let block = fit(sizes[c.style ?? 'standard']);
+    while (block.height > height * 0.32 && block.px > 1) block = fit(Math.floor(block.px * 0.9));
+    return block;
+  }
+  return { sizes, margin, vertical, measure };
+}
+
 /** 空 clips 可保存为空工程。按固定字段顺序重建纯 JSON，拒绝未知参数和运行时对象。 */
 export function normalizeTimelineSpec(value: unknown): TimelineSpec {
   const raw = fields(value, ['schemaVersion', 'width', 'height', 'fps', 'keepVideoAudio', 'clips', 'audioTracks', 'captions'], 'spec');
