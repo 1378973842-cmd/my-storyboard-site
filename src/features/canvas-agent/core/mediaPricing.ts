@@ -77,7 +77,31 @@ export function isIntegratedMediaModel(model: string, kind?: MediaKind): boolean
   );
 }
 
-export function calculateMediaCost(input: {
+export type MediaPriceTable = Readonly<Record<string, MediaPrice>>;
+
+// 仅投影画布公开模型与计费白名单字段。与记账一致，配置按整个模型替换，不补混默认档位。
+export function publicMediaPrices(models: readonly string[], overrides: MediaPriceTable = envPrices()): MediaPriceTable {
+  const result: Record<string, MediaPrice> = Object.create(null);
+  for (const key of new Set([...models, ...Object.keys(IMAGE_DEFAULTS), ...Object.keys(VIDEO_DEFAULTS)].map(alias))) {
+    const source = Object.hasOwn(overrides, key) ? overrides[key] : IMAGE_DEFAULTS[key] || VIDEO_DEFAULTS[key];
+    if (!source || typeof source !== 'object') continue;
+    const price: MediaPrice = {};
+    for (const field of ['image', 'videoPerSecond'] as const) {
+      const rates = source[field];
+      if (!rates || typeof rates !== 'object') continue;
+      price[field] = Object.fromEntries(Object.entries(rates).filter(([tier, value]) =>
+        /^(?:default|custom|\d+(?:\.\d+)?[kp]|\d+x\d+)$/.test(tier) && Number.isFinite(value) && value >= 0));
+    }
+    for (const field of ['textToImage', 'extraReferenceThreshold', 'extraReferenceImageUsd'] as const) {
+      const value = source[field];
+      if (value !== undefined && Number.isFinite(value) && value >= 0) price[field] = value;
+    }
+    result[key] = price;
+  }
+  return result;
+}
+
+type MediaCostInput = {
   kind: MediaKind;
   model: string;
   resolution?: string;
@@ -86,7 +110,9 @@ export function calculateMediaCost(input: {
   channel?: 'edit' | 'text-to-image';
   referenceImages?: number;
   upstreamCostUsd?: number;
-}): { costUsd: number; isEstimated: boolean; unitPrice: number; unpriced?: boolean } {
+};
+
+export function calculateMediaCost(input: MediaCostInput): { costUsd: number; isEstimated: boolean; unitPrice: number; unpriced?: boolean } {
   const upstream = Number(input.upstreamCostUsd);
   if (Number.isFinite(upstream) && upstream > 0) {
     return { costUsd: Math.round(upstream * 1e6) / 1e6, isEstimated: false, unitPrice: upstream };
@@ -94,7 +120,11 @@ export function calculateMediaCost(input: {
   const key = alias(input.model);
   const override = envPrices()[key];
   const defaults = input.kind === 'image' ? IMAGE_DEFAULTS[key] : VIDEO_DEFAULTS[key];
-  const source = override || defaults;
+  return referenceCost(input, override || defaults);
+}
+
+// 结算保留历史的跨档回退。审批前只接受当前档位或明确配置的 default。
+function referenceCost(input: MediaCostInput, source: MediaPrice | undefined, preview = false) {
   const count = input.kind === 'image' ? Math.max(1, Math.floor(Number(input.count) || 1)) : 1;
   const duration = input.kind === 'video' ? Math.max(0, Number(input.durationSec) || 0) : 1;
   if (input.kind === 'video' && (!source?.videoPerSecond || !duration)) return { costUsd: 0, isEstimated: false, unpriced: true, unitPrice: 0 };
@@ -107,7 +137,7 @@ export function calculateMediaCost(input: {
     const table = source.image;
     if (!table) return { costUsd: 0, isEstimated: true, unitPrice: 0 };
     const resolution = normalizedResolution(input.resolution);
-    const unit = Number(table[resolution] ?? table['1k'] ?? table['720p'] ?? table.default ?? 0) || 0;
+    const unit = Number(table[resolution] ?? (preview ? table.default : table['1k'] ?? table['720p'] ?? table.default)) || 0;
     return {
       costUsd: Math.round(unit * count * 1e6) / 1e6,
       isEstimated: true,
@@ -117,7 +147,7 @@ export function calculateMediaCost(input: {
   const table = source.videoPerSecond;
   if (!table) return { costUsd: 0, isEstimated: true, unitPrice: 0 };
   const resolution = normalizedResolution(input.resolution);
-  const unit = Number(table[resolution] ?? table['768p'] ?? table.default ?? 0) || 0;
+  const unit = Number(table[resolution] ?? (preview ? table.default : table['768p'] ?? table.default)) || 0;
   if (!unit) return { costUsd: 0, isEstimated: false, unpriced: true, unitPrice: 0 };
   const extras = Math.max(0, (Number(input.referenceImages) || 0) - (Number(source.extraReferenceThreshold) || 0));
   const extraCost = extras * (Number(source.extraReferenceImageUsd) || 0);
@@ -126,6 +156,62 @@ export function calculateMediaCost(input: {
     isEstimated: true,
     unitPrice: unit,
   };
+}
+
+export type RunCostInput = Omit<MediaCostInput, 'upstreamCostUsd'> & {
+  aspectRatio?: string;
+  referenceVideos?: number;
+} | { kind: 'local' };
+
+export type RunEstimate =
+  | { status: 'priced'; currency: 'USD'; costUsd: number; detail: string }
+  | { status: 'unpriced'; detail: string };
+
+export function estimateNodeRunCost(input: RunCostInput | undefined, prices: MediaPriceTable): RunEstimate {
+  const unknown: RunEstimate = { status: 'unpriced', detail: '暂无预估' };
+  if (!input) return unknown;
+  if (input.kind === 'local') return { status: 'priced', currency: 'USD', costUsd: 0, detail: '本地处理' };
+  const count = input.count ?? 1;
+  const refs = input.referenceImages ?? 0;
+  if (!Number.isSafeInteger(count) || count < 1 || !Number.isSafeInteger(refs) || refs < 0) return unknown;
+  const video = input.kind === 'video';
+  const cap = video ? videoCapability(input.model) : undefined;
+  if (cap?.inputVideoBilledPerSecond && input.referenceVideos) {
+    return { status: 'unpriced', detail: '视频参考按秒计费' };
+  }
+  if (video && (input.durationSec == null || !Number.isFinite(input.durationSec) || input.durationSec <= 0)) {
+    return { status: 'unpriced', detail: '时长待定' };
+  }
+  const key = alias(cap?.id || input.model);
+  const price = Object.hasOwn(prices, key) ? prices[key] : undefined;
+  if (!price) return unknown;
+  const extras = video ? Math.max(0, refs - (price.extraReferenceThreshold ?? 0)) : 0;
+  if (extras && price.extraReferenceThreshold != null && price.extraReferenceImageUsd == null) return unknown;
+  // 生成台按份提交，参考图附加费也按每份计入。与每次记账一致，按微美元合计。
+  const single = referenceCost({
+    ...input, count: 1, channel: input.channel ?? (refs ? 'edit' : 'text-to-image'),
+  }, price, true);
+  const micros = Math.round(single.costUsd * 1e6) * count;
+  if (!(single.unitPrice > 0) || !Number.isSafeInteger(micros) || micros <= 0) return unknown;
+  const detail = video
+    ? `${input.durationSec}s × ${count} 份${extras && price.extraReferenceImageUsd ? ` · 每份另计 ${extras} 张参考图` : ''}`
+    : `${count} 张`;
+  return { status: 'priced', currency: 'USD', costUsd: micros / 1e6, detail };
+}
+
+export function estimateBatchRunCost(
+  nodes: readonly { input?: RunCostInput; selected: boolean }[], prices: MediaPriceTable,
+) {
+  let totalMicros = 0, pricedCount = 0, unpricedCount = 0;
+  const estimates = nodes.map(({ input, selected }) => {
+    const estimate = estimateNodeRunCost(input, prices);
+    if (selected && estimate.status === 'priced') {
+      totalMicros += Math.round(estimate.costUsd * 1e6);
+      pricedCount++;
+    } else if (selected) unpricedCount++;
+    return estimate;
+  });
+  return { estimates, pricedTotal: totalMicros / 1e6, pricedCount, unpricedCount, selectedCount: pricedCount + unpricedCount };
 }
 
 export function extractUpstreamCost(payload: unknown): number | null {

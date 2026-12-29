@@ -54,7 +54,10 @@ import { validateLibraryAssetId, validateLibraryAssetSource } from './core/asset
 import { buildAutoWakeSuffix, evaluateAutoWake, referenceBatchIds, watchManualApprovalTarget } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
 import { countAnthropicCacheBreakpoints, postAnthropicMessages, toAnthropicRequest } from '../../services/anthropicMessagesAdapter';
-import { calculateMediaCost, isIntegratedMediaModel } from './core/mediaPricing';
+import {
+  calculateMediaCost, estimateBatchRunCost, estimateNodeRunCost, isIntegratedMediaModel,
+  publicMediaPrices, type RunCostInput,
+} from './core/mediaPricing';
 import { coerceReferenceImageModel } from './core/referencePrompt';
 import {
   assertNb3Upsample8kMinEdge,
@@ -3611,6 +3614,63 @@ assert.equal(hailuoCost.costUsd, 0.68);
 const upstreamVideoCost = calculateMediaCost({ kind: 'video', model: 'seedance-2.0', resolution: '1080p', durationSec: 5, upstreamCostUsd: 0.23 });
 assert.equal(upstreamVideoCost.costUsd, 0.23);
 assert.equal(upstreamVideoCost.isEstimated, false);
+
+function checkApprovalPricing() {
+  const prices = publicMediaPrices([], {});
+  const amount = (input: RunCostInput, table = prices) => {
+    const estimate = estimateNodeRunCost(input, table);
+    assert.equal(estimate.status, 'priced');
+    assert.equal(estimate.currency, 'USD');
+    return estimate.costUsd;
+  };
+  const image = { kind: 'image', model: 'nano-banana-pro-稳定', resolution: '4k', count: 2 } as const;
+  assert.equal(amount(image), 0.24);
+  assert.equal(amount({ ...image, referenceImages: 1 }), 0.14);
+  assert.equal(amount({ ...image, channel: 'edit', resolution: '2k', count: 3 }), 0.18);
+  assert.equal(amount({ ...image, model: 'gpt-image-2-稳定', count: 1 }), 0.009);
+  const video = { kind: 'video', model: 'hailuo-h3', resolution: '768P', durationSec: 5, referenceImages: 5 } as const;
+  assert.equal(amount(video), 0.385);
+  assert.equal(amount({ ...video, durationSec: 10 }), 0.77);
+  assert.equal(amount({ ...video, resolution: '2k', referenceImages: 7, count: 2 }), hailuoCost.costUsd * 2);
+  assert.equal(amount({ ...video, model: 'seedance-2', resolution: '720p', count: 2 }), 1);
+  assert.equal(amount({ kind: 'local' }), 0);
+
+  // 模拟配置覆盖，只允许公开模型、已知字段和数值档位通过。缺失档位不能借用 1K 的价格。
+  const fixture = {
+    'nano-banana-pro': { image: { '1k': 0.0123, other: 999 }, internal: 'omit' },
+    'happywan-standard': { videoPerSecond: { '720p': 0.02 } },
+    privateModel: { textToImage: 1 },
+  };
+  const custom = publicMediaPrices(['happywan-standard'], fixture);
+  assert.deepEqual(custom['nano-banana-pro'], { image: { '1k': 0.0123 } });
+  assert.ok(!Object.hasOwn(custom, 'privateModel'));
+  assert.equal(amount({ ...image, resolution: '1k' }, custom), 0.0246);
+  const wan = { ...video, model: 'happywan-standard', resolution: '720p' };
+  assert.equal(amount(wan, custom), 0.1);
+  for (const item of [
+    estimateNodeRunCost({ ...image, model: 'unknown' }, prices),
+    estimateNodeRunCost(image, custom),
+    estimateNodeRunCost(image, {}),
+    estimateNodeRunCost({ ...video, durationSec: -1 }, prices),
+    estimateNodeRunCost({ ...video, durationSec: NaN }, prices),
+    estimateNodeRunCost({ ...wan, referenceVideos: 1 }, custom),
+    estimateNodeRunCost(wan, prices),
+    estimateNodeRunCost(image, { 'nano-banana-pro': { image: { '4k': 0 } } }),
+  ]) {
+    assert.equal(item.status, 'unpriced');
+    assert.ok(!('costUsd' in item));
+  }
+  const select = (...selected: number[]) => {
+    const { pricedTotal, pricedCount, unpricedCount, selectedCount } = estimateBatchRunCost(
+      [image, video, wan].map((input, i) => ({ input, selected: selected.includes(i) })), prices);
+    return [pricedTotal, pricedCount, unpricedCount, selectedCount];
+  };
+  assert.deepEqual(select(0, 1, 2), [0.625, 2, 1, 3]);
+  assert.deepEqual(select(1), [0.385, 1, 0, 1]);
+  assert.deepEqual(select(2), [0, 0, 1, 1]);
+  assert.deepEqual(select(), [0, 0, 0, 0]);
+}
+checkApprovalPricing();
 // 打斗阶段闸：方向 → 参数 → 分镜，之前不许建节点；角色锚点没确认也不放行
 assert.equal(
   combatStageDecision({ playbookId: 'canvas-combat-fx', stage: '', message: '给我设计一个打斗动画', answering: false, hasAnchor: false }).blocked,
@@ -7296,6 +7356,40 @@ async function checkApprovalPreviewsAndBatch() {
   group.items.push('c');
   assert.throws(() => verify.verify(target.id, 4, board), /重新确认/);
   assert.equal(verify.expired, true);
+
+  // P2.1：真实快照投影、份数写桥与审批指纹。批量图片按「组员 × 每图份数」核算。
+  const prices = publicMediaPrices([], {});
+  const priced = { ...target, model: 'nano-banana-pro', resolution: '4k', locked: false };
+  const active = [priced, group, ...images, video];
+  const previewCard = (keys: string[], table = prices) => renderToStaticMarkup(createElement(AskCardView, {
+    card: approveRunCard(keys)!, prices: table,
+    previews: mod.exports.approvalNodePreviews(keys, active, board.connections), onSubmit() {}, onEdit() {},
+  }));
+  assert.match(previewCard([priced.id, video.id]), /组内 3 张 × 2 份.*生成份数.*预计 \$0\.42.*预计 \$0\.42 \+ 1 项按实扣/);
+  for (const unknown of [previewCard([video.id]), previewCard(targets, {})]) {
+    assert.match(unknown, /按实际消耗计费/);
+    assert.doesNotMatch(unknown, /\$0|免费/);
+  }
+  const baseline = { nodes: structuredClone(active), connections: board.connections };
+  const oldScope = { nodeIds: targets, digest: runScopeDigest(baseline.nodes, targets, baseline.connections) };
+  Object.assign(engine, {
+    withCanvasAgentNode: (_id: string, visit: (node: typeof priced) => void) => visit(priced),
+    applyCanvasAgentActions: (actions: unknown[]) => {
+      assert.deepEqual(actions, [{ type: 'update_node_params', nodeId: priced.id, patch: { count: 3 } }]);
+      priced.count = 3;
+    },
+  });
+  const changeCopies = (value: string) => mod.exports.editApprovalParameter(priced.id, 'count', value);
+  assert.throws(() => changeCopies('9'), /1–8/);
+  priced.locked = true;
+  assert.throws(() => changeCopies('3'), /不可修改/);
+  priced.locked = false;
+  const patch = changeCopies('3');
+  const updated = { nodes: active, connections: board.connections };
+  assert.deepEqual(approvedSubset(oldScope, updated, targets, targets), []);
+  assert.ok(matchesApprovalEdit(baseline, updated, targets, priced.id, patch));
+  assert.match(previewCard(targets), /共生成 9 份.*预计 \$0\.63/);
+  console.log('[P2.1] 美元报价、渠道与档位、按份附加费、未定价、选中合计及份数审批指纹通过');
 }
 await checkApprovalPreviewsAndBatch();
 

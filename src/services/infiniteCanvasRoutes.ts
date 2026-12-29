@@ -38,6 +38,7 @@ import { registerCanvasImageRepairAgentRoutes } from "./canvasImageRepairAgentBr
 import { registerCanvasVideoRoutes } from "./canvasVideoBridge.js";
 import { decodeUploadFilename } from "../lib/decodeUploadFilename.js";
 import { VIDEO_MODELS } from "../lib/videoModelCapabilities.js";
+import { publicMediaPrices } from "../features/canvas-agent/core/mediaPricing.js";
 import {
   deleteUserWorkflowTemplate,
   getWorkflowTemplate,
@@ -681,7 +682,7 @@ export function registerInfiniteCanvasRoutes(
   registerCanvasImageRepairAgentRoutes(app, agentMedia);
 
   /** 画布前端 loadConfig（模型列表与 .env 一致） */
-  app.get("/api/config", gate, (_req, res) => {
+  app.get("/api/config", gate, (req, res) => {
     const defaultImage = (process.env.IMAGE_MODEL || "nano-banana-pro-稳定").trim();
     const editModel = (process.env.IMAGE_EDIT_MODEL || "").trim();
     const imageModels = Array.from(
@@ -700,6 +701,10 @@ export function registerInfiniteCanvasRoutes(
         "niji7",
       ].filter(Boolean))
     );
+    if (req.query.fields === "media_pricing") {
+      res.set("Cache-Control", "private, no-store");
+      return res.json({ media_pricing: publicMediaPrices([...imageModels, ...VIDEO_MODELS.map(m => m.id)]) });
+    }
     const chatModels = Array.from(
       new Set(
         [

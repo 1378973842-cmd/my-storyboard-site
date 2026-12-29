@@ -8,8 +8,8 @@ import {
   isPlainApprovalPrompt,
   approvalParameterOptions,
   generatorImageSpec,
-  editApprovalParameter,
-  type ApprovalControl,
+  editApprovalParameter as editEngineParameter,
+  type ApprovalControl as EngineControl,
   type CanvasExecutionIntent,
   executeCanvasAgentNodeSkill,
   flattenCanvasAgentParameters,
@@ -23,7 +23,7 @@ import {
   type CanvasAgentEngineAction,
 } from '../../../lib/infiniteCanvas/canvasEngine.js';
 
-export { CANVAS_GENERATOR_TYPES, editApprovalParameter, type ApprovalControl };
+import type { RunCostInput } from './mediaPricing';
 import type {
   CanvasAction,
   CanvasSnapshot,
@@ -33,7 +33,7 @@ import type {
 import { AGENT_CREATABLE_NODE_TYPES } from '../types';
 import { videoCapability } from '../../../lib/videoModelCapabilities';
 import { changelogFromActions, effectedFromApply } from './effectLedger';
-import { citationsForApply, droppedConnectCount, settleReferenceActions } from './referencePrompt';
+import { citationsForApply, coerceReferenceImageModel, droppedConnectCount, settleReferenceActions } from './referencePrompt';
 import { rejectUnknownCanvasParamKeys } from '../tools/skillRegistry';
 import { normalizeCanvasActions, openBatchProgress } from './proposal';
 import { assertNoExecutionCycle, runApprovedBatch, sortBatchExecutions } from './executionOrder';
@@ -49,6 +49,9 @@ import {
   settleAgentStaleAfterExecution,
   type ImpactChoice,
 } from './operatingModel';
+
+export { CANVAS_GENERATOR_TYPES };
+export type ApprovalControl = EngineControl | (Omit<EngineControl, 'key'> & { key: 'count' });
 
 const creatableTypes = new Set<string>(AGENT_CREATABLE_NODE_TYPES);
 
@@ -143,6 +146,7 @@ type ApprovalPromptPart = { text: string } | (ApprovalReference & { broken: bool
 
 export type ApprovalNodePreview = Readonly<{
   title: string;
+  costInput?: RunCostInput;
   copies?: number;
   groupSize?: number;
   type: string;
@@ -162,6 +166,28 @@ export type ApprovalNodePreview = Readonly<{
 
 type PreviewNode = CanvasSnapshot['nodes'][number];
 const mediaLabels = { image: '图片', video: '视频', audio: '音频' };
+
+const copyOptions = Array.from({ length: 8 }, (_, i) => ({ value: String(i + 1), label: `${i + 1} 份` }));
+function canEditCopies(node: Record<string, unknown>) {
+  return node.type === 'generator' || (node.type === 'video' && node.model !== 'ffmpeg' && !node.noGenConsole);
+}
+function approvalReadOnly(node: Record<string, unknown>) {
+  return Boolean(node.locked || node.disabled || node.running || ['running', 'queued'].includes(String(node.runStatus))
+    || (Array.isArray(node._pending) && node._pending.length));
+}
+
+// 份数是画布的 count，沿用撤销、自动保存和审批指纹，不在卡片中另存一份执行参数。
+export function editApprovalParameter(nodeId: string, key: ApprovalControl['key'], value: string): Record<string, unknown> {
+  if (key !== 'count') return editEngineParameter(nodeId, key, value);
+  if (!copyOptions.some(option => option.value === value)) throw new Error('生成份数须为 1–8 份。');
+  assertCanvasOwner(captureCanvasOwner());
+  let editable = false;
+  withCanvasAgentNode(nodeId, node => { editable = canEditCopies(node) && !approvalReadOnly(node); });
+  if (!editable) throw new Error('当前节点不可修改生成份数。');
+  const patch = { count: Number(value) };
+  applyCanvasAgentActions([{ type: 'update_node_params', nodeId, patch }]);
+  return patch;
+}
 
 function previewName(node: PreviewNode) {
   return [node.floatTitle, node.title, node.name].map(v => String(v || '').trim())
@@ -196,6 +222,8 @@ function approvalMedia(node: PreviewNode, text: string, byId: Map<string, Previe
   };
   // 旧快照只有连线。视频引用必须实际接入；生图另支持正文直接点名的素材。
   if (!node.agentSources) parents.forEach(addSource);
+  // 正文点名可以预览，但没有接入生成台的图片不能把文生图报价切换成改图价。
+  const inputIds = new Set(sources.map(source => source.id));
   if (node.type === 'generator') {
     for (const match of text.matchAll(/\{\{([^{}]+)\}\}/g)) addSource(match[1].trim());
   }
@@ -221,7 +249,9 @@ function approvalMedia(node: PreviewNode, text: string, byId: Map<string, Previe
     };
   });
   const prompt = promptParts.map(p => 'text' in p ? p.text : '「' + p.title + '」').join('').trim();
-  return { references, promptParts, prompt };
+  const referenceImages = entries.filter(entry => entry.kind === 'image' && inputIds.has(entry.sourceId)).length;
+  const referenceVideos = entries.filter(entry => entry.kind === 'video' && inputIds.has(entry.sourceId)).length;
+  return { references, promptParts, prompt, referenceImages, referenceVideos };
 }
 
 /** 整批只读一次，引用名和待运行参数来自同一版画布。 */
@@ -240,13 +270,33 @@ export function approvalNodePreviews(ids: readonly string[], nodes: CanvasSnapsh
     const cap = video ? videoCapability(node.model) : undefined;
     const media = video || node.type === 'generator';
     const rawPrompt = String(node.prompt ?? '');
-    const readOnly = Boolean(node.locked || node.disabled || node.running || ['running', 'queued'].includes(String(node.runStatus)));
+    const readOnly = approvalReadOnly(node);
     const upstream = parents.get(id) || [];
-    const content = approvalMedia(node, String(node.prompt || node.text || ''), byId, upstream);
+    const { referenceImages, referenceVideos, ...content } = approvalMedia(node, String(node.prompt || node.text || ''), byId, upstream);
     const quantity = media ? approvalInputs(node, upstream, byId) : undefined;
     const duration = String(node.duration ?? '').trim() || '5';
     const image = node.type === 'generator' ? generatorImageSpec(node) : undefined;
     const ratio = image ? image.aspectRatio : String(node.aspectRatio || (video ? 'adaptive' : ''));
+    const controls: ApprovalControl[] = approvalParameterOptions(node);
+    if (quantity && canEditCopies(node)) {
+      controls.push({ key: 'count', label: '生成份数', value: String(quantity.count), options: copyOptions });
+    }
+    // 价格只使用执行参数，不解析「原生 1080p」「1K · 1280×720」等展示文本。
+    const model = String(node.model || '').trim();
+    const local = node.type === 'timeline' || (video && model === 'ffmpeg');
+    let costInput: RunCostInput | undefined;
+    if (local) costInput = { kind: 'local' };
+    else if (video && !node.noGenConsole) {
+      const edit = (cap?.family === 'happywan' && node.referenceTaskType === 'edit')
+        || (cap?.family === 'seedance' && node.omniReferenceTaskType === 'edit');
+      costInput = { kind: 'video', model: cap?.id || model, resolution: String(node.resolution || cap?.defaultResolution || ''),
+        durationSec: edit ? undefined : Number(duration), count: quantity?.total, aspectRatio: ratio,
+        referenceImages, referenceVideos };
+    } else if (image && coerceReferenceImageModel(model, upstream.some(key => byId.get(key)?.type === 'image')) === model) {
+      costInput = { kind: 'image', model, resolution: image.resolution, aspectRatio: ratio, count: quantity?.total,
+        referenceImages, channel: referenceImages || quantity?.groupSize || (model === 'nano-banana-3' && referenceVideos)
+          ? 'edit' : 'text-to-image' };
+    }
     previews.set(id, {
       title: media ? approvalNodeTitle(node) : previewName(node) || content.prompt.slice(0, 14) || '生成节点',
       rawPrompt,
@@ -254,7 +304,8 @@ export function approvalNodePreviews(ids: readonly string[], nodes: CanvasSnapsh
       groupSize: quantity?.groupSize,
       editablePrompt: media && !readOnly && isPlainApprovalPrompt(rawPrompt),
       type: node.type,
-      controls: approvalParameterOptions(node),
+      controls,
+      costInput,
       readOnly,
       ...content,
       model: cap?.label || String(node.model || ''),

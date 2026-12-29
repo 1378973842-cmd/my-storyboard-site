@@ -53,6 +53,7 @@ import {
 import { captureCanvasOwner, ownsCanvas, isInfiniteCanvasEditorOpen, waitForSavedTextNode, applyServerCanvasMutation, observeCanvasMutation, getDeprecatedView, subscribeDeprecatedView, setHideDeprecatedNodes, importMediaFilesForAgent } from '../../../lib/infiniteCanvas/canvasEngine.js';
 import { CANVAS_GENERATOR_TYPES, approvalNodePreviews, editApprovalParameter, type ApprovalControl, batchApplyChanges, getCanvasSnapshot, locateCanvasNode, nodeLabelsFor, submissionGuard } from '../core/canvasFacade';
 import { inferAppliedPlaybookStage } from '../core/stageLedger';
+import type { MediaPriceTable } from '../core/mediaPricing';
 import { referenceClampLabels } from '../core/referencePrompt';
 import { approveRunCard, askUploadReferences, resolveTaskTitle, parseAskAnswer, parseAskAnswers } from '../core/askCard';
 import { pendingExecutionFeedback, proposalWaitsForClick } from '../core/proposal';
@@ -2252,6 +2253,22 @@ export function AgentFloatingPanel({
   const hasRunApproval = approvals.length > 0;
   const askBatch = plan || questions.length ? questionId : '';
   const approvalBatch = !plan && hasRunApproval ? approvalId : '';
+  const pricingKey = visible && approvalBatch ? `${activeCanvasId}:${approvalBatch}` : '';
+  const [pricing, setPricing] = useState<{ key: string; table: MediaPriceTable }>();
+  useEffect(() => {
+    setPricing(undefined);
+    if (!pricingKey) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    // 每批读取一次公开单价，后续改参与勾选均在本地重算。失败时不回退到可能与服务端不同的内置价。
+    void fetch('/api/config?fields=media_pricing', { signal, credentials: 'same-origin', cache: 'no-store' })
+      .then(async response => response.ok ? (await response.json()).media_pricing : null)
+      .catch(() => null)
+      .then(table => {
+        if (!signal.aborted) setPricing({ key: pricingKey, table: table || {} });
+      });
+    return () => controller.abort();
+  }, [pricingKey]);
   useLayoutEffect(() => {
     const stack = dockStackRef.current;
     if (!open || !visible || !stack) return;
@@ -4226,7 +4243,7 @@ export function AgentFloatingPanel({
       });
     }
     return previews;
-  }, [visible, approvals, activeCanvasId, canvasMutationRevision, saveState, applyingCount]);
+  }, [visible, approvals, activeCanvasId, canvasMutationRevision, saveState, applyingCount, savingEdit]);
 
   // 运行审批期间允许继续追问，普通提问卡仍需先答完。
   useEffect(() => {
@@ -5289,6 +5306,7 @@ export function AgentFloatingPanel({
                         key={`${approvalId}:${card.id}`}
                         card={card}
                         previews={previews}
+                        prices={pricing?.key === pricingKey ? pricing.table : undefined}
                         onLocateNode={id => locateCanvasNode(id, true)}
                         onEdit={(id, key, value) => editRunParameter(card, id, key, value)}
                         saving={canQueueApproval}

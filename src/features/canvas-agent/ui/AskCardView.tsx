@@ -3,8 +3,11 @@ import { Film, Image as ImageIcon, Music2 } from 'lucide-react';
 import { AssistantMarkdown } from './assistantMarkdown';
 import { ASK_DEFAULT, RUN_EDIT_FIRST, type AskAnswer, type AskCard } from '../core/askCard';
 import type { ApprovalControl, ApprovalNodePreview, ApprovalReference } from '../core/canvasFacade';
+import { estimateBatchRunCost, type MediaPriceTable, type RunEstimate } from '../core/mediaPricing';
 
 type EditParameter = (nodeId: string, field: ApprovalControl['key'], value: string) => void;
+
+const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
 
 function ReferenceButton({ item, inline, onLocate }: {
   item: ApprovalReference; inline?: boolean; onLocate?: (id: string) => void;
@@ -24,7 +27,8 @@ function ReferenceButton({ item, inline, onLocate }: {
   );
 }
 
-function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit, draft, onDraft, saving }: {
+function ApprovalPreview({ id, node, estimate, title, checked, onToggle, onLocate, onEdit, draft, onDraft, saving }: {
+  estimate?: RunEstimate;
   saving: boolean;
   draft?: string;
   onDraft: (value?: string) => void;
@@ -113,6 +117,12 @@ function ApprovalPreview({ id, node, title, checked, onToggle, onLocate, onEdit,
           })}
         </div>
       ) : params && <div className="canvas-agent-run-params" title={params}>{params}</div>}
+      {estimate && (
+        <div className="canvas-agent-run-cost">
+          <span>{estimate.detail}</span>
+          <strong>{estimate.status === 'priced' ? `预计 ${usd.format(estimate.costUsd)}` : '按实扣'}</strong>
+        </div>
+      )}
     </article>
   );
 }
@@ -124,6 +134,7 @@ export function AskCardView({
   answer,
   nodeLabels,
   previews,
+  prices,
   onSubmit,
   onEdit,
   onLocateNode,
@@ -134,6 +145,7 @@ export function AskCardView({
   answer?: AskAnswer;
   nodeLabels?: Record<string, string>;
   previews?: ReadonlyMap<string, ApprovalNodePreview>;
+  prices?: MediaPriceTable;
   onSubmit: (answer: AskAnswer, selectedNodeIds: string[]) => void;
   onEdit?: EditParameter;
   onLocateNode?: (nodeId: string) => void;
@@ -154,6 +166,9 @@ export function AskCardView({
   const [draft, setDraft] = useState('');
   const [editingPlan, setEditingPlan] = useState(false);
   const locked = Boolean(answer && (answer.skipped === true || (answer.selected?.length || 0) > 0 || answer.input?.trim()));
+  const quote = card.mode === 'approve_run_node' && !locked && prices
+    ? estimateBatchRunCost(ids.map(id => ({ input: previews?.get(id)?.costInput, selected: !excluded.includes(id) })), prices)
+    : undefined;
   const texts = card.options.filter((item) => item.type === 'text');
   const inputs = card.options.filter((item) => item.type === 'input');
   const send = (selected: string[], input = '') => {
@@ -200,8 +215,8 @@ export function AskCardView({
       {card.context ? <p className="canvas-agent-ask-context">{card.context}</p> : null}
       {card.mode === 'approve_run_node' && card.node_keys?.length ? (
         <div className="canvas-agent-run-previews" data-scrollable={ids.length > 2 || undefined}>
-          {ids.map(id => (
-            <ApprovalPreview key={id} id={id} node={previews?.get(id)} onEdit={onEdit} saving={saving}
+          {ids.map((id, i) => (
+            <ApprovalPreview key={id} id={id} node={previews?.get(id)} estimate={quote?.estimates[i]} onEdit={onEdit} saving={saving}
               title={previews?.get(id)?.title || nodeLabels?.[id] || '暂无节点预览'}
               draft={promptDraft?.id === id ? promptDraft.value : undefined}
               onDraft={value => setPromptDraft(value === undefined || value === previews?.get(id)?.rawPrompt ? null : { id, value })}
@@ -236,7 +251,14 @@ export function AskCardView({
       ) : card.mode === 'approve_run_node' ? (
         <footer className="canvas-agent-run-footer">
           <div className="canvas-agent-run-secondary">
-            <span>已选择 {count}{ids.length > 1 ? `/${ids.length}` : ''} 个节点{copies > 0 ? ` · 共生成 ${copies} 份` : ''}</span>
+            <span className="canvas-agent-run-total" aria-live="polite" aria-atomic="true">
+              已选择 {count}{ids.length > 1 ? `/${ids.length}` : ''} 个节点{copies > 0 ? ` · 共生成 ${copies} 份` : ''}
+              {count > 0 && <strong>
+                {!quote ? '正在获取单价…' : quote.pricedCount
+                  ? `预计 ${usd.format(quote.pricedTotal)}${quote.unpricedCount ? ` + ${quote.unpricedCount} 项按实扣` : ''}`
+                  : '按实际消耗计费'}
+              </strong>}
+            </span>
             <div>
               <button type="button" disabled={saving} onClick={() => send([RUN_EDIT_FIRST])}>{RUN_EDIT_FIRST}</button>
               <button type="button" disabled={saving} onClick={skip}>跳过</button>
