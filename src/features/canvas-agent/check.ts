@@ -70,6 +70,7 @@ import {
   RUNNINGHUB_NB3_T2I_PATH,
   RUNNINGHUB_NB3_UPSAMPLE_PATH,
 } from '../../services/runningHubStoryboardImage';
+import { generateSeedAudio15, type AudioRuntime } from '../../services/runninghubAudio';
 import { canAccessUploadPath, guessExtFromMime, initCanvasGenerationsSchema, recordFileOwnership } from '../../services/canvasGenerations';
 import { mediaUpload, readMediaBytes, validateMediaFile } from '../../services/mediaSafety';
 import { resourceGuard, assertMediaRead } from '../../services/resourceAccess';
@@ -237,7 +238,7 @@ import { deliveredVersions, verifiedVideoUrl, videoPreviewInput } from './core/e
 import { AssistantMarkdown, InlineVideoCard, mediaNodeResolver } from './ui/assistantMarkdown';
 import { proposalDefaultOpen, PROPOSAL_OPEN_CAP, sortProposalsForDisplay } from './ui/proposalOrder';
 import { agentPlaybooks, convertSkillToAITool, canvasSkillRegistry, coreCanvasTools, CREATE_PARAM_KEYS, UPDATE_PARAM_KEYS, describeCreateCanvasNodes, describeUpdateNodeConfig, isCombatPlaybookId, isProductionPlaybook, rejectUnknownCanvasParamKeys } from './tools/skillRegistry';
-import { canvasMediaUpload, readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText, registerTimelineExportRoute } from '../../services/infiniteCanvasRoutes';
+import { canvasMediaUpload, readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText, registerCanvasAudioRoute, registerTimelineExportRoute } from '../../services/infiniteCanvasRoutes';
 import { downstreamImpactPaths, invalidationActions, nodeHasGeneratedOutput, upstreamDigest } from './core/invalidation';
 import {
   applyRebuildGuards,
@@ -16400,7 +16401,150 @@ function checkCaptionContract() {
   return { relative, map };
 }
 
-/** P1.1b：临时画布、内存归属库、真实本机 FFmpeg 与回环 HTTP，不接生成服务。 */
+/** P2.3：走实际路由和文件归属，所有上游请求均由 mock 接管。 */
+async function checkSeedAudio(projectRoot: string, db: InstanceType<typeof Database>, wav: string, ffmpeg: string) {
+  const userId = 'user-guard-1', other = 'user-guard-2';
+  const canvasId = createCanvas({title:'Seed Audio 离线测试'}, {userId}).id;
+  const baseline = JSON.stringify(getCanvas(canvasId, false, {userId}));
+  const file = (url: string) => path.join(projectRoot, 'public', url);
+  const bytes = readFileSync(file(wav)), dir = path.dirname(file(wav));
+  const photo = '/uploads/canvas/seed-audio.png', foreign = '/uploads/canvas/foreign.wav';
+  writeFileSync(file(photo), await sharp({create:{width:320,height:320,channels:3,background:'black'}}).png().toBuffer());
+  recordFileOwnership(db, photo, userId);
+  recordFileOwnership(db, foreign, other);
+  const env = {apiBase:'https://rh.invalid', apiKey:'mock-only', uploadPath:'/openapi/v2/media/upload/binary',
+    queryPath:'/openapi/v2/query', editPath:'', gptPath:'', t2iPath:'', gptQuality:''};
+  const submit = '/openapi/v2/bytedance/doubao-seed-audio-1.5/audio-generation';
+  const output = 'https://media.invalid/output.wav';
+  const calls: string[] = [], bodies: unknown[] = [];
+  let mode = 'success', polls = 0;
+  let artifact = bytes, contentType = 'audio/wav';
+  const abort = new AbortController();
+  const runtime: AudioRuntime = {
+    env:null, pollMs:1, timeoutMs:5000,
+    request:async (url, init) => {
+      const endpoint = String(url).replace(env.apiBase,'');
+      calls.push(endpoint);
+      assert.equal(init?.redirect,'error');
+      assert.ok(init.signal);
+      if (endpoint === output) {
+        assert.equal(new Headers(init.headers).has('authorization'),false);
+        if (mode === 'abort') abort.abort();
+        return mode === 'bad-bytes' ? new Response('not audio') : new Response(new Uint8Array(artifact),{headers:{'Content-Type':contentType}});
+      }
+      assert.equal(init.method,'POST');
+      assert.equal(new Headers(init.headers).get('authorization'),'Bearer mock-only');
+      if (endpoint === env.uploadPath) {
+        const part = (init.body as FormData).get('file') as File;
+        assert.ok(part.size > 0);
+        return Response.json({data:{download_url:'https://media.invalid/' + part.name}});
+      }
+      if (endpoint === submit) {
+        bodies.push(JSON.parse(String(init.body)));
+        polls = 0;
+        if (mode === 'gateway') return new Response('untrusted detail',{status:502});
+        return Response.json({data:{taskId:'offline-task',status:'RUNNING'}});
+      }
+      assert.equal(endpoint,env.queryPath);
+      assert.deepEqual(JSON.parse(String(init.body)),{taskId:'offline-task'});
+      if (mode === 'failed') return Response.json({status:'FAILED',errorMessage:'untrusted detail'});
+      if (mode === 'timeout' || !polls++) return Response.json({status:'RUNNING'});
+      return Response.json({status:'SUCCESS',results:[{url:mode === 'private' ? 'https://127.0.0.1/x.wav' : output}]});
+    },
+  };
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    if (req.headers['x-test-user']) req.authUser = {id:String(req.headers['x-test-user'])} as typeof req.authUser;
+    next();
+  });
+  registerCanvasAudioRoute(app,projectRoot,db,resourceGuard(db),runtime);
+  const server = createServer(app);
+  await new Promise<void>(resolve => server.listen(0,'127.0.0.1',resolve));
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const post = (body: object, user = userId) => fetch('http://127.0.0.1:' + addr.port + '/api/canvases/' + canvasId + '/audio/generate',{
+      method:'POST', headers:{'Content-Type':'application/json','x-test-user':user}, body:JSON.stringify(body),
+    });
+    const prompt = '窗前雨滴落在金属檐上的声音';
+    assert.equal((await post({prompt},'')).status,401);
+    assert.equal((await post({prompt},other)).status,403);
+    const missing = await post({prompt});
+    assert.equal(missing.status,503);
+    assert.equal((await missing.json()).configured,false);
+    runtime.env = env;
+    for (const bad of [{prompt:' '},{prompt:'字'.repeat(5001)},{outputFormat:'mp4'},{sampleRate:44100},
+      {speechRate:101},{loudnessRate:-51},{pitchRate:13},{pitchRate:1.5},{speechRate:null},
+      {audioUrls:Array(7).fill(wav)},{imageUrl:photo,audioUrls:[wav]},{audioUrls:[photo]},{imageUrl:wav},
+      {videoUrl:'https://media.invalid/no.mp4'},{operation:'split'},{imageUrl:'data:image/png;base64,AA=='}]) {
+      assert.equal((await post({prompt,...bad})).status,400);
+    }
+    assert.equal((await post({prompt,audioUrls:[wav,foreign]})).status,403);
+    assert.equal((await post({prompt,audioUrls:['https://site.invalid' + foreign]})).status,403);
+    assert.equal((await post({prompt,imageUrl:'https://127.0.0.1/test.png'})).status,403);
+    assert.deepEqual(calls,[]);
+    const details = {prompt, speechRate:-50,loudnessRate:100,pitchRate:-12,outputFormat:'wav',sampleRate:'48000'};
+    const response = await post({...details,audioUrls:[wav]});
+    assert.equal(response.status,200);
+    const result = await response.json();
+    assert.deepEqual(calls,[env.uploadPath,submit,env.queryPath,env.queryPath,output]);
+    assert.deepEqual(bodies[0],{...details,audioUrls:['https://media.invalid/reference.wav']});
+    assert.equal(result.configured,true);
+    assert.deepEqual([result.durationSec,result.sampleRate,result.bytes],[8,48000,bytes.length]);
+    assert.ok(result.pricing.status === 'unpriced' && !('costUsd' in result.pricing));
+    assert.match(result.audioUrl,/^\/uploads\/canvas\/audio_[\w-]+\.wav$/);
+    assert.ok(readFileSync(file(result.audioUrl)).equals(bytes));
+    assert.ok(canAccessUploadPath(db,result.audioUrl,userId) && !canAccessUploadPath(db,result.audioUrl,other));
+    assert.equal((await post({prompt,imageUrl:photo,sampleRate:'48000'})).status,200);
+    assert.deepEqual(bodies[1],{prompt,imageUrl:'https://media.invalid/reference.png',outputFormat:'wav',
+      sampleRate:'48000',speechRate:0,loudnessRate:0,pitchRate:0});
+    for (const [outputFormat,ext,mime,codec] of [
+      ['mp3','mp3','audio/mpeg','libmp3lame'], ['ogg_opus','ogg','audio/ogg','libopus'], ['pcm','pcm','application/octet-stream','pcm_s16le'],
+    ]) {
+      contentType = mime;
+      artifact = execFileSync(ffmpeg,['-v','error','-i',file(wav),'-t','1','-c:a',codec,'-f',ext==='pcm'?'s16le':ext,'pipe:1']);
+      const audioUrls = ['https://media.invalid/input.mp3'];
+      const done = await post({prompt,outputFormat,audioUrls,sampleRate:ext==='ogg'?'24000':'48000'});
+      assert.equal(done.status,200);
+      assert.deepEqual(bodies.at(-1),{prompt,outputFormat,audioUrls,sampleRate:'48000',speechRate:0,loudnessRate:0,pitchRate:0});
+      const media = await done.json();
+      assert.ok(media.audioUrl.endsWith('.'+ext) && readFileSync(file(media.audioUrl)).equals(artifact));
+      assert.ok(canAccessUploadPath(db,media.audioUrl,userId));
+      assert.equal(media.sampleRate,48000);
+      if (ext === 'pcm') assert.ok(!('durationSec' in media));
+      else assert.ok(media.durationSec > 0);
+    }
+    artifact = bytes;
+    contentType = 'audio/wav';
+    const files = readdirSync(dir).sort();
+    const owners = () => db.prepare('SELECT * FROM file_ownership ORDER BY relative_path').all();
+    const oldOwners = owners();
+    for (mode of ['gateway','failed','private','bad-bytes','timeout']) {
+      runtime.timeoutMs = mode === 'timeout' ? 70 : 5000;
+      calls.length = 0;
+      const rejected = await post({prompt});
+      assert.equal(rejected.status,502);
+      assert.doesNotMatch(await rejected.text(),/mock-only|untrusted detail|https?:/);
+      assert.equal(calls.filter(p=>p===submit).length,1);
+      assert.ok(!calls.some(p=>p.includes('127.0.0.1')));
+    }
+    assert.deepEqual(bodies.at(-1),{prompt,outputFormat:'wav',sampleRate:'44100',speechRate:0,loudnessRate:0,pitchRate:0});
+    mode = 'abort';
+    runtime.timeoutMs = 5000;
+    const ctx = {projectRoot,canvasId,access:{db,userId,signal:abort.signal}};
+    await assert.rejects(generateSeedAudio15({prompt},ctx,runtime),{name:'AbortError'});
+    assert.ok(abort.signal.aborted);
+    assert.deepEqual(readdirSync(dir).sort(),files);
+    assert.deepEqual(owners(),oldOwners);
+    assert.equal(JSON.stringify(getCanvas(canvasId,false,{userId})),baseline);
+    console.log('[P2.3] mock 401/403/400/503/502、音频/图片互斥、严格请求体、单次提交与两轮查询、WAV/MP3/Opus/PCM 归属、超时与取消零残留通过');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(()=>resolve()));
+  }
+}
+
 async function checkAudioTranscription(projectRoot: string, db: InstanceType<typeof Database>, base: string,
   ffmpeg: string, source: string) {
   const userId = 'user-guard-1';
@@ -16531,6 +16675,7 @@ async function checkAudioTranscription(projectRoot: string, db: InstanceType<typ
   }
 }
 
+/** P1.1b：临时画布、内存归属库、真实本机 FFmpeg 与回环 HTTP，不接生成服务。 */
 async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof Database>, base: string) {
   const require = createRequire(import.meta.url);
   const ffmpeg = process.env.FFMPEG_PATH || require('ffmpeg-static') || 'ffmpeg';
@@ -16544,6 +16689,7 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
     '-f','lavfi','-i','sine=f=440:r=48000:d=2','-c:v','libx264','-c:a','aac',file(video)]);
   execFileSync(ffmpeg, ['-v','error','-f','lavfi','-i','sine=f=880:r=48000:d=8',file(audio)]);
   for (const url of [video, audio]) recordFileOwnership(db, url, userId);
+  await checkSeedAudio(projectRoot, db, audio, ffmpeg);
   await checkAudioTranscription(projectRoot, db, base, ffmpeg, video);
   const probe = (url: string) => JSON.parse(execFileSync(ffprobe, ['-v','error','-show_format','-show_streams',
     '-of','json',file(url)], { encoding:'utf8' }));

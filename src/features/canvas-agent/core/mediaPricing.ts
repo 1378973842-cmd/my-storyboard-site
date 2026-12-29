@@ -161,7 +161,7 @@ function referenceCost(input: MediaCostInput, source: MediaPrice | undefined, pr
 export type RunCostInput = Omit<MediaCostInput, 'upstreamCostUsd'> & {
   aspectRatio?: string;
   referenceVideos?: number;
-} | { kind: 'local' };
+} | { kind: 'local' } | { kind: 'audio'; model: string; durationSec?: number };
 
 export type RunEstimate =
   | { status: 'priced'; currency: 'USD'; costUsd: number; detail: string }
@@ -169,7 +169,8 @@ export type RunEstimate =
 
 export function estimateNodeRunCost(input: RunCostInput | undefined, prices: MediaPriceTable): RunEstimate {
   const unknown: RunEstimate = { status: 'unpriced', detail: '暂无预估' };
-  if (!input) return unknown;
+  // Seed Audio 按生成时长计费，当前没有可核验的音频秒价，不能借用视频价表。
+  if (!input || input.kind === 'audio') return unknown;
   if (input.kind === 'local') return { status: 'priced', currency: 'USD', costUsd: 0, detail: '本地处理' };
   const count = input.count ?? 1;
   const refs = input.referenceImages ?? 0;

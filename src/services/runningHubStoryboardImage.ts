@@ -1,5 +1,6 @@
 import path from "path";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { setTimeout as sleep } from "node:timers/promises";
 import sharp from "sharp";
 import { readMediaBytes } from "./mediaSafety.js";
 import { readUploadsBytes } from "./ossStore.js";
@@ -208,10 +209,6 @@ function rhHeaders(env: StoryboardImageEnv, json = true): Record<string, string>
   };
   if (json) h["Content-Type"] = "application/json";
   return h;
-}
-
-function sleep(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
 }
 
 function queryStatus(raw: unknown): string {
@@ -451,10 +448,14 @@ export async function resolveInputsToRunningHubUrls(
   return out;
 }
 
+type RunningHubTransport = { request: typeof fetch; signal: AbortSignal; deadline: number; pollMs?: number };
+
 // 发单断流、网关超时或上游回执损坏，均不能证明这笔钱未扣。禁止将其当作可重发的明确失败。
-async function postRunningHubSubmission(env: StoryboardImageEnv, path: string, body: Record<string, unknown>) {
-  const res = await fetch(rhUrl(env, path), {
+async function postRunningHubSubmission(env: StoryboardImageEnv, path: string, body: Record<string, unknown>, transport?: RunningHubTransport) {
+  transport?.signal.throwIfAborted();
+  const res = await (transport?.request ?? fetch)(rhUrl(env, path), {
     method: "POST", headers: rhHeaders(env), body: JSON.stringify(body),
+    ...(transport && { signal: transport.signal, redirect: "error" }),
   }).catch(() => { throw new RunningHubTaskUnavailable("提交回执中断"); });
   if (res.status >= 500 || res.status === 408) {
     void res.body?.cancel().catch(() => {});
@@ -471,9 +472,10 @@ export async function submitAndPollRunningHub(
   submitPath: string,
   body: Record<string, unknown>,
   logTag: string,
-  hooks?: { onUpstreamTaskId?: (taskId: string) => void; onSuccessPayload?: (payload: unknown) => void }
+  hooks?: { onUpstreamTaskId?: (taskId: string) => void; onSuccessPayload?: (payload: unknown) => void },
+  transport?: RunningHubTransport,
 ): Promise<string> {
-  const deadline = Date.now() + Number(process.env.STORYBOARD_IMAGE_TIMEOUT_MS || 1800000);
+  const deadline = transport?.deadline ?? Date.now() + Number(process.env.STORYBOARD_IMAGE_TIMEOUT_MS || 1800000);
 
   console.log(`[${logTag}] submit`, {
     path: submitPath,
@@ -482,7 +484,10 @@ export async function submitAndPollRunningHub(
     imageUrlCount: Array.isArray(body.imageUrls) ? body.imageUrls.length : 0,
   });
 
-  const submitRaw = await postRunningHubSubmission(env, submitPath, body);
+  const submitRaw = await postRunningHubSubmission(env, submitPath, body, transport);
+  transport?.signal.throwIfAborted();
+  const status = queryStatus(submitRaw);
+  if (transport && (isTerminalFailed(status) || status === "-1")) throw new Error("RunningHub 提交失败");
   const taskId = extractTaskId(submitRaw);
   if (taskId) hooks?.onUpstreamTaskId?.(taskId);
   const immediate = extractResultUrl(submitRaw);
@@ -492,7 +497,7 @@ export async function submitAndPollRunningHub(
   }
 
   if (!taskId) throw new RunningHubTaskUnavailable("未返回 taskId");
-  return pollRunningHubTask(env, taskId, logTag, hooks?.onSuccessPayload, deadline);
+  return pollRunningHubTask(env, taskId, logTag, hooks?.onSuccessPayload, deadline, transport);
 }
 
 /** 恢复入口只持有查询参数，不能提交生成请求。 */
@@ -502,8 +507,10 @@ export async function pollRunningHubTask(
   logTag: string,
   onSuccessPayload?: (payload: unknown) => void,
   deadline = Date.now() + Number(process.env.STORYBOARD_IMAGE_TIMEOUT_MS || 1800000),
+  transport?: RunningHubTransport,
 ): Promise<string> {
-  const raw = await queryRunningHubResult(rhUrl(env, env.queryPath), rhHeaders(env), taskId, deadline);
+  const raw = await queryRunningHubResult(rhUrl(env, env.queryPath), rhHeaders(env), taskId, deadline,
+    transport?.pollMs, undefined, undefined, transport);
   const url = extractResultUrl(raw);
   if (!url) throw new RunningHubTaskUnavailable("任务成功但未解析到输出地址");
   onSuccessPayload?.(raw);
@@ -556,13 +563,14 @@ export async function queryRunningHubResult(
   url: string, headers: Record<string, string>, taskId: string, deadline: number,
   pollMs = Number(process.env.STORYBOARD_IMAGE_POLL_MS || 2000), requestMs = 45000,
   onStatus?: (status: string, raw: Record<string, unknown>) => void,
+  transport?: RunningHubTransport,
 ): Promise<Record<string, unknown>> {
   const expiresAt = recoveryDeadline.getStore() ?? Infinity;
   deadline = Math.min(deadline, expiresAt);
   const interval = Number.isFinite(pollMs) ? Math.max(1, pollMs) : 2000;
   let delay = interval;
   while (Date.now() < deadline) {
-    await sleep(Math.min(delay, Math.max(0, deadline - Date.now())));
+    await sleep(Math.min(delay, Math.max(0, deadline - Date.now())), undefined, { signal: transport?.signal });
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     const ctrl = new AbortController();
@@ -571,7 +579,10 @@ export async function queryRunningHubResult(
     let raw: Record<string, unknown>;
     try {
       const request = async () => {
-        const res = await fetch(url, { method: "POST", headers, body: JSON.stringify({ taskId }), signal: ctrl.signal });
+        const res = await (transport?.request ?? fetch)(url, {
+          method: "POST", headers, body: JSON.stringify({ taskId }), signal: ctrl.signal,
+          ...(transport && { signal: AbortSignal.any([ctrl.signal, transport.signal]), redirect: "error" }),
+        });
         if (res.status === 404 || res.status === 410) {
           void res.body?.cancel().catch(() => {});
           throw new RunningHubTaskUnavailable(`任务不存在、已失效或过期（HTTP ${res.status}）`);
@@ -592,8 +603,10 @@ export async function queryRunningHubResult(
           timer = setTimeout(() => { ctrl.abort(); reject(new Error("查询超时")); }, timeout);
         }),
       ]);
+      transport?.signal.throwIfAborted();
       if (ctrl.signal.aborted || Date.now() >= deadline) break;
     } catch (err) {
+      transport?.signal.throwIfAborted();
       if (err instanceof RunningHubPollDeferred || err instanceof RunningHubTaskUnavailable) throw err;
       delay = Math.min(Math.max(interval, 15000), delay * 2);
       continue;
