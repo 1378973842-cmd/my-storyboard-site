@@ -48,11 +48,13 @@ export type RoundFeedback = { hasImages: boolean; failed: boolean; repairPlan?: 
 
 /** 仅首轮纯文生视频可进入。型号、时长由现有分镜解析校验，缺规格或意图混合仍走规划。 */
 function simpleShot(text: string, model: VideoCapability) {
-  if (text.length >= 160 || !/单镜(?:头)?|一镜到底|单段/.test(text)
+  const single = /单镜(?:头)?|一镜到底|单段/.test(text)
+    || /(?:生成|做|制作|创作|拍|直出)\s*(?:一|1)\s*(?:条|支|个)[^，。；\n]{0,32}(?:视频|动画|短片)/.test(text);
+  if (text.length >= 160 || !single || (text.match(/(?:一|1)\s*(?:条|支|个)/g)?.length || 0) > 1
     || !/(?:做|制|生成|创作|拍|直出).*(?:视频|动画|短片|成片)/.test(text)) return false;
   if (/不要|不用|不做|并非|无需|取消|参考|图生|首帧|尾帧|上传|素材|看图|验收|质检|对比|返修|修改|重做|重生成|重跑|修复|\{\{|https?:/i.test(text)
     || /方案|规划|计划|策划|分镜|脚本|剧本|短剧|广告|多|拆|跨镜|转场|拼接|合成|剪辑|连续|分别|然后|再做|复杂|群像|一致性|配音|字幕/.test(text)
-    || /(?:[两二三四五六七八九十2-9]|\d{2,})\s*个?(?:镜|段|场|条)|[?？]/.test(text)) return false;
+    || /(?:[两二三四五六七八九十2-9]|\d{2,})\s*(?:个?(?:镜|段|场|视频)|条|支)|[?？]/.test(text)) return false;
   const times = text.match(/[-\d.]+\s*(?:秒|s\b|分钟)/gi);
   const ratios = text.match(/\d+[:：]\d+/g);
   const sizes = text.match(/(?:native)?\d+(?:p|k)/gi);

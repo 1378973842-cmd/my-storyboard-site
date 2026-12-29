@@ -124,7 +124,7 @@ import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisi
 import { buildDigest, diffDigest } from './server/proactiveObservation';
 import { buildGroupMembershipIndex, canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
-import { buildDisplayTurns, latestActiveConversationError, mergeTaskProgress, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
+import { buildDisplayTurns, latestActiveConversationError, mergeTaskProgress, placeProgress, restoreProgressCards, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
 import { projectTaskProgress } from './server/taskLedger';
 import { activeTaskSpec, compositeVersion, confirmedPlanSpec, projectPlanProgress, readProgressSnapshot } from './server/taskProgress';
 import { AGENT_MODEL_OPTIONS, AGENT_MODEL_STORAGE_KEY, readStoredAgentModel, writeStoredAgentModel } from './core/agentModelOptions';
@@ -1152,6 +1152,20 @@ function checkTaskProgress() {
     assert.deepEqual(Object.keys(progress).sort(), ['status', 'steps', 'taskId', 'title', 'updatedAt']);
     assert.doesNotMatch(JSON.stringify(progress), /内部参数|task-state|\.md/);
   }
+  // [P3.1] 第二轮 meta/done 重放不能改变已完成卡片的归属，刷新仍按回复定位。
+  const completed = project(7);
+  const replay = { ...completed, updatedAt: completed.updatedAt + 1 };
+  const first = placeProgress([], 'reply1', completed);
+  const again = placeProgress(first, 'reply2', replay);
+  assert.deepEqual(again.map(c => c.messageId), ['reply1']);
+  const next = { ...project(1), taskId: 'next' };
+  assert.deepEqual(placeProgress(again, 'reply2', next).map(c => c.messageId), ['reply1', 'reply2']);
+  const replies = ['reply1', 'reply2'].map((id, i) => ({
+    id, role: 'assistant' as const, content: id, created_at: i, metadata: i ? {} : { completedProgress: completed },
+  }));
+  assert.deepEqual(restoreProgressCards(replies, replay), again);
+  assert.equal(restoreProgressCards(replies, project(1))[0].progress.status, 'pending');
+  assert.deepEqual(restoreProgressCards(replies, next).map(c => c.messageId), ['reply1', 'reply2']);
   const pending = mergeTaskProgress(project(4, true), project(4))!;
   assert.equal(pending.status, 'pending');
   assert.equal(mergeTaskProgress(pending, undefined), pending);
@@ -1184,6 +1198,18 @@ function checkTaskProgress() {
   assert.deepEqual(projected.steps.map(s => [s.label, s.action, s.done]), [
     ['定妆', '绘制橘猫', true], ['成片', '制作 45 秒短片', false],
   ]);
+  const wide = { ...video, aspectRatio: '16:9', resolution: '1080p', generateAudio: false };
+  const shots = [wide, { ...wide, id: 'v2', title: '橘猫回家' }];
+  const film = projectTaskProgress({ ...createdTask, goal: '拼接交付成片' }, { running: true, nodes: shots });
+  assert.match(film.steps[1].action, /2 段视频.*16:9.*1080p.*关闭声音.*橘猫回家/);
+  assert.match(film.steps[2].action, /核验.*时长/);
+  const varied = projectTaskProgress({ ...createdTask, goal: '拼接交付成片' }, {
+    running: true, nodes: shots.map((s, i) => ({ ...s, duration: i ? 5 : 8 })),
+  });
+  assert.match(varied.steps[1].action, /2 段视频.*16:9.*1080p/);
+  assert.doesNotMatch(varied.steps[1].action, /秒/);
+  assert.equal(projectPlanProgress(rich, shots, false).steps.at(-1)?.action, '制作 45 秒短片');
+  console.log('[P3.1] progress anchors, replay, multi-shot specs and custom steps PASS');
   assert.deepEqual(structured.spec?.steps?.map(step => step.id), ['video', 'generator'], '旧 scope 安静忽略');
   assert.deepEqual(projectPlanProgress(rich, [], false).steps.map(s => s.done), [false, false]);
   assert.equal(projectPlanProgress(rich, [], false).status, 'pending');
@@ -4709,7 +4735,12 @@ async function checkTurnStreaming() {
   `)(createStreamTextFilter, reasoningTokenCount);
   assert.equal(await run([[2, ' '], [5, '<think>内部</think>'], [11, '收到'], [30, '了']]), 18);
   assert.equal(await run([[1, '<think>内部</think>']]), null);
-  assert.equal(await run([[8, '[观看](canvas://node/v)']]), 18); // flush 才送达
+  assert.equal(await run([[8, '[观看](canvas://node/v)']]), 8);
+  assert.equal(await run([[3, '['], [5, '观看'], [30, '](canvas://node/v)']]), 8);
+  assert.equal(await run([[3, '['], [5, '{"id":1}'], [30, ']']]), null);
+  assert.equal(await run([[3, '[t'], [5, 'itle](canvas://node/v)']]), 8);
+  assert.equal(await run([[3, '[t'], [5, 'rue, null]']]), null);
+  console.log('[P3.1] mock firstTextMs=8 (before stream completion), fragmented JSON hidden PASS');
   assert.equal(await run([[0, '首字'], [5, null]]), 0);
   assert.equal(await run([[5, null]]), null);
 
@@ -13366,7 +13397,8 @@ try {
       const thread = createCanvasAgentConversation(guardDb, userId, canvas.id, '雨夜橱窗');
       const video = type === 'video';
       const id = video ? 'vid_rain' : 'gen_rain';
-      const node: CanvasNodeSnapshot = { id, type, title: video ? '雨中追车' : '图片节点', prompt: '窗外下雨' };
+      const node: CanvasNodeSnapshot = { id, type, title: video ? '雨中追车' : '图片节点', prompt: '窗外下雨',
+        ...(video ? { aspectRatio: '9:16', duration: 15, resolution: '720p', generateAudio: true } : {}) };
       const unrelated = { id: 'other', type: 'video', runStatus: 'done', url: '/old.mp4' };
       const save = (patch: Record<string, unknown>) => {
         Object.assign(node, patch);
@@ -13387,6 +13419,9 @@ try {
       assert.deepEqual(initial.steps.map(step => step.id), video ? ['prep', 'video', 'deliver'] : ['generator', 'deliver']);
       assert.deepEqual(initial.steps.map(step => step.done), video ? [true, false, false] : [false, false]);
       if (video) {
+        assert.match(initial.steps[1].action, /9:16.*720p.*15 秒.*开启声音/);
+        assert.match(initial.steps[2].label, /成片核验/);
+        assert.match(initial.steps[2].action, /画幅.*时长.*声音/);
         save({ prompt: '  ' });
         assert.equal(read()!.steps[0].done, false);
         offer();
@@ -13476,6 +13511,7 @@ try {
       assert.equal(delivered('done').status, 'completed');
       assert.deepEqual(delivered('done'), await history());
       assert.deepEqual(listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)?.metadata.deliveredMediaIds, [id]);
+      assert.deepEqual(listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)?.metadata.completedProgress, delivered('done'));
       const deliveredNode = readProgressSnapshot(guardDb, userId, thread, false)!.singleMedia!;
       assert.deepEqual(listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)?.metadata.mediaVersion,
         { id, output: deliveredNode.output, config: deliveredNode.config, ...(video ? { reviewed: true } : {}) });
@@ -19032,6 +19068,15 @@ async function runSub2ApiRegression(): Promise<void> {
     assert.equal((await sendBudget(defaultModel, true, false)).reasoning_effort, 'low');
     assert.equal((await sendBudget(defaultModel, false, true, 'high')).reasoning_effort, 'low');
     assert.equal((await sendBudget(defaultModel, true, true, 'low')).reasoning_effort, 'low');
+    const natural = '用 Seedance 2.0 生成一条 15 秒 9:16 720p 视频，橘猫跳上窗台';
+    const plan = storyboardVideoPlan('', '', natural);
+    assert.ok(plan.selected && !plan.issue && !plan.defaultSplit);
+    for (const message of [natural, natural + '，拆成两个镜头', natural + '，先做分镜', natural + '，按参考图', natural + '，再生成一条视频', natural.replace('720p', '')]) {
+      const { effort } = resolveTurnReasoningEffort({ useTools: true, message, singleShotModel: plan.model });
+      const request = await sendBudget(defaultModel, true, true, effort);
+      assert.equal(request.reasoning_effort, message === natural ? 'low' : 'high');
+    }
+    console.log('[P3.1] mock Kimi single video low, planning/reference/incomplete specs high PASS');
     assert.equal((await sendBudget(defaultModel, false, false, 'low', 'high')).reasoning_effort, 'high');
     process.env.MOONSHOT_REASONING_EFFORT = 'max';
     assert.equal((await sendBudget(defaultModel, false, false)).reasoning_effort, 'max');

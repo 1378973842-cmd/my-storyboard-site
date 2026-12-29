@@ -31,6 +31,42 @@ export function mergeTaskProgress(current?: TaskProgress, incoming?: TaskProgres
   return incoming;
 }
 
+export type ProgressCard = { messageId: string; progress: TaskProgress };
+
+/** meta 常带上一轮的快照。时间戳变化不代表重新交付，只有完成或重开才换锚点。 */
+export function placeProgress(cards: ProgressCard[], messageId: string, incoming: TaskProgress) {
+  if (!messageId || !incoming.steps.length) return cards;
+  const previous = cards.find(card => card.progress.taskId === incoming.taskId);
+  const progress = mergeTaskProgress(previous?.progress, incoming);
+  if (!progress || progress === previous?.progress) return cards;
+  const anchor = previous && (previous.progress.status === 'completed') === (progress.status === 'completed')
+    ? previous.messageId : messageId;
+  return [...cards.filter(card => card !== previous && card.progress.status === 'completed'),
+    { messageId: anchor, progress }];
+}
+
+/** 已归档的旧任务只作展示。当前任务必须使用重新核验的投影，不能靠历史快照复活旧交付。 */
+export function restoreProgressCards(messages: AgentStoredMessage[], current?: TaskProgress): ProgressCard[] {
+  const assistants = messages.filter(message => message.role === 'assistant');
+  const archived = new Map<string, ProgressCard>();
+  for (const message of assistants) {
+    const saved = message.metadata?.completedProgress;
+    if (saved?.status !== 'completed' || !saved.steps?.length) continue;
+    archived.set(saved.taskId, { messageId: message.id, progress: saved });
+  }
+  const anchor = current && archived.get(current.taskId)?.messageId;
+  if (current) archived.delete(current.taskId);
+  const cards = [...archived.values()];
+  if (!current) return cards;
+  const id = current.taskId.startsWith('direct:') ? current.taskId.slice(7) : '';
+  const latest = [...assistants].reverse();
+  const owner = anchor || latest.find(({ metadata: m }) => id
+    ? (current.status === 'completed' ? m?.deliveredMediaIds : m?.createdMediaIds)?.includes(id)
+    : m?.asks?.some(card => card.id === current.taskId))?.id
+    || latest.find(m => m.created_at <= current.updatedAt)?.id || latest[0]?.id;
+  return owner ? placeProgress(cards, owner, current) : cards;
+}
+
 export function progressStatus(progress: TaskProgress, running: boolean): TaskProgress['status'] {
   if (progress.status === 'cancelled') return 'cancelled';
   return progress.steps.every(step => step.done) ? 'completed' : running ? 'running' : 'pending';

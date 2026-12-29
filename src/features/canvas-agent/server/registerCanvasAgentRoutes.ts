@@ -881,6 +881,7 @@ export function registerCanvasAgentRoutes(
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
     const heartbeat = setInterval(() => {
       if (!res.writableEnded) res.write(': keepalive\n\n');
@@ -942,12 +943,25 @@ export function registerCanvasAgentRoutes(
     if (!metaHasActiveWorkflow && conversation) {
       try { metaHasActiveWorkflow = Boolean(readTaskState(conversation.id)); } catch { /* 进度读取失败不阻断审批回执 */ }
     }
+    let assistantRowId = '';
+    let completedAtOpen = '';
     // 包括审批回执、取消与阶段提前返回，统一在原有事件上携带最新只读快照。
     const sendEvent: typeof writeEvent = (response, event) => {
       if (db && conversation && (event.type === 'meta' || event.type === 'artifacts_updated' || event.type === 'done')) {
         const running = event.type !== 'done' && !planAnswer?.selected.includes('取消')
           && askAnswer?.mode !== 'approve_run_node';
         const taskProgress = readConversationProgress(db, req.authUser?.id || '', conversation, running);
+        // 只在首次完成时归档到产生交付的回复。下一轮 meta/done 重放不能搬走旧卡。
+        if (taskProgress?.status === 'completed') {
+          if (event.type === 'meta') completedAtOpen = taskProgress.taskId;
+          if (event.type === 'done' && assistantRowId && taskProgress.taskId !== completedAtOpen) {
+            try {
+              db.prepare("UPDATE canvas_agent_messages SET metadata_json=json_set(metadata_json,'$.completedProgress',json(?)) "
+                + "WHERE id=? AND conversation_id=? AND user_id=? AND role='assistant'")
+                .run(JSON.stringify(taskProgress), assistantRowId, conversation.id, req.authUser?.id || '');
+            } catch { console.warn('[canvas-agent] 任务卡归档失败'); }
+          }
+        }
         if (taskProgress) return writeEvent(response, { ...event, taskProgress });
       }
       writeEvent(response, event);
@@ -989,7 +1003,7 @@ export function registerCanvasAgentRoutes(
     if (planAnswer?.selected[0] === '取消') {
       const text = '已取消执行计划，未提交生成。';
       streamText(res, text);
-      if (db && conversation) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, {});
+      if (db && conversation) assistantRowId = appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, {});
       if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'finish', { result: { planCancelled: true } });
       if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: text.length, proposalActions: 0 });
       sendEvent(res, { type: 'done' });
@@ -1008,7 +1022,7 @@ export function registerCanvasAgentRoutes(
           ? '任务已提交，但未匹配到审批卡，重新打开后请手动核验结果。'
           : '已开始生成，完成后我会第一时间检查画面。';
       streamText(res, text);
-      if (db && conversation) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, {});
+      if (db && conversation) assistantRowId = appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, {});
       if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'finish', { result: { approved: true } });
       if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: text.length, proposalActions: 0 });
       sendEvent(res, { type: 'done' });
@@ -1705,7 +1719,7 @@ export function registerCanvasAgentRoutes(
           streamText(res, COMBAT_REVIEW_NOTICE);
           sendEvent(res, { type: 'ask', asks: [reviewCard] });
           if (db) {
-            appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', COMBAT_REVIEW_NOTICE, { asks: [reviewCard], askBinding });
+            assistantRowId = appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', COMBAT_REVIEW_NOTICE, { asks: [reviewCard], askBinding });
           }
           if (db && jobId) {
             transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', {
@@ -1789,7 +1803,7 @@ export function registerCanvasAgentRoutes(
           sendEvent(res, { type: 'proposal', proposal });
           sendEvent(res, { type: 'ask', asks: [ask] });
           if (db) {
-            appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, askBinding, asks: [ask], toolLogs: [log] });
+            assistantRowId = appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, askBinding, asks: [ask], toolLogs: [log] });
           }
           if (db && jobId) {
             transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', { step: (getAgentJob(db, req.authUser?.id || '', jobId)?.step || 0) + 1, result: { proposalId: proposal.id, proposalStatus: proposal.status, asks: 1, replyChars: text.length } });
@@ -1860,7 +1874,7 @@ export function registerCanvasAgentRoutes(
         sendEvent(res, { type: 'proposal', proposal });
         sendEvent(res, { type: 'ask', asks: [ask] });
         if (db) {
-          appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, {
+          assistantRowId = appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, {
             proposal,
             asks: [ask], askBinding,
             toolLogs: [log],
@@ -1910,7 +1924,7 @@ export function registerCanvasAgentRoutes(
         || (!Number.isInteger(duration) ? '请先确认分镜总时长，节点时长须为整数秒。' : '');
       if (issue) {
         streamText(res, issue);
-        if (db) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', issue, {});
+        if (db) assistantRowId = appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', issue, {});
         if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'finish', { result: { replyChars: issue.length } });
         if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: issue.length, proposalActions: 0 });
         sendEvent(res, { type: 'done' });
@@ -1960,7 +1974,7 @@ export function registerCanvasAgentRoutes(
       sendEvent(res, { type: 'proposal', proposal });
       sendEvent(res, { type: 'ask', asks: [ask] });
       if (db) {
-        appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, askBinding, asks: [ask], toolLogs: [log] });
+        assistantRowId = appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, askBinding, asks: [ask], toolLogs: [log] });
       }
       if (db && jobId) {
         transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', { step: (getAgentJob(db, req.authUser?.id || '', jobId)?.step || 0) + 1, result: { proposalId: proposal.id, proposalStatus: proposal.status, asks: 1, replyChars: text.length } });
@@ -2986,7 +3000,7 @@ export function registerCanvasAgentRoutes(
           streamText(res, text);
           sendEvent(res, { type: 'proposal', proposal });
           sendEvent(res, { type: 'ask', asks: [ask] });
-          if (db) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, askBinding, asks: [ask] });
+          if (db) assistantRowId = appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, askBinding, asks: [ask] });
           if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', { result: { proposalId: proposal.id, asks: 1 } });
           if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: text.length, proposalActions: actions.length });
           sendEvent(res, { type: 'done' });
@@ -3063,7 +3077,7 @@ export function registerCanvasAgentRoutes(
         streamText(res, text);
         sendEvent(res, { type: 'proposal', proposal });
         sendEvent(res, { type: 'ask', asks: [ask] });
-        if (db) appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, askBinding, asks: [ask] });
+        if (db) assistantRowId = appendCanvasAgentMessage(db, req.authUser?.id || '', conversation.id, 'assistant', text, { proposal, askBinding, asks: [ask] });
         if (db && jobId) transitionAgentJob(db, req.authUser?.id || '', jobId, 'ask', { result: { proposalId: proposal.id, asks: 1 } });
         if (db && turnId) finishAgentTurn(db, turnId, { status: 'ok', replyChars: text.length, proposalActions: actions.length });
         sendEvent(res, { type: 'done' });
@@ -6057,7 +6071,7 @@ export function registerCanvasAgentRoutes(
             receipt = { mediaVersion: target, deliveredMediaIds: [target.id] };
           }
         }
-        appendCanvasAgentMessage(
+        assistantRowId = appendCanvasAgentMessage(
           db,
           req.authUser?.id || '',
           conversation.id,

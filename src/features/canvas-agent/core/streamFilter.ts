@@ -79,7 +79,11 @@ export function createStreamTextFilter(options: StreamTextFilterOptions): {
       }
       return true;
     }
-    if (rest.startsWith('{') || rest.startsWith('[')) {
+    // Markdown 链接/方括号开场一旦不可能是 JSON 数组，即交给正文过滤器逐块输出。
+    const first = rest.startsWith('[') ? rest.slice(1).trimStart() : undefined;
+    const possibleArray = first !== undefined && (/^["{\[\]0-9-]/.test(first)
+      || ['true', 'false', 'null'].some(value => value.startsWith(first) || first.startsWith(value)));
+    if (rest.startsWith('{') || possibleArray) {
       if (isJsonEnvelope(rest)) {
         buffer = '';
         startState = 'json';

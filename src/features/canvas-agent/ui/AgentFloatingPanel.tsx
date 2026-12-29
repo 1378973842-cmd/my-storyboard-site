@@ -102,7 +102,7 @@ import type { CanvasNodeSnapshot } from '../types';
 import { AskCardView } from './AskCardView';
 import { buildAutoWakeSuffix, evaluateAutoWake, watchManualApprovalTarget } from '../core/autoWake';
 import { deliveredVersions, mediaRunState, mergeEffectedNodes, type DeliveredVersion } from '../core/effectLedger';
-import { advanceExecutionTrace, buildDisplayTurns, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, mergeTaskProgress, nodeAlreadyRunForApproval, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
+import { advanceExecutionTrace, buildDisplayTurns, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, placeProgress, restoreProgressCards, type ProgressCard, nodeAlreadyRunForApproval, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
 import { EffectLabels, SparkleGlyph, ThinkingFold } from './TurnLabels';
@@ -1141,7 +1141,8 @@ export function AgentFloatingPanel({
   const [notice, setNotice] = useState('');
   /** 打开面板时找回「这轮还没结束」的作业。 */
   const [activeJob, setActiveJob] = useState<AgentJobView | null>(null);
-  const [taskProgress, setTaskProgress] = useState<TaskProgress>();
+  const [progressCards, setProgressCards] = useState<ProgressCard[]>([]);
+  const taskProgress = progressCards.at(-1)?.progress;
   const [jobNoticeHidden, setJobNoticeHidden] = useState(false);
   const [rollbackConfirmId, setRollbackConfirmId] = useState('');
   const [impactChoice, setImpactChoice] = useState<ImpactChoice[] | null>(null);
@@ -1280,7 +1281,7 @@ export function AgentFloatingPanel({
     });
   }, []);
 
-  useLayoutEffect(scheduleFollow, [scheduleFollow, messages, proposals, error, impactChoice, streaming]);
+  useLayoutEffect(scheduleFollow, [scheduleFollow, messages, proposals, progressCards, error, impactChoice, streaming]);
 
   useLayoutEffect(() => {
     const body = bodyRef.current;
@@ -1553,7 +1554,7 @@ export function AgentFloatingPanel({
     setAttachments([]);
     setAskAnswers({});
     setConversationId('');
-    setTaskProgress(undefined);
+    setProgressCards([]);
     setContextUsage(null);
     setTitle('探索创作方向');
     setMessages([]);
@@ -1601,12 +1602,12 @@ export function AgentFloatingPanel({
     setLocalRunCards({});
     setRollbackConfirmId('');
     setActiveJob(null);
-    if (id !== conversationIdRef.current) setTaskProgress(undefined);
+    if (id !== conversationIdRef.current) setProgressCards([]);
     const data = await loadAgentConversation(id);
     if (sessionEpochRef.current !== epoch || activeStreamIdRef.current !== loadStream) return;
     const live = getCanvasSnapshot();
     if (live.canvasId !== data.conversation.canvas_id) return;
-    setTaskProgress(current => mergeTaskProgress(current, data.taskProgress));
+    setProgressCards(restoreProgressCards(data.messages, data.taskProgress));
     runScopeRef.current.clear();
     lastIdMapRef.current = {};
     const liveNodes = live.nodes;
@@ -2215,6 +2216,7 @@ export function AgentFloatingPanel({
       const actions = choiceActions(getCanvasSnapshot(), impactChoice, kind);
       const proposal: ActionProposal = {
         id: uid('proposal'),
+        messageId: [...messagesRef.current].reverse().find(item => item.role === 'assistant')?.id,
         title: kind === 'redo' ? '原节点重做' : '新建替换',
         summary: kind === 'redo'
           ? '在原节点上再跑一次。生成仍需确认；失败或已废弃的节点不会重试。'
@@ -2426,7 +2428,8 @@ export function AgentFloatingPanel({
     (assistantId: string, event: CanvasAgentStreamEvent, streamId?: number, planReply = false) => {
       if (streamId !== undefined && activeStreamIdRef.current !== streamId) return;
       if (event.type === 'meta' || event.type === 'artifacts_updated' || event.type === 'done') {
-        if (event.taskProgress) setTaskProgress(current => mergeTaskProgress(current, event.taskProgress));
+        const progress = event.taskProgress;
+        if (progress) setProgressCards(cards => placeProgress(cards, assistantId, progress));
       }
       if (event.type === 'meta' || event.type === 'delta' || event.type === 'done') {
         setError('');
@@ -4984,17 +4987,50 @@ export function AgentFloatingPanel({
                 </div>
                   );
                 };
-                return buildDisplayTurns(messages).map(({ head, parts }) => (
-                  <MessageBubble key={head.id} role={head.role} time={formatTurnTime(head.createdAt)}>
-                    {parts.map(renderPart)}
-                  </MessageBubble>
-                ));
+                const history = proposalRows.filter(({ proposal }) => proposalDisplayTier(proposal.status) === 2);
+                return buildDisplayTurns(messages).map(({ head, parts }) => {
+                  const owns = (id?: string) => parts.some(part => part.id === id);
+                  const historyRows = history.filter(({ proposal }) => owns(proposal.messageId));
+                  return (
+                    <Fragment key={head.id}>
+                      <MessageBubble role={head.role} time={formatTurnTime(head.createdAt)}>
+                        {parts.map(renderPart)}
+                      </MessageBubble>
+                      {historyRows.length ? (
+                        <details className="canvas-agent-proposal-history">
+                          <summary>操作记录 · {historyRows.length} 项</summary>
+                          <ul>
+                            {historyRows.map(({ proposal }) => (
+                              <li key={proposal.id}>
+                                <span className="canvas-agent-proposal-history-status">
+                                  {proposal.status === 'applied' ? '已应用'
+                                    : proposal.status === 'expired' ? '已过期'
+                                      : proposal.reason === '已手动运行' ? proposal.reason
+                                        : proposal.status === 'discarded' ? '已丢弃' : '失败'}
+                                </span>
+                                <span className="canvas-agent-proposal-history-summary">
+                                  {proposal.summary || proposal.title}
+                                </span>
+                                {proposal.status === 'applied' || proposal.status === 'partial' ? (
+                                  <button type="button" onClick={() => void requestRollback(proposal)}>撤销</button>
+                                ) : null}
+                                <time>{proposalTimeLabel(proposal.createdAt)}</time>
+                              </li>
+                            ))}
+                          </ul>
+                        </details>
+                      ) : null}
+                      {progressCards.filter(card => owns(card.messageId)).map(({ progress }) => (
+                        <TaskProgressCard key={progress.taskId} progress={progress} running={progress === taskProgress && progressRunning} />
+                      ))}
+                    </Fragment>
+                  );
+                });
               })()}
               {(() => {
                 // 只有「还在进行/待处理」的提案展开成卡；已应用/已过期收进一条操作记录，
                 // 同一批节点的重复待批运行只保留最新一张。
                 const activeRows = proposalRows.filter(({ proposal }) => proposalDisplayTier(proposal.status) < 2);
-                const historyRows = proposalRows.filter(({ proposal }) => proposalDisplayTier(proposal.status) === 2);
                 const seenRunSignatures = new Set<string>();
                 const visibleActiveRows = activeRows.filter(({ proposal }) => {
                   if (hideRunProposal(proposal, approvals, lastIdMapRef.current)) return false;
@@ -5056,34 +5092,9 @@ export function AgentFloatingPanel({
                   </Fragment>
                 );
               })}
-                    {historyRows.length ? (
-                      <details className="canvas-agent-proposal-history">
-                        <summary>操作记录 · {historyRows.length} 项</summary>
-                        <ul>
-                          {historyRows.map(({ proposal }) => (
-                            <li key={proposal.id}>
-                              <span className="canvas-agent-proposal-history-status">
-                                {proposal.status === 'applied' ? '已应用'
-                                  : proposal.status === 'expired' ? '已过期'
-                                    : proposal.reason === '已手动运行' ? proposal.reason
-                                      : proposal.status === 'discarded' ? '已丢弃' : '失败'}
-                              </span>
-                              <span className="canvas-agent-proposal-history-summary">
-                                {proposal.summary || proposal.title}
-                              </span>
-                              {proposal.status === 'applied' || proposal.status === 'partial' ? (
-                                <button type="button" onClick={() => void requestRollback(proposal)}>撤销</button>
-                              ) : null}
-                              <time>{proposalTimeLabel(proposal.createdAt)}</time>
-                            </li>
-                          ))}
-                        </ul>
-                      </details>
-                    ) : null}
                   </>
                 );
               })()}
-              {taskProgress && <TaskProgressCard progress={taskProgress} running={progressRunning} />}
               {impactChoice?.length ? (
                 <section className="canvas-agent-impact" aria-label="下游处理">
                   <h4>下游已有成片</h4>

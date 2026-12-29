@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync, copyFil
 import path from 'node:path';
 import { assertOwnedCanvas, assertOwnedConversation } from '../../../services/resourceAccess.js';
 import { checkStoryboardAgainstDraft } from '../core/planCheck.js';
+import { videoCapability } from '../../../lib/videoModelCapabilities.js';
 import type { CanvasNodeSnapshot, TaskProgress, TaskProgressStep } from '../types.js';
 
 /**
@@ -294,17 +295,51 @@ export function legacyDelivery(goal: string, nodes: readonly CanvasNodeSnapshot[
     || /静帧|出图|生图|图片|海报|插画|立绘|定妆图|图标|三视图|背景图/.test(positive) ? 'images' : 'film';
 }
 
+export function progressAspectRatio(node: CanvasNodeSnapshot) {
+  const ratio = String(node.aspectRatio || node.ratio || '').replace('：', ':');
+  return /^\d{1,3}:\d{1,3}$/.test(ratio) ? ratio : '';
+}
+
+/** 只展示实际节点参数。多镜仅合并相同规格，避免把某一镜的时长当成总时长。 */
+export function progressMediaSpec(nodes: readonly CanvasNodeSnapshot[]) {
+  if (!nodes.length) return '';
+  const video = nodes[0].type === 'video';
+  const details = nodes.map(node => {
+    const resolution = String(node.resolution || node.size || '');
+    const duration = typeof node.duration === 'number' || typeof node.duration === 'string' ? Number(node.duration) : 0;
+    const shots = Array.isArray(node.shots) ? node.shots.length : 0;
+    const sound = video && !videoCapability(node.model)?.audioMayBePresent && typeof node.generateAudio === 'boolean'
+      ? node.generateAudio ? '开启声音' : '关闭声音' : '';
+    return [
+      progressAspectRatio(node),
+      /^(?:(?:native)?\d{1,4}[pk]|\d{2,5}[x×]\d{2,5})$/i.test(resolution) && resolution,
+      video && shots > 1 && shots + ' 镜',
+      video && Number.isFinite(duration) && duration > 0 && (nodes.length > 1 ? '每段 ' : '') + duration + ' 秒',
+      sound,
+    ].filter(Boolean);
+  });
+  if (nodes.length === 1) return details[0].join(' · ');
+  const common = details[0].filter(field => details.every(fields => fields.includes(field)));
+  const names = nodes.slice(0, 2).map(node => progressText(String(node.floatTitle || node.title || node.name || ''))).filter(Boolean);
+  const count = nodes.length + (video ? ' 段视频' : ' 张图');
+  return progressText([count, ...common, names.length && names.join('、') + (nodes.length > 2 ? '等' : '')].filter(Boolean).join(' · '));
+}
+
 /** 只投影完成标记。current 在全部完成和等待交付时都可能是 compose。 */
 export function projectTaskProgress(state: TaskState, { running, nodes = [] }: {
   running: boolean; nodes?: readonly CanvasNodeSnapshot[];
 }): TaskProgress {
   const done = new Set(state.todos.filter(todo => todo.done === true).map(todo => todo.step));
   const target = legacyDelivery(state.goal || '', nodes);
+  const active = nodes.filter(n => !n.deprecated && !n.agentDeprecated && !n.supersededBy && !n.chatUpload);
+  const clips = active.filter(n => n.type === 'video' && n.model !== 'ffmpeg');
+  const images = active.filter(n => ['generator', 'image', 'imageRepairAgent'].includes(n.type));
+  const spec = progressMediaSpec(clips.length && target !== 'images' ? clips : images);
   const [generateLabel, generateAction, deliverLabel, deliverAction] = target === 'images'
-    ? ['图片生成', '按参考设定生成图片', '图片交付', '核对画面细节并交付图片']
+    ? ['图片生成', spec ? '按参考设定出图 · ' + spec : '按参考设定生成图片', '图片交付', '核对画面细节并交付图片']
     : target === 'review'
-      ? ['节点编排', '按分镜配置节点并连接参考素材', '提交审批', '核对节点参数与份数并发出审批卡']
-      : ['素材生成', '生成角色、场景参考图和分镜视频', '成片交付', '合成并交付最终成片'];
+      ? ['节点编排', spec ? '配置待审节点 · ' + spec : '按分镜配置节点并连接参考素材', '提交审批', '核对节点参数与份数并发出审批卡']
+      : ['素材生成', spec ? '制作分镜素材 · ' + spec : '按分镜制作素材', '成片交付', '核验成片时长、镜头衔接与声音后交付'];
   const steps: TaskProgressStep[] = [
     { id: 'planning', label: '方案规划', action: '定稿、确定参考素材并核对分镜',
       done: done.has('draft') && done.has('anchors') && done.has('storyboard') && done.has('review') },

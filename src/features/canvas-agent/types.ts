@@ -241,6 +241,9 @@ export type AgentStoredMessage = {
   role: 'user' | 'assistant';
   content: string;
   metadata: {
+    completedProgress?: TaskProgress;
+    deliveredMediaIds?: string[];
+    createdMediaIds?: string[];
     proposal?: ActionProposal;
     toolLogs?: AgentToolLog[];
     traceBlocks?: AgentTraceBlock[];

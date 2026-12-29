@@ -9,7 +9,7 @@ import { displaySteps, isRunApproved, normalizePlanSpec, resolveTaskTitle, stepP
 import { VIDEO_MODELS } from '../../../lib/videoModelCapabilities.js';
 import { readConversationStageData, type TaskSpec, type TaskSpecInput } from './conversationStore.js';
 import { readCanvasSnapshot } from '../../../services/infiniteCanvasStore.js';
-import { legacyDelivery, progressText, projectTaskProgress, readTaskState, taskDocumentWritten } from './taskLedger.js';
+import { legacyDelivery, progressAspectRatio, progressMediaSpec, progressText, projectTaskProgress, readTaskState, taskDocumentWritten } from './taskLedger.js';
 import { hasChangedRunConfig } from './liveToolExecutor.js';
 
 const videoNames = VIDEO_MODELS.flatMap(m => [m.id, m.label, ...m.aliases]).sort((a, b) => b.length - a.length);
@@ -173,12 +173,15 @@ export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], run
     const batch = active.filter(n => n.type === kind && n.model !== 'ffmpeg');
     if (!descriptions.length && !spec.steps?.some(step => step.id === kind) && !(hasPlan && batch.length)) continue;
     const label = kind === 'generator' ? '参考素材' : composite ? '分段生成' : '视频成片';
-    const names = batch.map(node => progressText(String(node.title || node.name || ''))).filter(Boolean);
-    const action = progressText(names.length ? '生成' + names.join('、') : descriptions.join('、')) || '生成' + label;
+    const detail = progressMediaSpec(batch);
+    const name = batch.length === 1 ? progressText(String(batch[0].floatTitle || batch[0].title || batch[0].name || '')) : '';
+    const requested = progressText(descriptions.join('、'));
+    const verify = kind === 'video' && !composite ? '核验时长和声音' : '';
+    const action = progressText([requested || '生成' + (name || label), detail, verify].filter(Boolean).join(' · '));
     steps.push({ id: kind, label, action, done: batch.length >= Math.max(1, descriptions.length) && batch.every(hasProduct) });
   }
   if (composite) {
-    steps.push({ id: 'composite', label: '合成成片', action: '按剧情顺序拼接分段视频并交付成片',
+    steps.push({ id: 'composite', label: '合成成片', action: '按剧情拼接，核验镜头衔接、时长和声音后交付',
       done: sameMediaVersion(latestComposite(nodes), delivered) });
   }
   if (!steps.length) {
@@ -402,10 +405,18 @@ function singleMediaProgress(
     .map(value => progressText(String(value || ''))).filter(value => value !== id),
     text: thread.title, fallback: video ? '单段视频制作' : '创意图片制作', legacy: true });
   const steps: TaskProgressStep[] = [];
-  if (video && !composite) steps.push({ id: 'prep', label: '分镜与提示词', action: '编写「' + title + '」的画面与动作', done: prepared });
-  if (composite) steps.push({ id:'composite', label:'导出成片', action:'本地导出「' + title + '」', done:ready });
-  else steps.push({ id: video ? 'video' : 'generator', label: video ? '生成视频' : '生成图片', action: '生成「' + title + '」', done: ready });
-  steps.push({ id: 'deliver', label: video ? '交付成片' : '交付成品', action: '把「' + title + '」发到对话中', done: delivered });
+  const detail = progressMediaSpec([node]);
+  if (video && !composite) {
+    const ratio = progressAspectRatio(node);
+    steps.push({ id: 'prep', label: '镜头设计',
+      action: (ratio ? '按 ' + ratio + ' 构图，设计' : '设计') + '「' + title + '」的运镜', done: prepared });
+  }
+  if (composite) steps.push({ id: 'composite', label: '导出成片',
+    action: '按时间线合成' + (detail ? ' · ' + detail : '「' + title + '」'), done: ready });
+  else steps.push({ id: video ? 'video' : 'generator', label: video ? '生成视频' : '生成图片',
+    action: detail ? '按设定生成 · ' + detail : '制作「' + title + '」', done: ready });
+  steps.push({ id: 'deliver', label: video ? '成片核验' : '交付成品',
+    action: video ? '核对画幅、时长和声音设置，交付成片' : '核对画面细节并交付图片', done: delivered });
   return {
     progress: {
       taskId: 'direct:' + id, title, steps, status: cancelled ? 'cancelled' : delivered ? 'completed' : running && !rejected ? 'running' : 'pending',
