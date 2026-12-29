@@ -448,7 +448,7 @@ export async function resolveInputsToRunningHubUrls(
   return out;
 }
 
-type RunningHubTransport = { request: typeof fetch; signal: AbortSignal; deadline: number; pollMs?: number };
+export type RunningHubTransport = { request: typeof fetch; signal: AbortSignal; deadline: number; pollMs?: number; retryQueryErrors?: boolean };
 
 // 发单断流、网关超时或上游回执损坏，均不能证明这笔钱未扣。禁止将其当作可重发的明确失败。
 async function postRunningHubSubmission(env: StoryboardImageEnv, path: string, body: Record<string, unknown>, transport?: RunningHubTransport) {
@@ -607,7 +607,7 @@ export async function queryRunningHubResult(
       if (ctrl.signal.aborted || Date.now() >= deadline) break;
     } catch (err) {
       transport?.signal.throwIfAborted();
-      if (err instanceof RunningHubPollDeferred || err instanceof RunningHubTaskUnavailable) throw err;
+      if (transport?.retryQueryErrors === false || err instanceof RunningHubPollDeferred || err instanceof RunningHubTaskUnavailable) throw err;
       delay = Math.min(Math.max(interval, 15000), delay * 2);
       continue;
     } finally {

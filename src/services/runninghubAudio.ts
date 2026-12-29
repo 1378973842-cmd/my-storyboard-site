@@ -143,6 +143,9 @@ async function upload(ref: Blob, env: StoryboardImageEnv, request: typeof fetch,
   return sourceUrl(item?.download_url ?? item?.downloadUrl ?? item?.url);
 }
 
+// 视频后处理复用相同的 URL 白名单与二进制上传协议。
+export { sourceUrl as runningHubMediaUrl, upload as uploadRunningHubMedia };
+
 async function persist(url: string, ext: string, ctx: Context, request: typeof fetch, signal: AbortSignal) {
   signal.throwIfAborted();
   const res = await request(sourceUrl(url), { signal, redirect: 'error' });

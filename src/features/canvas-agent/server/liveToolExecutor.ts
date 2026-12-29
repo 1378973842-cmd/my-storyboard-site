@@ -4,14 +4,17 @@ import { assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../core/operat
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
+import { eraseVideoSubtitles, resolveEraseSource, type SubtitleEraser } from '../../../services/runninghubSubtitleErase.js';
+import { getStoryboardImageEnv } from '../../../services/runningHubStoryboardImage.js';
 import type { Transcriber } from '../../../services/audioTranscription.js';
 import { detectMedia } from '../../../services/mediaSafety.js';
 import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
 import type { CanvasPatchOp } from '../../../services/infiniteCanvasStore.js';
 import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
-import { checkedUploadPath, extractVideoFrame, compositeVideos, registerDerivedFile, scopedPostProduction } from '../../../services/ffmpegMediaTools.js';
+import { checkedUploadPath, discardDerivedVideo, extractVideoFrame, compositeVideos, registerDerivedFile, scopedPostProduction,
+  type PrepareVideoTracks } from '../../../services/ffmpegMediaTools.js';
 import { exportCanvasTimeline } from '../../../services/timelineExport.js';
-import { normalizeTimelineSpec, reviseTimeline, timelineSourceKind, type TimelineProject } from '../../../lib/timelineSpec.js';
+import { normalizeTimelineCaptions, normalizeTimelineSpec, reviseTimeline, timelineSourceKind, type TimelineProject } from '../../../lib/timelineSpec.js';
 import { videoCapability, videoIssue } from '../../../lib/videoModelCapabilities.js';
 import { groundedSearch } from '../core/groundedSearch.js';
 import { computeCanvasAutoLayout, markReplacedNodeDeprecated, positionCreatedNodes, resolveLanePosition } from '../core/canvasLayout.js';
@@ -65,6 +68,7 @@ export type LiveToolContext = {
   liveCreatedNodeIds: string[];
   visionRoot: string;
   transcriber?: Transcriber | null;
+  subtitleEraser?: SubtitleEraser;
   signal?: AbortSignal;
   taskSummary: string;
   memoryItems: Array<{ kind: string; key: string; value: string; source?: string; scope?: 'project' | 'user'; updated_at?: number }>;
@@ -1177,6 +1181,62 @@ function saveTimelineProject(ctx: LiveToolContext, args: Record<string, unknown>
 }
 
 async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
+  if (args.eraseSubtitles !== undefined && typeof args.eraseSubtitles !== 'boolean') throw new Error('eraseSubtitles 必须为布尔值');
+  const paid = args.eraseSubtitles === true;
+  const reuse = args.erasedVideoUrl;
+  if (!paid && reuse === undefined) return runComposite(ctx, args);
+  if (args.operation === 'save_project') throw new Error('保存工程不执行字幕擦除，请在导出时指定');
+  if (args.operation === 'export' && (args.startSec != null || args.endSec != null || args.captions !== undefined)) {
+    throw new Error('工程导出请在 timelineSpec 中指定片段入出点和字幕');
+  }
+  if (reuse !== undefined && (paid || typeof reuse !== 'string' || !reuse.trim())) {
+    throw new Error('复用净画面请仅传 erasedVideoUrl，不要同时请求付费擦除');
+  }
+  if (!ctx.db) throw Object.assign(new Error('缺少媒体授权上下文'), {status:403});
+  const db = ctx.db;
+  const unconfigured = () => ({ content: JSON.stringify({ ok:false, configured:false, status:'error',
+    error:'尚未配置 RunningHub 字幕擦除服务，未导出成片' }) });
+  if (paid && !ctx.subtitleEraser && !getStoryboardImageEnv()) return unconfigured();
+  const erase = ctx.subtitleEraser ?? eraseVideoSubtitles;
+  const created: Array<() => Promise<void>> = [];
+  const receipts = new Map<string, Extract<Awaited<ReturnType<SubtitleEraser>>, { configured: true }>>();
+  const prepare: PrepareVideoTracks = async (sources, signal) => {
+    const paths = sources.map(url => checkedUploadPath(url, ctx));
+    const unique = [...new Set(paths)];
+    if (typeof reuse === 'string') {
+      if (unique.length !== 1) throw new Error('复用一条净画面只能对应一个源视频');
+      return paths.map(() => checkedUploadPath(reuse, ctx));
+    }
+    const context = { projectRoot:ctx.visionRoot, canvasId:ctx.canvasId, access:{db, userId:ctx.userId, signal},
+      onCreated: (undo: () => Promise<void>) => created.push(undo) };
+    // 所有源先过归属检查，再按源文件去重。重复裁入同一原片只提交一次。
+    for (const videoUrl of unique) resolveEraseSource({videoUrl}, context);
+    for (const videoUrl of unique) {
+      const result = await erase({videoUrl}, context);
+      if (!result.configured) throw Object.assign(new Error(result.error), {status:503});
+      receipts.set(videoUrl, result);
+    }
+    return paths.map(url => receipts.get(url)!.videoUrl);
+  };
+  try {
+    const outcome = await runComposite(ctx, args, prepare);
+    const items = [...receipts].map(([sourceVideoPath, item]) => ({sourceVideoPath, erasedVideoUrl:item.videoUrl, pricing:item.pricing}));
+    const pricing = reuse ? {status:'priced',currency:'USD',costUsd:0,detail:'复用净画面'}
+      : items.length === 1 ? items[0].pricing : items.every(item => item.pricing.status === 'priced')
+      ? { status:'priced', currency:'USD', costUsd:items.reduce((n, item) =>
+        n + (item.pricing.status === 'priced' ? Math.round(item.pricing.costUsd * 1e6) : 0), 0) / 1e6 }
+      : { status:'unpriced', detail:'部分源片时长待定' };
+    const receipt = reuse ? { erasedVideoUrl:reuse, reusedCleanVideo:true }
+      : items.length === 1 ? { erasedVideoUrl:items[0].erasedVideoUrl } : { erasedVideos:items };
+    return { ...outcome, content: JSON.stringify({ ...JSON.parse(outcome.content), subtitleErased:true, ...receipt, pricing }) };
+  } catch (error) {
+    await Promise.all(created.map(discard => discard()));
+    if ((error as {status?:number})?.status === 503) return unconfigured();
+    throw error;
+  }
+}
+
+async function runComposite(ctx: LiveToolContext, args: Record<string, unknown>, prepareVideoTracks?: PrepareVideoTracks): Promise<LiveToolOutcome> {
   const operation = args.operation === undefined ? 'legacy' : args.operation;
   if ((args.mode === 'save_project' || args.mode === 'export') && args.mode !== operation) {
     throw new Error('composite_video 的 mode 与 operation 冲突，请只传 operation。');
@@ -1197,7 +1257,7 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
     const projectNodeId = saved?.id || id;
     if (!projectNodeId) throw new Error('导出需要 projectNodeId 或 timelineSpec');
     const result = await exportCanvasTimeline({
-      projectRoot:ctx.visionRoot, canvasId:ctx.canvasId, projectId:projectNodeId,
+      projectRoot:ctx.visionRoot, canvasId:ctx.canvasId, projectId:projectNodeId, prepareVideoTracks,
       expectedRevision:saved?.revision ?? (args.expectedRevision as number | undefined),
       access:{ db:ctx.db!, userId:ctx.userId, signal:ctx.signal },
     });
@@ -1217,14 +1277,28 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
   }
   const rawVideos = objectArgs(args, 'videoList');
   if (!rawVideos.length) throw new Error('composite_video 需要 videoList');
+  if (rawVideos.length !== 1 && (args.startSec != null || args.endSec != null)) throw new Error('多段请分别指定裁剪区间');
+  if (prepareVideoTracks && (rawVideos.length !== (args.videoList as unknown[]).length
+    || rawVideos.some(item => typeof item.sourceVideoPath !== 'string' || !item.sourceVideoPath.trim()))) {
+    throw new Error('请指定有效的源视频');
+  }
+  const cut = (value: unknown) => {
+    if (value === undefined) return undefined;
+    if ((typeof value !== 'number' && typeof value !== 'string') || !String(value).trim()
+      || !Number.isFinite(Number(value))) throw new Error('裁剪秒数无效');
+    return Number(value);
+  };
   const composite = await compositeVideos({
-    ...scopedPostProduction(ctx.visionRoot, ctx),
+    ...scopedPostProduction(ctx.visionRoot, ctx), prepareVideoTracks,
+    captions: args.captions === undefined ? undefined : normalizeTimelineCaptions(args.captions),
+    timelineCuts: !!prepareVideoTracks || args.startSec != null || args.endSec != null
+      || rawVideos.some(v => v.startSec != null || v.endSec != null),
     width:Number(args.width), height:Number(args.height), fps:Number(args.fps),
     keepVideoAudio: args.keepVideoAudio === undefined ? true : Boolean(args.keepVideoAudio),
     videoList: rawVideos.map((item) => ({
       sourceVideoPath: String(item.sourceVideoPath || ''),
-      startPosition: Number(item.startPosition) || 0,
-      endPosition: item.endPosition === undefined ? undefined : Number(item.endPosition),
+      startPosition: cut(item.startPosition ?? item.startSec ?? args.startSec) ?? 0,
+      endPosition: cut(item.endPosition ?? item.endSec ?? args.endSec),
       ...(item.volume === undefined ? {} : { volume: Number(item.volume) }),
       ...(item.decibel === undefined ? {} : { decibel: Number(item.decibel) }),
       ...(item.audioOffsetSec === undefined ? {} : { audioOffsetSec: Number(item.audioOffsetSec) }),
@@ -1255,30 +1329,26 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
   const existingReuseNode = resolvedReuseId
     ? nodes.find((item) => String(item.id || '') === resolvedReuseId && String(item.type || item.nodeType || '') === 'video')
     : undefined;
-  if (existingReuseNode) {
-    const patch = {
-      runStatus: 'done',
-      model: 'ffmpeg',
-      ...media,
-    };
-    const patched = ctx.patchCanvas([{ op: 'patch_node', nodeId: resolvedReuseId, patch }]);
-    ctx.notifyCanvasMutation(patched.nodes, patched.connections, patched.updated_at);
-    return { content: JSON.stringify({ ok: true, reused: true, nodeId: resolvedReuseId, type: 'video', ...media }) };
-  }
   const node: Record<string, unknown> = {
-    id: nextRuntimeId('vid'),
-    type: 'video',
-    title: '成片拼接',
-    runStatus: 'done',
-    model: 'ffmpeg',
-    ...media,
+    id: resolvedReuseId && existingReuseNode ? resolvedReuseId : nextRuntimeId('vid'),
+    type: 'video', title: '成片拼接', runStatus: 'done', model: 'ffmpeg', ...media,
   };
-  const pos = ctx.resolveCleanNodePosition(node, nodes, connections);
-  node.x = pos.x;
-  node.y = pos.y;
-  const patched = ctx.patchCanvas([{ op: 'upsert_node', node }]);
-  ctx.notifyCanvasMutation([node], patched.connections, patched.updated_at);
-  return { content: JSON.stringify({ ok: true, nodeId: node.id, type: 'video', ...media }) };
+  let patched: ReturnType<typeof ctx.patchCanvas>;
+  try {
+    ctx.signal?.throwIfAborted();
+    if (existingReuseNode) {
+      patched = ctx.patchCanvas([{ op:'patch_node', nodeId:resolvedReuseId, patch:{runStatus:'done', model:'ffmpeg', ...media} }]);
+    } else {
+      const {x, y} = ctx.resolveCleanNodePosition(node, nodes, connections);
+      Object.assign(node, {x, y});
+      patched = ctx.patchCanvas([{ op:'upsert_node', node }]);
+    }
+  } catch (error) {
+    discardDerivedVideo(composite, ctx);
+    throw error;
+  }
+  ctx.notifyCanvasMutation(existingReuseNode ? patched.nodes : [node], patched.connections, patched.updated_at);
+  return { content: JSON.stringify({ ok:true, ...(existingReuseNode && {reused:true}), nodeId:node.id, type:'video', ...media }) };
 }
 
 async function inspectionFallback(ctx: LiveToolContext, args: Record<string, unknown>, call: LiveToolCall): Promise<LiveToolOutcome> {

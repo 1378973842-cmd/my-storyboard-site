@@ -417,6 +417,8 @@ export function assertLocalComposite(
   }
   const [clip] = clips;
   if (clips.length === 1 && !args.width && !args.height && !args.fps
+    && args.eraseSubtitles !== true && !args.erasedVideoUrl && !(Array.isArray(args.captions) && args.captions.length)
+    && !Number(args.startSec) && args.endSec == null && !Number(clip.startSec) && clip.endSec == null
     && args.keepVideoAudio !== false && !(Array.isArray(args.audioList) && args.audioList.length)
     && !Number(clip.startPosition) && clip.endPosition == null && Number(clip.volume ?? 1) === 1
     && !Number(clip.decibel) && !Number(clip.audioOffsetSec) && !Number(clip.fadeInSec) && !Number(clip.fadeOutSec)) {
@@ -3256,9 +3258,14 @@ export function registerCanvasAgentRoutes(
       let repairId = '';
       let repairReason = '';
       const viewedByRound = new Map<number, Set<string>>();
+      let eraseAttempted = false;
       const executeLiveInlineTool = async (call: ToolCall) => {
         const name = call.function.name;
         const args = safeArgs(call);
+        if (name === 'composite_video' && args.eraseSubtitles === true) {
+          if (automatic || regenerate || eraseAttempted) throw new Error('付费字幕擦除禁止自动执行或重复发单，请先核查费用及已有产物。');
+          eraseAttempted = true;
+        }
         const nodeId = String(args.nodeId || '');
         const row = reviews.find(r => r.id === (turnIdMap[nodeId] || nodeId));
         if (name === 'confirm_character_anchor' && row && args.review) {
@@ -4025,8 +4032,13 @@ export function registerCanvasAgentRoutes(
         for (const call of postCalls) {
           const args = safeArgs(call);
           try {
-            if (call.function.name === 'composite_video' && args.operation && args.operation !== 'legacy') {
+            if (call.function.name === 'composite_video' && ((args.operation && args.operation !== 'legacy')
+              || args.eraseSubtitles !== undefined || args.erasedVideoUrl !== undefined || args.captions !== undefined
+              || args.startSec !== undefined || args.endSec !== undefined
+              || (Array.isArray(args.videoList) && args.videoList.some(v => v?.startSec !== undefined || v?.endSec !== undefined)))) {
               const result = await executeLiveInlineTool(call);
+              const failure = liveToolFailure(result.content);
+              if (failure) throw new Error(failure);
               const log = { id:call.id, name:call.function.name, label:result.content, state:'done' as const };
               persistedToolLogs.push(log);
               sendEvent(res, { type:'tool', log });

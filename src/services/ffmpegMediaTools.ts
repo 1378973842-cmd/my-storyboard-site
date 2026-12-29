@@ -54,6 +54,7 @@ export type CompositeFilterGraphInput = {
   keepVideoAudio?: boolean;
   timelineCuts?: boolean;
   burnCaptions?: boolean;
+  separateOriginalAudio?: boolean;
 };
 export type CompositeFilterGraphResult = {
   filterComplex: string;
@@ -126,6 +127,12 @@ export function registerDerivedFile(webPath: string, access: MediaAccess) {
   recordFileOwnership(access.db, webPath, access.userId);
 }
 
+/** 仅回收本次新分配且尚未写入画布的独立文件。 */
+export function discardDerivedVideo(result: {filePath: string; videoUrl: string}, access: MediaAccess) {
+  rmSync(result.filePath, { force: true });
+  access.db?.prepare('DELETE FROM file_ownership WHERE relative_path = ? AND user_id = ?').run(result.videoUrl, access.userId);
+}
+
 async function checkBinary(bin: string, label: string, signal?: AbortSignal): Promise<void> {
   try {
     await runMediaProcess(bin, ['-version'], 10_000, signal);
@@ -172,6 +179,10 @@ async function probe(input: string, signal?: AbortSignal): Promise<ProbedVideoIn
     fps: Number.isFinite(fps) && fps > 0 ? fps : undefined,
     hasAudio: streams.some((stream) => stream.codec_type === 'audio'),
   };
+}
+
+export function probeLocalVideo(file: string, signal?: AbortSignal) {
+  return runFfmpegTask(() => probe(file, signal), { signal });
 }
 
 export function probeTimelineDuration(projectRoot: string, url: string, access: MediaAccess) {
@@ -342,7 +353,8 @@ export function buildCompositeFilterGraph(input: CompositeFilterGraphInput): Com
       const delayMs = Math.round(Math.max(0, timelineStart + offsetSec) * 1000);
       // 首段静音时，延后进入的原声可能是 amix 的首路。统一采样块，避免 seek 后原声提前截断。
       if (delayMs > 0) steps.push(`adelay=${delayMs}|${delayMs}`, 'asetnsamples=n=1024:p=0');
-      audioFilters.push(`[${index}:a]${steps.join(',')}[va${index}]`);
+      const audioIndex = input.separateOriginalAudio ? videos.length + audios.length + index : index;
+      audioFilters.push(`[${audioIndex}:a]${steps.join(',')}[va${index}]`);
       audioMixLabels.push(`[va${index}]`);
     });
   }
@@ -411,7 +423,11 @@ export function buildCompositeFilterGraph(input: CompositeFilterGraphInput): Com
   };
 }
 
+// 仅服务端可注入。原片提供时间基准和原声，替代文件只提供画面。
+export type PrepareVideoTracks = (sources: string[], signal: AbortSignal) => Promise<string[]>;
+
 type CompositeOptions = {
+  prepareVideoTracks?: PrepareVideoTracks;
   projectRoot: string;
   access: MediaAccess;
   videoList: VideoSegment[];
@@ -426,10 +442,19 @@ type CompositeOptions = {
 
 export function compositeVideos(params: CompositeOptions) {
   const signal = mediaDeadline(params.access.signal, 1_800_000);
-  return runFfmpegTask(() => compositeVideosUnlocked(params, signal), { signal, lane: 'compose' });
+  if (!params.prepareVideoTracks) {
+    return runFfmpegTask(() => compositeVideosUnlocked(params, signal), { signal, lane: 'compose' });
+  }
+
+  // 等待云端任务期间释放本地合成队列，避免一单挡住全部本地导出。
+  const prepare = params.prepareVideoTracks;
+  return runFfmpegTask(() => planComposite(params, signal), { signal }).then(async plan => {
+    const clean = await prepare(plan.videos.map(v => v.sourceVideoPath), signal);
+    return runFfmpegTask(() => compositeVideosUnlocked(params, signal, plan, clean), { signal, lane: 'compose' });
+  });
 }
 
-async function compositeVideosUnlocked(params: CompositeOptions, signal: AbortSignal) {
+async function planComposite(params: CompositeOptions, signal: AbortSignal) {
   const videos = (params.videoList || []).filter((item) => item?.sourceVideoPath);
   if (!videos.length) throw new Error('videoList 不能为空');
   const audios = (params.audioList || []).filter((item) => item?.sourceAudioPath);
@@ -461,14 +486,38 @@ async function compositeVideosUnlocked(params: CompositeOptions, signal: AbortSi
     keepVideoAudio: params.keepVideoAudio,
     timelineCuts: params.timelineCuts,
     burnCaptions: !!script,
+    separateOriginalAudio: !!params.prepareVideoTracks,
   });
 
+  return { videos, audios, videoPaths, audioPaths, graph, infos, fps, script };
+}
+
+async function compositeVideosUnlocked(params: CompositeOptions, signal: AbortSignal,
+  plan?: Awaited<ReturnType<typeof planComposite>>, clean?: string[]) {
+  plan ??= await planComposite(params, signal);
+  const { videos, audios, videoPaths, audioPaths, graph, infos, fps, script } = plan;
+  let pictures = videoPaths;
+  if (clean) {
+    // 等待上游后重新验证原片与附加音轨的权限和物理路径。
+    for (const v of videos) resolveUploadsMediaPath(params.projectRoot, v.sourceVideoPath, params.access);
+    for (const a of audios) resolveUploadsMediaPath(params.projectRoot, a.sourceAudioPath, params.access);
+    if (clean.length !== videos.length) throw new Error('净画面数量与剪辑片段不符');
+    pictures = clean.map(url => resolveUploadsMediaPath(params.projectRoot, url, params.access));
+    for (const [i, file] of pictures.entries()) {
+      const cleanInfo = await probe(file, signal);
+      if (Math.abs(cleanInfo.duration - infos[i].duration) > Math.max(0.05, 1 / (infos[i].fps || fps))) {
+        throw new Error('净画面时长与原片不符，无法对齐原声');
+      }
+    }
+  }
   const inputArgs: string[] = [];
-  videos.forEach((_, index) => {
+  const appendTrack = (file: string, index: number) => {
     const trim = graph.videoTrimArgs[index];
-    inputArgs.push(...LOCAL_MEDIA_ARGS, '-ss', String(trim.start), '-t', String(trim.dur), '-i', videoPaths[index]);
-  });
+    inputArgs.push(...LOCAL_MEDIA_ARGS, '-ss', String(trim.start), '-t', String(trim.dur), '-i', file);
+  };
+  pictures.forEach(appendTrack);
   for (const input of audioPaths) inputArgs.push(...LOCAL_MEDIA_ARGS, '-i', input);
+  if (clean && params.keepVideoAudio !== false) videoPaths.forEach(appendTrack);
 
   const filename = outputName('composite', 'mp4');
   const output = path.join(outDir(params.projectRoot), filename);
@@ -510,6 +559,14 @@ async function compositeVideosUnlocked(params: CompositeOptions, signal: AbortSi
   }
 }
 
+const captionSchema = { type: 'array', description: '成片轴字幕，导出时硬烧录。', items: { type: 'object', properties: {
+  id: { type: 'string' }, text: { type: 'string', minLength: 1, maxLength: 300 },
+  secondaryText: { type: 'string', maxLength: 300 },
+  startSec: { type: 'number', minimum: 0 }, endSec: { type: 'number', description: '须大于 startSec' },
+  position: { type: 'string', enum: ['bottom', 'center', 'top'] },
+  style: { type: 'string', enum: ['standard', 'title', 'bilingual', 'outline'] },
+}, required: ['id', 'text', 'startSec', 'endSec'] } };
+
 export const postProductionTools = [
   {
     type: 'function' as const,
@@ -531,11 +588,16 @@ export const postProductionTools = [
     type: 'function' as const,
     function: {
       name: 'composite_video',
-      description: '免费本地剪辑，无付费审批。legacy 传 videoList；save_project 保存工程后可继续检查或 export；export 按 projectNodeId 导出，若同时传 timelineSpec 则先保存。',
+      description: '默认免费本地剪辑。仅 eraseSubtitles=true 将原片发往 RunningHub 付费擦除。legacy 传 videoList；save_project 保存工程后可继续检查或 export；export 按 projectNodeId 导出，若同时传 timelineSpec 则先保存。',
       parameters: {
         type: 'object',
         properties: {
           operation: { type: 'string', enum: ['legacy', 'save_project', 'export'], default: 'legacy' },
+          eraseSubtitles: { type: 'boolean', description: '默认 false。仅用户明确同意付费擦除硬字幕后设为 true，每个不同源视频按全片秒数发单一次，保留原声。失败或超时禁止重试。仅 legacy/export。' },
+          erasedVideoUrl: { type: 'string', description: '单源复用已返回的净画面，仍传原片以保留声音。不要再设 eraseSubtitles=true。' },
+          captions: { ...captionSchema, description: 'legacy 成片轴字幕。工程导出请用 timelineSpec.captions。' },
+          startSec: { type: 'number', description: 'legacy 单段源内裁入秒数。' },
+          endSec: { type: 'number', description: 'legacy 单段源内裁出秒数。' },
           projectNodeId: { type: 'string', description: '不填则用 timelineSpec 新建工程；更新已有工程须同时传 expectedRevision' },
           expectedRevision: { type: 'integer', minimum: 1 },
           title: { type: 'string' },
@@ -557,13 +619,7 @@ export const postProductionTools = [
                 sourceStartSec: { type: 'number' }, sourceEndSec: { type: 'number' },
                 volume: { type: 'number' }, decibel: { type: 'number' }, fadeInSec: { type: 'number' }, fadeOutSec: { type: 'number' },
               }, required: ['trackId', 'role', 'startTime'] } },
-              captions: { type: 'array', description: '成片轴字幕，导出时硬烧录。', items: { type: 'object', properties: {
-                id: { type: 'string' }, text: { type: 'string', minLength: 1, maxLength: 300 },
-                secondaryText: { type: 'string', maxLength: 300 },
-                startSec: { type: 'number', minimum: 0 }, endSec: { type: 'number', description: '须大于 startSec' },
-                position: { type: 'string', enum: ['bottom', 'center', 'top'] },
-                style: { type: 'string', enum: ['standard', 'title', 'bilingual', 'outline'] },
-              }, required: ['id', 'text', 'startSec', 'endSec'] } },
+              captions: captionSchema,
             }, required: ['schemaVersion', 'clips'],
           },
           videoList: {
@@ -572,6 +628,8 @@ export const postProductionTools = [
               type: 'object',
               properties: {
                 sourceVideoPath: { type: 'string' },
+                startSec: { type: 'number', description: 'startPosition 的别名。' },
+                endSec: { type: 'number', description: 'endPosition 的别名。' },
                 startPosition: { type: 'number', description: '单条源视频内部的裁入起点秒数（FFmpeg -ss），不是成片时间轴位置；完整顺序拼接每段必须省略或填 0。' },
                 endPosition: { type: 'number', description: '单条源视频内部的裁出终点秒数，省略表示到源片结尾。' },
                 volume: { type: 'number', description: '线性音量倍数（0 为静音，1 为原声）' },

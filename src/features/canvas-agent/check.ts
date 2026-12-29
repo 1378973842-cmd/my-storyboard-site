@@ -91,6 +91,7 @@ import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
 import { buildAssSubtitleScript, buildCompositeFilterGraph, compositeVideos, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
 import { exportCanvasTimeline } from '../../services/timelineExport';
+import { eraseVideoSubtitles, type EraseRuntime } from '../../services/runninghubSubtitleErase';
 import { buildCaptionsFromTranscript, createTranscriber, parseVerboseTranscript, probeAudioLoudness,
   transcribeCanvasTimeline, transcribeMediaFile } from '../../services/audioTranscription';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace, turnLatency, updateVisibleTimings } from './server/agentTraceStore';
@@ -238,7 +239,7 @@ import { deliveredVersions, verifiedVideoUrl, videoPreviewInput } from './core/e
 import { AssistantMarkdown, InlineVideoCard, mediaNodeResolver } from './ui/assistantMarkdown';
 import { proposalDefaultOpen, PROPOSAL_OPEN_CAP, sortProposalsForDisplay } from './ui/proposalOrder';
 import { agentPlaybooks, convertSkillToAITool, canvasSkillRegistry, coreCanvasTools, CREATE_PARAM_KEYS, UPDATE_PARAM_KEYS, describeCreateCanvasNodes, describeUpdateNodeConfig, isCombatPlaybookId, isProductionPlaybook, rejectUnknownCanvasParamKeys } from './tools/skillRegistry';
-import { canvasMediaUpload, readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText, registerCanvasAudioRoute, registerTimelineExportRoute } from '../../services/infiniteCanvasRoutes';
+import { canvasMediaUpload, readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText, registerCanvasAudioRoute, registerSubtitleEraseRoute, registerTimelineExportRoute } from '../../services/infiniteCanvasRoutes';
 import { downstreamImpactPaths, invalidationActions, nodeHasGeneratedOutput, upstreamDigest } from './core/invalidation';
 import {
   applyRebuildGuards,
@@ -16438,6 +16439,210 @@ function checkCaptionContract() {
 }
 
 /** P2.3：走实际路由和文件归属，所有上游请求均由 mock 接管。 */
+// [P3.3] 真 FFmpeg、内存归属库和回环 HTTP。上游上传、发单、查询和产物下载全部注入。
+async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Database>, ffmpeg:string, ffprobe:string) {
+  const userId = 'user-guard-1', other = 'user-guard-2';
+  const canvasId = createCanvas({title:'字幕擦除'}, {userId}).id;
+  const thread = createCanvasAgentConversation(db, userId, canvasId, '换字幕');
+  const file = (url:string) => path.join(projectRoot,'public',url);
+  const old = '/uploads/canvas/erase-source.mp4', dir = path.dirname(file(old));
+  const video = ['-v','error','-f','lavfi','-i','color=black:s=320x180:r=30:d=3'];
+  execFileSync(ffmpeg,[...video,'-f','lavfi','-i','sine=f=440:r=48000:d=3',
+    '-vf','drawbox=x=60:y=140:w=200:h=12:color=white:t=fill','-c:v','libx264','-c:a','aac',file(old)]);
+  const clean = path.join(projectRoot,'clean.mp4');
+  execFileSync(ffmpeg,[...video,'-an','-c:v','libx264',clean]);
+  const artifact = readFileSync(clean);
+  recordFileOwnership(db, old, userId);
+  saveCanvas(canvasId,{nodes:[{id:'src',type:'video',url:old}],connections:[]},{userId});
+  const {ctx, run, read} = timelineToolRunner(projectRoot,db,userId,canvasId,thread.id);
+  const before = JSON.stringify(read());
+  const model = 'volc-subtitle-erase-pro';
+  const prices = publicMediaPrices([], {});
+  assert.equal(prices[model].videoPerSecond?.default,0.002);
+  assert.equal(estimateNodeRunCost({kind:'video',model},prices).status,'unpriced');
+  const env = {apiBase:'https://rh.invalid',apiKey:'mock-only',uploadPath:'/openapi/v2/media/upload/binary',
+    queryPath:'/openapi/v2/query',editPath:'',gptPath:'',t2iPath:'',gptQuality:''};
+  const uploaded = 'https://media.invalid/input.mp4', output = 'https://media.invalid/output.mp4';
+  const abort = new AbortController();
+  let mode = 'ok', uploads = 0, submits = 0, queries = 0, downloads = 0;
+  const runtime:EraseRuntime = {
+    env:null, pollMs:1, timeoutMs:10000,
+    request:async (url,init) => {
+      const endpoint = String(url).replace(env.apiBase,'');
+      assert.equal(init?.redirect,'error');
+      assert.ok(init.signal);
+      if (endpoint === output) {
+        downloads++;
+        assert.equal(new Headers(init.headers).has('authorization'),false);
+        if (mode === 'abort') {
+          abort.abort();
+          return new Promise<never>(() => {});
+        }
+        if (mode === 'redirect') return Response.redirect('https://127.0.0.1/internal');
+        if (mode === 'oversize') return new Response('x',{headers:{'content-length':'999999999'}});
+        const data = mode === 'invalid' ? artifact.subarray(0,64) : artifact;
+        return new Response(new Uint8Array(data),{headers:{'content-type':'video/mp4'}});
+      }
+      assert.equal(init.method,'POST');
+      assert.equal(new Headers(init.headers).get('authorization'),'Bearer mock-only');
+      if (endpoint === env.uploadPath) {
+        uploads++;
+        const part = (init.body as FormData).get('file') as File;
+        assert.deepEqual(Buffer.from(await part.arrayBuffer()),readFileSync(file(old)));
+        return Response.json({data:{download_url:uploaded}});
+      }
+      if (endpoint === '/openapi/v2/volc-subtitle-erase-pro/video') {
+        submits++;
+        assert.deepEqual(JSON.parse(String(init.body)),{videoUrl:uploaded,eraseType:'subtitle',encodeMode:'size'});
+        if (mode === 'gateway') return new Response('upstream detail',{status:502});
+        return Response.json({taskId:'erase-offline',status:'RUNNING'});
+      }
+      assert.equal(endpoint,env.queryPath);
+      queries++;
+      assert.deepEqual(JSON.parse(String(init.body)),{taskId:'erase-offline'});
+      if (mode === 'query-error') return new Response('upstream detail',{status:502});
+      if (mode === 'timeout') return Response.json({status:'RUNNING'});
+      const urlOut = mode === 'private' ? 'https://[::ffff:127.0.0.1]/file.mp4' : output;
+      return Response.json({status:'SUCCESS',results:[{url:urlOut}]});
+    },
+  };
+  ctx.subtitleEraser = (body,context) => eraseVideoSubtitles(body,context,runtime);
+  const app = express();
+  app.use(express.json());
+  app.use((req,_res,next) => {
+    if (req.headers['x-test-user']) req.authUser = {id:String(req.headers['x-test-user'])} as typeof req.authUser;
+    next();
+  });
+  registerSubtitleEraseRoute(app,projectRoot,db,resourceGuard(db),runtime);
+  const server = createServer(app);
+  await new Promise<void>(resolve => server.listen(0,'127.0.0.1',resolve));
+  const scratch = mkdtempSync(path.join(projectRoot,'erase-check-'));
+  const key = process.platform === 'win32' ? 'TEMP' : 'TMPDIR', previous = process.env[key];
+  process.env[key] = scratch;
+  const snapshot = () => [readdirSync(scratch),readdirSync(dir).sort(),
+    db.prepare('SELECT relative_path,user_id FROM file_ownership ORDER BY relative_path').all()];
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const source = {sourceNodeId:'src'};
+    const post = (body:object = source, user = userId) => fetch('http://127.0.0.1:' + addr.port + '/api/canvases/' + canvasId + '/video/erase-subtitles',{
+      method:'POST',headers:{'Content-Type':'application/json','x-test-user':user},body:JSON.stringify(body),
+    });
+    const videoList = [{sourceVideoPath:old}];
+    const request = {videoList,eraseSubtitles:true,startSec:0.5,endSec:2.5,
+      captions:[{id:'new',text:'NEW CAPTION',position:'top',startSec:0.5,endSec:1.5}]};
+    const initial = snapshot();
+    assert.equal((await post(source,'')).status,401);
+    assert.equal((await post(source,other)).status,403);
+    assert.equal((await post({sourceNodeId:'missing'})).status,404);
+    for (const bad of [{},{sourceNodeId:''},{...source,eraseType:'custom'},{...source,videoUrl:old}]) {
+      assert.equal((await post(bad)).status,400);
+    }
+    assert.equal((await post({videoUrl:'https://media.invalid/unbound.mp4'})).status,403);
+    const owner = db.prepare('UPDATE file_ownership SET user_id=? WHERE relative_path=?');
+    owner.run(other,old);
+    try { assert.equal((await post(source)).status,403); }
+    finally { owner.run(userId,old); }
+    const missing = await post();
+    assert.equal(missing.status,503);
+    assert.equal((await missing.json()).configured,false);
+    const refused = await run(request);
+    assert.ok(refused.configured === false && !refused.ok && !refused.videoUrl);
+    runtime.env = env;
+    await assert.rejects(run({...request,eraseSubtitles:'true'}),/布尔/);
+    await assert.rejects(run({...request,startSec:2.6}));
+    await assert.rejects(run({...request,captions:[{id:'bad',text:'',startSec:0,endSec:1}]}));
+    await assert.rejects(run({...request,operation:'save_project'}),/保存工程/);
+    assert.deepEqual([uploads,submits,queries,downloads],[0,0,0,0]);
+    for (mode of ['gateway','query-error','private','redirect','oversize','invalid','timeout']) {
+      const n = submits, q = queries, d = downloads;
+      runtime.timeoutMs = mode === 'timeout' ? 1500 : 10000;
+      runtime.pollMs = mode === 'timeout' ? 300 : 1;
+      const failed = await post();
+      assert.equal(failed.status,mode === 'timeout' ? 504 : 502,mode);
+      assert.doesNotMatch(await failed.text(),/upstream detail|mock-only/);
+      assert.equal(submits,n+1,mode);
+      if (mode === 'query-error') assert.equal(queries,q+1);
+      if (mode === 'private') assert.equal(downloads,d);
+      assert.deepEqual(snapshot(),initial);
+    }
+    mode = 'abort';
+    runtime.timeoutMs = 10000;
+    runtime.pollMs = 1;
+    await assert.rejects(eraseVideoSubtitles(source,{projectRoot,canvasId,access:{db,userId,signal:abort.signal}},runtime),{name:'AbortError'});
+    assert.deepEqual(snapshot(),initial);
+    mode = 'ok';
+    const response = await post({videoUrl:old});
+    assert.equal(response.status,200);
+    const result = await response.json();
+    assert.deepEqual([result.configured,result.model,result.durationSec,result.width,result.height,result.bytes],
+      [true,model,3,320,180,artifact.length]);
+    assert.deepEqual(readFileSync(file(result.videoUrl)),artifact);
+    assert.deepEqual(db.prepare('SELECT user_id FROM file_ownership WHERE relative_path=?').get(result.videoUrl),{user_id:userId});
+    assert.equal(JSON.stringify(read()),before);
+    console.log('[P3.3] 401/403/400/404/503/502/504、白名单、归属、禁止重定向/内网、无重试、取消和失败零残留通过');
+
+    // FFmpeg 已完成但画布写回冲突时，净片和最后的合成产物必须一起回收。
+    const savedFiles = snapshot(), patch = ctx.patchCanvas;
+    ctx.patchCanvas = () => { throw new Error('模拟画布写入冲突'); };
+    try { await assert.rejects(run(request),/模拟画布写入冲突/); }
+    finally { ctx.patchCanvas = patch; }
+    assert.deepEqual(snapshot(),savedFiles);
+    assert.equal(JSON.stringify(read()),before);
+    const n = submits;
+    const local = await run({videoList,startSec:0.5,endSec:2.5});
+    assert.ok(local.ok && !local.subtitleErased);
+    assert.equal(submits,n);
+    const edited = await run(request);
+    assert.equal(submits,n+1);
+    assert.ok(edited.ok && edited.subtitleErased && edited.erasedVideoUrl !== edited.videoUrl);
+    assert.deepEqual(readFileSync(file(edited.erasedVideoUrl)),artifact);
+    assert.deepEqual([edited.pricing.unit,edited.pricing.unitPrice,edited.pricing.costUsd],['per_second',0.002,0.006]);
+    const info = JSON.parse(execFileSync(ffprobe,['-v','error','-show_streams','-of','json',file(edited.videoUrl)],{encoding:'utf8'}));
+    for (const kind of ['audio','video']) {
+      assert.ok(Math.abs(Number(info.streams.find((s:{codec_type:string})=>s.codec_type===kind).duration)-2)<0.05);
+    }
+    const bright = (url:string,sec:number,top:boolean) => {
+      const pixels = execFileSync(ffmpeg,['-v','error','-ss',String(sec),'-i',file(url),'-frames:v','1',
+        '-vf','crop=320:80:0:'+(top ? 0 : 100),'-pix_fmt','gray','-f','rawvideo','pipe:1']);
+      assert.equal(pixels.length,320*80);
+      return pixels.filter(p => p>100).length;
+    };
+    const oldPixels = bright(local.videoUrl,1,false);
+    assert.ok(oldPixels>2000);
+    assert.equal(bright(edited.videoUrl,1,false),0);
+    const top = [0.2,1,1.8].map(sec => bright(edited.videoUrl,sec,true));
+    assert.ok(top[0]===0 && top[1]>50 && top[2]===0);
+    assert.ok((await probeAudioLoudness(file(edited.videoUrl))).hasSignal);
+    const pcm = execFileSync(ffmpeg,['-v','error','-i',file(edited.videoUrl),'-map','0:a:0','-ac','1','-ar','16000','-f','s16le','pipe:1']);
+    const hz = [0.05,0.8,1.55].map(sec => {
+      const start = 16000*sec;
+      let crossings = 0;
+      for (let i=start;i<start+6400;i++) if (pcm.readInt16LE(i*2)<=0 && pcm.readInt16LE(i*2+2)>0) crossings++;
+      return crossings/0.4;
+    });
+    assert.ok(hz.every(f=>Math.abs(f-440)<5));
+    const reused = await run({videoList,erasedVideoUrl:edited.erasedVideoUrl});
+    assert.ok(reused.reusedCleanVideo && reused.pricing.costUsd===0);
+    assert.equal(submits,n+1);
+    const timelineSpec = {schemaVersion:1,clips:['a','b'].map((clipId,i)=>({clipId,sourceNodeId:'src',inSec:i,outSec:i+1})),
+      captions:request.captions};
+    const exported = await run({operation:'export',timelineSpec,eraseSubtitles:true});
+    assert.ok(exported.ok && exported.subtitleErased && exported.outputNodeId);
+    assert.equal(submits,n+2);
+    assert.equal(uploads,submits);
+    await assert.rejects(run({operation:'export',projectNodeId:exported.projectNodeId,expectedRevision:99,eraseSubtitles:true}),{status:409});
+    assert.equal(submits,n+2);
+    assert.deepEqual(readdirSync(scratch),[]);
+    console.log('[P3.3] 3s → 2s 原声 Hz',hz,'旧字幕像素',oldPixels,'→ 0，新 ASS 窗前/中/后',top,'净片复用 0 单，同源双剪 1 单，写回冲突零残留');
+  } finally {
+    if (previous === undefined) delete process.env[key]; else process.env[key] = previous;
+    rmSync(scratch,{recursive:true,force:true});
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(()=>resolve()));
+  }
+}
+
 async function checkSeedAudio(projectRoot: string, db: InstanceType<typeof Database>, wav: string, ffmpeg: string) {
   const userId = 'user-guard-1', other = 'user-guard-2';
   const canvasId = createCanvas({title:'Seed Audio 离线测试'}, {userId}).id;
@@ -16831,6 +17036,7 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
   for (const url of [video, audio]) recordFileOwnership(db, url, userId);
   await checkSeedAudio(projectRoot, db, audio, ffmpeg);
   await checkAudioTranscription(projectRoot, db, base, ffmpeg, video);
+  await checkSubtitleErase(projectRoot, db, ffmpeg, ffprobe);
   const probe = (url: string) => JSON.parse(execFileSync(ffprobe, ['-v','error','-show_format','-show_streams',
     '-of','json',file(url)], { encoding:'utf8' }));
   function inspect(url: string, width: number, height: number, fps: string) {

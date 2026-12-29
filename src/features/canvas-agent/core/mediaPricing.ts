@@ -28,7 +28,9 @@ const IMAGE_DEFAULTS: Record<string, MediaPrice> = {
   niji7: { image: { '1k': 0.09, '2k': 0.09, '4k': 0.09 } },
 };
 
+export const SUBTITLE_ERASE_MODEL = 'volc-subtitle-erase-pro';
 const VIDEO_DEFAULTS: Record<string, MediaPrice> = {
+  [SUBTITLE_ERASE_MODEL]: { videoPerSecond: { default: 0.002 } },
   'seedance-2.0': { videoPerSecond: { default: 0.10 } },
   'hailuo-h3': {
     videoPerSecond: { '768p': 0.077, '2k': 0.12 },
@@ -67,7 +69,7 @@ function envPrices(): Record<string, MediaPrice> {
 export function isIntegratedMediaModel(model: string, kind?: MediaKind): boolean {
   const key = alias(model);
   const overrides = envPrices();
-  if (overrides[key]) return true;
+  if (overrides[key] || (key === SUBTITLE_ERASE_MODEL && kind !== 'image')) return true;
   if (kind === 'image') return Boolean(IMAGE_DEFAULTS[key]?.image || IMAGE_DEFAULTS[key]?.textToImage);
   if (kind === 'video') return Boolean(videoCapability(model));
   return Boolean(

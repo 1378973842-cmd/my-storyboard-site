@@ -87,6 +87,7 @@ import type Database from "better-sqlite3";
 import { registerCanvasTaskLedgerRoutes } from "./canvasTaskLedger.js";
 import { exportCanvasTimeline } from "./timelineExport.js";
 import { transcribeCanvasTimeline, type Transcriber } from "./audioTranscription.js";
+import { eraseVideoSubtitles, type EraseRuntime } from "./runninghubSubtitleErase.js";
 import { generateSeedAudio15, type AudioRuntime } from "./runninghubAudio.js";
 
 export const canvasMediaUpload: RequestHandler[] = [mediaUpload("files")];
@@ -208,6 +209,33 @@ export function readPlaybookForAgent(projectRoot: string, playbookId: string): s
   return [orchestration, skeleton, inputs].filter(Boolean).join("\n\n");
 }
 
+export function registerSubtitleEraseRoute(
+  app: Express, projectRoot: string, db: InstanceType<typeof Database>, gate: RequestHandler, runtime?: EraseRuntime,
+) {
+  app.post("/api/canvases/:id/video/erase-subtitles", gate, async (req, res) => {
+    const userId = req.authUser?.id;
+    if (!userId) return res.status(401).json({ error: "请先登录" });
+    const controller = new AbortController();
+    const cancel = () => { if (!res.writableEnded) controller.abort(); };
+    res.once("close", cancel);
+    res.set("Cache-Control", "private, no-store");
+    try {
+      const result = await eraseVideoSubtitles(req.body, {
+        projectRoot, canvasId: req.params.id, access: { db, userId, signal: controller.signal },
+      }, runtime);
+      if (!controller.signal.aborted) res.status(result.configured ? 200 : 503).json(result);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      const e = error as Error & { status?: number };
+      if (e.status && [400, 403, 404, 502, 504].includes(e.status)) return res.status(e.status).json({ error: e.message });
+      if (["画布不存在", "画布已在回收站", "无效的画布 ID"].includes(e.message)) return res.status(404).json({ error: "画布不存在" });
+      res.status(502).json({ error: "字幕擦除失败，请核查上游任务及费用，未自动重提" });
+    } finally {
+      res.off("close", cancel);
+    }
+  });
+}
+
 export function registerCanvasAudioRoute(
   app: Express, projectRoot: string, db: InstanceType<typeof Database>, gate: RequestHandler, runtime?: AudioRuntime,
 ) {
@@ -312,6 +340,7 @@ export function registerInfiniteCanvasRoutes(
   if (deps?.db) registerCanvasTaskLedgerRoutes(app, deps.db, gate);
   if (deps?.db) registerTimelineExportRoute(app, projectRoot, deps.db, gate);
   if (deps?.db) registerCanvasAudioRoute(app, projectRoot, deps.db, gate);
+  if (deps?.db) registerSubtitleEraseRoute(app, projectRoot, deps.db, gate);
   console.log(
     "[infinite-canvas] routes ready: /api/canvases, /api/canvas-collections, /api/asset-library, /api/canvas-workflow-templates, /api/config (login required)"
   );

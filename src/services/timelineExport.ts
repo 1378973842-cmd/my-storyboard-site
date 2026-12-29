@@ -1,15 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { rmSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { resolveLanePosition } from '../features/canvas-agent/core/canvasLayout.js';
 import {
   buildTimelineTimecodeMap, computeTimelineExportDigest, normalizeTimelineSpec, timelineSourceKind, timelineSourceUrl, timelineSourceVersion,
   type TimelineProject,
 } from '../lib/timelineSpec.js';
-import { compositeVideos, resolveUploadsMediaPath, type MediaAccess } from './ffmpegMediaTools.js';
+import { compositeVideos, discardDerivedVideo, resolveUploadsMediaPath, type MediaAccess, type PrepareVideoTracks } from './ffmpegMediaTools.js';
 import { patchCanvas, readCanvasSnapshot, type CanvasPatchOp } from './infiniteCanvasStore.js';
 
 type Node = Record<string, unknown>;
 type ExportRequest = {
+  prepareVideoTracks?: PrepareVideoTracks;
   projectRoot: string;
   canvasId: string;
   projectId: string;
@@ -94,7 +95,7 @@ export async function exportCanvasTimeline(request: ExportRequest) {
   // compositeVideos 已负责 compose 队列、总超时、子进程取消和失败清理，不二次入队。
   const result = await compositeVideos({
     projectRoot, access, width, height, fps, keepVideoAudio, timelineCuts: true,
-    videoList, audioList, captions: spec.captions,
+    videoList, audioList, captions: spec.captions, prepareVideoTracks: request.prepareVideoTracks,
   });
   try {
     access.signal?.throwIfAborted();
@@ -131,8 +132,7 @@ export async function exportCanvasTimeline(request: ExportRequest) {
       durationSec: result.durationSec, width: result.width, height: result.height, fps: result.fps, updated_at: saved.updated_at };
   } catch (error) {
     // 仅回收本次由 compositeVideos 分配的独立文件与归属，不动旧成片。
-    rmSync(result.filePath, { force: true });
-    access.db.prepare('DELETE FROM file_ownership WHERE relative_path = ? AND user_id = ?').run(result.videoUrl, access.userId);
+    discardDerivedVideo(result, access);
     throw error;
   }
 }
