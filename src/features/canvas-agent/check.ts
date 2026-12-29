@@ -12971,6 +12971,44 @@ try {
           assert.ok(events.some(e => e.log?.name === name && e.log.state === 'failed' && e.log.label === meta.error));
         }
       }
+      async function checkApprovalProgress() {
+        const board = createCanvas({title:'待批视频'}, {userId});
+        const thread = createCanvasAgentConversation(guardDb,userId,board.id,'雨夜短片');
+        let round = 0;
+        globalThis.Response = class extends original {
+          constructor(data?: BodyInit | null, init?: ResponseInit) {
+            if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
+              const create = ++round === 1;
+              const name = create ? 'create_canvas_nodes' : 'trigger_skill_execution';
+              const args = create ? {nodes:[{tempId:'rain',nodeType:'video',initialParams:{
+                title:'雨夜短片', model:'seedance-2.0',prompt:'雨中缓慢推向街灯',ratio:'9:16',resolution:'720p',duration:10,
+              }}]} : {nodeIds:['rain']};
+              const tool_calls = [{id:name,type:'function',function:{name,arguments:JSON.stringify(args)}}];
+              const content = create ? '' : '视频镜头已设计好，生成前请核对视频参数、时长与费用，确认无误后再点击批准，当前还未开始生成。';
+              data = JSON.stringify({choices:[{finish_reason:'tool_calls', message:{content,tool_calls}}]});
+            }
+            super(data,init);
+          }
+        };
+        const response = await fetch(baseUrl+'/api/canvas-agent/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({canvasId:board.id, conversationId:thread.id, model:'moonshot:kimi-k3.1-pro',
+            message:'用 Seedance 2.0 生成一条 10 秒 9:16 720p 视频，雨夜街灯',approvalMode:'manual'})});
+        const events = (await response.text()).split('\n').filter(line=>line.startsWith('data: ')).map(line=>JSON.parse(line.slice(6)));
+        const ask = events.find(e => e.type === 'ask' && e.asks[0]?.mode === 'approve_run_node');
+        assert.ok(ask?.taskProgress,JSON.stringify(events.map(e => [e.type,e.log?.name,e.log?.state,e.error])));
+        const pending = ask.taskProgress;
+        const offered = listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!;
+        assert.deepEqual(offered.metadata.createdMediaIds,[pending.taskId.slice(7)]);
+        assert.equal(offered.metadata.completedProgress,undefined);
+        assert.equal(pending.status,'pending');
+        assert.deepEqual(pending.steps.map((s: {done:boolean}) => s.done),[true,false,false]);
+        assert.match(pending.steps[1].label,/待批准/);
+        const history = readProgressSnapshot(guardDb,userId,thread,false)!.progress;
+        assert.deepEqual(history.steps,pending.steps);
+        assert.deepEqual(events.at(-1).taskProgress,history);
+        assert.equal(placeProgress(placeProgress([],offered.id,pending),offered.id,history).length,1);
+        console.log('[P3.4a] 创建视频 → 审批 ask 同步带进度 1/3，未批准、未发单，done 与历史一致');
+      }
       // 复现改参成功后只口头指引批准。只允许第三轮补发审批，不能重复写节点或执行生成。
       async function checkReissue(video: boolean, repeatClaim = false, reply?: string, request?: string) {
         const canvasId = createCanvas({ title: '改参重审' }, { userId }).id;
@@ -13029,6 +13067,7 @@ try {
         assert.equal(process.env.TEXT_LLM_PROVIDER, 'fake');
         process.chdir(guardRoot);
         process.argv = argv.filter(arg => !arg.includes('check.ts'));
+        await checkApprovalProgress();
         for (const bad of [empty, incomplete]) await run([bad, { cards: [upload] }], true);
         await run([empty, incomplete], false);
         await run([upload], true);
@@ -13512,7 +13551,24 @@ try {
       assert.equal(delivered('done').status, 'completed');
       assert.deepEqual(delivered('done'), await history());
       assert.deepEqual(listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)?.metadata.deliveredMediaIds, [id]);
-      assert.deepEqual(listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)?.metadata.completedProgress, delivered('done'));
+      const saved = listCanvasAgentMessages(guardDb, userId, thread.id) as AgentStoredMessage[];
+      const finalMessage = saved.at(-1)!;
+      assert.deepEqual(finalMessage.metadata.completedProgress, delivered('done'));
+      if (video) {
+        assert.equal(saved.filter(m => m.metadata.completedProgress?.taskId === initial.taskId).length, 1);
+        const next: AgentStoredMessage[] = [
+          { id:'next-user', role:'user', content:'换字幕', metadata:{}, created_at:finalMessage.created_at+1 },
+          { id:'next-reply', role:'assistant', content:'收到', metadata:{}, created_at:finalMessage.created_at+2 },
+        ];
+        const cards = restoreProgressCards([...saved, ...next], delivered('done'));
+        assert.deepEqual(cards.map(c => c.messageId), [finalMessage.id]);
+        const turns = buildDisplayTurns([...saved, ...next].map(m => ({
+          ...m, createdAt:m.created_at, askAnswer:m.metadata.askAnswer, askAnswers:m.metadata.askAnswers,
+        })));
+        assert.ok(turns.at(-3)?.parts.some(m => m.id === cards[0].messageId));
+        assert.deepEqual(turns.slice(-2).map(t => t.head.id), ['next-user','next-reply']);
+        console.log('[P3.4a] 审批后交付只归档一次，重放后进度仍在下一轮用户和助手消息之前');
+      }
       const deliveredNode = readProgressSnapshot(guardDb, userId, thread, false)!.singleMedia!;
       assert.deepEqual(listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)?.metadata.mediaVersion,
         { id, output: deliveredNode.output, config: deliveredNode.config, ...(video ? { reviewed: true } : {}) });
@@ -16453,7 +16509,7 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
   execFileSync(ffmpeg,[...video,'-an','-c:v','libx264',clean]);
   const artifact = readFileSync(clean);
   recordFileOwnership(db, old, userId);
-  saveCanvas(canvasId,{nodes:[{id:'src',type:'video',url:old}],connections:[]},{userId});
+  saveCanvas(canvasId,{nodes:[{id:'src',type:'video',title:'暴雨便利店',url:old}],connections:[]},{userId});
   const {ctx, run, read} = timelineToolRunner(projectRoot,db,userId,canvasId,thread.id);
   const before = JSON.stringify(read());
   const model = 'volc-subtitle-erase-pro';
@@ -16533,7 +16589,7 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
       method:'POST',headers:{'Content-Type':'application/json','x-test-user':user},body:JSON.stringify(body),
     });
     const videoList = [{sourceVideoPath:old}];
-    const request = {videoList,eraseSubtitles:true,startSec:0.5,endSec:2.5,
+    const request = {videoList,title:' 暴雨便利店｜新字幕版 ',eraseSubtitles:true,startSec:0.5,endSec:2.5,
       captions:[{id:'new',text:'NEW CAPTION',position:'top',startSec:0.5,endSec:1.5}]};
     const initial = snapshot();
     assert.equal((await post(source,'')).status,401);
@@ -16618,9 +16674,13 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     mode = 'ok';
     // FFmpeg 已完成但画布写回冲突时，净片和最后的合成产物必须一起回收。
     const savedFiles = snapshot(), patch = ctx.patchCanvas;
-    ctx.patchCanvas = () => { throw new Error('模拟画布写入冲突'); };
-    try { await assert.rejects(run(request),/模拟画布写入冲突/); }
-    finally { ctx.patchCanvas = patch; }
+    ctx.patchCanvas = () => { throw Object.assign(new Error('模拟画布写入冲突'), {status:409}); };
+    try {
+      await assert.rejects(run(request),{status:409});
+      await assert.rejects(run({operation:'export',eraseSubtitles:true,timelineSpec:{
+        schemaVersion:1,clips:[{clipId:'rollback',sourceNodeId:'src',inSec:0,outSec:1}],
+      }}),{status:409});
+    } finally { ctx.patchCanvas = patch; }
     assert.deepEqual(snapshot(),savedFiles);
     assert.equal(JSON.stringify(read()),before);
     const n = submits;
@@ -16632,6 +16692,40 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     assert.ok(edited.ok && edited.subtitleErased && edited.erasedVideoUrl !== edited.videoUrl);
     assert.deepEqual(readFileSync(file(edited.erasedVideoUrl)),artifact);
     assert.deepEqual([edited.pricing.unit,edited.pricing.unitPrice,edited.pricing.costUsd],['per_second',0.002,0.006]);
+    const allNodes = () => read().nodes as CanvasNodeSnapshot[];
+    const node = (id:string) => allNodes().find(n => n.id === id)!;
+    const edges = () => (read().connections as {from:string;to:string}[]).map(e => e.from+'>'+e.to);
+    const chain = (output:typeof edited, title:string) => {
+      const {projectNodeId:p, erasedNodeId:cleanId, nodeId:out} = output;
+      assert.equal(new Set(['src',cleanId,p,out]).size,4);
+      assert.deepEqual([node(cleanId).title,node(cleanId).url,node(cleanId).model,node(cleanId).runStatus],
+        ['暴雨便利店·去字幕版',output.erasedVideoUrl,model,'done']);
+      assert.deepEqual([node(p).type,node(p).outputNodeId,node(out).title,node(out).url,node(out).sourceTimelineId],
+        ['timeline',out,title,output.videoUrl,p]);
+      assert.equal(timeline.timelineProjectState(node(p),allNodes()).syncStatus,'已同步');
+      const required = ['src>'+cleanId,cleanId+'>'+p,'src>'+p,p+'>'+out];
+      assert.ok(required.every(edge => edges().includes(edge)));
+      assert.equal(edges().length,new Set(edges()).size);
+      assert.equal(new Set([cleanId,p,out].map(id => [node(id).x,node(id).y].join(','))).size,3);
+    };
+    chain(edited,'暴雨便利店｜新字幕版');
+    const spec = timeline.normalizeTimelineSpec(node(edited.projectNodeId).timelineSpec);
+    assert.deepEqual([spec.clips[0].sourceNodeId,spec.clips[0].inSec,spec.clips[0].outSec,spec.keepVideoAudio],
+      [edited.erasedNodeId,0.5,2.5,true]);
+    assert.equal(spec.captions?.[0].text,'NEW CAPTION');
+    assert.ok(edges().includes('src>'+local.projectNodeId) && edges().includes(local.projectNodeId+'>'+local.nodeId));
+    assert.equal(node(local.nodeId).title,'暴雨便利店｜剪辑版');
+    const replaced = allNodes().map(row => row.id === 'src' ? {...row,url:result.videoUrl} : row);
+    assert.equal(timeline.timelineProjectState(node(edited.projectNodeId),replaced).syncStatus,'工程已更新待重导');
+    const version = compositeVersion(node(edited.nodeId),allNodes())!;
+    appendCanvasAgentMessage(db,userId,thread.id,'assistant','已核验交付',{
+      createdMediaIds:[edited.nodeId],deliveredMediaIds:[edited.nodeId],mediaVersion:{...version,reviewed:true},
+    });
+    const progress = readProgressSnapshot(db,userId,thread,false)!.progress;
+    assert.equal(progress.title,'暴雨便利店｜新字幕版');
+    assert.equal(progress.status,'completed');
+    assert.match(JSON.stringify(progress.steps),/去字幕.*三轨.*裁剪.*保留原声.*烧录新字幕.*听片.*抽帧.*对齐/);
+    assert.doesNotMatch(JSON.stringify(progress),/成片拼接|按时间线合成|核对画幅、时长和声音设置/);
     const info = JSON.parse(execFileSync(ffprobe,['-v','error','-show_streams','-of','json',file(edited.videoUrl)],{encoding:'utf8'}));
     for (const kind of ['audio','video']) {
       assert.ok(Math.abs(Number(info.streams.find((s:{codec_type:string})=>s.codec_type===kind).duration)-2)<0.05);
@@ -16657,18 +16751,55 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     });
     assert.ok(hz.every(f=>Math.abs(f-440)<5));
     console.log('[P3.3.1] videoUrl/video_url 三轨合成、旧 URL 优先、五阶段脱敏、poll 502/504 任务号、单次发单通过');
+    // 弹窗根据可见轨道重建连接时不能丢掉隐含的原声依赖。
+    const board = read();
+    const visible = (board.connections as { role?:string }[]).filter(edge => edge.role !== 'original_audio');
+    assert.equal(visible.length,edges().length-1);
+    saveCanvas(canvasId,{nodes:board.nodes,connections:visible},{userId});
+    chain(edited,'暴雨便利店｜新字幕版');
+    const reexport = await run({operation:'export',projectNodeId:edited.projectNodeId,title:'  原声重导  '});
+    assert.deepEqual([reexport.nodeId,node(reexport.nodeId).title,submits],[edited.nodeId,'原声重导',n+1]);
+    assert.equal(bright(reexport.videoUrl,1,false),0);
+    assert.ok(bright(reexport.videoUrl,1,true)>50 && (await probeAudioLoudness(file(reexport.videoUrl))).hasSignal);
     const reused = await run({videoList,erasedVideoUrl:edited.erasedVideoUrl});
+    assert.equal(allNodes().filter(row => row.model===model).length,1);
+    assert.ok(edges().includes(edited.erasedNodeId+'>'+reused.projectNodeId));
     assert.ok(reused.reusedCleanVideo && reused.pricing.costUsd===0);
     assert.equal(submits,n+1);
     const timelineSpec = {schemaVersion:1,clips:['a','b'].map((clipId,i)=>({clipId,sourceNodeId:'src',inSec:i,outSec:i+1})),
       captions:request.captions};
-    const exported = await run({operation:'export',timelineSpec,eraseSubtitles:true});
+    const exported = await run({operation:'export',title:' 双剪版 ',timelineSpec,eraseSubtitles:true});
+    chain(exported,'双剪版');
+    console.log('[P3.4a] legacy/export 标题、4 节点 4 边、净片复用、重导保留原声、按实际剪辑动作投影、写回失败零残留通过');
     assert.ok(exported.ok && exported.subtitleErased && exported.outputNodeId);
     assert.equal(submits,n+2);
     assert.equal(uploads,submits);
     await assert.rejects(run({operation:'export',projectNodeId:exported.projectNodeId,expectedRevision:99,eraseSubtitles:true}),{status:409});
     assert.equal(submits,n+2);
+    const detached = await run({videoList:[{sourceVideoPath:result.videoUrl}],startSec:0.1,title:'外部剪辑'});
+    assert.ok(detached.ok && !detached.projectNodeId && node(detached.nodeId).title === '外部剪辑');
+    const urlOnly = await run({videoList,erasedVideoUrl:result.videoUrl,reuseNodeId:detached.nodeId});
+    assert.equal(urlOnly.nodeId,detached.nodeId);
+    assert.equal(allNodes().filter(row => row.url === result.videoUrl).length,0);
+    const again = await run({operation:'export',projectNodeId:urlOnly.projectNodeId});
+    assert.equal(bright(again.videoUrl,1,false),0);
+    assert.ok((await probeAudioLoudness(file(again.videoUrl))).hasSignal);
+    assert.equal(submits,n+2);
+    const otherUrl = '/uploads/canvas/erase-source2.mp4';
+    writeFileSync(file(otherUrl),readFileSync(file(old)));
+    recordFileOwnership(db,otherUrl,userId);
+    patchCanvas(canvasId,[{op:'upsert_node',node:{id:'src2',type:'video',title:'雨夜',url:otherUrl}}],{userId});
+    const multi = await run({videoList:[...videoList,{sourceVideoPath:otherUrl},...videoList],eraseSubtitles:true});
+    assert.equal(submits,n+4);
+    const pair = multi.erasedVideos.map((item:{erasedNodeId:string}) => item.erasedNodeId);
+    assert.equal(pair.length,2);
+    assert.notEqual(pair[0],pair[1]);
+    assert.deepEqual(pair.map((id:string) => node(id).originalVideoNodeId),['src','src2']);
+    const multiSpec = timeline.normalizeTimelineSpec(node(multi.projectNodeId).timelineSpec);
+    assert.deepEqual(multiSpec.clips.map(c => c.sourceNodeId),[pair[0],pair[1],pair[0]]);
+    assert.equal(edges().length,new Set(edges()).size);
     assert.deepEqual(readdirSync(scratch),[]);
+    console.log('[P3.4a] 未匹配走兼容路径，双源三段仅两单、各自回传净片节点，编辑器保存保留原声连线');
     console.log('[P3.3] 3s → 2s 原声 Hz',hz,'旧字幕像素',oldPixels,'→ 0，新 ASS 窗前/中/后',top,'净片复用 0 单，同源双剪 1 单，写回冲突零残留');
   } finally {
     if (previous === undefined) delete process.env[key]; else process.env[key] = previous;
@@ -17490,9 +17621,9 @@ function timelineToolRunner(projectRoot:string, db:InstanceType<typeof Database>
     ...(liveToolSanitizerContext as unknown as Parameters<typeof executeLiveTool>[1]),
     db, userId, canvasId, conversationId, visionRoot:projectRoot, liveCreatedNodeIds:[],
     readCanvasNodes:nodes, readCanvasDoc:() => ({ nodes:nodes(), connections:read().connections as Record<string, unknown>[] }),
-    patchCanvas:ops => {
+    patchCanvas:(ops,guard) => {
       assertAgentCanvasWrite(nodes(), ops);
-      const result = patchCanvas(canvasId, ops, {userId});
+      const result = patchCanvas(canvasId, ops, {userId},guard);
       return { ...result, nodes:result.mutatedNodes };
     },
   };
@@ -17567,6 +17698,7 @@ async function checkTimelineAgent(projectRoot: string, db: InstanceType<typeof D
         assert.ok(trace.every(t => t.ok));
         assert.deepEqual(JSON.parse(trace[3].args_json).nodeIds,[output().id]);
         assert.equal(asrCalls,1);
+        assert.match(events.find(e => e.type === 'done')?.taskProgress.steps.at(-1).label,/听片与抽帧/);
       }
       assert.equal(events.filter(e => e.type === 'tool' && e.log.name === 'composite_video' && e.log.state === 'done').length, calls.length);
       assert.equal(events.find(e => e.type === 'done')?.taskProgress?.status, 'completed');
@@ -17663,7 +17795,9 @@ async function checkTimelineAgent(projectRoot: string, db: InstanceType<typeof D
   await deliver('画面别重做，基于刚才那条视频导出后检查原声与字幕', [() => ({operation:'export',projectNodeId:id})], 'review');
   await deliver('按旧版工程导出', [() => ({operation:'export',projectNodeId:id,expectedRevision:999})], 'failure');
   console.log('[P3.3.1] 同轮 export → view_video(transcribeAudio:true) → 交付，导出失败仅文字收口通过');
-  const legacy = await run({videoList:[{sourceVideoPath:'/uploads/canvas/test.mp4'}],width:128,height:80,fps:20});
+  const legacy = await run({title:' 旧式剪辑 ',videoList:[{sourceVideoPath:'/uploads/canvas/test.mp4'}],width:128,height:80,fps:20});
+  assert.equal(nodes().find(n => n.id === legacy.nodeId)?.title,'旧式剪辑');
+  assert.equal(legacy.projectNodeId,undefined);
   const probe = process.env.FFPROBE_PATH || createRequire(import.meta.url)('ffprobe-static').path;
   const info = JSON.parse(execFileSync(probe,['-v','error','-select_streams','v:0','-show_streams','-of','json',
     path.join(projectRoot,'public',legacy.videoUrl)],{encoding:'utf8'})).streams[0];

@@ -3,7 +3,7 @@ import path from "path";
 import type Database from "better-sqlite3";
 import { v4 as uuidv4 } from "uuid";
 import { canvasEventBus } from "./canvasEventBus.js";
-import { computeTimelineExportDigest, normalizeTimelineSpec, timelineSourceVersion } from "../lib/timelineSpec.js";
+import { computeTimelineExportDigest, normalizeTimelineSpec, originalVideoId, timelineSourceVersion } from "../lib/timelineSpec.js";
 import { detachTimelineBindings, timelineState, validTimelineTransition } from "../lib/infiniteCanvas/canvasConflictMerge.js";
 import { canAccessUploadPath } from "./canvasGenerations.js";
 
@@ -804,6 +804,12 @@ function checkTimelineWrites(previous: StoredNode[], next: StoredNode[], ctx: Ca
   }
 }
 
+function originalInputs(project: StoredNode, byId: Map<unknown,StoredNode>) {
+  const spec = project.timelineSpec as ReturnType<typeof normalizeTimelineSpec>;
+  if (!Array.isArray(spec?.clips)) return new Set<string>();
+  return new Set(spec.clips.map(clip => originalVideoId(byId.get(clip?.sourceNodeId))).filter(id => id && byId.has(id)));
+}
+
 export function saveCanvas(
   id: string,
   payload: {
@@ -898,6 +904,18 @@ export function saveCanvas(
         `[canvas-store] blocked empty connections overwrite for ${id} (existing ${storedLive.length} live connections)`
       );
     } else {
+      // 编辑器按可见轨道同步入边；仍在使用的净片还依赖原声节点。
+      let byId: Map<unknown,StoredNode> | undefined;
+      for (const item of storedLive) {
+        const edge = item as StoredNode;
+        if (edge.role !== 'original_audio') continue;
+        byId ??= new Map((doc.nodes as StoredNode[]).map(node => [node.id, node]));
+        const project = byId.get(edge.to);
+        if (project?.type === 'timeline' && originalInputs(project, byId).has(String(edge.from))
+          && !incomingLive.some(other => (other as StoredNode).from === edge.from && (other as StoredNode).to === edge.to)) {
+          incomingLive.push(item);
+        }
+      }
       doc.connections = incomingLive;
     }
   }
@@ -1007,12 +1025,16 @@ export function patchCanvas(
       const project = nodes.find(n => n.id === op.nodeId && n.type === 'timeline');
       if (!project || project.locked === true) throw Object.assign(new Error('剪辑工程不存在或已锁定'), { status:409 });
       const spec = normalizeTimelineSpec(project.timelineSpec);
+      const originals = originalInputs(project, new Map(nodes.map(node => [node.id, node])));
       const missing = new Set([...spec.clips, ...spec.audioTracks].map(item => item.sourceNodeId).filter(Boolean));
+      for (const id of originals) missing.add(id);
       for (let i = connections.length - 1; i >= 0; i--) {
         const { from, to } = edgeEndpoints(connections[i]);
-        if (to === op.nodeId && !missing.delete(from)) connections.splice(i, 1);
+        if (to !== op.nodeId) continue;
+        if (!missing.delete(from)) connections.splice(i, 1);
+        else if (originals.has(from)) connections[i].role = 'original_audio';
       }
-      appendEdges([...missing].map(from => ({ from, to:op.nodeId })));
+      appendEdges([...missing].map(from => ({ from, to:op.nodeId, ...(from && originals.has(from) ? {role:'original_audio'} : {}) })));
       edgesMutated = true;
       continue;
     }

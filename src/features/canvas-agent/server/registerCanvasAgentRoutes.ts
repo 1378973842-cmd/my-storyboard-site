@@ -10,7 +10,7 @@ import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, t
 import { availableInputBudget, modelContextProfile, realInputTokens, referenceImageVersion, reviewStamp, TurnPreflight, type VisionInput } from './visionPreflight.js';
 import { checkPlanBatch, validAskCount, isLiveStopTool, liveToolFailure, resolveTurnReasoningEffort, runLiveReactEngine, type RoundFeedback } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
-import { compositeVideos, extractVideoFrame, postProductionTools, scopedPostProduction } from '../../../services/ffmpegMediaTools.js';
+import { extractVideoFrame, postProductionTools, scopedPostProduction } from '../../../services/ffmpegMediaTools.js';
 import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
 import { extractTextLlmMessageContent, isAnthropicTextModel } from '../../../services/canvasTextLlmBridge.js';
 import { canvasEventBus } from '../../../services/canvasEventBus.js';
@@ -30,7 +30,7 @@ import { mediaRunState, parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
 import { serializeWorkspaceDifferences } from '../core/contextSerializer.js';
 import { workspaceBodyReader, completeTaskStep as completeStep, ensureTask as ensureLedger, nextActionForStep, readRefsArtifactStats, readTaskArtifact, readTaskState, reopenTaskStep as reopenStep, setTaskCursor, setTaskNextAction as saveNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, AgentWorkspaceWrites, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
-import { activeTaskSpec, compositeVersion, confirmedPlanSpec, readConversationProgress, readProgressSnapshot, sameMediaVersion, type SingleMedia } from './taskProgress.js';
+import { activeTaskSpec, compositeVersion, confirmedPlanSpec, pendingVideoProgress, readConversationProgress, readProgressSnapshot, sameMediaVersion, type SingleMedia } from './taskProgress.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
 import { videoCapability } from '../../../lib/videoModelCapabilities.js';
 import { deriveStoryboardFromDraft, storyboardVideoPlan, videoDurationIssue } from '../core/storyboardDerive.js';
@@ -1091,10 +1091,10 @@ export function registerCanvasAgentRoutes(
       if (written.ok === false) throw new Error(written.error);
       return written;
     };
-    const patchAgentCanvas = (id: string, ops: CanvasPatchOp[], ctx: Parameters<typeof patchCanvas>[2]) => {
+    const patchAgentCanvas = (id: string, ops: CanvasPatchOp[], ctx: Parameters<typeof patchCanvas>[2], guard?: Parameters<typeof patchCanvas>[3]) => {
       controller.signal.throwIfAborted();
       const latest = getCanvas(id, false, ctx);
-      return canvasWrites.apply(latest.nodes as Record<string, unknown>[], ops, () => patchCanvas(id, ops, ctx));
+      return canvasWrites.apply(latest.nodes as Record<string, unknown>[], ops, () => patchCanvas(id, ops, ctx, guard));
     };
     const compacted = await compactHistoryWithLlm(mappedHistory, compactKeep, {
       model,
@@ -3150,9 +3150,11 @@ export function registerCanvasAgentRoutes(
       const liveCreatedNodeIds: string[] = [];
       // 本地合成只关联会话进度，不进入新建节点的付费审批队列。
       const compositeIds = new Set<string>();
+      const heardComposites = new Set<string>();
       // 拼接可在本轮直接交付，此时 createdMediaIds 尚未落库。先锁定工具实际返回的版本。
       let compositeBefore = snapshot?.composite;
       const recordComposite = (id: string, url: string) => {
+        heardComposites.delete(id);
         compositeIds.delete(id);
         compositeIds.add(id);
         const nodes = readCanvasNodes() as CanvasNodeSnapshot[];
@@ -3213,21 +3215,19 @@ export function registerCanvasAgentRoutes(
             connections: Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [],
           };
         },
-        patchCanvas: (ops: CanvasPatchOp[]) => {
+        patchCanvas: (ops: CanvasPatchOp[], guard?: Parameters<typeof patchCanvas>[3]) => {
           if (!conversation) throw new Error('没有会话，无法保存画布。');
           const result = patchAgentCanvas(conversation.canvas_id, ops, {
             userId: req.authUser?.id || '',
             isAdmin: req.authUser?.role === 'admin',
-          });
-          writeDigest(
-            process.cwd(),
-            conversation.id,
-            buildDigest(
+          }, guard);
+          // 原子写盘后，摘要缓存故障不能触发产物回收。
+          try {
+            writeDigest(process.cwd(), conversation.id, buildDigest(
               (Array.isArray(result.canvas.nodes) ? result.canvas.nodes : []) as Array<Record<string, unknown>>,
               (Array.isArray(result.canvas.connections) ? result.canvas.connections : []) as Array<Record<string, unknown>>,
-            ),
-            conversation.canvas_id,
-          );
+            ), conversation.canvas_id);
+          } catch { console.warn('[canvas-agent] 画布已保存，摘要缓存更新失败'); }
           return {
             updated_at: result.updated_at,
             nodes: result.mutatedNodes,
@@ -3343,12 +3343,14 @@ export function registerCanvasAgentRoutes(
         }
         controller.signal.throwIfAborted();
         const outcome = await executeLiveTool(call as unknown as Parameters<typeof executeLiveTool>[0], liveToolContext);
+        if (name === 'view_video' && args.transcribeAudio === true && compositeIds.size) {
+          const result = JSON.parse(outcome.content);
+          if (result.frameCount && result.configured && result.audioLoudness?.hasSignal && compositeIds.has(result.audioNodeId)) {
+            heardComposites.add(result.audioNodeId);
+          }
+        }
         if (name === 'composite_video' && args.operation !== 'save_project') {
           const result = JSON.parse(outcome.content);
-          if (result.projectNodeId && conversation) {
-            const doc = liveToolContext.readCanvasDoc();
-            writeDigest(process.cwd(), conversation.id, buildDigest(doc.nodes, doc.connections), conversation.canvas_id);
-          }
           if (result.ok && result.nodeId && result.videoUrl) recordComposite(result.nodeId, result.videoUrl);
         }
         // 同轮后续工具也必须等待刚落板的参考图，不能等下轮从消息历史恢复才拦。
@@ -4038,10 +4040,7 @@ export function registerCanvasAgentRoutes(
         for (const call of postCalls) {
           const args = safeArgs(call);
           try {
-            if (call.function.name === 'composite_video' && ((args.operation && args.operation !== 'legacy')
-              || args.eraseSubtitles !== undefined || args.erasedVideoUrl !== undefined || args.captions !== undefined
-              || args.startSec !== undefined || args.endSec !== undefined
-              || (Array.isArray(args.videoList) && args.videoList.some(v => v?.startSec !== undefined || v?.endSec !== undefined)))) {
+            if (call.function.name === 'composite_video') {
               const result = await executeLiveInlineTool(call);
               const failure = liveToolFailure(result.content);
               if (failure) throw new Error(failure);
@@ -4056,71 +4055,26 @@ export function registerCanvasAgentRoutes(
             const reuseNodeId = turnIdMap[reuseKey] || reuseKey;
             const reuseNode = liveNodes.find((node) => String(node.id || '') === reuseNodeId);
             assertAgentNodeUnlocked(reuseNode, '后期覆盖');
-            let result: Record<string, unknown> = {};
-            let nodeType = 'image';
-            let title = '后期产物';
-            let sourcePath = '';
-            const mediaRoot = scopedPostProduction(visionRoot, mediaAccess);
-            if (call.function.name === 'extract_video_frames') {
-              sourcePath = String(args.sourceVideoPath || '');
-              const frame = await extractVideoFrame({
-                ...mediaRoot,
-                sourceVideoPath: sourcePath,
-                frames: args.frames === 'first' || args.frames === 'index' ? args.frames : 'last',
-                frameIndex: Number(args.frameIndex) || 0,
-              });
-              result = { imageUrl: frame.imageUrl, width: frame.width, height: frame.height };
-              nodeType = 'image';
-              title = `尾帧参考 · ${sourcePath.split('/').pop() || 'video'}`;
-            } else {
-              if (automatic && Array.isArray(args.videoList) && args.videoList.length > 1) assertShotsReady('compose');
-              assertLocalComposite(args, liveNodes, reuseNodeId);
-              const rawVideos = Array.isArray(args.videoList) ? args.videoList as Array<Record<string, unknown>> : [];
-              if (!rawVideos.length) throw new Error('composite_video 需要 videoList');
-              const videoList = rawVideos.map((item) => ({
-                sourceVideoPath: String(item.sourceVideoPath || ''),
-                startPosition: Number(item.startPosition) || 0,
-                endPosition: item.endPosition === undefined ? undefined : Number(item.endPosition),
-                volume: item.volume === undefined ? 1 : Number(item.volume),
-              }));
-              const rawAudios = Array.isArray(args.audioList) ? args.audioList as Array<Record<string, unknown>> : [];
-              const composite = await compositeVideos({
-                ...mediaRoot,
-                width:Number(args.width), height:Number(args.height), fps:Number(args.fps),
-                keepVideoAudio: args.keepVideoAudio !== false,
-                videoList,
-                audioList: rawAudios.map((item) => ({
-                  sourceAudioPath: String(item.sourceAudioPath || ''),
-                  startTime: Number(item.startTime) || 0,
-                  endTime: item.endTime === undefined ? undefined : Number(item.endTime),
-                  volume: item.volume === undefined ? 1 : Number(item.volume),
-                })),
-              });
-              result = { videoUrl: composite.videoUrl, durationSec: composite.durationSec, width: composite.width, height: composite.height, fps: composite.fps };
-              nodeType = 'video';
-              title = '成片拼接';
-              sourcePath = String(rawVideos[0].sourceVideoPath || '');
-            }
+            const sourcePath = String(args.sourceVideoPath || '');
+            const frame = await extractVideoFrame({
+              ...scopedPostProduction(visionRoot, mediaAccess), sourceVideoPath:sourcePath,
+              frames:args.frames === 'first' || args.frames === 'index' ? args.frames : 'last',
+              frameIndex:Number(args.frameIndex) || 0,
+            });
+            const result = { imageUrl:frame.imageUrl, width:frame.width, height:frame.height };
+            const title = `尾帧参考 · ${sourcePath.split('/').pop() || 'video'}`;
             const sourceNode = liveNodes.find((node) => String(node.url || node.previewUrl || '') === sourcePath)
               || liveNodes.find((node) => String(node.id || '').length > 0);
-            const realId = reuseNode ? reuseNodeId : `${nodeType === 'video' ? 'vid' : 'img'}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
+            const realId = reuseNode ? reuseNodeId : `img_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
             const node: Record<string, unknown> = reuseNode || {
               id: realId,
-              type: nodeType,
+              type: 'image',
               title,
               x: sourceNode ? Number(sourceNode.x || 0) + Number(sourceNode.w || 260) + 80 : 320,
               y: sourceNode ? Number(sourceNode.y || 0) : 220,
-              w: nodeType === 'video' ? 360 : 260,
+              w: 260,
             };
-            const mediaPatch = nodeType === 'video' ? {
-              type: 'video',
-              url: result.videoUrl,
-              previewRoundUrls: [result.videoUrl],
-              duration: result.durationSec,
-              fps: result.fps,
-              model: 'ffmpeg',
-              runStatus: 'done',
-            } : {
+            const mediaPatch = {
               type: 'image',
               url: result.imageUrl,
               previewRoundUrls: [result.imageUrl],
@@ -4140,7 +4094,6 @@ export function registerCanvasAgentRoutes(
               connections: patched.connections,
               updated_at: patched.updated_at,
             });
-            if (nodeType === 'video') recordComposite(realId, String(result.videoUrl));
             const content = JSON.stringify({ ok: true, applied: true, reused: Boolean(reuseNode), nodeId: realId, ...result });
             const log = {
               id: `post-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -5501,7 +5454,11 @@ export function registerCanvasAgentRoutes(
           }
         }
         persistedAsks = asks;
-        sendEvent(res, { type: 'ask', asks });
+        const keys = asks.flatMap(card => card.mode === 'approve_run_node' ? card.node_keys || [] : []);
+        const target = keys.length === 1 && approvalNodes.find(node => node.id === (turnIdMap[keys[0]] || keys[0]));
+        const progress = target && conversation && !taskForTurn && !snapshot?.directNodes
+          ? pendingVideoProgress(target, conversation) : undefined;
+        sendEvent(res, { type:'ask', asks, ...(progress ? {taskProgress:progress} : {}) });
       };
 
       // 自动补卡可能指向别的节点，不能据此把一个全被过滤的 trigger 标为已提交。
@@ -6086,7 +6043,7 @@ export function registerCanvasAgentRoutes(
             ? compositeVersion(nodes.find(node => node.id === target.id), nodes)
             : fresh?.composite;
           if (fresh?.progress.taskId === snapshot?.progress.taskId && fresh?.progress.status !== 'cancelled' && sameMediaVersion(target, current)) {
-            receipt = { mediaVersion: target, deliveredMediaIds: [target.id] };
+            receipt = { mediaVersion: heardComposites.has(target.id) ? {...target, reviewed:true} : target, deliveredMediaIds: [target.id] };
           }
         }
         assistantRowId = appendCanvasAgentMessage(

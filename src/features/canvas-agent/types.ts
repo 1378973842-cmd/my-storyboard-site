@@ -291,7 +291,7 @@ export type CanvasAgentStreamEvent =
   | { type: 'proposal'; proposal: ActionProposal }
   | { type: 'done'; content?: string; taskProgress?: TaskProgress }
   | { type: 'error'; error: string }
-  | { type: 'ask'; asks: AskCard[] }
+  | { type: 'ask'; asks: AskCard[]; taskProgress?: TaskProgress }
   | { type: 'canvas_mutated'; nodes: Array<Record<string, unknown>>; connections: Array<Record<string, unknown>>; updated_at?: number }
   | { type: 'artifacts_updated'; conversationId: string; taskProgress?: TaskProgress }
   | { type: 'context_usage'; usedTokens: number; contextLimit: number; cacheReadTokens: number; remainingPercent: number };

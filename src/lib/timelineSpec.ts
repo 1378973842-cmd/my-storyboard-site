@@ -274,6 +274,12 @@ export function timelineSourceKind(node?: MediaNode) {
   if (/\.(mp3|wav|m4a|aac|ogg|flac)(\?|$)/i.test(url)) return 'audio';
 }
 
+/** 去字幕节点只替换画面，原声由生成该净片时绑定的源视频提供。 */
+export function originalVideoId(node?: MediaNode): string {
+  return node?.type === 'video' && node.model === 'volc-subtitle-erase-pro' && typeof node.originalVideoNodeId === 'string'
+    ? node.originalVideoNodeId : '';
+}
+
 /** 同步状态比较实际绑定和有序素材版本。只对缺失清单去重。 */
 export function timelineProjectState(project: MediaNode, nodes: readonly MediaNode[],
   available: (url: string) => boolean = () => true) {
@@ -287,6 +293,16 @@ export function timelineProjectState(project: MediaNode, nodes: readonly MediaNo
     }
     const node = byId.get(item.sourceNodeId);
     const version = timelineSourceVersion(node);
+    const originalId = originalVideoId(node);
+    const legacy = project.reusedPicture as {sourceId:string; version:string; url:string} | undefined;
+    if (legacy && legacy.sourceId === item.sourceNodeId && (legacy.version !== version || !available(legacy.url))) {
+      missing.add(item.sourceNodeId);
+    }
+    if (originalId) {
+      const original = byId.get(originalId);
+      if (!original || timelineSourceKind(original) !== 'video' || timelineSourceVersion(original) !== node?.originalVideoVersion
+        || !available(timelineSourceUrl(original))) missing.add(originalId);
+    }
     if (!version || timelineSourceKind(node) !== ('clipId' in item ? 'video' : 'audio')
       || !available(timelineSourceUrl(node))) missing.add(item.sourceNodeId);
     return version;

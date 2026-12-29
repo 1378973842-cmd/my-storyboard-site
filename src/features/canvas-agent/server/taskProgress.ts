@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import type { CanvasNodeSnapshot, TaskProgress, TaskProgressStep } from '../types.js';
 import { mediaOutputUrls, mediaRunState } from '../core/effectLedger.js';
 import { deliveryConfigDigest } from '../core/runApproval.js';
-import { currentTimelineOutput } from '../../../lib/timelineSpec.js';
+import { currentTimelineOutput, originalVideoId, type TimelineSpec } from '../../../lib/timelineSpec.js';
 import { displaySteps, isRunApproved, normalizePlanSpec, resolveTaskTitle, stepPhase,
   parseAskAnswer, parseAskAnswers, type AskCard, type DisplayStep } from '../core/askCard.js';
 import { VIDEO_MODELS } from '../../../lib/videoModelCapabilities.js';
@@ -236,7 +236,7 @@ function approvalDecision(db: InstanceType<typeof Database>, userId: string, thr
     && (!batch.status || ['pending', 'discarded'].includes(batch.status));
   const rejected = (!manual && ['discarded', 'expired', 'exec_failed', 'failed', 'cancelled'].includes(batch.status || ''))
     || (reply && !isRunApproved(answer));
-  return { cancelled: !!refused, manual, rejected, updatedAt: reply?.created_at || batch.created_at };
+  return { cancelled: !!refused, manual, rejected, waiting:!!cards.length && !answer && !manual && !rejected && !ran, updatedAt: reply?.created_at || batch.created_at };
 }
 
 /** 仅查询当前任务范围内的落板和审批记录，不读全会话工具参数或历史正文。 */
@@ -350,6 +350,59 @@ function latestComposite(nodes: CanvasNodeSnapshot[]) {
   return compositeVersion(nodes.filter(n => n.type === 'video' && n.model === 'ffmpeg').at(-1));
 }
 
+function videoSteps(node: CanvasNodeSnapshot, title: string, ready: boolean, delivered: boolean, waiting: boolean): TaskProgressStep[] {
+  const ratio = progressAspectRatio(node);
+  const spec = progressMediaSpec([node]);
+  return [
+    { id:'prep', label:'镜头设计', action:(ratio ? '按 ' + ratio + ' 构图，设计' : '设计') + '「' + title + '」的运镜',
+      done:typeof node.prompt === 'string' && !!node.prompt.trim() },
+    { id:'video', label:waiting ? '待批准生成' : '生成视频',
+      action:spec ? '按设定生成 · ' + spec : '制作「' + title + '」', done:ready },
+    { id:'deliver', label:'成片核验', action:'核对画幅、时长和声音设置，交付成片', done:delivered },
+  ];
+}
+
+function directTitle(node: CanvasNodeSnapshot, thread: Thread) {
+  return resolveTaskTitle({ nodeTitles:[node.floatTitle, node.title, node.name, thread.title]
+    .map(value => progressText(String(value || ''))).filter(value => value !== node.id),
+    text:thread.title, fallback:node.type === 'video' ? '单段视频制作' : '创意图片制作', legacy:true });
+}
+
+// 发卡时 assistant 行尚未落库，使用已经通过审批门禁的真实节点投影，done 再以持久化数据校正。
+export function pendingVideoProgress(node: CanvasNodeSnapshot, thread: Thread): TaskProgress | undefined {
+  if (node.type !== 'video' || node.model === 'ffmpeg' || node.disabled || node.deprecated || node.chatUpload) return;
+  const title = directTitle(node, thread);
+  return { taskId:'direct:' + node.id, title, steps:videoSteps(node, title, false, false, true),
+    status:'pending', updatedAt:Date.now() };
+}
+
+function editProgress(node: CanvasNodeSnapshot, nodes: CanvasNodeSnapshot[], ready: boolean, delivered: boolean, heard: boolean) {
+  const project = nodes.find(n => n.type === 'timeline' && n.id === node.sourceTimelineId);
+  const spec = project?.timelineSpec as TimelineSpec | undefined;
+  const reused = project?.reusedPicture as {sourceId?:string} | undefined;
+  const clips = spec?.clips ?? [];
+  const clean = clips.some(c => c.sourceNodeId === reused?.sourceId || nodes.some(n => n.id === c.sourceNodeId && originalVideoId(n)));
+  const captions = !!spec?.captions?.length;
+  const cut = clips.some(c => c.inSec !== 0 || c.outSec !== undefined);
+  const title = [node.title, project?.title, node.floatTitle].map(v => progressText(String(v || '')))
+    .find(v => v && v !== '成片拼接') || '视频剪辑';
+  const actions = [
+    cut && '裁剪片段', clips.length > 1 && '拼接 ' + clips.length + ' 段',
+    spec && (spec.keepVideoAudio === false ? '关闭原声' : '保留原声'),
+    !!spec?.audioTracks.length && '混入 ' + spec.audioTracks.length + ' 条音轨',
+    captions && (clean ? '烧录新字幕' : '烧录字幕'), progressMediaSpec([node]),
+  ].filter(Boolean);
+  const label = clean ? (captions && spec?.keepVideoAudio !== false ? '去字幕与三轨合成' : '去字幕与合成')
+    : captions ? '合成字幕' : cut ? '精剪成片' : '合成视频';
+  const steps = [
+    { id:'composite', label, action:actions.join('、') || '合成「' + title + '」', done:ready },
+    { id:'deliver', label:heard ? '听片与抽帧核验' : '成片核验',
+      action:captions ? (spec?.keepVideoAudio === false ? '核对字幕时间和画面' : '核对新字幕与原声对齐')
+        : cut ? '检查剪入剪出点和音画同步' : '检查镜头衔接与导出规格，交付成片', done:delivered },
+  ];
+  return {title, steps};
+}
+
 /** 只取最近一次落板/送审的范围。rowid 区分同毫秒的重提和旧交付；不从全画布猜目标。 */
 function singleMediaProgress(
   db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean, after: number, recordedIds?: Set<string>,
@@ -376,7 +429,7 @@ function singleMediaProgress(
   if (!node || !['video', 'generator', 'image', 'imageRepairAgent'].includes(node.type)
     || node.deprecated || node.agentDeprecated || node.supersededBy || node.chatUpload) return;
 
-  const { manual, rejected, cancelled, updatedAt } = approvalDecision(db, userId, thread, batch, [node]);
+  const { manual, rejected, cancelled, waiting, updatedAt } = approvalDecision(db, userId, thread, batch, [node]);
   // 已看到产物和已交付是两件事。核验后手改参数仍挂旧图时，两步都不能勾选。
   const seen = db.prepare(`
     SELECT rowid AS seq, created_at, json_extract(metadata_json,'$.mediaVersion.output') AS output,
@@ -401,22 +454,14 @@ function singleMediaProgress(
   const reviewed = current && seen.reviewed === 1;
   // 询问发出后用户可能已在画布重跑。不能用旧答复确认另一版成品。
   const versionChanged = !!seen && seen.seq > batch.seq && !current;
-  const title = resolveTaskTitle({ nodeTitles: [node.floatTitle, node.title, node.name, thread.title]
-    .map(value => progressText(String(value || ''))).filter(value => value !== id),
-    text: thread.title, fallback: video ? '单段视频制作' : '创意图片制作', legacy: true });
-  const steps: TaskProgressStep[] = [];
-  const detail = progressMediaSpec([node]);
-  if (video && !composite) {
-    const ratio = progressAspectRatio(node);
-    steps.push({ id: 'prep', label: '镜头设计',
-      action: (ratio ? '按 ' + ratio + ' 构图，设计' : '设计') + '「' + title + '」的运镜', done: prepared });
-  }
-  if (composite) steps.push({ id: 'composite', label: '导出成片',
-    action: '按时间线合成' + (detail ? ' · ' + detail : '「' + title + '」'), done: ready });
-  else steps.push({ id: video ? 'video' : 'generator', label: video ? '生成视频' : '生成图片',
-    action: detail ? '按设定生成 · ' + detail : '制作「' + title + '」', done: ready });
-  steps.push({ id: 'deliver', label: video ? '成片核验' : '交付成品',
-    action: video ? '核对画幅、时长和声音设置，交付成片' : '核对画面细节并交付图片', done: delivered });
+  const name = directTitle(node, thread);
+  const detail = video ? '' : progressMediaSpec([node]);
+  const { title, steps } = composite
+    ? editProgress(node, canvas.nodes as CanvasNodeSnapshot[], ready, delivered, reviewed)
+    : { title:name, steps:video ? videoSteps(node, name, ready, delivered, waiting) : [
+      { id:'generator', label:'生成图片', action:detail ? '按设定生成 · ' + detail : '制作「' + name + '」', done:ready },
+      { id:'deliver', label:'交付成品', action:'核对画面细节并交付图片', done:delivered },
+    ] };
   return {
     progress: {
       taskId: 'direct:' + id, title, steps, status: cancelled ? 'cancelled' : delivered ? 'completed' : running && !rejected ? 'running' : 'pending',

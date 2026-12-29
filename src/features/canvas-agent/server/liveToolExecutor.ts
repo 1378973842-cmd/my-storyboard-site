@@ -14,7 +14,7 @@ import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
 import { checkedUploadPath, discardDerivedVideo, extractVideoFrame, compositeVideos, registerDerivedFile, scopedPostProduction,
   type PrepareVideoTracks } from '../../../services/ffmpegMediaTools.js';
 import { exportCanvasTimeline } from '../../../services/timelineExport.js';
-import { normalizeTimelineCaptions, normalizeTimelineSpec, reviseTimeline, timelineSourceKind, type TimelineProject } from '../../../lib/timelineSpec.js';
+import { normalizeTimelineCaptions, normalizeTimelineSpec, reviseTimeline, timelineSourceKind, timelineSourceUrl, type TimelineProject } from '../../../lib/timelineSpec.js';
 import { videoCapability, videoIssue } from '../../../lib/videoModelCapabilities.js';
 import { groundedSearch } from '../core/groundedSearch.js';
 import { computeCanvasAutoLayout, markReplacedNodeDeprecated, positionCreatedNodes, resolveLanePosition } from '../core/canvasLayout.js';
@@ -76,7 +76,7 @@ export type LiveToolContext = {
   db?: InstanceType<typeof Database>;
   readCanvasNodes: () => CanvasNodeLike[];
   readCanvasDoc: () => { nodes: Array<Record<string, unknown>>; connections: Array<Record<string, unknown>> };
-  patchCanvas: (ops: CanvasPatchOp[]) => {
+  patchCanvas: (ops: CanvasPatchOp[], guard?: {projectId:string; baseUpdatedAt:number}) => {
     updated_at: number;
     nodes: Array<Record<string, unknown>>;
     connections: Array<Record<string, unknown>>;
@@ -1147,7 +1147,11 @@ async function extractVideoFramesHandler(ctx: LiveToolContext, args: Record<stri
   return { content: JSON.stringify({ ok: true, nodeId: node.id, type: 'image', ...media }) };
 }
 
-function saveTimelineProject(ctx: LiveToolContext, args: Record<string, unknown>, projectNodeId: string) {
+function compositeTitle(value: unknown) {
+  return typeof value === 'string' ? Array.from(value.trim()).slice(0,80).join('') : '';
+}
+
+function draftTimelineProject(ctx: LiveToolContext, args: Record<string, unknown>, projectNodeId: string) {
   const { nodes, connections } = readCanvasDoc(ctx);
   const byId = new Map(nodes.map(n => [n.id, n]));
   const old = byId.get(projectNodeId) as (TimelineProject & { locked?: boolean }) | undefined;
@@ -1169,15 +1173,22 @@ function saveTimelineProject(ctx: LiveToolContext, args: Record<string, unknown>
   }
   const id = old?.id || nextRuntimeId('timeline');
   const revision = old ? reviseTimeline(old, spec).revision : 1;
-  const title = typeof args.title === 'string' ? args.title.trim() : '';
-  const node = { id, type:'timeline', title:title || old?.title || '智能剪辑', revision, timelineSpec:spec };
+  const title = compositeTitle(args.title);
+  const node: TimelineProject = { id, type:'timeline', title:title || old?.title || '智能剪辑', revision, timelineSpec:spec,
+    ...(old?.outputNodeId ? {outputNodeId:old.outputNodeId} : {}) };
+  return { node, old, nodes, connections, title };
+}
+
+function saveTimelineProject(ctx: LiveToolContext, args: Record<string, unknown>, projectNodeId: string) {
+  const { node, old, nodes, connections, title } = draftTimelineProject(ctx, args, projectNodeId);
+  const { id, revision, timelineSpec:spec } = node;
   const write: CanvasPatchOp = old
     ? { op:'patch_node', nodeId:id, patch:{ revision, timelineSpec:spec, ...(title ? { title } : {}) } }
     : { op:'upsert_node', node:{ ...node, ...resolveLanePosition(node, nodes, connections) } };
   ctx.signal?.throwIfAborted();
   const saved = ctx.patchCanvas([write, { op:'sync_timeline_inputs', nodeId:id }]);
   ctx.notifyCanvasMutation(saved.nodes, saved.connections, saved.updated_at);
-  return { ...node, outputNodeId:old?.outputNodeId };
+  return node;
 }
 
 async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
@@ -1199,7 +1210,7 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
   if (paid && !ctx.subtitleEraser && !getStoryboardImageEnv()) return unconfigured();
   const erase = ctx.subtitleEraser ?? eraseVideoSubtitles;
   const created: Array<() => Promise<void>> = [];
-  const receipts = new Map<string, Extract<Awaited<ReturnType<SubtitleEraser>>, { configured: true }>>();
+  const receipts = new Map<string, Extract<Awaited<ReturnType<SubtitleEraser>>, { configured: true }> & {erasedNodeId:string}>();
   const prepare: PrepareVideoTracks = async (sources, signal) => {
     const paths = sources.map(url => checkedUploadPath(url, ctx));
     const unique = [...new Set(paths)];
@@ -1214,20 +1225,29 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
     for (const videoUrl of unique) {
       const result = await erase({videoUrl}, context);
       if (!result.configured) throw Object.assign(new Error(result.error), {status:503});
-      receipts.set(videoUrl, result);
+      receipts.set(videoUrl, { ...result, erasedNodeId:nextRuntimeId('vid') });
     }
     return paths.map(url => receipts.get(url)!.videoUrl);
   };
   try {
-    const outcome = await runComposite(ctx, args, prepare);
-    const items = [...receipts].map(([sourceVideoPath, item]) => ({sourceVideoPath, erasedVideoUrl:item.videoUrl, pricing:item.pricing}));
+    const outcome = await runComposite(ctx, args, {
+      prepare, committed: () => { created.length = 0; },
+      lookup(path) {
+        if (typeof reuse === 'string') return {url:checkedUploadPath(reuse, ctx)};
+        const item = receipts.get(checkedUploadPath(path, ctx));
+        if (!item) throw new Error('缺少净片回执');
+        return {id:item.erasedNodeId, url:item.videoUrl, width:item.width, height:item.height, duration:item.durationSec};
+      },
+    });
+    const items = [...receipts].map(([sourceVideoPath, item]) => ({sourceVideoPath, erasedVideoUrl:item.videoUrl,
+      erasedNodeId:item.erasedNodeId, pricing:item.pricing}));
     const pricing = reuse ? {status:'priced',currency:'USD',costUsd:0,detail:'复用净画面'}
       : items.length === 1 ? items[0].pricing : items.every(item => item.pricing.status === 'priced')
       ? { status:'priced', currency:'USD', costUsd:items.reduce((n, item) =>
         n + (item.pricing.status === 'priced' ? Math.round(item.pricing.costUsd * 1e6) : 0), 0) / 1e6 }
       : { status:'unpriced', detail:'部分源片时长待定' };
     const receipt = reuse ? { erasedVideoUrl:reuse, reusedCleanVideo:true }
-      : items.length === 1 ? { erasedVideoUrl:items[0].erasedVideoUrl } : { erasedVideos:items };
+      : items.length === 1 ? { erasedVideoUrl:items[0].erasedVideoUrl, erasedNodeId:items[0].erasedNodeId } : { erasedVideos:items };
     return { ...outcome, content: JSON.stringify({ ...JSON.parse(outcome.content), subtitleErased:true, ...receipt, pricing }) };
   } catch (error) {
     await Promise.all(created.map(discard => discard()));
@@ -1236,7 +1256,34 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
   }
 }
 
-async function runComposite(ctx: LiveToolContext, args: Record<string, unknown>, prepareVideoTracks?: PrepareVideoTracks): Promise<LiveToolOutcome> {
+type CleanTracks = {
+  prepare: PrepareVideoTracks;
+  lookup: NonNullable<Parameters<typeof exportCanvasTimeline>[0]['cleanTrack']>;
+  committed: () => void;
+};
+
+async function exportProject(ctx: LiveToolContext, args: Record<string, unknown>, id: string, tracks?: CleanTracks, adoptOutputId?: string) {
+  const draft = args.timelineSpec !== undefined ? draftTimelineProject(ctx, args, id).node : undefined;
+  const projectNodeId = draft?.id || id;
+  if (!projectNodeId) throw new Error('导出需要 projectNodeId 或 timelineSpec');
+  let mutation: ReturnType<typeof ctx.patchCanvas> | undefined;
+  const result = await exportCanvasTimeline({
+    projectRoot:ctx.visionRoot, canvasId:ctx.canvasId, projectId:projectNodeId, draft, adoptOutputId,
+    title:compositeTitle(args.title), prepareVideoTracks:tracks?.prepare, cleanTrack:tracks?.lookup,
+    expectedRevision:args.expectedRevision as number | undefined,
+    access:{ db:ctx.db!, userId:ctx.userId, signal:ctx.signal },
+    commit(ops, guard) {
+      mutation = ctx.patchCanvas(ops, guard);
+      tracks?.committed();
+      return mutation;
+    },
+  });
+  if (mutation) ctx.notifyCanvasMutation(mutation.nodes, mutation.connections, mutation.updated_at);
+  return { content:JSON.stringify({ ok:true, operation:args.operation ?? 'legacy', type:'video',
+    projectNodeId, nodeId:result.outputNodeId, ...result }) };
+}
+
+async function runComposite(ctx: LiveToolContext, args: Record<string, unknown>, tracks?: CleanTracks): Promise<LiveToolOutcome> {
   const operation = args.operation === undefined ? 'legacy' : args.operation;
   if ((args.mode === 'save_project' || args.mode === 'export') && args.mode !== operation) {
     throw new Error('composite_video 的 mode 与 operation 冲突，请只传 operation。');
@@ -1253,18 +1300,7 @@ async function runComposite(ctx: LiveToolContext, args: Record<string, unknown>,
       return { content: JSON.stringify({ ok:true, operation, type:'timeline', projectNodeId:saved.id,
         outputNodeId:saved.outputNodeId, ...receipt }) };
     }
-    const saved = args.timelineSpec !== undefined ? saveTimelineProject(ctx, args, id) : undefined;
-    const projectNodeId = saved?.id || id;
-    if (!projectNodeId) throw new Error('导出需要 projectNodeId 或 timelineSpec');
-    const result = await exportCanvasTimeline({
-      projectRoot:ctx.visionRoot, canvasId:ctx.canvasId, projectId:projectNodeId, prepareVideoTracks,
-      expectedRevision:saved?.revision ?? (args.expectedRevision as number | undefined),
-      access:{ db:ctx.db!, userId:ctx.userId, signal:ctx.signal },
-    });
-    const fresh = readCanvasDoc(ctx);
-    ctx.notifyCanvasMutation(fresh.nodes.filter(n => n.id === projectNodeId || n.id === result.outputNodeId),
-      fresh.connections, result.updated_at);
-    return { content:JSON.stringify({ ok:true, operation, type:'video', projectNodeId, nodeId:result.outputNodeId, ...result }) };
+    return exportProject(ctx, args, id, tracks);
   }
   if (operation !== 'legacy') throw new Error('composite_video 的 operation 无效');
   const { nodes, connections } = readCanvasDoc(ctx);
@@ -1278,7 +1314,7 @@ async function runComposite(ctx: LiveToolContext, args: Record<string, unknown>,
   const rawVideos = objectArgs(args, 'videoList');
   if (!rawVideos.length) throw new Error('composite_video 需要 videoList');
   if (rawVideos.length !== 1 && (args.startSec != null || args.endSec != null)) throw new Error('多段请分别指定裁剪区间');
-  if (prepareVideoTracks && (rawVideos.length !== (args.videoList as unknown[]).length
+  if (tracks && (rawVideos.length !== (args.videoList as unknown[]).length
     || rawVideos.some(item => typeof item.sourceVideoPath !== 'string' || !item.sourceVideoPath.trim()))) {
     throw new Error('请指定有效的源视频');
   }
@@ -1288,34 +1324,71 @@ async function runComposite(ctx: LiveToolContext, args: Record<string, unknown>,
       || !Number.isFinite(Number(value))) throw new Error('裁剪秒数无效');
     return Number(value);
   };
+  const captions = args.captions === undefined ? undefined : normalizeTimelineCaptions(args.captions);
+  const keepVideoAudio = args.keepVideoAudio === undefined ? true : Boolean(args.keepVideoAudio);
+  const videoList = rawVideos.map((item) => ({
+    sourceVideoPath: String(item.sourceVideoPath || ''),
+    startPosition: cut(item.startPosition ?? item.startSec ?? args.startSec) ?? 0,
+    endPosition: cut(item.endPosition ?? item.endSec ?? args.endSec),
+    ...(item.volume === undefined ? {} : { volume: Number(item.volume) }),
+    ...(item.decibel === undefined ? {} : { decibel: Number(item.decibel) }),
+    ...(item.audioOffsetSec === undefined ? {} : { audioOffsetSec: Number(item.audioOffsetSec) }),
+    ...(item.fadeInSec === undefined ? {} : { fadeInSec: Number(item.fadeInSec) }),
+    ...(item.fadeOutSec === undefined ? {} : { fadeOutSec: Number(item.fadeOutSec) }),
+  }));
+  const audioList = objectArgs(args, 'audioList').map((item) => ({
+    sourceAudioPath: String(item.sourceAudioPath || ''),
+    startTime: Number(item.startTime) || 0,
+    endTime: item.endTime === undefined ? undefined : Number(item.endTime),
+    ...(item.sourceStartSec === undefined ? {} : { sourceStartSec: Number(item.sourceStartSec) }),
+    ...(item.sourceEndSec === undefined ? {} : { sourceEndSec: Number(item.sourceEndSec) }),
+    ...(item.volume === undefined ? {} : { volume: Number(item.volume) }),
+    ...(item.decibel === undefined ? {} : { decibel: Number(item.decibel) }),
+    ...(item.fadeInSec === undefined ? {} : { fadeInSec: Number(item.fadeInSec) }),
+    ...(item.fadeOutSec === undefined ? {} : { fadeOutSec: Number(item.fadeOutSec) }),
+  }));
+  const matchingSource = (url:string, kind:'video'|'audio') => {
+    if (!ctx.db) return;
+    const path = checkedUploadPath(url, ctx);
+    const exact = nodes.find(n => timelineSourceKind(n) === kind && timelineSourceUrl(n) === path);
+    if (exact) return exact;
+    return nodes.find(n => {
+      if (timelineSourceKind(n) !== kind) return false;
+      try { return checkedUploadPath(timelineSourceUrl(n), ctx) === path; }
+      catch { return false; }
+    });
+  };
+  const sources = videoList.map(item => matchingSource(item.sourceVideoPath, 'video'));
+  const title = compositeTitle(args.title);
+  const sourceTitle = compositeTitle(sources[0]?.title);
+  const outputTitle = title || (sourceTitle ? Array.from(sourceTitle).slice(0,76).join('') + '｜剪辑版' : '成片拼接');
+  const edited = tracks || captions?.length || videoList.some(v => v.startPosition !== 0 || v.endPosition !== undefined);
+  if (args.eraseSubtitles === true && !sources.every(Boolean)) {
+    throw Object.assign(new Error('该视频不属于当前画布'), {status:403});
+  }
+  if (edited && sources.every(Boolean)) {
+    const timelineSpec = {
+      schemaVersion:1, keepVideoAudio, captions,
+      width:args.width == null ? undefined : Number(args.width), height:args.height == null ? undefined : Number(args.height),
+      fps:args.fps == null ? undefined : Number(args.fps),
+      clips:videoList.map(({sourceVideoPath,startPosition,endPosition,...mix},i) => ({
+        clipId:'clip-'+(i+1), sourceNodeId:sources[i]!.id, inSec:startPosition, outSec:endPosition, ...mix,
+      })),
+      audioTracks:audioList.map(({sourceAudioPath,endTime,...mix},i) => {
+        const audio = matchingSource(sourceAudioPath,'audio');
+        const length = mix.sourceStartSec === undefined && mix.sourceEndSec === undefined && endTime !== undefined && endTime > mix.startTime
+          ? endTime - mix.startTime : undefined;
+        return { trackId:'audio-'+(i+1), role:'bgm', ...(audio ? {sourceNodeId:audio.id} : {sourcePath:checkedUploadPath(sourceAudioPath,ctx)}),
+          ...mix, sourceEndSec:mix.sourceEndSec ?? length };
+      }),
+    };
+    return exportProject(ctx, { title:outputTitle, timelineSpec }, '', tracks, resolvedReuseId || undefined);
+  }
   const composite = await compositeVideos({
-    ...scopedPostProduction(ctx.visionRoot, ctx), prepareVideoTracks,
-    captions: args.captions === undefined ? undefined : normalizeTimelineCaptions(args.captions),
-    timelineCuts: !!prepareVideoTracks || args.startSec != null || args.endSec != null
+    ...scopedPostProduction(ctx.visionRoot, ctx), prepareVideoTracks:tracks?.prepare, captions, keepVideoAudio,
+    timelineCuts: !!tracks || args.startSec != null || args.endSec != null
       || rawVideos.some(v => v.startSec != null || v.endSec != null),
-    width:Number(args.width), height:Number(args.height), fps:Number(args.fps),
-    keepVideoAudio: args.keepVideoAudio === undefined ? true : Boolean(args.keepVideoAudio),
-    videoList: rawVideos.map((item) => ({
-      sourceVideoPath: String(item.sourceVideoPath || ''),
-      startPosition: cut(item.startPosition ?? item.startSec ?? args.startSec) ?? 0,
-      endPosition: cut(item.endPosition ?? item.endSec ?? args.endSec),
-      ...(item.volume === undefined ? {} : { volume: Number(item.volume) }),
-      ...(item.decibel === undefined ? {} : { decibel: Number(item.decibel) }),
-      ...(item.audioOffsetSec === undefined ? {} : { audioOffsetSec: Number(item.audioOffsetSec) }),
-      ...(item.fadeInSec === undefined ? {} : { fadeInSec: Number(item.fadeInSec) }),
-      ...(item.fadeOutSec === undefined ? {} : { fadeOutSec: Number(item.fadeOutSec) }),
-    })),
-    audioList: objectArgs(args, 'audioList').map((item) => ({
-      sourceAudioPath: String(item.sourceAudioPath || ''),
-      startTime: Number(item.startTime) || 0,
-      endTime: item.endTime === undefined ? undefined : Number(item.endTime),
-      ...(item.sourceStartSec === undefined ? {} : { sourceStartSec: Number(item.sourceStartSec) }),
-      ...(item.sourceEndSec === undefined ? {} : { sourceEndSec: Number(item.sourceEndSec) }),
-      ...(item.volume === undefined ? {} : { volume: Number(item.volume) }),
-      ...(item.decibel === undefined ? {} : { decibel: Number(item.decibel) }),
-      ...(item.fadeInSec === undefined ? {} : { fadeInSec: Number(item.fadeInSec) }),
-      ...(item.fadeOutSec === undefined ? {} : { fadeOutSec: Number(item.fadeOutSec) }),
-    })),
+    width:Number(args.width), height:Number(args.height), fps:Number(args.fps), videoList, audioList,
   });
   const media = {
     url: composite.videoUrl,
@@ -1331,13 +1404,13 @@ async function runComposite(ctx: LiveToolContext, args: Record<string, unknown>,
     : undefined;
   const node: Record<string, unknown> = {
     id: resolvedReuseId && existingReuseNode ? resolvedReuseId : nextRuntimeId('vid'),
-    type: 'video', title: '成片拼接', runStatus: 'done', model: 'ffmpeg', ...media,
+    type: 'video', title: outputTitle, runStatus: 'done', model: 'ffmpeg', ...media,
   };
   let patched: ReturnType<typeof ctx.patchCanvas>;
   try {
     ctx.signal?.throwIfAborted();
     if (existingReuseNode) {
-      patched = ctx.patchCanvas([{ op:'patch_node', nodeId:resolvedReuseId, patch:{runStatus:'done', model:'ffmpeg', ...media} }]);
+      patched = ctx.patchCanvas([{ op:'patch_node', nodeId:resolvedReuseId, patch:{runStatus:'done', model:'ffmpeg', ...(title ? {title} : {}), ...media} }]);
     } else {
       const {x, y} = ctx.resolveCleanNodePosition(node, nodes, connections);
       Object.assign(node, {x, y});

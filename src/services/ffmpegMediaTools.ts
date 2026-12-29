@@ -593,7 +593,7 @@ export const postProductionTools = [
         type: 'object',
         properties: {
           operation: { type: 'string', enum: ['legacy', 'save_project', 'export'], default: 'legacy' },
-          eraseSubtitles: { type: 'boolean', description: '默认 false。仅用户明确同意付费擦除硬字幕后设为 true，每个不同源视频按全片秒数发单一次，保留原声。失败或超时禁止重试。仅 legacy/export。' },
+          eraseSubtitles: { type: 'boolean', description: '默认 false。仅用户明确同意付费擦除硬字幕后设为 true，每个不同源视频按全片秒数发单一次，保留原声。同轮失败或超时禁止自动重试；仅在用户明确确认已核查上游状态并再次授权后，方可在新一轮显式发起。仅 legacy/export。' },
           erasedVideoUrl: { type: 'string', description: '单源复用已返回的净画面，仍传原片以保留声音。不要再设 eraseSubtitles=true。' },
           captions: { ...captionSchema, description: 'legacy 成片轴字幕。工程导出请用 timelineSpec.captions。' },
           startSec: { type: 'number', description: 'legacy 单段源内裁入秒数。' },

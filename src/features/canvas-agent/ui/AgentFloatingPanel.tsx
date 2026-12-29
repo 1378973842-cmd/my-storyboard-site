@@ -2427,7 +2427,7 @@ export function AgentFloatingPanel({
   const handleAgentEvent = useCallback(
     (assistantId: string, event: CanvasAgentStreamEvent, streamId?: number, planReply = false) => {
       if (streamId !== undefined && activeStreamIdRef.current !== streamId) return;
-      if (event.type === 'meta' || event.type === 'artifacts_updated' || event.type === 'done') {
+      if (event.type === 'meta' || event.type === 'artifacts_updated' || event.type === 'ask' || event.type === 'done') {
         const progress = event.taskProgress;
         if (progress) setProgressCards(cards => placeProgress(cards, assistantId, progress));
       }
