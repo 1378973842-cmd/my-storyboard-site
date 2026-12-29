@@ -27,13 +27,20 @@ function inputArgs(file: string, { startSec = 0, endSec }: Interval) {
   return [...LOCAL_MEDIA_ARGS, '-ss', String(startSec), ...(endSec === undefined ? [] : ['-t', String(endSec - startSec)]), '-i', file];
 }
 
+// 调用方持有 FFmpeg 队列名额。单文件检视一次读取时长和音轨，避免重复启动 ffprobe。
+async function probeStream(file: string, signal?: AbortSignal) {
+  const info = JSON.parse(await runMediaProcess(FFPROBE, ['-v', 'error', '-select_streams', 'a:0',
+    '-show_entries', 'stream=index:format=duration', '-of', 'json', ...LOCAL_MEDIA_ARGS, file], 30_000, signal));
+  return { duration: Number(info.format?.duration), hasAudioStream: !!info.streams?.length };
+}
+
 // astats 的 -inf 表示数字静音，用 null 表达。不能把 0 dB（满幅）当作静音。
-export function probeAudioLoudness(filePath: string, signal?: AbortSignal, options: Interval = {}): Promise<AudioLoudnessInfo> {
+export function probeAudioLoudness(filePath: string, signal?: AbortSignal, options: Interval = {},
+  stream?: Awaited<ReturnType<typeof probeStream>>): Promise<AudioLoudnessInfo> {
   const input = inputArgs(filePath, options);
   return runFfmpegTask(async () => {
-    const stream = await runMediaProcess(FFPROBE, ['-v', 'error', '-select_streams', 'a:0',
-      '-show_entries', 'stream=index', '-of', 'csv=p=0', ...LOCAL_MEDIA_ARGS, filePath], 30_000, signal);
-    if (!stream.trim()) return { hasAudioStream: false, hasSignal: false, meanVolumeDb: null, maxVolumeDb: null };
+    const info = stream ?? await probeStream(filePath, signal);
+    if (!info.hasAudioStream) return { hasAudioStream: false, hasSignal: false, meanVolumeDb: null, maxVolumeDb: null };
     const log = await runMediaProcess(FFMPEG, ['-nostdin', '-hide_banner', '-nostats', ...input,
       '-map', '0:a:0', '-af', 'astats=measure_perchannel=none:measure_overall=Peak_level+RMS_level',
       '-f', 'null', '-'], 60_000, signal, undefined, 'stderr');
@@ -190,6 +197,88 @@ async function wavSlice(file: string, interval: Interval, signal: AbortSignal) {
   }
 }
 
+const MAX_AUDIO_SECONDS = 300;
+type MediaAnalysisOptions = Interval & { signal?: AbortSignal; timeoutMs?: number; transcribe?: boolean };
+
+/** 切片零点对应源内起点或目标工程的剪入点。只有实测有信号才提取 WAV。 */
+async function analyzeInterval(file: string, interval: Required<Interval>, signal: AbortSignal,
+  transcribe: Transcriber | null, options: { offset: number; limit?: number; verify?: () => void;
+    stream?: Awaited<ReturnType<typeof probeStream>> }) {
+  const { offset, limit = Infinity, verify, stream } = options;
+  const loudness = await probeAudioLoudness(file, signal, interval, stream);
+  signal.throwIfAborted();
+  const segments: TranscriptSegment[] = [];
+  if (!transcribe || !loudness.hasSignal) return { loudness, segments };
+  const wav = await wavSlice(file, interval, signal);
+  signal.throwIfAborted();
+  verify?.();
+  // 适配器即使忽略取消信号也不能阻塞当前请求。原生 fetch 同时会终止上传。
+  let cancel: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    cancel = () => reject(signal.reason);
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+  let parsed: ReturnType<typeof parseVerboseTranscript>;
+  try {
+    const payload = await Promise.race([transcribe(wav, signal), cancelled]);
+    signal.throwIfAborted();
+    parsed = parseVerboseTranscript(payload, interval.endSec - interval.startSec);
+  } catch (error) {
+    signal.throwIfAborted();
+    // 时间线请求沿用原始错误语义。独立检视可继续展示已测响度，但不能推断没有对白。
+    if (!stream) throw error;
+    throw Object.assign(new Error('转写服务未返回有效结果'), { status: 502, loudness });
+  } finally {
+    signal.removeEventListener('abort', cancel!);
+  }
+  const shift = <T extends { startSec: number; endSec: number }>(item: T) => ({
+    ...item, startSec: shiftedTime(item.startSec, offset), endSec: Math.min(limit, shiftedTime(item.endSec, offset)),
+  });
+  for (const segment of parsed.segments) {
+    const moved = shift(segment);
+    if (moved.startSec >= moved.endSec) continue;
+    if (segment.words) moved.words = segment.words.map(shift).filter(w => w.startSec < w.endSec);
+    segments.push(moved);
+  }
+  return { loudness, segments, language: parsed.language };
+}
+
+function transcriptResult(configured: boolean, loudness: AudioLoudnessInfo, segments: TranscriptSegment[],
+  language?: string): AudioTranscriptResult & { captions: TimelineCaption[] } {
+  segments.sort(ordered);
+  return { configured, loudness, language, segments, wordLines: wordLines(segments),
+    hasSpeech: !!segments.length, captions: buildCaptionsFromTranscript(segments) };
+}
+
+/** 文件检视返回源视频绝对秒数。未给终点时最多分析前 300 秒，并明确告知是否截窗。 */
+export async function transcribeMediaFile(filePath: string, options: MediaAnalysisOptions = {},
+  transcriber = options.transcribe === false ? null : createTranscriber()) {
+  const { startSec = 0, endSec, timeoutMs = 180_000 } = options;
+  if (!Number.isFinite(startSec) || startSec < 0 || (endSec !== undefined && !validRange(startSec, endSec))) {
+    fail(400, '音频分析区间无效');
+  }
+  if (endSec !== undefined && endSec - startSec > MAX_AUDIO_SECONDS) fail(413, '单次音频分析最多 300 秒');
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) fail(400, '音频分析超时参数无效');
+  const signal = mediaDeadline(options.signal, timeoutMs);
+  try {
+    signal.throwIfAborted();
+    // 不信任画布节点上可能过期的 duration，避免把越过文件末尾的秒数交给模型。
+    const stream = await runFfmpegTask(() => probeStream(filePath, signal), { signal });
+    const { duration } = stream;
+    if (!Number.isFinite(duration) || duration <= 0) fail(422, '无法读取媒体时长');
+    if (startSec >= duration) fail(400, '音频分析起点超出媒体时长');
+    const interval = { startSec, endSec: Math.min(duration, endSec ?? startSec + MAX_AUDIO_SECONDS) };
+    const active = options.transcribe === false ? null : transcriber;
+    const part = await analyzeInterval(filePath, interval, signal, active, { offset: startSec, stream });
+    return { ...transcriptResult(!!active, part.loudness, part.segments, part.language), duration,
+      audioWindow: { ...interval, limited: endSec === undefined && interval.endSec < duration } };
+  } catch (error) {
+    options.signal?.throwIfAborted();
+    if (signal.aborted) fail(504, '音频分析超时，请缩短片段后重试');
+    throw error;
+  }
+}
+
 function combinedLevels(parts: { duration: number; level: AudioLoudnessInfo }[]): AudioLoudnessInfo {
   if (parts.length === 1) return parts[0].level;
   const peaks = parts.flatMap(p => p.level.maxVolumeDb === null ? [] : [p.level.maxVolumeDb]);
@@ -229,37 +318,21 @@ export async function transcribeCanvasTimeline(request: TranscriptionRequest, tr
     }
     const map = buildTimelineTimecodeMap(spec, durations);
     const rows = map.filter(row => clipId === undefined || spec.clips[row.index].clipId === clipId);
-    if (rows.reduce((n, row) => n + row.durationSec, 0) > 300) fail(413, '单次转写最多 5 分钟，请选择较短的片段');
+    if (rows.reduce((n, row) => n + row.durationSec, 0) > MAX_AUDIO_SECONDS) fail(413, '单次转写最多 5 分钟，请选择较短的片段');
     const levels: { duration: number; level: AudioLoudnessInfo }[] = [];
     const segments: TranscriptSegment[] = [];
     let language: string | undefined;
     for (const row of rows) {
       const file = resolveUploadsMediaPath(projectRoot, urls[row.index], access);
       const interval = { startSec: row.sourceInSec, endSec: row.sourceOutSec };
-      const level = await probeAudioLoudness(file, signal, interval);
-      levels.push({ duration: row.durationSec, level });
-      if (!transcribe || !level.hasSignal) continue;
-      const wav = await wavSlice(file, interval, signal);
-      verify();
-      const parsed = parseVerboseTranscript(await transcribe(wav, signal), row.durationSec);
-      language ||= parsed.language;
-      // WAV 已按源入点切片，ASR 零点即剪入点。对齐导出的原声偏移和成片尾界。
       const offset = Math.max(0, row.outputStartSec + (spec.clips[row.index].audioOffsetSec || 0));
-      const total = map.at(-1)!.outputEndSec;
-      const shift = <T extends { startSec: number; endSec: number }>(item: T) => ({
-        ...item, startSec: shiftedTime(item.startSec, offset), endSec: Math.min(total, shiftedTime(item.endSec, offset)),
-      });
-      for (const segment of parsed.segments) {
-        const moved = shift(segment);
-        if (moved.startSec >= moved.endSec) continue;
-        if (segment.words) moved.words = segment.words.map(shift).filter(w => w.startSec < w.endSec);
-        segments.push(moved);
-      }
+      const part = await analyzeInterval(file, interval, signal, transcribe, { offset, limit: map.at(-1)!.outputEndSec, verify });
+      levels.push({ duration: row.durationSec, level: part.loudness });
+      language ||= part.language;
+      segments.push(...part.segments);
     }
     verify();
-    segments.sort(ordered);
-    return { revision: project.revision, configured: !!transcribe, language, segments, wordLines: wordLines(segments),
-      hasSpeech: !!segments.length, loudness: combinedLevels(levels), captions: buildCaptionsFromTranscript(segments) };
+    return { revision: project.revision, ...transcriptResult(!!transcribe, combinedLevels(levels), segments, language) };
   } catch (error) {
     access.signal?.throwIfAborted();
     if (signal.aborted) fail(504, '音频分析超时，请缩短片段后重试');

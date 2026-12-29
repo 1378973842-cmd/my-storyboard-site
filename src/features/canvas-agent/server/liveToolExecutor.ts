@@ -4,6 +4,7 @@ import { assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../core/operat
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
+import type { Transcriber } from '../../../services/audioTranscription.js';
 import { detectMedia } from '../../../services/mediaSafety.js';
 import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
 import type { CanvasPatchOp } from '../../../services/infiniteCanvasStore.js';
@@ -63,6 +64,7 @@ export type LiveToolContext = {
   visionInputs: string[];
   liveCreatedNodeIds: string[];
   visionRoot: string;
+  transcriber?: Transcriber | null;
   signal?: AbortSignal;
   taskSummary: string;
   memoryItems: Array<{ kind: string; key: string; value: string; source?: string; scope?: 'project' | 'user'; updated_at?: number }>;
@@ -1291,6 +1293,7 @@ async function inspectionFallback(ctx: LiveToolContext, args: Record<string, unk
     ctx.visionRoot,
     ctx.memoryItems,
     { root: process.cwd(), access: ctx.db || ctx.signal ? ctx : undefined, canvasId: ctx.canvasId, taskSummary: ctx.taskSummary, media,
+      transcriber: ctx.transcriber,
       onImage(url, source, nodeId, crop) {
         const node = !args.crop && !crop && nodes.find(item => item.id === nodeId);
         images.push({ url, source, crop, high: args.detail === 'high',

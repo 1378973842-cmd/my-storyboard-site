@@ -13,6 +13,7 @@ import { skillAssistant } from '../core/skillAssistant.js';
 import { recallFromMemoryItems } from './agentMemoryStore.js';
 import { mediaDeadline, runFfmpegTask, runMediaProcess } from './mediaTaskQueue.js';
 import { checkedUploadPath, LOCAL_MEDIA_ARGS, probeTimelineDuration, registerDerivedFile, resolveUploadsMediaPath, type MediaAccess } from '../../../services/ffmpegMediaTools.js';
+import { transcribeMediaFile, type AudioLoudnessInfo, type Transcriber } from '../../../services/audioTranscription.js';
 import { MAX_MEDIA_BYTES, readMediaBytes } from '../../../services/mediaSafety.js';
 import { buildTimelineTimecodeMap, timelineProjectState, timelineSourceUrl } from '../../../lib/timelineSpec.js';
 import type { AgentToolMedia, AIToolDefinition } from '../types.js';
@@ -159,7 +160,9 @@ export type VideoFrameResult = {
   sheetCount: number;
   mode: VideoFrameMode;
   error?: string;
-};
+  audioNodeId?: string;
+  audioError?: string;
+} & Partial<ReturnType<typeof audioForModel>>;
 
 type VideoFrameOptions = {
   access?: MediaAccess;
@@ -170,6 +173,7 @@ type VideoFrameOptions = {
   everyFrame?: boolean;
   everySec?: number;
   mode?: 'grid';
+  audio?: { transcribe: boolean; transcriber?: Transcriber | null };
 };
 
 const VIDEO_URL_KEYS = ['url', 'videoUrl', 'video_url', 'resultUrl', 'result_url', 'mediaUrl', 'media_url', 'src'];
@@ -245,21 +249,32 @@ async function writeContactSheets(framePaths: string[], outDir: string, signal: 
   return sheets;
 }
 
-export function extractVideoFramesForVision(
+/** 模型只收完整词、句和字幕。超预算时保留响度与抽帧，提示分窗继续。 */
+function audioForModel(result: Awaited<ReturnType<typeof transcribeMediaFile>>, transcribe: boolean) {
+  const { loudness: audioLoudness, audioWindow, configured, language, hasSpeech } = result;
+  if (!transcribe) return { audioLoudness, audioWindow };
+  const captions = fitRows(result.captions, 7000);
+  // 词时间已在 wordLines 中给出，避免在 segments 中重复展开。
+  const segments = fitRows(result.segments.map(({ startSec, endSec, text }) => ({ startSec, endSec, text })), 3000);
+  const wordLines = fitRows(result.wordLines, 6000);
+  const truncated = audioWindow.limited || captions.length < result.captions.length
+    || segments.length < result.segments.length || wordLines.length < result.wordLines.length;
+  // 超长单句按完整词回传，连同 JSON 转义一起计入预算，不能剪断时间戳。
+  if (!wordLines.length && result.wordLines.length) {
+    const words = result.segments.find(s => s.words?.length)?.words || [];
+    const prefix = fitRows(words.map(w => w.word + '@' + w.startSec + '-' + w.endSec), 5000);
+    if (prefix.length) wordLines.push(prefix.join(' '));
+  }
+  return { audioLoudness, audioWindow, configured, hasSpeech, language: language?.slice(0, 64), segments, wordLines, captions,
+    ...(truncated ? { truncated: true, hint: '转写只返回部分内容，请缩小 startSec/endSec 分窗检视。' } : {}) };
+}
+
+export async function extractVideoFramesForVision(
   visionRoot: string,
   canvasNodes: NodeLike[],
   options: VideoFrameOptions = {},
 ): Promise<VideoFrameResult> {
-  const signal = mediaDeadline(options.access?.signal, 120_000);
-  return runFfmpegTask(() => extractVideoFramesForVisionUnlocked(visionRoot, canvasNodes, options, signal), { signal });
-}
-
-async function extractVideoFramesForVisionUnlocked(
-  visionRoot: string,
-  canvasNodes: NodeLike[],
-  options: VideoFrameOptions,
-  signal: AbortSignal,
-): Promise<VideoFrameResult> {
+  const signal = mediaDeadline(options.access?.signal, options.audio?.transcribe ? 180_000 : 120_000);
   const videos = canvasNodes.filter((n) => String(n.type || '') === 'video');
   const videoCandidates = videos.reverse().filter((n) => Boolean(videoNodeUrl(n)));
   const latest = videoCandidates.find((n) => isVideoLikeUrl(videoNodeUrl(n))) || videoCandidates[0];
@@ -271,17 +286,41 @@ async function extractVideoFramesForVisionUnlocked(
   try {
     let file: string;
     if (/^https?:\/\//i.test(source)) {
-      const buffer = await downloadVisionMedia(source, signal);
-      if (!buffer.length) throw new Error('远程视频为空');
       file = join(scratch, 'input.mp4');
-      writeFileSync(file, buffer);
+      await runFfmpegTask(async () => {
+        const buffer = await downloadVisionMedia(source, signal);
+        if (!buffer.length) throw new Error('远程视频为空');
+        writeFileSync(file, buffer);
+      }, { signal });
     } else {
       file = resolveUploadsMediaPath(visionRoot, source, options.access);
     }
-    return await extractFramesFromFile(file, latest, visionRoot, scratch, options, signal);
+    // 音频与抽帧共用本次鉴权后的文件。分别排队，避免并发上限为 1 时嵌套等待。
+    let audio: Partial<VideoFrameResult> = {};
+    let frameNode = latest;
+    if (options.audio) {
+      const startSec = options.startSec ?? 0;
+      const endSec = options.everyFrame && !options.atSec?.length
+        ? Math.min(options.endSec ?? Infinity, startSec + 4) : options.endSec;
+      try {
+        const result = await transcribeMediaFile(file, { signal, startSec, endSec, transcribe: options.audio.transcribe },
+          options.audio.transcriber);
+        frameNode = { ...latest, duration: result.duration };
+        audio = { audioNodeId: String(latest.id), ...audioForModel(result, options.audio.transcribe) };
+      } catch (error) {
+        signal.throwIfAborted();
+        if ([400, 403, 413].includes(Number((error as { status?: number }).status))) throw error;
+        // 音频解码或转写失败不应影响原有的视觉检视，也不能误报为静音。
+        const { loudness } = error as { loudness?: AudioLoudnessInfo };
+        audio = { audioNodeId: String(latest.id), audioLoudness: loudness,
+          audioError: loudness ? '转写服务未返回有效结果，无法判断对白。' : '音频分析失败，无法判断对白，请缩短检视区间后重试。' };
+      }
+    }
+    const frames = await runFfmpegTask(() => extractFramesFromFile(file, frameNode, visionRoot, scratch, options, signal), { signal });
+    return { ...frames, ...audio };
   } catch (error) {
     signal.throwIfAborted();
-    if ([403, 413].includes(Number((error as { status?: number }).status))) throw error;
+    if ([400, 403, 413].includes(Number((error as { status?: number }).status))) throw error;
     return { frames: [], frameTimestamps: [], frameCount: 0, sheetCount: 0,
       mode: options.mode === 'grid' ? 'grid' : 'overview', error: sanitizeErrorForModel(error) };
   } finally {
@@ -626,13 +665,14 @@ export const runtimeInspectionTools: AIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'view_video',
-      description: '三步视频质检：默认全片均匀 8 帧概览；传 everyFrame=true + startSec/endSec 做最多 4 秒窄窗高密度逐帧（自动拼 4×4 接触表）；传 atSec 数组做最多 8 个定点精查。',
+      description: '三步视频质检：默认全片均匀 8 帧概览；传 everyFrame=true + startSec/endSec 做最多 4 秒窄窗高密度逐帧（自动拼 4×4 接触表）；传 atSec 数组做最多 8 个定点精查。默认仅测音频响度，hasSignal 不等于存在对白。',
       parameters: {
         type: 'object',
         properties: {
           nodeIds: { type: 'array', items: { type: 'string' } },
-          startSec: { type: 'number', description: '窄窗起点（秒）。' },
-          endSec: { type: 'number', description: '窄窗终点（秒）；窗口超过 4 秒自动截断到 startSec + 4。' },
+          transcribeAudio: { type: 'boolean', description: '核验对白、口型或准备字幕时显式设为 true，获取源视频绝对秒数的 wordLines 与 captions 草案。默认 false。未配置 ASR 返回 configured: false；无音轨或静音不转写。' },
+          startSec: { type: 'number', description: '音频分析或逐帧窄窗起点（秒），默认 0。' },
+          endSec: { type: 'number', description: '分析终点（秒）。音频最多 300 秒，省略时取到片尾或 300 秒；逐帧模式画面和音频均最多 4 秒。' },
           atSec: { type: 'array', items: { type: 'number' }, description: '定点精查秒数，最多 8 个；也可用别名 at_sec。' },
           everyFrame: { type: 'boolean', description: '窄窗逐帧模式；也可用别名 every_frame。' },
           every_frame: { type: 'boolean', description: 'everyFrame 的兼容别名。' },
@@ -855,7 +895,7 @@ export async function executeInspectionTool(
   visionInputs: string[],
   visionRoot: string,
   memoryItems: Array<{ kind: string; key: string; value: string; source?: string; scope?: 'project' | 'user'; updated_at?: number }> = [],
-  context: { access?: MediaAccess; root?: string; canvasId?: string; taskSummary?: string; media?: AgentToolMedia[];
+  context: { access?: MediaAccess; transcriber?: Transcriber | null; root?: string; canvasId?: string; taskSummary?: string; media?: AgentToolMedia[];
     onImage?: (url: string, source: string, nodeId: string, crop: number[] | null) => void } = {},
 ): Promise<string> {
   let args: Record<string, unknown> = {};
@@ -994,6 +1034,19 @@ export async function executeInspectionTool(
     return JSON.stringify({ nodes: summary(), images: imageMeta, ...(crop ? { crop } : {}) });
   }
   if (call.function.name === 'frame_grid' || call.function.name === 'view_video') {
+    const view = call.function.name === 'view_video';
+    if (view && args.transcribeAudio !== undefined && typeof args.transcribeAudio !== 'boolean') {
+      throw Object.assign(new Error('transcribeAudio 必须为布尔值'), { status: 400 });
+    }
+    if (view && args.transcribeAudio && !nodeIds.length) {
+      throw Object.assign(new Error('转写需明确指定视频节点 nodeIds'), { status: 400 });
+    }
+    const startSec = args.startSec ?? args.start_sec;
+    const endSec = args.endSec ?? args.end_sec;
+    if (view && ((startSec !== undefined && (typeof startSec !== 'number' || !Number.isFinite(startSec) || startSec < 0))
+      || (endSec !== undefined && (typeof endSec !== 'number' || !Number.isFinite(endSec) || endSec <= Number(startSec ?? 0))))) {
+      throw Object.assign(new Error('视频检视区间无效'), { status: 400 });
+    }
     const rawAtSec = args.atSec ?? args.at_sec;
     const atSec = Array.isArray(rawAtSec)
       ? rawAtSec.map(Number).filter((value) => Number.isFinite(value) && value >= 0).slice(0, 8)
@@ -1002,15 +1055,18 @@ export async function executeInspectionTool(
     const videoResult = await extractVideoFramesForVision(visionRoot, selected, {
       access: context.access,
       media: context.media,
-      startSec: Number(args.startSec ?? args.start_sec),
-      endSec: Number(args.endSec ?? args.end_sec),
+      audio: view ? { transcribe: args.transcribeAudio === true, transcriber: context.transcriber } : undefined,
+      startSec: startSec === undefined ? undefined : Number(startSec),
+      endSec: endSec === undefined ? undefined : Number(endSec),
       atSec,
       everyFrame: call.function.name === 'view_video' && everyFrame,
       everySec: Number(args.every_sec ?? args.everySec),
       mode: call.function.name === 'frame_grid' ? 'grid' : undefined,
     });
     for (const f of videoResult.frames) if (!visionInputs.includes(f)) visionInputs.push(f);
-    return JSON.stringify({ nodes: summary(), ...videoResult });
+    const rows = summary();
+    const nodes = view && args.transcribeAudio ? fitRows(rows, 4500) : rows;
+    return JSON.stringify({ nodes, ...videoResult, ...(nodes.length < rows.length ? { truncated: true } : {}) });
   }
   if (call.function.name === 'search_canvas_nodes') {
     const query = String(args.query || '').toLowerCase();
