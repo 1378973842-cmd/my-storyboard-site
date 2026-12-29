@@ -397,11 +397,10 @@ export function liveDecisionCalls(calls: ToolCall[], stoppedForDecision: boolean
   return stoppedForDecision ? calls.filter(call => isLiveStopTool(call.function.name)) : [];
 }
 
-// 保存工程只是一笔画布编辑。必须让模型读到真实 ID 和修订号，再决定是否导出。
+// 保存与导出都要回填真实 ID，成功导出后允许同轮继续 view_video 复核。
 export function terminalAgentCall(call: Pick<ToolCall, 'function'>) {
   const name = call.function.name;
-  return name === 'ask_user' || name === 'trigger_skill_execution'
-    || (name === 'composite_video' && safeArgs(call as ToolCall).operation !== 'save_project');
+  return name === 'ask_user' || name === 'trigger_skill_execution';
 }
 
 /** 原素材只读；单条无剪裁、混音等操作时直接交付原片。 */
@@ -2269,11 +2268,12 @@ export function registerCanvasAgentRoutes(
         useTools: useTools && !closing, includeThinking,
         message: opening && !automatic ? turnMessage : '',
         planning: opening && (revising || explicitProductionSkill || splitPlanFirst),
+        hasExistingVideo: opening && !automatic && Boolean(existingVideoNode),
         singleShotModel: opening && !automatic && !regenerate && !requestedPlaybookId && !taskForTurn && !taskBefore
           && !continueJobId && !askAnswer && !askBatch.length && !pendingAsks.length && !confirmedSplit
           && !mappedHistory.length && !existingVideoNode && !selectedNodeIds.length && !currentTurnCitedIds.length
           && !citedIdsForVision.length && !visionInputs.length && !(Array.isArray(body.visionImages) && body.visionImages.length)
-          && videoPlan.selected && !videoPlan.issue && !videoPlan.defaultSplit ? videoPlan.model : undefined,
+          && !videoPlan.issue && !videoPlan.defaultSplit ? videoPlan.model : undefined,
         confirmed: !opening || automatic || Boolean(continueJobId || (!revising && (askAnswer || askBatch.length))),
         reviewTurn: opening && reviewTurn,
         hasImages: feedback?.hasImages || (opening && visionInputs.length > 0
@@ -3259,9 +3259,11 @@ export function registerCanvasAgentRoutes(
       let repairReason = '';
       const viewedByRound = new Map<number, Set<string>>();
       let eraseAttempted = false;
+      let compositeFailed = false;
       const executeLiveInlineTool = async (call: ToolCall) => {
         const name = call.function.name;
         const args = safeArgs(call);
+        if (name === 'composite_video' && compositeFailed) throw new Error('本轮合成已失败，请先核查结果，未自动重试。');
         if (name === 'composite_video' && args.eraseSubtitles === true) {
           if (automatic || regenerate || eraseAttempted) throw new Error('付费字幕擦除禁止自动执行或重复发单，请先核查费用及已有产物。');
           eraseAttempted = true;
@@ -3491,6 +3493,10 @@ export function registerCanvasAgentRoutes(
             const toolArgs = safeArgs(call as unknown as ToolCall);
             const logId = call.id || `live-tool-${toolName}`;
             const isError = liveToolFailure(outcome.content) !== null;
+            if (toolName === 'composite_video' && isError) {
+              compositeFailed = true;
+              terminalToolSeen = true;
+            }
             if (isError && SILENT_RETRY_SAFE_TOOLS.has(toolName)) {
               sendEvent(res, {
                 type: 'tool',
@@ -3525,7 +3531,7 @@ export function registerCanvasAgentRoutes(
         budgetClosingText = liveResult.closingText;
         executedToolThisTurn = liveResult.executedToolThisTurn;
         usedToolCalls = liveResult.usedActionRounds;
-        terminalToolSeen = liveResult.stopReason === 'ask' || liveResult.stopReason === 'run';
+        terminalToolSeen = compositeFailed || liveResult.stopReason === 'ask' || liveResult.stopReason === 'run';
         const liveText = extractTextLlmMessageContent(model, first).trim();
         if (liveText) lastNonEmptyContent = liveText;
         persistedTurnToolMessages = sanitizeTurnToolMessages(liveResult.messages.slice(liveHistoryStart));

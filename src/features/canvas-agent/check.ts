@@ -121,7 +121,7 @@ import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, form
 import { LIVE_DISPATCH_TOOL_NAMES, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
 import { allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady, pauseAfterReview } from './server/registerCanvasAgentRoutes';
-import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, deliveryReceiptText, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
+import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, terminalAgentCall, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, deliveryReceiptText, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
 import { buildDigest, diffDigest } from './server/proactiveObservation';
 import { buildGroupMembershipIndex, canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
@@ -16486,9 +16486,10 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
       assert.equal(init.method,'POST');
       assert.equal(new Headers(init.headers).get('authorization'),'Bearer mock-only');
       if (endpoint === env.uploadPath) {
-        uploads++;
         const part = (init.body as FormData).get('file') as File;
         assert.deepEqual(Buffer.from(await part.arrayBuffer()),readFileSync(file(old)));
+        if (mode === 'upload-error') return new Response('upstream detail',{status:502});
+        uploads++; // 只统计成功上传、可发单的素材。
         return Response.json({data:{download_url:uploaded}});
       }
       if (endpoint === '/openapi/v2/volc-subtitle-erase-pro/video') {
@@ -16503,7 +16504,10 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
       if (mode === 'query-error') return new Response('upstream detail',{status:502});
       if (mode === 'timeout') return Response.json({status:'RUNNING'});
       const urlOut = mode === 'private' ? 'https://[::ffff:127.0.0.1]/file.mp4' : output;
-      return Response.json({status:'SUCCESS',results:[{url:urlOut}]});
+      if (mode === 'rejected') return Response.json({status:'FAILED',errorCode:123,errorMessage:'upstream detail Authorization: Bearer mock-only'});
+      if (mode === 'snake') return Response.json({status:'SUCCESS',data:{video_url:output}});
+      if (mode === 'priority') return Response.json({status:'SUCCESS',results:[{videoUrl:'https://wrong.invalid/1'},{url:output}]});
+      return Response.json({status:'SUCCESS',results:[{videoUrl:urlOut}]});
     },
   };
   ctx.subtitleEraser = (body,context) => eraseVideoSubtitles(body,context,runtime);
@@ -16554,24 +16558,53 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     await assert.rejects(run({...request,captions:[{id:'bad',text:'',startSec:0,endSec:1}]}));
     await assert.rejects(run({...request,operation:'save_project'}),/保存工程/);
     assert.deepEqual([uploads,submits,queries,downloads],[0,0,0,0]);
-    for (mode of ['gateway','query-error','private','redirect','oversize','invalid','timeout']) {
-      const n = submits, q = queries, d = downloads;
-      runtime.timeoutMs = mode === 'timeout' ? 1500 : 10000;
-      runtime.pollMs = mode === 'timeout' ? 300 : 1;
-      const failed = await post();
-      assert.equal(failed.status,mode === 'timeout' ? 504 : 502,mode);
-      assert.doesNotMatch(await failed.text(),/upstream detail|mock-only/);
-      assert.equal(submits,n+1,mode);
-      if (mode === 'query-error') assert.equal(queries,q+1);
-      if (mode === 'private') assert.equal(downloads,d);
+    const logged: {stage:string;taskId?:string;status:number;httpStatus?:number;summary:string}[] = [];
+    const originalError = console.error;
+    console.error = (...args) => {
+      if (args[0] === '[volc-subtitle-erase-pro] failed') logged.push(args[1]);
+      else originalError(...args);
+    };
+    try {
+      const stages = { 'upload-error':'upload', gateway:'submit', 'query-error':'poll', rejected:'poll',
+        private:'download', redirect:'download', oversize:'download', invalid:'download', timeout:'poll' };
+      for (const [scenario,stage] of Object.entries(stages)) {
+        mode = scenario;
+        const n = submits, q = queries, d = downloads, count = logged.length;
+        runtime.timeoutMs = mode === 'timeout' ? 1500 : 10000;
+        runtime.pollMs = mode === 'timeout' ? 300 : 1;
+        const failed = await post();
+        const body = await failed.text();
+        assert.equal(failed.status,mode === 'timeout' ? 504 : 502,mode);
+        assert.equal(logged.length,count+1,mode);
+        const log = logged[count];
+        assert.doesNotMatch(body + JSON.stringify(log),/upstream detail|mock-only|Authorization|Bearer/i);
+        assert.deepEqual([log.stage,log.status],[stage,failed.status]);
+        assert.ok(log.summary && log.summary.length <= 120);
+        if (stage === 'upload' || stage === 'submit') assert.equal(log.taskId,undefined);
+        else {
+          assert.equal(log.taskId,'erase-offline');
+          assert.match(body,/上游任务 erase-offline.*未自动重提/);
+        }
+        assert.equal(submits,n+(stage === 'upload' ? 0 : 1),mode);
+        if (mode === 'query-error') assert.deepEqual([queries,log.httpStatus],[q+1,502]);
+        if (mode === 'rejected') assert.match(log.summary,/任务失败 \[123\]/);
+        if (mode === 'private') assert.equal(downloads,d);
+        assert.deepEqual(snapshot(),initial);
+      }
+      mode = 'abort';
+      runtime.timeoutMs = 10000;
+      runtime.pollMs = 1;
+      await assert.rejects(eraseVideoSubtitles(source,{projectRoot,canvasId,access:{db,userId,signal:abort.signal}},runtime),{name:'AbortError'});
+      assert.equal(logged.at(-1)?.status,499);
       assert.deepEqual(snapshot(),initial);
-    }
-    mode = 'abort';
-    runtime.timeoutMs = 10000;
-    runtime.pollMs = 1;
-    await assert.rejects(eraseVideoSubtitles(source,{projectRoot,canvasId,access:{db,userId,signal:abort.signal}},runtime),{name:'AbortError'});
-    assert.deepEqual(snapshot(),initial);
-    mode = 'ok';
+      mode = 'priority';
+      await assert.rejects(eraseVideoSubtitles(source,{projectRoot,canvasId,access:{db,userId},
+        onCreated() { throw new Error('upstream detail Authorization: Bearer mock-only'); }},runtime),/上游任务 erase-offline/);
+      assert.equal(logged.at(-1)?.stage,'persist');
+      assert.doesNotMatch(JSON.stringify(logged),/upstream detail|mock-only|Authorization|Bearer/i);
+      assert.deepEqual(snapshot(),initial);
+    } finally { console.error = originalError; }
+    mode = 'snake';
     const response = await post({videoUrl:old});
     assert.equal(response.status,200);
     const result = await response.json();
@@ -16582,6 +16615,7 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     assert.equal(JSON.stringify(read()),before);
     console.log('[P3.3] 401/403/400/404/503/502/504、白名单、归属、禁止重定向/内网、无重试、取消和失败零残留通过');
 
+    mode = 'ok';
     // FFmpeg 已完成但画布写回冲突时，净片和最后的合成产物必须一起回收。
     const savedFiles = snapshot(), patch = ctx.patchCanvas;
     ctx.patchCanvas = () => { throw new Error('模拟画布写入冲突'); };
@@ -16622,6 +16656,7 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
       return crossings/0.4;
     });
     assert.ok(hz.every(f=>Math.abs(f-440)<5));
+    console.log('[P3.3.1] videoUrl/video_url 三轨合成、旧 URL 优先、五阶段脱敏、poll 502/504 任务号、单次发单通过');
     const reused = await run({videoList,erasedVideoUrl:edited.erasedVideoUrl});
     assert.ok(reused.reusedCleanVideo && reused.pricing.costUsd===0);
     assert.equal(submits,n+1);
@@ -17478,36 +17513,67 @@ async function checkTimelineAgent(projectRoot: string, db: InstanceType<typeof D
   const output = () => nodes().find(n => n.id === project().outputNodeId)!;
   const progress = () => readProgressSnapshot(db, userId, thread, false)!;
   // 真实聊天路由与工具循环，只有模型响应为离线夹具。回读上轮刚创建的工程 ID。
-  async function deliver(message:string, calls: Array<() => object>) {
+  async function deliver(message:string, calls: Array<() => object>, mode: 'normal'|'review'|'failure' = 'normal') {
     const original = globalThis.Response, argv = process.argv, cwd = process.cwd();
-    let round = 0;
+    const originalFetch = globalThis.fetch, env = process.env;
+    let round = 0, asrCalls = 0;
+    const toolCount = calls.length + Number(mode === 'review');
     try {
       assert.equal(process.env.TEXT_LLM_PROVIDER, 'fake');
       process.chdir(projectRoot);
       process.argv = argv.filter(arg => !arg.includes('check.ts'));
+      if (mode === 'review') {
+        process.env = {...env, ASR_BASE_URL:'https://offline.invalid/v1', ASR_API_KEY:'offline', ASR_MODEL:'fixture'};
+        globalThis.fetch = async url => {
+          assert.equal(String(url),'https://offline.invalid/v1/audio/transcriptions');
+          asrCalls++;
+          return original.json({language:'zh',words:[{word:'雨',start:0.1,end:0.5}]});
+        };
+      }
       globalThis.Response = class extends original {
         constructor(data?: BodyInit | null, init?: ResponseInit) {
           if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
-            assert.ok(round <= calls.length);
-            const args = calls[round++]?.();
+            assert.ok(round <= toolCount);
+            const review = mode === 'review' && round === calls.length;
+            const args = review ? {nodeIds:[output().id],atSec:[0.5],transcribeAudio:true} : calls[round]?.();
+            round++;
             const tool_calls = args ? [{ id:'edit-'+round, type:'function',
-              function:{ name:'composite_video', arguments:JSON.stringify(args) } }] : undefined;
-            const content = args ? '' : '已完成剪辑并交付。[成片](canvas://' + canvasId + '/' + output().id + ')';
+              function:{ name:review ? 'view_video' : 'composite_video', arguments:JSON.stringify(args) } }] : undefined;
+            const content = args ? '' : mode === 'failure' ? '导出失败，未重试。'
+              : '已完成剪辑并交付。[成片](canvas://' + canvasId + '/' + output().id + ')';
             data = JSON.stringify({ choices:[{ finish_reason:args ? 'tool_calls' : 'stop', message:{ content, tool_calls } }] });
           }
           super(data, init);
         }
       };
-      const res = await fetch(base+'/api/canvas-agent/chat', { method:'POST', headers:{'Content-Type':'application/json'},
+      const res = await originalFetch(base+'/api/canvas-agent/chat', { method:'POST', headers:{'Content-Type':'application/json'},
         body:JSON.stringify({ canvasId, conversationId:thread.id, model:'moonshot:kimi-k3.1-pro', approvalMode:'manual', message }) });
       assert.equal(res.status, 200);
       const events = (await res.text()).split('\n').filter(s => s.startsWith('data: ')).map(s => JSON.parse(s.slice(6)));
       assert.deepEqual(events.filter(e => ['ask','proposal','error'].includes(e.type)), []);
-      assert.equal(round, calls.length + 1);
+      assert.equal(round, toolCount + 1);
+      if (mode !== 'normal') {
+        const trace = db.prepare(`SELECT kind,name,ok,args_json FROM canvas_agent_traces WHERE turn_id=(
+          SELECT turn_id FROM canvas_agent_traces WHERE conversation_id=? ORDER BY rowid DESC LIMIT 1) ORDER BY seq`)
+          .all(thread.id) as {kind:string; name:string; ok:number; args_json:string}[];
+        const steps = trace.map(t => t.kind === 'llm' ? JSON.parse(t.args_json).tools : t.name);
+        if (mode === 'failure') {
+          assert.deepEqual(steps,[true,'composite_video',false]);
+          assert.equal(trace[1].ok,0);
+          assert.equal(JSON.parse(trace[2].args_json).phase,'closing');
+          return;
+        }
+        assert.deepEqual(steps,[true,'composite_video',true,'view_video',true]);
+        assert.ok(trace.every(t => t.ok));
+        assert.deepEqual(JSON.parse(trace[3].args_json).nodeIds,[output().id]);
+        assert.equal(asrCalls,1);
+      }
       assert.equal(events.filter(e => e.type === 'tool' && e.log.name === 'composite_video' && e.log.state === 'done').length, calls.length);
       assert.equal(events.find(e => e.type === 'done')?.taskProgress?.status, 'completed');
     } finally {
       globalThis.Response = original;
+      globalThis.fetch = originalFetch;
+      process.env = env;
       process.argv = argv;
       process.chdir(cwd);
     }
@@ -17594,6 +17660,9 @@ async function checkTimelineAgent(projectRoot: string, db: InstanceType<typeof D
   assert.equal(await verifiedVideoUrl(videoPreviewInput(output(),next,nodes())),undefined);
   assert.equal(await verifiedVideoUrl(videoPreviewInput(output(),compositeVersion(output(),nodes())!,nodes())),output().url);
   assert.deepEqual(ctx.liveCreatedNodeIds,[]);
+  await deliver('画面别重做，基于刚才那条视频导出后检查原声与字幕', [() => ({operation:'export',projectNodeId:id})], 'review');
+  await deliver('按旧版工程导出', [() => ({operation:'export',projectNodeId:id,expectedRevision:999})], 'failure');
+  console.log('[P3.3.1] 同轮 export → view_video(transcribeAudio:true) → 交付，导出失败仅文字收口通过');
   const legacy = await run({videoList:[{sourceVideoPath:'/uploads/canvas/test.mp4'}],width:128,height:80,fps:20});
   const probe = process.env.FFPROBE_PATH || createRequire(import.meta.url)('ffprobe-static').path;
   const info = JSON.parse(execFileSync(probe,['-v','error','-select_streams','v:0','-show_streams','-of','json',
@@ -19053,6 +19122,15 @@ function runBatchP24Regression(): void {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
+function roundOneInputs() {
+  const trailerRequest = '帮我做一条 15 秒的 9:16 竖屏悬疑短剧预告：深夜暴雨中的便利店，冷白荧光灯闪烁，一名穿湿透风衣的女子站在收银台前，慢镜头抬头看向玻璃门外模糊的人影，神情骤然紧绷。要求：真人写实电影质感、带中文字幕、不要背景音乐，只在雨声和荧光灯电流声里清晰说出这句台词：“今晚进过这家店的，不止你一个人。”';
+  const localEditRequest = '画面别重做，基于刚才那条视频裁掉 0.8 秒换字幕';
+  return [
+    {message:trailerRequest, singleShotModel:storyboardVideoPlan('', '', trailerRequest).model},
+    {message:localEditRequest, hasExistingVideo:true},
+  ];
+}
+
 // U4.5：收口优先于视觉/归因，工具失败和附图只提升紧接的一次推理。
 function checkTurnReasoning() {
   const budget = (input: Partial<Parameters<typeof resolveTurnReasoningEffort>[0]>) =>
@@ -19070,6 +19148,17 @@ function checkTurnReasoning() {
   for (const safety of [{ planning: true }, { hasImages: true }, { failed: true }, { reviewTurn: true }]) {
     assert.equal(budget({ ...safety, message: shot, singleShotModel }).effort, 'high');
   }
+  const inputs = roundOneInputs();
+  for (const input of inputs) {
+    assert.deepEqual(budget(input),{phase:'execute',effort:'low'});
+    assert.equal(budget({...input,failed:true}).effort,'high');
+    assert.equal(budget({...input,message:input.message + '，请策划长篇分镜'}).effort,'high');
+  }
+  assert.equal(budget({...inputs[0],message:inputs[0].message + '，拆成两个镜头'}).effort,'high');
+  for (const operation of ['legacy','export','save_project']) {
+    assert.equal(terminalAgentCall({function:{name:'composite_video',arguments:JSON.stringify({operation})}}),false);
+  }
+  for (const name of ['ask_user','trigger_skill_execution']) assert.ok(terminalAgentCall({function:{name,arguments:'{}'}}));
   assert.equal(budget({ planning: true }).effort, 'high');
   assert.deepEqual(budget({ reviewTurn: true, confirmed: true }), { phase: 'visual_qa', effort: 'high' });
   assert.equal(budget({ hasImages: true, confirmed: true }).effort, 'high');
@@ -19387,6 +19476,11 @@ async function runSub2ApiRegression(): Promise<void> {
       assert.equal(request.reasoning_effort, message === natural ? 'low' : 'high');
     }
     console.log('[P3.1] mock Kimi single video low, planning/reference/incomplete specs high PASS');
+    for (const input of roundOneInputs()) {
+      const {effort} = resolveTurnReasoningEffort({useTools:true,...input});
+      assert.equal((await sendBudget(defaultModel,true,true,effort)).reasoning_effort,'low');
+    }
+    console.log('[P3.3.1] mock Kimi 短剧预告/局部剪辑 low，长篇分镜/失败归因 high 通过');
     assert.equal((await sendBudget(defaultModel, false, false, 'low', 'high')).reasoning_effort, 'high');
     process.env.MOONSHOT_REASONING_EFFORT = 'max';
     assert.equal((await sendBudget(defaultModel, false, false)).reasoning_effort, 'max');

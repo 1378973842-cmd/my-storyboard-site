@@ -46,21 +46,26 @@ function failureCategory(message: string): string {
 
 export type RoundFeedback = { hasImages: boolean; failed: boolean; repairPlan?: boolean; repairAsk?: boolean; repairTrigger?: boolean };
 
-/** 仅首轮纯文生视频可进入。型号、时长由现有分镜解析校验，缺规格或意图混合仍走规划。 */
+const multiShotPlan = /分镜|多镜|多段|多场|多集|跨镜|长篇|长片|拆段|策划|规划|方案|剧本|脚本|(?:[两二三四五六七八九十2-9]|\d{2,})\s*个?镜头/;
+
+// 单段按当前可用模型验时长和画幅。带明确画面或声音要求时允许采用模型默认分辨率。
 function simpleShot(text: string, model: VideoCapability) {
-  const single = /单镜(?:头)?|一镜到底|单段/.test(text)
-    || /(?:生成|做|制作|创作|拍|直出)\s*(?:一|1)\s*(?:条|支|个)[^，。；\n]{0,32}(?:视频|动画|短片)/.test(text);
-  if (text.length >= 160 || !single || (text.match(/(?:一|1)\s*(?:条|支|个)/g)?.length || 0) > 1
-    || !/(?:做|制|生成|创作|拍|直出).*(?:视频|动画|短片|成片)/.test(text)) return false;
-  if (/不要|不用|不做|并非|无需|取消|参考|图生|首帧|尾帧|上传|素材|看图|验收|质检|对比|返修|修改|重做|重生成|重跑|修复|\{\{|https?:/i.test(text)
-    || /方案|规划|计划|策划|分镜|脚本|剧本|短剧|广告|多|拆|跨镜|转场|拼接|合成|剪辑|连续|分别|然后|再做|复杂|群像|一致性|配音|字幕/.test(text)
+  const directed = /竖屏|横屏|预告|字幕|台词|对白|背景音乐|配乐/.test(text);
+  const single = (/单镜(?:头)?|一镜到底|单段/.test(text) && /(?:做|制|生成|创作|拍|直出).*(?:视频|动画|短片|预告|短剧|成片)/.test(text))
+    || /(?:生成|做|制作|创作|拍|直出)\s*(?:一|1)\s*(?:条|支|个)[^，。；\n]{0,32}(?:视频|动画|短片|预告|短剧)/.test(text)
+    || (directed && /^\s*\d+\s*(?:秒|s\b).{0,28}(?:视频|动画|短片|预告|短剧)/i.test(text));
+  if (!single || /(?:不做|不要|不用|别|无需)\s*(?:再|直接)?(?:做|生成|制作|拍|视频|单镜|一镜到底)/.test(text)) return false;
+  // 台词中的“一个人”不算第二条视频。
+  if (/(?:再|另|又|同时)\s*(?:做|生成|制作|拍|出)|参考|图生|首帧|尾帧|上传|素材|看图|验收|质检|对比|返修|修改|重做|重生成|重跑|修复|\{\{|https?:/i.test(text)
+    || multiShotPlan.test(text) || /计划|广告|拆|转场|拼接|合成|剪辑|连续|分别|复杂|群像|一致性|配音/.test(text)
     || /(?:[两二三四五六七八九十2-9]|\d{2,})\s*(?:个?(?:镜|段|场|视频)|条|支)|[?？]/.test(text)) return false;
   const times = text.match(/[-\d.]+\s*(?:秒|s\b|分钟)/gi);
   const ratios = text.match(/\d+[:：]\d+/g);
-  const sizes = text.match(/(?:native)?\d+(?:p|k)/gi);
-  if (times?.length !== 1 || ratios?.length !== 1 || sizes?.length !== 1 || !/^\d+\s*(?:秒|s)$/i.test(times[0])) return false;
+  const sizes = text.match(/(?:native)?\d+(?:p|k)\b/gi) ?? [];
+  if (times?.length !== 1 || ratios?.length !== 1 || sizes.length > 1 || !/^\d+\s*(?:秒|s)$/i.test(times[0])) return false;
   const seconds = parseInt(times[0], 10);
-  const resolution = model.resolutions.find(r => r.toLowerCase() === sizes[0].toLowerCase());
+  const size = sizes[0] ?? (directed ? model.defaultResolution : '');
+  const resolution = model.resolutions.find(r => r.toLowerCase() === size.toLowerCase());
   return seconds >= model.min && seconds <= Math.min(15, model.max) && !!resolution
     && videoRatios(model, resolution).includes(ratios[0].replace('：', ':'));
 }
@@ -72,6 +77,7 @@ export function resolveTurnReasoningEffort(input: {
   message?: string;
   planning?: boolean;
   singleShotModel?: VideoCapability;
+  hasExistingVideo?: boolean;
   confirmed?: boolean;
   reviewTurn?: boolean;
   hasImages?: boolean;
@@ -79,6 +85,12 @@ export function resolveTurnReasoningEffort(input: {
 }) {
   const text = input.message?.trim() || '';
   if (!input.useTools || input.includeThinking === false) return { phase: 'closing', effort: 'low' } as const;
+  // “别重做，基于刚才的视频…”是局部剪辑。失败归因、审片和明确分镜规划仍按原规则选档。
+  if (input.hasExistingVideo && !input.planning && !input.failed && !input.reviewTurn && !input.hasImages
+    && /裁掉|裁剪|剪掉|剪去|换字幕|改字幕|擦(?:除)?字幕|去字幕|换成新字幕|导出|(?:别重做|不重做|基于刚才).*(?:改|剪|字幕)/.test(text)
+    && !multiShotPlan.test(text) && !/失败|报错|归因|排查|穿帮|接不上|不连贯/.test(text)) {
+    return { phase: 'execute', effort: 'low' } as const;
+  }
   if (input.failed || /失败|报错|归因|排查|返修|修复|跨镜.*(?:修|改|漂移)|穿帮|接不上|不连贯/.test(text)) {
     return { phase: 'repair', effort: 'high' } as const;
   }

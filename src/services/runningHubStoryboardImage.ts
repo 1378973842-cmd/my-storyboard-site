@@ -248,6 +248,8 @@ function extractResultUrl(raw: unknown): string | null {
   const data = (raw as Record<string, unknown>).data;
   if (data && typeof data === "object") containers.push(data as Record<string, unknown>);
 
+  // 视频专用字段仅作兜底，保留原先跨 results、顶层及 data 的 URL 优先级。
+  const videoUrls: unknown[] = [];
   for (const container of containers) {
     let results = container.results ?? container.result ?? container.outputs ?? container.output;
     if (results && typeof results === "object" && !Array.isArray(results)) results = [results];
@@ -255,6 +257,8 @@ function extractResultUrl(raw: unknown): string | null {
       for (const item of results) {
         if (typeof item === "string" && /^https?:\/\//i.test(item)) return item;
         if (item && typeof item === "object") {
+          const { videoUrl, video_url } = item as Record<string, unknown>;
+          videoUrls.push(videoUrl, video_url);
           const u =
             (item as Record<string, unknown>).url ??
             (item as Record<string, unknown>).download_url ??
@@ -263,12 +267,13 @@ function extractResultUrl(raw: unknown): string | null {
         }
       }
     }
+    videoUrls.push(container.videoUrl, container.video_url);
     for (const key of ["url", "download_url", "downloadUrl", "imageUrl", "image_url"]) {
       const v = container[key];
       if (typeof v === "string" && /^https?:\/\//i.test(v)) return v;
     }
   }
-  return null;
+  return videoUrls.find((url): url is string => typeof url === 'string' && /^https?:\/\//i.test(url)) ?? null;
 }
 
 function isTerminalSuccess(status: string): boolean {
@@ -472,7 +477,7 @@ export async function submitAndPollRunningHub(
   submitPath: string,
   body: Record<string, unknown>,
   logTag: string,
-  hooks?: { onUpstreamTaskId?: (taskId: string) => void; onSuccessPayload?: (payload: unknown) => void },
+  hooks?: { onUpstreamTaskId?: (taskId: string) => void; onSuccessPayload?: (payload: unknown) => void; onPollStart?: () => void },
   transport?: RunningHubTransport,
 ): Promise<string> {
   const deadline = transport?.deadline ?? Date.now() + Number(process.env.STORYBOARD_IMAGE_TIMEOUT_MS || 1800000);
@@ -487,9 +492,9 @@ export async function submitAndPollRunningHub(
   const submitRaw = await postRunningHubSubmission(env, submitPath, body, transport);
   transport?.signal.throwIfAborted();
   const status = queryStatus(submitRaw);
-  if (transport && (isTerminalFailed(status) || status === "-1")) throw new Error("RunningHub 提交失败");
   const taskId = extractTaskId(submitRaw);
   if (taskId) hooks?.onUpstreamTaskId?.(taskId);
+  if (transport && (isTerminalFailed(status) || status === "-1")) throw new Error("RunningHub 提交失败");
   const immediate = extractResultUrl(submitRaw);
   if (immediate) {
     hooks?.onSuccessPayload?.(submitRaw);
@@ -497,6 +502,7 @@ export async function submitAndPollRunningHub(
   }
 
   if (!taskId) throw new RunningHubTaskUnavailable("未返回 taskId");
+  hooks?.onPollStart?.();
   return pollRunningHubTask(env, taskId, logTag, hooks?.onSuccessPayload, deadline, transport);
 }
 

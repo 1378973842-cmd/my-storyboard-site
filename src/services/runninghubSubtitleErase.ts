@@ -27,6 +27,24 @@ function fail(status: number, message: string): never {
   throw Object.assign(new Error(message), { status });
 }
 
+// 上游错误可能把请求凭据、签名 URL、响应原文拼进 message。只记录可识别的本地诊断片段。
+function safeEraseSummary(error: unknown) {
+  const message = error instanceof Error ? error.message.replace(/^RunningHub /, '') : '';
+  const known = [
+    '提交回执中断', '未能确认提交结果', '提交回执不完整', '提交失败', '未返回 taskId', '任务失败',
+    '任务不存在、已失效或过期', '任务成功但未解析到输出地址', '查询超时', '查询暂不可用', '暂时无法查询',
+    '查询未返回任务数据', '参考素材上传失败', '返回的媒体地址不可用', '擦除产物地址无效', '擦除产物下载失败',
+    '擦除产物不是有效视频', '擦除视频参数无效', '无法读取视频时长', '源视频已变化', '源视频文件无效',
+    '无法读取源视频', '源视频参数无效', 'fetch failed',
+  ].find(prefix => message.startsWith(prefix));
+  const detail = error as {code?: string; cause?: {code?: string}} | null;
+  const code = detail?.cause?.code ?? detail?.code ?? '';
+  const reason = /^(?:EACCES|EEXIST|ENOENT|ENOSPC|ECONNRESET|ENOTFOUND|ETIMEDOUT|UND_ERR_(?:CONNECT_TIMEOUT|SOCKET|HEADERS_TIMEOUT))$/.test(code)
+    ? code : message.match(/^任务失败 (\[\d{1,10}\])/)?.[1];
+  const summary = known ?? (error instanceof SyntaxError ? '响应 JSON 无效' : '处理异常');
+  return [summary, reason].filter(Boolean).join(' ').slice(0, 120);
+}
+
 export function resolveEraseSource(input: unknown, ctx: EraseContext) {
   const { userId } = ctx.access;
   if (!userId) fail(401, '请先登录');
@@ -106,8 +124,18 @@ export async function eraseVideoSubtitles(input: unknown, ctx: EraseContext, run
   const timeoutMs = runtime.timeoutMs ?? 30 * 60_000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) fail(400, '超时参数无效');
   const signal = mediaDeadline(parent, timeoutMs);
-  const transport: RunningHubTransport = { signal, request: runtime.request ?? fetch, deadline: Date.now() + timeoutMs,
-    pollMs: runtime.pollMs, retryQueryErrors: false };
+  let stage: 'upload' | 'submit' | 'poll' | 'download' | 'persist' = 'upload';
+  let taskId: string | undefined;
+  let httpStatus: number | undefined;
+  const transport: RunningHubTransport = {
+    signal, deadline: Date.now() + timeoutMs, pollMs: runtime.pollMs, retryQueryErrors: false,
+    async request(url, init) {
+      httpStatus = undefined;
+      const response = await (runtime.request ?? fetch)(url, init);
+      httpStatus = response.status;
+      return response;
+    },
+  };
   const verify = () => {
     signal.throwIfAborted();
     if (resolveEraseSource(input, ctx).version !== source.version) fail(403, '源视频已变化，请重新选择');
@@ -127,9 +155,19 @@ export async function eraseVideoSubtitles(input: unknown, ctx: EraseContext, run
         env, transport.request, signal, 'source' + media.ext), signal);
     }
     verify();
+    stage = 'submit';
     const result = await waitForNetwork(submitAndPollRunningHub(env, endpoint,
-      { videoUrl, eraseType: 'subtitle', encodeMode: 'size' }, SUBTITLE_ERASE_MODEL, undefined, transport), signal);
+      { videoUrl, eraseType: 'subtitle', encodeMode: 'size' }, SUBTITLE_ERASE_MODEL, {
+        onUpstreamTaskId(id) {
+          if (/^[a-zA-Z0-9_-]{1,128}$/.test(id) && !id.includes(env.apiKey)) taskId = id;
+        },
+        onPollStart() { stage = 'poll'; httpStatus = undefined; },
+      }, transport), signal);
+    stage = 'download';
+    httpStatus = undefined;
     const video = await downloadVideo(result, transport);
+    stage = 'persist';
+    httpStatus = undefined;
     verify();
     const prices = publicMediaPrices([SUBTITLE_ERASE_MODEL]);
     const estimate = estimateNodeRunCost({ kind: 'video', model: SUBTITLE_ERASE_MODEL, durationSec }, prices);
@@ -155,10 +193,16 @@ export async function eraseVideoSubtitles(input: unknown, ctx: EraseContext, run
       throw error;
     }
   } catch (error) {
+    const timedOut = signal.aborted || Date.now() >= transport.deadline;
+    const original = Number((error as {status?: number})?.status);
+    const status = parent?.aborted ? 499 : timedOut ? 504 : [400, 403, 404].includes(original) ? original : 502;
+    console.error('[volc-subtitle-erase-pro] failed', {
+      stage, taskId, status, httpStatus, summary: parent?.aborted ? '请求中止' : timedOut ? '等待超时' : safeEraseSummary(error),
+    });
     parent?.throwIfAborted();
-    if (signal.aborted || Date.now() >= transport.deadline) fail(504, '字幕擦除超时，请先核查上游任务及费用，未自动重提');
-    if ([400, 403, 404].includes(Number((error as {status?: number})?.status))) throw error;
-    fail(502, '字幕擦除失败，请核查上游任务及费用，未自动重提');
+    if (status !== 502 && status !== 504) throw error;
+    const receipt = taskId ? '（上游任务 ' + taskId + '）' : '';
+    fail(status, '字幕擦除' + (timedOut ? '超时' : '失败') + receipt + '，请核查上游任务及费用，未自动重提');
   }
 }
 
