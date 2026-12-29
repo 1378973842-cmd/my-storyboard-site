@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, statSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, statSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import type Database from 'better-sqlite3';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { mediaDeadline, runFfmpegTask, runMediaProcess } from '../features/canvas-agent/server/mediaTaskQueue.js';
 import { canAccessUploadPath, recordFileOwnership } from './canvasGenerations.js';
 import { assertMediaRead } from './resourceAccess.js';
+import { normalizeTimelineCaptions, timelineSourceRange, type TimelineCaption } from '../lib/timelineSpec.js';
 
 const require = createRequire(import.meta.url);
 const ffmpegStatic = require('ffmpeg-static') as string | null;
@@ -51,6 +53,7 @@ export type CompositeFilterGraphInput = {
   fps: number;
   keepVideoAudio?: boolean;
   timelineCuts?: boolean;
+  burnCaptions?: boolean;
 };
 export type CompositeFilterGraphResult = {
   filterComplex: string;
@@ -171,6 +174,14 @@ async function probe(input: string, signal?: AbortSignal): Promise<ProbedVideoIn
   };
 }
 
+export function probeTimelineDuration(projectRoot: string, url: string, access: MediaAccess) {
+  const signal = mediaDeadline(access.signal, 30_000);
+  return runFfmpegTask(async () => {
+    const file = resolveUploadsMediaPath(projectRoot, url, access);
+    return (await probe(file, signal)).duration;
+  }, { signal });
+}
+
 function outDir(projectRoot: string): string {
   const dir = path.join(projectRoot, 'public', 'uploads', 'canvas');
   mkdirSync(dir, { recursive: true });
@@ -225,6 +236,71 @@ async function extractVideoFrameUnlocked(params: ExtractOptions, signal: AbortSi
   }
 }
 
+function assTime(cs: number) {
+  if (!Number.isSafeInteger(cs)) throw new RangeError('字幕时间超出 ASS 范围');
+  const two = (n: number) => String(n).padStart(2, '0');
+  return Math.floor(cs / 360000) + ':' + two(Math.floor(cs / 6000) % 60) + ':' + two(Math.floor(cs / 100) % 60) + '.' + two(cs % 100);
+}
+
+function assLines(text: string, maxColumns: number) {
+  // 原生 ASS 对无空格的中文不一定折行。先按可用宽度折行，再转义每行，只有程序可以插入控制码。
+  const lines: string[] = [];
+  for (const line of text.replace(/[\r\n\u2028\u2029]+/g, '\n').split('\n')) {
+    let row = '', columns = 0;
+    for (const ch of line.replace(/[\x00-\x1f\x7f]/g, ' ')) {
+      const size = ch.charCodeAt(0) < 128 ? 0.6 : 1;
+      if (columns + size > maxColumns && row) { lines.push(row); row = ''; columns = 0; }
+      // libass 仍会识别双反斜线后的 N/n/h，用零宽分隔符保留字面反斜线。
+      row += ch === '\\' ? '\\\u200b' : ch === '{' || ch === '}' ? '\\' + ch : ch;
+      columns += size;
+    }
+    lines.push(row);
+  }
+  return lines;
+}
+
+export function buildAssSubtitleScript(captions: readonly TimelineCaption[], width: number, height: number,
+  options: { fontName?: 'Microsoft YaHei' | 'SimHei' | 'Noto Sans CJK SC' } = {}) {
+  if (![width, height].every(v => Number.isSafeInteger(v) && v >= 2)) throw new RangeError('字幕分辨率无效');
+  const font = options.fontName ?? 'Microsoft YaHei';
+  if (!['Microsoft YaHei', 'SimHei', 'Noto Sans CJK SC'].includes(font)) throw new TypeError('字幕字体无效');
+  const portrait = height > width;
+  const size = Math.max(2, Math.round(height * (portrait ? 0.038 : 0.056)));
+  const margin = Math.round(width * 0.06), vertical = Math.round(height * (portrait ? 0.10 : 0.065));
+  const sizes = { standard: size, title: Math.round(size * 1.28), bilingual: Math.round(size * 0.94), outline: size };
+  const lines = [
+    '[Script Info]', 'ScriptType: v4.00+', 'WrapStyle: 0', 'ScaledBorderAndShadow: yes',
+    'PlayResX: ' + width, 'PlayResY: ' + height, '', '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+  ];
+  for (const [name, px] of Object.entries(sizes)) {
+    const stroke = Math.max(0.6, px * (name === 'outline' ? 0.085 : 0.046)).toFixed(2);
+    lines.push('Style: ' + [name, font, px, '&H00FFFFFF', '&H00FFFFFF', '&H00101010', '&H80000000',
+      name === 'title' ? -1 : 0, 0, 0, 0, 100, 100, 0, 0, 1, stroke, 0, 2, margin, margin, vertical, 1].join(','));
+  }
+  lines.push('', '[Events]', 'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text');
+  for (const c of normalizeTimelineCaptions(captions)) {
+    const start = Math.round(c.startSec * 100), end = Math.max(start + 1, Math.round(c.endSec * 100));
+    const style = c.style ?? 'standard';
+    const align = c.position === 'top' ? 8 : c.position === 'center' ? 5 : 2;
+    // 竖屏长文案按主副行总高度缩小字号，尽量留出画面中部。
+    const fit = (px: number) => {
+      const sub = Math.max(1, Math.round(px * 0.76));
+      const main = assLines(c.text, (width - 2 * margin) / px);
+      const second = c.secondaryText ? assLines(c.secondaryText, (width - 2 * margin) / sub) : [];
+      return { px, sub, main, second, height: (main.length * px + second.length * sub) * 1.2 };
+    };
+    let block = fit(sizes[style]);
+    while (block.height > height * 0.32 && block.px > 1) block = fit(Math.floor(block.px * 0.9));
+    const { px, sub, main, second } = block;
+    const scale = px === sizes[style] ? '' : '\\fs' + px + '\\bord' + Math.max(0.5, px * 0.05).toFixed(2);
+    let text = '{\\an' + align + scale + '}' + main.join('\\N');
+    if (second.length) text += '\\N{\\fs' + sub + '\\1c&HDFDFDF&}' + second.join('\\N');
+    lines.push('Dialogue: 0,' + assTime(start) + ',' + assTime(end) + ',' + style + ',,0,0,0,,' + text);
+  }
+  return lines.join('\n') + '\n';
+}
+
 /** 构造视频拼接与多轨音频混音（含 J/L-cut 错位、dB 增益、淡入淡出）的 FFmpeg filter_complex。 */
 export function buildCompositeFilterGraph(input: CompositeFilterGraphInput): CompositeFilterGraphResult {
   const videos = input.videoList;
@@ -238,13 +314,9 @@ export function buildCompositeFilterGraph(input: CompositeFilterGraphInput): Com
 
   videos.forEach((item, index) => {
     const info = videoInfos[index];
-    const start = Number.isFinite(Number(item.startPosition))
-      ? (Number(item.startPosition) < 0 ? Math.max(0, info.duration + Number(item.startPosition)) : Number(item.startPosition))
-      : 0;
-    const stop = Number(item.endPosition);
-    const end = Number.isFinite(stop)
-      ? Math.min(info.duration, stop < 0 ? info.duration + stop : stop)
-      : info.duration;
+    const startAt = Number(item.startPosition), stop = Number(item.endPosition);
+    const { start, end } = timelineSourceRange(Number.isFinite(startAt) ? startAt : 0,
+      Number.isFinite(stop) ? stop : undefined, info.duration);
     // 普通拼接由 timelineCursor 自动排段。容纳源片帧率造成的标称秒数偏差。
     const timelineOffset = index > 0 && item.endPosition == null
       && Math.abs(start - timelineCursor) <= 0.25 && videoTrimArgs.every(clip => clip.start === 0);
@@ -265,7 +337,8 @@ export function buildCompositeFilterGraph(input: CompositeFilterGraphInput): Com
     );
     concatLabels.push(`[v${index}]`);
   });
-  filterParts.push(`${concatLabels.join('')}concat=n=${videos.length}:v=1:a=0[vout]`);
+  const burn = input.burnCaptions ? ',ass=filename=captions.ass' : '';
+  filterParts.push(`${concatLabels.join('')}concat=n=${videos.length}:v=1:a=0${burn}[vout]`);
 
   const totalVideoDurationSec = timelineCursor;
   const audioFilters: string[] = [];
@@ -372,6 +445,7 @@ type CompositeOptions = {
   fps?: number;
   keepVideoAudio?: boolean;
   timelineCuts?: boolean;
+  captions?: TimelineCaption[];
 };
 
 export function compositeVideos(params: CompositeOptions) {
@@ -397,6 +471,9 @@ async function compositeVideosUnlocked(params: CompositeOptions, signal: AbortSi
   const height = even(params.height, infos[0].height);
   const rate = finite(params.fps, 30);
   const fps = Math.max(1, params.timelineCuts ? rate : Math.round(rate));
+  const script = params.captions?.length ? buildAssSubtitleScript(params.captions, width, height, {
+    fontName: process.platform === 'win32' ? 'Microsoft YaHei' : 'Noto Sans CJK SC',
+  }) : undefined;
 
   const graph = buildCompositeFilterGraph({
     videoList: videos,
@@ -407,6 +484,7 @@ async function compositeVideosUnlocked(params: CompositeOptions, signal: AbortSi
     fps,
     keepVideoAudio: params.keepVideoAudio,
     timelineCuts: params.timelineCuts,
+    burnCaptions: !!script,
   });
 
   const inputArgs: string[] = [];
@@ -428,11 +506,22 @@ async function compositeVideosUnlocked(params: CompositeOptions, signal: AbortSi
     '-pix_fmt', 'yuv420p',
     '-r', String(fps),
     '-movflags', '+faststart',
-    output,
+    script ? path.resolve(output) : output,
   ];
   const videoUrl = `/uploads/canvas/${filename}`;
   try {
-    await runMediaProcess(FFMPEG, args, 1_800_000, signal);
+    if (script) {
+      // 只给 FFmpeg 子进程切换目录。滤镜只见固定文件名，盘符、引号、用户文案均不会进入滤镜参数。
+      const dir = mkdtempSync(path.join(tmpdir(), 'dreamgrid-ass-'));
+      try {
+        writeFileSync(path.join(dir, 'captions.ass'), script, { encoding: 'utf8', mode: 0o600 });
+        await runMediaProcess(FFMPEG, args, 1_800_000, signal, dir);
+      } finally {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+      }
+    } else {
+      await runMediaProcess(FFMPEG, args, 1_800_000, signal);
+    }
     const outInfo = await probe(output, signal);
     signal.throwIfAborted();
     registerDerivedFile(videoUrl, params.access);
@@ -491,6 +580,13 @@ export const postProductionTools = [
                 sourceStartSec: { type: 'number' }, sourceEndSec: { type: 'number' },
                 volume: { type: 'number' }, decibel: { type: 'number' }, fadeInSec: { type: 'number' }, fadeOutSec: { type: 'number' },
               }, required: ['trackId', 'role', 'startTime'] } },
+              captions: { type: 'array', description: '成片轴字幕，导出时硬烧录。', items: { type: 'object', properties: {
+                id: { type: 'string' }, text: { type: 'string', minLength: 1, maxLength: 300 },
+                secondaryText: { type: 'string', maxLength: 300 },
+                startSec: { type: 'number', minimum: 0 }, endSec: { type: 'number', description: '须大于 startSec' },
+                position: { type: 'string', enum: ['bottom', 'center', 'top'] },
+                style: { type: 'string', enum: ['standard', 'title', 'bilingual', 'outline'] },
+              }, required: ['id', 'text', 'startSec', 'endSec'] } },
             }, required: ['schemaVersion', 'clips'],
           },
           videoList: {

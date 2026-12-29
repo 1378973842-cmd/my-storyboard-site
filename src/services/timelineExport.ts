@@ -94,7 +94,7 @@ export async function exportCanvasTimeline(request: ExportRequest) {
   // compositeVideos 已负责 compose 队列、总超时、子进程取消和失败清理，不二次入队。
   const result = await compositeVideos({
     projectRoot, access, width, height, fps, keepVideoAudio, timelineCuts: true,
-    videoList, audioList,
+    videoList, audioList, captions: spec.captions,
   });
   try {
     access.signal?.throwIfAborted();

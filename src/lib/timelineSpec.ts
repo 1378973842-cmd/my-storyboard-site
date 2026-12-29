@@ -8,11 +8,16 @@ export type TimelineAudioTrack = Mix & {
   trackId: string; role: 'bgm' | 'voice' | 'sfx'; startTime: number;
   sourceStartSec?: number; sourceEndSec?: number;
 } & ({ sourceNodeId: string; sourcePath?: never } | { sourcePath: string; sourceNodeId?: never });
+export type TimelineCaption = {
+  id: string; text: string; secondaryText?: string; startSec: number; endSec: number;
+  position?: 'bottom' | 'center' | 'top';
+  style?: 'standard' | 'title' | 'bilingual' | 'outline';
+};
 
 // 连线只表示依赖。剪入顺序和重复使用由 clips 决定，不能从边或去重后的源 ID 反推。
 export type TimelineSpec = {
   schemaVersion: 1; width?: number; height?: number; fps?: number; keepVideoAudio?: boolean;
-  clips: TimelineClip[]; audioTracks: TimelineAudioTrack[];
+  clips: TimelineClip[]; audioTracks: TimelineAudioTrack[]; captions?: TimelineCaption[];
 };
 export type TimelineProject = {
   id: string; type: 'timeline'; title: string; revision: number; timelineSpec: TimelineSpec; outputNodeId?: string;
@@ -62,13 +67,40 @@ function mix(raw: Record<string, unknown>) {
   return result;
 }
 
+export function normalizeTimelineCaptions(value: unknown): TimelineCaption[] {
+  if (!Array.isArray(value)) invalid('captions');
+  const ids = new Set<string>();
+  const text = (raw: unknown, key: string) => {
+    if (typeof raw !== 'string') invalid(key);
+    const trimmed = raw.trim();
+    if ([...trimmed].length > 300) invalid(key);
+    return trimmed;
+  };
+  return Array.from(value, (entry): TimelineCaption => {
+    const c = fields(entry, ['id', 'text', 'secondaryText', 'startSec', 'endSec', 'position', 'style'], 'caption');
+    const primary = text(c.text, 'caption.text');
+    if (!primary) invalid('caption.text');
+    const secondaryText = c.secondaryText === undefined ? '' : text(c.secondaryText, 'caption.secondaryText');
+    const startSec = num(c.startSec, 'caption.startSec', 0);
+    const endSec = num(c.endSec, 'caption.endSec');
+    if (endSec <= startSec) invalid('caption.endSec');
+    const position = c.position === undefined ? 'bottom' : c.position;
+    const style = c.style === undefined ? 'standard' : c.style;
+    if (position !== 'bottom' && position !== 'center' && position !== 'top') invalid('caption.position');
+    if (style !== 'standard' && style !== 'title' && style !== 'bilingual' && style !== 'outline') invalid('caption.style');
+    return { id: id(c.id, 'caption.id', ids), text: primary, ...(secondaryText ? { secondaryText } : {}),
+      startSec, endSec, position, style };
+  }).sort((a, b) => a.startSec - b.startSec);
+}
+
 /** 空 clips 可保存为空工程。按固定字段顺序重建纯 JSON，拒绝未知参数和运行时对象。 */
 export function normalizeTimelineSpec(value: unknown): TimelineSpec {
-  const raw = fields(value, ['schemaVersion', 'width', 'height', 'fps', 'keepVideoAudio', 'clips', 'audioTracks'], 'spec');
+  const raw = fields(value, ['schemaVersion', 'width', 'height', 'fps', 'keepVideoAudio', 'clips', 'audioTracks', 'captions'], 'spec');
   if (raw.schemaVersion !== 1) invalid('schemaVersion');
   if (!Array.isArray(raw.clips)) invalid('clips');
   const tracks = raw.audioTracks === undefined ? [] : raw.audioTracks;
   if (!Array.isArray(tracks)) invalid('audioTracks');
+  const captions = raw.captions === undefined ? [] : normalizeTimelineCaptions(raw.captions);
   const keepVideoAudio = raw.keepVideoAudio === undefined ? true : raw.keepVideoAudio;
   if (typeof keepVideoAudio !== 'boolean') invalid('keepVideoAudio');
   const dims: Pick<TimelineSpec, 'width' | 'height'> = {};
@@ -106,7 +138,47 @@ export function normalizeTimelineSpec(value: unknown): TimelineSpec {
         || !/^\/uploads\/(?:[\w-]+\/)*[\w.-]+\.(?:mp3|wav|m4a|aac|ogg|flac|opus|webm)$/i.test(t.sourcePath)) invalid('sourcePath');
       return { ...track, sourcePath: t.sourcePath };
     }),
+    // 空轨与旧工程保持相同的 JSON、修订号及导出摘要。
+    ...(captions.length ? { captions } : {}),
   };
+}
+
+/** 与导出共用源内裁切语义。省略出点或从片尾倒数时必须提供实长，不能猜测。 */
+export function timelineSourceRange(inSec: number, outSec?: number, duration?: number) {
+  if (duration === undefined) {
+    if (inSec < 0 || outSec === undefined || outSec < 0) invalid('sourceDuration');
+    return { start: inSec, end: outSec };
+  }
+  if (!Number.isFinite(duration) || duration <= 0) invalid('sourceDuration');
+  const start = inSec < 0 ? Math.max(0, duration + inSec) : inSec;
+  const end = outSec === undefined ? duration : outSec < 0 ? duration + outSec : Math.min(duration, outSec);
+  return { start, end };
+}
+
+/** 显式正出点可直接推算。传入按节点 ID 索引的实长时，同时处理片尾与超长裁切。 */
+export function buildTimelineTimecodeMap(spec: TimelineSpec, sourceDurations?: ReadonlyMap<string, number>) {
+  let cursor = 0;
+  // 消除十进制裁切点相减、累加的浮点尾差，保证 0.1 + 0.2 的切点归入下一段。
+  const seconds = (n: number) => {
+    const decimal = Number(n.toFixed(9));
+    return Math.abs(decimal - n) <= Number.EPSILON * Math.max(1, Math.abs(n)) * 4 ? decimal : n;
+  };
+  return normalizeTimelineSpec(spec).clips.map(({ sourceNodeId, inSec, outSec }, index) => {
+    const { start, end } = timelineSourceRange(inSec, outSec, sourceDurations?.get(sourceNodeId));
+    const durationSec = seconds(end - start);
+    if (durationSec < 1 / (spec.fps ?? 30) - 1e-8) invalid('clips[' + index + '].duration');
+    const outputStartSec = cursor;
+    cursor = seconds(cursor + durationSec);
+    return { index, sourceNodeId, outputStartSec, outputEndSec: cursor, sourceInSec: start, sourceOutSec: end, durationSec };
+  });
+}
+
+export function resolveOutputTimeToSource(spec: TimelineSpec, outputSec: number, sourceDurations?: ReadonlyMap<string, number>) {
+  if (!Number.isFinite(outputSec) || outputSec < 0) return null;
+  const hit = buildTimelineTimecodeMap(spec, sourceDurations)
+    .find(row => outputSec >= row.outputStartSec && outputSec < row.outputEndSec);
+  return hit ? { index: hit.index, sourceNodeId: hit.sourceNodeId,
+    sourceTimeSec: hit.sourceInSec + (outputSec - hit.outputStartSec) } : null;
 }
 
 export function validateTimelineSpec(value: unknown): boolean {

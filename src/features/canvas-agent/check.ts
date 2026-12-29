@@ -84,7 +84,7 @@ import { allCanvasAITools } from './tools/skillRegistry';
 import { runtimeInspectionTools, executeInspectionTool, extractNodeImageUrl, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
 import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
-import { buildCompositeFilterGraph, compositeVideos, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
+import { buildAssSubtitleScript, buildCompositeFilterGraph, compositeVideos, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
 import { exportCanvasTimeline } from '../../services/timelineExport';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace, turnLatency, updateVisibleTimings } from './server/agentTraceStore';
 import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, groupedCreationOps, productionDisplaySteps, projectWorkspaceBody, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
@@ -4610,7 +4610,7 @@ assert.equal(memoryHitsPrompt([]), '');
 metaDb.close();
 
 
-const approvalPanelSource = readFileSync(new URL('./ui/AgentFloatingPanel.tsx', import.meta.url), 'utf8');
+const approvalPanelSource = readFileSync(new URL('./ui/AgentFloatingPanel.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 async function checkTurnStreaming() {
   // 自检路由不写生产 Trace。执行实际调用与过滤代码，只替换供应商、时钟和 Trace 接收端。
   const traceCode = esbuildTransformSync(engineSlice(liveRouteSource, 'const recordLlmTrace = (', '      if (closing) {'),
@@ -16167,6 +16167,51 @@ function runBatchM3Regression(): void {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
+function checkCaptionContract() {
+  const clips = [{ clipId:'a', sourceNodeId:'one', inSec:0.5, outSec:1.5 },
+    { clipId:'b', sourceNodeId:'two', inSec:1, outSec:2 }];
+  const base = timeline.normalizeTimelineSpec({ schemaVersion:1, clips });
+  const cue = { id:'one', text:' 雨停了 ', startSec:1, endSec:2 };
+  const captions = [cue, { ...cue, id:'two', startSec:0 }, { ...cue, id:'three', secondaryText:'  ' }];
+  const spec = timeline.normalizeTimelineSpec({ ...base, captions });
+  assert.deepEqual(spec.captions?.map(c => c.id), ['two','one','three']);
+  assert.deepEqual(spec.captions?.[2], { ...cue, id:'three', text:'雨停了', style:'standard', position:'bottom' });
+  assert.equal('captions' in base, false);
+  const digest = (s: timeline.TimelineSpec) => timeline.computeTimelineExportDigest(s, ['v1','v2']);
+  assert.equal(digest(base), digest({ ...base, captions:[] }));
+  assert.notEqual(digest(base), digest(spec));
+  assert.ok(timeline.validateTimelineSpec({ ...base, captions:[{ ...cue, text:'🎞'.repeat(300) }] }));
+  for (const change of [{ id:'' }, { text:'  ' }, { text:'字'.repeat(301) }, { secondaryText:'a'.repeat(301) },
+    { startSec:-1 }, { endSec:1 }, { startSec:NaN }, { endSec:Infinity }, { position:'left' }, { style:'custom' }, { extra:1 }]) {
+    assert.equal(timeline.validateTimelineSpec({ ...base, captions:[{ ...cue, ...change }] }), false);
+  }
+  for (const invalid of [null, {}, [cue, cue]]) assert.equal(timeline.validateTimelineSpec({ ...base, captions:invalid }), false);
+  const escaped = buildAssSubtitleScript([{ ...cue, text:'{\\pos(0,0)}\\N\r\nDialogue: 0,', secondaryText:'  Ready  ' }], 640, 360);
+  assert.equal(escaped.match(/^Dialogue:/gm)?.length, 1);
+  assert.ok(escaped.includes('\\{\\\u200bpos(0,0)\\}\\\u200bN\\NDialogue:') && escaped.includes('\\N{\\fs'));
+  assert.equal(escaped.match(/^Style:/gm)?.length, 4);
+  const map = timeline.buildTimelineTimecodeMap(base);
+  assert.deepEqual(map, [
+    { index:0, sourceNodeId:'one', outputStartSec:0, outputEndSec:1, sourceInSec:0.5, sourceOutSec:1.5, durationSec:1 },
+    { index:1, sourceNodeId:'two', outputStartSec:1, outputEndSec:2, sourceInSec:1, sourceOutSec:2, durationSec:1 },
+  ]);
+  const at = (sec: number) => timeline.resolveOutputTimeToSource(base, sec);
+  assert.deepEqual(at(0), { index:0, sourceNodeId:'one', sourceTimeSec:0.5 });
+  assert.deepEqual(at(0.75), { index:0, sourceNodeId:'one', sourceTimeSec:1.25 });
+  assert.deepEqual(at(1), { index:1, sourceNodeId:'two', sourceTimeSec:1 });
+  assert.equal(at(1.75)?.sourceTimeSec, 1.75);
+  for (const t of [-0.01, 2, 10, NaN, Infinity]) assert.equal(at(t), null);
+  const decimal = { ...base, clips:[0.1,0.2,1/30].map((outSec,i) =>
+    ({ clipId:String(i), sourceNodeId:'one', inSec:0, outSec })) };
+  assert.equal(timeline.resolveOutputTimeToSource(decimal, 0.3)?.index, 2);
+  assert.equal(timeline.buildTimelineTimecodeMap(decimal)[2].durationSec, 1/30);
+  const relative = { ...base, clips:[{ ...clips[0], outSec:-0.5 }, { ...clips[1], inSec:-1, outSec:undefined }] };
+  assert.throws(() => timeline.buildTimelineTimecodeMap(relative), /sourceDuration/);
+  assert.deepEqual(timeline.buildTimelineTimecodeMap(relative, new Map([['one',2],['two',2]])), map);
+  console.log('[P1.2a C] 字幕校验、旧摘要兼容、转义、裁切/片尾/半开边界与反推通过');
+  return { relative, map };
+}
+
 /** P1.1b：临时画布、内存归属库、真实本机 FFmpeg 与回环 HTTP，不接生成服务。 */
 async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof Database>, base: string) {
   const require = createRequire(import.meta.url);
@@ -16200,6 +16245,105 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
     videoList:[{ sourceVideoPath:video, volume:0 }], audioList:[{ sourceAudioPath:audio }] });
   inspect(bgmOnly.videoUrl, 96, 64, '30/1');
   console.log('[P1.1b] 8s + 2s 混音、限幅后 MP4', seconds, 's, AAC, 128x72 @25');
+
+  async function checkBurnedCaptions() {
+    const { relative, map } = checkCaptionContract();
+    const otherVideo = '/uploads/canvas/second.mp4';
+    execFileSync(ffmpeg, ['-v','error','-f','lavfi','-i','color=c=navy:s=96x64:r=24:d=2',
+      '-f','lavfi','-i','sine=f=540:r=48000:d=2','-c:v','libx264','-c:a','aac',file(otherVideo)]);
+    recordFileOwnership(db, otherVideo, userId);
+    const captions: timeline.TimelineCaption[] = [
+      { id:'t', text:'雨夜归途', style:'title', position:'top', startSec:0.1, endSec:0.5 },
+      { id:'c', text:'出发', secondaryText:'Let’s go', style:'bilingual', position:'center', startSec:0.5, endSec:1 },
+      { id:'b', text:'下一站', startSec:1, endSec:1.5 },
+      { id:'s', text:'{\\an8} 路径\\N', style:'outline', startSec:1.5, endSec:1.8 },
+      { id:'long', text:'归途'.repeat(150), secondaryText:'ABC'.repeat(100), startSec:1.8, endSec:2 },
+    ];
+    const frame = (url:string, sec:number) => execFileSync(ffmpeg,
+      ['-v','error','-ss',String(sec),'-i',file(url),'-frames:v','1','-pix_fmt','gray','-f','rawvideo','pipe:1']);
+    const scratch = mkdtempSync(path.join(projectRoot, "字幕 ' [test], "));
+    const key = process.platform === 'win32' ? 'TEMP' : 'TMPDIR';
+    const previous = process.env[key];
+    process.env[key] = scratch;
+    try {
+      for (const [width, height] of [[640,360],[360,640]]) {
+        const baseSpec = { ...relative, width, height };
+        const spec = timeline.normalizeTimelineSpec({ ...baseSpec, captions });
+        const script = buildAssSubtitleScript(captions,width,height);
+        assert.ok(script.includes('PlayResX: ' + width + '\nPlayResY: ' + height));
+        const board = createCanvas({ title:'captions' }, { userId });
+        const projectId = 'captions';
+        saveCanvas(board.id, { nodes:[{ id:'one', type:'video', url:video, duration:99 },
+          { id:'two', type:'video', url:otherVideo }, { id:projectId, type:'timeline', revision:1, timelineSpec:baseSpec }],
+          connections:[] }, { userId });
+        const render = (signal?: AbortSignal) => exportCanvasTimeline({ projectRoot, canvasId:board.id,
+          projectId, access:{ ...access, signal } });
+        const update = (revision:number, timelineSpec:timeline.TimelineSpec) => patchCanvas(board.id,
+          [{ op:'patch_node', nodeId:projectId, patch:{revision,timelineSpec} }], { userId });
+        const plain = await render();
+        const duration = inspect(plain.videoUrl,width,height,'30/1');
+        assert.deepEqual(readdirSync(scratch), []);
+        console.log('[P1.2a A] 无字幕',width,height,duration,'s, 30fps, AAC');
+        update(2,spec);
+        const burned = await render();
+        assert.equal(plain.outputNodeId,burned.outputNodeId);
+        assert.notEqual(plain.exportDigest,burned.exportDigest);
+        inspect(burned.videoUrl,width,height,'30/1');
+        assert.deepEqual(probe(burned.videoUrl).streams.map((s:{codec_name:string}) => s.codec_name), ['h264','aac']);
+        assert.deepEqual(readdirSync(scratch), []);
+        const result = JSON.parse(await executeInspectionTool({ function:{ name:'get_node_details',
+          arguments:JSON.stringify({ nodeIds:[projectId],includeImages:false }) } },
+          getCanvas(board.id,false,{userId}).nodes as Record<string,unknown>[], [], projectRoot, [], {access}));
+        const [row] = result.nodes;
+        assert.deepEqual([row.captions,row.timelineSpec,row.timecodeMap,row.syncStatus],[spec.captions,spec,map,'已同步']);
+        const counts = [0,0.3,0.7,1.2,1.7,1.9].map((sec,i) => {
+          const before = frame(plain.videoUrl,sec), after = frame(burned.videoUrl,sec);
+          assert.equal(after.length,width*height);
+          const rows = new Set<number>();
+          let changed = 0;
+          for (let p=0;p<after.length;p++) if (Math.abs(after[p]-before[p])>48) {
+            rows.add(Math.floor(p/width)); changed++;
+          }
+          if (!i) assert.equal(changed,0);
+          else {
+            assert.ok(changed>50);
+            const min = Math.min(...rows)/height, max = Math.max(...rows)/height;
+            if (i===5) assert.ok(min>0.5 && max<0.98, '长字幕应留在底部安全区');
+            else assert.ok(i===1 ? max<0.3 : i===2 ? min>0.35 && max<0.65 : min>0.7);
+            if (i===2) assert.ok([...rows].some((y,k,ys) => k>0 && y>ys[k-1]+1), '双语应有两行');
+          }
+          return changed;
+        });
+        console.log('[P1.2a B] H.264/AAC',width,height,'空白/顶部/双语居中/底部/转义/长字幕像素差',counts);
+        if (width < height) continue;
+        const files = readdirSync(dir).sort();
+        const stale = render();
+        update(3,{ ...spec, captions:captions.slice(1) });
+        await assert.rejects(stale,{status:409});
+        assert.deepEqual(readdirSync(scratch), []);
+        const controller = new AbortController();
+        const timer = setInterval(() => {
+          if (readdirSync(scratch).some(name => name.startsWith('dreamgrid-ass-'))) controller.abort();
+        }, 2);
+        try { await assert.rejects(render(controller.signal), /abort|取消/i); }
+        finally { clearInterval(timer); }
+        assert.deepEqual(readdirSync(scratch), []);
+        // 无效音频在生成 ASS 后由 FFmpeg 拒绝。
+        const broken = '/uploads/canvas/invalid.wav';
+        recordFileOwnership(db,broken,userId);
+        writeFileSync(file(broken),'broken');
+        await assert.rejects(compositeVideos({ projectRoot, access, captions,
+          videoList:[{sourceVideoPath:video}], audioList:[{sourceAudioPath:broken}] }));
+        rmSync(file(broken));
+        assert.deepEqual(readdirSync(scratch), []);
+        assert.deepEqual(readdirSync(dir).sort(), files);
+        console.log('[P1.2a] 409、写入字幕后中止、编码失败均无临时文件及新 MP4 残留');
+      }
+    } finally {
+      if (previous === undefined) delete process.env[key]; else process.env[key] = previous;
+    }
+  }
+  await checkBurnedCaptions();
 
   const canvasId = createCanvas({ title:'timeline-export' }, { userId }).id;
   const projectId = 'edit';

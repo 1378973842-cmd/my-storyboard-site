@@ -12,9 +12,9 @@ import { workspaceBodyReader } from './taskLedger.js';
 import { skillAssistant } from '../core/skillAssistant.js';
 import { recallFromMemoryItems } from './agentMemoryStore.js';
 import { mediaDeadline, runFfmpegTask, runMediaProcess } from './mediaTaskQueue.js';
-import { checkedUploadPath, LOCAL_MEDIA_ARGS, registerDerivedFile, resolveUploadsMediaPath, type MediaAccess } from '../../../services/ffmpegMediaTools.js';
+import { checkedUploadPath, LOCAL_MEDIA_ARGS, probeTimelineDuration, registerDerivedFile, resolveUploadsMediaPath, type MediaAccess } from '../../../services/ffmpegMediaTools.js';
 import { MAX_MEDIA_BYTES, readMediaBytes } from '../../../services/mediaSafety.js';
-import { timelineProjectState } from '../../../lib/timelineSpec.js';
+import { buildTimelineTimecodeMap, timelineProjectState, timelineSourceUrl } from '../../../lib/timelineSpec.js';
 import type { AgentToolMedia, AIToolDefinition } from '../types.js';
 
 type NodeLike = Record<string, unknown>;
@@ -842,15 +842,40 @@ export async function executeInspectionTool(
     }
     return availability.get(url);
   };
-  const timelineDetails = (node: NodeLike) => {
-    if (!details) return;
-    if (node.type === 'video' && node.model === 'ffmpeg' && node.sourceTimelineId) {
-      return { sourceTimelineId:node.sourceTimelineId, exportedRevision:node.exportedRevision, exportDigest:node.exportDigest };
+  const timelineDetails = new Map<NodeLike, NodeLike>();
+  if (details) {
+    const byId = new Map(canvasNodes.map(n => [n.id, n]));
+    const durations = new Map<string, number>();
+    const signal = mediaDeadline(context.access?.signal, 30_000);
+    for (const node of selected.slice(0, 100)) {
+      if (node.type === 'video' && node.model === 'ffmpeg' && node.sourceTimelineId) {
+        timelineDetails.set(node, { sourceTimelineId:node.sourceTimelineId, exportedRevision:node.exportedRevision, exportDigest:node.exportDigest });
+      }
+      if (node.type !== 'timeline') continue;
+      const { timelineSpec, syncStatus, missingSources } = timelineProjectState(node, canvasNodes, available);
+      const row: NodeLike = { revision:node.revision, outputNodeId:node.outputNodeId ?? null, timelineSpec,
+        syncStatus, missingSources, captions: timelineSpec.captions ?? [] };
+      try {
+        // 视频节点的 duration 可能只是生成参数。按当前预览文件实测，每次查询同一文件只探测一次。
+        const lengths = new Map<string, number>();
+        for (const { sourceNodeId } of timelineSpec.clips) {
+          if (!context.access) break;
+          const url = timelineSourceUrl(byId.get(sourceNodeId));
+          if (!url || !available(url)) throw new Error('视频源不可用');
+          if (!durations.has(url)) durations.set(url, await probeTimelineDuration(visionRoot, url, {
+            db: context.access.db, userId: context.access.userId, signal,
+          }));
+          lengths.set(sourceNodeId, durations.get(url)!);
+        }
+        row.timecodeMap = buildTimelineTimecodeMap(timelineSpec, lengths);
+      } catch {
+        context.access?.signal?.throwIfAborted();
+        row.timecodeMap = null;
+        row.timecodeMapError = '无法确定片段时间码，请检查源视频、实长与裁切范围。';
+      }
+      timelineDetails.set(node, row);
     }
-    if (node.type !== 'timeline') return;
-    const { timelineSpec, syncStatus, missingSources } = timelineProjectState(node, canvasNodes, available);
-    return { revision:node.revision, outputNodeId:node.outputNodeId ?? null, timelineSpec, syncStatus, missingSources };
-  };
+  }
   const readBody = workspaceBodyReader(context.canvasId);
   const summary = (includePrompt = true) => selected.slice(0, 100).map((n) => {
     const summaryUrl = n.type === 'video'
@@ -859,7 +884,7 @@ export async function executeInspectionTool(
     return {
       id: n.id, type: n.type, title: nodeText(n.title, 160), model: nodeText(n.model, 120), duration: n.duration,
       ratio: n.ratio, resolution: n.resolution, runStatus: n.runStatus,
-      ...timelineDetails(n),
+      ...timelineDetails.get(n),
       ...membership.fields(String(n.id)),
       ...workspaceDifference(n, readBody),
       ...(includePrompt ? { prompt: nodeText(nodePromptForRead(n), details ? 6000 : 240) } : {}),
