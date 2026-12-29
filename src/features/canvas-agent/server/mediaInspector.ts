@@ -803,6 +803,52 @@ export function validateSaveAssetNode(node: Record<string, unknown> | undefined)
   return url;
 }
 
+/** 一次工具调用共用授权、实长缓存与总探测时限。保存回执和详情使用同一份时间码语义。 */
+export function createTimelineReader(canvasNodes: NodeLike[], visionRoot: string, access?: MediaAccess) {
+  const byId = new Map(canvasNodes.map(n => [n.id, n]));
+  const durations = new Map<string, number>();
+  const signal = mediaDeadline(access?.signal, 30_000);
+  const availability = new Map<string, boolean>();
+  const available = (url: string) => {
+    if (!access) return true;
+    if (!availability.has(url)) {
+      try { availability.set(url, statSync(resolveUploadsMediaPath(visionRoot, url, access)).size > 0); }
+      catch { availability.set(url, false); }
+    }
+    return availability.get(url);
+  };
+  function outputStatus(node: NodeLike) {
+    const project = byId.get(node.sourceTimelineId);
+    if (project?.type !== 'timeline') return { timelineRevision:null, timelineSyncStatus:'工程不存在' };
+    // 锁定成片分叉后，旧节点不能借用新成片的“已同步”状态。
+    return { timelineRevision:project.revision, timelineSyncStatus:project.outputNodeId === node.id
+      ? timelineProjectState(project, canvasNodes, available).syncStatus : '已解除绑定' };
+  }
+  async function project(node: NodeLike) {
+    const { timelineSpec, syncStatus, missingSources } = timelineProjectState(node, canvasNodes, available);
+    const receipt = { revision:node.revision, syncStatus, captionsCount:timelineSpec.captions?.length ?? 0 };
+    try {
+      // 节点 duration 可能只是生成参数，按当前预览文件实测。
+      const lengths = new Map<string, number>();
+      for (const { sourceNodeId } of timelineSpec.clips) {
+        if (!access) break;
+        const url = timelineSourceUrl(byId.get(sourceNodeId));
+        if (!url || !available(url)) throw new Error('视频源不可用');
+        if (!durations.has(url)) durations.set(url, await probeTimelineDuration(visionRoot, url, {
+          db:access.db, userId:access.userId, signal,
+        }));
+        lengths.set(sourceNodeId, durations.get(url)!);
+      }
+      return { timelineSpec, missingSources, receipt:{ ...receipt, timecodeMap:buildTimelineTimecodeMap(timelineSpec, lengths) } };
+    } catch {
+      access?.signal?.throwIfAborted();
+      return { timelineSpec, missingSources, receipt:{ ...receipt, timecodeMap:null,
+        timecodeMapError:'无法确定片段时间码，请检查源视频、实长与裁切范围。' } };
+    }
+  }
+  return { project, outputStatus };
+}
+
 export async function executeInspectionTool(
   call: { function: { name: string; arguments: string } },
   canvasNodes: NodeLike[],
@@ -833,47 +879,18 @@ export async function executeInspectionTool(
     : selectedKey ? [selectedKey] : [];
   const selected = nodeIds.length ? canvasNodes.filter((n) => nodeIds.includes(String(n.id || ''))) : canvasNodes;
   const details = call.function.name === 'get_node_details';
-  const availability = new Map<string, boolean>();
-  const available = (url: string) => {
-    if (!context.access) return true;
-    if (!availability.has(url)) {
-      try { availability.set(url, statSync(resolveUploadsMediaPath(visionRoot, url, context.access)).size > 0); }
-      catch { availability.set(url, false); }
-    }
-    return availability.get(url);
-  };
   const timelineDetails = new Map<NodeLike, NodeLike>();
   if (details) {
-    const byId = new Map(canvasNodes.map(n => [n.id, n]));
-    const durations = new Map<string, number>();
-    const signal = mediaDeadline(context.access?.signal, 30_000);
+    const reader = createTimelineReader(canvasNodes, visionRoot, context.access);
     for (const node of selected.slice(0, 100)) {
       if (node.type === 'video' && node.model === 'ffmpeg' && node.sourceTimelineId) {
-        timelineDetails.set(node, { sourceTimelineId:node.sourceTimelineId, exportedRevision:node.exportedRevision, exportDigest:node.exportDigest });
+        timelineDetails.set(node, { sourceTimelineId:node.sourceTimelineId, exportedRevision:node.exportedRevision,
+          exportDigest:node.exportDigest, ...reader.outputStatus(node) });
       }
       if (node.type !== 'timeline') continue;
-      const { timelineSpec, syncStatus, missingSources } = timelineProjectState(node, canvasNodes, available);
-      const row: NodeLike = { revision:node.revision, outputNodeId:node.outputNodeId ?? null, timelineSpec,
-        syncStatus, missingSources, captions: timelineSpec.captions ?? [] };
-      try {
-        // 视频节点的 duration 可能只是生成参数。按当前预览文件实测，每次查询同一文件只探测一次。
-        const lengths = new Map<string, number>();
-        for (const { sourceNodeId } of timelineSpec.clips) {
-          if (!context.access) break;
-          const url = timelineSourceUrl(byId.get(sourceNodeId));
-          if (!url || !available(url)) throw new Error('视频源不可用');
-          if (!durations.has(url)) durations.set(url, await probeTimelineDuration(visionRoot, url, {
-            db: context.access.db, userId: context.access.userId, signal,
-          }));
-          lengths.set(sourceNodeId, durations.get(url)!);
-        }
-        row.timecodeMap = buildTimelineTimecodeMap(timelineSpec, lengths);
-      } catch {
-        context.access?.signal?.throwIfAborted();
-        row.timecodeMap = null;
-        row.timecodeMapError = '无法确定片段时间码，请检查源视频、实长与裁切范围。';
-      }
-      timelineDetails.set(node, row);
+      const { timelineSpec, missingSources, receipt } = await reader.project(node);
+      timelineDetails.set(node, { ...receipt, outputNodeId:node.outputNodeId ?? null, timelineSpec,
+        missingSources, captions:timelineSpec.captions ?? [] });
     }
   }
   const readBody = workspaceBodyReader(context.canvasId);

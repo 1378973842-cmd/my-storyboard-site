@@ -22,7 +22,7 @@ import type { LiveToolCall, LiveToolOutcome } from './liveReactEngine.js';
 import { referenceImageVersion, type VisionInput } from './visionPreflight.js';
 import { safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
 import type { AgentToolMedia } from '../types.js';
-import { authorizedMediaSource, downloadVisionMedia, executeInspectionTool, validateImageCrop, validateSaveAssetNode } from './mediaInspector.js';
+import { authorizedMediaSource, createTimelineReader, downloadVisionMedia, executeInspectionTool, validateImageCrop, validateSaveAssetNode } from './mediaInspector.js';
 import {
   upsertAgentMemory,
   deleteAgentMemory,
@@ -1171,22 +1171,28 @@ function saveTimelineProject(ctx: LiveToolContext, args: Record<string, unknown>
   ctx.signal?.throwIfAborted();
   const saved = ctx.patchCanvas([write, { op:'sync_timeline_inputs', nodeId:id }]);
   ctx.notifyCanvasMutation(saved.nodes, saved.connections, saved.updated_at);
-  return { projectNodeId:id, revision, outputNodeId:old?.outputNodeId };
+  return { ...node, outputNodeId:old?.outputNodeId };
 }
 
 async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const operation = args.operation === undefined ? 'legacy' : args.operation;
+  if ((args.mode === 'save_project' || args.mode === 'export') && args.mode !== operation) {
+    throw new Error('composite_video 的 mode 与 operation 冲突，请只传 operation。');
+  }
   if (operation === 'save_project' || operation === 'export') {
     const rawId = String(args.projectNodeId ?? '').trim();
     if (args.projectNodeId !== undefined && !rawId) throw new Error('projectNodeId 不能为空');
     const id = ctx.turnIdMap[rawId] || rawId;
     if (operation === 'export' && !ctx.db) throw Object.assign(new Error('缺少媒体授权上下文'), { status:403 });
-    const saved = operation === 'save_project' || args.timelineSpec !== undefined
-      ? saveTimelineProject(ctx, args, id) : undefined;
     if (operation === 'save_project') {
-      return { content: JSON.stringify({ ok:true, operation, type:'timeline', ...saved }) };
+      const saved = saveTimelineProject(ctx, args, id);
+      const reader = createTimelineReader(readCanvasDoc(ctx).nodes, ctx.visionRoot, ctx);
+      const { receipt } = await reader.project(saved);
+      return { content: JSON.stringify({ ok:true, operation, type:'timeline', projectNodeId:saved.id,
+        outputNodeId:saved.outputNodeId, ...receipt }) };
     }
-    const projectNodeId = saved?.projectNodeId || id;
+    const saved = args.timelineSpec !== undefined ? saveTimelineProject(ctx, args, id) : undefined;
+    const projectNodeId = saved?.id || id;
     if (!projectNodeId) throw new Error('导出需要 projectNodeId 或 timelineSpec');
     const result = await exportCanvasTimeline({
       projectRoot:ctx.visionRoot, canvasId:ctx.canvasId, projectId:projectNodeId,
@@ -1384,6 +1390,11 @@ function sanitizeToolContent(content: string, completeProject = false): string {
   // 账本、节点详情等已在源头分页。其他工具的兜底只收短字段，绝不剪断 JSON。
   const value = JSON.parse(text);
   if (completeProject && value.nodes?.length === 1 && value.nodes[0].type === 'timeline') return text;
+  // 超长时间码表不能被下面的通用数组截断误报为完整映射。
+  if (value.projectNodeId && Array.isArray(value.timecodeMap)) {
+    value.timecodeMap = null;
+    value.timecodeMapError = '时间码表过长，请用 get_node_details 单独查询工程节点。';
+  }
   const compact = JSON.stringify({ ...value, truncated: true }, (_key, item) => {
     if (typeof item === 'string' && item.length > 1000) return item.slice(0, 1000) + '…';
     return Array.isArray(item) ? item.slice(0, 20) : item;

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { rmSync, statSync } from 'node:fs';
 import { resolveLanePosition } from '../features/canvas-agent/core/canvasLayout.js';
 import {
-  computeTimelineExportDigest, normalizeTimelineSpec, timelineSourceKind, timelineSourceUrl, timelineSourceVersion,
+  buildTimelineTimecodeMap, computeTimelineExportDigest, normalizeTimelineSpec, timelineSourceKind, timelineSourceUrl, timelineSourceVersion,
   type TimelineProject,
 } from '../lib/timelineSpec.js';
 import { compositeVideos, resolveUploadsMediaPath, type MediaAccess } from './ffmpegMediaTools.js';
@@ -106,6 +106,9 @@ export async function exportCanvasTimeline(request: ExportRequest) {
       fail(409, '剪辑工程、绑定或源素材已变化，请重新导出');
     }
     const { project, output, exportDigest, nodes } = current;
+    // 使用本次 FFmpeg 实测的有序源时长，在原子写回前生成回执，避免事后再次探测或读到换版素材。
+    const lengths = new Map(spec.clips.map((clip, index) => [clip.sourceNodeId, result.sourceDurations![index]]));
+    const timecodeMap = buildTimelineTimecodeMap(spec, lengths);
     const reuse = !!project.outputNodeId && output?.locked !== true;
     const outputNodeId = reuse ? project.outputNodeId : 'vid_' + randomUUID();
     const media = {
@@ -124,6 +127,7 @@ export async function exportCanvasTimeline(request: ExportRequest) {
     }
     const saved = patchCanvas(canvasId, ops, { userId: access.userId }, { projectId, baseUpdatedAt: current.updatedAt });
     return { outputNodeId, exportedRevision: project.revision, exportDigest, videoUrl: result.videoUrl,
+      revision: project.revision, syncStatus: '已同步', captionsCount: spec.captions?.length ?? 0, timecodeMap,
       durationSec: result.durationSec, width: result.width, height: result.height, fps: result.fps, updated_at: saved.updated_at };
   } catch (error) {
     // 仅回收本次由 compositeVideos 分配的独立文件与归属，不动旧成片。

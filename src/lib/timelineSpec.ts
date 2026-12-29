@@ -68,27 +68,33 @@ function mix(raw: Record<string, unknown>) {
 }
 
 export function normalizeTimelineCaptions(value: unknown): TimelineCaption[] {
-  if (!Array.isArray(value)) invalid('captions');
+  if (!Array.isArray(value)) invalid('captions 必须为数组，清空字幕请传 []');
   const ids = new Set<string>();
   const text = (raw: unknown, key: string) => {
-    if (typeof raw !== 'string') invalid(key);
+    if (typeof raw !== 'string') invalid(key + ' 必须为字符串');
     const trimmed = raw.trim();
-    if ([...trimmed].length > 300) invalid(key);
+    if ([...trimmed].length > 300) invalid(key + ' 最多 300 字');
     return trimmed;
   };
-  return Array.from(value, (entry): TimelineCaption => {
-    const c = fields(entry, ['id', 'text', 'secondaryText', 'startSec', 'endSec', 'position', 'style'], 'caption');
-    const primary = text(c.text, 'caption.text');
-    if (!primary) invalid('caption.text');
-    const secondaryText = c.secondaryText === undefined ? '' : text(c.secondaryText, 'caption.secondaryText');
-    const startSec = num(c.startSec, 'caption.startSec', 0);
-    const endSec = num(c.endSec, 'caption.endSec');
-    if (endSec <= startSec) invalid('caption.endSec');
+  return Array.from(value, (entry, index): TimelineCaption => {
+    const key = 'captions[' + index + ']';
+    const c = fields(entry, ['id', 'text', 'secondaryText', 'startSec', 'endSec', 'position', 'style'], key);
+    const captionId = id(c.id, key + '.id');
+    if (ids.has(captionId)) invalid(key + '.id 重复，每条字幕须使用唯一 ID');
+    ids.add(captionId);
+    const primary = text(c.text, key + '.text');
+    if (!primary) invalid(key + '.text 主文案不能为空');
+    const secondaryText = c.secondaryText === undefined ? '' : text(c.secondaryText, key + '.secondaryText');
+    const startSec = num(c.startSec, key + '.startSec 须为非负有限秒数', 0);
+    const endSec = num(c.endSec, key + '.endSec 须为有限秒数');
+    if (endSec <= startSec) invalid(key + '.endSec 须大于 startSec');
     const position = c.position === undefined ? 'bottom' : c.position;
     const style = c.style === undefined ? 'standard' : c.style;
-    if (position !== 'bottom' && position !== 'center' && position !== 'top') invalid('caption.position');
-    if (style !== 'standard' && style !== 'title' && style !== 'bilingual' && style !== 'outline') invalid('caption.style');
-    return { id: id(c.id, 'caption.id', ids), text: primary, ...(secondaryText ? { secondaryText } : {}),
+    if (position !== 'bottom' && position !== 'center' && position !== 'top') invalid(key + '.position 仅支持 bottom、center、top');
+    if (style !== 'standard' && style !== 'title' && style !== 'bilingual' && style !== 'outline') {
+      invalid(key + '.style 仅支持 standard、title、bilingual、outline');
+    }
+    return { id: captionId, text: primary, ...(secondaryText ? { secondaryText } : {}),
       startSec, endSec, position, style };
   }).sort((a, b) => a.startSec - b.startSec);
 }

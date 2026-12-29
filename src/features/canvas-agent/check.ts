@@ -16251,6 +16251,125 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
   inspect(bgmOnly.videoUrl, 96, 64, '30/1');
   console.log('[P1.1b] 8s + 2s 混音、限幅后 MP4', seconds, 's, AAC, 128x72 @25');
 
+  async function checkCaptionRoundTrip(second:string, plain:string, spec:timeline.TimelineSpec,
+    frame:(url:string, sec:number) => Buffer, scratch:string) {
+    const canvasId = createCanvas({ title:'字幕精修' }, { userId }).id;
+    const thread = createCanvasAgentConversation(db, userId, canvasId, '字幕往返');
+    saveCanvas(canvasId, { nodes:[{ id:'one', type:'video', url:video, duration:99 },
+      { id:'two', type:'video', url:second }, { id:'music', type:'audio', url:audio }], connections:[] }, { userId });
+    const { read, nodes, run } = timelineToolRunner(projectRoot, db, userId, canvasId, thread.id);
+    const details = async (id:string) => (await run({ nodeIds:[id], includeImages:false }, 'get_node_details')).nodes[0];
+    const outputs = () => nodes().filter(n => n.model === 'ffmpeg');
+    const lengths = new Map([['one',2],['two',2]]);
+    const initial = timeline.normalizeTimelineSpec({ ...spec,
+      audioTracks:[{ trackId:'bg', role:'bgm', sourceNodeId:'music', startTime:0, volume:0.35 }],
+      captions:[
+        { id:'a', text:'雨亭了', secondaryText:'The rain stopped.', startSec:0.1, endSec:0.8, style:'bilingual' },
+        { id:'b', text:'走吧', secondaryText:'Let’s go.', startSec:1.55, endSec:1.95, style:'bilingual' },
+      ],
+    });
+    // 1、2：走实际工具分派、授权探测和 FFmpeg，以同源无字幕成片作像素对照。
+    const saved = await run({ mode:'save_project', timelineSpec:initial });
+    const projectNodeId = saved.projectNodeId;
+    assert.deepEqual([saved.revision,saved.syncStatus,saved.captionsCount,saved.timecodeMap,outputs()],
+      [1,'未导出',2,timeline.buildTimelineTimecodeMap(initial,lengths),[]]);
+    const render = (expectedRevision:number) => run({ mode:'export', projectNodeId, expectedRevision });
+    const first = await render(1);
+    const id = first.outputNodeId;
+    assert.deepEqual([first.revision,first.syncStatus,first.captionsCount,first.timecodeMap], [1,'已同步',2,saved.timecodeMap]);
+    inspect(first.videoUrl,640,360,'30/1');
+    const pixels = (a:string, b:string, sec:number) => {
+      const left = frame(a,sec), right = frame(b,sec);
+      assert.equal(left.length,640*360);
+      assert.equal(right.length,left.length);
+      return right.reduce((count,v,i) => count + Number(Math.abs(v-left[i]) > 48),0);
+    };
+    const burned = [0,0.4,1.7].map(t => pixels(plain,first.videoUrl,t));
+    assert.ok(burned[0] === 0 && burned[1] > 50 && burned[2] > 50);
+    assert.deepEqual(readdirSync(scratch),[]);
+
+    // 3：模拟弹窗通过 reviseTimeline 与整板保存写入 v2，不告知 Agent 改动内容。
+    const doc = read();
+    const original = doc.nodes.find(n => (n as timeline.TimelineProject).id === projectNodeId) as timeline.TimelineProject;
+    const manual = timeline.reviseTimeline(original, { ...original.timelineSpec,
+      clips:initial.clips.map((c,i) => i ? c : { ...c, inSec:0 }),
+      captions:initial.captions.map((c,i) => i ? { ...c, position:'top' } : c) });
+    saveCanvas(canvasId, { base_updated_at:doc.updated_at, nodes:doc.nodes.map(n => n === original ? manual : n) }, { userId });
+    const unchanged = read();
+    await assert.rejects(render(1), {status:409});
+    await assert.rejects(run({ operation:'save_project', projectNodeId, expectedRevision:1, timelineSpec:initial }), {status:409});
+    assert.deepEqual(read(),unchanged);
+
+    // 4：只查成片也要能发现过期，按最新工程反推切点和源内时间。
+    const old = await details(id);
+    assert.deepEqual([old.sourceTimelineId,old.exportedRevision,old.timelineRevision,old.timelineSyncStatus],
+      [projectNodeId,1,2,'工程已更新待重导']);
+    const current = await details(projectNodeId);
+    assert.deepEqual([current.revision,current.timelineSpec,current.captions], [2,manual.timelineSpec,manual.timelineSpec.captions]);
+    assert.deepEqual(current.timecodeMap, timeline.buildTimelineTimecodeMap(manual.timelineSpec,lengths));
+    assert.deepEqual(current.timecodeMap.map(r => [r.outputStartSec,r.outputEndSec]), [[0,1.5],[1.5,2.5]]);
+    const hit = timeline.resolveOutputTimeToSource(current.timelineSpec,1.75,lengths);
+    assert.deepEqual(hit,{index:1,sourceNodeId:'two',sourceTimeSec:1.25});
+
+    // 5：仅纠正第一条错字，保留用户裁切、第二条位置及 BGM。保存不触碰旧成片。
+    const save = (expectedRevision:number, timelineSpec:unknown) =>
+      run({ operation:'save_project', projectNodeId, expectedRevision, timelineSpec });
+    const fixed = structuredClone(current.timelineSpec);
+    fixed.captions[0].text = '雨停了';
+    const corrected = await save(current.revision,fixed);
+    assert.deepEqual([corrected.revision,corrected.syncStatus,corrected.captionsCount,corrected.timecodeMap],
+      [3,'工程已更新待重导',2,current.timecodeMap]);
+    assert.deepEqual((await details(projectNodeId)).timelineSpec,fixed);
+    assert.deepEqual(outputs().map(n => n.url),[first.videoUrl]);
+    const latest = await render(3);
+    assert.deepEqual([latest.outputNodeId,latest.exportedRevision,latest.revision,latest.syncStatus,latest.captionsCount,latest.timecodeMap],
+      [id,3,3,'已同步',2,current.timecodeMap]);
+    assert.notEqual(latest.exportDigest,first.exportDigest);
+    assert.notEqual(latest.videoUrl,first.videoUrl);
+    assert.deepEqual(outputs().map(n => [n.id,n.url]),[[id,latest.videoUrl]]);
+    const refreshed = await details(id);
+    assert.deepEqual([refreshed.timelineRevision,refreshed.exportedRevision,refreshed.timelineSyncStatus,refreshed.exportDigest],
+      [3,3,'已同步',latest.exportDigest]);
+    const info = probe(latest.videoUrl);
+    assert.deepEqual(info.streams.map(s => s.codec_name),['h264','aac']);
+    assert.ok(Math.abs(Number(info.format.duration)-2.5) < 0.05);
+    const changed = pixels(first.videoUrl,latest.videoUrl,0.4);
+    assert.ok(changed > 10, '同一纯色画面上的错字应发生像素变化');
+    const top = frame(latest.videoUrl,1.7);
+    assert.ok(top.subarray(0,640*108).some(p => p > 128) && !top.subarray(640*252).some(p => p > 128));
+    assert.deepEqual(readdirSync(scratch),[]);
+    console.log('[P1.2c] v1 → 手改 v2 → 纠字 v3，同节点 H.264/AAC',info.format.duration,'s，空白/双字幕像素差',burned,
+      '纠字像素差',changed,'1.75s →',hit,'临时文件 0');
+
+    const before = read();
+    await assert.rejects(run({ operation:'export', mode:'save_project', projectNodeId, expectedRevision:3 }),/冲突/);
+    assert.deepEqual(read(),before);
+    const invalid: [object,RegExp][] = [[{text:' '},/text.*不能为空/],[{text:'字'.repeat(301)},/text.*300/],
+      [{secondaryText:'a'.repeat(301)},/secondaryText.*300/],[{endSec:0.1},/endSec.*大于/],
+      [{position:'left'},/position.*bottom/],[{style:'pink'},/style.*standard/],[{id:'b'},/id.*重复/]];
+    for (const [patch,reason] of invalid) {
+      await assert.rejects(save(3,{ ...fixed, captions:[{...fixed.captions[0],...patch},fixed.captions[1]] }),reason);
+      assert.deepEqual(read(),before);
+    }
+    const lock = (locked:boolean) => patchCanvas(canvasId,[{op:'patch_node',nodeId:projectNodeId,patch:{locked}}],{userId});
+    lock(true);
+    const locked = read();
+    await assert.rejects(save(3,initial),{status:409});
+    await assert.rejects(render(3),{status:409});
+    assert.deepEqual(read(),locked);
+    lock(false);
+    const retimed = { ...fixed, captions:[{...fixed.captions[0],startSec:0.2,endSec:0.6,position:'center',style:'outline',secondaryText:'Rain.'}] };
+    assert.equal((await save(3,retimed)).revision,4);
+    assert.deepEqual((await details(projectNodeId)).captions,retimed.captions);
+    const cleared = await save(4,{ ...fixed,captions:[] });
+    const empty = await details(projectNodeId);
+    assert.deepEqual([cleared.revision,cleared.captionsCount,empty.captions,'captions' in empty.timelineSpec],[5,0,[],false]);
+    assert.equal((await save(5,empty.timelineSpec)).revision,5);
+    assert.deepEqual(outputs().map(n => n.url),[latest.videoUrl]);
+    assert.deepEqual(readdirSync(scratch),[]);
+    console.log('[P1.2c] 7 组字幕拒收无污染、旧版/锁定 409、调时与样式、清空及旧工程兼容通过');
+  }
+
   async function checkBurnedCaptions() {
     const { relative, map } = checkCaptionContract();
     const otherVideo = '/uploads/canvas/second.mp4';
@@ -16321,6 +16440,7 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
         });
         console.log('[P1.2a B] H.264/AAC',width,height,'空白/顶部/双语居中/底部/转义/长字幕像素差',counts);
         if (width < height) continue;
+        await checkCaptionRoundTrip(otherVideo,plain.videoUrl,baseSpec,frame,scratch);
         const files = readdirSync(dir).sort();
         const stale = render();
         update(3,{ ...spec, captions:captions.slice(1) });
@@ -16441,6 +16561,11 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
   assert.notEqual(active.y, locked.y);
   assert.deepEqual(node(oldId), locked);
   assert.deepEqual(active.previewRoundUrls, [fork.videoUrl]);
+  const forkDetails = JSON.parse(await executeInspectionTool({ function:{ name:'get_node_details',
+    arguments:JSON.stringify({ nodeIds:[oldId, fork.outputNodeId], includeImages:false }) } },
+    read().nodes as Record<string,unknown>[], [], projectRoot, [], { access })).nodes;
+  assert.equal(forkDetails.find(n => n.id === oldId).timelineSyncStatus,'已解除绑定');
+  assert.equal(forkDetails.find(n => n.id === fork.outputNodeId).timelineSyncStatus,'已同步');
   const reopened = read();
   saveCanvas(canvasId, { ...reopened, base_updated_at:reopened.updated_at }, { userId });
   assert.deepEqual(node(oldId), locked);
@@ -16517,14 +16642,32 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
   await checkTimelineButton();
 }
 
+function timelineToolRunner(projectRoot:string, db:InstanceType<typeof Database>, userId:string, canvasId:string, conversationId:string) {
+  const read = () => getCanvas(canvasId, false, { userId });
+  const nodes = () => read().nodes as CanvasNodeSnapshot[];
+  const ctx: Parameters<typeof executeLiveTool>[1] = {
+    ...(liveToolSanitizerContext as unknown as Parameters<typeof executeLiveTool>[1]),
+    db, userId, canvasId, conversationId, visionRoot:projectRoot, liveCreatedNodeIds:[],
+    readCanvasNodes:nodes, readCanvasDoc:() => ({ nodes:nodes(), connections:read().connections as Record<string, unknown>[] }),
+    patchCanvas:ops => {
+      assertAgentCanvasWrite(nodes(), ops);
+      const result = patchCanvas(canvasId, ops, {userId});
+      return { ...result, nodes:result.mutatedNodes };
+    },
+  };
+  const run = async (args:object, name = 'composite_video') => JSON.parse((await executeLiveTool({
+    id:'edit', function:{ name, arguments:JSON.stringify(args) },
+  }, ctx)).content);
+  return { read, nodes, ctx, run };
+}
+
 async function checkTimelineAgent(projectRoot: string, db: InstanceType<typeof Database>, base: string,
   spec: timeline.TimelineSpec, sources: CanvasNodeSnapshot[]) {
   const userId = 'user-guard-1';
   const canvasId = createCanvas({ title:'剪辑工作台' }, { userId }).id;
   const thread = createCanvasAgentConversation(db, userId, canvasId, '本地剪辑');
   saveCanvas(canvasId, { nodes:sources, connections:[] }, { userId });
-  const read = () => getCanvas(canvasId, false, { userId });
-  const nodes = () => read().nodes as CanvasNodeSnapshot[];
+  const { read, nodes, ctx, run } = timelineToolRunner(projectRoot, db, userId, canvasId, thread.id);
   const project = () => nodes().find(n => n.type === 'timeline')!;
   const output = () => nodes().find(n => n.id === project().outputNodeId)!;
   const progress = () => readProgressSnapshot(db, userId, thread, false)!;
@@ -16580,19 +16723,6 @@ async function checkTimelineAgent(projectRoot: string, db: InstanceType<typeof D
   assert.equal(await verifiedVideoUrl(videoPreviewInput(first, receipt, nodes())), first.url);
   console.log('[P1.1c] 真实离线聊天路由 save_project → export → 正式交付，同轮 3 轮模型响应，0 审批，SSE 与历史进度 2/2');
 
-  const ctx: Parameters<typeof executeLiveTool>[1] = {
-    ...(liveToolSanitizerContext as unknown as Parameters<typeof executeLiveTool>[1]),
-    db, userId, canvasId, conversationId:thread.id, visionRoot:projectRoot, liveCreatedNodeIds:[],
-    readCanvasNodes:nodes, readCanvasDoc:() => ({ nodes:nodes(), connections:read().connections as Record<string, unknown>[] }),
-    patchCanvas:ops => {
-      assertAgentCanvasWrite(nodes(), ops);
-      const result = patchCanvas(canvasId, ops, {userId});
-      return { ...result, nodes:result.mutatedNodes };
-    },
-  };
-  const run = async (args:object, name = 'composite_video') => JSON.parse((await executeLiveTool({
-    id:'edit', function:{ name, arguments:JSON.stringify(args) },
-  }, ctx)).content);
   const details = async () => (await run({ nodeIds:[id,first.id], includeImages:false }, 'get_node_details')).nodes;
   const [p,v] = await details();
   assert.deepEqual([p.revision,p.outputNodeId,p.timelineSpec,p.syncStatus,p.missingSources], [1,first.id,spec,'已同步',[]]);
@@ -16609,7 +16739,11 @@ async function checkTimelineAgent(projectRoot: string, db: InstanceType<typeof D
   assert.equal(videoPreviewInput(first,receipt,nodes()),undefined);
   assert.equal((await details())[0].syncStatus,'工程已更新待重导');
   patch('v', {version:1,disabled:true});
-  assert.deepEqual((await details())[0].missingSources,['v']);
+  const [missing] = await details();
+  assert.deepEqual(missing.missingSources,['v']);
+  const incomplete = await run({ operation:'save_project',projectNodeId:id,expectedRevision:1,timelineSpec:spec });
+  assert.deepEqual([incomplete.revision,incomplete.timecodeMap,incomplete.timecodeMapError],[1,null,missing.timecodeMapError]);
+  assert.match(incomplete.timecodeMapError,/源视频/);
   patch('v', {disabled:false});
   const change = { operation:'save_project', projectNodeId:id, expectedRevision:1,
     timelineSpec:{ ...spec, fps:25, audioTracks:[] } };

@@ -502,7 +502,8 @@ async function compositeVideosUnlocked(params: CompositeOptions, signal: AbortSi
     signal.throwIfAborted();
     registerDerivedFile(videoUrl, params.access);
     return { videoUrl, durationSec: outInfo.duration, width: outInfo.width, height: outInfo.height,
-      fps: outInfo.fps ?? fps, filePath: output };
+      fps: outInfo.fps ?? fps, filePath: output,
+      ...(params.timelineCuts ? { sourceDurations: infos.map(info => info.duration) } : {}) };
   } catch (error) {
     rmSync(output, { force: true });
     throw error;

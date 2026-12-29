@@ -178,6 +178,9 @@ export function parseToolCalls(data: Record<string, unknown>): ToolCall[] {  con
 export function safeArgs(call: ToolCall): Record<string, any> {
   try {
     const value = JSON.parse(call.function.arguments || '{}');
+    // 兼容剪辑调用的 mode 写法，让路由的交付判断和工具执行共用 operation。
+    if (call.function.name === 'composite_video' && (value?.mode === 'save_project' || value?.mode === 'export')
+      && value.operation === undefined) value.operation = value.mode;
     return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
   } catch {
     return {};
