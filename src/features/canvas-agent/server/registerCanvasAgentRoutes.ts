@@ -3475,6 +3475,7 @@ export function registerCanvasAgentRoutes(
       const failedWake = automatic && failedIds.size > 0;
       let repairId = '';
       let repairReason = '';
+      let updatedPlanVideo = false;
       const viewedByRound = new Map<number, Set<string>>();
       let eraseAttempted = false;
       let compositeFailed = false;
@@ -3569,6 +3570,7 @@ export function registerCanvasAgentRoutes(
         const outcome = await executeLiveTool(call as unknown as Parameters<typeof executeLiveTool>[0], liveToolContext);
         if ((name === 'update_node_config' || name === 'update_node_params') && !liveToolFailure(outcome.content)) {
           const ids = JSON.parse(outcome.content).updatedNodeIds || [];
+          if (acceptedPlan?.scopeVideoId && ids.includes(acceptedPlan.scopeVideoId)) updatedPlanVideo = true;
           for (const node of readCanvasNodes()) if (ids.includes(node.id)) notePendingEdit(node);
           if (singleRevision) for (const node of snapshot.directNodes || snapshot.productionNodes || []) {
             if (node.type === 'video' && node.model !== 'ffmpeg' && ids.includes(node.id)) revisedVideoIds.add(node.id);
@@ -3761,7 +3763,7 @@ export function registerCanvasAgentRoutes(
           pendingRunCount: () => pendingLiveRuns().length,
           // 新建与返修已有确定性补卡。口头指引仅在手动审批时纠偏，绝不触发自动付费。
           canRepairRunApproval: () => body.approvalMode !== 'auto' && !automatic && !rejectedRunCard && !holdCancelledRuns
-            && !repairId && !liveCreatedNodeIds.length,
+            && !repairId && !liveCreatedNodeIds.length && !acceptedPlan?.scopeVideoId,
           signal: controller.signal,
         });
         first = liveResult.first;
@@ -5180,8 +5182,9 @@ export function registerCanvasAgentRoutes(
       const runCardPending = Boolean(db && conversation && hasPendingRunApproval(db, req.authUser?.id || '', conversation.id));
       // LibTV 实态锁：不看历史提案状态，只看节点当前运行态、产物和活跃作业。
       let duplicateRunNotice = '';
-      const duplicateBlockedIds = new Set<string>();
-      if (actions.some((action) => action.type === 'execute_node_skill')) {
+      const filterDuplicateRuns = () => {
+        if (!actions.some(action => action.type === 'execute_node_skill')) return;
+        const duplicateBlockedIds = new Set<string>();
         let duplicateNodes: Array<Record<string, unknown>> = [];
         try { duplicateNodes = readCanvasNodes() as unknown as Array<Record<string, unknown>>; } catch { /* 无画布时只依靠状态字段判断 */ }
         const executingNodeIds = new Set(db && conversation
@@ -5212,7 +5215,8 @@ export function registerCanvasAgentRoutes(
         if (duplicateBlockedIds.size && !actions.length) {
           duplicateRunNotice = '审批卡仍在等待确认。你可以点「批准」，或在输入框直接说明修改意见。本轮没有重复发运行卡。';
         }
-      }
+      };
+      filterDuplicateRuns();
       const beforeShortYes = actions.length;
       actions = stripCreatesOnShortYes(actions, message);
       const shortYesBlocked = beforeShortYes > 0 && actions.length === 0;
@@ -5508,6 +5512,15 @@ export function registerCanvasAgentRoutes(
             ? { ...action, nodeId: turnIdMap[action.nodeId] || action.nodeId }
             : action);
         if (!actionCalls.some(call => call.function.name === 'ask_user')) {
+          // 已确认的重规划只补原视频的待审动作。未改参时也必须有明确时长，规格由下方统一核对。
+          const nodeId = acceptedPlan?.scopeVideoId;
+          if (nodeId && (updatedPlanVideo || acceptedPlan.spec?.duration) && !terminalToolSeen
+              && !actions.length && !runCardPending && !duplicateRunNotice && !toolArgNotice && !guardNotice
+              && !execution.state.toolLogs?.some(log => log.state === 'failed')
+              && (first.choices as { finish_reason?: string }[])?.[0]?.finish_reason === 'stop') {
+            actions.push({ type: 'execute_node_skill', nodeId });
+            filterDuplicateRuns();
+          }
           // 包括待接力镜头，交给最终分波一起判断并记录，不能在此丢掉未就绪 ID。
           for (const nodeId of repairId ? [repairId] : liveCreatedNodeIds) {
             if (!actions.some((action) => action.type === 'execute_node_skill' && action.nodeId === nodeId)) {

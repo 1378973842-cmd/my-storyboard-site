@@ -13702,7 +13702,11 @@ try {
           assert.match(await stale.text(),/原视频范围或状态已变化/);
           assert.deepEqual(storedSpec(),prior);
           saveCanvas(canvas_id,{nodes:beforeConfirm,connections:[]},{userId});
-          await tools(answer('同意开始'),update({duration:10}),['trigger_skill_execution',{nodeIds:[video.id]}]);
+          // 真机只改参就 stop。服务端应补一张待审批卡，不再请求模型。
+          const beforeApproval = live.askEvents.length;
+          await tools(answer('同意开始'),update({duration:10}));
+          assert.equal(requests.length,startHop+3);
+          assert.equal(live.askEvents.length,beforeApproval+1);
           assert.ok(requests[startHop+1].system.includes('修改原视频节点 '+video.id));
           const revised = storedSpec();
           assert.deepEqual([revised.taskId,revised.mode,revised.revision,revised.duration,revised.ratio,revised.title],
@@ -13710,9 +13714,38 @@ try {
           assert.deepEqual(nodes().filter(n => n.planNode).map(n => [n.id,n.planCardId,n.planConfirmed]),[[planId,next.id,true]]);
           assert.deepEqual(nodes().filter(n => n.type === 'video').map(n => [n.id,n.duration,n.aspectRatio,n.prompt]),
             [[video.id,10,'9:16',prompt]]);
+          const pending = latest();
+          assert.deepEqual(live.askEvents.at(-1),pending.asks);
+          assert.deepEqual(live.askEvents.at(-1)!.map(c => [c.mode,c.node_keys]),[['approve_run_node',[video.id]]]);
+          const proposal = pending.proposal as import('./types').ActionProposal;
+          assert.deepEqual(proposal.actions,[{type:'execute_node_skill',nodeId:video.id}]);
+          assert.equal(proposal.status,'pending');
+          assert.ok(proposal.requiresApproval && proposal.jobId);
+          assert.equal((pending.askBinding as {jobId:string}).jobId,proposal.jobId);
+          console.log('[P4.4d] 轻计划确认→建板→拒审→改参→单工具 HS/low 重规划→确认 v2，原计划与视频原位更新、重新待批 PASS');
+          const replan = async (duration: number) => {
+            await live.chat({...auto,...answer('拒绝')},'已保留原节点。');
+            await live.chat({...auto,message:b6Message.replace('10',String(duration))},'请确认计划。',
+              {mode:'plan',context:prompt+'，'+duration+' 秒，9:16。',spec:{title:'黑猫追车',duration,ratio:'9:16'}});
+            assert.equal(latest().scopeVideoId,video.id);
+          };
+          // 显式送审仍只生成一个动作。规格已吻合时，纯 stop 也可补卡。
+          await replan(9);
+          await tools(answer('同意开始'),update({duration:9}),['trigger_skill_execution',{nodeIds:[video.id]}]);
+          assert.deepEqual((latest().proposal as import('./types').ActionProposal).actions,proposal.actions);
+          await replan(9);
+          await tools(answer('同意开始'));
           assert.deepEqual(live.askEvents.at(-1)![0].node_keys,[video.id]);
           assert.equal((latest().proposal as import('./types').ActionProposal).status,'pending');
-          console.log('[P4.4d] 轻计划确认→建板→拒审→改参→单工具 HS/low 重规划→确认 v2，原计划与视频原位更新、重新待批 PASS');
+          // 原节点仍为 9 秒，模型直接 stop，必须由规格守卫拒绝 10 秒审批。
+          await replan(10);
+          const mismatch = await fetch(baseUrl+'/api/canvas-agent/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({...auto,canvasId:canvas_id,conversationId:id,...answer('同意开始')})});
+          const stream = await mismatch.text();
+          assert.match(stream,/原视频节点或规格与新计划不一致/);
+          assert.doesNotMatch(stream,/"type":"(?:ask|proposal)"/);
+          assert.ok(latest().error && !latest().proposal && !latest().asks);
+          console.log('[P4.4e] B6 原位更新后 stop 补一张待审批卡、零额外跳，显式送审不重复，已匹配可补卡，规格错配拦截 PASS');
           assert.deepEqual(allCanvasAITools.find(t => t.function.name === 'ask_user'), originalAsk);
         } finally {
           TurnPreflight.prototype.prepare = originalPrepare;
