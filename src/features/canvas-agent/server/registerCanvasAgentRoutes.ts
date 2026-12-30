@@ -9,7 +9,7 @@ import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
 import { availableInputBudget, modelContextProfile, realInputTokens, referenceImageVersion, reviewStamp, TurnPreflight, type VisionInput } from './visionPreflight.js';
 import { mediaPriceSummary } from '../core/mediaPricing.js';
-import { checkPlanBatch, clarifyVideoBrief, needsProductPhoto, priceOnlyIntent, wantsPriceSummary, validAskCount, isLiveStopTool, liveToolFailure, resolveTurnReasoningEffort, singleVideoPlanIntent, runLiveReactEngine, type RoundFeedback } from './liveReactEngine.js';
+import { checkPlanBatch, clarifyVideoBrief, directsRunApproval, needsProductPhoto, priceOnlyIntent, wantsPriceSummary, validAskCount, isLiveStopTool, liveToolFailure, resolveTurnReasoningEffort, singleVideoPlanIntent, runLiveReactEngine, type RoundFeedback } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
 import { extractVideoFrame, postProductionTools, scopedPostProduction } from '../../../services/ffmpegMediaTools.js';
 import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
@@ -32,7 +32,7 @@ import { mediaRunState, parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
 import { serializeWorkspaceDifferences } from '../core/contextSerializer.js';
 import { workspaceBodyReader, completeTaskStep as completeStep, ensureTask as ensureLedger, nextActionForStep, readRefsArtifactStats, readTaskArtifact, readTaskState, reopenTaskStep as reopenStep, setTaskCursor, setTaskNextAction as saveNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, AgentWorkspaceWrites, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
-import { activeTaskSpec, compositeVersion, confirmedPlanSpec, pendingVideoProgress, readConversationProgress, readProgressSnapshot, sameMediaVersion, type SingleMedia } from './taskProgress.js';
+import { activeTaskSpec, compositeVersion, confirmedPlanSpec, pendingVideoProgress, readConversationProgress, readProgressSnapshot, requestsSingleVideo, sameMediaVersion, type SingleMedia } from './taskProgress.js';
 import { checkStoryboardAgainstDraft, parseStoryboardFragments } from '../core/planCheck.js';
 import { videoCapability } from '../../../lib/videoModelCapabilities.js';
 import { deriveStoryboardFromDraft, storyboardVideoPlan, videoDurationIssue } from '../core/storyboardDerive.js';
@@ -2284,13 +2284,15 @@ export function registerCanvasAgentRoutes(
     const currentVideoContext = isVideoPromptEditTurn
       ? `\n\n[current_video_node]\nid=${String(existingVideoNode?.id || '')}\nprompt=${String(existingVideoNode?.prompt || '')}`
       : '';
-    const confirmedSplit = Boolean(!taskCancelled && snapshot?.directNodes && snapshot.progress.status !== 'completed'
+    const singleRevision = !automatic && snapshot && !snapshot.singleMedia && requestsSingleVideo(message);
+    const revisedVideoIds = new Set<string>();
+    const confirmedSplit = Boolean(!singleRevision && !taskCancelled && snapshot?.directNodes && snapshot.progress.status !== 'completed'
       && snapshot.progress.steps.some(step => stepPhase(step) === 'composite'));
     const clarifyFirst = !stageData.taskSpec && !taskForTurn && !automatic && !firstAnswer && !confirmedSplit
       && !continueJobId && !existingVideoNode && !reviewTurn && !failedIds.size && !pendingAsks.length
       && !requestedPlaybookId && !directIntent && !(Array.isArray(body.selectedNodeIds) && body.selectedNodeIds.length) && !mappedHistory.length
       && !(Array.isArray(body.visionImages) && body.visionImages.length) && clarifyVideoBrief(turnMessage);
-    const splitInstruction = quoteOnly || clarifyFirst || confirmedSplit || automatic || firstAnswer || continueJobId || taskForTurn
+    const splitInstruction = quoteOnly || clarifyFirst || confirmedSplit || singleRevision || automatic || firstAnswer || continueJobId || taskForTurn
       || requestedPlaybookId || directIntent || pendingAsks.length ? '' : splitPlanInstruction(turnMessage, videoPlan);
     const splitPlanFirst = Boolean(splitInstruction);
     // 首跳只展示计划工具；已有模型直接返回建节点时仍按原有校验和审批流程执行。
@@ -2318,6 +2320,7 @@ export function registerCanvasAgentRoutes(
     let terminalToolSeen = false;
     let contextUsageReporter: ((result: Record<string, unknown>) => void) | null = null;
     const execution = startTurnTrace(res);
+    let approvalLead = '';
     let liveThinkingStreamed = false;
     const callTurnModel = (
       modelArg: string,
@@ -2328,6 +2331,9 @@ export function registerCanvasAgentRoutes(
       includeThinking = true,
       feedback?: RoundFeedback,
     ) => {
+      // 只认本轮已流出的正文。用户要求送审或修正错误 ID 本身都不是审批引导。
+      const hasLead = feedback?.repairTrigger && directsRunApproval(execution.state.content);
+      if (hasLead) approvalLead = execution.state.content.trim();
       const live = conversation ? readTaskState(conversation.id) : null;
       const stage = live?.current || taskForTurn?.current || '';
       const preparing = live?.preparing ?? taskForTurn?.preparing;
@@ -2465,7 +2471,7 @@ export function registerCanvasAgentRoutes(
             sendEvent(res, { type: 'thinking', text });
           },
           onText(text) {
-            if (!text) return;
+            if (!text || hasLead) return;
             if (firstTextMs === null && text.trim()) firstTextMs = Math.max(0, Date.now() - startedAt);
             (res.locals as Record<string, unknown>).__agentTextStreamed = true;
             sendEvent(res, { type: 'delta', round, text });
@@ -3503,6 +3509,12 @@ export function registerCanvasAgentRoutes(
         }
         controller.signal.throwIfAborted();
         const outcome = await executeLiveTool(call as unknown as Parameters<typeof executeLiveTool>[0], liveToolContext);
+        if (singleRevision && name === 'update_node_config' && !liveToolFailure(outcome.content)) {
+          const ids = JSON.parse(outcome.content).updatedNodeIds || [];
+          for (const node of snapshot.directNodes || snapshot.productionNodes || []) {
+            if (node.type === 'video' && node.model !== 'ffmpeg' && ids.includes(node.id)) revisedVideoIds.add(node.id);
+          }
+        }
         if (name === 'composite_video' && args.operation !== 'save_project') {
           const result = JSON.parse(outcome.content);
           if (result.ok && result.nodeId && result.videoUrl) recordComposite(result.nodeId, result.videoUrl);
@@ -5612,6 +5624,8 @@ export function registerCanvasAgentRoutes(
         const nodeLabel = targetLabel ? `节点「${targetLabel}」` : '节点';
         return `好，先不运行。${nodeLabel}已保留在画布上，你可以直接在画布编辑器里改提示词，或者告诉我具体想调整哪一处（比如画面内容、镜头节奏、构图或画风），我直接在这个节点上帮你改好。`;
       };
+      // 仅改参而未发卡时，也只用本任务实际改动的唯一视频更新范围。
+      let scopeVideoId = !runApprovalIds.length && revisedVideoIds.size === 1 ? [...revisedVideoIds][0] : undefined;
       const publishAsks = () => {
         if (!asks.length) return;
         // 非流式回复可能没有参数占位。通过业务门禁、实际发卡时再补齐，由 ask 事件统一结算。
@@ -5624,8 +5638,17 @@ export function registerCanvasAgentRoutes(
         persistedAsks = asks;
         const keys = asks.flatMap(card => card.mode === 'approve_run_node' ? card.node_keys || [] : []);
         const target = keys.length === 1 && approvalNodes.find(node => node.id === (turnIdMap[keys[0]] || keys[0]));
-        const progress = target && conversation && !taskForTurn && !snapshot?.directNodes
+        let progress = target && conversation && !taskForTurn && !snapshot?.directNodes
           ? pendingVideoProgress(target, conversation) : undefined;
+        if (db && conversation && target && target.type === 'video' && target.model !== 'ffmpeg'
+          && singleRevision) {
+          const scoped = readProgressSnapshot(db, req.authUser?.id || '', conversation, false,
+            undefined, false, undefined, target);
+          if (scoped?.scopedSteps) {
+            scopeVideoId = target.id;
+            progress = scoped.progress;
+          }
+        }
         sendEvent(res, { type:'ask', asks, ...(progress ? {taskProgress:progress} : {}) });
       };
 
@@ -5752,7 +5775,10 @@ export function registerCanvasAgentRoutes(
         const isTriggerApprovalOnly = actionCalls.length > 0 && actionCalls.every((call) => call.function.name === 'trigger_skill_execution');
         const priorTurnNarrative = execution.state.content.trim() || (lastNonEmptyContent.trim().startsWith('{') ? '' : lastNonEmptyContent.trim());
         const skipRedundantApprovalFollowup = isTriggerApprovalOnly && priorTurnNarrative.length >= 40;
-        if (skipRedundantApprovalFollowup) {
+        if (approvalLead && isTriggerApprovalOnly && !blockedTriggers.size && runApprovalIds.length
+          && asks.some(card => card.mode === 'approve_run_node')) {
+          explanation = approvalLead;
+        } else if (skipRedundantApprovalFollowup) {
           const approvalTail = approvalRunTail(runApprovalIds, approvalNodes);
           const baseText = bodyLead.trim()
             ? (priorTurnNarrative.includes(bodyLead.trim()) ? priorTurnNarrative : `${priorTurnNarrative}\n\n${bodyLead.trim()}`)
@@ -6148,7 +6174,10 @@ export function registerCanvasAgentRoutes(
         }, []);
       }
       controller.signal.throwIfAborted();
-      persistedText = finalTraceContent(persistedText, execution.state.traceBlocks);
+      // 补发成功后将同一句引导作为最终正文；done 在服务端和面板同时移除对应过场白。
+      if (!approvalLead || persistedText !== approvalLead || !persistedAsks.some(card => card.mode === 'approve_run_node')) {
+        persistedText = finalTraceContent(persistedText, execution.state.traceBlocks);
+      }
       // 所有退出路径的兜底：streamText 内部统一去重，这里只负责空正文提示。
       if (!persistedText.trim() && !(res.locals as Record<string, unknown>).__agentTextStreamed) {
         persistedText = '这一轮没有生成正文；请查看工具明细，或继续下一步。';
@@ -6241,6 +6270,7 @@ export function registerCanvasAgentRoutes(
             ...(videoReviews.length ? {videoReviews} : {}),
             ...(persistedContextUsage ? { contextUsage: persistedContextUsage } : {}),
             ...(persistedAsks.length ? { asks: persistedAsks, askBinding } : {}),
+            ...(scopeVideoId && { scopeVideoId }),
             ...(persistedPromptIndex ? { promptIndex: persistedPromptIndex } : {}),
             ...(completed.traceBlocks?.length
               ? { traceBlocks: completed.traceBlocks, toolLogs: completed.toolLogs }
@@ -6248,6 +6278,7 @@ export function registerCanvasAgentRoutes(
           },
         );
       }
+      if (scopeVideoId) nextWave = { ...nextWave, deferred: nextWave.deferred.filter(row => row.id === scopeVideoId) };
       if (db && conversation && (wave.deferred.length || nextWave.deferred.length || (cancelMarker && priorWave))
         && JSON.stringify(priorWave) !== JSON.stringify(nextWave)) {
         writeConversationStageData(db, req.authUser?.id || '', conversation.id, { facts: { videoWave: nextWave } });

@@ -64,7 +64,7 @@ export function activeTaskSpec(
   const refNodeIds = canvas ? (canvas.nodes as CanvasNodeSnapshot[])
     .filter(n => refs.has(n.id) && ['image', 'generator'].includes(n.type) && !n.deprecated && !n.supersededBy && !n.disabled)
     .map(n => n.id) : [...refs];
-  return { ...spec, ...current, refNodeIds };
+  return { ...spec, ...current, refNodeIds, ...(snapshot.scopedSteps && { steps: snapshot.scopedSteps }) };
 }
 
 type Plan = { id: string; context: string; title: string; updatedAt: number; spec?: AskCard['spec'] };
@@ -251,22 +251,35 @@ function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Th
     SELECT rowid AS seq, created_at, json_extract(metadata_json,'$.createdMediaIds') AS created, json_extract(metadata_json,'$.asks') AS asks,
       json_extract(metadata_json,'$.proposal.status') AS status, json_extract(metadata_json,'$.proposal.reason') AS reason,
       json_extract(metadata_json,'$.mediaVersions') AS versions,
+      CASE WHEN role='user' THEN content END AS request, json_extract(metadata_json,'$.scopeVideoId') AS scopeVideoId,
       json_extract(metadata_json,'$.proposal.idMap') AS mapping,
       json_extract(metadata_json,'$.mediaVersion') AS version, json_extract(metadata_json,'$.deliveredMediaIds') AS delivered
-    FROM canvas_agent_messages WHERE user_id=? AND conversation_id=? AND role='assistant' AND created_at>=? AND rowid>?
+    FROM canvas_agent_messages WHERE user_id=? AND conversation_id=? AND role IN ('assistant','user') AND created_at>=? AND rowid>?
     ORDER BY rowid
-  `).all(userId, thread.id, since, after) as Array<MediaBatch & { version?: string; versions?: string; delivered?: string }>;
+  `).all(userId, thread.id, since, after) as Array<MediaBatch & {
+    version?: string; versions?: string; delivered?: string; request: string | null; scopeVideoId?: string;
+  }>;
   let offer: MediaBatch | undefined;
   const ids = new Set<string>();
   const offeredAt = new Map<string, number>();
   const deliveries = new Map<string, MediaVersion>();
+  let scopeVideoId: string | undefined;
+  const laterIds = new Set<string>();
+  let request = '';
+  let lastReplyAt = since;
   for (const row of rows) {
+    if (row.request != null) {
+      request = row.request;
+      continue;
+    }
+    lastReplyAt = row.created_at;
     const mapping = row.mapping ? JSON.parse(row.mapping) : {};
     // 合成可复用旧节点。以最近一次落板顺序为准，旧回执不能跨越重新合成。
     for (const raw of JSON.parse(row.created || '[]')) {
       const id = mapping[raw] || raw;
       ids.delete(id);
       ids.add(id);
+      if (scopeVideoId) laterIds.add(id);
       deliveries.delete(id);
       recordedIds?.add(id);
     }
@@ -277,9 +290,19 @@ function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Th
         const id = mapping[key] || key;
         ids.add(id);
         offeredAt.set(id, row.created_at);
+        if (scopeVideoId) laterIds.add(id);
         deliveries.delete(id);
         recordedIds?.add(id);
       }
+    }
+    // 历史轮次按相邻用户原话和实际审批目标恢复，绝不从助手的自由文本猜范围。
+    const targets = cards.flatMap(c => c.mode === 'approve_run_node' ? c.node_keys || [] : []);
+    const scoped = row.scopeVideoId || (targets.length === 1 && requestsSingleVideo(request)
+      ? mapping[targets[0]] || targets[0] : undefined);
+    request = '';
+    if (scoped) {
+      scopeVideoId = scoped;
+      laterIds.clear();
     }
     if (row.delivered && !cards.length && (row.version || row.versions)) {
       const deliveredIds = JSON.parse(row.delivered);
@@ -299,10 +322,13 @@ function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Th
   const reviews = recentVideoReviews(db,userId,thread.id);
   const reviewedIds = new Set(nodes.filter(node => node.type === 'video' && !node.agentStale
     && reviews.some(review => review.id === node.id && sameMediaVersion(review,mediaVersion(node,snapshot.nodes as CanvasNodeSnapshot[])))).map(n => n.id));
+  // 查询边界是本次确认计划。后续重新送审其他视频或新建成片时，解除旧的单段限制。
+  if (scopeVideoId && (byId.get(scopeVideoId)?.type !== 'video' || byId.get(scopeVideoId)?.model === 'ffmpeg'
+    || [...laterIds].some(id => id !== scopeVideoId && byId.get(id)?.type === 'video'))) scopeVideoId = undefined;
   const composite = latestComposite(nodes);
   const decision = offer && approvalDecision(db, userId, thread, offer, nodes);
   const missing = [...ids].some(id => !byId.has(id) && !nodes.some(n => n.replacesNodeId === id));
-  return { nodes, missing, offeredAt, updatedAt: Math.max(since, snapshot.updated_at, decision?.updatedAt || 0, rows.at(-1)?.created_at || 0),
+  return { nodes, scopeVideoId, missing, offeredAt, updatedAt: Math.max(since, snapshot.updated_at, decision?.updatedAt || 0, lastReplyAt),
     composite, deliveries, reviewedIds, cancelled: !!decision?.cancelled,
     delivered: composite && deliveries.get(composite.id) };
 }
@@ -321,6 +347,7 @@ export type SingleMedia = {
 
 type ProgressSnapshot = {
   progress: TaskProgress;
+  scopedSteps?: DisplayStep[];
   directNodes?: CanvasNodeSnapshot[];
   productionNodes?: CanvasNodeSnapshot[];
   // 单图不是计划中的参考图，不混入联合验收或七步账本。
@@ -474,9 +501,42 @@ function singleMediaProgress(
   };
 }
 
+/** 只在明确缩小制作范围时采用单段交付。分批送审、暂缓审批不改变原计划。 */
+export function requestsSingleVideo(message: string) {
+  const text = message.replace(/\s/g, '');
+  if (!text || text.startsWith('[[自动]]') || /如果|假如|要不要|是否|[?？]|(?:不要|别|不必|无需)(?:取消|砍掉|删掉|只|仅)|(?:暂时|先)(?:只|仅)(?:做|生成|拍)/.test(text)) return false;
+  return /(?:只|仅)(?:保留|留|做|制作|生成|拍)(?:第[一二三四五六七八九十\d]+|[一1单])段(?!和|与|、)|改(?:成|为)[单一1]段/.test(text)
+    || /(?:(?:取消|砍掉|去掉|删掉|不做|不要)(?:第[二2]段|后续分?段|其余段)|第[二2]段(?:先)?(?:别做|不要|取消|不做|不生成))(?:了|[，,。；;！!]|$)/.test(text);
+}
+
+// 同时收窄步骤和产物集合，否则 phaseNodes 会把取消的片段分配给最后一步。
+function singleVideoPlan(plan: Plan, nodes: CanvasNodeSnapshot[], id: string) {
+  const chain = displaySteps(plan.spec?.steps) || [];
+  const video = chain.find(s => s.phase === 'video' && phaseNodes(chain, s, nodes).some(n => n.id === id));
+  const target = nodes.find(n => n.type === 'video' && n.id === id);
+  const label = video && (video.count ?? 1) === 1 ? video.label : '视频成片';
+  const title = target && progressText(String(target.floatTitle || target.title || target.name || ''));
+  const action = progressText(['生成' + (title || label).slice(0, 16), target && progressMediaSpec([target])].filter(Boolean).join(' · '));
+  const steps = chain.filter(s => s.phase !== 'video' && s.phase !== 'composite');
+  if (!chain.length && nodes.some(n => n.type === 'generator')) {
+    steps.push({ id: 'generator', phase: 'generator', label: '参考素材', action: '准备参考图' });
+  }
+  steps.push({ id: video?.id || 'video', phase: 'video', label, count: 1, action });
+  return steps;
+}
+
 /** 账本和轻量计划共用产物证明，历史恢复与流式事件不得各算一次语义。 */
 function chainSnapshot(thread: Thread, plan: Plan, media: ReturnType<typeof taskMedia>, since: number,
-  running: boolean, production: boolean): ProgressSnapshot | undefined {
+  running: boolean, production: boolean, pendingTarget?: CanvasNodeSnapshot): ProgressSnapshot | undefined {
+  const scopeId = pendingTarget?.id || media.scopeVideoId;
+  let scopedSteps: DisplayStep[] | undefined;
+  if (scopeId) {
+    const all = pendingTarget && !media.nodes.some(n => n.id === scopeId) ? [...media.nodes, pendingTarget] : media.nodes;
+    scopedSteps = singleVideoPlan(plan, all, scopeId);
+    plan = { ...plan, spec: { ...plan.spec, steps: scopedSteps } };
+    media = { ...media, nodes: all.filter(n => n.type !== 'video' || n.id === scopeId),
+      composite: undefined, delivered: undefined, cancelled: !pendingTarget && media.cancelled };
+  }
   const chain = displaySteps(plan.spec?.steps);
   const progress = projectPlanProgress(plan, media.nodes, running, media.delivered, {
     deliveries: media.deliveries,
@@ -503,7 +563,7 @@ function chainSnapshot(thread: Thread, plan: Plan, media: ReturnType<typeof task
   if (!chain && !plan.spec?.steps?.length && !media.nodes.some(n => ['generator', 'video'].includes(n.type))
     && (progress.steps.every(step => step.id === 'output') || /^(?:先|仅|只)?(?:讨论|咨询|聊聊|确认方向|探讨)/.test(plan.context.trim()))) return;
   if (media.cancelled) progress.status = 'cancelled';
-  return { progress, ...(production ? { productionNodes: media.nodes } : { directNodes: media.nodes }),
+  return { progress, ...(scopedSteps && { scopedSteps }), ...(production ? { productionNodes: media.nodes } : { directNodes: media.nodes }),
     composite: media.composite, ...(chain ? { deliveryVersions: deliveryVersions(chain, media.nodes) } : {}) };
 }
 
@@ -511,7 +571,7 @@ function chainSnapshot(thread: Thread, plan: Plan, media: ReturnType<typeof task
 export function readProgressSnapshot(
   db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean, spec?: TaskSpec, includeReviewNodes = false,
   // 仅供 Agent 恢复摘要使用，在过滤已删节点前收集本任务真实 ID，不改变历史/SSE 进度。
-  recordedIds?: Set<string>,
+  recordedIds?: Set<string>, pendingTarget?: CanvasNodeSnapshot,
 ): ProgressSnapshot | undefined {
   try {
     const state = readTaskState(thread.id);
@@ -524,7 +584,7 @@ export function readProgressSnapshot(
       const updatedAt = Math.max(state.updatedAt, media.updatedAt, bound?.updatedAt || 0);
       if (displaySteps(bound?.steps)) {
         return chainSnapshot(thread, { id: state.id, context: state.goal, title: state.title, spec: bound, updatedAt },
-          media, since, running, true);
+          media, since, running, true, pendingTarget);
       }
       if (state.preparing && !bound && !media.nodes.length && !state.todos.some(todo => todo.done)) return;
       const progress = projectTaskProgress(state, { running, nodes: media.nodes });
@@ -596,10 +656,11 @@ export function readProgressSnapshot(
     // 单段确认沿用直接送审的三步卡，返修后以新成片为目标，不再复活原计划的生成进度。
     if (plan.id.startsWith('plan-video-')) return direct();
     const media = taskMedia(db, userId, thread, reply.created_at, recordedIds, reply.seq);
+    const stored = spec || readConversationStageData(db, userId, thread.id).taskSpec;
     return chainSnapshot(thread, {
       id: plan.id, context: plan.context, title: thread.title, updatedAt: media.updatedAt,
-      spec: plan.specJson ? JSON.parse(plan.specJson) : undefined,
-    }, media, reply.created_at, running, false);
+      spec: stored?.taskId === plan.id && stored.steps?.length ? stored : plan.specJson ? JSON.parse(plan.specJson) : undefined,
+    }, media, reply.created_at, running, false, pendingTarget);
   } catch {
     // 损坏或暂不可读的账本/画布不应中断聊天，也不能将服务端路径透传给客户端。
     return undefined;

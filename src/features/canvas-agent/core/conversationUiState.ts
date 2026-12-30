@@ -38,15 +38,16 @@ export function mergeTaskProgress(current?: TaskProgress, incoming?: TaskProgres
 
 export type ProgressCard = { messageId: string; progress: TaskProgress };
 
-/** meta 常带上一轮的快照。时间戳变化不代表重新交付，只有完成或重开才换锚点。 */
+/** 未完成的卡随回复下移，即使 meta 重放同一份快照。完成后固定在首次交付的回复。 */
 export function placeProgress(cards: ProgressCard[], messageId: string, incoming: TaskProgress) {
   if (!messageId || !incoming.steps.length) return cards;
   const key = progressCardKey(incoming);
   const previous = cards.find(card => progressCardKey(card.progress) === key);
   const progress = mergeTaskProgress(previous?.progress, incoming);
-  if (!progress || progress === previous?.progress) return cards;
-  const anchor = previous && (previous.progress.status === 'completed') === (progress.status === 'completed')
-    ? previous.messageId : messageId;
+  if (!progress || (previous && incoming.updatedAt < previous.progress.updatedAt)) return cards;
+  const archived = progress.status === 'completed' && previous?.progress.status === 'completed';
+  const anchor = archived ? previous.messageId : messageId;
+  if (progress === previous?.progress && previous.messageId === anchor) return cards;
   return [...cards.filter(card => card !== previous && card.progress.status === 'completed'),
     { messageId: anchor, progress }];
 }
@@ -69,10 +70,11 @@ export function restoreProgressCards(messages: AgentStoredMessage[], current?: T
   if (current) archived.delete(progressCardKey(current));
   const cards = [...archived.values()];
   if (!current) return cards;
+  if (current.status !== 'completed') return placeProgress(cards, assistants.at(-1)?.id || '', current);
   const id = current.taskId.startsWith('direct:') ? current.taskId.slice(7) : '';
   const latest = [...assistants].reverse();
   const owner = anchor || latest.find(({ metadata: m }) => id
-    ? (current.status === 'completed' ? m?.deliveredMediaIds : m?.createdMediaIds)?.includes(id)
+    ? m?.deliveredMediaIds?.includes(id)
     : m?.asks?.some(card => card.id === current.taskId))?.id
     || latest.find(m => m.created_at <= current.updatedAt)?.id || latest[0]?.id;
   return owner ? placeProgress(cards, owner, current) : cards;
@@ -172,8 +174,13 @@ export function advanceExecutionTrace(state: ExecutionTrace, event: TraceEvent):
     };
     if (event.type === 'done' && event.content != null) content = event.content;
     if (!blocks.length) return { ...state, content, toolLogs: state.toolLogs?.map(settle) };
-    traceBlocks = blocks.flatMap<AgentTraceBlock>((b) => b.type === 'text' ? [b]
-      : b.toolLogs.length ? [{ ...b, toolLogs: b.toolLogs.map(settle) }] : []);
+    traceBlocks = blocks.flatMap<AgentTraceBlock>((b, i) => {
+      if (b.type === 'tools') return b.toolLogs.length ? [{ ...b, toolLogs: b.toolLogs.map(settle) }] : [];
+      const next = blocks[i + 1];
+      if (event.type === 'done' && content.trim() === b.text.trim() && next?.type === 'tools'
+        && next.toolLogs.some(log => log.name === 'trigger_skill_execution' && log.state === 'done')) return [];
+      return [b];
+    });
   }
   return { ...state, content, traceBlocks, toolLogs: traceBlocks.flatMap((b) => b.type === 'tools' ? b.toolLogs : []) };
 }

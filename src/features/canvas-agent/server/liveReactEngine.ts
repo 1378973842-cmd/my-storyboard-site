@@ -314,7 +314,7 @@ export function hasUnexecutedCanvasActionClaim(text: string): boolean {
 }
 
 /** 改参后的口头发卡承诺，或本轮用户明确要求送审。历史消息和卡片回执不能代替本轮意图。 */
-function directsRunApproval(text: string, userMessage = ''): boolean {
+export function directsRunApproval(text: string, userMessage = ''): boolean {
   const sentences = (value: string) => value.replace(/[ \t*「」“”‘’【】"']/g, '').split(/(?<=[。！？!?；;\n])/);
   const conditional = /如果|若|如需|要是|的话|(?:确认|同意|批准)后[^，,]{0,8}(?:送审|审批)|是否|要不要|能否|吗|[？?]/;
   // 否定仅约束同一分句中的审批动作，允许“重新送审，不要自动生成”。

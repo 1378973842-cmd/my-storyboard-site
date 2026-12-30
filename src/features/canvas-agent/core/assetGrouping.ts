@@ -1,5 +1,5 @@
 import type { CanvasNodeSnapshot } from '../types.js';
-import { estimateNodeSize, isImageAsset, isNodeExplicitlyDeprecated, LAYOUT_GAP_X, LAYOUT_GAP_Y, LAYOUT_SAFE } from './canvasLayout.js';
+import { estimateNodeSize, isImageAsset, isNodeExplicitlyDeprecated, isPlanText, LAYOUT_GAP_X, LAYOUT_GAP_Y, LAYOUT_SAFE } from './canvasLayout.js';
 
 const LABELS = {
   character: '角色资产', scene: '场景资产', prop: '道具资产',
@@ -17,6 +17,7 @@ export type CreatedAsset = AssetNode & { assetKind?: AssetKind; groupLabel?: str
 
 // 与原生 fitGroupFrameToChildren 一致，框与成员均使用世界坐标。
 const PAD_X = 24, PAD_TOP = 56, PAD_BOTTOM = 24;
+const GROUP_TITLE_HEIGHT = 44;
 const MAX_ITEMS = 100;
 const COLUMNS = 3;
 
@@ -57,7 +58,7 @@ function isContainer(node: AssetNode) {
 
 function sizeOf(node: AssetNode) {
   const fallback = estimateNodeSize(node);
-  if (['generator', 'image', 'video'].includes(node.type)) return fallback;
+  if (isPlanText(node) || ['generator', 'image', 'video'].includes(node.type)) return fallback;
   return {
     w: Number.isFinite(node.w) && node.w > 0 ? node.w : fallback.w,
     h: Number.isFinite(node.h) && node.h > 0 ? node.h : fallback.h,
@@ -98,8 +99,8 @@ export function assetFrameGeometry(
     const left = other.x ?? 0, top = other.y ?? 0;
     if (top >= y + h + LAYOUT_SAFE) break;
     const size = measure(other);
-    if (left < x + w + LAYOUT_SAFE && left + size.w + LAYOUT_SAFE > x && top + size.h + LAYOUT_SAFE > y) {
-      y = top + size.h + LAYOUT_GAP_Y;
+    if (left < x + w + LAYOUT_SAFE && left + size.w + LAYOUT_SAFE > x && top + size.h + LAYOUT_SAFE > y - GROUP_TITLE_HEIGHT) {
+      y = top + size.h + LAYOUT_GAP_Y + GROUP_TITLE_HEIGHT;
     }
   }
   const positions = members.map((_, i) => ({

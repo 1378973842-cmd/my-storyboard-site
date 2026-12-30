@@ -82,7 +82,7 @@ import {
 import { sanitizeSvgMarkup } from '../../lib/infiniteCanvas/svgTextEditor';
 import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES } from './core/reactLoopTools';
 import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup } from './core/turnToolHistory';
-import { isNodeExplicitlyDeprecated, computeCanvasAutoLayout, estimateNodeSize, markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
+import { isNodeExplicitlyDeprecated, computeCanvasAutoLayout, estimateNodeSize, positionCreatedNodes, markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
 import { assetFrameGeometry, planAssetGroups, type AssetKind, type AssetNode, type CreatedAsset } from './core/assetGrouping';
 import { loadCustomAgentPlaybooks, safeSkillSlug, skillAssistant } from './core/skillAssistant';
 import { allCanvasAITools } from './tools/skillRegistry';
@@ -127,7 +127,7 @@ import { buildGroupMembershipIndex, canvasIndexContext, compactCanvasIndex, sele
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
 import { buildDisplayTurns, latestActiveConversationError, mergeTaskProgress, placeProgress, restoreProgressCards, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
 import { projectTaskProgress } from './server/taskLedger';
-import { activeTaskSpec, compositeVersion, confirmedPlanSpec, projectPlanProgress, readProgressSnapshot } from './server/taskProgress';
+import { activeTaskSpec, compositeVersion, confirmedPlanSpec, projectPlanProgress, readProgressSnapshot, requestsSingleVideo } from './server/taskProgress';
 import { AGENT_MODEL_OPTIONS, AGENT_MODEL_STORAGE_KEY, readStoredAgentModel, writeStoredAgentModel } from './core/agentModelOptions';
 import { HOME_AGENT_LAUNCH_EVENT, HOME_AGENT_LAUNCH_TTL_MS, clearPendingHomeAgentLaunch, consumePendingHomeAgentLaunch, setPendingHomeAgentLaunch } from './core/homeAgentHandoff';
 import { AskCardView } from './ui/AskCardView';
@@ -1216,6 +1216,18 @@ function checkTaskProgress() {
   assert.deepEqual(restoreProgressCards(replies, replay), again);
   assert.equal(restoreProgressCards(replies, project(1))[0].progress.status, 'pending');
   assert.deepEqual(restoreProgressCards(replies, next).map(c => c.messageId), ['reply1', 'reply2']);
+  const tail = [{ ...replies[0], metadata:{completedProgress:replay} }, replies[1], { ...replies[1], id:'reply3', created_at:2 }];
+  const active = { ...next, status:'running' as const };
+  let cards = placeProgress(again, 'reply1', next);
+  cards = placeProgress(cards, 'reply2', next);
+  assert.deepEqual(cards.map(c => c.messageId), ['reply1','reply2']);
+  cards = placeProgress(cards, 'reply3', active);
+  assert.deepEqual(cards.map(c => c.messageId), ['reply1','reply3']);
+  assert.equal(cards.filter(c => c.progress.status !== 'completed').length, 1);
+  assert.deepEqual(restoreProgressCards(tail, active), cards);
+  assert.deepEqual(placeProgress(cards, 'reply3', {...next, taskId:'replacement'}).map(c => c.progress.taskId),
+    [completed.taskId, 'replacement']);
+  console.log('[P3.6a] B 相同快照跨轮下移、单活替换、刷新与历史归档 PASS');
   const pending = mergeTaskProgress(project(4, true), project(4))!;
   assert.equal(pending.status, 'pending');
   assert.equal(mergeTaskProgress(pending, undefined), pending);
@@ -4772,7 +4784,7 @@ async function checkTurnStreaming() {
   const traceCode = esbuildTransformSync(engineSlice(liveRouteSource, 'const recordLlmTrace = (', '      if (closing) {'),
     { loader: 'ts' }).code;
   const run = new Function('createStreamTextFilter', 'reasoningTokenCount', `
-    const modelArg='fake', requestModel=modelArg, turnMessages=[{}], budget={phase:'execute'}, res={locals:{}};
+    const hasLead=false, modelArg='fake', requestModel=modelArg, turnMessages=[{}], budget={phase:'execute'}, res={locals:{}};
     const signal={}, ask=false, turnTools=[], stage='', onUsage=null, preflight={visionMs:0,confirmedReferences:()=>[]}, execution={};
     const latency={timings:{routePrepMs:null,firstVisibleDeltaMs:null,firstAskMs:null}}, routeStartedAt=-7;
     let visionStartMs=0;
@@ -13429,6 +13441,97 @@ try {
         }
         console.log('[P3.4a] 创建视频 → 审批 ask 同步带进度 1/3，未批准、未发单，done 与历史一致');
       }
+      async function checkC7Revision() {
+        const board = createCanvas({title:'竹林对决'}, {userId});
+        const thread = createCanvasAgentConversation(guardDb,userId,board.id,'竹林双人对决');
+        const refs = ['white','black','forest'].map(id => ({id, type:'generator',runStatus:'done',url:'/uploads/' + id + '.png'}));
+        const clips = ['a','b'].map(id => ({id, type:'video',model:'seedance-2.0',duration:10,ratio:'16:9',
+          resolution:'720p',title:id === 'a' ? '对峙交锋' : '过招收刀',prompt:'竹林交手'}));
+        saveCanvas(board.id,{nodes:[...refs,...clips],connections:[]},{userId});
+        const plan = normalizeAskCards({id:'plan-c7',mode:'plan',context:'三张锚点图，生成两段视频并拼接成片。',
+          spec:{title:'竹林双人对决',duration:20,steps:[
+            {id:'refs',phase:'generator',label:'锚点',action:'准备三张锚点图',count:3},
+            {id:'duel_a',phase:'video',label:'对峙交锋',action:'第一段对峙交锋',count:1},
+            {id:'duel_b',phase:'video',label:'过招收刀',action:'第二段过招收刀',count:1},
+            {id:'final_cut',phase:'composite',label:'成片',action:'本地拼接'},
+          ]}})[0];
+        const append = (role:'user'|'assistant', metadata:Record<string,unknown>) =>
+          appendCanvasAgentMessage(guardDb,userId,thread.id,role,'',metadata);
+        append('assistant',{asks:[plan]});
+        append('user',{askAnswer:{cardId:plan.id,mode:'plan',selected:['同意开始']}});
+        writeConversationStageData(guardDb,userId,thread.id,{taskSpec:confirmedPlanSpec(plan)});
+        append('assistant',{createdMediaIds:[...refs,...clips].map(n => n.id)});
+        const snapshot = () => readProgressSnapshot(guardDb,userId,thread,false)!;
+        assert.deepEqual(snapshot().progress.steps.map(s => s.done),[true,false,false,false]);
+        const before = approveRunCard(['a','b'])!;
+        append('assistant',{asks:[before]});
+        append('user',{askAnswer:{cardId:before.id, mode:before.mode, selected:['拒绝']}});
+        assert.equal(snapshot().progress.status,'cancelled');
+        const claim = '已改为黄昏残阳，三张参考图保留不动，第二段不生成。点击下方「批准」，仅生成第一段 10 秒。';
+        const call = (name:string,args:object) => ({index:0,id:name,type:'function',function:{name,arguments:JSON.stringify(args)}});
+        const replies = [
+          {tool_calls:[call('update_node_config',{updates:[{nodeId:'a',patch:{prompt:'黄昏残阳，竹林对峙交手'}}]})]},
+          {content:claim},
+          {tool_calls:[call('trigger_skill_execution',{nodeIds:['a']})]},
+          {content:'请查看下方审批卡并确认运行。'},
+        ];
+        let count = 0;
+        globalThis.Response = class extends original {
+          constructor(data?:BodyInit|null,init?:ResponseInit) {
+            if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
+              const delta = replies[count++];
+              assert.ok(delta);
+              const frame = {choices:[{delta,finish_reason:delta.tool_calls ? 'tool_calls':'stop'}]};
+              data = 'data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n';
+              init = {headers:{'Content-Type':'text/event-stream'}};
+            }
+            super(data,init);
+          }
+        };
+        const message = '算了，第二段先别做了，改成只做第一段 10 秒对峙交手；三张参考图留着别删，第一段画面氛围改成黄昏残阳，重新给我审批';
+        assert.equal(requestsSingleVideo('先只审批第一段，第二段稍后送审'),false);
+        assert.equal(requestsSingleVideo('不要取消第二段'),false);
+        assert.equal(requestsSingleVideo('第二段不要改时长，先做第一段'),false);
+        assert.equal(requestsSingleVideo('只做2段，后续再说'),false);
+        const res = await fetch(baseUrl+'/api/canvas-agent/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({canvasId:board.id,conversationId:thread.id,message,model:'moonshot:kimi-k3.1-pro',approvalMode:'manual'})});
+        const events = (await res.text()).split('\n').filter(l=>l.startsWith('data: ')).map(l=>JSON.parse(l.slice(6)));
+        assert.equal(events.at(-1)?.type,'done',JSON.stringify(events.map(e => [e.type,e.log?.name,e.log?.state,e.error])));
+        const offer = events.find(e => e.type === 'ask');
+        assert.deepEqual(offer?.asks[0].node_keys,['a']);
+        const fresh = snapshot();
+        assert.deepEqual(fresh.progress.steps.map(s=>[s.id,s.done]),[['refs',true],['duel_a',false],['deliver',false]]);
+        assert.match(fresh.progress.steps[1].action,/10 秒/);
+        assert.deepEqual(offer.taskProgress.steps,fresh.progress.steps);
+        assert.deepEqual(events.at(-1).taskProgress,fresh.progress);
+        assert.deepEqual(fresh.directNodes?.map(n=>n.id),['white','black','forest','a']);
+        assert.equal(getCanvas(board.id,true,{userId}).nodes.length,5);
+        const active = activeTaskSpec(readConversationStageData(guardDb,userId,thread.id).taskSpec,fresh);
+        assert.equal(active?.duration,10);
+        assert.deepEqual(active?.steps?.map(s=>s.id),['refs','duel_a']);
+        console.log('[P3.6a] C 拒审后只做第一段 10 秒，三锚点完成、移除次段和拼接、保留核验 PASS');
+        assert.equal(count,3);
+        assert.equal(events.filter(e=>e.type==='delta').map(e=>e.text).join(''),claim);
+        const stored = listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!;
+        let live: ExecutionTrace = {content:''};
+        for (const e of events) if (['delta','tool','proposal','ask','done'].includes(e.type)) live = advanceExecutionTrace(live,e);
+        const history: ExecutionTrace = {content:stored.content,traceBlocks:stored.metadata.traceBlocks as ExecutionTrace['traceBlocks']};
+        for (const trace of [live,history]) {
+          assert.equal(trace.content,claim);
+          assert.equal(executionBlocks(trace).filter(b=>b.type==='text').length,0);
+        }
+        append('assistant',{asks:[approveRunCard(['a','b'])!]});
+        assert.equal(snapshot().progress.steps.length,4,'重新审批两段后恢复完整计划');
+        appendCanvasAgentMessage(guardDb,userId,thread.id,'user','先审批第一段，第二段稍后做');
+        append('assistant',{asks:[approveRunCard(['a'])!]});
+        assert.equal(snapshot().progress.steps.length,4,'仅分批审批不得缩小计划');
+        appendCanvasAgentMessage(guardDb,userId,thread.id,'user',message);
+        append('assistant',{asks:[approveRunCard(['a'])!]});
+        assert.deepEqual(snapshot().progress.steps,fresh.progress.steps,'旧消息没有范围标记时按原话与审批恢复');
+        saveCanvas(board.id,{nodes:[...refs,{...clips[0],duration:8},clips[1]],connections:[]},{userId});
+        assert.match(snapshot().progress.steps[1].action,/8 秒/,'滚动修订后使用最新规格');
+        console.log('[P3.6a] D 改参 → 流式引导 → 补审批，3 跳 0 closing，SSE/存储/回放仅一段 PASS');
+      }
       // 复现改参成功后只口头指引批准。只允许第三轮补发审批，不能重复写节点或执行生成。
       async function checkReissue(video: boolean, repeatClaim = false, reply?: string, request?: string) {
         const canvasId = createCanvas({ title: '改参重审' }, { userId }).id;
@@ -13510,6 +13613,7 @@ try {
         await run([ambiguous, ambiguous], false, true, 'invalid', [c4Actual, c4Other]);
         console.log('[P3.5c] C4 原始三目标审批卡与提案真实 ID、非法 ID 一次修正、二次失败与歧义零审批 PASS');
         console.log('[U7.4a] 空运行目标纠偏、连续无效失败、全量过滤拦截、决策 Trace 与历史状态通过');
+        await checkC7Revision();
         await checkReissue(false);
         await checkReissue(true);
         await checkReissue(false, true);
@@ -15004,6 +15108,17 @@ function checkAssetGrouping() {
   const byId = (nodes: AssetNode[], id: string) => nodes.find(n => n.id === id)!;
   const separate = (a: AssetNode, b: AssetNode) =>
     a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+
+  const plan = make('plan_c7', { type:'text', x:120, y:220, w:260 });
+  assert.deepEqual(estimateNodeSize(plan), {w:496,h:620});
+  assert.deepEqual(estimateNodeSize({type:'text', planNode:true}), {w:496,h:620});
+  const roles = ['white','black'].map(id => make(id, {assetKind:'character'}));
+  positionCreatedNodes(roles, [plan], [], resolveLanePosition);
+  assert.ok(roles.every(node => node.y > 840));
+  const [characters] = frames(planAssetGroups([plan], roles));
+  assert.equal(characters.name, '角色资产');
+  assert.ok(characters.y - 44 > 840);
+  console.log('[P3.6a] A 计划底边 840，双角色资产组含标题上沿', characters.y - 44, 'PASS');
 
   for (const assetKind of Object.keys(labels) as AssetKind[]) {
     const result = planAssetGroups([], [make('a', { assetKind }), make('b', { assetKind })]);

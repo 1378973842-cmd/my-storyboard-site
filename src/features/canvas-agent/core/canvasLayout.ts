@@ -13,10 +13,16 @@ const legacyRatios: Record<string, string> = {
   square: '1:1', portrait: '2:3', landscape: '3:2', portrait43: '3:4', landscape43: '4:3', story: '9:16', wide: '16:9',
 };
 
+// 计划卡持久化为 text，画布加载时才转换为 prompt。落库的 w 可能只是占位宽度。
+export function isPlanText(node: LayoutNode) {
+  return node.planNode === true || String(node.id || '').startsWith('plan_')
+    || (autoNodeType(node) === 'text' && node.title === '执行计划');
+}
+
 export function estimateNodeSize(node: LayoutNode): { w: number; h: number } {
   const type = autoNodeType(node);
   if (type === 'timeline') return { ...TIMELINE_SIZE };
-  if (type === 'prompt') {
+  if (type === 'prompt' || isPlanText(node)) {
     // 与 syncTextNodeFrame 一致，未手动缩放的正文节点固定按 4:5 展示。
     if (!node._userSized) return { w: 496, h: 620 };
     const w = Math.max(96, Math.round(Number(node.w) || 496));
@@ -348,6 +354,7 @@ function autoNodeType(node: LayoutNode): string {
 
 function autoNodeSize(node: LayoutNode): { w: number; h: number } {
   const est = estimateNodeSize(node);
+  if (isPlanText(node)) return est;
   const w = Number(node.w);
   const h = Number(node.h);
   return {
