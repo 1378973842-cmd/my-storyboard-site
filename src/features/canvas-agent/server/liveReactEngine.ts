@@ -516,7 +516,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     if (repairingAskJson && (calls.length !== 1 || calls[0].function.name !== 'ask_user' || issue || (deps.planFirst && !plan))) {
       failBatch('提问卡生成失败：重试时未单独返回有效提问卡，请重试。');
     }
-    if (repairingDecision && (calls.length !== 1 || calls[0].function.name !== repairingDecision || plan || issue)) {
+    if (repairingDecision && (calls.length !== 1 || calls[0].function.name !== repairingDecision || issue)) {
       failBatch(repairingDecision === 'ask_user'
         ? '提问卡生成失败：重试时未单独返回有效提问卡，请重试。'
         : runFailure('已重试 1 次，仍未单独返回有效的 trigger_skill_execution。'));

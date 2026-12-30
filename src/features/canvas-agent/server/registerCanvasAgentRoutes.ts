@@ -415,6 +415,7 @@ function planAsk(tool: AIToolDefinition, referenceCheck: boolean): AIToolDefinit
   // 无图首跳允许模型改问实拍素材。计划本身仍须非空正文，修补轮只接受计划。
   const photo = {
     type: 'object', required: ['mode', 'question', 'options'], additionalProperties: false,
+    description: '仅当拍摄现实中已存在的特定自有商品、包装或 Logo、真人、实体门店且缺少实拍图时才可使用 single，选项必须包含「先按概念款试拍」。虚构或通用剧情创意禁止使用此分支，必须提交 mode="plan" 执行计划卡。',
     properties: { mode: { type: 'string', enum: ['single'] }, question, options: { ...options, minItems: 1 } },
   };
   const items = referenceCheck ? { type: 'object', anyOf: [plan, photo] } : plan;

@@ -817,7 +817,7 @@ async function checkPlanApproval() {
   assert.equal(repaired.stopReason, 'ask');
   assert.equal(repaired.usedActionRounds, 1);
   assert.deepEqual(repaired.messages, []);
-  for (const batch of [[], [create], [ask([plan])], [trigger, ask([{ mode: 'upload' }])]]) {
+  for (const batch of [[], [create], [ask([{}])], [ask([{ mode: 'plan' }])], [create, ask([plan])], [trigger, ask([{ mode: 'upload' }])]]) {
     await assert.rejects(runLiveReactEngine({ ...retryDeps, callTurnModel: async () => response(batch) }), /提问卡生成失败/);
   }
   for (const limit of [{ canRequestTools: () => false }, { contextRemaining: () => 0.1 }]) {
@@ -13116,7 +13116,8 @@ try {
         assert.equal(response.status, 200);
         return (await response.json() as { taskProgress?: import('./types').TaskProgress }).taskProgress;
       };
-      return { history, chat };
+      const askEvents: AskCard[][] = [];
+      return { history, chat, askEvents };
       async function chat(body: Record<string, unknown>, fixture = '', question?: Record<string, unknown> | Record<string, unknown>[]) {
         let attempt = 0;
         const original = globalThis.Response;
@@ -13145,6 +13146,7 @@ try {
           const events = (await response.text()).split('\n').filter(line => line.startsWith('data: '))
             .map(line => JSON.parse(line.slice(6)));
           assert.deepEqual(events.filter(event => event.type === 'error'), []);
+          for (const event of events) if (event.type === 'ask') askEvents.push(event.asks);
           return (name: string) => events.find(event => event.type === name)?.taskProgress;
         } finally { globalThis.Response = original; }
       }
@@ -13447,6 +13449,7 @@ try {
             assert.equal(item.anyOf.length,2);
             assert.deepEqual(item.anyOf[1].properties!.mode.enum,['single']);
             assert.deepEqual(item.anyOf[1].required,['mode','question','options']);
+            assert.match(item.anyOf[1].description || '', /仅当.*现实中已存在.*自有商品.*包装.*Logo.*真人.*实体门店.*缺少实拍图.*single.*先按概念款试拍.*虚构或通用剧情.*禁止.*mode="plan"/);
           }
           const plan = item.anyOf?.[0] ?? item;
           assert.deepEqual(plan.required, ['mode', 'context']);
@@ -13494,6 +13497,22 @@ try {
           await start().chat({model, message:'做个45秒国风广告片，高级一点'}, '先确认主体。', {question:'产品是什么？'});
           assert.equal(requests.at(-1)!.tools.length, 1);
           regular(requests.at(-1)!);
+          // B6：普通问卷首跳空卡，repairAsk 单独重提合法计划，不能被当成错误工具。
+          const b6 = start();
+          const before = requests.length;
+          const context = '成片目标：戴圆框眼镜的黑猫与咖啡机。主要步骤：镜片映灯、萃取入杯、黑猫嗅闻。交付规格：10 秒，9:16，无旁白、无字幕。';
+          await b6.chat({model:'auto', message:'按最新三条约束，给我出一条 10 秒的执行计划。'}, '这一步只确认计划，不启动生成。',
+            [{}, {mode:'plan', title:'黑猫咖啡机开场', question:'执行计划', context, options:[]}]);
+          const hops = requests.slice(before);
+          assert.equal(hops.length, 2);
+          assert.ok(hops[0].tools.length > 1);
+          assert.deepEqual(hops[1].tools.map(t => t.function.name), ['ask_user']);
+          hops.forEach(regular);
+          const saved = listCanvasAgentMessages(guardDb,userId,b6.thread.id).at(-1)!.metadata;
+          assert.ok(saved.askBinding && !saved.error && !saved.proposal);
+          assert.deepEqual(b6.askEvents, [saved.asks]);
+          assert.deepEqual(b6.askEvents[0].map(c => [c.mode, c.context]), [['plan', context]]);
+          console.log('[P4.3c] B6 普通空卡修补后仅发一张计划卡，SSE 与落库一致，实拍限定描述通过');
           assert.deepEqual(allCanvasAITools.find(t => t.function.name === 'ask_user'), originalAsk);
         } finally {
           TurnPreflight.prototype.prepare = originalPrepare;
