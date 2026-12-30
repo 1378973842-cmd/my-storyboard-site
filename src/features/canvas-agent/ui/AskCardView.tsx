@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Film, Image as ImageIcon, Music2 } from 'lucide-react';
 import { AssistantMarkdown } from './assistantMarkdown';
-import { ASK_DEFAULT, RUN_EDIT_FIRST, type AskAnswer, type AskCard } from '../core/askCard';
+import { ASK_DEFAULT, type AskAnswer, type AskCard } from '../core/askCard';
 import type { ApprovalControl, ApprovalNodePreview, ApprovalReference } from '../core/canvasFacade';
 import { estimateBatchRunCost, type MediaPriceTable, type RunEstimate } from '../core/mediaPricing';
 
@@ -259,13 +259,9 @@ export function AskCardView({
                   : '按实际消耗计费'}
               </strong>}
             </span>
-            <div>
-              <button type="button" disabled={saving} onClick={() => send([RUN_EDIT_FIRST])}>{RUN_EDIT_FIRST}</button>
-              <button type="button" disabled={saving} onClick={skip}>跳过</button>
-            </div>
           </div>
           <div className="canvas-agent-run-actions">
-            <button type="button" disabled={saving} onClick={() => send(['拒绝'])}>拒绝</button>
+            <button type="button" disabled={saving} onClick={() => send(['拒绝'])}>暂不生成</button>
             <button type="button" className="is-approve" disabled={!allowApprove || !count || !!promptDraft} onClick={() => send(['批准'])}>
               {count && count < ids.length ? '批准所选' : '批准'}
             </button>

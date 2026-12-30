@@ -10,7 +10,7 @@ import { canvasSkillRegistry } from '../tools/skillRegistry.js';
 import { listedNodeIds, listedRecords } from '../core/proposal.js';
 import { resolveLanePosition } from '../core/canvasLayout.js';
 import type { AskCard } from '../core/askCard.js';
-import type { ActionProposal, CanvasAction, CanvasAgentStreamEvent } from '../types.js';
+import type { ActionProposal, AgentToolLog, CanvasAction, CanvasAgentStreamEvent } from '../types.js';
 import { safeArgs, type ToolCall } from './llmClient.js';
 const visionCompressedCache = new Map<string, string>();
 export function normalizeArtifactKind(raw: unknown): string {
@@ -163,8 +163,8 @@ const COMPLETED_TOOL_STATIC_LABELS: Record<string, string> = {
   remember_project_fact: '记录项目设定',
   start_production_task: '启动制片任务',
   set_next_action: '更新下一步计划',
-  confirm_character_anchor: '确认角色锚点',
-  create_canvas_nodes: '已直接落盘节点',
+  confirm_character_anchor: '已确认视觉锚点',
+  create_canvas_nodes: '已更新画布节点',
   connect_workflow_edges: '已直接落盘连线',
   update_node_config: '已直接更新节点配置',
   extract_video_frames: '已抽取视频帧',
@@ -204,9 +204,19 @@ export function formatFailedToolLabel(name: string, args: Record<string, unknown
 export function formatCompletedToolLabel(
   toolName: string,
   toolArgs?: Record<string, unknown>,
+  nodes?: AgentToolLog['nodes'],
 ): string {
   const name = String(toolName || '').trim();
   const args = toolArgs || {};
+  if (name === 'confirm_character_anchor') {
+    const kind = args.role === 'scene' ? '场景' : args.role === 'opponent' || args.role === 'protagonist' ? '角色' : '视觉';
+    return args.review === 'rework' ? kind + '锚点待调整' : '已确认' + kind + '锚点';
+  }
+  if (name === 'create_canvas_nodes' && nodes?.length) {
+    if (nodes.every(n => n.type === 'video')) return '视频节点已创建 ×' + nodes.length;
+    if (nodes.every(n => n.type === 'generator' || n.type === 'image')) return '图片节点已创建 ×' + nodes.length;
+    return '已创建 ' + nodes.length + ' 个画布节点';
+  }
   if (name === 'composite_video' && args.operation === 'save_project') return '已保存剪辑工程';
   if (name === 'load_skill') {
     const skillId = String(args.name || '').trim();

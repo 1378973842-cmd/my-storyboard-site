@@ -101,11 +101,11 @@ import { AGENT_CREATABLE_NODE_TYPES } from '../types';
 import type { CanvasNodeSnapshot } from '../types';
 import { AskCardView } from './AskCardView';
 import { buildAutoWakeSuffix, evaluateAutoWake, watchManualApprovalTarget } from '../core/autoWake';
-import { deliveredVersions, mediaRunState, mergeEffectedNodes, type DeliveredVersion } from '../core/effectLedger';
+import { deliveredVersions, generatedImageResults, mediaRunState, mergeEffectedNodes, type DeliveredVersion } from '../core/effectLedger';
 import { advanceExecutionTrace, buildDisplayTurns, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, placeProgress, progressCardKey, restoreProgressCards, type ProgressCard, nodeAlreadyRunForApproval, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
-import { EffectLabels, SparkleGlyph, ThinkingFold } from './TurnLabels';
+import { EffectLabels, GeneratedImageStrip, SparkleGlyph, ThinkingFold } from './TurnLabels';
 import { MessageBubble, TurnTimeline } from './TurnTimeline';
 import { ProposalPreviewCard } from './ProposalPreviewCard';
 import { AssistantMarkdown, mediaNodeResolver } from './assistantMarkdown';
@@ -205,6 +205,7 @@ function appliedStageOutcome(playbookId: string, current: ActionProposal) {
 }
 type AgentMode = 'confirm' | 'auto';
 type ChatTurn = AgentChatMessage & {
+  createdMediaIds?: string[];
   askBinding?: {jobId:string; turnId:string};
   historySeq: number;
   versions?: DeliveredVersion[];
@@ -1733,6 +1734,7 @@ export function AgentFloatingPanel({
           historySeq,
           elapsedMs: Number(message.metadata?.elapsedMs) || undefined,
           versions: deliveredVersions(message.metadata),
+          createdMediaIds: message.metadata?.createdMediaIds?.map(id => message.metadata.proposal?.idMap?.[id] || id),
           thinking: typeof message.metadata?.thinking === 'string' ? message.metadata.thinking : undefined,
           toolLogs: Array.isArray(message.metadata?.toolLogs) ? message.metadata.toolLogs : undefined,
           traceBlocks: Array.isArray(message.metadata?.traceBlocks) ? message.metadata.traceBlocks : undefined,
@@ -4785,7 +4787,9 @@ export function AgentFloatingPanel({
               ) : null}
               {(() => {
                 const latestAssistantId = [...messages].reverse().find(m => m.role === 'assistant')?.id;
+                const imageResults = generatedImageResults(messages, renderSnapshot.canvasId === activeCanvasId ? renderNodes : []);
                 const renderPart = (message: ChatTurn) => {
+                  const generated = imageResults.get(message.id);
                   const isLatestAssistant = message.role === 'assistant' && message.id === latestAssistantId;
                   const isActiveStreamingMessage = Boolean(streaming && isLatestAssistant);
                   const blocks = executionBlocks(message);
@@ -4938,6 +4942,7 @@ export function AgentFloatingPanel({
                   {proposals.filter((item) => item.messageId === message.id && item.effectedNodes?.length).map((item) => (
                     <EffectLabels key={item.id} nodes={item.effectedNodes || []} />
                   ))}
+                  {generated && <GeneratedImageStrip batch={generated} onLocateNode={locateNodeOnCanvas} />}
                   {message.role === 'assistant' && message.content ? (
                     <div className="canvas-agent-message-tools">
                       <button

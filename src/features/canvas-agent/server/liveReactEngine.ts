@@ -9,7 +9,7 @@ import { CONTEXT_NOTICE, toolEnumsIssue } from './llmClient.js';
 import { PreflightLimit, type VisionInput } from './visionPreflight.js';
 import { sanitizeErrorForModel, videoInspectionSucceeded } from './mediaInspector.js';
 import { videoRatios, type VideoCapability } from '../../../lib/videoModelCapabilities.js';
-import type { AgentToolMedia } from '../types.js';
+import type { AgentToolLog, AgentToolMedia } from '../types.js';
 import { containsPlan, emptyAskIssue, normalizeAskCards, readPlanCard } from '../core/askCard.js';
 import { listedNodeIds } from '../core/proposal.js';
 
@@ -22,6 +22,7 @@ export type LiveToolCall = {
 export type LiveToolOutcome = {
   content: string;
   media?: AgentToolMedia[];
+  nodes?: AgentToolLog['nodes'];
   images?: VisionInput[];
 };
 

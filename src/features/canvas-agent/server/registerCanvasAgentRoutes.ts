@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { DeliveredVersion } from '../core/effectLedger.js';
 import { referenceBatchIds, readyVideoWake, type VideoWave } from '../core/autoWake.js';
 import type Database from 'better-sqlite3';
-import { extractNodeImageUrl, extractVideoFramesForVision, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, runtimeInspectionTools } from './mediaInspector.js';
+import { anchorToolMedia, extractNodeImageUrl, extractVideoFramesForVision, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, runtimeInspectionTools } from './mediaInspector.js';
 import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 
 import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
@@ -519,9 +519,16 @@ export function planOpeningText(state: ExecutionTrace, modelText: string): strin
     || '制作方案已整理好，请你过目确认后再开始建节点。';
 }
 
+function pendingGenerationReply(text: string, subject = '本次任务') {
+  const body = text.trim();
+  if (/(?:尚未|还未|还没有|未)(?:开始生成|提交生成)[。！!]*$/.test(body)
+    || body.endsWith('尚未开始生成，确认后再发起生成。')) return body;
+  return [body, subject + '尚未开始生成，确认后再发起生成。'].filter(Boolean).join('\n\n');
+}
+
 export function rejectedRunReply(visible: string, modelText: string): string {
-  return visible.trim() || modelText.trim()
-    || '已取消运行这批节点（节点已保留在画布上）。您可以直接告诉我需要调整哪个节点的提示词、设定或参数，我为您更新节点配置后再重新提请运行。';
+  return pendingGenerationReply(visible.trim() || modelText.trim()
+    || '已取消运行这批节点，节点已保留在画布上。你可以直接告诉我需要修改的提示词或参数。');
 }
 
 function deliveryBlocked(text: string, answer = false) {
@@ -2321,6 +2328,13 @@ export function registerCanvasAgentRoutes(
     let contextUsageReporter: ((result: Record<string, unknown>) => void) | null = null;
     const execution = startTurnTrace(res);
     let approvalLead = '';
+    const editedKinds = new Set<string>();
+    const notePendingEdit = (node: Record<string, unknown>) => {
+      if (automatic || node.running || /^(running|queued|submitted|processing)$/i.test(String(node.runStatus))) return;
+      if (node.type === 'video' || node.type === 'generator') editedKinds.add(node.type === 'video' ? '视频' : '图片');
+    };
+    const editReply = (text: string) => editedKinds.size
+      ? pendingGenerationReply(text, '本次修改的' + [...editedKinds].join('和')) : text;
     let liveThinkingStreamed = false;
     const callTurnModel = (
       modelArg: string,
@@ -2333,7 +2347,11 @@ export function registerCanvasAgentRoutes(
     ) => {
       // 只认本轮已流出的正文。用户要求送审或修正错误 ID 本身都不是审批引导。
       const hasLead = feedback?.repairTrigger && directsRunApproval(execution.state.content);
-      if (hasLead) approvalLead = execution.state.content.trim();
+      if (hasLead) {
+        // 补发工具会把引导移入 traceBlocks，先补齐状态，避免结算时重播整段引导。
+        approvalLead = editReply(execution.state.content.trim());
+        streamText(res, approvalLead);
+      }
       const live = conversation ? readTaskState(conversation.id) : null;
       const stage = live?.current || taskForTurn?.current || '';
       const preparing = live?.preparing ?? taskForTurn?.preparing;
@@ -3438,7 +3456,8 @@ export function registerCanvasAgentRoutes(
           const issue = toolArgsIssue(call) || toolEnumsIssue(call);
           if (issue || !args.kind || !args.role) throw new Error(issue || '请指定 kind 和 role。');
           // 多个主体可以同属 protagonist；验收不换绑或覆盖另一个同类节点。
-          recordReferenceReview(row, args.review, delivered, readCanvasNodes().find(n => n.id === row.id) as CanvasNodeSnapshot);
+          const reviewedNode = readCanvasNodes().find(n => n.id === row.id) as CanvasNodeSnapshot;
+          recordReferenceReview(row, args.review, delivered, reviewedNode);
           if (row.status === 'ok') acceptedImages.add(row.id);
           else acceptedImages.delete(row.id);
           saveReviews();
@@ -3449,7 +3468,7 @@ export function registerCanvasAgentRoutes(
               }
             }
           }
-          return { content: JSON.stringify({ ok: true, nodeId: row.id, reviewed: row.status,
+          return { media: anchorToolMedia(reviewedNode, mediaAccess), content: JSON.stringify({ ok: true, nodeId: row.id, reviewed: row.status,
             ...(reviewOnly ? { instruction: '用户要求本阶段暂停。只报告验收结果和返工建议，等待用户决定，不改参、不送审。' } : {}),
             outstanding: reviews.filter(r => r.status !== 'ok').map(r => r.id) }) };
         }
@@ -3509,9 +3528,10 @@ export function registerCanvasAgentRoutes(
         }
         controller.signal.throwIfAborted();
         const outcome = await executeLiveTool(call as unknown as Parameters<typeof executeLiveTool>[0], liveToolContext);
-        if (singleRevision && name === 'update_node_config' && !liveToolFailure(outcome.content)) {
+        if ((name === 'update_node_config' || name === 'update_node_params') && !liveToolFailure(outcome.content)) {
           const ids = JSON.parse(outcome.content).updatedNodeIds || [];
-          for (const node of snapshot.directNodes || snapshot.productionNodes || []) {
+          for (const node of readCanvasNodes()) if (ids.includes(node.id)) notePendingEdit(node);
+          if (singleRevision) for (const node of snapshot.directNodes || snapshot.productionNodes || []) {
             if (node.type === 'video' && node.model !== 'ffmpeg' && ids.includes(node.id)) revisedVideoIds.add(node.id);
           }
         }
@@ -3689,9 +3709,10 @@ export function registerCanvasAgentRoutes(
             const log = {
               id: logId,
               name: toolName,
-              label: isError ? formatFailedToolLabel(toolName, toolArgs) : formatCompletedToolLabel(toolName, toolArgs),
+              label: isError ? formatFailedToolLabel(toolName, toolArgs) : formatCompletedToolLabel(toolName, toolArgs, outcome.nodes),
               state: isError ? 'failed' as const : 'done' as const,
               ...(outcome.media?.length ? { media: outcome.media } : {}),
+              ...(!isError && outcome.nodes?.length ? { nodes: outcome.nodes } : {}),
             };
             persistedToolLogs.push(log);
             sendEvent(res, { type: 'tool', log });
@@ -5150,7 +5171,7 @@ export function registerCanvasAgentRoutes(
           return true;
         });
         if (duplicateBlockedIds.size && !actions.length) {
-          duplicateRunNotice = '审批卡还在等您：先在卡上点「批准」或「先改提示词」；这一轮没有重复发运行卡。';
+          duplicateRunNotice = '审批卡仍在等待确认。你可以点「批准」，或在输入框直接说明修改意见。本轮没有重复发运行卡。';
         }
       }
       const beforeShortYes = actions.length;
@@ -5376,6 +5397,7 @@ export function registerCanvasAgentRoutes(
             connections: patched.connections,
             updated_at: patched.updated_at,
           });
+          updated.forEach(notePendingEdit);
           directWriteSummary = [
             created.length ? `已直接创建 ${created.length} 个节点` : '',
             updated.length ? `已直接更新 ${updated.length} 个节点配置` : '',
@@ -6115,7 +6137,7 @@ export function registerCanvasAgentRoutes(
         const executedSummary = persistedToolLogs
           .filter((log) => log.state === 'done')
           .map((log) => String(log.label || '').replace(/^文件账本：/, ''))
-          .filter((label) => /已写入|已直接|完成步骤|已加载/.test(label))
+          .filter((label) => /已写入|已直接|节点已创建|已创建 .*个画布节点|完成步骤|已加载/.test(label))
           .slice(-3)
           .join('；');
         persistedText = safeFirstText || budgetClosingText || directWriteSummary || executedSummary
@@ -6178,6 +6200,8 @@ export function registerCanvasAgentRoutes(
       if (!approvalLead || persistedText !== approvalLead || !persistedAsks.some(card => card.mode === 'approve_run_node')) {
         persistedText = finalTraceContent(persistedText, execution.state.traceBlocks);
       }
+      if (rejectedRunCard) persistedText = pendingGenerationReply(persistedText);
+      else if (!compositeIds.size) persistedText = editReply(persistedText);
       // 所有退出路径的兜底：streamText 内部统一去重，这里只负责空正文提示。
       if (!persistedText.trim() && !(res.locals as Record<string, unknown>).__agentTextStreamed) {
         persistedText = '这一轮没有生成正文；请查看工具明细，或继续下一步。';

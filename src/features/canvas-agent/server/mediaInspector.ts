@@ -5,7 +5,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, existsSync, statSyn
 import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import sharp from 'sharp';
-import { isVideoLikeUrl, videoNodeUrl } from '../core/effectLedger.js';
+import { isVideoLikeUrl, safeToolMediaUrl, urlOfMediaEntry, videoNodeUrl } from '../core/effectLedger.js';
 import { isTextNodeType, nodePromptForRead } from '../core/referencePrompt.js';
 import { buildGroupMembershipIndex } from '../core/canvasSelection.js';
 import { workspaceDifference } from '../core/contextSerializer.js';
@@ -27,16 +27,7 @@ type NodeLike = Record<string, unknown>;
 function recordMedia(media: AgentToolMedia[] | undefined, node: NodeLike, item: AgentToolMedia) {
   if (!media || media.length >= 12) return;
   const url = item.url.trim();
-  if (!url || url.length > 2048 || !/^(?:https?:\/\/|\/(?!\/))/i.test(url) || /data:|;base64,|\\/i.test(url)) return;
-  try {
-    const parsed = new URL(url, 'https://canvas.invalid');
-    if (parsed.username || parsed.password) return;
-    for (const [key, value] of parsed.searchParams) {
-      if (/data:|;base64,/i.test(value)
-        || /^(?:x-amz-|x-goog-|x-oss-|q-sign-|ossaccesskeyid|awsaccesskeyid|key-pair-id|policy|expires?|auth_?key|hdnts|wssecret)/i.test(key)
-        || /(?:^|[-_])(?:signature|sign|sig|token|credential|authorization|auth|accesskey|api_?key)(?:$|[-_])/i.test(key)) return;
-    }
-  } catch { return; }
+  if (!safeToolMediaUrl(url)) return;
   const nodeId = String(node.id || '');
   const label = String(node.title || '').trim().slice(0, 80);
   const safeText = (s: string) => s && !/data:|base64,|https?:\/\/|\?/i.test(s);
@@ -459,15 +450,6 @@ function isStillImageUrl(raw: string): boolean {
   return !/\.(mp4|webm|mov|m4v|mkv|mp3|wav|m4a)(?:[?#]|$)/i.test(value);
 }
 
-function urlOfMediaEntry(item: unknown): string {
-  if (typeof item === 'string') return item.trim();
-  if (item && typeof item === 'object') {
-    const row = item as Record<string, unknown>;
-    return String(row.url || row.imageUrl || row.image_url || row.resultUrl || '').trim();
-  }
-  return '';
-}
-
 /** 按确定性优先级提取节点当前静态图 URL：标量主字段 > previewRoundUrls（优先 previewIndex/最新项） > generatedOutputs 最新项 > 兜底递归搜索。 */
 export function extractNodeImageUrl(node: Record<string, unknown> | undefined): string {
   if (!node || typeof node !== 'object') return '';
@@ -549,6 +531,15 @@ export function authorizedMediaSource(input: string, access?: MediaAccess): stri
 function visibleUrl(raw: string, access?: MediaAccess) {
   if (!raw || !access) return raw;
   try { authorizedMediaSource(raw, access); return raw; } catch { return ''; }
+}
+
+/** 确认锚点只附已授权的现有图片，不触发下载，也不改变视觉输入。 */
+export function anchorToolMedia(node: NodeLike, access: MediaAccess): AgentToolMedia[] {
+  const media: AgentToolMedia[] = [];
+  if (node.type === 'video' || node.type === 'audio') return media;
+  const url = visibleUrl(extractNodeImageUrl(node), access);
+  if (url) recordMedia(media, { ...node, title: node.title || node.floatTitle || node.name }, { kind: 'image', url });
+  return media;
 }
 
 export async function downloadVisionMedia(url: string, signal?: AbortSignal, maxBytes?: number) {

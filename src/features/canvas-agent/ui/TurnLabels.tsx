@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Check, ChevronRight, Circle, CircleAlert, FileText, Image as ImageIcon, ListTree, LocateFixed, Video, X } from 'lucide-react';
-import type { AgentToolMedia } from '../types';
+import { Check, ChevronRight, Circle, CircleAlert, FileText, Image as ImageIcon, ListTree, LocateFixed, Play, Video, X } from 'lucide-react';
+import type { AgentToolLog, AgentToolMedia } from '../types';
 import { getCanvasSnapshot } from '../core/canvasFacade';
 import {
   isSavedTextNode,
@@ -52,6 +52,7 @@ export type ActivityStep = {
   name?: string;
   label: string;
   media?: AgentToolMedia[];
+  nodes?: AgentToolLog['nodes'];
   state: 'running' | 'queued' | 'done' | 'failed' | 'dismissed';
 };
 
@@ -74,7 +75,29 @@ export function summarizeActivitySteps(logs?: ActivityStep[]): {
     if (!label) continue;
     stepById.set(id, { ...item, id, label });
   }
-  const steps = Array.from(stepById.values());
+  // 仅合并连续成功的整图读取与验收。失败、裁切、其他工具仍按原顺序独立展示。
+  const steps: ActivityStep[] = [];
+  let reading: ActivityStep | undefined;
+  const seen = new Set<string>();
+  for (const step of stepById.values()) {
+    if (step.state !== 'done' || (step.name !== 'view_image' && step.name !== 'confirm_character_anchor')
+      || !step.media?.length || !step.media.every(item => item.kind === 'image')) {
+      reading = undefined;
+      steps.push(step);
+      continue;
+    }
+    if (!reading) {
+      seen.clear();
+      reading = { ...step, media: [] };
+      steps.push(reading);
+    }
+    for (const item of step.media) {
+      const key = JSON.stringify([item.nodeId, item.url]);
+      if (!seen.has(key)) reading.media!.push(item);
+      seen.add(key);
+    }
+    reading.label = '已读取 ' + reading.media!.length + ' 张图片';
+  }
   let doneCount = 0;
   let runningStep: ActivityStep | null = null;
   for (const step of steps) {
@@ -148,6 +171,18 @@ export function ThinkingFold({
                 {step.media?.length
                   ? <StepMedia label={step.label} media={step.media} onLocateNode={onLocateNode} />
                   : step.label}
+                {step.nodes?.length ? (
+                  <div className="canvas-agent-step-nodes">
+                    {step.nodes.map(node => (
+                      <button type="button" className="canvas-agent-ref-pill" key={node.id}
+                        title={node.title} disabled={!onLocateNode} onClick={() => onLocateNode?.(node.id)}>
+                        {node.type === 'video' ? <Play aria-hidden="true" />
+                          : <MediaKindIcon kind={isSavedTextNode(node.type) ? 'text' : 'image'} />}
+                        <span>{node.title || (node.type === 'video' ? '视频节点' : isSavedTextNode(node.type) ? '文本节点' : '图片节点')}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
               </div>
             </li>
           ))}
@@ -160,6 +195,18 @@ export function ThinkingFold({
         </details>
       ) : hasThinking ? children : null}
     </details>
+  );
+}
+
+export function GeneratedImageStrip({ batch, onLocateNode }: {
+  batch: { total: number; media: AgentToolMedia[] };
+  onLocateNode?: (id: string) => void;
+}) {
+  if (!batch.media.length) return null;
+  return (
+    <div className="canvas-agent-generated-images">
+      <StepMedia label={`图片已生成 ${batch.media.length}/${batch.total}`} media={batch.media} onLocateNode={onLocateNode} />
+    </div>
   );
 }
 
@@ -177,14 +224,14 @@ function StepMedia({ label, media, onLocateNode }: {
   const detail = kind === 'crop' ? '局部放大'
     : kind === 'contact_sheet' ? '视频接触表'
     : kind === 'video_frame' ? `${media.length} 帧`
-    : `${media.length} 张图`;
+    : /^(已读取 |图片已生成 )/.test(label) ? '' : `${media.length} 张图`;
   const caption = (item: AgentToolMedia) => [
     item.label || label, item.timestampSec != null ? `${item.timestampSec.toFixed(2)} 秒` : '',
   ].filter(Boolean).join(' · ');
   return (
     <details className="canvas-agent-step-media" open>
       <summary>
-        <span>{label} · {detail}</span>
+        <span>{label}{detail && ' · ' + detail}</span>
         <ChevronRight size={12} aria-hidden="true" />
       </summary>
       <div className="canvas-agent-step-strip">

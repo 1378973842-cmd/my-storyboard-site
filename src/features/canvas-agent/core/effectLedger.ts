@@ -1,4 +1,4 @@
-import type { CanvasAction, CanvasNodeSnapshot } from '../types';
+import type { AgentChatMessage, AgentToolMedia, CanvasAction, CanvasNodeSnapshot } from '../types';
 import { deliveryConfigDigest } from './runApproval';
 import { currentTimelineOutput, timelineSourceUrl } from '../../../lib/timelineSpec.js';
 import { actionReasonText } from './proposal';
@@ -143,6 +143,30 @@ export function isSavedTextNode(nodeType: string): boolean {
   return nodeType === 'text' || nodeType === 'prompt';
 }
 
+/** 工具日志与画布成果预览共用，签名链接、凭证和内联图片不进入缩略图。 */
+export function safeToolMediaUrl(url: string): boolean {
+  if (!url || url.length > 2048 || !/^(?:https?:\/\/|\/(?!\/))/i.test(url) || /data:|;base64,|\\/i.test(url)) return false;
+  try {
+    const parsed = new URL(url, 'https://canvas.invalid');
+    if (parsed.username || parsed.password) return false;
+    for (const [key, value] of parsed.searchParams) {
+      if (/data:|;base64,/i.test(value)
+        || /^(?:x-amz-|x-goog-|x-oss-|q-sign-|ossaccesskeyid|awsaccesskeyid|key-pair-id|policy|expires?|auth_?key|hdnts|wssecret)/i.test(key)
+        || /(?:^|[-_])(?:signature|sign|sig|token|credential|authorization|auth|accesskey|api_?key)(?:$|[-_])/i.test(key)) return false;
+    }
+  } catch { return false; }
+  return true;
+}
+
+export function urlOfMediaEntry(item: unknown): string {
+  if (typeof item === 'string') return item.trim();
+  if (item && typeof item === 'object') {
+    const row = item as Record<string, unknown>;
+    return String(row.url || row.imageUrl || row.image_url || row.resultUrl || '').trim();
+  }
+  return '';
+}
+
 export function mediaOutputUrls(node: CanvasNodeSnapshot | undefined): string[] {
   if (!node) return [];
   const values: string[] = [];
@@ -279,6 +303,51 @@ export function mediaRunState(node: CanvasNodeSnapshot | undefined): MediaRunSta
   if (runStatus === 'error' || runStatus === 'failed') return 'failed';
   if (runStatus === 'done' || mediaOutputUrls(node).length) return 'generated';
   return 'created';
+}
+
+/** 流式消息取真实落板日志，旧消息取 createdMediaIds。只从当前画布取现有输出，不回退历史版本。 */
+export function generatedImageResults(
+  messages: readonly (AgentChatMessage & { createdMediaIds?: string[] })[], nodes: readonly CanvasNodeSnapshot[],
+) {
+  const board = new Map(nodes.map(n => [n.id, n]));
+  const owners = new Map<string, string>();
+  let approval: string[] = [];
+  for (const message of messages) {
+    if (message.role === 'user') {
+      if (!message.askAnswer && !message.askAnswers?.length) approval = [];
+      continue;
+    }
+    const ids = message.createdMediaIds ?? message.toolLogs?.flatMap(log =>
+      log.name === 'create_canvas_nodes' && log.state === 'done' ? log.nodes?.map(node => node.id) || [] : []);
+    for (const id of ids || []) {
+      const node = board.get(id);
+      if (node && ['generator','imageRepairAgent'].includes(node.type) && !node.chatUpload) owners.set(id, message.id);
+    }
+    // 审批回执紧跟审批卡时，成果排在“已开始生成”与自动验收之间。
+    if (message.content.startsWith('已开始生成')) {
+      for (const id of approval) if (owners.has(id)) owners.set(id, message.id);
+    }
+    approval = message.asks?.flatMap(card => card.mode === 'approve_run_node' ? card.node_keys || [] : []) || [];
+  }
+  const results = new Map<string, { total: number; media: AgentToolMedia[] }>();
+  for (const [nodeId, owner] of owners) {
+    const node = board.get(nodeId)!;
+    const batch = results.get(owner) || { total: 0, media: [] as AgentToolMedia[] };
+    results.set(owner, batch);
+    batch.total++;
+    if (node.running || node.pending || node.agentStale || node.disabled || node.deprecated || node.supersededBy
+      || node.agentDeprecated || node.agentLifecycle === 'discarded'
+      || (node.runStatus && !/^(done|success|completed|generated)$/i.test(String(node.runStatus)))
+      || mediaRunState(node) === 'failed') continue;
+    const previews = Array.isArray(node.previewRoundUrls) ? node.previewRoundUrls : [];
+    const selected = previews[Number(node.previewIndex)] ?? previews.at(-1);
+    const outputs = Array.isArray(node.generatedOutputs) ? node.generatedOutputs : [];
+    const url = urlOfMediaEntry(node) || urlOfMediaEntry(node.mediaUrl) || urlOfMediaEntry(selected)
+      || urlOfMediaEntry(outputs.at(-1)) || urlOfMediaEntry(node.src);
+    if (!url || !safeToolMediaUrl(url) || isVideoLikeUrl(url) || /\.(?:mp3|wav|m4a|ogg|mkv)(?:[?#]|$)/i.test(url)) continue;
+    batch.media.push({ kind:'image', nodeId, url, label:String(node.title || node.floatTitle || node.name || '生成图片').slice(0,80) });
+  }
+  return results;
 }
 
 export function mediaStatusLabel(nodeType: string, state: MediaRunState): string {

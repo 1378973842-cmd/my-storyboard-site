@@ -235,7 +235,7 @@ import { initCanvasAgentLlmUsageSchema, recordLlmUsage } from './server/llmUsage
 import { createMediaTaskQueue, ffmpegQueueSnapshot } from './server/mediaTaskQueue';
 import { ProposalPreviewCard } from './ui/ProposalPreviewCard';
 import { MessageBubble } from './ui/TurnTimeline';
-import { deliveredVersions, verifiedVideoUrl, videoPreviewInput } from './core/effectLedger';
+import { deliveredVersions, generatedImageResults, verifiedVideoUrl, videoPreviewInput } from './core/effectLedger';
 import { AssistantMarkdown, InlineVideoCard, mediaNodeResolver } from './ui/assistantMarkdown';
 import { proposalDefaultOpen, PROPOSAL_OPEN_CAP, sortProposalsForDisplay } from './ui/proposalOrder';
 import { agentPlaybooks, convertSkillToAITool, canvasSkillRegistry, coreCanvasTools, CREATE_PARAM_KEYS, UPDATE_PARAM_KEYS, describeCreateCanvasNodes, describeUpdateNodeConfig, isCombatPlaybookId, isProductionPlaybook, rejectUnknownCanvasParamKeys } from './tools/skillRegistry';
@@ -1146,7 +1146,9 @@ function checkAssetCreationAndApproval() {
     const saved = rejectedRunReply(trace.state.content, model);
     streamText(res, saved);
     assert.equal(deltas.join(''), saved);
-    if (visible || model) assert.equal(saved, reply);
+    assert.match(saved, /尚未开始生成，确认后再发起生成。$/);
+    assert.equal(rejectedRunReply(saved, ''), saved);
+    if (visible || model) assert.ok(saved.startsWith(reply));
     else assert.match(saved, /^已取消运行这批节点/);
   }
   assert.match(liveRouteSource, /rejectedRunCard && !actions.length && !asks.length\) \{[^}]*rejectedRunReply\(execution.state.content, safeFirstText\);\s*\}/);
@@ -2677,9 +2679,13 @@ assert.equal(approveRunCard([]) , null);
 const askHtml = renderToStaticMarkup(createElement(AskCardView, { card: asked[0], onSubmit() {} }));
 assert.match(askHtml, /自己写/);
 const runHtml = renderToStaticMarkup(createElement(AskCardView, { card: runCard.at(-1)!, onSubmit() {} }));
-assert.match(runHtml, /批准/);
-assert.match(runHtml, /拒绝/);
-assert.match(runHtml, /先改提示词/);
+const runFooter = runHtml.match(/<footer[^>]*>([\s\S]*?)<\/footer>/)![1];
+assert.equal(runFooter.match(/<button\b/g)?.length, 2);
+assert.match(runFooter, />暂不生成<\/button>.*>批准<\/button>/);
+assert.doesNotMatch(runFooter, /拒绝|先改提示词|跳过/);
+const runView = readFileSync(new URL('./ui/AskCardView.tsx',import.meta.url),'utf8');
+assert.match(runView, /onClick=\{\(\) => send\(\['拒绝'\]\)\}>暂不生成/);
+assert.match(runView, /查看提示词/);
 assert.ok(parseAskAnswer({ cardId: 'ask-run', mode: 'approve_run_node', selected: ['先改提示词'] }));
 assert.doesNotMatch(runHtml, /自己写/);
 assert.doesNotMatch(runHtml, /忽略/);
@@ -4238,6 +4244,8 @@ const rejectRunAnswer = settleRunCardAnswer({
 }, false);
 assert.equal(rejectRunAnswer.discard, true);
 assert.equal(rejectRunAnswer.send, true);
+assert.equal(rejectRunAnswer.answer.skipped, undefined);
+console.log('[P3.6b] 审批双按钮、暂不生成复用拒审结算、保留提示词入口 PASS');
 assert.equal(runScopeMatches(scope, scopeNodes, ['gen_a']), false);
 assert.equal(runScopeMatches(scope, scopeNodes.map((node) => ({ ...node, x: 900 })), ['gen_a', 'gen_b']), true);
 assert.equal(runScopeMatches(scope, scopeNodes.map((node) => (
@@ -5626,7 +5634,8 @@ function checkApprovalScroll(css: string) {
   assert.match(playbookPanelSource, /className="canvas-agent-body" onWheel=\{handleMessageWheel\}/);
   assert.match(playbookPanelSource, /event\.deltaY < 0 && body\.scrollTop > 0\) \{\s*autoFollowRef\.current = false/);
   assert.match(css, /\.canvas-agent-ref-strip\s*\{[^}]*overflow-x:\s*auto/);
-  assert.doesNotMatch(css.replace(/\.canvas-agent-(?:run-previews|ref-strip)\s*\{[^}]*\}/g, ''), /overflow-x:\s*auto/);
+  assert.match(css, /\.canvas-agent-step-strip\s*\{[^}]*overflow-x:\s*auto/);
+  assert.doesNotMatch(css.replace(/\.canvas-agent-(?:run-previews|ref-strip|step-strip)\s*\{[^}]*\}/g, ''), /overflow-x:\s*auto/);
 }
 checkApprovalScroll(readFileSync(new URL('./ui/canvas-agent.css', import.meta.url), 'utf8'));
 assert.doesNotMatch(playbookPanelSource, /移除引用/);
@@ -10194,6 +10203,16 @@ async function checkApprovalIntegrity() {
   assert.deepEqual(ctx.liveCreatedNodeIds, []);
   await assert.rejects(executeLiveTool(call('confirm_character_anchor', { nodeId: 'ghost' }), ctx), /尚未落盘/);
   const generator = { id: 'real', type: 'generator', title: '岩甲巨像｜角色三视图 v2', prompt: '纯白背景，白底背景，背景干净' };
+  const confirm = (url:string) => executeLiveTool(call('confirm_character_anchor',
+    { nodeId:'real',role:'scene',kind:'reference',review:'ok' }), {
+    ...ctx, gateFacts:{}, persistFacts() {}, readCanvasNodes:() => [{...generator,title:'竹林',url}],
+  });
+  const preview = 'https://example.invalid/forest.png';
+  assert.deepEqual((await confirm(preview)).media,[{kind:'image',url:preview,nodeId:'real',label:'竹林'}]);
+  for (const unsafe of [preview + '?token=mock','http://127.0.0.1/local.png','data:image/png;base64,AAAA']) {
+    assert.equal((await confirm(unsafe)).media?.length,0);
+  }
+  console.log('[P3.6b] 普通场景锚点与签名、内网、内联 URL 过滤 PASS');
   assert.deepEqual(persistedGenerators(['ghost'], [generator], {}), []);
   const [saved] = persistedGenerators(['real'], [generator], { opponent_v2: 'real' });
   assert.equal(generatorAnchorRole(saved.params, saved.alias, {}, true), 'opponent');
@@ -13421,6 +13440,12 @@ try {
         const pending = ask.taskProgress;
         const offered = listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!;
         assert.deepEqual(offered.metadata.createdMediaIds,[pending.taskId.slice(7)]);
+        const created = events.find(e => e.type === 'tool' && e.log.name === 'create_canvas_nodes' && e.log.state === 'done').log;
+        assert.equal(created.label, '视频节点已创建 ×1');
+        assert.deepEqual(created.nodes,[{id:pending.taskId.slice(7),type:'video',title:'雨夜短片'}]);
+        assert.ok((offered.metadata.toolLogs as import('./types').AgentToolLog[]).some(log =>
+          log.id === created.id && log.nodes?.[0].id === created.nodes[0].id));
+        console.log('[P3.6b] 创建视频节点 · 真实 ID / 标题 / 类型写入 SSE 与历史胶囊 PASS');
         assert.equal(offered.metadata.completedProgress,undefined);
         assert.equal(pending.status,'pending');
         assert.deepEqual(pending.steps.map((s: {done:boolean}) => s.done),[true,false,false]);
@@ -13511,13 +13536,14 @@ try {
         assert.deepEqual(active?.steps?.map(s=>s.id),['refs','duel_a']);
         console.log('[P3.6a] C 拒审后只做第一段 10 秒，三锚点完成、移除次段和拼接、保留核验 PASS');
         assert.equal(count,3);
-        assert.equal(events.filter(e=>e.type==='delta').map(e=>e.text).join(''),claim);
+        const anchored = claim + '\n\n本次修改的视频尚未开始生成，确认后再发起生成。';
+        assert.equal(events.filter(e=>e.type==='delta').map(e=>e.text).join(''),anchored);
         const stored = listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!;
         let live: ExecutionTrace = {content:''};
         for (const e of events) if (['delta','tool','proposal','ask','done'].includes(e.type)) live = advanceExecutionTrace(live,e);
         const history: ExecutionTrace = {content:stored.content,traceBlocks:stored.metadata.traceBlocks as ExecutionTrace['traceBlocks']};
         for (const trace of [live,history]) {
-          assert.equal(trace.content,claim);
+          assert.equal(trace.content,anchored);
           assert.equal(executionBlocks(trace).filter(b=>b.type==='text').length,0);
         }
         append('assistant',{asks:[approveRunCard(['a','b'])!]});
@@ -13697,6 +13723,16 @@ try {
         assert.deepEqual(events.at(-1).taskProgress, await history());
         assert.deepEqual(read(), await history());
         const last = listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)!;
+        const confirmations = events.filter(e => e.type === 'tool' && e.log.name === 'confirm_character_anchor'
+          && e.log.state === 'done').map(e => e.log);
+        assert.equal(confirmations.length, ids.length);
+        for (const id of ids) {
+          const image = nodes.find(node => node.id === id)!;
+          const log = confirmations.find(l => l.id === 'confirm_' + id);
+          assert.deepEqual(log?.media, [{kind:'image',nodeId:id,url:image.url,label:image.title}]);
+          assert.deepEqual((last.metadata.toolLogs as import('./types').AgentToolLog[]).find(l => l.id === log.id)?.media, log.media);
+        }
+        console.log('[P3.6b] 自动验收锚点原图、标题及历史回放 PASS');
         if (rework) {
           assert.ok((getCanvas(canvas.id, true, { userId }).nodes as CanvasNodeSnapshot[]).every(n => n.prompt === '原始设定'));
           const batch = readConversationStageData(guardDb, userId, thread.id).facts.referenceBatch as { rows: { status: string }[] };
@@ -13822,6 +13858,7 @@ try {
       offer();
       const rejected = await chat({ askAnswer: { cardId: card.id, mode: card.mode, selected: ['拒绝'] } }, '已取消，节点已保留。');
       const cancelled = await history();
+      assert.match(listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!.content, /尚未开始生成，确认后再发起生成。$/);
       assert.deepEqual(rejected('done'), cancelled);
       assert.equal(cancelled?.status, 'cancelled');
       assert.equal(cancelled?.steps[0].id, 'film');
@@ -19727,7 +19764,7 @@ async function runBatchP2Regression(): Promise<void> {
   assert.match(turnLabelsSrc, /正在思考/);
   assert.match(turnLabelsSrc, /查看执行过程 · /);
   assert.match(turnLabelsSrc, /<StepMedia label=\{step.label\} media=\{step.media\}[^>]*\/>\s*: step.label/);
-  assert.match(turnLabelsSrc, /<details className="canvas-agent-step-media" open>\s*<summary>\s*<span>\{label\} · \{detail\}/);
+  assert.match(turnLabelsSrc, /<details className="canvas-agent-step-media" open>\s*<summary>\s*<span>\{label\}\{detail && ' · ' \+ detail\}/);
   assert.doesNotMatch(turnLabelsSrc, /已读取视频关键帧|已放大查看局部|expanded && <div className="canvas-agent-step-strip"/);
   assert.match(turnLabelsSrc, /<img src=\{item.url\} loading="lazy"/);
   assert.match(turnLabelsSrc, /showModal\(\)/);
@@ -19739,7 +19776,7 @@ async function runBatchP2Regression(): Promise<void> {
   assert.match(approvalPanelSource, /blocks\.map\(\(block, index\)[\s\S]*?replaceNodeTokens\(message\.content, renderNodes\)/);
   assert.match(approvalPanelSource, /操作记录 · /);
   const traceRoute = readFileSync(new URL('./server/registerCanvasAgentRoutes.ts', import.meta.url), 'utf8');
-  assert.match(traceRoute, /media: outcome\.media[\s\S]{0,100}persistedToolLogs\.push\(log\);\s*sendEvent\(res, \{ type: 'tool', log \}\)/);
+  assert.match(traceRoute, /media: outcome\.media[\s\S]{0,100}nodes: outcome\.nodes[\s\S]{0,100}persistedToolLogs\.push\(log\);\s*sendEvent\(res, \{ type: 'tool', log \}\)/);
   assert.match(traceRoute, /traceBlocks: completed.traceBlocks, toolLogs: completed.toolLogs/);
   assert.match(traceRoute, /execution\.round = round/);
   console.log('[ExecutionTrace] 消息折叠树、缩略图、灯箱定位与底部去重通过');
@@ -20009,7 +20046,9 @@ function runBatchP24Regression(): void {
   assert.equal(loadKnownSkill, '已加载技能（AI 短剧制片）');
   assert.ok(loadKnownSkill.includes('已加载'));
 
-  assert.equal(formatCompletedToolLabel('create_canvas_nodes'), '已直接落盘节点');
+  assert.equal(formatCompletedToolLabel('create_canvas_nodes'), '已更新画布节点');
+  assert.equal(formatCompletedToolLabel('confirm_character_anchor', {role:'scene'}), '已确认场景锚点');
+  assert.equal(formatCompletedToolLabel('confirm_character_anchor', {role:'scene',review:'rework'}), '场景锚点待调整');
   assert.equal(formatCompletedToolLabel('connect_workflow_edges'), '已直接落盘连线');
   assert.equal(formatCompletedToolLabel('update_node_config'), '已直接更新节点配置');
 
@@ -20022,6 +20061,55 @@ function runBatchP24Regression(): void {
 
   assert.equal(SILENT_RETRY_SAFE_TOOLS.has('read_skill_file'), true);
   assert.equal(SILENT_RETRY_SAFE_TOOLS.has('create_canvas_nodes'), false);
+
+  // [P3.6b] 渲染真实过程条，隔离画布入口，不加载浏览器引擎。
+  const view = { exports: {} as typeof import('./ui/TurnLabels') };
+  const loadUi = createRequire(new URL('./ui/TurnLabels.tsx', import.meta.url));
+  const uiCode = esbuildTransformSync(turnLabelSource, {loader:'tsx',jsx:'automatic',format:'cjs'}).code;
+  new Function('module','exports','require',uiCode)(view,view.exports,(name:string) =>
+    name === '../core/canvasFacade' ? {} : loadUi(name));
+  const { ThinkingFold, GeneratedImageStrip } = view.exports;
+  const nodes = ['白衣剑客','竹林'].map((title,i) => ({id:'gen'+i,title,type:'generator'}));
+  const media = nodes.map(({id,title}) => ({nodeId:id,label:title,kind:'image' as const,url:'/uploads/'+id+'.png'}));
+  const created = {id:'create',name:'create_canvas_nodes',state:'done' as const,nodes,
+    label:formatCompletedToolLabel('create_canvas_nodes',{},nodes)};
+  assert.equal(created.label,'图片节点已创建 ×2');
+  assert.equal(formatCompletedToolLabel('create_canvas_nodes',{},[...nodes,{id:'v',title:'对决',type:'video'}]),'已创建 3 个画布节点');
+  const read = { id:'see', name:'view_image', state:'done' as const, label:'看图', media };
+  const steps = [created, read, {...read,id:'accept',name:'confirm_character_anchor',media:[media[1]]},
+    {...read,id:'failed',state:'failed' as const,media:undefined,label:'读取失败'}, {...read,id:'end',media:[media[0]]}];
+  const folded = renderToStaticMarkup(createElement(ThinkingFold,{text:'',steps,onLocateNode(){}}));
+  assert.match(folded,/已读取 2 张图片.*读取失败.*已读取 1 张图片/);
+  assert.equal(folded.match(/<img /g)?.length,3);
+  assert.equal(folded.match(/canvas-agent-ref-pill/g)?.length,2);
+  assert.match(folded,/白衣剑客.*竹林/);
+  assert.equal(read.media.length,2);
+  const approval = approveRunCard(nodes.map(n=>n.id))!;
+  const posted = {id:'posted',role:'assistant' as const,createdAt:1,content:'',asks:[approval]};
+  const start = {...posted,id:'start',content:'已开始生成，完成后我会第一时间检查画面。',asks:[]};
+  const completed = nodes.map((n,i)=>({...n,url:media[i].url,runStatus:'done'}));
+  const show = (board: CanvasNodeSnapshot[], history = false) => {
+    const msg = history ? {...posted,createdMediaIds:nodes.map(n=>n.id)} : {...posted,toolLogs:[created]};
+    const batches = generatedImageResults([msg,start],board);
+    assert.equal(batches.size,1);
+    return renderToStaticMarkup(createElement(GeneratedImageStrip,{batch:batches.get('start')!}));
+  };
+  assert.equal(show(nodes),'');
+  const strip = show(completed);
+  assert.equal(show(completed,true),strip);
+  assert.match(strip,/图片已生成 2\/2/);
+  assert.equal(strip.match(/<img /g)?.length,2);
+  assert.match(show([completed[0],{...nodes[1],generatedOutputs:[],previewIndex:0,
+    previewRoundUrls:[{imageUrl:'/uploads/selected.png'},'/uploads/other.png']}]), /图片已生成 2\/2.*selected\.png/);
+  assert.match(show([completed[0],{...nodes[1],generatedOutputs:['/uploads/old.png',{resultUrl:'/uploads/current.png'}]}]),
+    /图片已生成 2\/2.*current\.png/);
+  for (const patch of [{running:true},{runStatus:'failed'},{agentStale:true},{url:'https://example.invalid/x?sig=test'},
+    {url:'',history:['/uploads/old.png']}]) {
+    const partial = show([completed[0],{...completed[1],...patch}]);
+    assert.match(partial,/图片已生成 1\/2/);
+    assert.doesNotMatch(partial,/sig=test|old.png|gen1.png/);
+  }
+  console.log('[P3.6b] 连续读图验收聚合、胶囊、图片 1/2 → 2/2、历史回放和失败隔离 PASS');
 
   // 直接编译执行 TurnLabels.tsx 内的真实 summarizeActivitySteps 函数（避免拉入浏览器 canvasEngine）
   const turnLabelsSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/ui/TurnLabels.tsx'), 'utf8');

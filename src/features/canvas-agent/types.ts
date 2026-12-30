@@ -225,6 +225,7 @@ export type AgentToolLog = {
   name: string;
   label: string;
   media?: AgentToolMedia[];
+  nodes?: Array<{ id: string; title: string; type: string }>;
   state: 'running' | 'queued' | 'done' | 'failed' | 'dismissed';
 };
 

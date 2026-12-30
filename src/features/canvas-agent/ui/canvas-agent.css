@@ -3559,7 +3559,6 @@ button.canvas-agent-ref-pill:hover {
   font-size: 11px;
 }
 .canvas-agent-run-secondary,
-.canvas-agent-run-secondary > div,
 .canvas-agent-run-actions {
   display: flex;
   align-items: center;
@@ -3573,10 +3572,6 @@ button.canvas-agent-ref-pill:hover {
   color: inherit;
   font-size: 12px;
   cursor: pointer;
-}
-.canvas-agent-run-secondary button:enabled:hover {
-  color: var(--dg-text, #f2efec);
-  text-decoration: underline;
 }
 .canvas-agent-run-actions { flex: none; gap: 6px; margin-left: auto; }
 .canvas-agent-run-actions button {
@@ -4465,6 +4460,27 @@ button.canvas-agent-ref-pill:hover {
   overflow-wrap: anywhere;
 }
 
+.canvas-agent-step-nodes {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 5px;
+}
+.canvas-agent-step-nodes .canvas-agent-ref-pill {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: 3px 8px;
+  border-radius: 999px;
+}
+.canvas-agent-step-nodes svg { width: 13px; height: 13px; flex: none; }
+.canvas-agent-step-nodes span { overflow: hidden; text-overflow: ellipsis; }
+.canvas-agent-generated-images {
+  margin-block: 6px;
+  min-width: 0;
+  color: var(--dg-muted, #afadb2);
+  font-size: 12px;
+}
 .canvas-agent-step-media > summary {
   display: flex;
   align-items: center;
@@ -4493,9 +4509,10 @@ button.canvas-agent-ref-pill:hover {
 
 .canvas-agent-step-strip {
   display: flex;
-  flex-wrap: wrap;
+  overflow-x: auto;
+  scrollbar-width: thin;
   gap: 6px;
-  padding: 7px 0 4px;
+  padding: 7px 3px 4px;
 }
 .canvas-agent-step-strip button {
   position: relative;

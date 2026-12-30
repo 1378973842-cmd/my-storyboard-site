@@ -30,7 +30,7 @@ import { safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmCli
 import type { AgentToolMedia, CanvasNodeSnapshot } from '../types.js';
 import { mediaOutputIdentity, mediaRunState, videoNodeUrl } from '../core/effectLedger.js';
 import { deliveryConfigDigest } from '../core/runApproval.js';
-import { authorizedMediaSource, createTimelineReader, downloadVisionMedia, executeInspectionTool, videoInspectionSucceeded, validateImageCrop, validateSaveAssetNode } from './mediaInspector.js';
+import { anchorToolMedia, authorizedMediaSource, createTimelineReader, downloadVisionMedia, executeInspectionTool, videoInspectionSucceeded, validateImageCrop, validateSaveAssetNode } from './mediaInspector.js';
 import {
   upsertAgentMemory,
   deleteAgentMemory,
@@ -522,7 +522,8 @@ async function completeTaskStepHandler(ctx: LiveToolContext, args: Record<string
 async function confirmCharacterAnchorHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const id = typeof args.nodeId === 'string' ? args.nodeId : '';
   const anchorNodeId = ctx.turnIdMap[id] || id;
-  if (!anchorNodeId || !ctx.readCanvasNodes().some(node => node.id === anchorNodeId)) {
+  const node = anchorNodeId && ctx.readCanvasNodes().find(n => n.id === anchorNodeId);
+  if (!node) {
     throw new Error('锚点节点尚未落盘，不能确认。请先用 search_canvas_nodes 核对真实 nodeId，待节点创建成功后再确认。');
   }
   if (!args.role) throw new Error('请明确指定锚点 role，合法值为 protagonist、opponent、scene。');
@@ -548,7 +549,7 @@ async function confirmCharacterAnchorHandler(ctx: LiveToolContext, args: Record<
     facts[role === 'opponent' ? 'opponent_reviewed' : role === 'scene' ? 'scene_reviewed' : 'character_reviewed'] = review;
   }
   ctx.persistFacts(facts);
-  return { content: JSON.stringify({ ok: true, role, anchor, reviewed: review }) };
+  return { content: JSON.stringify({ ok: true, role, anchor, reviewed: review }), media: anchorToolMedia(node, ctx) };
 }
 
 async function importLibraryAssetNodeHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
@@ -891,6 +892,7 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     to: String(edge.to || ''),
   }));
   return {
+    nodes: createdNodeDetails.map(({ id, type, title }) => ({ id, type, title: snapshotLabel(title) })),
     content: JSON.stringify({
       ok: true,
       idMap,
