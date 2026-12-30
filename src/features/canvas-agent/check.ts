@@ -5872,6 +5872,21 @@ function checkAgentVideoCapabilities() {
     ...snapshot, availableModels: { ...models, video }, selectedNodeIds: [], nodes: [],
   });
   const mixed = available(['happywan-standard', 'seedance-2.5-global', 'hailuo-h3', 'seedance-2.0']);
+  const inherited = '目标时长：10秒';
+  const selected = serializeCanvasContext({ ...snapshot, availableModels: models, selectedNodeIds: ['v'],
+    nodes: [{ type:'video', id:'v', model:'seedance-2.0', duration:12 }] });
+  for (const [ctx, index, message, source, seconds] of [
+    [selected, inherited, '改成 8 秒', 'request', 8],
+    [selected, inherited, '按原时长', 'inherited', 10],
+    [selected, '', '给我执行计划', 'inherited', 12],
+    [mixed, '', '给我执行计划', 'default', 15],
+    [mixed, '', '0 秒', 'default', 15],
+    [mixed, '', '5.5 秒', 'default', 15],
+  ] as const) {
+    const plan = storyboardVideoPlan(ctx, index, message);
+    assert.deepEqual([plan.durationSource, plan.duration], [source, seconds], message);
+  }
+  console.log('[P4.4c] 时长来源区分本轮、历史索引/选中节点与默认值 PASS');
   const short = storyboardVideoPlan(mixed, '', '15秒单场景短片，小猫从书架跳下');
   assert.equal(short.model.id, 'hailuo-h3');
   assert.equal(short.duration, 15);
@@ -13520,10 +13535,11 @@ try {
           assert.equal(requests.at(-1)!.tools.length, 1);
           regular(requests.at(-1)!);
           // B6：普通问卷首跳空卡，repairAsk 单独重提合法计划，不能被当成错误工具。
+          const b6Message = '按最新三条约束，给我出一条 10 秒的执行计划。';
           const b6 = start();
           const before = requests.length;
           const context = '成片目标：戴圆框眼镜的黑猫与咖啡机。主要步骤：镜片映灯、萃取入杯、黑猫嗅闻。交付规格：10 秒，9:16，无旁白、无字幕。';
-          await b6.chat({model:'auto', message:'按最新三条约束，给我出一条 10 秒的执行计划。'}, '这一步只确认计划，不启动生成。',
+          await b6.chat({model:'auto', message:b6Message}, '这一步只确认计划，不启动生成。',
             [{}, {mode:'plan', title:'黑猫咖啡机开场', question:'执行计划', context, options:[]}]);
           const hops = requests.slice(before);
           assert.equal(hops.length, 2);
@@ -13535,6 +13551,69 @@ try {
           assert.deepEqual(b6.askEvents, [saved.asks]);
           assert.deepEqual(b6.askEvents[0].map(c => [c.mode, c.context]), [['plan', context]]);
           console.log('[P4.3c] B6 普通空卡修补后仅发一张计划卡，SSE 与落库一致，实拍限定描述通过');
+          // 同一句话只有在本会话有单视频证据时才收窄。保留拒审和后续更新的真实消息结构。
+          const replay = async (message: string, scope = 'single', requestedModel = 'auto', retry = false) => {
+            const session = start();
+            const { id, canvas_id } = session.thread;
+            const ids = scope === 'multiple' ? ['clip','other'] : ['clip'];
+            const nodes = ids.map(id => ({ id, type:'video', model:'seedance-2.0', prompt:'咖啡机广告',
+              duration:15, ratio:'16:9', runStatus:scope === 'running' ? 'running' : 'created' }));
+            saveCanvas(canvas_id, { nodes, connections:[] }, { userId });
+            if (scope !== 'unrelated') {
+              const approval = approveRunCard(ids)!;
+              appendCanvasAgentMessage(guardDb, userId, id, 'assistant', '', {
+                createdMediaIds:ids, asks:[approval], proposal:{status:'discarded', idMap:{}},
+              });
+              appendCanvasAgentMessage(guardDb, userId, id, 'user', '', {
+                askAnswer:{cardId:approval.id, mode:approval.mode, selected:['拒绝']},
+              });
+            }
+            appendCanvasAgentMessage(guardDb, userId, id, 'user', '改成戴圆框眼镜的黑猫，无旁白无字幕，9:16。');
+            const offset = requests.length;
+            const card = { mode:'plan', context, spec:{...spec, title:'黑猫咖啡机'} };
+            const selectedNodeIds = scope === 'conflict' ? ['other'] : scope === 'inherited' ? ['clip'] : [];
+            const requestContext = serializeCanvasContext({ ...snapshot, nodes, selectedNodeIds });
+            await session.chat({model:requestedModel, message, selectedNodeIds, context:requestContext},
+              '先确认执行计划。', retry ? [{},card] : card);
+            const rows = guardDb.prepare("SELECT args_json FROM canvas_agent_traces WHERE conversation_id=? AND kind='llm' ORDER BY seq")
+              .all(id) as {args_json:string}[];
+            const route = rows.map(row => {
+              const args = JSON.parse(row.args_json);
+              assert.equal(args.requestedModel, requestedModel);
+              return [args.resolvedModel, args.phase, args.reasoningEffort];
+            });
+            const [[ask]] = session.askEvents;
+            const saved = listCanvasAgentMessages(guardDb,userId,id).at(-1)!.metadata;
+            assert.deepEqual(saved.asks,[ask]);
+            assert.ok(!saved.error && !saved.proposal);
+            return { hops:requests.slice(offset), route, ask };
+          };
+          const fast = 'moonshot:kimi-k3.1-pro-highspeed';
+          const direct = await replay(b6Message);
+          assert.deepEqual(direct.route, [[fast,'execute','low']]);
+          assertPlan(direct.hops[0], 'single', true);
+          assert.match(direct.ask.id, /^plan-video-/);
+          for (const requested of ['auto',model]) {
+            const result = await replay(b6Message, 'single', requested, true);
+            assert.deepEqual(result.route, [[requested === 'auto' ? fast : model,'execute','low'], [model,'repair','high']]);
+            assertPlan(result.hops[0], 'single', true);
+            assertPlan(result.hops[1], 'single', false);
+            assert.match(result.ask.id, /^plan-video-/);
+          }
+          for (const [message, scope] of [
+            [b6Message,'unrelated'], [b6Message,'multiple'], [b6Message,'conflict'], [b6Message,'running'],
+            ['按最新约束，给我执行计划'], ['按原时长给我执行计划','inherited'],
+            ['给我一条 10 秒或 12 秒的执行计划'], ['给我两条 10 秒的执行计划'],
+            ['给我 10 秒的执行计划，9:16 或 16:9'], ['给我 10 秒的复杂转场执行计划'],
+            ['给我 10 秒的双人对决执行计划'], ['给我 10 秒的多镜头执行计划'],
+            ['给我 10 秒分段执行计划，保持跨段一致性'], ['给我 10 秒的执行计划，先审片验收'],
+          ]) {
+            const result = await replay(message, scope);
+            assert.deepEqual(result.route, [[model,'plan','high']], message);
+            regular(result.hops[0]);
+            assert.doesNotMatch(result.ask.id, /^plan-video-/);
+          }
+          console.log('[P4.4c] B6 同会话单段 HS/low，单工具无 steps，修补 Pro/high，手动固定，歧义与复杂范围不降档 PASS');
           assert.deepEqual(allCanvasAITools.find(t => t.function.name === 'ask_user'), originalAsk);
         } finally {
           TurnPreflight.prototype.prepare = originalPrepare;

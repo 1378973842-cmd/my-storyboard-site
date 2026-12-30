@@ -40,6 +40,7 @@ export function storyboardVideoPlan(context: string, index = '', request = '') {
   const model = chosen || models.find(c => c.max === 15 && fitsMin(c))
     || models.find(fitsMin) || models[0] || VIDEO_MODELS[0];
   const duration = requested > 0 ? requested : model.max;
+  const durationSource: 'request' | 'inherited' | 'default' = requested > 0 ? (time ? 'request' : 'inherited') : 'default';
   const unavailable = (preferred && !chosen) || !models.includes(model);
   const defaultSplit = !unavailable && !single && requested > 15
     && (!preferred || (Boolean(named) && model.family === 'happywan'));
@@ -48,7 +49,7 @@ export function storyboardVideoPlan(context: string, index = '', request = '') {
     : defaultSplit ? `目标 ${duration}s，默认每段不超过 15s，请先发执行计划确认分段与规格，再分段生成并本地拼接。`
       : videoDurationIssue(model, duration);
   return {
-    model, duration, issue, defaultSplit, selected: Boolean(selected || named),
+    model, duration, durationSource, issue, defaultSplit, selected: Boolean(selected || named),
     capacityText: models.map(c => `| ${c.id} | ${c.max} | ${c.min} |`).join('\n'),
   };
 }

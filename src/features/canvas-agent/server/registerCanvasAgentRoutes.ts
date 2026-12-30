@@ -2254,9 +2254,10 @@ export function registerCanvasAgentRoutes(
       compose: ['complete_task_step', 'read_task_artifact', 'ask_user', 'set_next_action', 'update_node_config', 'trigger_skill_execution', 'create_canvas_nodes', 'connect_workflow_edges', 'recall_memory'],
     };
     const liveCanvasForVideoEdit = conversation ? openingCanvas(conversation.canvas_id) : null;
-    const existingVideoNode = (Array.isArray(liveCanvasForVideoEdit?.nodes)
+    const videoNodes = (Array.isArray(liveCanvasForVideoEdit?.nodes)
       ? liveCanvasForVideoEdit!.nodes as Array<Record<string, unknown>>
-      : []).filter((node) => String(node.type || '') === 'video').slice(-1)[0];
+      : []).filter((node) => String(node.type || '') === 'video');
+    const existingVideoNode = videoNodes.at(-1);
     const answeredEditMenu = askBatch.some((item) => String(item.cardId || '').startsWith('edit-menu'))
       || String(askAnswer?.cardId || '').startsWith('edit-menu');
     const answeredNonApprovalAsk = askBatch.some((item) => item.mode !== 'approve_run_node')
@@ -2282,10 +2283,29 @@ export function registerCanvasAgentRoutes(
     const splitInstruction = quoteOnly || clarifyFirst || confirmedSplit || singleRevision || automatic || firstAnswer || continueJobId || taskForTurn
       || requestedPlaybookId || directIntent || pendingAsks.length ? '' : splitPlanInstruction(turnMessage, videoPlan);
     const splitPlanFirst = Boolean(splitInstruction);
-    // 首跳只展示计划工具；已有模型直接返回建节点时仍按原有校验和审批流程执行。
+    const selectedNodeIds: string[] = Array.isArray(body.selectedNodeIds)
+      ? [...new Set(body.selectedNodeIds.map((id: unknown) => String(id || '').trim()).filter(Boolean))].slice(0, 20)
+      : [];
+    const currentTurnCitedIds = [...citationsInUserMessage(turnMessage).nodes];
+    // 续聊范围来自本会话最近的建板/审批记录。画布上唯一的旧视频只作交叉核对，不能单独证明归属。
+    const planScope = () => {
+      if (!existingVideoNode && !mappedHistory.length) return 'new';
+      const target = single?.node;
+      return videoPlan.durationSource === 'request' && videoPlan.duration <= 15
+        && target?.type === 'video' && target.model !== 'ffmpeg' && !target.disabled && !target.agentStale && !target.locked
+        && !target.running && !target.pending && /^(idle|created)?$/i.test(String(target.runStatus || ''))
+        && mediaRunState(target) === 'created' && (!runStates[target.id] || runStates[target.id] === 'created')
+        && videoNodes.length === 1 && existingVideoNode?.id === target.id
+        && selectedNodeIds.every(id => id === target.id) && !currentTurnCitedIds.length
+        && !(Array.isArray(body.visionImages) && body.visionImages.length)
+        && db && conversation && !hasPendingRunApproval(db, req.authUser?.id || '', conversation.id)
+        ? 'single' : 'uncertain';
+    };
+    // 首跳工具、单段 Schema、卡 ID 和低档推理共用同一判定。修补跳复用 Schema，仍按 repair 选档。
     const singlePlanFirst = !splitPlanFirst && !stageData.taskSpec && !taskForTurn && !automatic && !firstAnswer
       && !continueJobId && !regenerate && !requestedPlaybookId && !pendingAsks.length && !reviewTurn && !videoPlan.defaultSplit
-      && !videoPlan.issue && !directIntent && singleVideoPlanIntent(turnMessage);
+      && !videoPlan.issue && !directIntent && !confirmedSplit && !failedIds.size
+      && singleVideoPlanIntent(turnMessage, planScope());
     const planFirst = singlePlanFirst || splitPlanFirst || planAnswer?.selected[0] === '修改意见';
     // 单段卡和修补跳共用 plan-video- 判定，任务步骤由 videoSteps 按真实节点投影。
     const singlePlan = singlePlanFirst || (planAnswer?.selected[0] === '修改意见' && planAnswer.cardId.startsWith('plan-video-'));
@@ -2651,16 +2671,12 @@ export function registerCanvasAgentRoutes(
       ? changelogRuleText
       : `${canvasAgentStagePrefix(storedStage.playbookId, storedStage.stage, requestedPlaybookId, effectedNodes, parseRunStates(body.runStates))}${changelogRuleText}`;
     // 项目记忆与全局偏好已改为纯 Pull 模式：仅通过 recall_memory 工具按需检索，不每轮前置注入。
-    const selectedNodeIds: string[] = Array.isArray(body.selectedNodeIds)
-      ? [...new Set(body.selectedNodeIds.map((id: unknown) => String(id || '').trim()).filter(Boolean))].slice(0, 20)
-      : [];
     const visionPromptEditOnly = (
       (askAnswer?.mode === 'approve_run_node' && askAnswer.selected[0] === '先改提示词')
       || /改.*提示词|修改.*提示词|调整.*提示词|提示词太空|帮我加长|改节奏/.test(turnMessage)
       || askBatch.some((item) => item.selected?.includes('先改提示词'))
     ) && !/看图|检查画风|重画|锚点|像素|参考图|构图/.test(turnMessage);
     const citedIdsForVision = citedNodes.map((node) => String((node as { id?: string }).id || node)).filter(Boolean);
-    const currentTurnCitedIds = [...citationsInUserMessage(turnMessage).nodes];
     const membership = buildGroupMembershipIndex(observedById.values());
     const turnGroups = resolveTurnGroups(currentTurnCitedIds, observedById, membership);
     const visionCitedIds = [...new Set([...currentTurnCitedIds, ...turnGroups.members])];

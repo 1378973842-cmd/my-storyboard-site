@@ -48,10 +48,10 @@ function failureCategory(message: string): string {
 
 export type RoundFeedback = { hasImages: boolean; failed: boolean; repairPlan?: boolean; repairAsk?: boolean; repairTrigger?: boolean };
 
-const multiShotPlan = /分镜|多镜|多段|多场|多集|跨镜|长篇|长片|拆段|策划|规划|方案|剧本|脚本|(?:[两二三四五六七八九十2-9]|\d{2,})\s*个?镜头/;
+const multiShotPlan = /分镜|多镜|多段|分段|跨段|多场|多集|跨镜|长篇|长片|拆段|策划|规划|方案|剧本|脚本|(?:[两二三四五六七八九十2-9]|\d{2,})\s*个?镜头/;
 
 const videoInquiry = /请问|咨询|只问|询价|问价|多少钱|(?:要|需|花|付)多少|多少(?:元|积分|费用)|(?:价格|费用|成本)(?:是|大概|要)?多少|怎么(?:拍|做|生成|制作|收费|计费)|如何|需要什么(?:条件|准备|素材)|(?:不要|别|禁止|无需|不用|不)\s*(?:再|直接)?(?:新建|创建|建|添加)(?:任何)?(?:视频|画布|计划)?节点/;
-const complexVideo = /镜头\s*[一二三四五六七八九十\d](?!致|直|镜到底)|第\s*[一二三四五六七八九十\d]+\s*镜|(?:多|两|[二三四五六七八九十2-9]|\d{2,})\s*(?:位|个?(?:角色|人物|主体))|双人|两人|二人|多人|群像|(?:造型|角色|人物|主体)(?:保持)?一致/;
+const complexVideo = /镜头\s*[一二三四五六七八九十\d](?!致|直|镜到底)|第\s*[一二三四五六七八九十\d]+\s*镜|(?:多|双|两|[二三四五六七八九十2-9]|\d{2,})\s*(?:位|个?(?:角色|人物|主体))|双人|两人|二人|多人|群像|(?:造型|角色|人物|主体)(?:保持)?一致/;
 
 const priceInquiry = /价格|费用|预算|多少钱|成本|报价|询价|要花多少|怎么收费|怎么计费|单价/;
 export function wantsPriceSummary(text: string, phase: string) {
@@ -81,10 +81,36 @@ export function clarifyVideoBrief(text: string) {
   return !subject;
 }
 
+const repairIntent = /失败|报错|归因|排查|返修|修复|跨镜.*(?:修|改|漂移)|穿帮|接不上|不连贯/;
+const additionalWork = /(?:再|另|又|同时)\s*(?:做|生成|制作|拍|出)|参考|图生|首帧|尾帧|上传|素材|看图|验收|质检|对比|返修|修改|重做|重生成|重跑|修复|\{\{|https?:/i;
+const complexShot = /拆|转场|拼接|合成|剪辑|连续|分别|复杂|群像|一致性|配音/;
+const multipleOutputs = /(?:[两二三四五六七八九十2-9]|\d{2,})\s*(?:个?(?:镜|段|场|视频)|条|支)/;
+const asksForPlan = (text: string) => text.includes('计划');
+function shotSpecs(text: string) {
+  return {
+    times: text.match(/[-\d.]+\s*(?:秒|s\b|分钟)/gi) ?? [],
+    ratios: text.match(/\d+[:：]\d+/g) ?? [],
+    sizes: text.match(/(?:native)?\d+(?:p|k)\b/gi) ?? [],
+  };
+}
+
 // 首跳只确认单条成片意图，未写齐规格也可以先出短计划。局部剪辑、审片与分镜沿用原路由。
-export function singleVideoPlanIntent(text: string) {
+export function singleVideoPlanIntent(text: string, scope: 'new' | 'single' | 'uncertain' = 'new') {
   if (priceOnlyIntent(text) || videoInquiry.test(text) || complexVideo.test(text) || clarifyVideoBrief(text)) return false;
-  if (multiShotPlan.test(text) || /剪辑|裁剪|裁掉|换字幕|改字幕|擦字幕|去字幕|导出|拼接|重做|重跑|返修|复核|审片|质检|验收|基于(?:刚才|已有|现有)|只写|提示词|怎么做|如何|不生成|(?:不要|不做|不用|别|无需)\s*(?:再|直接)?(?:做|生成|制作|拍|视频)|(?:[两二三四五六七八九十2-9]|\d{2,})\s*(条|支|段)/.test(text)) return false;
+  if (multiShotPlan.test(text) || /剪辑|裁剪|裁掉|换字幕|改字幕|擦字幕|去字幕|导出|拼接|重做|重跑|返修|复核|审片|质检|验收|基于(?:刚才|已有|现有)|只写|提示词|怎么做|如何|不生成|(?:不要|不做|不用|别|无需)\s*(?:再|直接)?(?:做|生成|制作|拍|视频|计划)/.test(text)
+    || repairIntent.test(text) || text.length >= 160) return false;
+  const { times, ratios, sizes } = shotSpecs(text);
+  if (times.length > 1 || ratios.length > 1 || sizes.length > 1 || complexShot.test(text)) return false;
+  if (scope !== 'new' && asksForPlan(text)) {
+    if (scope !== 'single' || times.length !== 1 || additionalWork.test(text) || /[?？]/.test(text)) return false;
+    // 非制作分句中带名词的条数（如“三条约束”）不计入交付量。段数、镜头数和制作分句仍检查。
+    return text.split(/[，,。；;\n]/).every(part => {
+      const count = part.match(multipleOutputs)?.[0];
+      return !count || (count.endsWith('条') && !part.trimEnd().endsWith(count)
+        && !asksForPlan(part) && !isCreativeBrief(part) && !shotSpecs(part).times.length);
+    });
+  }
+  if (multipleOutputs.test(text)) return false;
   return /(?:做|生成|创作|制作|拍|直出|想要|需要|来)\s*(?:(?:一|1)\s*(?:条|支|个|段))?[^，。；\n]{0,46}(?:视频|短片|预告|动画|短剧|成片)|^\s*\d+\s*(?:秒|s\b).{0,32}(?:视频|动画|短片|预告|短剧)/i.test(text);
 }
 
@@ -96,13 +122,10 @@ function simpleShot(text: string, model: VideoCapability) {
     || (directed && /^\s*\d+\s*(?:秒|s\b).{0,28}(?:视频|动画|短片|预告|短剧)/i.test(text));
   if (!single || /(?:不做|不要|不用|别|无需)\s*(?:再|直接)?(?:做|生成|制作|拍|视频|单镜|一镜到底)/.test(text)) return false;
   // 台词中的“一个人”不算第二条视频。
-  if (/(?:再|另|又|同时)\s*(?:做|生成|制作|拍|出)|参考|图生|首帧|尾帧|上传|素材|看图|验收|质检|对比|返修|修改|重做|重生成|重跑|修复|\{\{|https?:/i.test(text)
-    || multiShotPlan.test(text) || /计划|广告|拆|转场|拼接|合成|剪辑|连续|分别|复杂|群像|一致性|配音/.test(text)
-    || /(?:[两二三四五六七八九十2-9]|\d{2,})\s*(?:个?(?:镜|段|场|视频)|条|支)|[?？]/.test(text)) return false;
-  const times = text.match(/[-\d.]+\s*(?:秒|s\b|分钟)/gi);
-  const ratios = text.match(/\d+[:：]\d+/g);
-  const sizes = text.match(/(?:native)?\d+(?:p|k)\b/gi) ?? [];
-  if (times?.length !== 1 || ratios?.length !== 1 || sizes.length > 1 || !/^\d+\s*(?:秒|s)$/i.test(times[0])) return false;
+  if (additionalWork.test(text) || multiShotPlan.test(text) || complexShot.test(text)
+    || multipleOutputs.test(text) || /计划|广告|[?？]/.test(text)) return false;
+  const { times, ratios, sizes } = shotSpecs(text);
+  if (times.length !== 1 || ratios.length !== 1 || sizes.length > 1 || !/^\d+\s*(?:秒|s)$/i.test(times[0])) return false;
   const seconds = parseInt(times[0], 10);
   const size = sizes[0] ?? (directed ? model.defaultResolution : '');
   const resolution = model.resolutions.find(r => r.toLowerCase() === size.toLowerCase());
@@ -134,20 +157,21 @@ export function resolveTurnReasoningEffort(input: {
     && !multiShotPlan.test(text) && !complexVideo.test(text) && !/失败|报错|归因|排查|穿帮|接不上|不连贯/.test(text)) {
     return { phase: 'execute', effort: 'low' } as const;
   }
-  if (input.failed || /失败|报错|归因|排查|返修|修复|跨镜.*(?:修|改|漂移)|穿帮|接不上|不连贯/.test(text)) {
+  if (input.failed || repairIntent.test(text)) {
     return { phase: 'repair', effort: 'high' } as const;
   }
   if (input.reviewTurn || input.hasImages) return { phase: 'visual_qa', effort: 'high' } as const;
   if (!input.confirmed && priceOnlyIntent(text)) return { phase:'qa', effort:'low' } as const;
   if (!input.confirmed && !input.planning && videoInquiry.test(text) && /视频|预告|短片|动画|短剧|成片/.test(text)) return { phase:'qa', effort:'low' } as const;
   if (!input.confirmed && complexVideo.test(text) && /镜头|第.{1,4}镜|视频|预告|短片|动画|短剧|成片|秒|对决|广告/.test(text)) return { phase:'plan', effort:'high' } as const;
+  // 单段首跳已由工具投影的同一决策确认，修补和视觉证据优先。
+  if (input.singleVideoPlan && !input.planning) return { phase:'execute', effort:'low' } as const;
   if (!input.confirmed && !input.hasExistingVideo && (input.clarifyFirst ?? clarifyVideoBrief(text))) return { phase:'execute', effort:'low' } as const;
   // 没有参考图的普通创作首跳先轻量判断是否需要提问。分镜、审片和纠偏保留原预算。
   if (input.referenceCheck && !input.planning && !input.confirmed && !input.hasExistingVideo
     && !multiShotPlan.test(text) && !complexVideo.test(text) && text.length < 160) {
     return { phase:'execute', effort:'low' } as const;
   }
-  if (input.singleVideoPlan && !input.planning) return { phase:'execute', effort:'low' } as const;
   if (input.confirmed || /^(?:继续|接着做|确认|好的?|同意开始|下一步)[。！!]*$/.test(text)) {
     return { phase: 'execute', effort: 'low' } as const;
   }
@@ -157,8 +181,8 @@ export function resolveTurnReasoningEffort(input: {
   if (!input.planning && input.singleShotModel && simpleShot(text, input.singleShotModel)) {
     return { phase: 'execute', effort: 'low' } as const;
   }
-  if (input.planning || text.length >= 160
-    || /单镜|单段|一镜到底|规划|计划|方案|策划|需求分析|分析需求|分镜|剧本|短剧|多段|拆段|跨镜|多场景|(?:做|制|生成|创作|设计|拍).*(?:视频|短片|成片|动画|广告|秒|\d+s\b)/i.test(text)) {
+  if (input.planning || text.length >= 160 || asksForPlan(text)
+    || /单镜|单段|一镜到底|规划|方案|策划|需求分析|分析需求|分镜|剧本|短剧|多段|拆段|跨镜|多场景|(?:做|制|生成|创作|设计|拍).*(?:视频|短片|成片|动画|广告|秒|\d+s\b)/i.test(text)) {
     return { phase: 'plan', effort: 'high' } as const;
   }
   return { phase: 'qa', effort: 'low' } as const;
