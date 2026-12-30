@@ -1,6 +1,6 @@
 import type { AgentChatMessage, AgentStoredMessage, AgentToolLog, AgentTraceBlock, CanvasAgentStreamEvent, CanvasNodeSnapshot, TaskProgress } from '../types';
 import type { AskAnswer } from './askCard';
-import { mediaRunState } from './effectLedger';
+import { deliveredVersions, mediaRunState } from './effectLedger';
 
 /** 只改变显示分段。确认/审批记录仍由原消息 ID 寻址，自动唤醒不切断当前回复。 */
 export function buildDisplayTurns<T extends AgentChatMessage>(messages: readonly T[]) {
@@ -21,11 +21,16 @@ export function buildDisplayTurns<T extends AgentChatMessage>(messages: readonly
   return turns;
 }
 
+// 任务 ID 用于寻址，成片版本用于区分同节点的多次交付。
+export function progressCardKey(progress: TaskProgress) {
+  return JSON.stringify([progress.taskId, progress.versionKey]);
+}
+
 export function mergeTaskProgress(current?: TaskProgress, incoming?: TaskProgress) {
   if (!incoming || !incoming.steps.length) return current;
   // 同一版本也可能从执行中进入等待审批，允许等时间戳的状态收口。
   if (current && incoming.updatedAt < current.updatedAt) return current;
-  if (current?.taskId === incoming.taskId && current.updatedAt === incoming.updatedAt
+  if (current && progressCardKey(current) === progressCardKey(incoming) && current.updatedAt === incoming.updatedAt
     && current.status === incoming.status && current.title === incoming.title
     && JSON.stringify(current.steps) === JSON.stringify(incoming.steps)) return current;
   return incoming;
@@ -36,7 +41,8 @@ export type ProgressCard = { messageId: string; progress: TaskProgress };
 /** meta 常带上一轮的快照。时间戳变化不代表重新交付，只有完成或重开才换锚点。 */
 export function placeProgress(cards: ProgressCard[], messageId: string, incoming: TaskProgress) {
   if (!messageId || !incoming.steps.length) return cards;
-  const previous = cards.find(card => card.progress.taskId === incoming.taskId);
+  const key = progressCardKey(incoming);
+  const previous = cards.find(card => progressCardKey(card.progress) === key);
   const progress = mergeTaskProgress(previous?.progress, incoming);
   if (!progress || progress === previous?.progress) return cards;
   const anchor = previous && (previous.progress.status === 'completed') === (progress.status === 'completed')
@@ -52,10 +58,15 @@ export function restoreProgressCards(messages: AgentStoredMessage[], current?: T
   for (const message of assistants) {
     const saved = message.metadata?.completedProgress;
     if (saved?.status !== 'completed' || !saved.steps?.length) continue;
-    archived.set(saved.taskId, { messageId: message.id, progress: saved });
+    // 旧卡尚无版本字段，只有同条消息已保存的正式视频回执可以补齐，不能猜成当前版本。
+    const legacy = !saved.versionKey && saved.steps.some(s => s.id === 'video' || s.id === 'composite')
+      ? deliveredVersions(message.metadata).find(v => saved.taskId === 'direct:' + v.id) : undefined;
+    const progress = legacy ? { ...saved, versionKey: legacy.output + ':' + legacy.config } : saved;
+    const key = progressCardKey(progress);
+    if (!archived.has(key)) archived.set(key, { messageId: message.id, progress });
   }
-  const anchor = current && archived.get(current.taskId)?.messageId;
-  if (current) archived.delete(current.taskId);
+  const anchor = current && archived.get(progressCardKey(current))?.messageId;
+  if (current) archived.delete(progressCardKey(current));
   const cards = [...archived.values()];
   if (!current) return cards;
   const id = current.taskId.startsWith('direct:') ? current.taskId.slice(7) : '';

@@ -1,6 +1,6 @@
 import type { CanvasAction, CanvasNodeSnapshot } from '../types';
 import { deliveryConfigDigest } from './runApproval';
-import { currentTimelineOutput } from '../../../lib/timelineSpec.js';
+import { currentTimelineOutput, timelineSourceUrl } from '../../../lib/timelineSpec.js';
 import { actionReasonText } from './proposal';
 
 // 本会话落板后还在的节点。语义名按 title、floatTitle、name，文件名不算。
@@ -164,6 +164,64 @@ export function mediaOutputUrls(node: CanvasNodeSnapshot | undefined): string[] 
   return [...new Set(values)];
 }
 
+const VIDEO_URL_KEYS = ['url', 'videoUrl', 'video_url', 'resultUrl', 'result_url', 'mediaUrl', 'media_url', 'src'];
+const VIDEO_COLLECTION_KEYS = ['generatedOutputs', 'previewRoundUrls', 'history'];
+
+export function isVideoLikeUrl(url: string): boolean {
+  return /\.(?:mp4|webm|mov|m4v)(?:$|[?#])/i.test(url) || /\/video\//i.test(url);
+}
+
+function collectVideoUrls(value: unknown, depth: number, out: string[], seen: WeakSet<object>): void {
+  if (depth > 6 || value == null) return;
+  if (typeof value === 'string') {
+    const url = value.trim();
+    if (url && !url.startsWith('blob:') && !url.startsWith('data:')) out.push(url);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = value.length - 1; i >= 0; i -= 1) collectVideoUrls(value[i], depth + 1, out, seen);
+    return;
+  }
+  if (typeof value !== 'object') return;
+  if (seen.has(value as object)) return;
+  seen.add(value as object);
+  const record = value as Record<string, unknown>;
+  for (const key of VIDEO_URL_KEYS) {
+    if (record[key] != null) collectVideoUrls(record[key], depth + 1, out, seen);
+  }
+  for (const key of VIDEO_COLLECTION_KEYS) {
+    if (record[key] != null) collectVideoUrls(record[key], depth + 1, out, seen);
+  }
+}
+
+function hasPreviewSelection(node: Record<string, unknown>) {
+  return node.previewIndex != null || (Array.isArray(node.previewRoundUrls) && node.previewRoundUrls.length > 0);
+}
+
+// 显式预览与时间线同源。旧节点未指定预览时，历史列表不能盖过当前产物。
+export function videoNodeUrl(node?: Record<string, unknown>): string {
+  if (!node || node.disabled) return '';
+  const selected = timelineSourceUrl(hasPreviewSelection(node) ? node : { ...node, history: undefined }).trim();
+  if (selected.startsWith('data:')) return '';
+  if (selected && (hasPreviewSelection(node) || isVideoLikeUrl(selected))) return selected;
+  const urls: string[] = [];
+  collectVideoUrls(node, 0, urls, new WeakSet<object>());
+  return urls.find(isVideoLikeUrl) || selected || urls[0] || '';
+}
+
+// 服务端核验与聊天播放器共用同一个签名输入。单 URL 旧回执沿用原来的字节序列。
+export function mediaOutputIdentity(node: CanvasNodeSnapshot) {
+  const urls = mediaOutputUrls({ ...node, history: undefined });
+  const identity: unknown[] = [node.lastCompletedTaskId, node.lastCompletedTaskAt, urls];
+  if (node.type === 'video') {
+    const selected = videoNodeUrl(node);
+    if (hasPreviewSelection(node) || urls.length !== 1 || urls[0] !== selected) {
+      identity.push([node.previewIndex == null ? null : Number(node.previewIndex), selected]);
+    }
+  }
+  return identity;
+}
+
 export type DeliveredVersion = { id: string; output: string; config: string };
 
 /** 历史里的看图/审片版本不等于交付回执，必须同时有明确交付 ID。 */
@@ -184,8 +242,8 @@ export function videoPreviewInput(node: CanvasNodeSnapshot | undefined, receipt:
     || (node.runStatus && node.runStatus !== 'done') || mediaRunState(node) !== 'generated') return;
   const urls = mediaOutputUrls({ ...node, history: undefined });
   const videos = urls.filter(url => /\.(?:mp4|webm|mov|m4v)(?:$|[?#])/i.test(url));
-  if (videos.length !== 1) return;
-  const url = videos[0];
+  const url = videoNodeUrl(node);
+  if (!isVideoLikeUrl(url) || (!hasPreviewSelection(node) && (videos.length !== 1 || videos[0] !== url))) return;
   if (!/^(?:\/uploads\/|https:\/\/[^/])/i.test(url) || /[\u0000-\u0020\\]/.test(url)) return;
   try {
     const parsed = new URL(url, 'https://canvas.invalid');
@@ -193,7 +251,7 @@ export function videoPreviewInput(node: CanvasNodeSnapshot | undefined, receipt:
   } catch { return; }
   return {
     url, receipt,
-    output: JSON.stringify([node.lastCompletedTaskId, node.lastCompletedTaskAt, urls]),
+    output: JSON.stringify(mediaOutputIdentity(node)),
     config: JSON.stringify(deliveryConfigDigest(node, board)),
   };
 }

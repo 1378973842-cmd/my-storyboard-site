@@ -7,7 +7,7 @@ import {
 import { isConcurrencySafeLiveTool } from './liveToolExecutor.js';
 import { CONTEXT_NOTICE, toolEnumsIssue } from './llmClient.js';
 import { PreflightLimit, type VisionInput } from './visionPreflight.js';
-import { sanitizeErrorForModel } from './mediaInspector.js';
+import { sanitizeErrorForModel, videoInspectionSucceeded } from './mediaInspector.js';
 import { videoRatios, type VideoCapability } from '../../../lib/videoModelCapabilities.js';
 import type { AgentToolMedia } from '../types.js';
 import { containsPlan, emptyAskIssue, normalizeAskCards, readPlanCard } from '../core/askCard.js';
@@ -29,7 +29,8 @@ export type LiveToolOutcome = {
 export function liveToolFailure(content: string): string | null {
   let result;
   try { result = JSON.parse(content); } catch { return null; }
-  if (result?.status !== 'error' && result?.ok !== false) return null;
+  if (result?.status !== 'error' && result?.ok !== false
+    && (result?.frameCount === undefined || videoInspectionSucceeded(result))) return null;
   const error = result.error;
   return String(result.code || error?.code || error?.message || error || result.msg || result.message || result.status || 'failed');
 }
@@ -47,6 +48,16 @@ function failureCategory(message: string): string {
 export type RoundFeedback = { hasImages: boolean; failed: boolean; repairPlan?: boolean; repairAsk?: boolean; repairTrigger?: boolean };
 
 const multiShotPlan = /分镜|多镜|多段|多场|多集|跨镜|长篇|长片|拆段|策划|规划|方案|剧本|脚本|(?:[两二三四五六七八九十2-9]|\d{2,})\s*个?镜头/;
+
+const videoInquiry = /请问|咨询|只问|询价|问价|多少钱|(?:要|需|花|付)多少|多少(?:元|积分|费用)|(?:价格|费用|成本)(?:是|大概|要)?多少|怎么(?:拍|做|生成|制作|收费|计费)|如何|需要什么(?:条件|准备|素材)|(?:不要|别|禁止|无需|不用|不)\s*(?:再|直接)?(?:新建|创建|建|添加)(?:任何)?(?:视频|画布|计划)?节点/;
+const complexVideo = /镜头\s*[一二三四五六七八九十\d](?!致|直|镜到底)|第\s*[一二三四五六七八九十\d]+\s*镜|(?:多|两|[二三四五六七八九十2-9]|\d{2,})\s*(?:位|个?(?:角色|人物|主体))|多人|群像|(?:造型|角色|人物|主体)(?:保持)?一致/;
+
+// 首跳只确认单条成片意图，未写齐规格也可以先出短计划。局部剪辑、审片与分镜沿用原路由。
+export function singleVideoPlanIntent(text: string) {
+  if (videoInquiry.test(text) || complexVideo.test(text)) return false;
+  if (multiShotPlan.test(text) || /剪辑|裁剪|裁掉|换字幕|改字幕|擦字幕|去字幕|导出|拼接|重做|重跑|返修|复核|审片|质检|验收|基于(?:刚才|已有|现有)|只写|提示词|怎么做|如何|不生成|(?:不要|不做|不用|别|无需)\s*(?:再|直接)?(?:做|生成|制作|拍|视频)|(?:[两二三四五六七八九十2-9]|\d{2,})\s*(条|支|段)/.test(text)) return false;
+  return /(?:做|生成|创作|制作|拍|直出|想要|需要|来)\s*(?:(?:一|1)\s*(?:条|支|个|段))?[^，。；\n]{0,46}(?:视频|短片|预告|动画|短剧|成片)|^\s*\d+\s*(?:秒|s\b).{0,32}(?:视频|动画|短片|预告|短剧)/i.test(text);
+}
 
 // 单段按当前可用模型验时长和画幅。带明确画面或声音要求时允许采用模型默认分辨率。
 function simpleShot(text: string, model: VideoCapability) {
@@ -77,6 +88,7 @@ export function resolveTurnReasoningEffort(input: {
   message?: string;
   planning?: boolean;
   singleShotModel?: VideoCapability;
+  singleVideoPlan?: boolean;
   hasExistingVideo?: boolean;
   confirmed?: boolean;
   reviewTurn?: boolean;
@@ -88,13 +100,16 @@ export function resolveTurnReasoningEffort(input: {
   // “别重做，基于刚才的视频…”是局部剪辑。失败归因、审片和明确分镜规划仍按原规则选档。
   if (input.hasExistingVideo && !input.planning && !input.failed && !input.reviewTurn && !input.hasImages
     && /裁掉|裁剪|剪掉|剪去|换字幕|改字幕|擦(?:除)?字幕|去字幕|换成新字幕|导出|(?:别重做|不重做|基于刚才).*(?:改|剪|字幕)/.test(text)
-    && !multiShotPlan.test(text) && !/失败|报错|归因|排查|穿帮|接不上|不连贯/.test(text)) {
+    && !multiShotPlan.test(text) && !complexVideo.test(text) && !/失败|报错|归因|排查|穿帮|接不上|不连贯/.test(text)) {
     return { phase: 'execute', effort: 'low' } as const;
   }
   if (input.failed || /失败|报错|归因|排查|返修|修复|跨镜.*(?:修|改|漂移)|穿帮|接不上|不连贯/.test(text)) {
     return { phase: 'repair', effort: 'high' } as const;
   }
   if (input.reviewTurn || input.hasImages) return { phase: 'visual_qa', effort: 'high' } as const;
+  if (!input.confirmed && !input.planning && videoInquiry.test(text) && /视频|预告|短片|动画|短剧|成片/.test(text)) return { phase:'qa', effort:'low' } as const;
+  if (!input.confirmed && complexVideo.test(text) && /镜头|第.{1,4}镜|视频|预告|短片|动画|短剧|成片/.test(text)) return { phase:'plan', effort:'high' } as const;
+  if (input.singleVideoPlan && !input.planning) return { phase:'execute', effort:'low' } as const;
   if (input.confirmed || /^(?:继续|接着做|确认|好的?|同意开始|下一步)[。！!]*$/.test(text)) {
     return { phase: 'execute', effort: 'low' } as const;
   }

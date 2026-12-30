@@ -102,7 +102,7 @@ import type { CanvasNodeSnapshot } from '../types';
 import { AskCardView } from './AskCardView';
 import { buildAutoWakeSuffix, evaluateAutoWake, watchManualApprovalTarget } from '../core/autoWake';
 import { deliveredVersions, mediaRunState, mergeEffectedNodes, type DeliveredVersion } from '../core/effectLedger';
-import { advanceExecutionTrace, buildDisplayTurns, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, placeProgress, restoreProgressCards, type ProgressCard, nodeAlreadyRunForApproval, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
+import { advanceExecutionTrace, buildDisplayTurns, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, placeProgress, progressCardKey, restoreProgressCards, type ProgressCard, nodeAlreadyRunForApproval, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
 import { EffectLabels, SparkleGlyph, ThinkingFold } from './TurnLabels';
@@ -5021,7 +5021,7 @@ export function AgentFloatingPanel({
                         </details>
                       ) : null}
                       {progressCards.filter(card => owns(card.messageId)).map(({ progress }) => (
-                        <TaskProgressCard key={progress.taskId} progress={progress} running={progress === taskProgress && progressRunning} />
+                        <TaskProgressCard key={progressCardKey(progress)} progress={progress} running={progress === taskProgress && progressRunning} />
                       ))}
                     </Fragment>
                   );

@@ -1,8 +1,7 @@
-import type Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
+import type Database from 'better-sqlite3';
 import type { CanvasNodeSnapshot, TaskProgress, TaskProgressStep } from '../types.js';
-import { mediaOutputUrls, mediaRunState } from '../core/effectLedger.js';
-import { deliveryConfigDigest } from '../core/runApproval.js';
+import { mediaOutputUrls, mediaRunState, videoNodeUrl } from '../core/effectLedger.js';
 import { currentTimelineOutput, originalVideoId, type TimelineSpec } from '../../../lib/timelineSpec.js';
 import { displaySteps, isRunApproved, normalizePlanSpec, resolveTaskTitle, stepPhase,
   parseAskAnswer, parseAskAnswers, type AskCard, type DisplayStep } from '../core/askCard.js';
@@ -10,7 +9,8 @@ import { VIDEO_MODELS } from '../../../lib/videoModelCapabilities.js';
 import { readConversationStageData, type TaskSpec, type TaskSpecInput } from './conversationStore.js';
 import { readCanvasSnapshot } from '../../../services/infiniteCanvasStore.js';
 import { legacyDelivery, progressAspectRatio, progressMediaSpec, progressText, projectTaskProgress, readTaskState, taskDocumentWritten } from './taskLedger.js';
-import { hasChangedRunConfig } from './liveToolExecutor.js';
+import { hasChangedRunConfig, mediaVersion, sameMediaVersion, recentVideoReviews, type MediaVersion } from './liveToolExecutor.js';
+export { sameMediaVersion };
 
 const videoNames = VIDEO_MODELS.flatMap(m => [m.id, m.label, ...m.aliases]).sort((a, b) => b.length - a.length);
 
@@ -40,6 +40,7 @@ export function activeTaskSpec(
 ): TaskSpec | undefined {
   if (!spec || snapshot?.progress.status === 'completed' || snapshot?.progress.status === 'cancelled') return;
   if (!snapshot) return spec.mode === 'light' ? spec : undefined;
+  if (snapshot.singleMedia && spec.mode === 'light' && spec.taskId.startsWith('plan-video-')) return spec;
   if (snapshot.progress.taskId !== spec.taskId) return;
   const active = (snapshot.directNodes || snapshot.productionNodes || []).filter(n => !n.deprecated && !n.supersededBy && !n.disabled);
   const videos = active.filter(n => n.type === 'video' && n.model !== 'ffmpeg');
@@ -75,10 +76,15 @@ function needsComposite(text: string): boolean {
     && !/(?:无需|不必|不需|不做|不要|不用|不再|不|免|取消).{0,6}(?:拼接|合成|合并|composite_video)/i.test(part));
 }
 
+function progressVersion(versions: MediaVersion[]) {
+  return createHash('sha256').update(JSON.stringify(versions.map(v => [v.id, v.output, v.config]))).digest('hex');
+}
+
 function hasProduct(node: CanvasNodeSnapshot) {
   return !node.running && !node.agentStale && !node.disabled && !hasChangedRunConfig(node)
     && !/^(running|queued|pending|submitted|processing|cancelled|canceled)$/i.test(String(node.runStatus || ''))
-    && mediaRunState(node) === 'generated' && mediaOutputUrls({ ...node, history: undefined }).length > 0;
+    && mediaRunState(node) === 'generated'
+    && (node.type === 'video' ? !!videoNodeUrl({ ...node, history: undefined }) : mediaOutputUrls({ ...node, history: undefined }).length > 0);
 }
 
 function phaseNodes(chain: DisplayStep[], step: DisplayStep, nodes: CanvasNodeSnapshot[]) {
@@ -283,18 +289,21 @@ function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Th
       }
     }
   }
-  if (!ids.size) return { nodes: [], updatedAt: since, deliveries, cancelled: false };
+  if (!ids.size) return { nodes: [], updatedAt: since, deliveries, cancelled: false, reviewedIds:new Set<string>() };
   const snapshot = readCanvasSnapshot(thread.canvas_id, false, { userId });
   const byId = new Map((snapshot.nodes as CanvasNodeSnapshot[]).map(node => [node.id, node]));
   const nodes = [...ids].map(id => byId.get(id)).filter((node): node is CanvasNodeSnapshot => !!node && !node.deprecated)
     .map(node => (Number(node.lastCompletedTaskAt) < since && node.lastCompletedTaskAt)
       || !currentTimelineOutput(node, snapshot.nodes as CanvasNodeSnapshot[])
       ? { ...node, agentStale: true } : node);
+  const reviews = recentVideoReviews(db,userId,thread.id);
+  const reviewedIds = new Set(nodes.filter(node => node.type === 'video' && !node.agentStale
+    && reviews.some(review => review.id === node.id && sameMediaVersion(review,mediaVersion(node,snapshot.nodes as CanvasNodeSnapshot[])))).map(n => n.id));
   const composite = latestComposite(nodes);
   const decision = offer && approvalDecision(db, userId, thread, offer, nodes);
   const missing = [...ids].some(id => !byId.has(id) && !nodes.some(n => n.replacesNodeId === id));
   return { nodes, missing, offeredAt, updatedAt: Math.max(since, snapshot.updated_at, decision?.updatedAt || 0, rows.at(-1)?.created_at || 0),
-    composite, deliveries, cancelled: !!decision?.cancelled,
+    composite, deliveries, reviewedIds, cancelled: !!decision?.cancelled,
     delivered: composite && deliveries.get(composite.id) };
 }
 
@@ -307,7 +316,7 @@ export function readConversationProgress(
 
 export type SingleMedia = {
   node: CanvasNodeSnapshot; seq: number; since: number; output: string; config: string;
-  ready: boolean; manual: boolean; reviewed: boolean; versionChanged: boolean;
+  ready: boolean; manual: boolean; reviewed: boolean; delivered?: boolean; versionChanged: boolean;
 };
 
 type ProgressSnapshot = {
@@ -320,24 +329,6 @@ type ProgressSnapshot = {
   deliveryVersions?: MediaVersion[];
   stills?: boolean;
 };
-
-function stamp(value: unknown) {
-  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
-}
-
-type MediaVersion = { id: string; output: string; config: string };
-
-function mediaVersion(node: CanvasNodeSnapshot, board?: readonly CanvasNodeSnapshot[]): MediaVersion {
-  return {
-    id: node.id,
-    output: stamp([node.lastCompletedTaskId, node.lastCompletedTaskAt, mediaOutputUrls({ ...node, history: undefined })]),
-    config: stamp(deliveryConfigDigest(node, board)),
-  };
-}
-
-export function sameMediaVersion(a?: MediaVersion, b?: MediaVersion) {
-  return !!a && !!b && a.id === b.id && a.output === b.output && a.config === b.config;
-}
 
 export function compositeVersion(node?: CanvasNodeSnapshot, board?: readonly CanvasNodeSnapshot[]) {
   if (!node || node.type !== 'video' || node.model !== 'ffmpeg' || node.runStatus !== 'done'
@@ -433,17 +424,17 @@ function singleMediaProgress(
   // 已看到产物和已交付是两件事。核验后手改参数仍挂旧图时，两步都不能勾选。
   const seen = db.prepare(`
     SELECT rowid AS seq, created_at, json_extract(metadata_json,'$.mediaVersion.output') AS output,
-      json_extract(metadata_json,'$.mediaVersion.config') AS config, json_extract(metadata_json,'$.deliveredMediaIds[0]') AS delivered,
-      json_extract(metadata_json,'$.mediaVersion.reviewed') AS reviewed
+      json_extract(metadata_json,'$.mediaVersion.config') AS config, json_extract(metadata_json,'$.deliveredMediaIds[0]') AS delivered
     FROM canvas_agent_messages WHERE user_id=? AND conversation_id=? AND role='assistant'
       AND json_extract(metadata_json,'$.mediaVersion.id')=? ORDER BY rowid DESC LIMIT 1
-  `).get(userId, thread.id, id) as { seq: number; created_at: number; output: string; config: string; delivered?: string; reviewed?: number } | undefined;
+  `).get(userId, thread.id, id) as { seq: number; created_at: number; output: string; config: string; delivered?: string } | undefined;
   const { output, config } = mediaVersion(node, canvas.nodes as CanvasNodeSnapshot[]);
   const sameOutput = seen?.output === output;
   const video = node.type === 'video';
   const composite = video && node.model === 'ffmpeg';
   const prepared = typeof node.prompt === 'string' && !!node.prompt.trim();
-  const ready = !rejected && (!video || prepared || composite) && !node.pending && hasProduct(node)
+  const produced = hasProduct(node);
+  const ready = !rejected && (!video || prepared || composite) && !node.pending && produced
     && currentTimelineOutput(node, canvas.nodes as CanvasNodeSnapshot[])
     && /^(done|completed|success|generated)$/i.test(String(node.runStatus || ''))
     && (!node.lastCompletedTaskAt || Number(node.lastCompletedTaskAt) >= batch.created_at)
@@ -451,23 +442,35 @@ function singleMediaProgress(
   // 本地合成可在同一条正式回复中同时落板和交付。付费生成仍要求后续独立回执。
   const current = ready && sameOutput && (seen.seq > batch.seq || (composite && seen.seq === batch.seq)) && seen.config === config;
   const delivered = current && seen.delivered === id;
-  const reviewed = current && seen.reviewed === 1;
+  // 交付回执中的旧 reviewed 标志不能代替抽帧凭据。按版本查找，长会话不受快照条数上限影响。
+  const proof = ready && video ? db.prepare(`
+    SELECT json_extract(v.value,'$.heard') AS heard
+    FROM canvas_agent_messages AS m, json_each(m.metadata_json,'$.videoReviews') AS v
+    WHERE m.user_id=? AND m.conversation_id=? AND m.role='assistant' AND v.type='object'
+      AND json_type(v.value,'$.reviewed')='true' AND json_extract(v.value,'$.id')=?
+      AND json_extract(v.value,'$.output')=? AND json_extract(v.value,'$.config')=?
+    ORDER BY m.rowid DESC LIMIT 1
+  `).get(userId, thread.id, id, output, config) as { heard?: number } | undefined : undefined;
+  const reviewed = !!proof;
+  const complete = delivered && (!video || reviewed);
   // 询问发出后用户可能已在画布重跑。不能用旧答复确认另一版成品。
   const versionChanged = !!seen && seen.seq > batch.seq && !current;
   const name = directTitle(node, thread);
   const detail = video ? '' : progressMediaSpec([node]);
   const { title, steps } = composite
-    ? editProgress(node, canvas.nodes as CanvasNodeSnapshot[], ready, delivered, reviewed)
-    : { title:name, steps:video ? videoSteps(node, name, ready, delivered, waiting) : [
+    ? editProgress(node, canvas.nodes as CanvasNodeSnapshot[], ready, complete, !!proof?.heard)
+    : { title:name, steps:video ? videoSteps(node, name, ready, complete, waiting) : [
       { id:'generator', label:'生成图片', action:detail ? '按设定生成 · ' + detail : '制作「' + name + '」', done:ready },
       { id:'deliver', label:'交付成品', action:'核对画面细节并交付图片', done:delivered },
     ] };
   return {
     progress: {
-      taskId: 'direct:' + id, title, steps, status: cancelled ? 'cancelled' : delivered ? 'completed' : running && !rejected ? 'running' : 'pending',
+      taskId: 'direct:' + id, title, steps,
+      ...(video && produced ? { versionKey: output + ':' + config } : {}),
+      status: cancelled ? 'cancelled' : complete ? 'completed' : running && !rejected ? 'running' : 'pending',
       updatedAt: Math.max(canvas.updated_at, updatedAt, seen?.created_at || 0),
     },
-    singleMedia: { node, seq: batch.seq, since: batch.created_at, output, config, ready, manual, reviewed, versionChanged },
+    singleMedia: { node, seq: batch.seq, since: batch.created_at, output, config, ready, manual, reviewed, delivered, versionChanged },
   };
 }
 
@@ -479,6 +482,23 @@ function chainSnapshot(thread: Thread, plan: Plan, media: ReturnType<typeof task
     deliveries: media.deliveries,
     written: kind => taskDocumentWritten(thread.id, thread.canvas_id, kind, since),
   });
+  // 有计划的成片也分开计算落板、当前版本审片与正式交付。图片和文档不套视频门禁。
+  const last = progress.steps.at(-1);
+  const phase = last && stepPhase(last);
+  if (last && (phase === 'video' || phase === 'composite')) {
+    const targets = chain ? phaseNodes(chain,chain.at(-1)!,media.nodes)
+      : phase === 'composite' ? media.nodes.filter(n => n.id === media.composite?.id)
+      : media.nodes.filter(n => n.type === 'video' && n.model !== 'ffmpeg');
+    if (targets.length) {
+      if (targets.every(hasProduct)) progress.versionKey = progressVersion(targets.map(n => mediaVersion(n, media.nodes)));
+      const delivered = last.done;
+      last.done = phase === 'composite' ? !!media.composite
+        : chain ? targets.length >= (chain.at(-1)?.count ?? 1) && targets.every(hasProduct) : last.done;
+      progress.steps.push({id:'deliver', label:'成片核验', action:'抽帧复核当前版本后交付',
+        done:delivered && targets.every(n => media.reviewedIds.has(n.id))});
+      progress.status = progress.steps.every(s => s.done) ? 'completed' : running ? 'running' : 'pending';
+    }
+  }
   // 老卡仍可由已创建的实际产物补齐阶段。单纯讨论、确认方向不生成空任务。
   if (!chain && !plan.spec?.steps?.length && !media.nodes.some(n => ['generator', 'video'].includes(n.type))
     && (progress.steps.every(step => step.id === 'output') || /^(?:先|仅|只)?(?:讨论|咨询|聊聊|确认方向|探讨)/.test(plan.context.trim()))) return;
@@ -541,6 +561,15 @@ export function readProgressSnapshot(
         generation.done = false;
         progress.status = running ? 'running' : 'pending';
       }
+      const delivery = progress.steps.find(step => step.id === 'delivery');
+      if (media.composite) progress.versionKey = progressVersion([media.composite]);
+      if (delivery?.done && legacyDelivery(state.goal || '',media.nodes) === 'film') {
+        const targets = media.composite ? [media.composite.id] : media.nodes.filter(n => n.type === 'video').map(n => n.id);
+        if (!targets.length || !targets.every(id => media.reviewedIds.has(id))) {
+          delivery.done = false;
+          progress.status = running ? 'running' : 'pending';
+        }
+      }
       if (media.cancelled) progress.status = 'cancelled';
       progress.updatedAt = updatedAt;
       return { progress, ...(includeReviewNodes || bound ? { productionNodes: media.nodes } : {}) };
@@ -564,6 +593,8 @@ export function readProgressSnapshot(
     const answer = parseAskAnswer(meta.askAnswer) || parseAskAnswers(meta.askAnswers)[0];
     if (answer?.mode !== 'plan' || answer.cardId !== plan.id || answer.selected[0] !== '同意开始') return direct();
 
+    // 单段确认沿用直接送审的三步卡，返修后以新成片为目标，不再复活原计划的生成进度。
+    if (plan.id.startsWith('plan-video-')) return direct();
     const media = taskMedia(db, userId, thread, reply.created_at, recordedIds, reply.seq);
     return chainSnapshot(thread, {
       id: plan.id, context: plan.context, title: thread.title, updatedAt: media.updatedAt,

@@ -4,7 +4,7 @@ import Database from "better-sqlite3";
 import { compactHistoryWithLlm } from "../src/features/canvas-agent/core/history.js";
 import { replayTurnToolHistory, storedTurnToolGroup } from "../src/features/canvas-agent/core/turnToolHistory.js";
 import { normalizeResponsesToolResponse } from "../src/features/canvas-agent/server/llmClient.js";
-import { singleMediaReceipt } from "../src/features/canvas-agent/server/registerCanvasAgentRoutes.js";
+import { confirmedVideoReviews, singleMediaReceipt } from "../src/features/canvas-agent/server/registerCanvasAgentRoutes.js";
 import { TurnPreflight } from "../src/features/canvas-agent/server/visionPreflight.js";
 import {
   appendCanvasAgentMessage,
@@ -147,7 +147,10 @@ const video = { node: { id: "vid_1", type: "video" }, seq: 1, since: 1, output: 
   ready: true, manual: false, reviewed: false, versionChanged: false };
 const logs = [{ id: "inspect", name: "view_video", state: "done" as const, label: "抽帧",
   media: [{ kind: "video_frame" as const, nodeId: video.node.id, url: frame }] }];
-const reviewed = (sent: readonly string[]) => Boolean(singleMediaReceipt(video, video, "", "", logs, true, new Set(sent)).mediaVersion?.reviewed);
+const proofs = new Map([[frame, { id: video.node.id, output: video.output, config: video.config, reviewed: true as const }]]);
+const reviewed = (sent: readonly string[]) => Boolean(singleMediaReceipt(video, video, "", "", logs, true,
+  confirmedVideoReviews(sent, proofs)).mediaVersion?.reviewed);
+assert.equal(singleMediaReceipt(video, video, "", "", logs, true, confirmedVideoReviews([frame])).mediaVersion?.reviewed, undefined);
 assert.equal(reviewed([]), false);
 assert.equal(reviewed(["/other.jpg"]), false);
 for (const mode of ["ok", "read_failed", "budget", "wire_omitted"]) {

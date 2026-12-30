@@ -275,6 +275,7 @@ export type { PromptIndex, PromptSection } from './core/promptIndex';
 export type TaskProgressStep = { id: string; phase?: TaskPhase; label: string; action: string; done: boolean };
 export type TaskProgress = {
   taskId: string;
+  versionKey?: string;
   title: string;
   updatedAt: number;
   status: 'running' | 'pending' | 'completed' | 'cancelled';

@@ -86,7 +86,7 @@ import { isNodeExplicitlyDeprecated, computeCanvasAutoLayout, estimateNodeSize, 
 import { assetFrameGeometry, planAssetGroups, type AssetKind, type AssetNode, type CreatedAsset } from './core/assetGrouping';
 import { loadCustomAgentPlaybooks, safeSkillSlug, skillAssistant } from './core/skillAssistant';
 import { allCanvasAITools } from './tools/skillRegistry';
-import { runtimeInspectionTools, executeInspectionTool, extractNodeImageUrl, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
+import { runtimeInspectionTools, executeInspectionTool, videoNodeUrl, extractNodeImageUrl, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
 import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
 import { buildAssSubtitleScript, buildCompositeFilterGraph, compositeVideos, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
@@ -95,7 +95,7 @@ import { eraseVideoSubtitles, type EraseRuntime } from '../../services/runninghu
 import { buildCaptionsFromTranscript, createTranscriber, parseVerboseTranscript, probeAudioLoudness,
   transcribeCanvasTimeline, transcribeMediaFile } from '../../services/audioTranscription';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace, turnLatency, updateVisibleTimings } from './server/agentTraceStore';
-import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, groupedCreationOps, productionDisplaySteps, projectWorkspaceBody, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
+import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, executionPlanOp, mediaVersion, groupedCreationOps, productionDisplaySteps, projectWorkspaceBody, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, reasoningTokenCount, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, registerProtectedUploadRoutes, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
@@ -118,7 +118,7 @@ import {
   formatTaskSpecContext, referenceReviewRules, resolveTurnGroups,
 } from './server/turnContextBuilder';
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
-import { LIVE_DISPATCH_TOOL_NAMES, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
+import { LIVE_DISPATCH_TOOL_NAMES, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, singleVideoPlanIntent, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
 import { allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady, pauseAfterReview } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, terminalAgentCall, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, deliveryReceiptText, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
@@ -239,7 +239,7 @@ import { deliveredVersions, verifiedVideoUrl, videoPreviewInput } from './core/e
 import { AssistantMarkdown, InlineVideoCard, mediaNodeResolver } from './ui/assistantMarkdown';
 import { proposalDefaultOpen, PROPOSAL_OPEN_CAP, sortProposalsForDisplay } from './ui/proposalOrder';
 import { agentPlaybooks, convertSkillToAITool, canvasSkillRegistry, coreCanvasTools, CREATE_PARAM_KEYS, UPDATE_PARAM_KEYS, describeCreateCanvasNodes, describeUpdateNodeConfig, isCombatPlaybookId, isProductionPlaybook, rejectUnknownCanvasParamKeys } from './tools/skillRegistry';
-import { canvasMediaUpload, readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText, registerCanvasAudioRoute, registerSubtitleEraseRoute, registerTimelineExportRoute } from '../../services/infiniteCanvasRoutes';
+import { canvasMediaUpload, planNodeForCanvas, registerInfiniteCanvasRoutes, readCustomSkillText, readPlaybookForAgent, readPlaybookKnowledge, readPlaybookSkillFile, readRegisteredPlaybookText, registerCanvasAudioRoute, registerSubtitleEraseRoute, registerTimelineExportRoute } from '../../services/infiniteCanvasRoutes';
 import { downstreamImpactPaths, invalidationActions, nodeHasGeneratedOutput, upstreamDigest } from './core/invalidation';
 import {
   applyRebuildGuards,
@@ -2799,6 +2799,15 @@ async function checkDisplayTurns() {
   assert.deepEqual(deliveredVersions({ deliveredMediaIds: ['v'], mediaVersions: [version] }), versions);
   const verify = (n?: CanvasNodeSnapshot) => verifiedVideoUrl(videoPreviewInput(n, version));
   assert.equal(await verify(node), node.url);
+  const preview = { ...node, previewRoundUrls: ['/uploads/selected.mp4', node.url], previewIndex: 0 };
+  const switched = { ...preview, previewIndex: 1 };
+  const selectedVersion = mediaVersion(preview);
+  assert.equal(videoNodeUrl(preview), timeline.timelineSourceUrl(preview));
+  assert.equal(await verifiedVideoUrl(videoPreviewInput(preview, selectedVersion)), '/uploads/selected.mp4');
+  assert.equal(videoNodeUrl(switched), node.url);
+  assert.notEqual(selectedVersion.output, mediaVersion(switched).output);
+  assert.notEqual(selectedVersion.output, mediaVersion({ ...preview, previewRoundUrls: ['/uploads/changed.mp4', node.url] }).output);
+  assert.equal(await verifiedVideoUrl(videoPreviewInput(switched, selectedVersion)), undefined);
   // 历史交付回执不含批准份数。新审批必须变更指纹，已交付的同版成片仍可核验。
   assert.deepEqual(compositeVersion({ ...node, count: 4 }), version);
   assert.equal(await verify({ ...node, count: 4 }), node.url);
@@ -9831,8 +9840,7 @@ try {
 }
 
 // ---- 视频质检：本地路径、三步抽帧、接触表 ----
-const videoRoot = mkdtempSync(path.join(tmpdir(), 'agent-view-video-'));
-try {
+async function checkVideoFrames(videoRoot: string) {
   const videoUploads = path.join(videoRoot, 'public', 'uploads');
   mkdirSync(videoUploads, { recursive: true });
   const videoPath = path.join(videoUploads, 'test.mp4');
@@ -9887,6 +9895,9 @@ try {
   assert.equal(historyFrames.mode, 'at_sec');
   assert.equal(historyFrames.frames.length, 1);
   assert.ok(resolveLocalMediaPath(historyFrames.frames[0], videoRoot));
+  const picked = await callVideoOn([{ ...videoNode, url: '/uploads/absent.mp4', previewIndex: 0,
+    previewRoundUrls: ['/uploads/test.mp4', '/uploads/absent.mp4'] }], 'view_video', { nodeIds: [videoNode.id], atSec: [0.2] });
+  assert.deepEqual([picked.ok, picked.frameCount, picked.nodes[0].url], [true, 1, '/uploads/test.mp4']);
   const atResult = await callVideo('view_video', { nodeIds: ['video-test'], atSec: [0.2, 0.7] });
   assert.equal(atResult.mode, 'at_sec');
   assert.equal(atResult.frameCount, 2);
@@ -9935,6 +9946,10 @@ try {
   assert.equal(gridResult.sheetCount, 0);
   for (const frame of gridResult.frames) assert.ok(resolveLocalMediaPath(frame, videoRoot), frame);
   console.log('[ExecutionTrace] 视频帧时间及接触表仅引用保留文件通过');
+}
+const videoRoot = mkdtempSync(path.join(tmpdir(), 'agent-view-video-'));
+try {
+  await checkVideoFrames(videoRoot);
 } finally {
   rmSync(videoRoot, { recursive: true, force: true });
 }
@@ -12387,6 +12402,7 @@ try {
   });
   guardApp.post('/api/ai/upload', ...canvasMediaUpload, (_req, res) => { res.sendStatus(204); });
   registerCanvasAgentRoutes(guardApp, guardGate, guardDb, undefined, undefined, undefined, guardRoot);
+  registerInfiniteCanvasRoutes(guardApp, guardRoot, { requireGate: guardGate, persistImage: async url => url });
   const guardServer = createServer(guardApp);
 
   try {
@@ -12439,6 +12455,34 @@ try {
       const response = await fetch(baseUrl + '/api/ai/upload', { method: 'POST', body: form });
       assert.equal(response.status, expected, name);
     }
+
+    // [P3.4b] 画布各写回入口都使用真实路由，检查渲染态和存储态。
+    async function checkPlanCanvasRoutes() {
+      const owner = { userId: 'user-guard-1' };
+      const planBoard = createCanvas({ title: '计划节点往返' }, owner);
+      const api = baseUrl + '/api/canvases/' + planBoard.id;
+      const request = async (method: string, suffix = '', body?: object, status = 200) => {
+        const res = await fetch(api + suffix, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        assert.equal(res.status, status, method + suffix);
+        if (method === 'DELETE') return;
+        const result = await res.json();
+        const canvas = (result.detail || result).canvas;
+        const types = (nodes: unknown[]) => (nodes as CanvasNodeSnapshot[]).map(n => [n.id, n.type]);
+        assert.deepEqual(types(canvas.nodes), [['plan', 'prompt'], ['normal', 'prompt']]);
+        assert.deepEqual(types(getCanvas(planBoard.id, false, owner).nodes), [['plan', 'text'], ['normal', 'prompt']]);
+      };
+      const nodes = [{ id: 'plan', type: 'prompt', planNode: true }, { id: 'normal', type: 'prompt' }];
+      await request('PATCH', '/patch', { ops: nodes.map(node => ({ op: 'upsert_node', node })) });
+      await request('PATCH', '/patch', { ops: nodes.map(node => ({ op: 'patch_node', nodeId: node.id, patch: { type: 'prompt', text: '修订' } })) });
+      await request('PUT', '', { nodes });
+      await request('PUT', '', { nodes, base_updated_at: 1 }, 409);
+      await request('GET');
+      await request('DELETE');
+      await request('POST', '/restore');
+      console.log('[P3.4b] PATCH / PUT / 409 / GET / restore 计划节点 prompt ↔ text，普通 prompt 不变');
+    }
+
+    await checkPlanCanvasRoutes();
 
     async function checkResourceIsolation() {
       const owner = 'user-guard-1', other = 'user-guard-2';
@@ -12798,6 +12842,10 @@ try {
       appendCanvasAgentMessage(guardDb, owner, series.id, 'assistant', `[成片](canvas://${film.id}/merged)`, {
         mediaVersion: compositeVersion(output), deliveredMediaIds: [output.id],
       });
+      assert.equal(read()?.status, 'pending');
+      appendCanvasAgentMessage(guardDb, owner, series.id, 'assistant', '已查看成片', {
+        videoReviews:[{...mediaVersion(output),reviewed:true}],
+      });
       assert.equal(read()?.status, 'completed');
       assert.match(liveRouteSource, /createdMediaIds: \[\.\.\.liveCreatedNodeIds, \.\.\.compositeIds\]/);
       assert.doesNotMatch(liveRouteSource, /liveCreatedNodeIds\.push\(.*composite/);
@@ -12971,9 +13019,69 @@ try {
           assert.ok(events.some(e => e.log?.name === name && e.log.state === 'failed' && e.log.label === meta.error));
         }
       }
-      async function checkApprovalProgress() {
+      async function checkApprovalProgress(withPlan = false) {
         const board = createCanvas({title:'待批视频'}, {userId});
         const thread = createCanvasAgentConversation(guardDb,userId,board.id,'雨夜短片');
+        const planNodes = () => (getCanvas(board.id,false,{userId}).nodes as CanvasNodeSnapshot[]).filter(n => n.planNode);
+        let askAnswer, askBinding, firstId;
+        if (withPlan) {
+          const [trailer,edit] = roundOneInputs();
+          assert.ok(singleVideoPlanIntent(trailer.message));
+          for (const skip of [edit.message,'请帮我做一条视频的提示词','做三段视频再拼接','不生成视频，只给文字','请帮我做一条带分镜的视频']) {
+            assert.equal(singleVideoPlanIntent(skip),false,skip);
+          }
+          const route = (message: string) => resolveTurnReasoningEffort({ useTools: true, message,
+            singleShotModel: trailer.singleShotModel, singleVideoPlan: singleVideoPlanIntent(message) });
+          for (const message of ['做一条视频多少钱？', '做一条视频要花多少？', '生成视频只问不建', '想要短片，别建节点',
+            '制作视频需要什么条件', '怎么拍一条视频', '请问生成短片的费用']) {
+            assert.equal(singleVideoPlanIntent(message), false, message);
+            assert.deepEqual(route(message), { phase: 'qa', effort: 'low' });
+          }
+          for (const message of ['做一条三位角色的短片，镜头一进门，镜头二回头，镜头三离开', '做视频，第1镜入场，第2镜对视',
+            '做一条视频，镜头一入场，镜头二出门', '做一条视频，多位角色', '制作短剧预告，保持造型一致性']) {
+            assert.equal(singleVideoPlanIntent(message), false, message);
+            assert.deepEqual(route(message), { phase: 'plan', effort: 'high' }, message);
+          }
+          const simple = '做一条15秒9:16短剧预告，带字幕，不要背景音乐';
+          assert.ok(singleVideoPlanIntent(simple));
+          assert.deepEqual(route(simple), { phase: 'execute', effort: 'low' });
+          console.log('[P3.4b] 咨询跳过单段计划，多角色或编号镜头 plan/high，单段预告 execute/low');
+          const plan = {mode:'plan', context:'成片目标\n暴雨便利店悬疑预告\n主要步骤\n单段视频制作，审片交付\n交付规格\n15 秒 9:16，带中文字幕',
+            spec:{title:'暴雨便利店',ratio:'9:16',duration:15}};
+          globalThis.Response = class extends original {
+            constructor(data?: BodyInit | null, init?: ResponseInit) {
+              if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
+                const tool_calls = [{id:'first-plan',type:'function',function:{name:'ask_user',arguments:JSON.stringify({cards:[plan]})}}];
+                data = JSON.stringify({choices:[{finish_reason:'tool_calls', message:{content:'收到，我先列出拍摄计划。',tool_calls}}]});
+              }
+              super(data,init);
+            }
+          };
+          const response = await fetch(baseUrl+'/api/canvas-agent/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({canvasId:board.id,conversationId:thread.id,model:'moonshot:kimi-k3.1-pro',message:trailer.message,approvalMode:'manual'})});
+          const events = (await response.text()).split('\n').filter(line=>line.startsWith('data: ')).map(line=>JSON.parse(line.slice(6)));
+          const card = events.find(e=>e.type==='ask')?.asks[0];
+          assert.equal(card?.mode,'plan');
+          assert.match(card.id,/^plan-video-/);
+          const trace = guardDb.prepare("SELECT args_json FROM canvas_agent_traces WHERE conversation_id=? AND kind='llm' ORDER BY rowid LIMIT 1")
+            .get(thread.id) as {args_json:string};
+          const {phase,reasoningEffort} = JSON.parse(trace.args_json);
+          assert.equal(phase,'execute');
+          assert.equal(resolveTurnReasoningEffort({message:trailer.message,useTools:true,singleVideoPlan:true}).effort,'low');
+          assert.equal(reasoningEffort,'low');
+          assert.equal(getCanvas(board.id,false,{userId}).nodes.length,1);
+          const [node] = planNodes();
+          firstId = node.id;
+          const pushed = events.filter(e => e.type === 'canvas_mutated').flatMap(e => e.nodes).find(n => n.id === node.id);
+          assert.deepEqual([pushed?.type, node.type], ['prompt', 'text']);
+          assert.deepEqual([node.type,node.title,node.conversationId,node.planConfirmed],['text','执行计划',thread.id,false]);
+          assert.match(String(node.text),/成片目标[\s\S]*主要步骤[\s\S]*交付规格/);
+          const dto = planNodeForCanvas(node);
+          assert.equal(dto.type,'prompt');
+          assert.deepEqual(planNodeForCanvas(dto,true),node);
+          askAnswer = {mode:'plan',cardId:card.id,selected:['同意开始']};
+          askBinding = listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!.metadata.askBinding;
+        }
         let round = 0;
         globalThis.Response = class extends original {
           constructor(data?: BodyInit | null, init?: ResponseInit) {
@@ -12992,7 +13100,8 @@ try {
         };
         const response = await fetch(baseUrl+'/api/canvas-agent/chat',{method:'POST',headers:{'Content-Type':'application/json'},
           body:JSON.stringify({canvasId:board.id, conversationId:thread.id, model:'moonshot:kimi-k3.1-pro',
-            message:'用 Seedance 2.0 生成一条 10 秒 9:16 720p 视频，雨夜街灯',approvalMode:'manual'})});
+            ...(askAnswer ? {askAnswer,askBinding} : {message:'用 Seedance 2.0 生成一条 10 秒 9:16 720p 视频，雨夜街灯'}),approvalMode:'manual'})});
+        assert.equal(response.status,200);
         const events = (await response.text()).split('\n').filter(line=>line.startsWith('data: ')).map(line=>JSON.parse(line.slice(6)));
         const ask = events.find(e => e.type === 'ask' && e.asks[0]?.mode === 'approve_run_node');
         assert.ok(ask?.taskProgress,JSON.stringify(events.map(e => [e.type,e.log?.name,e.log?.state,e.error])));
@@ -13007,6 +13116,16 @@ try {
         assert.deepEqual(history.steps,pending.steps);
         assert.deepEqual(events.at(-1).taskProgress,history);
         assert.equal(placeProgress(placeProgress([],offered.id,pending),offered.id,history).length,1);
+        if (withPlan) {
+          assert.equal(planNodes().length,1);
+          assert.deepEqual([planNodes()[0].id,planNodes()[0].planConfirmed,planNodes()[0].planVersion],[firstId,true,2]);
+          const tools = offered.metadata.turnToolMessages as Array<{content:string;role:string}>;
+          const creation = tools.filter(t=>t.role==='tool').map(t=>JSON.parse(t.content)).find(t=>t.createdNodes);
+          assert.match(creation._taskSnapshot.activeSpec,/15s.*9:16/);
+          assert.ok(creation._taskSnapshot.assets.some((a:{id:string})=>a.id===pending.taskId.slice(7)));
+          assert.deepEqual(creation._taskSnapshot.pendingQaNodeIds,[]);
+          console.log('[P3.4b] 单段 execute/low → 三段计划 → 同意后原位确认 → 创建视频并待批准 1/3，创建快照通过');
+        }
         console.log('[P3.4a] 创建视频 → 审批 ask 同步带进度 1/3，未批准、未发单，done 与历史一致');
       }
       // 复现改参成功后只口头指引批准。只允许第三轮补发审批，不能重复写节点或执行生成。
@@ -13068,6 +13187,7 @@ try {
         process.chdir(guardRoot);
         process.argv = argv.filter(arg => !arg.includes('check.ts'));
         await checkApprovalProgress();
+        await checkApprovalProgress(true);
         for (const bad of [empty, incomplete]) await run([bad, { cards: [upload] }], true);
         await run([empty, incomplete], false);
         await run([upload], true);
@@ -13242,10 +13362,12 @@ try {
       const link = `[江南灯笼](canvas://${canvas.id}/movie)`;
       const request = { message: '请交付当前成片' };
       const held = (await chat(request, '仅 5.33 秒，暂不交付为最终成片。' + link))('done');
-      assert.deepEqual(held.steps.map((s: { done: boolean }) => s.done), [true, true, false]);
+      assert.deepEqual(held.steps.map((s: { done: boolean }) => s.done), [true, true, true, false]);
       assert.equal(held.status, 'pending');
       assert.deepEqual(held, await history());
       assert.equal(listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)?.metadata.deliveredMediaIds, undefined);
+      assert.equal((await chat(request, '已合成并交付。' + link))('done').status, 'pending');
+      appendCanvasAgentMessage(guardDb,userId,thread.id,'assistant','历史审片回执',{videoReviews:[{...mediaVersion(cut),reviewed:true}]});
       const done = (await chat(request, '已合成并交付。' + link))('done');
       assert.equal(done.status, 'completed');
       assert.deepEqual(done, await history());
@@ -13255,7 +13377,7 @@ try {
       cut.url = '/reused.mp4';
       save();
       assert.equal((await history())?.status, 'pending');
-      console.log('[U5.7] 合成暂不交付 2/3、正式胶囊交付 3/3、复用版本失效、SSE 与历史恢复一致');
+      console.log('[U5.7] 合成暂不交付 3/4、审片后正式胶囊交付 4/4、复用版本失效、SSE 与历史恢复一致');
     }
     await checkCompositeDelivery();
 
@@ -13307,6 +13429,8 @@ try {
       const request = { message: '交付当前视频' };
       const link = '[秋日唱片店之旅](canvas://' + canvas.id + '/clip)';
       assert.equal((await chat(request, '暂不交付。' + link))('done').status, 'pending');
+      assert.equal((await chat(request, '已正式交付。' + link))('done').status, 'pending');
+      record('assistant',{videoReviews:[{...mediaVersion(clip),reviewed:true}]});
       const done = (await chat(request, '已正式交付。' + link))('done');
       assert.equal(done.status, 'completed');
       assert.deepEqual(done, await history());
@@ -13318,6 +13442,7 @@ try {
       saveCanvas(canvas.id, { nodes: [clip, extra], connections: [] }, { userId });
       record('assistant', { createdMediaIds: [clip.id, extra.id] });
       assert.equal((await chat(request, '已交付。' + link))('done').status, 'pending');
+      record('assistant',{videoReviews:[clip,extra].map(n => ({...mediaVersion(n),reviewed:true}))});
       const pair = await chat(request, '两段已交付。' + link + '[第二段](canvas://' + canvas.id + '/extra)');
       assert.equal(pair('done').status, 'completed');
       assert.deepEqual(pair('done'), await history());
@@ -13352,7 +13477,8 @@ try {
           { phase: 'composite', id: 'export', label: '合片', action: '拼接交付' }]) },
       });
       record('assistant', { createdMediaIds: [clip.id, cut.id] });
-      assert.deepEqual((await history())?.steps.map(s => s.done), [true, false]);
+      assert.deepEqual((await history())?.steps.map(s => s.done), [true, true, false]);
+      record('assistant',{videoReviews:[{...mediaVersion(cut),reviewed:true}]});
       const productionDone = await chat(request, '成片已交付。[成片](canvas://' + canvas.id + '/ending)');
       const delivered = listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)!;
       assert.deepEqual(delivered.metadata.deliveredMediaIds, [cut.id], delivered.content);
@@ -13507,6 +13633,10 @@ try {
         const link = `[查看成片《晚霞书店与三花猫》](${target})`;
         const reply = '已保留当前 5 秒版本。画面已抽检，暖光氛围统一。\n\n' + link;
         const snapshot = () => readProgressSnapshot(guardDb, userId, thread, false)!.singleMedia!;
+        save({ previewIndex: 0, previewRoundUrls: [url, '/uploads/alternate.mp4'], history: [url, '/uploads/alternate.mp4'] });
+        const unreviewed = (await chat({message:'请交付当前成片'}, reply))('done');
+        assert.deepEqual(unreviewed.steps.map((s:{done:boolean})=>s.done),[true,true,false]);
+        assert.equal(unreviewed.status,'pending');
         const before = snapshot();
         const frames = [{ name: 'view_video', id: 'inspect', state: 'done' as const, label: '抽检',
           media: [{ kind: 'video_frame' as const, nodeId: id, url: '/frame.jpg' }] }];
@@ -13520,10 +13650,24 @@ try {
         assert.deepEqual(singleMediaReceipt(before, { ...before, output: 'rerun' }, target, reply, frames, false), {});
         assert.deepEqual(singleMediaReceipt(before, { ...before, config: 'edited' }, target, reply, frames, false), {});
         assert.deepEqual(singleMediaReceipt(before, before, target, reply, [{ ...frames[0], state: 'failed' }], false), {});
-        const inspected = singleMediaReceipt(before, before, target, reply, frames, true, new Set(['/frame.jpg']));
+        const valid = { ...mediaVersion(before.node), reviewed: true as const };
+        for (const reviews of [[], [{ ...valid, output: 'older' }], [{ ...valid, config: 'older' }]]) {
+          const proof = singleMediaReceipt(before, before, target, reply, frames, false, reviews);
+          assert.equal(proof.mediaVersion?.reviewed, undefined);
+        }
+        const inspected = singleMediaReceipt(before, before, target, reply, frames, true, [valid]);
+        assert.equal(inspected.mediaVersion?.reviewed, true);
         assert.ok(!('deliveredMediaIds' in inspected));
         appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', inspected);
+        assert.equal(snapshot().reviewed, false, '孤立的旧 reviewed 标志不能代替当前版本的抽帧凭据');
+        appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '', { ...inspected, videoReviews: [valid] });
         assert.equal(snapshot().reviewed, true);
+        save({ previewIndex: 1 });
+        assert.notEqual(snapshot().output, valid.output);
+        assert.equal(snapshot().reviewed, false);
+        save({ previewIndex: 0 });
+        assert.equal(snapshot().reviewed, true);
+        console.log('[P3.4b] 切换 previewIndex 仅匹配实际送检版，孤立 reviewed 无效');
         const choice = '保留当前 5 秒版本，直接交付';
         const ask = { id: 'ask-0', mode: 'single', question: '这段实际只有 5 秒，接下来怎么处理？',
           options: [{ type: 'text', label: '重做为 15 秒' }, { type: 'text', label: choice }] };
@@ -13659,6 +13803,8 @@ try {
       const run = (name: string, args: Record<string, unknown>) => executeLiveTool({
         id: name, function: { name, arguments: JSON.stringify(args) },
       }, ctx);
+      const beforeInvalid = getCanvas(light.id,true,{userId}).nodes as CanvasNodeSnapshot[];
+      assert.deepEqual(beforeInvalid.map(n => [n.type,n.planConfirmed]),[['text',true]]);
       ctx.styleSentence = '手绘水彩。';
       const valid = { tempId: 'girl', nodeType: 'generator', assetKind: 'character',
         initialParams: { ratio: '3:4', prompt: ctx.styleSentence } };
@@ -13667,7 +13813,7 @@ try {
         [{ ratio: '1:1', prompt: '不同风格' }, /逐字.*手绘水彩。/],
       ] as const) {
         await assert.rejects(run('create_canvas_nodes', { nodes: [valid, { ...valid, tempId: 'cat', initialParams }] }), expected);
-        assert.equal(getCanvas(light.id, true, { userId }).nodes.length, 0);
+        assert.deepEqual(getCanvas(light.id, true, { userId }).nodes, beforeInvalid);
         assert.deepEqual(ctx.liveCreatedNodeIds, []);
         assert.deepEqual(ctx.turnIdMap, {});
       }
@@ -16687,7 +16833,28 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     const local = await run({videoList,startSec:0.5,endSec:2.5});
     assert.ok(local.ok && !local.subtitleErased);
     assert.equal(submits,n);
+    const card = normalizeAskCards({mode:'plan',id:'plan-video-offline',
+      context:'成片目标\n暴雨便利店\n主要步骤\n制作单段预告\n交付规格\n3 秒原声短片',spec:{title:'暴雨便利店',duration:3}})[0];
+    writeConversationStageData(db,userId,thread.id,{taskSpec:confirmedPlanSpec(card)});
+    const planOp = executionPlanOp(read().nodes as CanvasNodeSnapshot[],thread.id,card,true)!;
+    patchCanvas(canvasId,[planOp],{userId});
+    const planNode = () => (read().nodes as CanvasNodeSnapshot[]).filter(row => row.planNode);
+    const firstPlan = planNode()[0];
+    assert.equal(executionPlanOp([{...firstPlan,locked:true}],thread.id,card,true),undefined);
     const edited = await run(request);
+    assert.equal(planNode().length,1);
+    assert.equal(planNode()[0].id,firstPlan.id);
+    assert.equal(planNode()[0].planVersion,2);
+    assert.match(String(planNode()[0].text),/最新修订[\s\S]*裁剪.*去字幕.*新字幕.*保留原声.*暴雨便利店｜新字幕版/);
+    const snapshotEdit = edited._taskSnapshot;
+    assert.match(snapshotEdit.activeSpec,/暴雨便利店.*3s/);
+    assert.ok(JSON.stringify(snapshotEdit).length<1000);
+    assert.doesNotMatch(JSON.stringify(snapshotEdit),/uploads|mock-only/);
+    assert.deepEqual(new Set(snapshotEdit.assets.map((a:{id:string}) => a.id)),new Set(['src',edited.erasedNodeId,edited.projectNodeId,edited.nodeId]));
+    assert.ok(snapshotEdit.pendingQaNodeIds.includes(edited.nodeId));
+    const inspection = await run({nodeIds:[edited.nodeId],atSec:[1]},'view_video');
+    assert.ok(inspection.frameCount && !inspection._taskSnapshot.pendingQaNodeIds.includes(edited.nodeId));
+    console.log('[P3.4b] 原计划原位修订，四节点精简快照与 view_video 后待检移除通过');
     assert.equal(submits,n+1);
     assert.ok(edited.ok && edited.subtitleErased && edited.erasedVideoUrl !== edited.videoUrl);
     assert.deepEqual(readFileSync(file(edited.erasedVideoUrl)),artifact);
@@ -16720,6 +16887,7 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     const version = compositeVersion(node(edited.nodeId),allNodes())!;
     appendCanvasAgentMessage(db,userId,thread.id,'assistant','已核验交付',{
       createdMediaIds:[edited.nodeId],deliveredMediaIds:[edited.nodeId],mediaVersion:{...version,reviewed:true},
+      videoReviews:[{...version,reviewed:true,heard:true}],
     });
     const progress = readProgressSnapshot(db,userId,thread,false)!.progress;
     assert.equal(progress.title,'暴雨便利店｜新字幕版');
@@ -16760,6 +16928,9 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     const reexport = await run({operation:'export',projectNodeId:edited.projectNodeId,title:'  原声重导  '});
     assert.deepEqual([reexport.nodeId,node(reexport.nodeId).title,submits],[edited.nodeId,'原声重导',n+1]);
     assert.equal(bright(reexport.videoUrl,1,false),0);
+    assert.ok(reexport._taskSnapshot.pendingQaNodeIds.includes(edited.nodeId));
+    assert.equal(String(planNode()[0].text).split('最新修订').length,2);
+    assert.equal(planNode()[0].latestOutputId,reexport.nodeId);
     assert.ok(bright(reexport.videoUrl,1,true)>50 && (await probeAudioLoudness(file(reexport.videoUrl))).hasSignal);
     const reused = await run({videoList,erasedVideoUrl:edited.erasedVideoUrl});
     assert.equal(allNodes().filter(row => row.model===model).length,1);
@@ -17071,6 +17242,16 @@ async function checkAudioTranscription(projectRoot: string, db: InstanceType<typ
       ctx.transcriber = mock;
       const view = (i:number, args:object = {}) => run({ nodeIds:[clips[i].id], atSec:[0.2], ...args }, 'view_video');
       const before = calls;
+      for (const atSec of [[9], [0.2, 9]]) {
+        const failed = await view(2, { atSec });
+        assert.deepEqual([failed.ok, failed.status, failed.frameCount], [false, 'error', atSec.length - 1]);
+        assert.ok(failed.error && liveToolFailure(JSON.stringify(failed)));
+        assert.ok(liveToolFailure(JSON.stringify({ frameCount: failed.frameCount, error: failed.error })));
+        assert.ok(!failed._taskSnapshot && !ctx.reviewFrames?.size);
+      }
+      assert.ok(liveToolFailure('{"frameCount":0}'));
+      assert.equal(liveToolFailure('{"frameCount":1}'), null);
+      console.log('[P3.4b] 空帧和部分抽帧失败均不签发核验凭据');
       for (const [i, expected] of [none, zero].entries()) {
         const plain = await view(i);
         assert.deepEqual(plain.audioLoudness, expected);
@@ -17694,14 +17875,16 @@ async function checkTimelineAgent(projectRoot: string, db: InstanceType<typeof D
           assert.equal(JSON.parse(trace[2].args_json).phase,'closing');
           return;
         }
-        assert.deepEqual(steps,[true,'composite_video',true,'view_video',true]);
+        assert.deepEqual(steps,calls.length ? [true,'composite_video',true,'view_video',true] : [true,'view_video',true]);
         assert.ok(trace.every(t => t.ok));
-        assert.deepEqual(JSON.parse(trace[3].args_json).nodeIds,[output().id]);
+        assert.deepEqual(JSON.parse(trace.at(-2)!.args_json).nodeIds,[output().id]);
         assert.equal(asrCalls,1);
         assert.match(events.find(e => e.type === 'done')?.taskProgress.steps.at(-1).label,/听片与抽帧/);
       }
       assert.equal(events.filter(e => e.type === 'tool' && e.log.name === 'composite_video' && e.log.state === 'done').length, calls.length);
-      assert.equal(events.find(e => e.type === 'done')?.taskProgress?.status, 'completed');
+      const finalProgress = events.find(e => e.type === 'done')?.taskProgress;
+      assert.equal(finalProgress.status,mode === 'review' ? 'completed' : 'pending');
+      assert.deepEqual(finalProgress.steps.map((s:{done:boolean}) => s.done),[true,mode === 'review']);
     } finally {
       globalThis.Response = original;
       globalThis.fetch = originalFetch;
@@ -17718,14 +17901,21 @@ async function checkTimelineAgent(projectRoot: string, db: InstanceType<typeof D
   assert.equal(project().revision, 1);
   assert.equal(project().title, '测试工程');
   assert.equal(first.prompt, undefined);
-  assert.deepEqual(progress().progress.steps.map(s => [s.id,s.done]), [['composite',true],['deliver',true]]);
+  assert.deepEqual(progress().progress.steps.map(s => [s.id,s.done]), [['composite',true],['deliver',false]]);
   const delivery = listCanvasAgentMessages(db, userId, thread.id).at(-1)!.metadata;
   assert.deepEqual(delivery.createdMediaIds, [first.id]);
   assert.deepEqual(delivery.deliveredMediaIds, [first.id]);
   const receipt = compositeVersion(first, nodes())!;
   assert.deepEqual(delivery.mediaVersion, receipt);
   assert.equal(await verifiedVideoUrl(videoPreviewInput(first, receipt, nodes())), first.url);
-  console.log('[P1.1c] 真实离线聊天路由 save_project → export → 正式交付，同轮 3 轮模型响应，0 审批，SSE 与历史进度 2/2');
+  assert.equal(delivery.completedProgress,undefined);
+  await deliver('核验并交付当前成片', [], 'review');
+  assert.equal(progress().progress.status,'completed');
+  const history = () => listCanvasAgentMessages(db, userId, thread.id) as AgentStoredMessage[];
+  const restored = () => restoreProgressCards(history(), progress().progress);
+  const firstAnchor = history().at(-1)!;
+  assert.ok(firstAnchor.metadata.completedProgress?.versionKey);
+  console.log('[P3.4b] 聊天路由导出并发链接 1/2，当前版本 view_video 后 2/2，SSE 与历史一致');
 
   const details = async () => (await run({ nodeIds:[id,first.id], includeImages:false }, 'get_node_details')).nodes;
   const [p,v] = await details();
@@ -17788,11 +17978,31 @@ async function checkTimelineAgent(projectRoot: string, db: InstanceType<typeof D
   assert.deepEqual(redelivered.deliveredMediaIds,[first.id]);
   assert.deepEqual(redelivered.mediaVersion,compositeVersion(output(),nodes()));
   assert.notEqual(output().url,exported.videoUrl);
+  assert.equal(progress().progress.status,'pending');
+  assert.equal(progress().progress.steps.at(-1)?.done,false);
+  assert.deepEqual(restored().map(c => c.messageId), [firstAnchor.id, history().at(-1)!.id]);
+  await deliver('再核验当前成片并交付', [], 'review');
+  const secondAnchor = history().at(-1)!;
+  assert.deepEqual(restored().map(c => c.messageId), [firstAnchor.id, secondAnchor.id]);
   assert.equal(progress().progress.status,'completed');
+  console.log('[P3.4b] 同节点重导后核验重置，再审当前版本恢复完成');
   assert.equal(await verifiedVideoUrl(videoPreviewInput(output(),next,nodes())),undefined);
   assert.equal(await verifiedVideoUrl(videoPreviewInput(output(),compositeVersion(output(),nodes())!,nodes())),output().url);
   assert.deepEqual(ctx.liveCreatedNodeIds,[]);
   await deliver('画面别重做，基于刚才那条视频导出后检查原声与字幕', [() => ({operation:'export',projectNodeId:id})], 'review');
+  const thirdAnchor = history().at(-1)!;
+  const anchors = [firstAnchor, secondAnchor, thirdAnchor];
+  assert.deepEqual(history().filter(m => m.metadata.completedProgress).map(m => m.id), anchors.map(m => m.id));
+  const versions = anchors.map(m => m.metadata.completedProgress!);
+  assert.equal(new Set(versions.map(p => p.taskId)).size, 1);
+  assert.equal(new Set(versions.map(p => p.versionKey)).size, 3);
+  const streamed = versions.reduce<ReturnType<typeof restoreProgressCards>>((cards, p, i) => placeProgress(cards, anchors[i].id, p), []);
+  assert.deepEqual(streamed, restored());
+  const legacyHistory = history();
+  for (const message of legacyHistory) if (message.metadata.completedProgress) delete message.metadata.completedProgress.versionKey;
+  assert.deepEqual(restoreProgressCards(legacyHistory, progress().progress), streamed);
+  assert.deepEqual(placeProgress(streamed, 'replay', progress().progress), streamed);
+  console.log('[P3.4b] 同节点三次重导分别归档，同轮重导复核及刷新锚点一致');
   await deliver('按旧版工程导出', [() => ({operation:'export',projectNodeId:id,expectedRevision:999})], 'failure');
   console.log('[P3.3.1] 同轮 export → view_video(transcribeAudio:true) → 交付，导出失败仅文字收口通过');
   const legacy = await run({title:' 旧式剪辑 ',videoList:[{sourceVideoPath:'/uploads/canvas/test.mp4'}],width:128,height:80,fps:20});

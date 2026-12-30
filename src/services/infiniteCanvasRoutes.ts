@@ -16,7 +16,10 @@ import {
   restoreCanvas,
   saveCanvas,
   softDeleteCanvas,
+  readCanvasSnapshot,
   type CanvasAccessContext,
+  type CanvasDocument,
+  type CanvasPatchOp,
 } from "./infiniteCanvasStore.js";
 import { canvasEventBus, type CanvasRealtimeEvent } from "./canvasEventBus.js";
 import { registerCanvasSiteImageRoutes } from "./canvasSiteImageBridge.js";
@@ -92,13 +95,47 @@ import { generateSeedAudio15, type AudioRuntime } from "./runninghubAudio.js";
 
 export const canvasMediaUpload: RequestHandler[] = [mediaUpload("files")];
 
+// 计划在存储和 Agent 侧为 text。旧画布引擎只为 prompt 提供可编辑的文本卡。
+export function planNodeForCanvas<T>(value: T, saving = false): T {
+  const node = value as Record<string, unknown>;
+  if (node?.planNode !== true || node.type !== (saving ? 'prompt' : 'text')) return value;
+  return { ...value, type:saving ? 'text' : 'prompt' };
+}
+
+function canvasForClient(canvas?: CanvasDocument) {
+  return canvas && { ...canvas, nodes: canvas.nodes.map(n => planNodeForCanvas(n)) };
+}
+
+// PATCH 可以只带 type，标识须从所属画布或本批较早的写入继承，不能转换普通 prompt。
+function planOpsForStorage(ops: CanvasPatchOp[], id: string, ctx: CanvasAccessContext | null) {
+  const flags = new Map<string, boolean>();
+  let stored: Set<string> | undefined;
+  return ops.map(op => {
+    if (op?.op === 'remove_node') flags.set(String(op.nodeId).trim(), false);
+    if (op?.op !== 'upsert_node' && op?.op !== 'patch_node') return op;
+    const fields = op.op === 'upsert_node' ? op.node : op.patch;
+    if (!fields || typeof fields !== 'object') return op;
+    const key = String(op.op === 'upsert_node' ? fields.id : op.nodeId).trim();
+    if (Object.hasOwn(fields, 'planNode')) flags.set(key, fields.planNode === true);
+    if (fields.type !== 'prompt') return op;
+    if (!flags.has(key)) {
+      stored ??= new Set((readCanvasSnapshot(id, false, ctx).nodes as Record<string, unknown>[])
+        .filter(n => n?.planNode === true).map(n => String(n.id)));
+      flags.set(key, stored.has(key));
+    }
+    if (!flags.get(key)) return op;
+    const node = planNodeForCanvas({ ...fields, planNode: true }, true);
+    return op.op === 'upsert_node' ? { ...op, node } : { ...op, patch: node };
+  });
+}
+
 function canvasError(res: Response, err: unknown, fallback = "操作失败") {
-  const e = err as Error & { status?: number; canvas?: unknown; updated_at?: number };
+  const e = err as Error & { status?: number; canvas?: CanvasDocument; updated_at?: number };
   if (e.status === 409) {
     return res.status(409).json({
       detail: {
         message: e.message,
-        canvas: e.canvas,
+        canvas: canvasForClient(e.canvas),
         updated_at: e.updated_at,
       },
     });
@@ -366,7 +403,7 @@ export function registerInfiniteCanvasRoutes(
         },
         canvasAccessCtx(req)
       );
-      res.json({ canvas });
+      res.json({ canvas: canvasForClient(canvas) });
     } catch (err) {
       canvasError(res, err, "创建画布失败");
     }
@@ -403,7 +440,7 @@ export function registerInfiniteCanvasRoutes(
     };
     const writeEvent = (event: CanvasRealtimeEvent) => {
       if (closed || res.writableEnded) return;
-      res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify({...event, nodes:event.nodes.map(n => planNodeForCanvas(n))})}\n\n`);
       flush();
     };
 
@@ -451,7 +488,8 @@ export function registerInfiniteCanvasRoutes(
 
   app.get("/api/canvases/:id", gate, (req, res) => {
     try {
-      res.json({ canvas: getCanvas(req.params.id, false, canvasAccessCtx(req)) });
+      const canvas = getCanvas(req.params.id, false, canvasAccessCtx(req));
+      res.json({ canvas: canvasForClient(canvas) });
     } catch (err) {
       canvasError(res, err);
     }
@@ -465,7 +503,7 @@ export function registerInfiniteCanvasRoutes(
         {
           title: body.title,
           icon: body.icon,
-          nodes: body.nodes,
+          nodes: Array.isArray(body.nodes) ? body.nodes.map((node:unknown) => planNodeForCanvas(node, true)) : body.nodes,
           connections: body.connections,
           viewport: body.viewport,
           logs: body.logs,
@@ -476,7 +514,7 @@ export function registerInfiniteCanvasRoutes(
         },
         canvasAccessCtx(req)
       );
-      res.json({ canvas });
+      res.json({ canvas: canvasForClient(canvas) });
     } catch (err) {
       canvasError(res, err, "保存画布失败");
     }
@@ -485,8 +523,9 @@ export function registerInfiniteCanvasRoutes(
   app.patch("/api/canvases/:id/patch", gate, (req, res) => {
     try {
       const ops = Array.isArray(req.body?.ops) ? req.body.ops : [];
-      const result = patchCanvas(req.params.id, ops, canvasAccessCtx(req));
-      res.json({ canvas: result.canvas, updated_at: result.updated_at });
+      const ctx = canvasAccessCtx(req);
+      const result = patchCanvas(req.params.id, planOpsForStorage(ops, req.params.id, ctx), ctx);
+      res.json({ canvas: canvasForClient(result.canvas), updated_at: result.updated_at });
     } catch (err) {
       canvasError(res, err, "更新画布失败");
     }
@@ -504,7 +543,7 @@ export function registerInfiniteCanvasRoutes(
 
   app.post("/api/canvases/:id/restore", gate, (req, res) => {
     try {
-      res.json({ canvas: restoreCanvas(req.params.id, canvasAccessCtx(req)) });
+      res.json({ canvas: canvasForClient(restoreCanvas(req.params.id, canvasAccessCtx(req))) });
     } catch (err) {
       canvasError(res, err);
     }

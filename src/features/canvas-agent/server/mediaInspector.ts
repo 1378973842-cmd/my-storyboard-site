@@ -5,6 +5,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, existsSync, statSyn
 import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import sharp from 'sharp';
+import { isVideoLikeUrl, videoNodeUrl } from '../core/effectLedger.js';
 import { isTextNodeType, nodePromptForRead } from '../core/referencePrompt.js';
 import { buildGroupMembershipIndex } from '../core/canvasSelection.js';
 import { workspaceDifference } from '../core/contextSerializer.js';
@@ -17,6 +18,8 @@ import { transcribeMediaFile, type AudioLoudnessInfo, type Transcriber } from '.
 import { MAX_MEDIA_BYTES, readMediaBytes } from '../../../services/mediaSafety.js';
 import { buildTimelineTimecodeMap, timelineProjectState, timelineSourceUrl } from '../../../lib/timelineSpec.js';
 import type { AgentToolMedia, AIToolDefinition } from '../types.js';
+
+export { videoNodeUrl };
 
 type NodeLike = Record<string, unknown>;
 
@@ -176,43 +179,9 @@ type VideoFrameOptions = {
   audio?: { transcribe: boolean; transcriber?: Transcriber | null };
 };
 
-const VIDEO_URL_KEYS = ['url', 'videoUrl', 'video_url', 'resultUrl', 'result_url', 'mediaUrl', 'media_url', 'src'];
-const VIDEO_COLLECTION_KEYS = ['generatedOutputs', 'previewRoundUrls', 'history'];
-
-function isVideoLikeUrl(url: string): boolean {
-  return /\.(?:mp4|webm|mov|m4v)(?:$|[?#])/i.test(url) || /\/video\//i.test(url);
-}
-
-function collectVideoUrls(value: unknown, depth: number, out: string[], seen: WeakSet<object>): void {
-  if (depth > 6 || value == null) return;
-  if (typeof value === 'string') {
-    const url = value.trim();
-    if (url && !url.startsWith('blob:') && !url.startsWith('data:')) out.push(url);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (let i = value.length - 1; i >= 0; i -= 1) collectVideoUrls(value[i], depth + 1, out, seen);
-    return;
-  }
-  if (typeof value !== 'object') return;
-  if (seen.has(value as object)) return;
-  seen.add(value as object);
-  const record = value as Record<string, unknown>;
-  for (const key of VIDEO_URL_KEYS) {
-    if (record[key] != null) collectVideoUrls(record[key], depth + 1, out, seen);
-  }
-  for (const key of VIDEO_COLLECTION_KEYS) {
-    if (record[key] != null) collectVideoUrls(record[key], depth + 1, out, seen);
-  }
-}
-
-/** 视频产物可能只在 generatedOutputs / previewRoundUrls / history 里，且元素可能是对象。 */
-export function videoNodeUrl(node: NodeLike | undefined): string {
-  if (!node) return '';
-  const urls: string[] = [];
-  collectVideoUrls(node, 0, urls, new WeakSet<object>());
-  const unique = [...new Set(urls)];
-  return unique.find(isVideoLikeUrl) || unique[0] || '';
+export function videoInspectionSucceeded(result: Pick<VideoFrameResult,'frameCount' | 'error'> & { ok?: boolean; status?: string }) {
+  return Number.isInteger(result.frameCount) && result.frameCount > 0 && !result.error
+    && result.ok !== false && result.status !== 'error';
 }
 
 function agentFramesDir(visionRoot: string): string {
@@ -384,7 +353,10 @@ async function extractFramesFromFile(
     const names = firstError ? [] : readdirSync(outDir).filter((name) => name.startsWith(prefix) && /\.jpg$/i.test(name)).sort();
     for (let i = 0; i < names.length; i += 1) {
       const target = join(outDir, names[i]);
-      if (!existsSync(target) || statSync(target).size <= 0) continue;
+      if (!existsSync(target) || statSync(target).size <= 0) {
+        firstError ||= 'ffmpeg 序列中存在无效帧。';
+        continue;
+      }
       extracted.push({
         path: target,
         time: mode === 'every_frame' ? start + i / 14 : i * everySec,
@@ -1066,7 +1038,8 @@ export async function executeInspectionTool(
     for (const f of videoResult.frames) if (!visionInputs.includes(f)) visionInputs.push(f);
     const rows = summary();
     const nodes = view && args.transcribeAudio ? fitRows(rows, 4500) : rows;
-    return JSON.stringify({ nodes, ...videoResult, ...(nodes.length < rows.length ? { truncated: true } : {}) });
+    const status = view ? (videoInspectionSucceeded(videoResult) ? { ok: true } : { ok: false, status: 'error' }) : {};
+    return JSON.stringify({ ...status, nodes, ...videoResult, ...(nodes.length < rows.length ? { truncated: true } : {}) });
   }
   if (call.function.name === 'search_canvas_nodes') {
     const query = String(args.query || '').toLowerCase();

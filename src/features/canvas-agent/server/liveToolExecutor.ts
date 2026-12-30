@@ -1,4 +1,4 @@
-import { displaySteps, resolveTaskTitle, STEP_GUIDE, type DisplayStep } from '../core/askCard.js';
+import { displaySteps, resolveTaskTitle, STEP_GUIDE, type AskCard, type DisplayStep } from '../core/askCard.js';
 import { skipTextAutoEdge } from '../core/referencePrompt.js';
 import { assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../core/operatingModel.js';
 import { createHash } from 'node:crypto';
@@ -14,7 +14,7 @@ import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
 import { checkedUploadPath, discardDerivedVideo, extractVideoFrame, compositeVideos, registerDerivedFile, scopedPostProduction,
   type PrepareVideoTracks } from '../../../services/ffmpegMediaTools.js';
 import { exportCanvasTimeline } from '../../../services/timelineExport.js';
-import { normalizeTimelineCaptions, normalizeTimelineSpec, reviseTimeline, timelineSourceKind, timelineSourceUrl, type TimelineProject } from '../../../lib/timelineSpec.js';
+import { currentTimelineOutput, normalizeTimelineCaptions, normalizeTimelineSpec, reviseTimeline, timelineSourceKind, timelineSourceUrl, type TimelineProject, type TimelineSpec } from '../../../lib/timelineSpec.js';
 import { videoCapability, videoIssue } from '../../../lib/videoModelCapabilities.js';
 import { groundedSearch } from '../core/groundedSearch.js';
 import { computeCanvasAutoLayout, markReplacedNodeDeprecated, positionCreatedNodes, resolveLanePosition } from '../core/canvasLayout.js';
@@ -25,8 +25,10 @@ import { IMMUTABLE_NODE_MEDIA_FIELDS, UPDATE_PARAM_KEYS, type AgentPlaybook } fr
 import type { LiveToolCall, LiveToolOutcome } from './liveReactEngine.js';
 import { referenceImageVersion, type VisionInput } from './visionPreflight.js';
 import { safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
-import type { AgentToolMedia } from '../types.js';
-import { authorizedMediaSource, createTimelineReader, downloadVisionMedia, executeInspectionTool, validateImageCrop, validateSaveAssetNode } from './mediaInspector.js';
+import type { AgentToolMedia, CanvasNodeSnapshot } from '../types.js';
+import { mediaOutputIdentity, mediaRunState, videoNodeUrl } from '../core/effectLedger.js';
+import { deliveryConfigDigest } from '../core/runApproval.js';
+import { authorizedMediaSource, createTimelineReader, downloadVisionMedia, executeInspectionTool, videoInspectionSucceeded, validateImageCrop, validateSaveAssetNode } from './mediaInspector.js';
 import {
   upsertAgentMemory,
   deleteAgentMemory,
@@ -57,6 +59,10 @@ export type LiveToolContext = {
   conversationId: string;
   styleSentence?: string;
   acceptedPlanId?: string;
+  activeSpec?: TaskSpecInput;
+  taskAssetIds?: Set<string>;
+  priorReviews?: VideoReview[];
+  reviewFrames?: Map<string,VideoReview>;
   workspaceWrites?: AgentWorkspaceWrites;
   requestedPlaybookId: string;
   effectivePlaybookId: string;
@@ -948,6 +954,76 @@ function fingerprint(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value) ?? 'undefined').digest('hex');
 }
 
+export type MediaVersion = { id:string; output:string; config:string };
+export type VideoReview = MediaVersion & { reviewed:true; heard?:true };
+
+export function mediaVersion(node: CanvasNodeSnapshot, board?: readonly CanvasNodeSnapshot[]): MediaVersion {
+  return {
+    id: node.id,
+    output: fingerprint(mediaOutputIdentity(node)),
+    config: fingerprint(deliveryConfigDigest(node, board)),
+  };
+}
+
+export function sameMediaVersion(a?: MediaVersion, b?: MediaVersion) {
+  return !!a && !!b && a.id === b.id && a.output === b.output && a.config === b.config;
+}
+
+// 只取本会话实际送达模型的帧凭据，不依赖压缩后的聊天正文，也不从交付链接推断看过。
+export function recentVideoReviews(db: InstanceType<typeof Database>, userId:string, threadId:string): VideoReview[] {
+  const rows = db.prepare("SELECT json_extract(metadata_json,'$.videoReviews') AS reviews FROM canvas_agent_messages "
+    + "WHERE user_id=? AND conversation_id=? AND role='assistant' AND json_type(metadata_json,'$.videoReviews')='array' "
+    + "ORDER BY rowid DESC LIMIT 24").all(userId,threadId) as { reviews:string }[];
+  return rows.flatMap(row => JSON.parse(row.reviews)).filter(v => v?.reviewed === true);
+}
+
+function snapshotLabel(value: unknown) {
+  if (typeof value !== 'string' || /https?:|\/uploads\/|data:|bearer|authorization|api[_-]?key|token[=:]|sk-[\w-]{12}|[a-z]:[\\/]/i.test(value)) return '';
+  return value.replace(/\s+/g, ' ').trim().slice(0,40);
+}
+
+function toolSnapshot(ctx: LiveToolContext, result: NodeRow, nodes: CanvasNodeSnapshot[]) {
+  const byId = new Map(nodes.map(n => [n.id,n]));
+  const current = [result.nodeId, result.projectNodeId, result.audioNodeId, result.outputNodeId,
+    ...(Array.isArray(result.createdNodes) ? result.createdNodes.map(n => n.id) : [])];
+  const ids = new Set<string>();
+  const add = (id:unknown) => {
+    if (typeof id === 'string' && /^[\w.-]{1,96}$/.test(id) && byId.has(id) && ids.size < 6) ids.add(id);
+  };
+  current.forEach(add);
+  for (const id of [...ids]) add(byId.get(id)?.sourceTimelineId);
+  for (const id of [...ids]) {
+    const spec = byId.get(id)?.timelineSpec as TimelineSpec | undefined;
+    if (!Array.isArray(spec?.clips)) continue;
+    for (const clip of spec.clips) {
+      add(clip.sourceNodeId);
+      add(byId.get(clip.sourceNodeId)?.originalVideoNodeId);
+    }
+  }
+  const focus = ctx.taskAssetIds ??= new Set<string>();
+  if (result.videoUrl && result.nodeId) focus.clear();
+  for (const id of ids) { focus.delete(id); focus.add(id); }
+  [...focus].reverse().forEach(add);
+  const spec = ctx.activeSpec || (ctx.db && ctx.conversationId && ctx.priorReviews === undefined
+    ? readConversationStageData(ctx.db,ctx.userId,ctx.conversationId).taskSpec : undefined);
+  const activeSpec = spec ? [spec.title, spec.model, spec.duration && spec.duration+'s', spec.ratio, spec.resolution,
+    spec.styleSentence].map(snapshotLabel).filter(Boolean).join(' · ').slice(0,128) : '';
+  const assets = [...ids].map(id => {
+    const node = byId.get(id)!;
+    const role = node.model === 'ffmpeg' ? '成片' : node.originalVideoNodeId ? '净片' : node.type === 'timeline' ? '工程' : snapshotLabel(node.type);
+    return {id, role, title:snapshotLabel(node.title)};
+  });
+  const reviews = [...(ctx.priorReviews || []), ...new Set(ctx.reviewFrames?.values())];
+  const pendingQaNodeIds = [...ids].filter(id => {
+    const node = byId.get(id);
+    if (node?.type !== 'video' || mediaRunState(node) !== 'generated' || !videoNodeUrl(node) || node.disabled || node.deprecated || node.running || node.agentStale
+      || hasChangedRunConfig(node) || !currentTimelineOutput(node,nodes)) return false;
+    const version = mediaVersion(node,nodes);
+    return !reviews.some(v => sameMediaVersion(v,version));
+  }).slice(0,6);
+  return {activeSpec, assets, pendingQaNodeIds};
+}
+
 function outputFingerprint(node: Record<string, unknown>): string {
   return fingerprint([node.lastCompletedTaskId, node.lastCompletedTaskAt, node.url, node.imageUrl,
     node.videoUrl, node.audioUrl, node.resultUrl, node.mediaUrl, node.generatedOutputs]);
@@ -1147,6 +1223,59 @@ async function extractVideoFramesHandler(ctx: LiveToolContext, args: Record<stri
   return { content: JSON.stringify({ ok: true, nodeId: node.id, type: 'image', ...media }) };
 }
 
+type NodeRow = Record<string, unknown>;
+
+function conversationPlan(nodes: NodeRow[], conversationId: string) {
+  return nodes.find(n => n.planNode === true && n.conversationId === conversationId && n.type === 'text');
+}
+
+/** 同一会话只维护一份计划。正文来自服务端签发的卡，回答不可自行携带正文。 */
+export function executionPlanOp(nodes: NodeRow[], conversationId: string, card: AskCard, confirmed: boolean): CanvasPatchOp | undefined {
+  const current = conversationPlan(nodes, conversationId);
+  if (current?.locked || !card.context) return;
+  const spec = card.spec;
+  const raw = card.context.trim();
+  const parts = raw.replace(/[*#]/g, '').match(/成片目标\s*[:：]?\s*([\s\S]+?)\s*主要步骤\s*[:：]?\s*([\s\S]+?)\s*交付规格\s*[:：]?\s*([\s\S]+)/);
+  const goal = parts?.[1] || spec?.title || raw.split('\n')[0];
+  const steps = parts?.[2] || spec?.steps?.map(s => s.action).join('\n') || raw;
+  const delivery = parts?.[3] || [spec?.model, spec?.duration && spec.duration+' 秒', spec?.ratio, spec?.resolution].filter(Boolean).join(' · ') || '按计划正文执行';
+  const text = '成片目标\n' + goal + '\n\n主要步骤\n' + steps + '\n\n交付规格\n' + delivery;
+  const patch = { title:'执行计划', planNode:true, conversationId, planCardId:card.id, planConfirmed:confirmed,
+    planVersion:Number(current?.planVersion || 0)+1, text, prompt:text, html:'' };
+  if (current) return {op:'patch_node', nodeId:String(current.id), patch};
+  const node = { id:'plan_'+fingerprint(conversationId).slice(0,24), type:'text', ...patch };
+  if (nodes.some(n => n.id === node.id)) return;
+  return {op:'upsert_node', node:{...node, ...resolveLanePosition({...node,type:'prompt'},nodes)}};
+}
+
+// 先投影本次增量，用实际写回的工程和输出命名修订。与成片共用同一次原子写入。
+function withPlanRevision(ctx: LiveToolContext, ops: CanvasPatchOp[], args: NodeRow, projectId?: string) {
+  const {nodes} = ctx.readCanvasDoc();
+  const plan = conversationPlan(nodes, ctx.conversationId);
+  if (!plan?.planConfirmed || plan.locked) return ops;
+  const byId = new Map(nodes.map(n => [n.id,n]));
+  let output: NodeRow | undefined;
+  for (const op of ops) {
+    const node = op.op === 'upsert_node' ? op.node : op.op === 'patch_node' ? {...byId.get(op.nodeId), ...op.patch} : undefined;
+    if (!node) continue;
+    byId.set(node.id,node);
+    if (node.model === 'ffmpeg' && node.runStatus === 'done') output = node;
+  }
+  if (!output) return ops;
+  const spec = byId.get(projectId)?.timelineSpec as TimelineSpec | undefined;
+  const clean = spec?.clips.some(c => byId.get(c.sourceNodeId)?.model === 'volc-subtitle-erase-pro');
+  const cut = spec ? spec.clips.some(c => c.inSec !== 0 || c.outSec != null)
+    : args.startSec || args.endSec != null || objectArgs(args,'videoList').some(c => c.startPosition || c.startSec || c.endPosition != null || c.endSec != null);
+  const captions = spec?.captions || (Array.isArray(args.captions) ? args.captions : []);
+  const actions = [cut && '裁剪片段', args.eraseSubtitles ? '去字幕' : (clean || args.erasedVideoUrl) && '复用去字幕净片',
+    captions.length && '烧录新字幕 ' + captions.length + ' 条', (spec?.keepVideoAudio ?? args.keepVideoAudio) === false ? '关闭原声' : '保留原声',
+    '导出《' + compositeTitle(output.title) + '》'].filter(Boolean);
+  const planVersion = Number(plan.planVersion || 0)+1;
+  const text = String(plan.text || '').split('\n\n最新修订 · v')[0] + '\n\n最新修订 · v' + planVersion + '\n' + actions.join('、');
+  ops.push({op:'patch_node', nodeId:String(plan.id), patch:{text, prompt:text, html:'', planVersion, latestOutputId:output.id}});
+  return ops;
+}
+
 function compositeTitle(value: unknown) {
   return typeof value === 'string' ? Array.from(value.trim()).slice(0,80).join('') : '';
 }
@@ -1273,7 +1402,7 @@ async function exportProject(ctx: LiveToolContext, args: Record<string, unknown>
     expectedRevision:args.expectedRevision as number | undefined,
     access:{ db:ctx.db!, userId:ctx.userId, signal:ctx.signal },
     commit(ops, guard) {
-      mutation = ctx.patchCanvas(ops, guard);
+      mutation = ctx.patchCanvas(withPlanRevision(ctx, ops, args, projectNodeId), guard);
       tracks?.committed();
       return mutation;
     },
@@ -1409,18 +1538,19 @@ async function runComposite(ctx: LiveToolContext, args: Record<string, unknown>,
   let patched: ReturnType<typeof ctx.patchCanvas>;
   try {
     ctx.signal?.throwIfAborted();
+    const commit = (ops:CanvasPatchOp[]) => ctx.patchCanvas(withPlanRevision(ctx, ops, args));
     if (existingReuseNode) {
-      patched = ctx.patchCanvas([{ op:'patch_node', nodeId:resolvedReuseId, patch:{runStatus:'done', model:'ffmpeg', ...(title ? {title} : {}), ...media} }]);
+      patched = commit([{ op:'patch_node', nodeId:resolvedReuseId, patch:{runStatus:'done', model:'ffmpeg', ...(title ? {title} : {}), ...media} }]);
     } else {
       const {x, y} = ctx.resolveCleanNodePosition(node, nodes, connections);
       Object.assign(node, {x, y});
-      patched = ctx.patchCanvas([{ op:'upsert_node', node }]);
+      patched = commit([{ op:'upsert_node', node }]);
     }
   } catch (error) {
     discardDerivedVideo(composite, ctx);
     throw error;
   }
-  ctx.notifyCanvasMutation(existingReuseNode ? patched.nodes : [node], patched.connections, patched.updated_at);
+  ctx.notifyCanvasMutation(patched.nodes, patched.connections, patched.updated_at);
   return { content: JSON.stringify({ ok:true, ...(existingReuseNode && {reused:true}), nodeId:node.id, type:'video', ...media }) };
 }
 
@@ -1445,6 +1575,20 @@ async function inspectionFallback(ctx: LiveToolContext, args: Record<string, unk
       },
     },
   );
+  if (call.function.name === 'view_video' && media.length) {
+    const result = JSON.parse(content);
+    if (videoInspectionSucceeded(result)) {
+      const board = nodes as CanvasNodeSnapshot[];
+      const versions = new Map<string,VideoReview>();
+      for (const frame of media) {
+        const node = board.find(n => n.id === frame.nodeId && n.type === 'video');
+        if (!node || !['video_frame','contact_sheet'].includes(frame.kind)) continue;
+        const heard = args.transcribeAudio === true && result.configured && result.audioLoudness?.hasSignal && result.audioNodeId === node.id;
+        if (!versions.has(node.id)) versions.set(node.id, {...mediaVersion(node,board), reviewed:true, ...(heard ? {heard:true} : {})});
+        (ctx.reviewFrames ??= new Map()).set(frame.url,versions.get(node.id)!);
+      }
+    }
+  }
   // 裁剪图的临时文件名每次不同，按原图与实际裁剪区域标识。并发结果由引擎按调用顺序合并。
   // 整轮记录仅供追踪，不参与判定本批是否送图。
   for (const url of inputs) if (!ctx.visionInputs.includes(url)) ctx.visionInputs.push(url);
@@ -1547,7 +1691,7 @@ function sanitizeToolContent(content: string, completeProject = false): string {
   });
   if (compact.length <= TOOL_TEXT_LIMIT) return compact;
   return JSON.stringify({
-    ok: value.ok, status: value.status, conflict: value.conflict, truncated: true,
+    ok: value.ok, status: value.status, conflict: value.conflict, truncated: true, _taskSnapshot:value._taskSnapshot,
     error: value.error && String(value.error).slice(0, 500), hint: '结果过大，请缩小查询范围。',
   });
 }
@@ -1605,5 +1749,16 @@ export async function executeLiveTool(call: LiveToolCall, ctx: LiveToolContext):
     };
   }
   if (call.function.name === 'load_skill' || call.function.name === 'read_skill_file') return outcome;
+  if (['create_canvas_nodes','composite_video','view_video'].includes(call.function.name)) {
+    const result = JSON.parse(outcome.content);
+    if (call.function.name === 'view_video' ? videoInspectionSucceeded(result) : result.ok === true && !result.error) {
+      const board = ctx.readCanvasNodes() as CanvasNodeSnapshot[];
+      if (call.function.name === 'view_video' && !result.audioNodeId) {
+        for (const frame of outcome.media || []) if (frame.nodeId) (ctx.taskAssetIds ??= new Set()).add(frame.nodeId);
+      }
+      result._taskSnapshot = toolSnapshot(ctx,result,board);
+      outcome.content = JSON.stringify(result);
+    }
+  }
   return { ...outcome, content: sanitizeToolContent(outcome.content, call.function.name === 'get_node_details') };
 }
