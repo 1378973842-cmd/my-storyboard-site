@@ -514,6 +514,7 @@ export function CoverHomeWorkspace() {
                     </button>
                     <DgSelect
                       className="cover-home-agent-model"
+                      title={agentModel === 'auto' ? '根据任务智能匹配模型' : undefined}
                       value={agentModel}
                       options={AGENT_MODEL_OPTIONS}
                       onChange={updateAgentModel}

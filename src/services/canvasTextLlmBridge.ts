@@ -63,9 +63,9 @@ export function isSub2ApiTextModel(model: string): boolean {
   return parseTextLlmModel(model).provider === 'sub2api';
 }
 
-export function resolveSub2ApiReasoningEffort(raw = process.env.SUB2API_REASONING_EFFORT) {
+export function resolveSub2ApiReasoningEffort(raw = process.env.SUB2API_REASONING_EFFORT, turnEffort: 'low' | 'high' = 'high') {
   const effort = String(raw || '').trim().toLowerCase();
-  return ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort) ? effort : 'high';
+  return ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort) ? effort : turnEffort;
 }
 
 /** 仅 gemini-3.5-flash 走 APIMart Chat Completions；/v1/responses 仅支持 GPT 系列多模态 */

@@ -96,7 +96,7 @@ import { buildCaptionsFromTranscript, createTranscriber, parseVerboseTranscript,
   transcribeCanvasTimeline, transcribeMediaFile } from '../../services/audioTranscription';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace, turnLatency, updateVisibleTimings } from './server/agentTraceStore';
 import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, authorizeEraseTurn, executeLiveTool, executionPlanOp, mediaVersion, groupedCreationOps, productionDisplaySteps, projectWorkspaceBody, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
-import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, reasoningTokenCount, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
+import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, reasoningTokenCount, resolveMoonshotReasoningEffort, resolveTurnModel, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, registerProtectedUploadRoutes, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
 import { CONTEXT_NOTICE, ModelConnectTimeoutError, parseToolCalls } from './server/llmClient';
@@ -128,7 +128,7 @@ import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, m
 import { buildDisplayTurns, latestActiveConversationError, mergeTaskProgress, placeProgress, restoreProgressCards, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
 import { projectTaskProgress } from './server/taskLedger';
 import { activeTaskSpec, compositeVersion, confirmedPlanSpec, projectPlanProgress, readProgressSnapshot, requestsSingleVideo } from './server/taskProgress';
-import { AGENT_MODEL_OPTIONS, AGENT_MODEL_STORAGE_KEY, readStoredAgentModel, writeStoredAgentModel } from './core/agentModelOptions';
+import { AGENT_MODEL_OPTIONS, AGENT_MODEL_STORAGE_KEY, DEFAULT_AGENT_MODEL, readStoredAgentModel, writeStoredAgentModel } from './core/agentModelOptions';
 import { HOME_AGENT_LAUNCH_EVENT, HOME_AGENT_LAUNCH_TTL_MS, clearPendingHomeAgentLaunch, consumePendingHomeAgentLaunch, setPendingHomeAgentLaunch } from './core/homeAgentHandoff';
 import { AskCardView } from './ui/AskCardView';
 import { AskPager } from './ui/AskPager';
@@ -4807,15 +4807,17 @@ async function checkTurnStreaming() {
   const traceCode = esbuildTransformSync(engineSlice(liveRouteSource, 'const recordLlmTrace = (', '      if (closing) {'),
     { loader: 'ts' }).code;
   const run = new Function('createStreamTextFilter', 'reasoningTokenCount', `
-    const hasLead=false, modelArg='fake', requestModel=modelArg, turnMessages=[{}], budget={phase:'execute'}, res={locals:{}};
+    const hasLead=false, requestedModel='auto', turnMessages=[{}], budget={phase:'execute',effort:'low'}, res={locals:{}};
+    let resolvedModel='first', reasoningEffort=null;
     const signal={}, ask=false, turnTools=[], stage='', onUsage=null, preflight={visionMs:0,confirmedReferences:()=>[]}, execution={};
     const latency={timings:{routePrepMs:null,firstVisibleDeltaMs:null,firstAskMs:null}}, routeStartedAt=-7;
     let visionStartMs=0;
-    const initial=null, supplement=null, contextUsageReporter=null, reasoningEffort='low', reviewOnly=false;
+    const initial=null, supplement=null, contextUsageReporter=null, reviewOnly=false;
     const traces=[], appendTrace=row=>traces.push(row), sendEvent=()=>{}, parseToolCalls=()=>[];
     let now=0, llmTraceRound=0, liveThinkingStreamed=false, chunks;
     const Date={now:()=>now};
     const callModel=async (...args)=>{
+      args[12].onRequestBudget('fallback','low');
       preflight.visionMs+=2;
       for(const [delay,text] of chunks) {
         now+=delay;
@@ -4831,6 +4833,7 @@ async function checkTurnStreaming() {
       await invokeModel(true,true).catch(e=>{if(e.message!=='中断') throw e;});
       const args=JSON.parse(traces.at(-1).argsJson);
       if(args.routePrepMs!==7 || args.visionPreflightMs!==2) throw Error('route / vision clock');
+      if(args.requestedModel!=='auto' || args.resolvedModel!=='fallback') throw Error('trace model mismatch');
       return args.firstTextMs;
     };
   `)(createStreamTextFilter, reasoningTokenCount);
@@ -5470,8 +5473,10 @@ await checkStreamingComposerActions();
 
 // 主页 → Agent 一次性交接：不能误消费其它画布，也不能重复消费。
 assert.equal(AGENT_MODEL_STORAGE_KEY, 'canvas-agent:agent-model');
+assert.equal(DEFAULT_AGENT_MODEL, 'auto');
+assert.match(AGENT_MODEL_OPTIONS[0].label, /自动.*智能匹配/);
 assert.deepEqual(AGENT_MODEL_OPTIONS.map(({ id }) => id), [
-  'moonshot:kimi-k3.1-pro',
+  'auto', 'moonshot:kimi-k3.1-pro',
   'sub2api:gpt-6.2-sol', 'sub2api:gpt-6.3-astra',
   'moonshot:kimi-k3.1-pro-highspeed',
 ]);
@@ -5484,6 +5489,7 @@ setPendingHomeAgentLaunch({
 assert.equal(consumePendingHomeAgentLaunch('home-canvas-b'), null);
 const homeLaunch = consumePendingHomeAgentLaunch('home-canvas-a');
 assert.equal(homeLaunch?.prompt, '画一条雨夜地铁');
+assert.equal(homeLaunch?.agentModel, 'auto');
 assert.equal(homeLaunch?.attachments?.[0]?.name, 'ref.png');
 assert.equal(consumePendingHomeAgentLaunch('home-canvas-a'), null);
 assert.equal(HOME_AGENT_LAUNCH_EVENT, 'canvas-agent:launch-from-home');
@@ -13366,6 +13372,51 @@ try {
         }
         console.log('[P3.5b] C4 plan/high、空卡一次纠偏、单段与分段计划出站约束、普通问卷与确认后制作策略 PASS');
       }
+      async function checkAutoModelRoute() {
+        const prepare = TurnPreflight.prototype.prepare;
+        const pro = 'moonshot:kimi-k3.1-pro';
+        try {
+          for (const model of ['auto', pro]) {
+            const board = createCanvas({ title: '按跳选模' }, { userId });
+            saveCanvas(board.id, { nodes: [{ id: 'hero', type: 'generator', prompt: '白衣剑客' }], connections: [] }, { userId });
+            const thread = createCanvasAgentConversation(guardDb, userId, board.id, '双人武侠');
+            const wire: unknown[][] = [];
+            TurnPreflight.prototype.prepare = async function (...args) {
+              const body = await prepare.apply(this, args);
+              wire.push([body.model, body.reasoning_effort]);
+              return body;
+            };
+            let round = 0;
+            globalThis.Response = class extends original {
+              constructor(data?: BodyInit | null, init?: ResponseInit) {
+                if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
+                  const first = round++ === 0;
+                  const message = first ? { content: '已规划角色。', tool_calls: [{
+                    id: 'approve', type: 'function', function: { name: 'trigger_skill_execution', arguments: '{"nodeIds":["hero"]}' },
+                  }] } : { content: '请核对画布上的角色设定，批准后再生成。' };
+                  data = JSON.stringify({ choices: [{ message, finish_reason: first ? 'tool_calls' : 'stop' }] });
+                }
+                super(data, init);
+              }
+            };
+            await mediaFixture(board, thread).chat({ model, approvalMode: 'manual',
+              message: '规划双人武侠短片的角色造型，先将画布上白衣剑客的定妆图提交审批' });
+            const rows = guardDb.prepare("SELECT name,args_json FROM canvas_agent_traces WHERE conversation_id=? AND kind='llm' ORDER BY seq")
+              .all(thread.id) as {name: string; args_json: string}[];
+            const last = model === 'auto' ? 'moonshot:kimi-k3.1-pro-highspeed' : pro;
+            assert.deepEqual(wire, [['kimi-k3.1-pro','high'], [last.split(':')[1],'low']]);
+            assert.deepEqual(rows.map(row => {
+              const args = JSON.parse(row.args_json);
+              assert.equal(row.name, args.resolvedModel);
+              return [args.phase, args.reasoningEffort, args.requestedModel, args.resolvedModel];
+            }), [['plan','high',model,pro], ['closing','low',model,last]]);
+          }
+        } finally {
+          globalThis.Response = original;
+          TurnPreflight.prototype.prepare = prepare;
+        }
+        console.log('[P4.2] D 真实聊天路由 plan/high → closing/low，自动换档、手动固定、出站与 Trace 一致 PASS');
+      }
       async function checkApprovalProgress(withPlan = false) {
         const board = createCanvas({title:'待批视频'}, {userId});
         const thread = createCanvasAgentConversation(guardDb,userId,board.id,'雨夜短片');
@@ -13671,6 +13722,7 @@ try {
         process.argv = argv.filter(arg => !arg.includes('check.ts'));
         await checkFirstCards();
         await checkPlanRequests();
+        await checkAutoModelRoute();
         await checkApprovalProgress();
         await checkApprovalProgress(true);
         for (const bad of [empty, incomplete]) await run([bad, { cards: [upload] }], true);
@@ -14556,9 +14608,9 @@ try {
     const chatBody = await chatRes.text();
     assert.match(chatBody, /"hasActiveWorkflow":false/);
     assert.doesNotMatch(chatBody, /"taskProgress":/);
-    assert.match(chatBody, /"model":"moonshot:kimi-k3\.1-pro"/);
+    assert.match(chatBody, /"model":"auto"/);
     assert.deepEqual(guardDb.prepare('SELECT model FROM canvas_agent_turns WHERE conversation_id = ?').get(conv.id),
-      { model: 'moonshot:kimi-k3.1-pro' });
+      { model: 'auto' });
 
     const stageAfterDirect = readConversationStageData(guardDb, 'user-guard-1', conv.id);
     assert.equal(stageAfterDirect.stage, '');
@@ -20235,6 +20287,24 @@ function checkTurnReasoning() {
     assert.equal(budget({message:vague,planning:true,...extra}).effort,'high');
   }
   const duel = '20 秒双人武侠竹林对决，白衣剑客和黑衣刀客先对峙再交手';
+  const fast = 'moonshot:kimi-k3.1-pro-highspeed';
+  const strong = 'moonshot:kimi-k3.1-pro';
+  const manual = 'sub2api:gpt-6.3-astra';
+  for (const [phase, input, model] of [
+    ['qa', {message:'请问怎么收费'}, fast],
+    ['execute', {message:vague, clarifyFirst:true}, fast],
+    ['closing', {useTools:false}, fast],
+    ['execute', {message:'改成竖屏', confirmed:true}, fast],
+    ['plan', {message:duel}, strong],
+    ['visual_qa', {hasImages:true}, strong],
+    ['repair', {failed:true}, strong],
+  ] as const) {
+    const hop = budget(input);
+    assert.equal(hop.phase, phase);
+    assert.equal(resolveTurnModel('auto', hop), model);
+    assert.equal(resolveTurnModel(manual, hop), manual);
+  }
+  console.log('[P4.2] B 问答、澄清、收口、执行、规划、视觉与纠偏路由，手动 Astra 全程固定 PASS');
   assert.deepEqual(budget({message:duel}),{phase:'plan',effort:'high'});
   assert.deepEqual(budget({message:duel+'，高级一点'}),{phase:'plan',effort:'high'});
   for (const name of ['我家新出的茶','我的产品','我司新品','自家产品','这款商品']) {
@@ -20601,7 +20671,7 @@ async function runSub2ApiRegression(): Promise<void> {
     console.log('[Sub2API] 五档推理、非法值回退、历史压缩覆盖为 low 且输出上限 4096 通过');
     const defaultModel = 'moonshot:kimi-k3.1-pro';
     memoryStorage.removeItem(AGENT_MODEL_STORAGE_KEY);
-    assert.equal(readStoredAgentModel(), defaultModel);
+    assert.equal(readStoredAgentModel(), 'auto');
     for (const { id } of AGENT_MODEL_OPTIONS) {
       assert.equal(writeStoredAgentModel(id), id);
       assert.equal(readStoredAgentModel(), id);
@@ -20609,8 +20679,8 @@ async function runSub2ApiRegression(): Promise<void> {
     for (const old of ['runninghub:anthropic/claude-sonnet-5.5', 'apimart:claude-sonnet-5-5',
       'apimart:claude-opus-5-5', 'apimart:gpt-6.1-sol']) {
       memoryStorage.setItem(AGENT_MODEL_STORAGE_KEY, old);
-      assert.equal(readStoredAgentModel(), defaultModel);
-      assert.equal(writeStoredAgentModel(old), defaultModel);
+      assert.equal(readStoredAgentModel(), 'auto');
+      assert.equal(writeStoredAgentModel(old), 'auto');
       for (const tools of [true, false]) {
         await callModel(old, messages, tools, signal);
         assert.equal(calls.at(-1)?.url, 'https://kimi.invalid/v1/chat/completions');
@@ -20618,7 +20688,7 @@ async function runSub2ApiRegression(): Promise<void> {
       }
     }
     memoryStorage.removeItem(AGENT_MODEL_STORAGE_KEY);
-    console.log('[画布模型] 默认 Kimi K3.1 Pro、保留 Sub2API、旧模型迁移通过');
+    console.log('[P4.2] A 默认自动、首页交接、四款手动选择持久化、旧模型迁移 PASS');
     await callModel('apimart:gpt-6.1', messages, true, signal);
     assert.equal(calls.at(-1)?.url, 'https://apimart.invalid/v1/responses');
     assert.equal(calls.at(-1)?.body.reasoning, undefined);
@@ -20681,6 +20751,14 @@ async function runSub2ApiRegression(): Promise<void> {
       assert.equal(observed, body.reasoning_effort ?? (body.reasoning as { effort?: string })?.effort ?? null);
       return body;
     };
+    delete process.env.SUB2API_REASONING_EFFORT;
+    for (const effort of ['low', 'high'] as const) {
+      const body = await sendBudget('sub2api:gpt-6.3-astra', true, true, effort);
+      assert.equal(body.model, 'gpt-6.3-astra');
+      assert.deepEqual(body.reasoning, { effort });
+    }
+    assert.deepEqual((await sendBudget(model, false, false, 'low')).reasoning, { effort: 'low' });
+    assert.deepEqual((await sendBudget(model, true, true)).reasoning, { effort: 'high' });
     assert.equal((await sendBudget(defaultModel, true, false)).reasoning_effort, 'low');
     assert.equal((await sendBudget(defaultModel, false, true, 'high')).reasoning_effort, 'low');
     assert.equal((await sendBudget(defaultModel, true, true, 'low')).reasoning_effort, 'low');
@@ -20707,7 +20785,7 @@ async function runSub2ApiRegression(): Promise<void> {
       assert.equal((await sendBudget(defaultModel, false, false, 'high', 'medium')).reasoning_effort, 'low');
     }
     delete process.env.MOONSHOT_REASONING_EFFORT;
-    // 旧下拉项会自动迁移到 Kimi，使用未迁移的显式 Claude 配置覆盖原生 Messages 请求。
+    // 旧下拉项迁移到自动，使用未迁移的显式 Claude 配置覆盖原生 Messages 请求。
     const claudeModel = 'apimart:claude-sonnet-4-6';
     assert.deepEqual((await sendBudget(claudeModel, true, true, 'low')).thinking, { type: 'enabled', budget_tokens: 4096 });
     const claude = await sendBudget(claudeModel, false, false, 'low');
@@ -20717,6 +20795,7 @@ async function runSub2ApiRegression(): Promise<void> {
     assert.ok(!('reasoning_effort' in gpt) && !('reasoning' in gpt));
     process.env.SUB2API_REASONING_EFFORT = 'max';
     assert.deepEqual((await sendBudget(model, false, false, 'low')).reasoning, { effort: 'max' });
+    console.log('[P4.2] C Sub2API low/high 透传、默认 high、环境覆盖 max PASS');
     process.env.RUNNINGHUB_LLM_API_BASE = 'https://runninghub.invalid';
     process.env.RUNNINGHUB_LLM_API_KEY = 'fixture';
     assert.equal((await sendBudget('runninghub:google/gemini-3.5-flash', true, true, 'high')).reasoning_effort, 'low');

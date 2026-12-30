@@ -57,7 +57,7 @@ import { citationsInUserMessage } from '../core/referencePrompt.js';
 import { COMBAT_ANCHOR_NOTICE, COMBAT_OPPONENT_NOTICE, COMBAT_REVIEW_NOTICE, COMBAT_SCENE_NOTICE, combatStageDecision } from '../core/combatStage.js';
 import { appendRunProposalForNewGenerativeNodes, collapseMultiVideoProposal, currentMediaReady, partitionVideoWave, shouldBlockDuplicateRun } from '../core/runProposal.js';
 import { createStreamTextFilter } from '../core/streamFilter.js';
-import { callModel, parseToolCalls, reasoningTokenCount, safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
+import { callModel, parseToolCalls, reasoningTokenCount, resolveTurnModel, safeArgs, toolArgsIssue, toolEnumsIssue, type ToolCall } from './llmClient.js';
 import { registerCanvasAgentAuxRoutes } from './agentAuxRoutes.js';
 import {
   buildCanvasChangelogPrompt,
@@ -965,6 +965,8 @@ export function registerCanvasAgentRoutes(
     emitAgentActivity('running', message ? message.slice(0, 60) : '正在执行操作');
 
     const model = resolveAgentTextModel(body.model);
+    // 标题和历史压缩在首跳决策前运行，使用轻量档。轮次及 meta 仍记录用户选择。
+    const contextModel = resolveTurnModel(model, { phase: 'qa', effort: 'low' });
     const turnId = db && conversation
       ? startAgentTurn(db, {
         userId: req.authUser?.id || '',
@@ -986,7 +988,7 @@ export function registerCanvasAgentRoutes(
         && message && !regenerate && !continueJobId) {
         const id = conversation.id;
         setImmediate(() => {
-          void summarizeConversationTitle(db, req.authUser?.id || '', id, message, model)
+          void summarizeConversationTitle(db, req.authUser?.id || '', id, message, contextModel)
             .catch(() => { /* 保留现有标题，不影响聊天流。 */ });
         });
       }
@@ -1131,7 +1133,7 @@ export function registerCanvasAgentRoutes(
       .filter(item => item.content.trim() || (item.role === 'assistant' && 'id' in item));
     // storyboard_runs 已进入成片阶段：历史只留最近 6 条，参数与产物在账本里。
     const stageBeforeHistory = conversation ? String(readTaskState(conversation.id)?.current || '') : '';
-    const profile = modelContextProfile(model);
+    const profile = modelContextProfile(contextModel);
     const contextLimit = Math.max(0, availableInputBudget(profile));
     const compactKeep = resolveCompactKeep(mappedHistory, stageBeforeHistory, contextLimit);
     const readCompact = () => db && conversation
@@ -1176,7 +1178,7 @@ export function registerCanvasAgentRoutes(
     };
     if (acceptedPlan) syncPlan(acceptedPlan,true);
     const compacted = await compactHistoryWithLlm(mappedHistory, compactKeep, {
-      model,
+      model: contextModel,
       cached: readCompact(),
       pendingCache: flight ? { flight, read: readCompact } : undefined,
       foreground: {
@@ -1195,7 +1197,7 @@ export function registerCanvasAgentRoutes(
     controller.signal.throwIfAborted();
     if (compacted.deferred && !flight && db && conversation) {
       scheduleBackgroundPreCompact({
-        db, userId: req.authUser?.id || '', conversationId: conversation.id, model,
+        db, userId: req.authUser?.id || '', conversationId: conversation.id, model: contextModel,
         nextMappedHistory: mappedHistory, compactKeep,
       });
     }
@@ -2325,7 +2327,7 @@ export function registerCanvasAgentRoutes(
     ]);
     let usedToolCalls = 0;
     let terminalToolSeen = false;
-    let contextUsageReporter: ((result: Record<string, unknown>) => void) | null = null;
+    let contextUsageReporter: ((result: Record<string, unknown>, actualModel: string) => void) | null = null;
     const execution = startTurnTrace(res);
     let approvalLead = '';
     const editedKinds = new Set<string>();
@@ -2337,7 +2339,7 @@ export function registerCanvasAgentRoutes(
       ? pendingGenerationReply(text, '本次修改的' + [...editedKinds].join('和')) : text;
     let liveThinkingStreamed = false;
     const callTurnModel = (
-      modelArg: string,
+      requestedModel: string,
       turnMessages: Array<Record<string, unknown>>,
       useTools: boolean,
       signal: AbortSignal,
@@ -2434,7 +2436,7 @@ export function registerCanvasAgentRoutes(
         failed: feedback?.failed || (opening && failedIds.size > 0),
       });
       if (opening && !llmTraceRound) appendTurnPricing(systemMessages.at(-1)!,turnMessage,budget.phase);
-      let requestModel = modelArg;
+      let resolvedModel = resolveTurnModel(requestedModel, budget);
       let reasoningEffort: string | null = null;
       let visionStartMs = 0;
       const recordLlmTrace = (
@@ -2452,15 +2454,16 @@ export function registerCanvasAgentRoutes(
         const choices = Array.isArray(result?.choices) ? result.choices as Array<{ finish_reason?: unknown }> : [];
         let resultSummary = '';
         if (result) {
-          try { resultSummary = extractTextLlmMessageContent(modelArg, result); } catch { resultSummary = ''; }
+          try { resultSummary = extractTextLlmMessageContent(resolvedModel, result); } catch { resultSummary = ''; }
         }
         appendTrace({
           kind: 'llm',
-          name: requestModel,
+          name: resolvedModel,
           round,
           ok: !error,
           durationMs: Date.now() - startedAt,
           argsJson: JSON.stringify({
+            requestedModel, resolvedModel,
             messageCount: turnMessages.length, tools: useToolsFlag, phase: budget.phase,
             reasoningEffort, reasoningTokens: reasoningTokenCount(usage), firstTextMs,
             ...latency.timings, visionPreflightMs: preflight.visionMs - visionStartMs,
@@ -2496,7 +2499,7 @@ export function registerCanvasAgentRoutes(
           },
         });
         const lastEmittedLabelByToolKey = new Map<string, string>();
-        return callModel(modelArg, turnMessages, useToolsFlag, signal, ask, turnTools, stage, onUsage, includeThinkingFlag, (text) => {
+        return callModel(resolvedModel, turnMessages, useToolsFlag, signal, ask, turnTools, stage, onUsage, includeThinkingFlag, (text) => {
           if (text) receivedTextDelta = true;
           streamFilter.push(text);
         }, (text) => {
@@ -2520,16 +2523,16 @@ export function registerCanvasAgentRoutes(
             },
           });
         }, {
-          preflight, turnEffort: budget.effort,
+          preflight, turnEffort: budget.effort, fixedModel: requestedModel !== 'auto',
           onRequestBudget(actualModel, effort) {
-            requestModel = actualModel;
+            resolvedModel = actualModel;
             reasoningEffort = effort;
           },
         })
           .then((result) => {
             // 非流式返回的工具轮也走同一可见文本过滤器。
             if (!receivedTextDelta && parseToolCalls(result).length) {
-              streamFilter.push(extractTextLlmMessageContent(modelArg, result));
+              streamFilter.push(extractTextLlmMessageContent(resolvedModel, result));
             }
             return result;
           })
@@ -2555,7 +2558,7 @@ export function registerCanvasAgentRoutes(
               for (const ref of preflight.confirmedReferences(result)) delivered.set(ref.id, ref);
               if (supplement) for (const url of preflight.confirmedToolImages(supplement, result)) confirmedFrames.add(url);
             }
-            contextUsageReporter?.(result);
+            contextUsageReporter?.(result, resolvedModel);
             return result;
           }, (error) => {
             recordLlmTrace(startedAt, round, useToolsFlag, firstTextMs, undefined, error);
@@ -3003,7 +3006,7 @@ export function registerCanvasAgentRoutes(
     }
     if (!quoteOnly && !clarifyFirst && !singlePlanFirst && !splitPlanFirst && (videoRules || existingVideoNode || single?.node.type === 'video')) videoRules += '\n视频生成或导出只代表产物就绪。交付前对当前输出调用 view_video 核验，不得以链接或生成成功代替审片。';
     const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${turnGroups.context}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}${workspaceSignals}\n\n${contextForPrompt}`;
-    const isAnthropicModel = isAnthropicTextModel(model);
+    const isAnthropicModel = isAnthropicTextModel(contextModel);
     const anthropicCacheControl = {
       type: 'ephemeral',
       ...(String(process.env.APIMART_CLAUDE_CACHE_TTL || '').trim().toLowerCase() === '1h' ? { ttl: '1h' } : {}),
@@ -3079,7 +3082,7 @@ export function registerCanvasAgentRoutes(
       let persistedContextUsage: Record<string, unknown> | null = null;
       let contextRemaining: number | undefined;
       // 显示下一次常规请求的可用输入窗口，收口的较小输出预留不抬高水位。
-      const recordContextUsage = (result: Record<string, unknown>) => {
+      const recordContextUsage = (result: Record<string, unknown>, actualModel: string) => {
         const usage = (result as {
           usage?: {
             input_tokens?: number;
@@ -3097,7 +3100,9 @@ export function registerCanvasAgentRoutes(
         const inputTokens = Number(usage.input_tokens ?? usage.prompt_tokens ?? 0) || 0;
         const outputTokens = Number(usage.output_tokens ?? usage.completion_tokens ?? 0) || 0;
         const cacheRead = Number(usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? 0) || 0;
-        const totalInputTokens = realInputTokens(model, usage);
+        const totalInputTokens = realInputTokens(actualModel, usage);
+        const profile = modelContextProfile(actualModel);
+        const contextLimit = Math.max(0, availableInputBudget(profile));
         preflight.recordInput(totalInputTokens);
         const usedTokens = totalInputTokens + outputTokens;
         // 保留 ReAct 既有提醒和收口判定，仅调整展示与持久化水位。
@@ -6374,7 +6379,7 @@ export function registerCanvasAgentRoutes(
           db,
           userId: req.authUser?.id || '',
           conversationId: conversation.id,
-          model,
+          model: contextModel,
           nextMappedHistory,
           compactKeep: nextCompactKeep,
         });

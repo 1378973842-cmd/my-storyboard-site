@@ -5597,7 +5597,7 @@ export function AgentFloatingPanel({
                   <DgSelect
                     className="canvas-agent-agent-model"
                     aria-label="Agent 模型"
-                    title="Agent 模型"
+                    title={agentModel === 'auto' ? '根据任务智能匹配模型' : 'Agent 模型'}
                     value={agentModel}
                     options={AGENT_MODEL_OPTIONS}
                     onChange={(value) => setAgentModel(writeStoredAgentModel(value))}

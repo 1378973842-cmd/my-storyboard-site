@@ -338,12 +338,25 @@ export function shouldStreamResponsesApi(): boolean {
   return raw !== '0' && raw !== 'false';
 }
 
+// 模型 ID 仅在服务端路由，前端与历史请求保留用户选择。
+export const AUTO_MODEL_ROUTE_TABLE = {
+  fast: 'moonshot:kimi-k3.1-pro-highspeed',
+  strong: 'moonshot:kimi-k3.1-pro',
+} as const;
+
+export function resolveTurnModel(requestedModel: string, budget: { phase?: string; effort: 'low' | 'high' }): string {
+  if (requestedModel !== 'auto') return requestedModel;
+  const strong = budget.effort === 'high' || budget.phase === 'visual_qa' || budget.phase === 'repair';
+  return AUTO_MODEL_ROUTE_TABLE[strong ? 'strong' : 'fast'];
+}
+
 type ResponsesOptions = {
   attemptsUsed?: number;
   disableTools?: boolean;
   preflight?: TurnPreflight;
   reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-  // 仅 Moonshot 使用阶段建议，不把它当作显式配置传给其他通道或回退模型。
+  // 手动选模仅允许原模型重试。阶段建议独立于显式请求和通道覆盖。
+  fixedModel?: boolean;
   turnEffort?: 'low' | 'high';
   onRequestBudget?: (model: string, effort: string | null) => void;
   maxOutputTokens?: number;
@@ -357,7 +370,7 @@ export function buildResponsesToolRequest(
   options: ResponsesOptions = {},
 ): Record<string, unknown> {
   const sub2api = isSub2ApiTextModel(model);
-  const effort = options.reasoningEffort ?? (sub2api ? resolveSub2ApiReasoningEffort() : undefined);
+  const effort = options.reasoningEffort ?? (sub2api ? resolveSub2ApiReasoningEffort(undefined, options.turnEffort) : undefined);
   return {
     model: normalizeTextLlmModel(model),
     input: buildResponsesInput(messages),
@@ -534,7 +547,7 @@ export async function callModelViaResponses(
 ): Promise<Record<string, unknown>> {
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
   if (!apiBase || !apiKey) throw new Error(textLlmConfigError(model));
-  const fallbackModel = configuredFallbackModel();
+  const fallbackModel = options.fixedModel ? '' : configuredFallbackModel();
   const allowTools = tools.length > 0 && !options.disableTools;
   const build = () => buildResponsesToolRequest(model, messages, tools, forceAsk, options);
   const body = options.preflight
@@ -744,7 +757,10 @@ export async function callModel(
   onToolCallDelta?: (delta: ToolCallDelta) => void,
   responsesOptions: ResponsesOptions = {},
 ): Promise<Record<string, unknown>> {
-  model = resolveAgentTextModel(model);
+  // 无阶段信息的直接调用兼容原来的 Pro 默认值，绝不将 auto 发给上游。
+  model = resolveTurnModel(resolveAgentTextModel(model), {
+    effort: responsesOptions.turnEffort ?? (responsesOptions.reasoningEffort === 'low' ? 'low' : 'high'),
+  });
   const profile = modelContextProfile(model);
   const output = responsesOptions.maxOutputTokens ?? (tools ? profile.maxOutputTokens : profile.closingOutputTokens);
   const { apiBase, apiKey } = resolveTextLlmEnv(model);
@@ -780,7 +796,7 @@ export async function callModel(
         .join('\n');
       return { ...message, content: text };
     });
-  const fallbackModel = configuredFallbackModel();
+  const fallbackModel = responsesOptions.fixedModel ? '' : configuredFallbackModel();
   const keepToolsForNone = allowedTools.length > 0 && (isMoonshot || (isAnthropic && historyHasToolMessages));
   const outboundTools = isMoonshot
     ? allowedTools.map((tool) => ({
