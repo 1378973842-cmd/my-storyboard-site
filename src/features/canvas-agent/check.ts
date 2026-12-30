@@ -118,7 +118,7 @@ import {
   formatTaskSpecContext, referenceReviewRules, resolveTurnGroups,
 } from './server/turnContextBuilder';
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
-import { LIVE_DISPATCH_TOOL_NAMES, clarifyVideoBrief, needsProductPhoto, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, singleVideoPlanIntent, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
+import { LIVE_DISPATCH_TOOL_NAMES, directsRunApproval, clarifyVideoBrief, needsProductPhoto, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, singleVideoPlanIntent, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
 import { appendTurnPricing, allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady, pauseAfterReview } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, terminalAgentCall, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, deliveryReceiptText, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
@@ -561,6 +561,7 @@ const mixedUses = mixedResult.messages.reduce((count, message) => (
 const mixedResults = mixedResult.messages.filter((message) => message.role === 'tool').length;
 assert.equal(mixedUses, mixedResults);
 assert.match(JSON.stringify(mixedResult.messages), /pending_user_approval/);
+const c7Reapproval = '已重新提交审批，本次仅申请生成第一段「对峙交手」10 秒视频。\n\n三张参考图保留，第二段未运行、未送审。';
 async function checkPlanApproval() {
   const plan = { id: 'p1', mode: 'plan', context: '### 分镜\n1. 角色定妆', options: [{ type: 'text', label: '批准' }] };
   const [card] = normalizeAskCards({ cards: [plan] });
@@ -860,6 +861,20 @@ async function checkPlanApproval() {
   await assert.rejects(runLiveReactEngine({
     ...runDeps, canRequestTools: () => false, callTurnModel: async () => assert.fail('空目标纠偏不得突破预算'),
   }), /运行审批失败/);
+  assert.ok(directsRunApproval(c7Reapproval, '重新给我审批'));
+  assert.ok(directsRunApproval(c7Reapproval), '流式引导去重不能依赖用户原话');
+  assert.ok(directsRunApproval('已申请审批，第一段待批准。其余段未送审。'));
+  for (const request of ['重新给我审批','再给我审批','重新发审批','重新提交审批','重新送审','给我审批卡','改完后重新审批']) {
+    assert.ok(directsRunApproval('', request), request);
+  }
+  for (const pause of ['先改参数，先别发审批','不要送审','暂不审批','本次暂不送审，等你确认后再提交','如果没问题我再送审']) {
+    assert.equal(directsRunApproval('', pause), false, pause);
+    assert.equal(directsRunApproval(c7Reapproval, pause), false, pause);
+    assert.equal(directsRunApproval(pause, '重新给我审批'), false, pause);
+  }
+  assert.equal(directsRunApproval('第二段未运行、未送审。',''),false);
+  assert.equal(directsRunApproval(c7Reapproval + '本轮没有提交审批。','重新给我审批'),false);
+  console.log('[P3.6c] A 自然送审、局部排除、全局拒绝和条件暂缓 PASS');
   for (const [text, manual, userMessage] of [
     ['请勿点击下方批准。', true], ['是否确认运行？', true], ['请点击下方批准。', false],
     ['并未重新送审。', true, '三镜一起重新送审'], ['如果已重新送审，请等待批准。', true],
@@ -13466,7 +13481,7 @@ try {
         }
         console.log('[P3.4a] 创建视频 → 审批 ask 同步带进度 1/3，未批准、未发单，done 与历史一致');
       }
-      async function checkC7Revision() {
+      async function checkC7Revision(claim = '已改为黄昏残阳，三张参考图保留不动，第二段不生成。点击下方「批准」，仅生成第一段 10 秒。') {
         const board = createCanvas({title:'竹林对决'}, {userId});
         const thread = createCanvasAgentConversation(guardDb,userId,board.id,'竹林双人对决');
         const refs = ['white','black','forest'].map(id => ({id, type:'generator',runStatus:'done',url:'/uploads/' + id + '.png'}));
@@ -13489,10 +13504,20 @@ try {
         const snapshot = () => readProgressSnapshot(guardDb,userId,thread,false)!;
         assert.deepEqual(snapshot().progress.steps.map(s => s.done),[true,false,false,false]);
         const before = approveRunCard(['a','b'])!;
-        append('assistant',{asks:[before]});
-        append('user',{askAnswer:{cardId:before.id, mode:before.mode, selected:['拒绝']}});
+        const { chat, history: reload } = mediaFixture(board, thread);
+        if (claim === c7Reapproval) {
+          globalThis.Response = original;
+          append('assistant',{asks:[before],proposal:{id:'before-c7',status:'pending',
+            actions:clips.map(n => ({type:'execute_node_skill',nodeId:n.id}))}});
+          const refused = await chat({askAnswer:{cardId:before.id,mode:before.mode,selected:['拒绝']}},'已取消，两段均未运行。');
+          assert.equal(refused('done')?.status,'cancelled');
+          const old = listCanvasAgentMessages(guardDb,userId,thread.id).at(-3)!;
+          assert.equal((old.metadata.proposal as import('./types').ActionProposal).status,'discarded');
+        } else {
+          append('assistant',{asks:[before]});
+          append('user',{askAnswer:{cardId:before.id, mode:before.mode, selected:['拒绝']}});
+        }
         assert.equal(snapshot().progress.status,'cancelled');
-        const claim = '已改为黄昏残阳，三张参考图保留不动，第二段不生成。点击下方「批准」，仅生成第一段 10 秒。';
         const call = (name:string,args:object) => ({index:0,id:name,type:'function',function:{name,arguments:JSON.stringify(args)}});
         const replies = [
           {tool_calls:[call('update_node_config',{updates:[{nodeId:'a',patch:{prompt:'黄昏残阳，竹林对峙交手'}}]})]},
@@ -13518,17 +13543,42 @@ try {
         assert.equal(requestsSingleVideo('不要取消第二段'),false);
         assert.equal(requestsSingleVideo('第二段不要改时长，先做第一段'),false);
         assert.equal(requestsSingleVideo('只做2段，后续再说'),false);
-        const res = await fetch(baseUrl+'/api/canvas-agent/chat',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({canvasId:board.id,conversationId:thread.id,message,model:'moonshot:kimi-k3.1-pro',approvalMode:'manual'})});
-        const events = (await res.text()).split('\n').filter(l=>l.startsWith('data: ')).map(l=>JSON.parse(l.slice(6)));
+        const prepare = TurnPreflight.prototype.prepare;
+        const requests: { system:string; tools:string[] }[] = [];
+        let raw: string;
+        try {
+          TurnPreflight.prototype.prepare = async function (...args) {
+            const body = await prepare.apply(this,args);
+            const system = (body.messages as {role:string;content:string}[]).filter(m=>m.role==='system').map(m=>m.content).join('\n');
+            requests.push({system,tools:((body.tools || []) as import('./types').AIToolDefinition[]).map(t=>t.function.name)});
+            return body;
+          };
+          const res = await fetch(baseUrl+'/api/canvas-agent/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({canvasId:board.id,conversationId:thread.id,message,model:'moonshot:kimi-k3.1-pro',approvalMode:'manual'})});
+          raw = await res.text();
+        } finally {
+          TurnPreflight.prototype.prepare = prepare;
+          globalThis.Response = original;
+        }
+        const events = raw.split('\n').filter(l=>l.startsWith('data: ')).map(l=>JSON.parse(l.slice(6)));
         assert.equal(events.at(-1)?.type,'done',JSON.stringify(events.map(e => [e.type,e.log?.name,e.log?.state,e.error])));
+        assert.match(requests[0].system,/仅按本轮最新范围改参/);
+        for (const {system} of requests) assert.doesNotMatch(system,/不要主动续作或再次送审/);
+        assert.deepEqual(requests.map(r=>r.tools).filter(names=>names.length===1),[['trigger_skill_execution']]);
+        assert.equal(events.filter(e=>e.type==='ask').length,1);
         const offer = events.find(e => e.type === 'ask');
-        assert.deepEqual(offer?.asks[0].node_keys,['a']);
+        assert.equal(offer.asks.length,1);
+        assert.equal(offer.asks[0].mode,'approve_run_node');
+        assert.deepEqual(offer.asks[0].node_keys,['a']);
+        assert.equal(offer.taskProgress.status,'pending');
+        assert.deepEqual(events.filter(e=>e.type==='proposal').map(e=>e.proposal.actions),[[{type:'execute_node_skill',nodeId:'a'}]]);
         const fresh = snapshot();
         assert.deepEqual(fresh.progress.steps.map(s=>[s.id,s.done]),[['refs',true],['duel_a',false],['deliver',false]]);
         assert.match(fresh.progress.steps[1].action,/10 秒/);
         assert.deepEqual(offer.taskProgress.steps,fresh.progress.steps);
         assert.deepEqual(events.at(-1).taskProgress,fresh.progress);
+        assert.equal(fresh.progress.status,'pending');
+        assert.deepEqual(await reload(), fresh.progress);
         assert.deepEqual(fresh.directNodes?.map(n=>n.id),['white','black','forest','a']);
         assert.equal(getCanvas(board.id,true,{userId}).nodes.length,5);
         const active = activeTaskSpec(readConversationStageData(guardDb,userId,thread.id).taskSpec,fresh);
@@ -13539,6 +13589,8 @@ try {
         const anchored = claim + '\n\n本次修改的视频尚未开始生成，确认后再发起生成。';
         assert.equal(events.filter(e=>e.type==='delta').map(e=>e.text).join(''),anchored);
         const stored = listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!;
+        assert.deepEqual(stored.metadata.asks,offer.asks);
+        assert.equal(stored.metadata.scopeVideoId,'a');
         let live: ExecutionTrace = {content:''};
         for (const e of events) if (['delta','tool','proposal','ask','done'].includes(e.type)) live = advanceExecutionTrace(live,e);
         const history: ExecutionTrace = {content:stored.content,traceBlocks:stored.metadata.traceBlocks as ExecutionTrace['traceBlocks']};
@@ -13640,6 +13692,8 @@ try {
         console.log('[P3.5c] C4 原始三目标审批卡与提案真实 ID、非法 ID 一次修正、二次失败与歧义零审批 PASS');
         console.log('[U7.4a] 空运行目标纠偏、连续无效失败、全量过滤拦截、决策 Trace 与历史状态通过');
         await checkC7Revision();
+        await checkC7Revision(c7Reapproval);
+        console.log('[P3.6c] B 16:06 拒审后收窄到首段，补卡 1 次，审批卡/结算/刷新待执行 1/3，未生成提示仅一次 PASS');
         await checkReissue(false);
         await checkReissue(true);
         await checkReissue(false, true);

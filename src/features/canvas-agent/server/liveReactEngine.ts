@@ -317,17 +317,22 @@ export function hasUnexecutedCanvasActionClaim(text: string): boolean {
 /** 改参后的口头发卡承诺，或本轮用户明确要求送审。历史消息和卡片回执不能代替本轮意图。 */
 export function directsRunApproval(text: string, userMessage = ''): boolean {
   const sentences = (value: string) => value.replace(/[ \t*「」“”‘’【】"']/g, '').split(/(?<=[。！？!?；;\n])/);
-  const conditional = /如果|若|如需|要是|的话|(?:确认|同意|批准)后[^，,]{0,8}(?:送审|审批)|是否|要不要|能否|吗|[？?]/;
+  const conditional = /如果|若|如需|要是|的话|(?:确认|同意|批准)后[^，,]{0,8}(?:送审|审批|重审)|是否|要不要|能否|吗|[？?]/;
   // 否定仅约束同一分句中的审批动作，允许“重新送审，不要自动生成”。
-  const withheld = /(?:不要|请勿|无需|不用|禁止|暂不|先不|不能|暂缓|取消|并非|无法|先别|不再|不必|不打算)[^，,]{0,12}(?:送审|审批|批准|确认运行)|(?:别|未|没|不)(?:有|能|再|已)?(?:重新|再次)?(?:送审|提交审批|提请审批|发审批卡|点[击选]?(?:下方)?批准)/;
+  const withheld = /(?:不要|请勿|无需|不用|禁止|暂不|先不|不能|暂缓|取消|并非|无法|先别|不再|不必|不打算)[^，,]{0,12}(?:送审|审批|重审|批准|确认运行)|(?:别|未|没|不)(?:有|能|再|已)?(?:重新|再次)?(?:送审|重审|(?:提交|提请|发起|申请|发|给我)(?:运行)?审批|点[击选]?(?:下方)?批准)/;
+  const blocked = (s: string) => withheld.test(s) || (conditional.test(s) && /送审|审批|重审|批准|确认运行/.test(s));
   const requests = sentences(userMessage);
+  if (requests.some(blocked)) return false;
   const replies = sentences(text);
-  if ([...requests, ...replies].some(s => withheld.test(s) || (conditional.test(s) && /送审|审批|批准|确认运行/.test(s)))) return false;
-  if (replies.some(s =>
-    /已(?:经)?(?:重新|再次)?(?:送审|(?:提交|提请|发起|重发)(?:运行)?审批)/.test(s)
+  const claimed = replies.some(s =>
+    /已(?:经)?(?:重新|再次)?(?:送审|(?:提交|提请|发起|重发|申请)(?:运行)?审批)/.test(s)
     || /(?:点[击选]?|请[您你]?在?)(?:下方|下面|上方|这里)?的?(?:运行)?(?:审批卡|确认卡)?[里内中上]?(?:批准|确认运行(?!时间|参数)|审批(?!卡|记录|状态))/.test(s)
-  )) return true;
-  return requests.some(s => /(?:^|[，,]|请|帮我|一起|全部|整批|重新|再次|直接|并|再|后)(?:送审|(?:提交|提请|发起|重发)(?:运行)?审批)(?:$|[，,。；;！!\n])/.test(s))
+  );
+  // 仅在已有明确审批引导时忽略排除段的状态说明，保留同句中其余否定及全局暂缓。
+  const excluded = /(?:^|[，,])(?:第[一二三四五六七八九十\d]+段|(?:其余|其他|剩余|后续)(?:分|片)?段)(?:视频)?(?:未运行[、，,])?(?:未|没有|没)(?:重新|再次)?(?:送审|提交审批|申请审批)(?=$|[，,。！？!?；;\n])/g;
+  if (replies.some(s => blocked(claimed ? s.replace(excluded, '') : s))) return false;
+  if (claimed) return true;
+  return requests.some(s => /(?:^|[，,]|请|帮我|一起|全部|整批|重新|再次|直接|并|再|后)(?:送审|重审|(?:提交|提请|发起|重发|发|给我(?:发)?|重新|再次|再)(?:运行)?审批(?:卡)?)(?:$|[，,。；;！!\n])/.test(s))
     && !replies.some(s => conditional.test(s) || /请先确认|等待确认|失败|无法/.test(s));
 }
 

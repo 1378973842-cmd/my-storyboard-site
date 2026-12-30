@@ -2934,10 +2934,16 @@ export function registerCanvasAgentRoutes(
     } : undefined;
     const lightTask = !taskCancelled && !taskBefore && !autoTask && Boolean(spec || ((snapshot?.directNodes || single) && snapshot.progress.status !== 'completed'));
     const earlierText = buildCompactSummaryReminder(compacted.digest, workflowActiveForPrompt, lightTask);
-    const taskSummary = taskCancelled ? '\n\n[当前任务] 用户已拒绝本次审批，任务已取消，保留节点。不要主动续作或再次送审。' : taskStatePrompt(taskForTurn, liveCanvasForVideoEdit?.nodes, [
-      ...recordedNodeIds, ...batchIds, ...wave.deferred.map(row => row.id),
-      ...(recoveryJobs?.approvals || []), ...(recoveryJobs?.watch?.watching_node_ids || []),
-    ]);
+    const resubmit = taskCancelled && !automatic && !firstAnswer && !continueJobId
+      && body.approvalMode !== 'auto' && directsRunApproval('', message);
+    const taskSummary = taskCancelled
+      ? resubmit
+        ? '\n\n[当前任务] 上次审批已取消，节点保留。用户本轮明确要求重新审批。仅按本轮最新范围改参，用 trigger_skill_execution 重新发起审批，排除用户暂停的分段。等待用户批准，不直接运行。'
+        : '\n\n[当前任务] 用户已拒绝本次审批，任务已取消，保留节点。不要主动续作或再次送审。'
+      : taskStatePrompt(taskForTurn, liveCanvasForVideoEdit?.nodes, [
+        ...recordedNodeIds, ...batchIds, ...wave.deferred.map(row => row.id),
+        ...(recoveryJobs?.approvals || []), ...(recoveryJobs?.watch?.watching_node_ids || []),
+      ]);
     const taskStateForPrompt = taskSummary.slice(0, 5000)
       + formatPendingProgressContext(snapshot?.progress, single ? [single.node] : snapshot?.directNodes, recoveryJobs)
       + formatTaskSpecContext(spec)
