@@ -189,20 +189,34 @@ function storedTaskSpec(input: TaskSpecInput, revision: number, updatedAt: numbe
   };
 }
 
+// 服务端专用。与可由模型更新的 facts 分开，常规阶段写入不能覆盖授权或在途任务。
+export type EraseSource = { id: string; version: string };
+export type EraseApproval = {
+  operation: 'erase_subtitles'; userId: string; canvasId: string; conversationId: string;
+  sources: EraseSource[]; expiresAt: number;
+} & ({ cardId: string; turnId: string; jobId: string } | { messageId: string; force: boolean });
+
+type EraseStage = {
+  eraseApproval?: EraseApproval;
+  eraseFlight?: { id: string; keys: string[]; expiresAt: number };
+};
+
 export function readConversationStageData(
   db: InstanceType<typeof Database>,
   userId: string,
   conversationId: string,
-): { stage: string; facts: Record<string, unknown>; playbookId?: string; taskSpec?: TaskSpec } {
+): EraseStage & { stage: string; facts: Record<string, unknown>; playbookId?: string; taskSpec?: TaskSpec } {
   const row = db.prepare(
     "SELECT agent_stage_data FROM canvas_agent_conversations WHERE id = ? AND user_id = ?"
   ).get(conversationId, userId) as { agent_stage_data?: string } | undefined;
   const raw = String(row?.agent_stage_data || "").trim();
   if (!raw) return { stage: "", facts: {} };
   try {
-    const parsed = JSON.parse(raw) as { stage?: unknown; facts?: unknown; playbookId?: unknown; taskSpec?: TaskSpec };
+    const parsed = JSON.parse(raw) as EraseStage & { stage?: unknown; facts?: unknown; playbookId?: unknown; taskSpec?: TaskSpec };
     const spec = parsed.taskSpec;
     return {
+      ...(parsed.eraseApproval && { eraseApproval: parsed.eraseApproval }),
+      ...(parsed.eraseFlight && { eraseFlight: parsed.eraseFlight }),
       stage: typeof parsed.stage === "string" ? parsed.stage : "",
       facts: parsed.facts && typeof parsed.facts === "object" && !Array.isArray(parsed.facts)
         ? parsed.facts as Record<string, unknown>
@@ -221,7 +235,7 @@ export function writeConversationStageData(
   db: InstanceType<typeof Database>,
   userId: string,
   conversationId: string,
-  next: { stage?: string; facts?: Record<string, unknown>; playbookId?: string; taskSpec?: TaskSpecInput },
+  next: EraseStage & { stage?: string; facts?: Record<string, unknown>; playbookId?: string; taskSpec?: TaskSpecInput },
 ): void {
   db.transaction(() => {
     const current = readConversationStageData(db, userId, conversationId);
@@ -236,6 +250,8 @@ export function writeConversationStageData(
       taskSpec.afterMessageSeq = row.seq || 0;
     }
     const merged = {
+      eraseApproval: 'eraseApproval' in next ? next.eraseApproval : current.eraseApproval,
+      eraseFlight: 'eraseFlight' in next ? next.eraseFlight : current.eraseFlight,
       stage: next.stage ?? current.stage,
       facts: { ...current.facts, ...(next.facts || {}) },
       playbookId: next.playbookId ?? current.playbookId ?? "",

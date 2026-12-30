@@ -1,7 +1,8 @@
-import { displaySteps, resolveTaskTitle, STEP_GUIDE, type AskCard, type DisplayStep } from '../core/askCard.js';
+import { displaySteps, resolveTaskTitle, STEP_GUIDE, type AskCard, type AskAnswer, type DisplayStep } from '../core/askCard.js';
+import { SUBTITLE_ERASE_MODEL, type RunEstimate } from '../core/mediaPricing.js';
 import { skipTextAutoEdge } from '../core/referencePrompt.js';
 import { assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../core/operatingModel.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
 import { eraseVideoSubtitles, resolveEraseSource, type SubtitleEraser } from '../../../services/runninghubSubtitleErase.js';
@@ -9,12 +10,12 @@ import { getStoryboardImageEnv } from '../../../services/runningHubStoryboardIma
 import type { Transcriber } from '../../../services/audioTranscription.js';
 import { detectMedia } from '../../../services/mediaSafety.js';
 import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
-import type { CanvasPatchOp } from '../../../services/infiniteCanvasStore.js';
+import { readCanvasSnapshot, type CanvasPatchOp } from '../../../services/infiniteCanvasStore.js';
 import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
-import { checkedUploadPath, discardDerivedVideo, extractVideoFrame, compositeVideos, registerDerivedFile, scopedPostProduction,
+import { checkedUploadPath, probeLocalVideo, discardDerivedVideo, extractVideoFrame, compositeVideos, registerDerivedFile, scopedPostProduction,
   type PrepareVideoTracks } from '../../../services/ffmpegMediaTools.js';
 import { exportCanvasTimeline } from '../../../services/timelineExport.js';
-import { currentTimelineOutput, normalizeTimelineCaptions, normalizeTimelineSpec, reviseTimeline, timelineSourceKind, timelineSourceUrl, type TimelineProject, type TimelineSpec } from '../../../lib/timelineSpec.js';
+import { originalVideoId, timelineSourceVersion, currentTimelineOutput, normalizeTimelineCaptions, normalizeTimelineSpec, reviseTimeline, timelineSourceKind, timelineSourceUrl, type TimelineProject, type TimelineSpec } from '../../../lib/timelineSpec.js';
 import { videoCapability, videoIssue } from '../../../lib/videoModelCapabilities.js';
 import { groundedSearch } from '../core/groundedSearch.js';
 import { computeCanvasAutoLayout, markReplacedNodeDeprecated, positionCreatedNodes, resolveLanePosition } from '../core/canvasLayout.js';
@@ -37,7 +38,7 @@ import {
   type AgentMemoryRecallScope,
 } from './agentMemoryStore.js';
 import { listAgentJobs } from './agentJobStore.js';
-import { readConversationStageData, writeConversationStageData, type TaskSpecInput } from './conversationStore.js';
+import { readConversationStageData, writeConversationStageData, getOwnedCanvasAgentConversation, type EraseSource, type EraseApproval, type TaskSpecInput } from './conversationStore.js';
 import {
   TASK_STAGE,
   completeTaskStep,
@@ -75,6 +76,8 @@ export type LiveToolContext = {
   visionRoot: string;
   transcriber?: Transcriber | null;
   subtitleEraser?: SubtitleEraser;
+  eraseMessageId?: string;
+  requestEraseApproval?: (sources: EraseSource[]) => void;
   signal?: AbortSignal;
   taskSummary: string;
   memoryItems: Array<{ kind: string; key: string; value: string; source?: string; scope?: 'project' | 'user'; updated_at?: number }>;
@@ -1320,6 +1323,118 @@ function saveTimelineProject(ctx: LiveToolContext, args: Record<string, unknown>
   return node;
 }
 
+const ERASE_CONFIRM = '同意本次付费擦除';
+type EraseScope = Pick<LiveToolContext, 'userId' | 'canvasId' | 'conversationId' | 'visionRoot'> & { db: InstanceType<typeof Database> };
+type EraseGrant = Extract<EraseApproval, { messageId: string }>;
+type EraseOffer = Extract<EraseApproval, { cardId: string }>;
+const eraseLifetime = 15 * 60_000;
+
+function eraseBinding(scope: EraseScope, node: NodeRow): EraseSource {
+  const id = String(node.id);
+  const source = resolveEraseSource({ sourceNodeId:id }, {
+    projectRoot:scope.visionRoot, canvasId:scope.canvasId, access:scope,
+  });
+  if (!source.file || !timelineSourceVersion(node) || originalVideoId(node) || node.deprecated || node.agentDeprecated
+    || node.running || node.pending || node.supersededBy || node.agentStale) throw new Error('请选择当前版本的有效原视频');
+  return { id, version:fingerprint([SUBTITLE_ERASE_MODEL, timelineSourceVersion(node), node.previewIndex, source.version]) };
+}
+
+function matchesScope(scope: EraseScope, approval: EraseApproval) {
+  return approval.operation === 'erase_subtitles' && approval.userId === scope.userId && approval.canvasId === scope.canvasId
+    && approval.conversationId === scope.conversationId && approval.expiresAt > Date.now();
+}
+
+// 仅在服务端追加真实用户消息时调用。卡片须先通过 settleAskReply 的归属、作业和防重放校验。
+export function authorizeEraseTurn(scope: EraseScope, messageId: string, message: string, selected: unknown,
+  answer?: AskAnswer, binding?: { jobId: string; turnId: string }) {
+  const { db, userId, canvasId, conversationId } = scope;
+  const prior = readConversationStageData(db,userId,conversationId).eraseApproval;
+  let sources: EraseSource[] = [];
+  let force = false;
+  if (answer) {
+    if (prior && 'cardId' in prior && matchesScope(scope,prior) && binding?.jobId === prior.jobId
+      && binding.turnId === prior.turnId && answer.cardId === prior.cardId && answer.mode === 'single'
+      && !answer.skipped && !answer.input && !answer.uploads?.length && answer.selected.length === 1
+      && answer.selected[0] === ERASE_CONFIRM) sources = prior.sources;
+  } else {
+    // 只接受独立、肯定且说明付费的指令。疑问、引用、附条件、含糊的“继续”一律走卡片。
+    const ids = [...message.matchAll(/\{\{(?:canvas:)?([\w.-]+)\}\}/g)].map(m => m[1]);
+    const text = message.replace(/\{\{(?:canvas:)?[\w.-]+\}\}/g,'').replace(/\s/g,'');
+    const consent = /^(?:我)?(?:已核查上游状态并)?(?:明确)?(?:同意|确认|授权)(?:本次)?(?:为当前视频)?付费(强制重新|重新)?擦除(?:硬)?字幕[。！!]?$/u.exec(text);
+    if (consent) {
+      force = !!consent[1];
+      const nodes = (readCanvasSnapshot(canvasId,false,{userId}).nodes as NodeRow[])
+        .filter(n => n.type === 'video' && !originalVideoId(n) && timelineSourceUrl(n));
+      const targets = ids.length ? ids : Array.isArray(selected) ? selected : [];
+      const chosen = targets.length ? nodes.filter(n => targets.includes(n.id)) : nodes;
+      if (chosen.length === 1 && new Set(targets).size <= 1) {
+        try { sources = [eraseBinding(scope,chosen[0])]; }
+        catch { /* 素材缺失或不可读时不签发。执行器仍独立校验归属。 */ }
+      }
+    }
+  }
+  if (!sources.length && !prior) return;
+  writeConversationStageData(db,userId,conversationId,{ eraseApproval:sources.length ? {
+    operation:'erase_subtitles', userId, canvasId, conversationId, messageId, sources, force, expiresAt:Date.now()+eraseLifetime,
+  } : undefined });
+}
+
+export function eraseApprovalCard(scope: EraseScope, sources: EraseSource[], binding: { jobId:string; turnId:string }): AskCard {
+  const { db, userId, canvasId, conversationId } = scope;
+  const offer: EraseOffer = { operation:'erase_subtitles', userId, canvasId, conversationId, sources, ...binding,
+    cardId:'erase-paid-' + randomUUID(), expiresAt:Date.now()+eraseLifetime };
+  writeConversationStageData(db,userId,conversationId,{ eraseApproval:offer });
+  const nodes = readCanvasSnapshot(canvasId,false,{userId}).nodes as NodeRow[];
+  const labels = sources.map(({id}) => {
+    const node = nodes.find(n => n.id === id);
+    return '「' + (snapshotLabel(node?.title) || '视频') + '」(' + id + ')';
+  });
+  return { id:offer.cardId, mode:'single', required:true,
+    question:'是否将 ' + labels.join('、') + ' 上传到 RunningHub 付费擦除硬字幕？每条按原片全长计费，仅授权本次，15 分钟内有效。',
+    options:[{type:'text',label:'取消'}, {type:'text',label:ERASE_CONFIRM}] };
+}
+
+// 凭据只属于签发时的用户消息。出错、换源、取消、复用或未配置均不退回凭据。
+function takeEraseGrant(scope: EraseScope, messageId?: string): EraseGrant | undefined {
+  if (!messageId) return;
+  const {db,userId,conversationId,canvasId} = scope;
+  return db.transaction(() => {
+    const grant = readConversationStageData(db,userId,conversationId).eraseApproval;
+    if (!grant || !('messageId' in grant) || grant.messageId !== messageId || !matchesScope(scope,grant)) return;
+    writeConversationStageData(db,userId,conversationId,{eraseApproval:undefined});
+    const latest = db.prepare("SELECT id FROM canvas_agent_messages WHERE user_id=? AND conversation_id=? AND role='user' ORDER BY rowid DESC LIMIT 1")
+      .get(userId,conversationId) as {id:string} | undefined;
+    if (latest?.id === messageId && getOwnedCanvasAgentConversation(db,userId,conversationId)?.canvas_id === canvasId) return grant;
+  }).immediate();
+}
+
+function sameEraseSources(grant: EraseGrant | undefined, targets: EraseSource[]) {
+  return grant && grant.sources.length === targets.length
+    && targets.every(t => grant.sources.some(s => s.id === t.id && s.version === t.version));
+}
+
+// 跨会话、跨连接串行占用同一画布的原片，覆盖上游等待和本地原子写回。租期超过合成总超时。
+function claimErase(scope: EraseScope, keys: string[]) {
+  const {db,userId,canvasId,conversationId} = scope;
+  const id = randomUUID();
+  const claimed = db.transaction(() => {
+    const rows = db.prepare("SELECT id FROM canvas_agent_conversations WHERE user_id=? AND canvas_id=? AND instr(agent_stage_data,'eraseFlight')>0")
+      .all(userId,canvasId) as {id:string}[];
+    for (const row of rows) {
+      const active = readConversationStageData(db,userId,row.id).eraseFlight;
+      if (active && active.expiresAt > Date.now() && (row.id === conversationId || keys.some(k => active.keys.includes(k)))) return false;
+    }
+    if (getOwnedCanvasAgentConversation(db,userId,conversationId)?.canvas_id !== canvasId) return false;
+    writeConversationStageData(db,userId,conversationId,{ eraseFlight:{id,keys,expiresAt:Date.now()+35*60_000} });
+    return true;
+  }).immediate();
+  if (!claimed) return;
+  return () => db.transaction(() => {
+    if (readConversationStageData(db,userId,conversationId).eraseFlight?.id === id)
+      writeConversationStageData(db,userId,conversationId,{eraseFlight:undefined});
+  }).immediate();
+}
+
 async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   if (args.eraseSubtitles !== undefined && typeof args.eraseSubtitles !== 'boolean') throw new Error('eraseSubtitles 必须为布尔值');
   const paid = args.eraseSubtitles === true;
@@ -1336,25 +1451,92 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
   const db = ctx.db;
   const unconfigured = () => ({ content: JSON.stringify({ ok:false, configured:false, status:'error',
     error:'尚未配置 RunningHub 字幕擦除服务，未导出成片' }) });
-  if (paid && !ctx.subtitleEraser && !getStoryboardImageEnv()) return unconfigured();
+  const scope = { ...ctx, db };
+  const grant = paid ? takeEraseGrant(scope,ctx.eraseMessageId) : undefined;
   const erase = ctx.subtitleEraser ?? eraseVideoSubtitles;
   const created: Array<() => Promise<void>> = [];
-  const receipts = new Map<string, Extract<Awaited<ReturnType<SubtitleEraser>>, { configured: true }> & {erasedNodeId:string}>();
-  const prepare: PrepareVideoTracks = async (sources, signal) => {
+  type Receipt = { videoUrl:string; durationSec:number; width:number; height:number; pricing:RunEstimate;
+    erasedNodeId:string; sourceFingerprint:string; reused?:boolean; verify:() => void };
+  const receipts = new Map<string,Receipt>();
+  let release: (() => void) | undefined;
+  const prepare: CleanTracks['prepare'] = async (sources, signal, originals) => {
     const paths = sources.map(url => checkedUploadPath(url, ctx));
     const unique = [...new Set(paths)];
     if (typeof reuse === 'string') {
       if (unique.length !== 1) throw new Error('复用一条净画面只能对应一个源视频');
       return paths.map(() => checkedUploadPath(reuse, ctx));
     }
+    if (!originals || originals.length !== paths.length) throw new Error('擦除需要画布原视频节点');
     const context = { projectRoot:ctx.visionRoot, canvasId:ctx.canvasId, access:{db, userId:ctx.userId, signal},
       onCreated: (undo: () => Promise<void>) => created.push(undo) };
-    // 所有源先过归属检查，再按源文件去重。重复裁入同一原片只提交一次。
-    for (const videoUrl of unique) resolveEraseSource({videoUrl}, context);
-    for (const videoUrl of unique) {
-      const result = await erase({videoUrl}, context);
-      if (!result.configured) throw Object.assign(new Error(result.error), {status:503});
-      receipts.set(videoUrl, { ...result, erasedNodeId:nextRuntimeId('vid') });
+    const board = () => readCanvasSnapshot(ctx.canvasId,false,{userId:ctx.userId}).nodes as NodeRow[];
+    const conflict = () => Object.assign(new Error('原片或净片已变化，请重新确认'), {status:409});
+    const targets = unique.map(path => {
+      const source = originals[paths.indexOf(path)];
+      if (originals.some((node,i) => paths[i] === path && node.id !== source.id)) throw conflict();
+      const binding = eraseBinding(scope,source);
+      const verify = () => {
+        signal.throwIfAborted();
+        const node = board().find(n => n.id === binding.id);
+        if (!node || eraseBinding(scope,node).version !== binding.version || checkedUploadPath(timelineSourceUrl(node),ctx) !== path) throw conflict();
+      };
+      verify();
+      return { path, source, binding, verify };
+    });
+    const force = grant?.force && sameEraseSources(grant,targets.map(t => t.binding));
+    const tryCached = async ({ path, source, binding, verify }: typeof targets[number], nodes: NodeRow[]) => {
+      const usable = (n: NodeRow) => originalVideoId(n) === binding.id && n.originalVideoVersion === timelineSourceVersion(source)
+        && (!n.originalVideoFingerprint || n.originalVideoFingerprint === binding.version)
+        && !n.disabled && !n.deprecated && !n.agentDeprecated && !n.supersededBy && !n.pending && !n.running && !n.agentStale
+        && n.agentLifecycle !== 'discarded' && n.runStatus === 'done' && !n.runError && timelineSourceUrl(n) === n.url;
+      for (const node of nodes.filter(usable)) {
+        const id = String(node.id);
+        try {
+          const clean = resolveEraseSource({sourceNodeId:id},context);
+          if (!clean.file || clean.url === path || clean.url !== checkedUploadPath(String(node.url),ctx)) continue;
+          const info = await probeLocalVideo(clean.file,signal);
+          if (![info.width,info.height,info.duration].every(v => Number.isFinite(v) && v > 0)) continue;
+          receipts.set(path,{ erasedNodeId:id, videoUrl:clean.url, sourceFingerprint:binding.version, reused:true,
+            durationSec:info.duration, width:info.width, height:info.height,
+            pricing:{status:'priced',currency:'USD',costUsd:0,detail:'复用净画面'},
+            verify() {
+              verify();
+              const current = board().find(n => n.id === id);
+              if (!current || !usable(current) || resolveEraseSource({sourceNodeId:id},context).version !== clean.version) throw conflict();
+            } });
+          break;
+        } catch { signal.throwIfAborted(); } // 不可读的历史净片不能用于剪辑，也不能代替付费授权。
+      }
+    };
+    if (!force) {
+      const nodes = board().reverse();
+      for (const target of targets) await tryCached(target,nodes);
+    }
+    const candidates = targets.filter(t => !receipts.has(t.path));
+    if (candidates.length) {
+      release = claimErase(scope,candidates.map(t => fingerprint([SUBTITLE_ERASE_MODEL,t.path])));
+      if (!release) throw Object.assign(new Error('该源视频的字幕擦除正在进行，未重复提交。'),{code:'ERASE_IN_PROGRESS'});
+      // 探测净片期间其他会话可能已写回并释放占用。取得占用后再核对一次，避免按旧快照重复付费。
+      if (!force) {
+        const current = board().reverse();
+        for (const target of candidates) await tryCached(target,current);
+      }
+    }
+    const missing = candidates.filter(t => !receipts.has(t.path));
+    if (missing.length) {
+      const bindings = missing.map(t => t.binding);
+      if (!grant || !matchesScope(scope,grant) || !sameEraseSources(grant,bindings)) {
+        ctx.requestEraseApproval?.(bindings);
+        throw Object.assign(new Error('请先明确授权当前源视频的付费字幕擦除，未提交上游任务。'),{code:'ERASE_AUTH_REQUIRED'});
+      }
+      if (!ctx.subtitleEraser && !getStoryboardImageEnv()) throw Object.assign(new Error('未配置擦除服务'),{status:503});
+      for (const item of receipts.values()) item.verify();
+      for (const { path, binding, verify } of missing) {
+        verify();
+        const result = await erase({sourceNodeId:binding.id}, { ...context, verifySource:verify });
+        if (!result.configured) throw Object.assign(new Error(result.error), {status:503});
+        receipts.set(path, { ...result, erasedNodeId:nextRuntimeId('vid'), sourceFingerprint:binding.version, verify });
+      }
     }
     return paths.map(url => receipts.get(url)!.videoUrl);
   };
@@ -1365,11 +1547,13 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
         if (typeof reuse === 'string') return {url:checkedUploadPath(reuse, ctx)};
         const item = receipts.get(checkedUploadPath(path, ctx));
         if (!item) throw new Error('缺少净片回执');
-        return {id:item.erasedNodeId, url:item.videoUrl, width:item.width, height:item.height, duration:item.durationSec};
+        item.verify();
+        return { ...(item.reused ? {existingId:item.erasedNodeId} : {id:item.erasedNodeId, sourceFingerprint:item.sourceFingerprint}),
+          url:item.videoUrl, width:item.width, height:item.height, duration:item.durationSec };
       },
     });
     const items = [...receipts].map(([sourceVideoPath, item]) => ({sourceVideoPath, erasedVideoUrl:item.videoUrl,
-      erasedNodeId:item.erasedNodeId, pricing:item.pricing}));
+      erasedNodeId:item.erasedNodeId, reusedErasedVideo:!!item.reused, pricing:item.pricing}));
     const pricing = reuse ? {status:'priced',currency:'USD',costUsd:0,detail:'复用净画面'}
       : items.length === 1 ? items[0].pricing : items.every(item => item.pricing.status === 'priced')
       ? { status:'priced', currency:'USD', costUsd:items.reduce((n, item) =>
@@ -1377,16 +1561,21 @@ async function compositeVideoHandler(ctx: LiveToolContext, args: Record<string, 
       : { status:'unpriced', detail:'部分源片时长待定' };
     const receipt = reuse ? { erasedVideoUrl:reuse, reusedCleanVideo:true }
       : items.length === 1 ? { erasedVideoUrl:items[0].erasedVideoUrl, erasedNodeId:items[0].erasedNodeId } : { erasedVideos:items };
-    return { ...outcome, content: JSON.stringify({ ...JSON.parse(outcome.content), subtitleErased:true, ...receipt, pricing }) };
+    return { ...outcome, content: JSON.stringify({ ...JSON.parse(outcome.content), subtitleErased:true, ...receipt, pricing,
+      reusedErasedVideo:!!reuse || items.every(item => item.reusedErasedVideo) }) };
   } catch (error) {
     await Promise.all(created.map(discard => discard()));
     if ((error as {status?:number})?.status === 503) return unconfigured();
+    const code = (error as {code?:string})?.code;
+    if (code === 'ERASE_AUTH_REQUIRED' || code === 'ERASE_IN_PROGRESS') {
+      return {content:JSON.stringify({ok:false,status:'error',code,error:(error as Error).message})};
+    }
     throw error;
-  }
+  } finally { release?.(); }
 }
 
 type CleanTracks = {
-  prepare: PrepareVideoTracks;
+  prepare: (...args: [...Parameters<PrepareVideoTracks>, NodeRow[]?]) => ReturnType<PrepareVideoTracks>;
   lookup: NonNullable<Parameters<typeof exportCanvasTimeline>[0]['cleanTrack']>;
   committed: () => void;
 };

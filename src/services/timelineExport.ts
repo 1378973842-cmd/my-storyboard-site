@@ -10,11 +10,11 @@ import { patchCanvas, readCanvasSnapshot, type CanvasPatchOp } from './infiniteC
 
 type Node = Record<string, unknown>;
 type ExportRequest = {
-  prepareVideoTracks?: PrepareVideoTracks;
+  prepareVideoTracks?: (...args: [...Parameters<PrepareVideoTracks>, Node[]]) => ReturnType<PrepareVideoTracks>;
   draft?: TimelineProject;
   adoptOutputId?: string;
   title?: string;
-  cleanTrack?: (path: string) => {id?:string; url:string; duration?:number; width?:number; height?:number} | undefined;
+  cleanTrack?: (path: string) => {id?:string; existingId?:string; sourceFingerprint?:string; url:string; duration?:number; width?:number; height?:number} | undefined;
   commit?: (ops: CanvasPatchOp[], guard: {projectId:string; baseUpdatedAt:number}) => {updated_at:number};
   projectRoot: string;
   canvasId: string;
@@ -129,13 +129,15 @@ function nextPreview(previous: Node | undefined, url: string) {
 export async function exportCanvasTimeline(request: ExportRequest) {
   const { projectRoot, canvasId, projectId, access } = request;
   access.signal?.throwIfAborted();
-  const { baseline, videoList, audioList, spec, pictures, output: previous, project: initial } = readTimelineSnapshot(request);
+  const { baseline, videoList, audioList, spec, pictures, originals, output: previous, project: initial } = readTimelineSnapshot(request);
   if (!request.draft && request.expectedRevision !== undefined && request.expectedRevision !== initial.revision) {
     fail(409, '剪辑工程版本已变化，请核对后重新导出');
   }
   const { width, height, fps, keepVideoAudio } = spec;
   // compositeVideos 已负责 compose 队列、总超时、子进程取消和失败清理，不二次入队。
-  const prepareVideoTracks = request.prepareVideoTracks ?? (pictures.some((url,i) => url !== videoList[i].sourceVideoPath)
+  const prepareVideoTracks: PrepareVideoTracks | undefined = request.prepareVideoTracks
+    ? (urls, signal) => request.prepareVideoTracks!(urls, signal, originals)
+    : (pictures.some((url,i) => url !== videoList[i].sourceVideoPath)
     ? async () => pictures : undefined);
   const result = await compositeVideos({
     projectRoot, access, width, height, fps, keepVideoAudio, timelineCuts: true,
@@ -165,9 +167,10 @@ export async function exportCanvasTimeline(request: ExportRequest) {
       if (!track) return clip;
       const original = current.originals[index];
       const existing = track.id ? added.find(n => n.id === track.id)
-        : nodes.find(n => originalVideoId(n) === original.id && n.originalVideoVersion === timelineSourceVersion(original)
+        : nodes.find(n => (!track.existingId || n.id === track.existingId) && originalVideoId(n) === original.id && n.originalVideoVersion === timelineSourceVersion(original)
           && timelineSourceUrl(n) === track.url);
       if (existing) return { ...clip, sourceNodeId:String(existing.id) };
+      if (track.existingId) fail(409, '复用净片已变化，请重新核对');
       if (!track.id) {
         reusedPicture = { sourceId:original.id, version:timelineSourceVersion(original), url:track.url };
         return { ...clip, sourceNodeId:String(original.id) };
@@ -176,6 +179,7 @@ export async function exportCanvasTimeline(request: ExportRequest) {
       const title = Array.from(String(original.title || '视频').trim()).slice(0, 75).join('') + '·去字幕版';
       insert({ id:track.id, type:'video', title, model:'volc-subtitle-erase-pro', runStatus:'done', noGenConsole:true,
         originalVideoNodeId:original.id, originalVideoVersion:timelineSourceVersion(original),
+        ...(track.sourceFingerprint && { originalVideoFingerprint:track.sourceFingerprint }),
         url:track.url, videoUrl:track.url, previewRoundUrls:[track.url], duration:track.duration, width:track.width, height:track.height }, [edge]);
       ops.push({ op:'add_edges', edges:[edge] });
       return { ...clip, sourceNodeId:track.id };

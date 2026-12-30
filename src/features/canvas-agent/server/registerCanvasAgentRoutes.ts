@@ -45,7 +45,7 @@ import { turnStatePrefix } from '../core/turnState.js';
 import type { ActionProposal, CanvasAction, CanvasNodeSnapshot } from '../types.js';
 import { appendCanvasAgentMessage, settleAskReply, discardPendingRunProposals, getOwnedCanvasAgentConversation, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, setAutoCanvasAgentConversationTitle, type CanvasAgentConversation } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
-import { AssetSpecError, assertCreationSpec, AgentCanvasWrites, assertLedgerWriteAllowed, creationTitle, executeLiveTool, executionPlanOp, recentVideoReviews, groupedCreationOps, hasChangedRunConfig, productionDisplaySpec, productionDisplaySteps, type VideoReview, type LiveToolContext } from './liveToolExecutor.js';
+import { AssetSpecError, authorizeEraseTurn, eraseApprovalCard, assertCreationSpec, AgentCanvasWrites, assertLedgerWriteAllowed, creationTitle, executeLiveTool, executionPlanOp, recentVideoReviews, groupedCreationOps, hasChangedRunConfig, productionDisplaySpec, productionDisplaySteps, type VideoReview, type LiveToolContext } from './liveToolExecutor.js';
 import { initCanvasAgentTraceSchema, recordAgentTrace, turnLatency, updateVisibleTimings, type AgentTraceInput } from './agentTraceStore.js';
 import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, pruneDeletedWatchTargets, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
 import { activeTurnControllers, countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
@@ -694,6 +694,7 @@ export function registerCanvasAgentRoutes(
   readPlaybookKnowledgeText?: (playbookId: string) => string,
   readSkillFile?: (playbookId: string, file: string) => string,
   visionRoot = process.cwd(),
+  subtitleEraser?: LiveToolContext['subtitleEraser'],
 ): void {
   if (db) {
     initCanvasAgentConversationSchema(db);
@@ -808,6 +809,10 @@ export function registerCanvasAgentRoutes(
                 askAnswer ? [askAnswer] : askBatch, body.askBinding);
             }
             currentUserMessageId = appendCanvasAgentMessage(db, userId, resolvedId, 'user', message || (continueJobId ? '（继续）' : ''), userMeta);
+            if (!continueJobId && !message.startsWith('[[自动]]') && body.watchingNodeIds == null && askBatch.length <= 1) {
+              authorizeEraseTurn({db,userId,canvasId,conversationId:resolvedId,visionRoot}, currentUserMessageId,
+                message,body.selectedNodeIds,firstAnswer,body.askBinding);
+            }
           };
           if (planAnswer) {
             // 防重放：待答卡校验、回执和规格一起提交，不等首个模型或工具回包。
@@ -822,10 +827,8 @@ export function registerCanvasAgentRoutes(
                 writeConversationStageData(db, userId, threadId, { taskSpec: confirmedPlanSpec(card, ledgerId) });
               }
             })();
-          } else if (firstAnswer) {
-            db.transaction(appendUser)();
           } else {
-            appendUser();
+            db.transaction(appendUser)();
           }
         }
         citedNodes = recordConversationCitations(
@@ -3229,8 +3232,12 @@ export function registerCanvasAgentRoutes(
           updated_at: Number(memory.updated_at) || 0,
         }))
         : [];
+      let eraseOffer: Parameters<typeof eraseApprovalCard>[1] | undefined;
       const liveToolContext: LiveToolContext = {
         workspaceWrites,
+        subtitleEraser,
+        eraseMessageId: !automatic && !regenerate && !continueJobId ? currentUserMessageId : undefined,
+        requestEraseApproval: sources => { eraseOffer = sources; },
         acceptedPlanId: planAnswer?.selected[0] === '同意开始' ? planAnswer.cardId : undefined,
         styleSentence: spec?.styleSentence,
         activeSpec: spec || stageData.taskSpec,
@@ -5528,7 +5535,12 @@ export function registerCanvasAgentRoutes(
         throw new Error(runBlocked);
       }
 
-      if (planCard) {
+      if (eraseOffer && db && conversation && !actions.length && !controller.signal.aborted) {
+        asks = [eraseApprovalCard({ ...liveToolContext, db }, eraseOffer, askBinding)];
+        persistedText = '当前原片尚未获本次付费擦除授权，未发单。请核对下方素材后再决定。';
+        streamText(res, persistedText);
+        publishAsks();
+      } else if (planCard) {
         // 不采用模型生成的卡 ID，也不把 Markdown 摘要再次拼入聊天正文。
         const singlePlan = singlePlanFirst || (planAnswer?.selected[0] === '修改意见' && planAnswer.cardId.startsWith('plan-video-'));
         asks = [{ ...planCard, id: (singlePlan ? 'plan-video-' : 'plan-') + (turnId || crypto.randomUUID()) }];

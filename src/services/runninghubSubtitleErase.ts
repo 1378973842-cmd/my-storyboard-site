@@ -21,6 +21,7 @@ export type EraseContext = {
   projectRoot: string; canvasId: string; access: MediaAccess & Required<Pick<MediaAccess, 'db'>>;
   // 合成失败时只可撤销本次新分配的派生文件，绝不删除复用的文件。
   onCreated?: (discard: () => Promise<void>) => void;
+  verifySource?: () => void;
 };
 
 function fail(status: number, message: string): never {
@@ -138,6 +139,7 @@ export async function eraseVideoSubtitles(input: unknown, ctx: EraseContext, run
   };
   const verify = () => {
     signal.throwIfAborted();
+    ctx.verifySource?.();
     if (resolveEraseSource(input, ctx).version !== source.version) fail(403, '源视频已变化，请重新选择');
   };
   try {

@@ -95,7 +95,7 @@ import { eraseVideoSubtitles, type EraseRuntime } from '../../services/runninghu
 import { buildCaptionsFromTranscript, createTranscriber, parseVerboseTranscript, probeAudioLoudness,
   transcribeCanvasTimeline, transcribeMediaFile } from '../../services/audioTranscription';
 import { initCanvasAgentTraceSchema, listTurnTraces, recordAgentTrace, turnLatency, updateVisibleTimings } from './server/agentTraceStore';
-import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, executeLiveTool, executionPlanOp, mediaVersion, groupedCreationOps, productionDisplaySteps, projectWorkspaceBody, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
+import { CONCURRENCY_SAFE_LIVE_TOOLS, CONCURRENCY_SAFE_TOOL_NAMES, LIVE_INLINE_HANDLER_NAMES, LIVE_INSPECTION_TOOL_NAMES, assertAgentCanvasWrite, assertCreationSpec, authorizeEraseTurn, executeLiveTool, executionPlanOp, mediaVersion, groupedCreationOps, productionDisplaySteps, projectWorkspaceBody, hasChangedRunConfig, isConcurrencySafeLiveTool } from './server/liveToolExecutor';
 import { applyChatCompletionsToolReasoning, buildResponsesToolRequest, callModel, extractFetchErrorMeta, formatFetchErrorDetail, normalizeResponsesToolResponse, readLlmResponseBody, reasoningTokenCount, resolveMoonshotReasoningEffort, shouldStreamResponsesApi, shouldUseResponsesApiForTools, toolEnumsIssue } from './server/llmClient';
 import { decodeUploadWebPath, registerProtectedUploadRoutes, uploadsAbsPath } from '../../services/protectedUploads';
 import { readResponsesSseBody } from './server/providers/openaiResponsesStream';
@@ -16720,6 +16720,7 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     next();
   });
   registerSubtitleEraseRoute(app,projectRoot,db,resourceGuard(db),runtime);
+  registerCanvasAgentRoutes(app,(_req,_res,next) => next(),db,undefined,undefined,undefined,projectRoot,ctx.subtitleEraser);
   const server = createServer(app);
   await new Promise<void>(resolve => server.listen(0,'127.0.0.1',resolve));
   const scratch = mkdtempSync(path.join(projectRoot,'erase-check-'));
@@ -16752,6 +16753,23 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     const missing = await post();
     assert.equal(missing.status,503);
     assert.equal((await missing.json()).configured,false);
+    const grant = (sourceId = 'src', text = '我同意付费擦除硬字幕', context = ctx) => {
+      const id = appendCanvasAgentMessage(db,userId,context.conversationId,'user',text);
+      authorizeEraseTurn({...context,db},id,text,[sourceId]);
+      context.eraseMessageId = id;
+    };
+    const blocked = async (args:object = request) => {
+      const before = [uploads,submits];
+      const denied = await run(args);
+      assert.deepEqual([denied.ok,denied.status,denied.code],[false,'error','ERASE_AUTH_REQUIRED']);
+      assert.deepEqual([uploads,submits],before);
+    };
+    await blocked();
+    for (const text of ['同意','不要付费擦除字幕','我同意付费擦除字幕吗？','台词：“同意付费擦除字幕”']) {
+      grant('src',text);
+      await blocked();
+    }
+    grant();
     const refused = await run(request);
     assert.ok(refused.configured === false && !refused.ok && !refused.videoUrl);
     runtime.env = env;
@@ -16818,17 +16836,103 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     console.log('[P3.3] 401/403/400/404/503/502/504、白名单、归属、禁止重定向/内网、无重试、取消和失败零残留通过');
 
     mode = 'ok';
+    // 真实聊天路由 + 真实卡片结算。模型只负责提出请求，无法签发授权。
+    async function checkEraseChat() {
+      const board = createCanvas({ title:'擦除授权卡' },{userId});
+      const chat = createCanvasAgentConversation(db,userId,board.id,'去掉硬字幕');
+      saveCanvas(board.id,{nodes:[{id:'src',type:'video',url:old,title:'原片'}],connections:[]},{userId});
+      const original = globalThis.Response, cwd = process.cwd(), argv = process.argv;
+      const chatUrl = 'http://127.0.0.1:' + (addr as {port:number}).port + '/api/canvas-agent/chat';
+      let round = 0;
+      const send = async (input:object, status = 200) => {
+        round = 0;
+        const response = await fetch(chatUrl,{method:'POST',headers:{'Content-Type':'application/json','x-test-user':userId},
+          body:JSON.stringify({canvasId:board.id,conversationId:chat.id,model:'moonshot:kimi-k3.1-pro',approvalMode:'auto',...input})});
+        assert.equal(response.status,status);
+        const events = (await response.text()).split('\n').filter(s => s.startsWith('data: ')).map(s => JSON.parse(s.slice(6)));
+        if (status === 200) {
+          assert.deepEqual(events.filter(e => e.type === 'error'),[]);
+          assert.ok(events.some(e => e.type === 'done'));
+        }
+        const card = events.find(e => e.type === 'ask')?.asks[0];
+        const meta = events.find(e => e.type === 'meta');
+        return { card, binding:{jobId:meta?.jobId,turnId:meta?.turnId} };
+      };
+      const answer = (offer:Awaited<ReturnType<typeof send>>, choice = '同意本次付费擦除') => ({
+        askBinding:offer.binding, askAnswer:{cardId:offer.card.id,mode:'single',selected:[choice]},
+      });
+      try {
+        assert.equal(process.env.TEXT_LLM_PROVIDER,'fake');
+        process.chdir(projectRoot);
+        process.argv = argv.filter(arg => !arg.includes('check.ts'));
+        globalThis.Response = class extends original {
+          constructor(data?: BodyInit | null, init?: ResponseInit) {
+            if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
+              const tool_calls = round++ ? undefined : [{id:'erase-attempt',type:'function',
+                function:{name:'composite_video',arguments:JSON.stringify(request)}}];
+              data = JSON.stringify({choices:[{finish_reason:tool_calls ? 'tool_calls' : 'stop',
+                message:{content:tool_calls ? '' : '已核对本次剪辑状态。',tool_calls}}]});
+            }
+            super(data,init);
+          }
+        };
+        const before = submits;
+        const first = await send({message:'只想调整字幕位置，请勿付费。'});
+        assert.equal(submits,before);
+        assert.match(first.card.id,/^erase-paid-/);
+        assert.match(first.card.question,/原片.*src.*付费/);
+        const denied = await send(answer(first,'取消'));
+        assert.equal(submits,before);
+        await send(answer(first),409);
+        const offer = denied.card ? denied : await send({message:'给这段视频换字幕'});
+        patchCanvas(board.id,[{op:'patch_node',nodeId:'src',patch:{version:2}}],{userId});
+        const stale = await send(answer(offer));
+        assert.equal(submits,before);
+        assert.ok(stale.card && stale.card.id !== offer.card.id);
+        const allowed = await send(answer(stale));
+        assert.equal(allowed.card,undefined);
+        assert.equal(submits,before+1);
+        assert.equal(readConversationStageData(db,userId,chat.id).eraseApproval,undefined);
+        await send(answer(stale),409);
+        await send({message:'沿用上次净片再剪一次'});
+        assert.equal(submits,before+1);
+        assert.equal((getCanvas(board.id,false,{userId}).nodes as CanvasNodeSnapshot[]).filter(n => n.model===model).length,1);
+        console.log('[P3.4c] 聊天普通轮 / 拒绝 / 旧版确认 0 单，真实卡片确认 1 单，重放 409，跨轮复用 0 新单');
+      } finally {
+        globalThis.Response = original;
+        process.argv = argv;
+        process.chdir(cwd);
+      }
+    }
+    await checkEraseChat();
+
+    grant();
+    const priorSubmits = submits;
+    mode = 'query-error';
+    await assert.rejects(run(request),{status:502});
+    assert.equal(submits,priorSubmits+1);
+    mode = 'ok';
+    await blocked();
+    assert.equal(readConversationStageData(db,userId,thread.id).eraseApproval,undefined);
+    grant();
+    patchCanvas(canvasId,[{op:'patch_node',nodeId:'src',patch:{version:2}}],{userId});
+    await blocked();
+    await blocked();
+    console.log('[P3.4c] 未授权 / 否定与疑问 / 换版本 0 单，失败只提交一次且旧凭据失效');
     // FFmpeg 已完成但画布写回冲突时，净片和最后的合成产物必须一起回收。
-    const savedFiles = snapshot(), patch = ctx.patchCanvas;
+    const savedFiles = snapshot(), patch = ctx.patchCanvas, beforeConflict = JSON.stringify(read());
     ctx.patchCanvas = () => { throw Object.assign(new Error('模拟画布写入冲突'), {status:409}); };
     try {
+      grant();
       await assert.rejects(run(request),{status:409});
+      grant();
       await assert.rejects(run({operation:'export',eraseSubtitles:true,timelineSpec:{
         schemaVersion:1,clips:[{clipId:'rollback',sourceNodeId:'src',inSec:0,outSec:1}],
       }}),{status:409});
     } finally { ctx.patchCanvas = patch; }
     assert.deepEqual(snapshot(),savedFiles);
-    assert.equal(JSON.stringify(read()),before);
+    assert.equal(JSON.stringify(read()),beforeConflict);
+    await blocked();
     const n = submits;
     const local = await run({videoList,startSec:0.5,endSec:2.5});
     assert.ok(local.ok && !local.subtitleErased);
@@ -16841,7 +16945,20 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     const planNode = () => (read().nodes as CanvasNodeSnapshot[]).filter(row => row.planNode);
     const firstPlan = planNode()[0];
     assert.equal(executionPlanOp([{...firstPlan,locked:true}],thread.id,card,true),undefined);
+    const concurrentThread = createCanvasAgentConversation(db,userId,canvasId,'同源并发');
+    const concurrent = timelineToolRunner(projectRoot,db,userId,canvasId,concurrentThread.id);
+    const adapter = ctx.subtitleEraser!;
+    concurrent.ctx.subtitleEraser = adapter;
+    grant('src','确认付费擦除字幕',concurrent.ctx);
+    grant();
+    ctx.subtitleEraser = async (body,context) => {
+      assert.equal(readConversationStageData(db,userId,thread.id).eraseApproval,undefined);
+      assert.equal((await concurrent.run(request)).code,'ERASE_IN_PROGRESS');
+      return adapter(body,context);
+    };
     const edited = await run(request);
+    ctx.subtitleEraser = adapter;
+    assert.equal(readConversationStageData(db,userId,thread.id).eraseFlight,undefined);
     assert.equal(planNode().length,1);
     assert.equal(planNode()[0].id,firstPlan.id);
     assert.equal(planNode()[0].planVersion,2);
@@ -16939,12 +17056,29 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     assert.equal(submits,n+1);
     const timelineSpec = {schemaVersion:1,clips:['a','b'].map((clipId,i)=>({clipId,sourceNodeId:'src',inSec:i,outSec:i+1})),
       captions:request.captions};
+    grant(); // 即使有普通付费授权，已有净片也必须优先复用，授权不能留给下一次。
     const exported = await run({operation:'export',title:' 双剪版 ',timelineSpec,eraseSubtitles:true});
+    assert.equal(readConversationStageData(db,userId,thread.id).eraseApproval,undefined);
     chain(exported,'双剪版');
     console.log('[P3.4a] legacy/export 标题、4 节点 4 边、净片复用、重导保留原声、按实际剪辑动作投影、写回失败零残留通过');
     assert.ok(exported.ok && exported.subtitleErased && exported.outputNodeId);
+    assert.equal(submits,n+1);
+    assert.equal(exported.erasedNodeId,edited.erasedNodeId);
+    assert.ok(exported.reusedErasedVideo && exported.pricing.costUsd===0);
+    const cleanReexport = await concurrent.run({operation:'export',projectNodeId:edited.projectNodeId,eraseSubtitles:true});
+    assert.ok(cleanReexport.reusedErasedVideo && cleanReexport.erasedNodeId===edited.erasedNodeId);
+    assert.equal(submits,n+1);
+    assert.equal(allNodes().filter(row => row.model===model).length,1);
+    const disable = (disabled:boolean) => patchCanvas(canvasId,[{op:'patch_node',nodeId:edited.erasedNodeId,patch:{disabled}}],{userId});
+    disable(true);
+    await blocked();
+    disable(false);
+    grant('src','我确认付费强制重新擦除硬字幕');
+    const forced = await run(request);
+    assert.ok(!forced.reusedErasedVideo && forced.erasedNodeId !== edited.erasedNodeId);
     assert.equal(submits,n+2);
     assert.equal(uploads,submits);
+    console.log('[P3.4c] 同源并发拦截，legacy / export 跨会话复用，禁用净片不命中，强制新授权放行 1 单');
     await assert.rejects(run({operation:'export',projectNodeId:exported.projectNodeId,expectedRevision:99,eraseSubtitles:true}),{status:409});
     assert.equal(submits,n+2);
     const detached = await run({videoList:[{sourceVideoPath:result.videoUrl}],startSec:0.1,title:'外部剪辑'});
@@ -16960,8 +17094,18 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     writeFileSync(file(otherUrl),readFileSync(file(old)));
     recordFileOwnership(db,otherUrl,userId);
     patchCanvas(canvasId,[{op:'upsert_node',node:{id:'src2',type:'video',title:'雨夜',url:otherUrl}}],{userId});
-    const multi = await run({videoList:[...videoList,{sourceVideoPath:otherUrl},...videoList],eraseSubtitles:true});
-    assert.equal(submits,n+4);
+    grant('src');
+    await blocked({videoList:[{sourceVideoPath:otherUrl}],eraseSubtitles:true});
+    const multiArgs = {videoList:[...videoList,{sourceVideoPath:otherUrl},...videoList],eraseSubtitles:true};
+    await blocked(multiArgs);
+    grant('src2');
+    const multi = await run(multiArgs);
+    assert.equal(submits,n+3);
+    assert.deepEqual(multi.erasedVideos.map((item:{reusedErasedVideo:boolean}) => item.reusedErasedVideo),[true,false]);
+    assert.equal(multi.pricing.costUsd,0.006);
+    const repeat = await concurrent.run(multiArgs);
+    assert.ok(repeat.reusedErasedVideo && repeat.pricing.costUsd===0);
+    assert.equal(submits,n+3);
     const pair = multi.erasedVideos.map((item:{erasedNodeId:string}) => item.erasedNodeId);
     assert.equal(pair.length,2);
     assert.notEqual(pair[0],pair[1]);
@@ -16970,7 +17114,7 @@ async function checkSubtitleErase(projectRoot:string, db:InstanceType<typeof Dat
     assert.deepEqual(multiSpec.clips.map(c => c.sourceNodeId),[pair[0],pair[1],pair[0]]);
     assert.equal(edges().length,new Set(edges()).size);
     assert.deepEqual(readdirSync(scratch),[]);
-    console.log('[P3.4a] 未匹配走兼容路径，双源三段仅两单、各自回传净片节点，编辑器保存保留原声连线');
+    console.log('[P3.4a] 未匹配走兼容路径，双源三段复用一条只付一单、各自回传净片节点，编辑器保存保留原声连线');
     console.log('[P3.3] 3s → 2s 原声 Hz',hz,'旧字幕像素',oldPixels,'→ 0，新 ASS 窗前/中/后',top,'净片复用 0 单，同源双剪 1 单，写回冲突零残留');
   } finally {
     if (previous === undefined) delete process.env[key]; else process.env[key] = previous;

@@ -588,12 +588,12 @@ export const postProductionTools = [
     type: 'function' as const,
     function: {
       name: 'composite_video',
-      description: '默认免费本地剪辑。仅 eraseSubtitles=true 将原片发往 RunningHub 付费擦除。legacy 传 videoList；save_project 保存工程后可继续检查或 export；export 按 projectNodeId 导出，若同时传 timelineSpec 则先保存。',
+      description: '默认免费本地剪辑。eraseSubtitles=true 优先复用同版净片，只有经用户授权才会将缺少净片的原片发往 RunningHub 付费擦除。legacy 传 videoList；save_project 保存工程后可继续检查或 export；export 按 projectNodeId 导出，若同时传 timelineSpec 则先保存。',
       parameters: {
         type: 'object',
         properties: {
           operation: { type: 'string', enum: ['legacy', 'save_project', 'export'], default: 'legacy' },
-          eraseSubtitles: { type: 'boolean', description: '默认 false。仅用户明确同意付费擦除硬字幕后设为 true，每个不同源视频按全片秒数发单一次，保留原声。同轮失败或超时禁止自动重试；仅在用户明确确认已核查上游状态并再次授权后，方可在新一轮显式发起。仅 legacy/export。' },
+          eraseSubtitles: { type: 'boolean', description: '默认 false。用户要求擦除硬字幕时设为 true，优先复用已有净片。未命中时须由服务端确认本次付费授权，按原片全长计费，每个不同源视频一次，保留原声。收到 ERASE_AUTH_REQUIRED 后等待用户确认，不自行申请或重发。同轮失败或超时禁止自动重试；仅在用户明确确认已核查上游状态并再次授权后，方可在新一轮显式发起。仅 legacy/export。' },
           erasedVideoUrl: { type: 'string', description: '单源复用已返回的净画面，仍传原片以保留声音。不要再设 eraseSubtitles=true。' },
           captions: { ...captionSchema, description: 'legacy 成片轴字幕。工程导出请用 timelineSpec.captions。' },
           startSec: { type: 'number', description: 'legacy 单段源内裁入秒数。' },
