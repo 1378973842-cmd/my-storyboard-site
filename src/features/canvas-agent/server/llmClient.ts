@@ -5,7 +5,7 @@ import { resolveAgentTextModel } from '../core/agentModelOptions.js';
 import { augmentChatCompletionsBody, isAnthropicTextModel, isApimartTextModel, isMoonshotTextModel, isSub2ApiTextModel, normalizeTextLlmModel, parseTextLlmResponseBody, postApimartResponses, postTextLlm, resolveSub2ApiReasoningEffort, resolveTextLlmEnv, textLlmConfigError } from '../../../services/canvasTextLlmBridge.js';
 import { modelContextProfile, PreflightLimit, type TurnPreflight } from './visionPreflight.js';
 import { toAnthropicRequest } from '../../../services/anthropicMessagesAdapter.js';
-import { normalizeResponsesUsage, readModelSseLines, readResponsesSseBody } from './providers/openaiResponsesStream.js';
+import { normalizeResponsesUsage, readModelSseLines, readResponsesSseBody, SseDiagnostics } from './providers/openaiResponsesStream.js';
 export type ToolCall = {
   id: string;
   type: 'function';
@@ -49,18 +49,12 @@ export async function readLlmResponseBody(
   let receivedDone = false;
   let usage: unknown;
   const toolCalls = new Map<number, { id?: string; type?: string; function: { name?: string; arguments: string } }>();
-  const processLine = (line: string) => {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('data:')) return;
-    const payload = trimmed.slice(5).trim();
-    if (!payload) return;
-    if (payload === '[DONE]') {
+  const diagnostics = new SseDiagnostics();
+  const processEvent = (chunk: Record<string, unknown> | null) => {
+    if (chunk === null) {
       receivedDone = true;
       return;
     }
-    let chunk: Record<string, unknown>;
-    try { chunk = JSON.parse(payload) as Record<string, unknown>; } catch { return; }
-    if (!chunk || typeof chunk !== 'object') return;
     let progressed = false;
     if (chunk.usage && typeof chunk.usage === 'object' && Object.keys(chunk.usage).length) {
       progressed = JSON.stringify(chunk.usage) !== JSON.stringify(usage);
@@ -103,7 +97,8 @@ export async function readLlmResponseBody(
     }
     const calls = Array.isArray(delta.tool_calls) ? delta.tool_calls as Array<Record<string, unknown>> : [];
     for (const rawCall of calls) {
-      const index = Number(rawCall.index ?? 0);
+      const index = diagnostics.index(rawCall.index) ?? 0;
+      diagnostics.identify(index, rawCall.id);
       const current = toolCalls.get(index) || { function: { arguments: '' } };
       const fn = (rawCall.function || {}) as Record<string, unknown>;
       if (typeof rawCall.id === 'string' && rawCall.id && rawCall.id !== current.id) {
@@ -115,7 +110,7 @@ export async function readLlmResponseBody(
         current.function.name = fn.name;
         progressed = true;
       }
-      const argsDelta = typeof fn.arguments === 'string' ? fn.arguments : '';
+      const argsDelta = diagnostics.argument(fn.arguments);
       if (argsDelta) {
         current.function.arguments += argsDelta;
         progressed = true;
@@ -134,7 +129,7 @@ export async function readLlmResponseBody(
     if (progressed) onProgress?.();
   };
   await readModelSseLines(response.body, {
-    signal, processLine, isDone: () => receivedDone,
+    signal, diagnostics, processEvent, isDone: () => receivedDone,
     snapshot: () => ({ receivedDone, finishReason, calls: [...toolCalls.values()].map(call => call.function) }),
   });
   const message: Record<string, unknown> = { role: 'assistant', content };
@@ -144,6 +139,8 @@ export async function readLlmResponseBody(
     type: call.type || 'function',
     function: call.function,
   }));
+  // 残缺分片也可能恰好拼成合法 JSON，交给既有中断门禁阻止派发。
+  if (toolCalls.size && diagnostics.damaged) finishReason = 'interrupted';
   const data = {
     choices: [{ message, finish_reason: finishReason || (receivedDone ? 'stop' : 'interrupted') }],
     ...(usage ? { usage } : {}),

@@ -145,10 +145,63 @@ export type ResponsesToolCallDelta = {
   argumentsAccumulated: string;
 };
 
-/** 两种模型 SSE 共用逐行读取。终帧后立即取消，不等待 EOF 或上游异步清理。 */
+/** 每次请求单独计数。只记录结构，不输出模型内容、调用 ID 或异常正文。 */
+export class SseDiagnostics {
+  private counts = { argumentFragments: 0, argumentChars: 0, jsonErrors: 0, nonStringArguments: 0, indexChanges: 0, idChanges: 0 };
+  private ids = new Map<string, string>();
+  private indices = new Map<string, number>();
+
+  jsonError() { this.counts.jsonErrors++; }
+
+  argument(value: unknown): string {
+    if (value === undefined) return '';
+    if (typeof value !== 'string') {
+      this.counts.nonStringArguments++;
+      return '';
+    }
+    if (value) {
+      this.counts.argumentFragments++;
+      this.counts.argumentChars += value.length;
+    }
+    return value;
+  }
+
+  index(value: unknown) {
+    if (value == null) return;
+    const n = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+    if (typeof n === 'number' && Number.isSafeInteger(n) && n >= 0) return n;
+    this.counts.indexChanges++;
+  }
+
+  // Responses 的 item_id 与 call_id 是两个独立标识，允许晚到或省略。
+  identify(index: number, id: unknown, kind: 'call' | 'item' = 'call') {
+    if (id == null || id === '') return;
+    const slot = kind + index;
+    if (typeof id !== 'string' || (this.ids.has(slot) && this.ids.get(slot) !== id)) {
+      this.counts.idChanges++;
+    } else if (this.indices.has(kind + id) && this.indices.get(kind + id) !== index) {
+      this.counts.indexChanges++;
+    } else {
+      this.ids.set(slot, id);
+      this.indices.set(kind + id, index);
+    }
+  }
+
+  get damaged() {
+    const c = this.counts;
+    return Boolean(c.jsonErrors || c.nonStringArguments || c.indexChanges || c.idChanges);
+  }
+
+  report() {
+    if (this.damaged) console.warn('[canvas-agent] SSE anomalies', JSON.stringify(this.counts));
+  }
+}
+
+/** 网络分片先还原行，空行才结束事件。两个协议共用解码和尾帧处理。 */
 export async function readModelSseLines(body: ReadableStream<Uint8Array>, options: {
   signal?: AbortSignal;
-  processLine: (line: string) => void;
+  diagnostics: SseDiagnostics;
+  processEvent: (chunk: Record<string, unknown> | null, event: string) => void;
   isDone: () => boolean;
   snapshot: () => {
     receivedDone: boolean;
@@ -156,10 +209,45 @@ export async function readModelSseLines(body: ReadableStream<Uint8Array>, option
     calls: Array<{ name?: string; arguments: string }>;
   };
 }): Promise<void> {
-  const { signal, processLine, isDone } = options;
+  const { signal, diagnostics, processEvent, isDone } = options;
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let afterCR = false;
+  let event = '';
+  const data: string[] = [];
+  const decode = (payload: string) => payload.trim() === '[DONE]' ? null : asRecord(JSON.parse(payload));
+  const dispatch = () => {
+    const name = event;
+    event = '';
+    if (!data.length) return;
+    const lines = data.splice(0);
+    const payload = lines.join('\n');
+    if (!payload.trim()) return;
+    let chunks;
+    try {
+      chunks = [decode(payload)];
+    } catch {
+      // 兼容旧网关省略空行的连续完整 JSON。先整组验证，不能把坏事件的局部当成功帧。
+      try {
+        if (lines.length === 1) return diagnostics.jsonError();
+        chunks = lines.map(decode);
+      } catch {
+        return diagnostics.jsonError();
+      }
+    }
+    for (const chunk of chunks) {
+      if (chunk === undefined) diagnostics.jsonError();
+      else processEvent(chunk, name);
+      if (isDone()) break;
+    }
+  };
+  const processLine = (line: string) => {
+    if (!line) return dispatch();
+    if (line.startsWith('event:')) event = line.slice(6).trim();
+    if (line === 'data') data.push('');
+    else if (line.startsWith('data:')) data.push(line.slice(line[5] === ' ' ? 6 : 5));
+  };
   const cancel = () => { void reader.cancel().catch(() => {}); };
   const reportInterrupted = () => {
     const { receivedDone, finishReason, calls } = options.snapshot();
@@ -179,8 +267,12 @@ export async function readModelSseLines(body: ReadableStream<Uint8Array>, option
       const { done, value } = await reader.read();
       // cancel 也会让挂起的 read 返回 done，不能把中止当作成功收口。
       signal?.throwIfAborted();
-      buffer += decoder.decode(value, { stream: !done });
-      const lines = buffer.split(/\r?\n/);
+      const text = decoder.decode(value, { stream: !done });
+      if (text) {
+        buffer += afterCR && text.startsWith('\n') ? text.slice(1) : text;
+        afterCR = text.endsWith('\r');
+      }
+      const lines = buffer.split(/\r\n|[\r\n]/);
       buffer = done ? '' : lines.pop() || '';
       for (const line of lines) {
         processLine(line);
@@ -190,6 +282,8 @@ export async function readModelSseLines(body: ReadableStream<Uint8Array>, option
         }
       }
       if (done) {
+        dispatch(); // 兼容末尾没有空行的响应。
+        if (isDone()) break;
         const { finishReason } = options.snapshot();
         if (!finishReason || finishReason === 'interrupted') reportInterrupted();
         break;
@@ -202,6 +296,7 @@ export async function readModelSseLines(body: ReadableStream<Uint8Array>, option
   } finally {
     signal?.removeEventListener('abort', cancel);
     reader.releaseLock();
+    diagnostics.report();
   }
 }
 
@@ -221,7 +316,7 @@ export async function readResponsesSseBody(
   if (!response.body) {
     throw new Error('Responses SSE 响应缺少 body');
   }
-  let currentEvent = '';
+  const diagnostics = new SseDiagnostics();
   let content = '';
   let reasoning = '';
   let streamedText = false;
@@ -237,11 +332,11 @@ export async function readResponsesSseBody(
   const callIdToIndex = new Map<string, number>();
 
   const ensureToolEntry = (hint: {
-    outputIndex?: number;
+    outputIndex?: unknown;
     itemId?: string;
     callId?: string;
   }): PendingToolCall => {
-    let idx = hint.outputIndex;
+    let idx = diagnostics.index(hint.outputIndex);
     if (idx === undefined && hint.itemId) idx = itemIdToIndex.get(hint.itemId);
     if (idx === undefined && hint.callId) idx = callIdToIndex.get(hint.callId);
     if (idx === undefined) {
@@ -250,6 +345,8 @@ export async function readResponsesSseBody(
     } else if (idx >= nextToolSeq) {
       nextToolSeq = idx + 1;
     }
+    diagnostics.identify(idx, hint.itemId, 'item');
+    diagnostics.identify(idx, hint.callId);
     let entry = toolCalls.get(idx);
     if (!entry) {
       // 有的网关只发 output_item.done。收到第一段工具输出即禁止重放，即使没有 UI 订阅。
@@ -260,7 +357,7 @@ export async function readResponsesSseBody(
     if (hint.itemId) itemIdToIndex.set(hint.itemId, idx);
     if (hint.callId) {
       callIdToIndex.set(hint.callId, idx);
-      if (!entry.id) entry.id = hint.callId;
+      entry.id = hint.callId;
     }
     return entry;
   };
@@ -283,31 +380,11 @@ export async function readResponsesSseBody(
     callbacks.onEvent?.({ type: 'text_delta', text: delta });
   };
 
-  const processLine = (line: string) => {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      currentEvent = '';
-      return;
-    }
-    if (trimmed.startsWith('event:')) {
-      currentEvent = trimmed.slice(6).trim();
-      return;
-    }
-    if (!trimmed.startsWith('data:')) return;
-    const payload = trimmed.slice(5).trim();
-    if (!payload) return;
-    if (payload === '[DONE]') {
+  const processEvent = (chunk: Record<string, unknown> | null, currentEvent: string) => {
+    if (chunk === null) {
       receivedDone = true;
       return;
     }
-
-    let chunk: Record<string, unknown>;
-    try {
-      chunk = JSON.parse(payload) as Record<string, unknown>;
-    } catch {
-      return;
-    }
-
     const eventType = String(chunk.type || currentEvent || '').trim();
     if (!eventType) return;
 
@@ -330,15 +407,15 @@ export async function readResponsesSseBody(
     if (eventType === 'response.output_item.added') {
       const item = asRecord(chunk.item);
       if (item?.type === 'function_call') {
-        const outputIndex = asNumber(chunk.output_index);
+        const outputIndex = chunk.output_index;
         const itemId = asNonEmptyString(item.id);
-        const callId = asNonEmptyString(item.call_id) || itemId;
-        const firstCallId = callId && !callIdToIndex.has(callId);
+        const callId = asNonEmptyString(item.call_id);
+        const firstCallId = callId ? !callIdToIndex.has(callId) : itemId && !itemIdToIndex.has(itemId);
         const entry = ensureToolEntry({ outputIndex, itemId, callId });
         const name = asNonEmptyString(item.name);
-        const args = asNonEmptyString(item.arguments);
+        const args = diagnostics.argument(item.arguments);
         if (firstCallId || (name && name !== entry.name) || (args && args !== entry.arguments)) callbacks.onChunk?.();
-        if (callId) entry.id = callId;
+        if (!entry.id && itemId) entry.id = itemId;
         if (name) entry.name = name;
         if (args) entry.arguments = args;
         callbacks.onEvent?.({
@@ -360,13 +437,13 @@ export async function readResponsesSseBody(
     }
 
     if (eventType === 'response.function_call_arguments.delta') {
-      const outputIndex = asNumber(chunk.output_index);
+      const outputIndex = chunk.output_index;
       const itemId = asNonEmptyString(chunk.item_id);
       const callId = asNonEmptyString(chunk.call_id);
       const entry = ensureToolEntry({ outputIndex, itemId, callId });
       const name = asNonEmptyString(chunk.name);
       if (name && !entry.name) entry.name = name;
-      const delta = typeof chunk.delta === 'string' ? chunk.delta : '';
+      const delta = diagnostics.argument(chunk.delta);
       if (delta) {
         entry.arguments += delta;
         callbacks.onChunk?.();
@@ -389,12 +466,13 @@ export async function readResponsesSseBody(
     }
 
     if (eventType === 'response.function_call_arguments.done') {
-      const outputIndex = asNumber(chunk.output_index);
+      const outputIndex = chunk.output_index;
       const itemId = asNonEmptyString(chunk.item_id);
       const callId = asNonEmptyString(chunk.call_id);
       const entry = ensureToolEntry({ outputIndex, itemId, callId });
       const name = asNonEmptyString(chunk.name);
       if (name) entry.name = name;
+      diagnostics.argument(chunk.arguments);
       if (typeof chunk.arguments === 'string') {
         if (chunk.arguments !== entry.arguments) callbacks.onChunk?.();
         entry.arguments = chunk.arguments;
@@ -418,13 +496,14 @@ export async function readResponsesSseBody(
     if (eventType === 'response.output_item.done') {
       const item = asRecord(chunk.item);
       if (item?.type === 'function_call') {
-        const outputIndex = asNumber(chunk.output_index);
+        const outputIndex = chunk.output_index;
         const itemId = asNonEmptyString(item.id);
-        const callId = asNonEmptyString(item.call_id) || itemId;
+        const callId = asNonEmptyString(item.call_id);
         const entry = ensureToolEntry({ outputIndex, itemId, callId });
-        if (callId) entry.id = callId;
+        if (!entry.id && itemId) entry.id = itemId;
         const name = asNonEmptyString(item.name);
         if (name) entry.name = name;
+        diagnostics.argument(item.arguments);
         if (typeof item.arguments === 'string') {
           if (item.arguments !== entry.arguments) callbacks.onChunk?.();
           entry.arguments = item.arguments;
@@ -455,7 +534,7 @@ export async function readResponsesSseBody(
   };
 
   await readModelSseLines(response.body, {
-    signal: callbacks.signal, processLine,
+    signal: callbacks.signal, diagnostics, processEvent,
     isDone: () => receivedDone || !!completedResponse,
     snapshot: () => ({ receivedDone, finishReason, calls: [...toolCalls.values()] }),
   });
@@ -497,7 +576,8 @@ export async function readResponsesSseBody(
   if (orderedCalls.length) message.tool_calls = orderedCalls;
 
   const resolvedFinishReason: LlmFinishReason =
-    finishReason || (!completedResponse && !receivedDone ? 'interrupted' : orderedCalls.length ? 'tool_calls' : 'stop');
+    orderedCalls.length && diagnostics.damaged ? 'interrupted'
+      : finishReason || (!completedResponse && !receivedDone ? 'interrupted' : orderedCalls.length ? 'tool_calls' : 'stop');
   const data: Record<string, unknown> = {
     choices: [{ message, finish_reason: resolvedFinishReason }],
     ...(usage ? { usage } : {}),

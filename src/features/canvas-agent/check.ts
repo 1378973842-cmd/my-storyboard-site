@@ -11926,6 +11926,56 @@ try {
   assert.equal(sseUsage.completion_tokens, 30);
   assert.equal(sseUsage.cache_read_input_tokens, 80);
 
+  {
+    const prefix = '{"cards":[{', middle = '"mode":"plan","context":"竹林对决"', suffix = '}]}';
+    const frame = (chunk: object) => 'data: ' + JSON.stringify(chunk) + '\r\n\r\n';
+    const chat = (args: unknown, index = 0, id?: string) => frame({ choices: [{ delta: { tool_calls: [
+      { index, id, function: { name: 'ask_user', arguments: args } },
+    ] } }] });
+    const done = 'data: [DONE]\r\n\r\n';
+    const warnings: string[] = [];
+    const warn = console.warn;
+    try {
+      console.warn = (...args) => { warnings.push(args.join(' ')); };
+      // 中间缺块时首尾恰好组成 {"cards":[{}]}。跨网络块拆开 CRLF，还要保留事件名。
+      const chatBody = makeSseStream([chat(prefix, 0, 'q'), 'data: {"choices":\r', '\n: heartbeat\r\ndata:',
+        chat(middle).slice('data: {"choices":'.length), chat(suffix), done]);
+      const responsesBody = makeSseStream([
+        frame({type:'response.output_item.added',output_index:0,item:{type:'function_call',id:'item',call_id:'q',name:'ask_user',arguments:prefix}}),
+        'event: response.function_call_arguments.delta\ndata: {"output_index":0,\ndata: "delta":' + JSON.stringify(middle) + '}\n\n',
+        frame({type:'response.function_call_arguments.delta',output_index:0,delta:suffix}),
+        frame({type:'response.output_item.done',output_index:0,item:{type:'function_call',id:'item'}}), done,
+      ]);
+      for (const parsed of [await readLlmResponseBody(chatBody), await readResponsesSseBody(responsesBody)]) {
+        assert.deepEqual(parseToolCalls(parsed.data).map(t => [t.id, t.function.arguments]), [['q', prefix + middle + suffix]]);
+      }
+      assert.deepEqual(warnings, []);
+      const broken = await readLlmResponseBody(makeSseStream([
+        chat(prefix,0,'private-id'), 'data: {private-json}\n\n', chat({ text:'private-arg' }),
+        chat('',0,'private-other'), chat('',1,'private-id'), chat(suffix), done,
+      ]));
+      assert.equal((broken.data.choices as {finish_reason:string}[])[0].finish_reason, 'interrupted');
+      const invalid = await readResponsesSseBody(makeSseStream([
+        frame({type:'response.output_item.added',output_index:0,item:{type:'function_call',call_id:'private-id',name:'ask_user',arguments:prefix}}),
+        'data: private-json\n\n', frame({type:'response.function_call_arguments.delta',output_index:0,delta:{private:true}}),
+        frame({type:'response.function_call_arguments.delta',output_index:0,call_id:'private-other',delta:suffix}),
+        frame({type:'response.function_call_arguments.delta',output_index:1,call_id:'private-id',delta:''}), done,
+      ]));
+      assert.equal((invalid.data.choices as {finish_reason:string}[])[0].finish_reason, 'interrupted');
+      assert.equal(warnings.length, 2);
+      for (const warning of warnings) {
+        assert.match(warning, /SSE anomalies/);
+        assert.doesNotMatch(warning, /private|cards|ask_user|竹林/);
+        assert.deepEqual(JSON.parse(warning.slice(warning.indexOf('{'))), {
+          argumentFragments:2, argumentChars:prefix.length + suffix.length, jsonErrors:1, nonStringArguments:1, indexChanges:1, idChanges:1,
+        });
+      }
+    } finally {
+      console.warn = warn;
+    }
+    console.log('[P3.5b] Chat / Responses 多行 data 还原完整计划、异常分片计数脱敏与残缺调用拦截 PASS');
+  }
+
   // 5.2 多个 function_call 分片拼装
   const toolSseRes = makeSseStream([
     'data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_0","type":"function_call","call_id":"call_a","name":"search_canvas_nodes"}}\n\n',
@@ -12904,7 +12954,8 @@ try {
         return (await response.json() as { taskProgress?: import('./types').TaskProgress }).taskProgress;
       };
       return { history, chat };
-      async function chat(body: Record<string, unknown>, fixture = '', question?: Record<string, unknown>) {
+      async function chat(body: Record<string, unknown>, fixture = '', question?: Record<string, unknown> | Record<string, unknown>[]) {
+        let attempt = 0;
         const original = globalThis.Response;
         try {
           if (fixture) globalThis.Response = class extends original {
@@ -12916,7 +12967,7 @@ try {
                 if (question) {
                   choice.finish_reason = 'tool_calls';
                   choice.message.tool_calls = [{ id: 'ask-keep', type: 'function',
-                    function: { name: 'ask_user', arguments: JSON.stringify({ cards: [question] }) } }];
+                    function: { name: 'ask_user', arguments: JSON.stringify({ cards: [Array.isArray(question) ? question[attempt++] : question] }) } }];
                 }
                 data = JSON.stringify(response);
               }
@@ -13109,6 +13160,74 @@ try {
         await fresh('先问我这次的设计需求',{question:'什么风格？'},'text');
         console.log('[P3.5a] 实际路由缺 mode 一跳成卡，实拍缺图 0 模型 0 建板，概念款和已有参考图放行 PASS');
       }
+      async function checkPlanRequests() {
+        const originalPrepare = TurnPreflight.prototype.prepare;
+        type Tool = import('./types').AIToolDefinition;
+        const requests: { system: string; tools: Tool[]; effort: unknown }[] = [];
+        const originalAsk = structuredClone(allCanvasAITools.find(t => t.function.name === 'ask_user')!);
+        const model = 'moonshot:kimi-k3.1-pro';
+        const start = () => {
+          const board = createCanvas({ title: '计划出站' }, { userId });
+          const thread = createCanvasAgentConversation(guardDb, userId, board.id, '计划出站');
+          return { thread, ...mediaFixture(board, thread) };
+        };
+        const assertPlan = ({ tools }: typeof requests[number]) => {
+          assert.deepEqual(tools.map(t => t.function.name), ['ask_user']);
+          const fn = tools[0].function;
+          assert.equal((fn as { strict?: boolean }).strict, false);
+          const cards = fn.parameters.properties!.cards;
+          assert.deepEqual([cards.minItems, cards.maxItems], [1, 1]);
+          assert.deepEqual(cards.items!.required, ['mode', 'context']);
+          const props = cards.items!.properties!;
+          assert.deepEqual(Object.keys(props).sort(), ['context', 'mode', 'spec']);
+          assert.deepEqual(props.mode.enum, ['plan']);
+          assert.equal((props.context as { minLength?: number }).minLength, 1);
+          assert.deepEqual(Object.keys(props.spec.properties!).sort(), ['duration','model','ratio','resolution','steps','title']);
+          assert.doesNotMatch(JSON.stringify(fn), /upload|options|placeholder|node_key|question/i);
+        };
+        try {
+          // 截取真实路由完成预检后的请求，不替换工具选择、预算或组装逻辑。
+          TurnPreflight.prototype.prepare = async function (...args) {
+            const body = await originalPrepare.apply(this, args);
+            const system = (body.messages as {role:string; content:string}[]).find(m => m.role === 'system')!.content;
+            requests.push({ system, tools: structuredClone(body.tools as Tool[]), effort: body.reasoning_effort });
+            return body;
+          };
+          const { chat, thread } = start();
+          const plan = { mode:'plan', context:'成片目标：竹林对决。主要步骤：统一双人造型，分两段拍摄。交付规格：20 秒横屏。',
+            spec:{ title:'竹林对决', duration:20, ratio:'16:9' } };
+          await chat({model, message:'拍一个 20 秒双人武侠竹林对决短片：白衣剑客和黑衣刀客先对峙、再交手、最后定格收刀，保持两人服装和脸完全一致，16:9 横屏'},
+            '先确认分段安排。', [{}, plan]);
+          assert.equal(requests.length, 2);
+          for (const request of requests) {
+            assertPlan(request);
+            assert.equal(request.effort, 'high');
+            assert.doesNotMatch(request.system, /\[video_strategy\]/);
+            assert.match(request.system, /分段执行计划 · 待确认[\s\S]*覆盖[\s\S]*mode="plan"[\s\S]*禁止空对象[\s\S]*context[\s\S]*成片目标.*主要步骤.*交付规格.*20 秒.*跨段资产.*本地拼接/);
+          }
+          const trace = guardDb.prepare("SELECT args_json FROM canvas_agent_traces WHERE conversation_id=? AND kind='llm' ORDER BY seq")
+            .all(thread.id) as {args_json:string}[];
+          assert.deepEqual(trace.map(t => JSON.parse(t.args_json).phase), ['plan','repair']);
+          const { asks, askBinding } = listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!.metadata;
+          const card = (asks as AskCard[])[0];
+          assert.equal(card.context, plan.context);
+          await chat({model, askBinding, askAnswer:{ mode:'plan', cardId:card.id, selected:['同意开始'] }}, '已确认分段。');
+          assert.match(requests[2].system, /\[video_strategy\]/);
+          const regular = (request: typeof requests[number]) =>
+            assert.deepEqual(request.tools.find(t => t.function.name === 'ask_user')!.function.parameters, originalAsk.function.parameters);
+          regular(requests[2]);
+          await start().chat({model, message:'拍一条 10 秒竖屏雨夜悬疑预告'}, '确认单段。', {mode:'plan',context:'10 秒悬疑预告'});
+          assertPlan(requests.at(-1)!);
+          assert.equal(requests.at(-1)!.effort, 'low');
+          await start().chat({model, message:'做个45秒国风广告片，高级一点'}, '先确认主体。', {question:'产品是什么？'});
+          assert.equal(requests.at(-1)!.tools.length, 1);
+          regular(requests.at(-1)!);
+          assert.deepEqual(allCanvasAITools.find(t => t.function.name === 'ask_user'), originalAsk);
+        } finally {
+          TurnPreflight.prototype.prepare = originalPrepare;
+        }
+        console.log('[P3.5b] C4 plan/high、空卡一次纠偏、单段与分段计划出站约束、普通问卷与确认后制作策略 PASS');
+      }
       async function checkApprovalProgress(withPlan = false) {
         const board = createCanvas({title:'待批视频'}, {userId});
         const thread = createCanvasAgentConversation(guardDb,userId,board.id,'雨夜短片');
@@ -13277,6 +13396,7 @@ try {
         process.chdir(guardRoot);
         process.argv = argv.filter(arg => !arg.includes('check.ts'));
         await checkFirstCards();
+        await checkPlanRequests();
         await checkApprovalProgress();
         await checkApprovalProgress(true);
         for (const bad of [empty, incomplete]) await run([bad, { cards: [upload] }], true);

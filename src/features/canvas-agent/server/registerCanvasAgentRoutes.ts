@@ -43,7 +43,7 @@ import { assembleKnowledgeForTurn, selectKnowledgeForUse } from '../core/knowled
 import { declaredNodeIds, missingDeclaredNodes, missingNodeIds, type CanvasNodeLike } from '../core/declaredNodes.js';
 import { turnStatePrefix } from '../core/turnState.js';
 
-import type { ActionProposal, CanvasAction, CanvasNodeSnapshot } from '../types.js';
+import type { ActionProposal, AIToolDefinition, CanvasAction, CanvasNodeSnapshot } from '../types.js';
 import { appendCanvasAgentMessage, settleAskReply, discardPendingRunProposals, getOwnedCanvasAgentConversation, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, setAutoCanvasAgentConversationTitle, type CanvasAgentConversation } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
 import { AssetSpecError, authorizeEraseTurn, eraseApprovalCard, assertCreationSpec, AgentCanvasWrites, assertLedgerWriteAllowed, creationTitle, executeLiveTool, executionPlanOp, recentVideoReviews, groupedCreationOps, hasChangedRunConfig, productionDisplaySpec, productionDisplaySteps, type VideoReview, type LiveToolContext } from './liveToolExecutor.js';
@@ -398,6 +398,35 @@ export function pendingPlanContext(...args: Parameters<typeof pendingPlanCard>):
 // Claude 的缓存前缀独立存放，只追加到最后一条动态系统消息。
 export function appendTurnPricing(system: Record<string,unknown>, text: string, phase: string) {
   if (wantsPriceSummary(text,phase)) system.content = String(system.content) + mediaPriceSummary();
+}
+
+// 只投影本次出站参数。普通问卷、上传卡和并发会话继续使用注册表原件。
+function planOnlyAsk(tool: AIToolDefinition): AIToolDefinition {
+  const spec = tool.function.parameters.properties!.cards.items!.properties!.spec;
+  const { title, duration, ratio, resolution, model, steps } = spec.properties!;
+  const context = { type: 'string', minLength: 1, description: '必填 Markdown 正文，分成片目标、主要步骤、交付规格三段。' };
+  return {
+    ...tool,
+    function: {
+      ...tool.function,
+      description: '只提交一张执行计划卡。必须填写 mode="plan" 和非空 context，不能提交空对象。等待用户确认，不执行生成。',
+      parameters: {
+        type: 'object', required: ['cards'], additionalProperties: false,
+        properties: {
+          cards: {
+            type: 'array', minItems: 1, maxItems: 1,
+            items: {
+              type: 'object', required: ['mode', 'context'], additionalProperties: false,
+              properties: {
+                mode: { type: 'string', enum: ['plan'] }, context,
+                spec: { ...spec, properties: { title, duration, ratio, resolution, model, steps } },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
 }
 
 export function liveDecisionCalls(calls: ToolCall[], stoppedForDecision: boolean): ToolCall[] {
@@ -2307,7 +2336,7 @@ export function registerCanvasAgentRoutes(
       const postToolsEnabled = !process.argv.some((arg) => arg.includes('check.ts'));
       const allTurnTools = [...allCanvasAITools, ...runtimeInspectionTools, ...(postToolsEnabled ? postProductionTools : [])];
       const opening = turnMessages.at(-1) === initial;
-      const turnTools = reviewOnly ? allTurnTools.filter(tool => REVIEW_ONLY_TOOLS.has(tool.function.name))
+      const selectedTools = reviewOnly ? allTurnTools.filter(tool => REVIEW_ONLY_TOOLS.has(tool.function.name))
         : feedback?.repairAsk || (opening && (singlePlanFirst || clarifyFirst)) || splitPlanFirst || feedback?.repairPlan
         ? allCanvasAITools.filter(tool => tool.function.name === 'ask_user')
         : feedback?.repairTrigger
@@ -2329,6 +2358,9 @@ export function registerCanvasAgentRoutes(
             ((stageAllowedTools[stage] || []).includes(tool.function.name) || inspectionNames.has(tool.function.name) || (postToolsEnabled && postNames.has(tool.function.name)))
             && !(deterministicAnchorsCreated && stage === 'anchors' && tool.function.name === 'create_canvas_nodes')
           ));
+      const turnTools = (singlePlanFirst || splitPlanFirst || feedback?.repairPlan)
+        && selectedTools.length === 1 && selectedTools[0].function.name === 'ask_user'
+        ? [planOnlyAsk(selectedTools[0])] : selectedTools;
       const remaining = Math.max(0, MAX_TURN_TOOL_CALLS - usedToolCalls);
       const onUsage = (usedModel: string, usage: Record<string, unknown>) => {
         if (!db) return;
@@ -2897,14 +2929,13 @@ export function registerCanvasAgentRoutes(
       if (node.type === 'video') return [node];
       return activeMediaIds.has(id) && ['generator', 'image', 'imageRepairAgent', 'audio'].includes(node.type) ? [node] : [];
     });
-    // 单段出计划这一跳无需加载含“单段直接送审”的制作细则。
-    let videoRules = quoteOnly || singlePlanFirst || clarifyFirst ? '' : videoStrategyRules(
-      turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected || pendingPlanVideo || spec?.duration || splitPlanFirst || confirmedSplit),
+    // 计划首跳只确认范围，确认后再加载完整制作策略。
+    let videoRules = quoteOnly || singlePlanFirst || splitPlanFirst || clarifyFirst ? '' : videoStrategyRules(
+      turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected || pendingPlanVideo || spec?.duration || confirmedSplit),
       askAnswer ? [askAnswer] : askBatch, history,
     );
     if (videoRules) {
       videoRules += '\n目标为完整成片且多段全部完成，按分镜顺序直接调用本地免费 composite_video，保留源片、不覆盖锁定成片。单段不拼，额外付费另审。';
-      videoRules += splitInstruction;
       if (confirmedSplit) videoRules += '\n已确认分段拼接，按计划推进，不重复发计划卡，不合并为单个生成节点。';
       if (wakeSignature && wave.deferred.length) videoRules += '\n已建待接力节点（勿重复创建，只续接就绪项）：'
         + wave.deferred.map(row => row.id).join('、');
@@ -2934,12 +2965,13 @@ export function registerCanvasAgentRoutes(
     if (quoteOnly) videoRules += '\n本轮仅询价。按已知档位、总秒数和数量直接报价，不发计划卡、不建节点、不送审。';
     if (clarifyFirst) videoRules += '\n本轮需求主体还不明确。只简短回应一句并立即调用 ask_user，用一张轻量选择卡澄清品牌、产品或故事主体，允许自由填写。暂不写计划、建节点或送审。';
     if (productAnswer?.selected.includes(concept)) videoRules += '\n用户仅同意概念款试拍，外观为创意假设，不能声称还原实物。付费生成仍须审批。';
+    if (splitPlanFirst) videoRules += `\n[分段执行计划 · 待确认] 本轮覆盖默认的超时长单选卡、单段直出和普通问卷规则。只简短回应一句，立即单独调用一次 ask_user。cards 只放一张 mode="plan" 卡，禁止空对象。正文必须写入非空 context，按「成片目标」「主要步骤」「交付规格」三段写明 ${videoPlan.duration} 秒成片的分段安排（每段不超过 15 秒，总时长不变）、保持角色和场景一致所需的跨段资产与本地拼接。spec 提取标题、总时长和画幅，model 和 resolution 仅在用户明确指定时填写。省略 question、options、node_key、node_keys。先不写长提示词、不建节点、不送审，等用户同意。`;
     if (singlePlanFirst) videoRules += '\n[单段执行计划 · 待确认] 本轮优先采用先确认后制作流程，覆盖默认的单段直接送审规则。只简短回应一句，立即单独调用 ask_user，cards 只放一张 mode="plan"。context 按「成片目标」「主要步骤」「交付规格」分三段，spec 提取标题、时长、比例及明确指定的模型和分辨率。先不写长提示词、不建节点、不送审，等用户同意。';
     if (acceptedPlan?.id.startsWith('plan-video-')) videoRules += '\n单段计划已同意，按确认规格创建视频节点并用 trigger_skill_execution 送审。计划确认不等于批准付费。';
     if (existingVideoNode && !singlePlanFirst && !splitPlanFirst && !firstAnswer && /裁剪|裁掉|换字幕|去字幕|擦字幕|基于刚才/.test(turnMessage)) {
       videoRules += '\n本轮仅局部返修，不重复确认计划。付费擦除仍须明确授权。';
     }
-    if (!quoteOnly && !clarifyFirst && !singlePlanFirst && (videoRules || existingVideoNode || single?.node.type === 'video')) videoRules += '\n视频生成或导出只代表产物就绪。交付前对当前输出调用 view_video 核验，不得以链接或生成成功代替审片。';
+    if (!quoteOnly && !clarifyFirst && !singlePlanFirst && !splitPlanFirst && (videoRules || existingVideoNode || single?.node.type === 'video')) videoRules += '\n视频生成或导出只代表产物就绪。交付前对当前输出调用 view_video 核验，不得以链接或生成成功代替审片。';
     const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${turnGroups.context}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}${workspaceSignals}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(model);
     const anthropicCacheControl = {
