@@ -401,7 +401,7 @@ export function appendTurnPricing(system: Record<string,unknown>, text: string, 
 }
 
 // 只投影本次出站参数。普通问卷、上传卡和并发会话继续使用注册表原件。
-function planAsk(tool: AIToolDefinition, referenceCheck: boolean): AIToolDefinition {
+function planAsk(tool: AIToolDefinition, referenceCheck: boolean, singlePlan: boolean): AIToolDefinition {
   const { spec, question, options } = tool.function.parameters.properties!.cards.items!.properties!;
   const { title, duration, ratio, resolution, model, steps } = spec.properties!;
   const context = { type: 'string', minLength: 1, description: '必填 Markdown 正文，分成片目标、主要步骤、交付规格三段。' };
@@ -409,7 +409,7 @@ function planAsk(tool: AIToolDefinition, referenceCheck: boolean): AIToolDefinit
     type: 'object', required: ['mode', 'context'], additionalProperties: false,
     properties: {
       mode: { type: 'string', enum: ['plan'] }, context,
-      spec: { ...spec, properties: { title, duration, ratio, resolution, model, steps } },
+      spec: { ...spec, properties: { title, duration, ratio, resolution, model, ...(!singlePlan && { steps }) } },
     },
   };
   // 无图首跳允许模型改问实拍素材。计划本身仍须非空正文，修补轮只接受计划。
@@ -2286,6 +2286,8 @@ export function registerCanvasAgentRoutes(
       && !continueJobId && !regenerate && !requestedPlaybookId && !pendingAsks.length && !reviewTurn && !videoPlan.defaultSplit
       && !videoPlan.issue && !directIntent && singleVideoPlanIntent(turnMessage);
     const planFirst = singlePlanFirst || splitPlanFirst || planAnswer?.selected[0] === '修改意见';
+    // 单段卡和修补跳共用 plan-video- 判定，任务步骤由 videoSteps 按真实节点投影。
+    const singlePlan = singlePlanFirst || (planAnswer?.selected[0] === '修改意见' && planAnswer.cardId.startsWith('plan-video-'));
     // 服务端只核对可用素材；是否必须还原特定外观由模型判断，未答卡不代表接受概念款。
     const briefTurn = firstAnswer
       ? !firstAnswer.skipped && !uploadRefs && !conceptSelected
@@ -2374,7 +2376,7 @@ export function registerCanvasAgentRoutes(
           ));
       const turnTools = (singlePlanFirst || splitPlanFirst || feedback?.repairPlan)
         && selectedTools.length === 1 && selectedTools[0].function.name === 'ask_user'
-        ? [planAsk(selectedTools[0], opening && referenceCheck)] : selectedTools;
+        ? [planAsk(selectedTools[0], opening && referenceCheck, singlePlan)] : selectedTools;
       const remaining = Math.max(0, MAX_TURN_TOOL_CALLS - usedToolCalls);
       const onUsage = (usedModel: string, usage: Record<string, unknown>) => {
         if (!db) return;
@@ -5716,7 +5718,6 @@ export function registerCanvasAgentRoutes(
         publishAsks();
       } else if (planCard) {
         // 不采用模型生成的卡 ID，也不把 Markdown 摘要再次拼入聊天正文。
-        const singlePlan = singlePlanFirst || (planAnswer?.selected[0] === '修改意见' && planAnswer.cardId.startsWith('plan-video-'));
         asks = [{ ...planCard, id: (singlePlan ? 'plan-video-' : 'plan-') + (turnId || crypto.randomUUID()) }];
         syncPlan(asks[0],false);
         persistedText = planOpeningText(execution.state, safeFirstText);

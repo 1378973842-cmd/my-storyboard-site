@@ -13437,7 +13437,7 @@ try {
           const thread = createCanvasAgentConversation(guardDb, userId, board.id, '计划出站');
           return { thread, ...mediaFixture(board, thread) };
         };
-        const assertPlan = ({ tools }: typeof requests[number], referenceCheck = false) => {
+        const assertPlan = ({ tools }: typeof requests[number], kind: 'single' | 'split', referenceCheck: boolean) => {
           assert.deepEqual(tools.map(t => t.function.name), ['ask_user']);
           const fn = tools[0].function;
           assert.equal((fn as { strict?: boolean }).strict, false);
@@ -13457,7 +13457,14 @@ try {
           assert.deepEqual(Object.keys(props).sort(), ['context', 'mode', 'spec']);
           assert.deepEqual(props.mode.enum, ['plan']);
           assert.equal((props.context as { minLength?: number }).minLength, 1);
-          assert.deepEqual(Object.keys(props.spec.properties!).sort(), ['duration','model','ratio','resolution','steps','title']);
+          const fields = props.spec.properties!;
+          if (kind === 'single') {
+            assert.deepEqual(Object.keys(fields).sort(), ['duration','model','ratio','resolution','title']);
+            assert.doesNotMatch(JSON.stringify(fn), /steps/i);
+          } else {
+            assert.deepEqual(Object.keys(fields).sort(), ['duration','model','ratio','resolution','steps','title']);
+            assert.deepEqual(fields.steps, originalAsk.function.parameters.properties!.cards.items!.properties!.spec.properties!.steps);
+          }
           assert.doesNotMatch(JSON.stringify(plan), /upload|options|placeholder|node_key|question/i);
         };
         try {
@@ -13475,7 +13482,7 @@ try {
             '先确认分段安排。', [{}, plan]);
           assert.equal(requests.length, 2);
           for (const request of requests) {
-            assertPlan(request, request === requests[0]);
+            assertPlan(request, 'split', request === requests[0]);
             assert.equal(request.effort, 'high');
             assert.doesNotMatch(request.system, /\[video_strategy\]/);
             assert.match(request.system, /分段执行计划 · 待确认[\s\S]*覆盖[\s\S]*mode="plan"[\s\S]*禁止空对象[\s\S]*context[\s\S]*成片目标.*主要步骤.*交付规格.*20 秒.*跨段资产.*本地拼接/);
@@ -13486,14 +13493,29 @@ try {
           const { asks, askBinding } = listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!.metadata;
           const card = (asks as AskCard[])[0];
           assert.equal(card.context, plan.context);
+          assert.doesNotMatch(card.id, /^plan-video-/);
           await chat({model, askBinding, askAnswer:{ mode:'plan', cardId:card.id, selected:['同意开始'] }}, '已确认分段。');
           assert.match(requests[2].system, /\[video_strategy\]/);
           const regular = (request: typeof requests[number]) =>
             assert.deepEqual(request.tools.find(t => t.function.name === 'ask_user')!.function.parameters, originalAsk.function.parameters);
           regular(requests[2]);
-          await start().chat({model, message:'拍一条 10 秒竖屏雨夜悬疑预告'}, '确认单段。', {mode:'plan',context:'10 秒悬疑预告'});
-          assertPlan(requests.at(-1)!, true);
-          assert.equal(requests.at(-1)!.effort, 'low');
+          const single = start();
+          const offset = requests.length;
+          const spec = { title:'雨夜悬疑', duration:10, ratio:'9:16' };
+          await single.chat({model:'auto', message:'拍一条 10 秒竖屏雨夜悬疑预告'}, '确认单段。',
+            [{}, {mode:'plan', context:'雨巷人影逼近，骤暗收尾。', spec}]);
+          const singleHops = requests.slice(offset);
+          assert.deepEqual(singleHops.map(h => h.effort), ['low', 'high']);
+          assertPlan(singleHops[0], 'single', true);
+          assertPlan(singleHops[1], 'single', false);
+          const [[repaired]] = single.askEvents;
+          assert.match(repaired.id, /^plan-video-/);
+          assert.deepEqual(repaired.spec, spec);
+          // 正文偶发缺段且没有 steps 时，画布节点仍能回落到原文和规格。
+          const [node] = getCanvas(single.thread.canvas_id, false, {userId}).nodes as CanvasNodeSnapshot[];
+          assert.equal(node.planCardId, repaired.id);
+          assert.equal(node.text, '成片目标\n雨夜悬疑\n\n主要步骤\n雨巷人影逼近，骤暗收尾。\n\n交付规格\n10 秒 · 9:16');
+          console.log('[P4.4a] 单段首跳与修补跳省略 steps，缺段回落正常，分段保留完整步骤 Schema PASS');
           await start().chat({model, message:'做个45秒国风广告片，高级一点'}, '先确认主体。', {question:'产品是什么？'});
           assert.equal(requests.at(-1)!.tools.length, 1);
           regular(requests.at(-1)!);
@@ -13608,6 +13630,7 @@ try {
           const card = events.find(e=>e.type==='ask')?.asks[0];
           assert.equal(card?.mode,'plan');
           assert.match(card.id,/^plan-video-/);
+          assert.deepEqual(card.spec, plan.spec);
           const trace = guardDb.prepare("SELECT args_json FROM canvas_agent_traces WHERE conversation_id=? AND kind='llm' ORDER BY rowid LIMIT 1")
             .get(thread.id) as {args_json:string};
           const {phase,reasoningEffort} = JSON.parse(trace.args_json);
@@ -13668,6 +13691,7 @@ try {
         assert.deepEqual(events.at(-1).taskProgress,history);
         assert.equal(placeProgress(placeProgress([],offered.id,pending),offered.id,history).length,1);
         if (withPlan) {
+          assert.deepEqual(history.steps.map(step => step.id), ['prep','video','deliver']);
           assert.equal(planNodes().length,1);
           assert.deepEqual([planNodes()[0].id,planNodes()[0].planConfirmed,planNodes()[0].planVersion],[firstId,true,2]);
           const tools = offered.metadata.turnToolMessages as Array<{content:string;role:string;sourceProvider?:string}>;
