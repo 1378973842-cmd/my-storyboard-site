@@ -212,7 +212,7 @@ export function AskPager({
                   ? picked.includes(item.label) ? picked.filter(label => label !== item.label) : [...picked, item.label]
                   : [item.label];
                 const concept = cards.length === 1 && card.id.startsWith('product-photo-')
-                  && item.label === '先按概念款试拍' && !images.length && !draft.trim();
+                  && item.label.includes('先按概念款试拍') && !images.length && !draft.trim();
                 remember({ ...current, selected, ...(card.mode === 'multiple' && draft ? { input: draft } : {}) }, concept);
               }}
             ><i aria-hidden="true">{String.fromCharCode(65 + order)}</i><span>{item.label}</span></button>

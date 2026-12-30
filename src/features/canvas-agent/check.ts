@@ -783,6 +783,22 @@ async function checkPlanApproval() {
     captureThinking: () => {}, visibleText: () => '', closingPrompt: '', hadToolExecution: () => false,
     executeTool: async () => assert.fail('纠偏期间不得执行同批写操作'),
   };
+  const broken = { id:'broken', function:{name:'ask_user', arguments:'{"cards":['} };
+  const noRepair = async () => assert.fail('混批或预算不足时禁止重试');
+  for (const batch of [[create, broken], [broken, trigger], [broken, { id:'missing', function:{name:'',arguments:'{}'} }]]) {
+    await assert.rejects(runLiveReactEngine({ ...retryDeps, first:response(batch), callTurnModel:noRepair }), /模型工具调用参数不完整/);
+  }
+  const brokenAsk = { ...retryDeps, first:response([broken]) };
+  await assert.rejects(runLiveReactEngine({ ...brokenAsk, canRequestTools:()=>false, callTurnModel:noRepair }), /模型工具调用参数不完整/);
+  await assert.rejects(runLiveReactEngine({ ...brokenAsk, callTurnModel:async()=>response([create]) }), /提问卡生成失败/);
+  const fixedAsk = await runLiveReactEngine({ ...brokenAsk, async callTurnModel(history, tools, _signal, _thinking, feedback) {
+    assert.ok(tools && feedback?.failed && feedback.repairAsk && !feedback.repairPlan);
+    assert.match(String(history.at(-1)?.content), /ask_user.*JSON/);
+    assert.ok(!history.some(m => m.tool_calls || m.role === 'tool'));
+    return response([ask([{mode:'text',question:'拍什么？'}])]);
+  } });
+  assert.equal(fixedAsk.stopReason,'ask');
+  assert.deepEqual(fixedAsk.messages,[]);
   const repaired = await runLiveReactEngine({
     ...retryDeps,
     async callTurnModel(history, useTools, _signal, _thinking, feedback) {
@@ -5496,6 +5512,7 @@ assert.equal(HOME_AGENT_LAUNCH_EVENT, 'canvas-agent:launch-from-home');
 assert.match(approvalPanelSource, /consumePendingHomeAgentLaunch/);
 assert.match(approvalPanelSource, /HOME_AGENT_LAUNCH_EVENT/);
 const askPagerSource = readFileSync(new URL('./ui/AskPager.tsx', import.meta.url), 'utf8');
+const conceptWithDetail = '先按概念款试拍：不代表真实产品外观，后续可替换';
 assert.match(askPagerSource, /询问中…/);
 // P1.2.1：执行实际 JSX 的翻页、输入与提交回调。只模拟本地 hooks 和文件选择器，不访问网络。
 async function checkAskPagerNavigation() {
@@ -5581,6 +5598,12 @@ async function checkAskPagerNavigation() {
     ['b', [], undefined, true, undefined],
     ['c', ['胶片'], '暖调', undefined, 'ref.png'],
   ]);
+  state.length = 0;
+  cards.splice(0,cards.length,{ id:'product-photo-coffee', mode:'single', question:'有实拍图吗？',
+    options:[{type:'text',label:conceptWithDetail}] });
+  render();
+  click('选项');
+  assert.deepEqual(submissions[1]?.[0]?.selected,[conceptWithDetail]);
   console.log('[P1.2.1] 询问卡自由翻页、跨页选项/文本/图片、必填拦截与整组提交通过');
 }
 await checkAskPagerNavigation();
@@ -13243,6 +13266,63 @@ try {
           assert.ok(events.some(e => e.log?.name === name && e.log.state === 'failed' && e.log.label === meta.error));
         }
       }
+      async function checkAskJsonRepair() {
+        // 19:19 Trace 原文。第二跳独立生成计划，不从第一跳补括号。
+        const broken = String.raw`{"cards": [{"mode": "plan", "context": "### 成片目标\n制作一条 10 秒竖屏雨夜悬疑预告，以冷蓝雨幕、狭窄巷道和若即若离的人影营造压迫感，结尾用突发黑场与一声突兀响动留下悬念。\n\n### 主要步骤\n先确定雨夜光影与镜头节奏，再生成连贯单段影像：积水反光开场，镜头推进捕捉远处人影，近景细节打断视线，最终在门缝微光处骤暗。保留环境雨声与低频氛围，不额外添加人物台词。\n\n### 交付规格\n单段 10 秒竖屏成片，画幅 9:16；整体写实电影感、低照度但主体可辨，适合作为悬疑短片预告。", "spec": {"title": "雨夜悬疑预告", "duration": 10, "ratio": "9:16", "steps": [{"id": "rain_trailer", "phase": "video", "label": "预告", "action": "生成雨夜巷道、神秘人影与门缝骤暗收尾的10秒竖屏悬疑预告", "count": 1}]}]`;
+        assert.equal(broken.length,456);
+        assert.throws(()=>JSON.parse(broken),SyntaxError);
+        const context = '成片目标：雨夜悬疑。主要步骤：人影逼近，骤暗收尾。交付规格：10 秒竖屏。';
+        const valid = JSON.stringify({cards:[{mode:'plan',context,spec:{title:'雨夜预告',duration:10,ratio:'9:16'}}]});
+        const fast = 'moonshot:kimi-k3.1-pro-highspeed';
+        const strong = 'moonshot:kimi-k3.1-pro';
+        const failure = '模型工具调用参数不完整，本批工具未执行，请重试。';
+        try {
+          for (const [model, success] of [['auto',true],['auto',false],[fast,true]] as const) {
+            const board = createCanvas({title:'雨夜预告'},{userId});
+            const thread = createCanvasAgentConversation(guardDb,userId,board.id,'雨夜预告');
+            let hops = 0;
+            globalThis.Response = class extends original {
+              constructor(data?: BodyInit | null, init?: ResponseInit) {
+                if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
+                  const retry = ++hops === 2;
+                  const call = {index:0,id:'ask-rain-'+hops,type:'function',function:{name:'ask_user',arguments:retry && success ? valid : broken}};
+                  const chunk = {choices:[{delta:{tool_calls:[call]},finish_reason:retry && success ? 'tool_calls' : 'stop'}]};
+                  data = 'data: '+JSON.stringify(chunk)+'\n\ndata: [DONE]\n\n';
+                  init = {headers:{'Content-Type':'text/event-stream'}};
+                }
+                super(data,init);
+              }
+            };
+            const res = await fetch(baseUrl+'/api/canvas-agent/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({canvasId:board.id,conversationId:thread.id,model,message:'拍一条 10 秒竖屏雨夜悬疑预告'})});
+            const events = (await res.text()).split('\n').filter(l=>l.startsWith('data: ')).map(l=>JSON.parse(l.slice(6)));
+            const meta = listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!.metadata;
+            const rows = guardDb.prepare('SELECT kind,args_json,ok,error FROM canvas_agent_traces WHERE conversation_id=? ORDER BY seq')
+              .all(thread.id) as {kind:string;args_json:string;ok:number;error:string}[];
+            assert.equal(hops,2,String(meta.error || '仅允许一次修补'));
+            assert.deepEqual(rows.map(r=>r.kind),['llm','tool','llm','tool']);
+            assert.deepEqual(rows.filter(r=>r.kind==='llm').map(r=>{
+              const a = JSON.parse(r.args_json);
+              return [a.requestedModel,a.resolvedModel,a.phase,a.reasoningEffort];
+            }),[[model,fast,'execute','low'],[model,model==='auto'?strong:fast,'repair','high']]);
+            assert.equal(rows[1].args_json,broken);
+            assert.equal(rows[1].ok,0);
+            assert.equal(rows[3].ok,Number(success));
+            assert.ok(events.some(e=>e.log?.id==='ask-rain-1' && e.log.state==='dismissed'));
+            assert.deepEqual(events.filter(e=>e.type==='error').map(e=>e.error),success?[]:[failure]);
+            assert.equal(events.filter(e=>e.type==='ask').length,Number(success));
+            assert.equal(meta.error,success?undefined:failure);
+            if (success) {
+              assert.equal((meta.asks as AskCard[])[0].mode,'plan');
+              assert.equal((meta.asks as AskCard[])[0].context,context);
+            } else {
+              assert.equal(rows[3].error,failure);
+              assert.equal(getCanvas(board.id,false,{userId}).nodes.length,0);
+            }
+          }
+        } finally { globalThis.Response = original; }
+        console.log('[P4.3b] 19:19 残缺 JSON 仅修补一次、自动 fast→strong、手动固定、二次失败落库、混批零执行 PASS');
+      }
       async function checkFirstCards() {
         const board = createCanvas({title:'新品实拍'}, {userId});
         const thread = createCanvasAgentConversation(guardDb,userId,board.id,'实拍选择');
@@ -13251,7 +13331,7 @@ try {
         const last = () => listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!.metadata;
         const llms = () => guardDb.prepare("SELECT args_json FROM canvas_agent_traces WHERE conversation_id=? AND kind='llm'")
           .all(thread.id) as {args_json:string}[];
-        const concept = '先按概念款试拍';
+        const concept = conceptWithDetail;
         const prepare = TurnPreflight.prototype.prepare;
         const systems: string[] = [];
         try {
@@ -13293,6 +13373,7 @@ try {
           assert.ok(!(last().asks as AskCard[] | undefined)?.length && !last().proposal);
           const tea = await askPhoto('请为我家新出的茶拍一条15秒广告，直接开生成，不要背景音乐','能上传茶叶包装实拍图吗？');
           await chat({askBinding:tea.askBinding,askAnswers:[{cardId:tea.cardId,mode:'single',selected:[],skipped:true}]},'已暂停。');
+          assert.equal(JSON.parse(llms().at(-1)!.args_json).tools,false);
           assert.equal(getCanvas(board.id,false,{userId}).nodes.length,0);
           assert.ok(!last().proposal);
           const photo = '/uploads/canvas/coffee.png';
@@ -13311,13 +13392,14 @@ try {
           await follow({ message:'做个广告，高级一点' },'先确认一下主体。',{mode:'text',question:'想拍什么？'});
           const brief = listCanvasAgentMessages(guardDb,userId,session.id).at(-1)!.metadata;
           await follow({askBinding:brief.askBinding,askAnswer:{cardId:(brief.asks as AskCard[])[0].id,mode:'text',input:'店里爆款猫砂盆',selected:[]}},
-            '需要先了解外观。',{mode:'single',question:'可以上传猫砂盆的实拍图吗？',options:[concept]});
+            '需要先了解外观。',{mode:'single',question:'可以上传猫砂盆的实拍图吗？',options:['先按概念款试拍']});
           assert.match(systems.at(-1)!,/\[实拍参考\]/);
           const reply = listCanvasAgentMessages(guardDb,userId,session.id).at(-1)!.metadata;
           assert.match((reply.asks as AskCard[])[0].id,/^product-photo-/);
           assert.ok(!reply.proposal);
         } finally { TurnPreflight.prototype.prepare = prepare; }
         console.log('[P4.3] B 无图交由 fast 模型提问、上传与概念款、跳过不生成、本轮附图和画布图放行 PASS');
+        console.log('[P4.3b] 商品卡带后缀打标、AskPager 一键概念款、跳过禁用工具且零建板 PASS');
         const quote = createCanvas({title:'询价'}, {userId});
         const quoteSession = createCanvasAgentConversation(guardDb,userId,quote.id,'询价');
         await mediaFixture(quote,quoteSession).chat({message:'做一条45秒广告片多少钱'},'按秒估算。');
@@ -13789,6 +13871,7 @@ try {
         process.argv = argv.filter(arg => !arg.includes('check.ts'));
         await checkFirstCards();
         await checkPlanRequests();
+        await checkAskJsonRepair();
         await checkAutoModelRoute();
         await checkApprovalProgress();
         await checkApprovalProgress(true);

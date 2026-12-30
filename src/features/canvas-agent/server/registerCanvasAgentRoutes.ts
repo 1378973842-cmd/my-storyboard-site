@@ -1332,6 +1332,7 @@ export function registerCanvasAgentRoutes(
       : [];
     const productAnswer = firstAnswer?.cardId.startsWith('product-photo-') ? firstAnswer : undefined;
     const concept = '先按概念款试拍';
+    const conceptSelected = productAnswer?.selected.some(item => item.includes(concept));
     const stageData = db && conversation
       ? readConversationStageData(db, req.authUser?.id || '', conversation.id)
       : { stage: '', facts: {} };
@@ -2286,7 +2287,7 @@ export function registerCanvasAgentRoutes(
     const planFirst = singlePlanFirst || splitPlanFirst || planAnswer?.selected[0] === '修改意见';
     // 服务端只核对可用素材；是否必须还原特定外观由模型判断，未答卡不代表接受概念款。
     const briefTurn = firstAnswer
-      ? !firstAnswer.skipped && !uploadRefs && !productAnswer?.selected.includes(concept)
+      ? !firstAnswer.skipped && !uploadRefs && !conceptSelected
         && ['single', 'multiple', 'text', 'upload'].includes(firstAnswer.mode) && !stageData.taskSpec && !existingVideoNode
       : clarifyFirst || planFirst || explicitProductionSkill || isCreativeBrief(turnMessage);
     const referenceCheck = briefTurn && !automatic && !continueJobId && !reviewTurn && !directIntent && !quoteOnly
@@ -2978,7 +2979,7 @@ export function registerCanvasAgentRoutes(
     if (handoff) videoRules += `\n正式交付时在最终正文中附一次 [作品标题](${handoff})，标题用实际作品名。只检查、待修或失败时不要附交付链接。`;
     if (quoteOnly) videoRules += '\n本轮仅询价。按已知档位、总秒数和数量直接报价，不发计划卡、不建节点、不送审。';
     if (clarifyFirst) videoRules += '\n本轮需求主体还不明确。只简短回应一句并立即调用 ask_user，用一张轻量选择卡澄清品牌、产品或故事主体，允许自由填写。暂不写计划、建节点或送审。';
-    if (productAnswer?.selected.includes(concept)) videoRules += '\n用户仅同意概念款试拍，外观为创意假设，不能声称还原实物。付费生成仍须审批。';
+    if (conceptSelected) videoRules += '\n用户仅同意概念款试拍，外观为创意假设，不能声称还原实物。付费生成仍须审批。';
     if (splitPlanFirst) videoRules += `\n[分段执行计划 · 待确认] 本轮覆盖默认的超时长单选卡、单段直出和普通问卷规则。只简短回应一句，立即单独调用一次 ask_user。cards 只放一张 mode="plan" 卡，禁止空对象。正文必须写入非空 context，按「成片目标」「主要步骤」「交付规格」三段写明 ${videoPlan.duration} 秒成片的分段安排（每段不超过 15 秒，总时长不变）、保持角色和场景一致所需的跨段资产与本地拼接。spec 提取标题、总时长和画幅，model 和 resolution 仅在用户明确指定时填写。省略 question、options、node_key、node_keys。先不写长提示词、不建节点、不送审，等用户同意。`;
     if (singlePlanFirst) videoRules += '\n[单段执行计划 · 待确认] 本轮优先采用先确认后制作流程，覆盖默认的单段直接送审规则。只简短回应一句，立即单独调用 ask_user，cards 只放一张 mode="plan"。context 按「成片目标」「主要步骤」「交付规格」分三段，spec 提取标题、时长、比例及明确指定的模型和分辨率。先不写长提示词、不建节点、不送审，等用户同意。';
     if (acceptedPlan?.id.startsWith('plan-video-')) videoRules += '\n单段计划已同意，按确认规格创建视频节点并用 trigger_skill_execution 送审。计划确认不等于批准付费。';
@@ -5509,7 +5510,7 @@ export function registerCanvasAgentRoutes(
       );
       // 沿用 AskPager 的上传入口与一键概念款回执，问题和选项由模型生成。
       if (referenceCheck && asks.length === 1 && asks[0].mode === 'single'
-        && asks[0].options.some(o => o.type === 'text' && o.label === concept)) {
+        && asks[0].options.some(o => o.type === 'text' && o.label.includes(concept))) {
         asks[0].id = 'product-photo-' + turnId;
       }
       if (!asks.length && /\{\{\s*ask_user|question\s*=/.test(rawSafeFirstText)) {

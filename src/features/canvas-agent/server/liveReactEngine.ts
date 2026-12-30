@@ -428,6 +428,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   let unexecutedClaimRetried = false;
   let unfulfilledNarrationNudgeCount = 0;
   let rejectedPlans = 0;
+  let repairingAskJson = false;
   let repairingDecision: 'ask_user' | 'trigger_skill_execution' | undefined;
   let closingCorrection: Record<string, unknown>[] = [];
   const failures = new Map<string, { category: string; count: number }>();
@@ -473,20 +474,34 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         ? runFailure('已重试 1 次，模型输出中断或被截断，未提交审批。')
         : '模型输出中断或被截断，本批工具未执行，请重试。');
     }
+    const hardLimit = (deps.contextRemaining?.() ?? 1) <= 0.10;
     const rawCalls = choice?.message?.tool_calls;
+    let parseFailed = false;
     if ((rawCalls && rawCalls.length !== calls.length) || calls.some((call) => {
       try {
         const args = JSON.parse(call.function.arguments);
         return !call.function.name.trim() || !args || typeof args !== 'object' || Array.isArray(args);
       } catch {
+        parseFailed = true;
         return true;
       }
     })) {
+      // 仅纯提问批次可重发一次。残缺参数只留在诊断 Trace，不回填工具历史。
+      if (parseFailed && calls.every(call => call.function.name === 'ask_user')
+        && !repairingAskJson && !repairingDecision && !rejectedPlans && !hardLimit
+        && usedActionRounds < 4 && round < maxRounds - 1 && deps.canRequestTools?.() !== false) {
+        repairingAskJson = true;
+        usedActionRounds += 1;
+        deps.onBatchChecked?.(calls, 'ask_user 参数不是合法 JSON');
+        const feedback = deps.planFirst ? { repairPlan: true } : { repairAsk: true };
+        if (await requestNext({ hasImages: false, failed: true, ...feedback }, [{
+          role: 'user', content: '上次 ask_user 参数 JSON 不完整。请检查括号闭合，只重新调用一次 ask_user，输出完整合法的 JSON，不重复正文。',
+        }])) continue;
+      }
       failBatch(repairingDecision === 'trigger_skill_execution'
         ? runFailure('已重试 1 次，工具参数仍不完整，未提交审批。')
         : '模型工具调用参数不完整，本批工具未执行，请重试。');
     }
-    const hardLimit = (deps.contextRemaining?.() ?? 1) <= 0.10;
     const assistantToolMessage = () => {
       const reasoning = choice?.message?.reasoning_content;
       return {
@@ -498,6 +513,9 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       };
     };
     const { plan, issue } = checkPlanBatch(calls);
+    if (repairingAskJson && (calls.length !== 1 || calls[0].function.name !== 'ask_user' || issue || (deps.planFirst && !plan))) {
+      failBatch('提问卡生成失败：重试时未单独返回有效提问卡，请重试。');
+    }
     if (repairingDecision && (calls.length !== 1 || calls[0].function.name !== repairingDecision || plan || issue)) {
       failBatch(repairingDecision === 'ask_user'
         ? '提问卡生成失败：重试时未单独返回有效提问卡，请重试。'
@@ -535,7 +553,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       : targets.length ? deps.validateTriggerTargets?.(targets.flat(), calls) : undefined);
     if (problem) {
       usedActionRounds += 1;
-      if (repairingDecision || hardLimit || usedActionRounds >= 5 || round === maxRounds - 1 || deps.canRequestTools?.() === false) {
+      if (repairingDecision || repairingAskJson || hardLimit || usedActionRounds >= 5 || round === maxRounds - 1 || deps.canRequestTools?.() === false) {
         if (askIssue) failBatch('提问卡生成失败，请直接告诉我需要确认的内容，或重新发送本次需求。');
         failBatch(runFailure(repairingDecision
           ? '已重试 1 次，仍无法唯一确认 nodeIds 中的审批目标。'
