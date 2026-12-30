@@ -118,7 +118,7 @@ import {
   formatTaskSpecContext, referenceReviewRules, resolveTurnGroups,
 } from './server/turnContextBuilder';
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
-import { LIVE_DISPATCH_TOOL_NAMES, directsRunApproval, clarifyVideoBrief, needsProductPhoto, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, singleVideoPlanIntent, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
+import { LIVE_DISPATCH_TOOL_NAMES, directsRunApproval, clarifyVideoBrief, isCreativeBrief, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, singleVideoPlanIntent, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
 import { appendTurnPricing, allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady, pauseAfterReview } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, terminalAgentCall, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, deliveryReceiptText, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
@@ -5393,7 +5393,7 @@ assert.equal(turnStatePrefix({ cancelled: false, pendingAsks: [] }), '');
 assert.equal(turnStatePrefix({ cancelled: false, pendingAsks: [' ', ''] }), '');
 assert.match(
   turnStatePrefix({ cancelled: true, pendingAsks: [] }),
-  /\[user_cancelled\]\n上一轮用户取消了，不要默默续跑原计划；把下一条消息当新指示。/,
+  /\[user_cancelled\]\n用户已取消上轮操作，原计划未获继续执行的授权。/,
 );
 assert.match(
   turnStatePrefix({ cancelled: false, pendingAsks: ['几秒？', '要哪些镜头？'] }),
@@ -13246,40 +13246,78 @@ try {
       async function checkFirstCards() {
         const board = createCanvas({title:'新品实拍'}, {userId});
         const thread = createCanvasAgentConversation(guardDb,userId,board.id,'实拍选择');
-        const message = '请为我家新出的茶拍一条15秒广告，直接开生成，不要背景音乐';
+        const message = '我们品牌下月要上京东的咖啡机，直接开生成';
         const { chat } = mediaFixture(board,thread);
         const last = () => listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!.metadata;
         const llms = () => guardDb.prepare("SELECT args_json FROM canvas_agent_traces WHERE conversation_id=? AND kind='llm'")
           .all(thread.id) as {args_json:string}[];
-        await chat({message,approvalMode:'auto'});
-        const meta = last();
-        const asks = meta.asks as AskCard[];
-        assert.equal(asks.length,1);
-        const [product] = asks;
-        assert.equal(product.mode,'single');
-        assert.match(product.question,/实拍图/);
         const concept = '先按概念款试拍';
-        assert.ok(product.options.some(o=>o.type==='text' && o.label===concept));
-        assert.equal(llms().length,0);
-        assert.equal(getCanvas(board.id,false,{userId}).nodes.length,0);
-        assert.ok(!meta.proposal);
-        const markup = renderToStaticMarkup(createElement(AskPager,{cards:asks,onSubmit(){},onUpload:async()=>[]}));
-        assert.match(markup,/上传图片/);
-        assert.match(markup,/先按概念款试拍/);
-        await chat({askBinding:meta.askBinding,askAnswers:[{cardId:product.id,mode:'single',selected:[concept]}]},
-          '已选择概念款，明确外观后再审批。');
-        assert.equal(llms().length,1);
-        assert.ok(!(last().asks as AskCard[] | undefined)?.length);
-        await chat({message:'我家新出的果汁，帮我做30秒广告，预算20美元'});
-        const blocked = last();
-        const card = (blocked.asks as AskCard[])[0];
-        assert.match(card.id,/^product-photo-/);
-        await chat({askBinding:blocked.askBinding,askAnswers:[{cardId:card.id,mode:'single',selected:[],skipped:true}]});
-        assert.equal(llms().length,1);
-        assert.equal(getCanvas(board.id,false,{userId}).nodes.length,0);
-        saveCanvas(board.id,{nodes:[{id:'img_product',type:'image',url:'/uploads/canvas/tea.png'}],connections:[]},{userId});
-        await chat({message},'按已有参考图准备。');
-        assert.equal(llms().length,2);
+        const prepare = TurnPreflight.prototype.prepare;
+        const systems: string[] = [];
+        try {
+          TurnPreflight.prototype.prepare = async function (...args) {
+            const body = await prepare.apply(this,args);
+            systems.push((body.messages as {role:string;content:string}[]).filter(m=>m.role==='system').map(m=>m.content).join('\n'));
+            return body;
+          };
+          const askPhoto = async (brief:string, question:string) => {
+            const before = llms().length;
+            await chat({message:brief, model:'auto', approvalMode:'auto'}, '需要先确认外观。', {
+              mode:'single', question, options:[{type:'text', label:concept}, {type:'input', placeholder:'补充细节'}],
+            });
+            const traces = llms();
+            assert.equal(traces.length,before+1);
+            const args = JSON.parse(traces.at(-1)!.args_json);
+            assert.deepEqual([args.requestedModel,args.resolvedModel,args.reasoningEffort], ['auto','moonshot:kimi-k3.1-pro-highspeed','low']);
+            assert.match(systems.at(-1)!, /\[实拍参考\].*自有商品.*包装.*Logo.*真人.*实体门店.*ask_user.*上传实拍图.*先按概念款试拍.*严禁凭空编造/);
+            const meta = last();
+            const asks = meta.asks as AskCard[];
+            assert.equal(asks.length,1);
+            const [card] = asks;
+            assert.match(card.id,/^product-photo-/);
+            assert.equal(card.mode,'single');
+            assert.equal(card.question,question);
+            assert.ok(card.options.some(o=>o.type==='text' && o.label===concept));
+            assert.equal(getCanvas(board.id,false,{userId}).nodes.length,0);
+            assert.ok(!meta.proposal);
+            const markup = renderToStaticMarkup(createElement(AskPager,{cards:asks,onSubmit(){},onUpload:async()=>[]}));
+            assert.match(markup,/上传图片/);
+            assert.match(markup,/先按概念款试拍/);
+            return {cardId:card.id, askBinding:meta.askBinding};
+          };
+          const coffee = await askPhoto(message,'能上传咖啡机正面和侧面实拍图吗？');
+          await chat({askBinding:coffee.askBinding,askAnswers:[{cardId:coffee.cardId,mode:'single',selected:[concept]}]},
+            '已选择概念款，明确外观后再审批。');
+          assert.match(systems.at(-1)!,/仅同意概念款试拍.*付费生成仍须审批/);
+          assert.doesNotMatch(systems.at(-1)!,/\[实拍参考\]/);
+          assert.ok(!(last().asks as AskCard[] | undefined)?.length && !last().proposal);
+          const tea = await askPhoto('请为我家新出的茶拍一条15秒广告，直接开生成，不要背景音乐','能上传茶叶包装实拍图吗？');
+          await chat({askBinding:tea.askBinding,askAnswers:[{cardId:tea.cardId,mode:'single',selected:[],skipped:true}]},'已暂停。');
+          assert.equal(getCanvas(board.id,false,{userId}).nodes.length,0);
+          assert.ok(!last().proposal);
+          const photo = '/uploads/canvas/coffee.png';
+          mkdirSync(path.join(guardRoot,'public/uploads/canvas'),{recursive:true});
+          await sharp({create:{width:16,height:16,channels:3,background:'#987654'}}).png().toFile(path.join(guardRoot,'public',photo));
+          recordFileOwnership(guardDb,photo,userId);
+          await chat({message,visionImages:[photo]},'按附图准备。');
+          assert.doesNotMatch(systems.at(-1)!,/\[实拍参考\]/);
+          saveCanvas(board.id,{nodes:[{id:'img_product',type:'image',url:photo}],connections:[]},{userId});
+          await chat({message},'按已有参考图准备。');
+          assert.doesNotMatch(systems.at(-1)!,/\[实拍参考\]/);
+          assert.equal(llms().length,6);
+          const shop = createCanvas({ title:'澄清主体' },{userId});
+          const session = createCanvasAgentConversation(guardDb,userId,shop.id,'澄清主体');
+          const follow = mediaFixture(shop,session).chat;
+          await follow({ message:'做个广告，高级一点' },'先确认一下主体。',{mode:'text',question:'想拍什么？'});
+          const brief = listCanvasAgentMessages(guardDb,userId,session.id).at(-1)!.metadata;
+          await follow({askBinding:brief.askBinding,askAnswer:{cardId:(brief.asks as AskCard[])[0].id,mode:'text',input:'店里爆款猫砂盆',selected:[]}},
+            '需要先了解外观。',{mode:'single',question:'可以上传猫砂盆的实拍图吗？',options:[concept]});
+          assert.match(systems.at(-1)!,/\[实拍参考\]/);
+          const reply = listCanvasAgentMessages(guardDb,userId,session.id).at(-1)!.metadata;
+          assert.match((reply.asks as AskCard[])[0].id,/^product-photo-/);
+          assert.ok(!reply.proposal);
+        } finally { TurnPreflight.prototype.prepare = prepare; }
+        console.log('[P4.3] B 无图交由 fast 模型提问、上传与概念款、跳过不生成、本轮附图和画布图放行 PASS');
         const quote = createCanvas({title:'询价'}, {userId});
         const quoteSession = createCanvasAgentConversation(guardDb,userId,quote.id,'询价');
         await mediaFixture(quote,quoteSession).chat({message:'做一条45秒广告片多少钱'},'按秒估算。');
@@ -13302,7 +13340,7 @@ try {
         await fresh('帮我做一条45秒国风广告片，高级一点',{question:'主推什么产品？',options:['茶叶','瓷器']},'single');
         await fresh('拍一条15秒雨夜悬疑短片',{context:'在雨夜便利店拍摄一段悬疑预告。'},'plan');
         await fresh('先问我这次的设计需求',{question:'什么风格？'},'text');
-        console.log('[P3.5a] 实际路由缺 mode 一跳成卡，实拍缺图 0 模型 0 建板，概念款和已有参考图放行 PASS');
+        console.log('[P3.5a] 实际路由缺 mode 一跳成卡，询价不建节点 PASS');
       }
       async function checkPlanRequests() {
         const originalPrepare = TurnPreflight.prototype.prepare;
@@ -13315,19 +13353,27 @@ try {
           const thread = createCanvasAgentConversation(guardDb, userId, board.id, '计划出站');
           return { thread, ...mediaFixture(board, thread) };
         };
-        const assertPlan = ({ tools }: typeof requests[number]) => {
+        const assertPlan = ({ tools }: typeof requests[number], referenceCheck = false) => {
           assert.deepEqual(tools.map(t => t.function.name), ['ask_user']);
           const fn = tools[0].function;
           assert.equal((fn as { strict?: boolean }).strict, false);
           const cards = fn.parameters.properties!.cards;
           assert.deepEqual([cards.minItems, cards.maxItems], [1, 1]);
-          assert.deepEqual(cards.items!.required, ['mode', 'context']);
-          const props = cards.items!.properties!;
+          const item = cards.items! as import('./types').JsonSchema & { anyOf?: import('./types').JsonSchema[] };
+          assert.equal(Boolean(item.anyOf),referenceCheck);
+          if (item.anyOf) {
+            assert.equal(item.anyOf.length,2);
+            assert.deepEqual(item.anyOf[1].properties!.mode.enum,['single']);
+            assert.deepEqual(item.anyOf[1].required,['mode','question','options']);
+          }
+          const plan = item.anyOf?.[0] ?? item;
+          assert.deepEqual(plan.required, ['mode', 'context']);
+          const props = plan.properties!;
           assert.deepEqual(Object.keys(props).sort(), ['context', 'mode', 'spec']);
           assert.deepEqual(props.mode.enum, ['plan']);
           assert.equal((props.context as { minLength?: number }).minLength, 1);
           assert.deepEqual(Object.keys(props.spec.properties!).sort(), ['duration','model','ratio','resolution','steps','title']);
-          assert.doesNotMatch(JSON.stringify(fn), /upload|options|placeholder|node_key|question/i);
+          assert.doesNotMatch(JSON.stringify(plan), /upload|options|placeholder|node_key|question/i);
         };
         try {
           // 截取真实路由完成预检后的请求，不替换工具选择、预算或组装逻辑。
@@ -13344,7 +13390,7 @@ try {
             '先确认分段安排。', [{}, plan]);
           assert.equal(requests.length, 2);
           for (const request of requests) {
-            assertPlan(request);
+            assertPlan(request, request === requests[0]);
             assert.equal(request.effort, 'high');
             assert.doesNotMatch(request.system, /\[video_strategy\]/);
             assert.match(request.system, /分段执行计划 · 待确认[\s\S]*覆盖[\s\S]*mode="plan"[\s\S]*禁止空对象[\s\S]*context[\s\S]*成片目标.*主要步骤.*交付规格.*20 秒.*跨段资产.*本地拼接/);
@@ -13361,7 +13407,7 @@ try {
             assert.deepEqual(request.tools.find(t => t.function.name === 'ask_user')!.function.parameters, originalAsk.function.parameters);
           regular(requests[2]);
           await start().chat({model, message:'拍一条 10 秒竖屏雨夜悬疑预告'}, '确认单段。', {mode:'plan',context:'10 秒悬疑预告'});
-          assertPlan(requests.at(-1)!);
+          assertPlan(requests.at(-1)!, true);
           assert.equal(requests.at(-1)!.effort, 'low');
           await start().chat({model, message:'做个45秒国风广告片，高级一点'}, '先确认主体。', {question:'产品是什么？'});
           assert.equal(requests.at(-1)!.tools.length, 1);
@@ -13571,6 +13617,7 @@ try {
         }
         assert.equal(snapshot().progress.status,'cancelled');
         const call = (name:string,args:object) => ({index:0,id:name,type:'function',function:{name,arguments:JSON.stringify(args)}});
+        let unsolicited = false;
         const replies = [
           {tool_calls:[call('update_node_config',{updates:[{nodeId:'a',patch:{prompt:'黄昏残阳，竹林对峙交手'}}]})]},
           {content:claim},
@@ -13581,7 +13628,7 @@ try {
         globalThis.Response = class extends original {
           constructor(data?:BodyInit|null,init?:ResponseInit) {
             if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
-              const delta = replies[count++];
+              const delta = unsolicited ? {tool_calls:[call('trigger_skill_execution',{nodeIds:['a']})]} : replies[count++];
               assert.ok(delta);
               const frame = {choices:[{delta,finish_reason:delta.tool_calls ? 'tool_calls':'stop'}]};
               data = 'data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n';
@@ -13605,6 +13652,22 @@ try {
             requests.push({system,tools:((body.tools || []) as import('./types').AIToolDefinition[]).map(t=>t.function.name)});
             return body;
           };
+          if (claim === c7Reapproval) {
+            // 取消留痕与拒审状态同时存在也只讲一次。查询进度不得自动恢复送审。
+            await chat({ message:'目前进度如何？', cancelMarker:{reason:'user'} }, '三张参考图已保留，两段视频尚未生成。');
+            assert.equal(requests.length,1);
+            const idle = listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!.metadata;
+            assert.ok(!idle.proposal && !idle.asks);
+            unsolicited = true;
+            const denied = await fetch(baseUrl+'/api/canvas-agent/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({canvasId:board.id,conversationId:thread.id,message:'再说下当前进度',model:'auto',approvalMode:'manual'})});
+            const output = await denied.text();
+            unsolicited = false;
+            assert.doesNotMatch(output, /"type":"(?:ask|proposal)"/);
+            assert.match(output,/上一批运行审批已取消/);
+            assert.equal(hasPendingRunApproval(guardDb,userId,thread.id),false);
+            assert.equal(snapshot().progress.status,'cancelled');
+          }
           const res = await fetch(baseUrl+'/api/canvas-agent/chat',{method:'POST',headers:{'Content-Type':'application/json'},
             body:JSON.stringify({canvasId:board.id,conversationId:thread.id,message,model:'moonshot:kimi-k3.1-pro',approvalMode:'manual'})});
           raw = await res.text();
@@ -13614,8 +13677,12 @@ try {
         }
         const events = raw.split('\n').filter(l=>l.startsWith('data: ')).map(l=>JSON.parse(l.slice(6)));
         assert.equal(events.at(-1)?.type,'done',JSON.stringify(events.map(e => [e.type,e.log?.name,e.log?.state,e.error])));
-        assert.match(requests[0].system,/仅按本轮最新范围改参/);
-        for (const {system} of requests) assert.doesNotMatch(system,/不要主动续作或再次送审/);
+        for (const {system} of requests) {
+          assert.equal(system.match(/\[user_cancelled\]/g)?.length,1);
+          assert.match(system,/上次运行审批.*暂不生成.*节点已保留.*尚未开始生成.*用户最新要求.*明确批准/);
+          assert.doesNotMatch(system,/\[cancel_marker\]|不要主动续作或再次送审|绝不擅自续跑|不要默默续跑|待审批（未授权）=/);
+        }
+        assert.equal(hasPendingRunApproval(guardDb,userId,thread.id),true);
         assert.deepEqual(requests.map(r=>r.tools).filter(names=>names.length===1),[['trigger_skill_execution']]);
         assert.equal(events.filter(e=>e.type==='ask').length,1);
         const offer = events.find(e => e.type === 'ask');
@@ -13746,6 +13813,7 @@ try {
         console.log('[U7.4a] 空运行目标纠偏、连续无效失败、全量过滤拦截、决策 Trace 与历史状态通过');
         await checkC7Revision();
         await checkC7Revision(c7Reapproval);
+        console.log('[P4.3] A 取消事实只出现一次、查询不复活旧审批、改范围重审仅提交首段且仍待批准 PASS');
         console.log('[P3.6c] B 16:06 拒审后收窄到首段，补卡 1 次，审批卡/结算/刷新待执行 1/3，未生成提示仅一次 PASS');
         await checkReissue(false);
         await checkReissue(true);
@@ -20307,9 +20375,11 @@ function checkTurnReasoning() {
   console.log('[P4.2] B 问答、澄清、收口、执行、规划、视觉与纠偏路由，手动 Astra 全程固定 PASS');
   assert.deepEqual(budget({message:duel}),{phase:'plan',effort:'high'});
   assert.deepEqual(budget({message:duel+'，高级一点'}),{phase:'plan',effort:'high'});
-  for (const name of ['我家新出的茶','我的产品','我司新品','自家产品','这款商品']) {
-    assert.ok(needsProductPhoto(name+'，做个广告，直接开生成'));
-    assert.equal(needsProductPhoto('请问'+name+'拍广告多少钱？'),false);
+  for (const name of ['我家新出的茶','我的产品','我司新品','自家产品','这款商品','店里爆款猫砂盆','联名卫衣']) {
+    const message = name+'，做个广告，直接开生成';
+    assert.ok(isCreativeBrief(message));
+    assert.equal(budget({message,referenceCheck:true}).effort,'low');
+    assert.equal(isCreativeBrief('请问'+name+'拍广告多少钱？'),false);
   }
   for (const message of ['做一条视频的价格','做一条45秒广告片多少钱']) {
     assert.equal(singleVideoPlanIntent(message),false);

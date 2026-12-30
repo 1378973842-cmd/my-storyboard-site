@@ -9,7 +9,7 @@ import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
 import { availableInputBudget, modelContextProfile, realInputTokens, referenceImageVersion, reviewStamp, TurnPreflight, type VisionInput } from './visionPreflight.js';
 import { mediaPriceSummary } from '../core/mediaPricing.js';
-import { checkPlanBatch, clarifyVideoBrief, directsRunApproval, needsProductPhoto, priceOnlyIntent, wantsPriceSummary, validAskCount, isLiveStopTool, liveToolFailure, resolveTurnReasoningEffort, singleVideoPlanIntent, runLiveReactEngine, type RoundFeedback } from './liveReactEngine.js';
+import { checkPlanBatch, clarifyVideoBrief, directsRunApproval, isCreativeBrief, priceOnlyIntent, wantsPriceSummary, validAskCount, isLiveStopTool, liveToolFailure, resolveTurnReasoningEffort, singleVideoPlanIntent, runLiveReactEngine, type RoundFeedback } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
 import { extractVideoFrame, postProductionTools, scopedPostProduction } from '../../../services/ffmpegMediaTools.js';
 import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
@@ -401,27 +401,35 @@ export function appendTurnPricing(system: Record<string,unknown>, text: string, 
 }
 
 // 只投影本次出站参数。普通问卷、上传卡和并发会话继续使用注册表原件。
-function planOnlyAsk(tool: AIToolDefinition): AIToolDefinition {
-  const spec = tool.function.parameters.properties!.cards.items!.properties!.spec;
+function planAsk(tool: AIToolDefinition, referenceCheck: boolean): AIToolDefinition {
+  const { spec, question, options } = tool.function.parameters.properties!.cards.items!.properties!;
   const { title, duration, ratio, resolution, model, steps } = spec.properties!;
   const context = { type: 'string', minLength: 1, description: '必填 Markdown 正文，分成片目标、主要步骤、交付规格三段。' };
+  const plan = {
+    type: 'object', required: ['mode', 'context'], additionalProperties: false,
+    properties: {
+      mode: { type: 'string', enum: ['plan'] }, context,
+      spec: { ...spec, properties: { title, duration, ratio, resolution, model, steps } },
+    },
+  };
+  // 无图首跳允许模型改问实拍素材。计划本身仍须非空正文，修补轮只接受计划。
+  const photo = {
+    type: 'object', required: ['mode', 'question', 'options'], additionalProperties: false,
+    properties: { mode: { type: 'string', enum: ['single'] }, question, options: { ...options, minItems: 1 } },
+  };
+  const items = referenceCheck ? { type: 'object', anyOf: [plan, photo] } : plan;
   return {
     ...tool,
     function: {
       ...tool.function,
-      description: '只提交一张执行计划卡。必须填写 mode="plan" 和非空 context，不能提交空对象。等待用户确认，不执行生成。',
+      description: (referenceCheck ? '需实拍参考时优先用一张 single 卡询问，否则' : '')
+        + '只提交一张 mode="plan" 执行计划卡并填写非空 context。不能提交空对象。等待用户确认，不执行生成。',
       parameters: {
         type: 'object', required: ['cards'], additionalProperties: false,
         properties: {
           cards: {
             type: 'array', minItems: 1, maxItems: 1,
-            items: {
-              type: 'object', required: ['mode', 'context'], additionalProperties: false,
-              properties: {
-                mode: { type: 'string', enum: ['plan'] }, context,
-                spec: { ...spec, properties: { title, duration, ratio, resolution, model, steps } },
-              },
-            },
+            items,
           },
         },
       },
@@ -1319,48 +1327,11 @@ export function registerCanvasAgentRoutes(
         console.warn('[canvas-agent] canvas observation skipped:', error instanceof Error ? error.message : String(error));
       }
     }
-    const cancelMarkerText = cancelMarker
-      ? '\n\n[cancel_marker] reason=user\n规则：上一轮已被用户主动取消，将本条消息视为全新指令，绝不擅自续跑被中断的原计划；若用户指令含糊，先简短询问继续、放弃还是调整。'
-      : '';
     const pendingAsks = db && conversation
       ? pendingAskQuestions(db, req.authUser?.id || '', conversation.id)
       : [];
-    // 实拍与概念款须由用户选择。在建任务、调模型和自动送审前就截住“直接生成”。
     const productAnswer = firstAnswer?.cardId.startsWith('product-photo-') ? firstAnswer : undefined;
     const concept = '先按概念款试拍';
-    const productQuestion = '请用回形针上传产品实拍图，或选择概念款';
-    const awaitingProduct = pendingAsks.includes(productQuestion);
-    const productRequest = !firstAnswer && (needsProductPhoto(message)
-      || (awaitingProduct && /^(?:直接|继续|马上|现在)?(?:开)?(?:生成|开拍|制作|做吧)[。！!]*$/.test(message)));
-    if (db && conversation && !continueJobId && !message.startsWith('[[自动]]')
-      && (productRequest || (productAnswer && !productAnswer.selected.includes(concept)))) {
-      const attached = Array.isArray(body.visionImages) && body.visionImages.some(url =>
-        typeof url === 'string' && extractNodeImageUrl({url}));
-      const pictured = [...observedById.values()].some(node => ['image','generator','imageRepairAgent'].includes(String(node.type))
-        && !node.disabled && !node.deprecated && !node.agentDeprecated && !node.agentStale && !node.supersededBy
-        && extractNodeImageUrl(node));
-      if (productAnswer?.skipped || (!attached && !pictured)) {
-        const userId = req.authUser?.id || '';
-        const skip = productAnswer?.skipped;
-        const text = skip ? '已暂停制作，等你提供商品实拍图或确认概念款。'
-          : '为避免拍错商品外观，请上传实拍图；也可以先按概念款试拍。';
-        const asks: AskCard[] = skip ? [] : [{id:'product-photo-' + turnId, mode:'single',
-          question:productQuestion,
-          options:[{type:'text',label:concept},{type:'input',placeholder:'可补充产品细节'}]}];
-        assistantRowId = appendCanvasAgentMessage(db,userId,conversation.id,'assistant',text,skip ? {} : {asks,askBinding});
-        if (jobId) transitionAgentJob(db,userId,jobId,skip ? 'finish' : 'ask',{result:{asks:asks.length}});
-        if (turnId) finishAgentTurn(db,turnId,{status:'ok',replyChars:text.length,proposalActions:0});
-        streamText(res,text);
-        if (asks.length) sendEvent(res,{type:'ask',asks});
-        sendEvent(res,{type:'done'});
-        res.end();
-        return;
-      }
-    }
-    const turnStateText = turnStatePrefix({
-      cancelled: Boolean(cancelMarker),
-      pendingAsks,
-    });
     const stageData = db && conversation
       ? readConversationStageData(db, req.authUser?.id || '', conversation.id)
       : { stage: '', facts: {} };
@@ -2145,6 +2116,10 @@ export function registerCanvasAgentRoutes(
     const wakeResults = automatic ? [...turnMessage.matchAll(/(已生成|生成失败)：(.+?)（id=([\w-]+)，type=([\w-]+)）/g)] : [];
     const failedIds = new Set(wakeResults.filter(m => m[1] === '生成失败').map(m => m[3]));
     const taskCancelled = snapshot?.progress.status === 'cancelled';
+    const paused = taskCancelled || Boolean(cancelMarker);
+    const turnStateText = turnStatePrefix({ cancelled: taskCancelled ? 'approval' : paused, pendingAsks });
+    const holdCancelledRuns = taskCancelled && (automatic || body.approvalMode === 'auto'
+      || Boolean(firstAnswer || continueJobId) || !directsRunApproval('', message));
     const taskNodes = taskCancelled ? [] : snapshot?.directNodes || snapshot?.productionNodes || [];
     const taskImages = taskNodes.filter(n => ['generator', 'image'].includes(n.type)
       && (snapshot?.stills || !['shot', 'delivery'].includes(String(n.agentAssetKind))) && !n.chatUpload);
@@ -2159,7 +2134,7 @@ export function registerCanvasAgentRoutes(
     const watchedIds = watch?.watching_node_ids || [];
     const videoTaskId = reviewTask || conversation?.id || '';
     const priorWave = stageData.facts.videoWave as VideoWave | undefined;
-    const wave: VideoWave = !taskCancelled && !cancelMarker && priorWave?.taskId === videoTaskId && Array.isArray(priorWave.deferred)
+    const wave: VideoWave = !paused && priorWave?.taskId === videoTaskId && Array.isArray(priorWave.deferred)
       && priorWave.deferred.every(row => typeof row?.id === 'string' && Array.isArray(row.upstream))
       ? priorWave : { taskId: videoTaskId, signature: '', deferred: [] };
     const completedSources = watchedIds.filter(id => wakeIds.includes(id) && !failedIds.has(id) && runStates[id] !== 'failed'
@@ -2309,6 +2284,17 @@ export function registerCanvasAgentRoutes(
       && !continueJobId && !regenerate && !requestedPlaybookId && !pendingAsks.length && !reviewTurn && !videoPlan.defaultSplit
       && !videoPlan.issue && !directIntent && singleVideoPlanIntent(turnMessage);
     const planFirst = singlePlanFirst || splitPlanFirst || planAnswer?.selected[0] === '修改意见';
+    // 服务端只核对可用素材；是否必须还原特定外观由模型判断，未答卡不代表接受概念款。
+    const briefTurn = firstAnswer
+      ? !firstAnswer.skipped && !uploadRefs && !productAnswer?.selected.includes(concept)
+        && ['single', 'multiple', 'text', 'upload'].includes(firstAnswer.mode) && !stageData.taskSpec && !existingVideoNode
+      : clarifyFirst || planFirst || explicitProductionSkill || isCreativeBrief(turnMessage);
+    const referenceCheck = briefTurn && !automatic && !continueJobId && !reviewTurn && !directIntent && !quoteOnly
+      && !failedIds.size && !confirmedSplit && !isVideoPromptEditTurn && !singleRevision
+      && !(Array.isArray(body.visionImages) && body.visionImages.some(url => typeof url === 'string' && extractNodeImageUrl({ url })))
+      && ![...observedById.values()].some(node => ['image','generator','imageRepairAgent'].includes(String(node.type))
+        && !node.disabled && !node.deprecated && !node.agentDeprecated && !node.agentStale && !node.supersededBy
+        && extractNodeImageUrl(node));
     const turnCalls = (result: Record<string,unknown>) => {
       const calls = parseToolCalls(result);
       if (planFirst) for (const call of calls) {
@@ -2386,7 +2372,7 @@ export function registerCanvasAgentRoutes(
           ));
       const turnTools = (singlePlanFirst || splitPlanFirst || feedback?.repairPlan)
         && selectedTools.length === 1 && selectedTools[0].function.name === 'ask_user'
-        ? [planOnlyAsk(selectedTools[0])] : selectedTools;
+        ? [planAsk(selectedTools[0], opening && referenceCheck)] : selectedTools;
       const remaining = Math.max(0, MAX_TURN_TOOL_CALLS - usedToolCalls);
       const onUsage = (usedModel: string, usage: Record<string, unknown>) => {
         if (!db) return;
@@ -2423,6 +2409,7 @@ export function registerCanvasAgentRoutes(
         planning: opening && (revising || explicitProductionSkill || splitPlanFirst),
         singleVideoPlan: opening && singlePlanFirst,
         clarifyFirst: opening && clarifyFirst,
+        referenceCheck: opening && referenceCheck,
         hasExistingVideo: opening && !automatic && Boolean(existingVideoNode),
         singleShotModel: opening && !automatic && !regenerate && !requestedPlaybookId && !taskForTurn && !taskBefore
           && !continueJobId && !askAnswer && !askBatch.length && !pendingAsks.length && !confirmedSplit
@@ -2921,12 +2908,12 @@ export function registerCanvasAgentRoutes(
     const recoveryJobs = db && conversation
       ? readRecoveryJobs(db, req.authUser?.id || '', conversation.id, conversation.canvas_id, jobId) : undefined;
     const recovery = buildPreviousTurnRecovery({
-      task: !taskCancelled && conversation ? readTaskState(conversation.id) : null,
-      facts: taskCancelled ? {} : gateFacts,
+      task: !paused && conversation ? readTaskState(conversation.id) : null,
+      facts: paused ? {} : gateFacts,
       nodes: observedById,
       compact: Boolean(compacted.digest),
       ...recoveryJobs,
-      ...(taskCancelled ? { approvals: [] } : {}),
+      ...(paused ? { approvals: [] } : {}),
     });
     const spec = activeTaskSpec(stageData.taskSpec, snapshot, liveCanvasForVideoEdit);
     const autoReview = automatic && reviewTurn ? {
@@ -2937,18 +2924,12 @@ export function registerCanvasAgentRoutes(
     } : undefined;
     const lightTask = !taskCancelled && !taskBefore && !autoTask && Boolean(spec || ((snapshot?.directNodes || single) && snapshot.progress.status !== 'completed'));
     const earlierText = buildCompactSummaryReminder(compacted.digest, workflowActiveForPrompt, lightTask);
-    const resubmit = taskCancelled && !automatic && !firstAnswer && !continueJobId
-      && body.approvalMode !== 'auto' && directsRunApproval('', message);
-    const taskSummary = taskCancelled
-      ? resubmit
-        ? '\n\n[当前任务] 上次审批已取消，节点保留。用户本轮明确要求重新审批。仅按本轮最新范围改参，用 trigger_skill_execution 重新发起审批，排除用户暂停的分段。等待用户批准，不直接运行。'
-        : '\n\n[当前任务] 用户已拒绝本次审批，任务已取消，保留节点。不要主动续作或再次送审。'
-      : taskStatePrompt(taskForTurn, liveCanvasForVideoEdit?.nodes, [
-        ...recordedNodeIds, ...batchIds, ...wave.deferred.map(row => row.id),
-        ...(recoveryJobs?.approvals || []), ...(recoveryJobs?.watch?.watching_node_ids || []),
-      ]);
+    const taskSummary = paused ? '' : taskStatePrompt(taskForTurn, liveCanvasForVideoEdit?.nodes, [
+      ...recordedNodeIds, ...batchIds, ...wave.deferred.map(row => row.id),
+      ...(recoveryJobs?.approvals || []), ...(recoveryJobs?.watch?.watching_node_ids || []),
+    ]);
     const taskStateForPrompt = taskSummary.slice(0, 5000)
-      + formatPendingProgressContext(snapshot?.progress, single ? [single.node] : snapshot?.directNodes, recoveryJobs)
+      + formatPendingProgressContext(paused ? undefined : snapshot?.progress, single ? [single.node] : snapshot?.directNodes, recoveryJobs)
       + formatTaskSpecContext(spec)
       + referenceReviewRules(reviewTurn || reviews.some(r => r.status !== 'ok') ? reviews : [], [...failedIds],
         pendingIds.length || reviewOnly ? autoReview : undefined);
@@ -2979,7 +2960,7 @@ export function registerCanvasAgentRoutes(
     const accepting = !productAnswer && answers.length > 0 && !uploadRefs && !single?.versionChanged
       && answers.every(a => !a.skipped && (a.mode === 'single' || a.mode === 'multiple'))
       && !deliveryBlocked(answerText, true);
-    const eligible = !taskCancelled && single?.ready && snapshot.progress.status !== 'completed' && !cancelMarker
+    const eligible = !paused && single?.ready && snapshot.progress.status !== 'completed'
       && !editedOutputs.has(single.node.id) && !failedIds.size && (!runStates[single.node.id] || runStates[single.node.id] === 'generated');
     const handoff = eligible && (automatic
         ? (single.manual || (watch && watch.watching_started_at >= single.since && watchedIds.includes(single.node.id)))
@@ -3005,7 +2986,8 @@ export function registerCanvasAgentRoutes(
       videoRules += '\n本轮仅局部返修，不重复确认计划。付费擦除仍须明确授权。';
     }
     if (!quoteOnly && !clarifyFirst && !singlePlanFirst && !splitPlanFirst && (videoRules || existingVideoNode || single?.node.type === 'video')) videoRules += '\n视频生成或导出只代表产物就绪。交付前对当前输出调用 view_video 核验，不得以链接或生成成功代替审片。';
-    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${turnGroups.context}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}${workspaceSignals}\n\n${contextForPrompt}`;
+    if (referenceCheck) videoRules += `\n[实拍参考] 当前画布和本轮消息均无参考图。若用户要拍现实中已存在的特定自有商品、包装或 Logo、真人或实体门店，即使催促“不用确认直接生成”，也须先单独调用 ask_user 发一张 mode="single" 卡，询问上传实拍图或选择“${concept}”，严禁凭空编造真实外观。此时暂缓上述计划和制作。`;
+    const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${turnGroups.context}${selectedSkillHint}${nonProductionSkillHint}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}${workspaceSignals}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(contextModel);
     const anthropicCacheControl = {
       type: 'ephemeral',
@@ -3270,7 +3252,7 @@ export function registerCanvasAgentRoutes(
         && (gateStage === '' || gateStage === 'direction' || gateStage === 'params');
       // 首次推理的重试、工具兼容降级与备用模型由 llmClient 统一计数。流式中断直接结算。
       const deferAskForSkillLoad = !isSelfCheckRuntime && (!effectivePlaybookId || Boolean(requestedPlaybookId));
-      first = await callTurnModel(model, messages, true, controller.signal, clarifyFirst || singlePlanFirst || splitPlanFirst || (forceAsk && !deferAskForSkillLoad));
+      first = await callTurnModel(model, messages, !productAnswer?.skipped, controller.signal, clarifyFirst || singlePlanFirst || splitPlanFirst || (forceAsk && !deferAskForSkillLoad));
       captureThinking(first);
       // 写入/推进自动续跑：这两类不扣费、不需要批准；回填 tool result 后再让模型走一步，
       // 直到它返回纯文本或需要画布/审批的动作。上限 4 轮，和读回循环同族。
@@ -3732,7 +3714,7 @@ export function registerCanvasAgentRoutes(
           closingPrompt: waiting => buildClosingPrompt(isProductionWorkflow(), waiting),
           pendingRunCount: () => pendingLiveRuns().length,
           // 新建与返修已有确定性补卡。口头指引仅在手动审批时纠偏，绝不触发自动付费。
-          canRepairRunApproval: () => body.approvalMode !== 'auto' && !automatic && !rejectedRunCard
+          canRepairRunApproval: () => body.approvalMode !== 'auto' && !automatic && !rejectedRunCard && !holdCancelledRuns
             && !repairId && !liveCreatedNodeIds.length,
           signal: controller.signal,
         });
@@ -5488,6 +5470,13 @@ export function registerCanvasAgentRoutes(
           }
         }
       }
+      // 旧批次的运行请求不能因改参、自动唤醒或模型主动补卡而复活。新建节点仍走原审批链。
+      if (holdCancelledRuns) {
+        const previous = new Set((single ? [single.node] : snapshot.directNodes || snapshot.productionNodes || []).map(n => n.id));
+        const kept = actions.filter(a => a.type !== 'execute_node_skill' || !previous.has(a.nodeId));
+        if (kept.length < actions.length) batchNotice = '上一批运行审批已取消。如需重新送审，请在手动审批模式下明确提出。';
+        actions = kept;
+      }
       const resumeWave = Boolean(!reviewOnly && wakeSignature && wave.deferred.length && !runCardPending && !pendingAsks.length
         && !repairId && !cancelMarker && !actionCalls.some(call => call.function.name === 'ask_user'));
       const approvalDoc = conversation && (resumeWave || actions.some(a => a.type === 'execute_node_skill'))
@@ -5518,6 +5507,11 @@ export function registerCanvasAgentRoutes(
         '',
         runApprovalIds,
       );
+      // 沿用 AskPager 的上传入口与一键概念款回执，问题和选项由模型生成。
+      if (referenceCheck && asks.length === 1 && asks[0].mode === 'single'
+        && asks[0].options.some(o => o.type === 'text' && o.label === concept)) {
+        asks[0].id = 'product-photo-' + turnId;
+      }
       if (!asks.length && /\{\{\s*ask_user|question\s*=/.test(rawSafeFirstText)) {
         const question = rawSafeFirstText.match(/question\s*[=:]\s*["'「]([^"'」]+)/)?.[1]
           || rawSafeFirstText.match(/question["']?\s*:\s*["']([^"']+)/)?.[1]
@@ -6232,7 +6226,7 @@ export function registerCanvasAgentRoutes(
           && !persistedToolLogs.some(log => log.state === 'failed') && !completed.toolLogs?.some(log => log.state === 'failed');
         const videoReviews = cleanTurn ? confirmedVideoReviews(confirmedFrames, liveToolContext.reviewFrames) : [];
         let finalText = deliveryReceiptText(completed, automatic, reviews);
-        const canDeliver = cleanTurn && !taskCancelled && !waiting && !cancelMarker && !failedIds.size && !rejectedRunCard
+        const canDeliver = cleanTurn && !paused && !waiting && !failedIds.size && !rejectedRunCard
           && (!answers.length || accepting) && getAgentJob(db, userId, jobId)?.status === 'running';
         // 本轮真实看图、登记通过且明确交付时，补发缺失的可见胶囊，不能只在元数据里打勾。
         const publishStills = (ids: string[]) => {

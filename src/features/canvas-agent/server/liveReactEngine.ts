@@ -65,11 +65,10 @@ export function priceOnlyIntent(text: string) {
   return !/(?:预算|成本|费用|价格)[^，。；\n]{0,8}[\d$￥¥]|[低高]成本|直接(?:开)?(?:生成|拍|制作)|控制在/.test(text);
 }
 
-export function needsProductPhoto(text: string) {
-  return /我家(?:的)?(?:新出|新款|新品|产品|商品)|我(?:的|们(?:公司)?的?|司的?)(?:新出|新款|新品|产品|商品)|自家(?:的)?(?:新品|产品|商品)|这款(?:商品|产品)/.test(text)
-    && /拍|做|制作|生成|出片|广告|宣传片|短片|视频|主图|海报|商品图/.test(text)
-    && !videoInquiry.test(text) && !/只(?:写|给|聊)|先(?:问|报价)|(?:不(?:要|用)?|别)(?:做|生成|拍)|只要(?:文案|提示词)|按概念款试拍/.test(text)
-    && !priceOnlyIntent(text);
+// 只识别创作请求，不从用户措辞推断主体是否需要还原实物。
+export function isCreativeBrief(text: string) {
+  return !priceOnlyIntent(text) && !videoInquiry.test(text)
+    && /生成|拍|制作|创作|做|画|设计|出图|出片|广告|海报|主图|宣传片|短片|视频|预告|动画/.test(text);
 }
 
 // 只判断首跳是否缺少创作主体，长时长本身不是分镜要求。
@@ -120,6 +119,7 @@ export function resolveTurnReasoningEffort(input: {
   singleShotModel?: VideoCapability;
   singleVideoPlan?: boolean;
   clarifyFirst?: boolean;
+  referenceCheck?: boolean;
   hasExistingVideo?: boolean;
   confirmed?: boolean;
   reviewTurn?: boolean;
@@ -142,6 +142,11 @@ export function resolveTurnReasoningEffort(input: {
   if (!input.confirmed && !input.planning && videoInquiry.test(text) && /视频|预告|短片|动画|短剧|成片/.test(text)) return { phase:'qa', effort:'low' } as const;
   if (!input.confirmed && complexVideo.test(text) && /镜头|第.{1,4}镜|视频|预告|短片|动画|短剧|成片|秒|对决|广告/.test(text)) return { phase:'plan', effort:'high' } as const;
   if (!input.confirmed && !input.hasExistingVideo && (input.clarifyFirst ?? clarifyVideoBrief(text))) return { phase:'execute', effort:'low' } as const;
+  // 没有参考图的普通创作首跳先轻量判断是否需要提问。分镜、审片和纠偏保留原预算。
+  if (input.referenceCheck && !input.planning && !input.confirmed && !input.hasExistingVideo
+    && !multiShotPlan.test(text) && !complexVideo.test(text) && text.length < 160) {
+    return { phase:'execute', effort:'low' } as const;
+  }
   if (input.singleVideoPlan && !input.planning) return { phase:'execute', effort:'low' } as const;
   if (input.confirmed || /^(?:继续|接着做|确认|好的?|同意开始|下一步)[。！!]*$/.test(text)) {
     return { phase: 'execute', effort: 'low' } as const;
