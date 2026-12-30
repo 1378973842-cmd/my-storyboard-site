@@ -5815,12 +5815,11 @@ export function registerCanvasAgentRoutes(
             ? baseText
             : `${baseText}\n\n${approvalTail}`;
         } else if (calls.length && bodyLead.trim().length < 80) {
-          const existingToolResultIds = new Set(
-            messages
-              .filter((item) => String((item as { role?: unknown }).role || '') === 'tool')
-              .map((item) => String((item as { tool_call_id?: unknown }).tool_call_id || '').trim())
-              .filter(Boolean),
-          );
+          // 只有本轮混合批次的停机工具已回填。前一跳的普通工具也可能叫 call-0。
+          const existingToolResultIds = new Set(messages.slice(liveHistoryStart).flatMap(item =>
+            item.role === 'assistant' && Array.isArray(item.tool_calls)
+              ? item.tool_calls.filter(call => isLiveStopTool(call.function.name)).map(call => call.id.trim())
+              : []));
           const pendingCalls = calls.filter((call) => {
             const callId = String(call.id || '').trim();
             return !callId || !existingToolResultIds.has(callId);
@@ -5841,6 +5840,7 @@ export function registerCanvasAgentRoutes(
               {
                 role: 'assistant',
                 content: safeFirstText || null,
+                sourceProvider: first.sourceProvider,
                 ...(firstReasoning ? { reasoning_content: firstReasoning } : {}),
                 tool_calls: pendingCalls,
               },

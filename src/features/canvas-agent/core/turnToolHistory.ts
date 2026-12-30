@@ -40,58 +40,110 @@ function toolCallsOf(message: TurnToolMessage): Array<Record<string, unknown>> {
   return Array.isArray(calls) ? calls.filter((call) => call && typeof call === 'object') as Array<Record<string, unknown>> : [];
 }
 
-/**
- * 清洗一轮 ReAct 的原始消息：只留下 assistant(tool_calls) + 严格配对的 tool 结果。
- * 图片用户消息、孤立 tool 结果、不完整配对一律丢弃。
- */
+export type HistoryProvider = 'moonshot' | 'openai_responses' | 'anthropic' | 'chat_generic';
+
+function callId(value: unknown) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+// 仅在紧邻的工具结果区间内配对。旧记录可能跨轮重用 call-0，不能用全局原 ID 查找结果。
+function pairedCalls(messages: readonly TurnToolMessage[], index: number, used: Set<string>) {
+  const results = new Map<string, TurnToolMessage[]>();
+  for (let i = index + 1; messages[i]?.role === 'tool'; i++) {
+    const id = callId(messages[i].tool_call_id);
+    if (!id) continue;
+    const queue = results.get(id) ?? [];
+    queue.push(messages[i]);
+    results.set(id, queue);
+  }
+  const calls = toolCallsOf(messages[index]).map(call => ({ call, raw: callId(call.id) || callId(call.call_id) }));
+  // 同批重复 ID 只能按出现顺序一一对应。缺少结果时无法确定归属，不能错配到第一个调用。
+  const counts = new Map<string, number>();
+  for (const { raw } of calls) counts.set(raw, (counts.get(raw) ?? 0) + 1);
+  for (const [raw, count] of counts) {
+    if (count > 1 && results.get(raw)?.length !== count) results.delete(raw);
+  }
+  return calls.flatMap(({ call, raw }) => {
+    const fn = call.function as TurnToolMessage | undefined;
+    const name = typeof fn?.name === 'string' ? fn.name.trim() : '';
+    const result = results.get(raw)?.shift();
+    if (!name || !result) return [];
+    let id = raw;
+    for (let n = used.size; used.has(id) || !/^[A-Za-z0-9_-]{1,64}$/.test(id); n++) id = 'call_' + n;
+    used.add(id);
+    const args = typeof fn?.arguments === 'string' ? fn.arguments : JSON.stringify(fn?.arguments ?? {});
+    return [{ id, name, args, result }];
+  });
+}
+
+// 按标准文本/图片块重建，不把厂商思考块、签名等附加字段带到下一通道。
+function visibleContent(content: unknown): unknown {
+  if (!Array.isArray(content)) return content;
+  const parts: unknown[] = [];
+  for (const part of content) {
+    if (typeof part === 'string') parts.push({ type: 'text', text: part });
+    else if (part && !part.thought && ['text', 'input_text', 'output_text'].includes(part.type) && typeof part.text === 'string') {
+      parts.push({ type: 'text', text: part.text, ...(part.cache_control ? { cache_control: part.cache_control } : {}) });
+    } else if (part?.type === 'image_url' && typeof part.image_url?.url === 'string') {
+      const { url, detail } = part.image_url;
+      parts.push({ type: 'image_url', image_url: { url, ...(detail ? { detail } : {}) } });
+    }
+  }
+  return parts;
+}
+
+/** 每次发包从原历史投影，切换或回退时不沿用上个通道的载荷。来源按工具跳记录。 */
+export function normalizeOutboundMessages(
+  messages: readonly TurnToolMessage[], target: HistoryProvider, sourceProvider?: HistoryProvider,
+): TurnToolMessage[] {
+  const output: TurnToolMessage[] = [];
+  const used = new Set<string>();
+  for (const [index, message] of messages.entries()) {
+    const { role, content, name, cache_control } = message;
+    if (role === 'tool') continue; // 配对成功的结果已随调用发出
+    const clean: TurnToolMessage = { role };
+    if (content !== undefined) clean.content = visibleContent(content);
+    if (typeof name === 'string') clean.name = name;
+    if (cache_control && target === 'anthropic') clean.cache_control = cache_control;
+    const pairs = role === 'assistant' ? pairedCalls(messages, index, used) : [];
+    if (!pairs.length) {
+      if (role !== 'assistant' || (Array.isArray(clean.content) ? clean.content.length : clean.content)) output.push(clean);
+      continue;
+    }
+    if (target === 'moonshot' && (message.sourceProvider ?? sourceProvider) === 'moonshot'
+      && typeof message.reasoning_content === 'string' && message.reasoning_content.trim()) {
+      clean.reasoning_content = message.reasoning_content;
+    }
+    clean.tool_calls = pairs.map(({ id, name, args }) => ({ id, type: 'function', function: { name, arguments: args } }));
+    output.push(clean);
+    for (const { id, result } of pairs) {
+      output.push({ role: 'tool', tool_call_id: id, content: visibleContent(result.content) });
+    }
+  }
+  return output;
+}
+
+// 存储只留成对工具轨迹。可见正文另存，sourceProvider 不进入任何出站消息。
 export function sanitizeTurnToolMessages(messages: readonly TurnToolMessage[]): TurnToolMessage[] {
   const output: TurnToolMessage[] = [];
-  for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index];
-    if (String(message.role || '') !== 'assistant') continue;
-    const calls = toolCallsOf(message);
-    if (!calls.length) continue;
-    const ids = calls.map((call) => String(call.id || '')).filter(Boolean);
-    if (!ids.length) continue;
-    const results = new Map<string, TurnToolMessage>();
-    let cursor = index + 1;
-    while (cursor < messages.length && String(messages[cursor].role || '') === 'tool') {
-      const result = messages[cursor];
-      const id = String(result.tool_call_id || '');
-      if (ids.includes(id)) results.set(id, result);
-      cursor += 1;
-    }
-    if (ids.some((id) => !results.has(id))) continue;
-    const names = new Map(calls.map((call) => [String(call.id || ''), String((call.function as Record<string, unknown> | undefined)?.name || '')]));
-    const sanitizedCalls = calls.map((call) => {
-      const fn = call.function as Record<string, unknown> | undefined;
-      return {
-        id: String(call.id || ''),
-        type: 'function',
-        function: {
-          name: String(fn?.name || ''),
-          arguments: stripImages(String(fn?.arguments || '')),
-        },
-      };
-    });
-    const reasoningContent = typeof message.reasoning_content === 'string' && message.reasoning_content.trim()
-      ? message.reasoning_content
-      : '';
+  const used = new Set<string>();
+  for (const [index, message] of messages.entries()) {
+    if (message.role !== 'assistant') continue;
+    const pairs = pairedCalls(messages, index, used);
+    if (!pairs.length) continue;
+    const { sourceProvider, reasoning_content } = message;
     output.push({
       role: 'assistant',
       content: '',
-      ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
-      tool_calls: sanitizedCalls,
+      ...(sourceProvider ? { sourceProvider } : {}),
+      ...(typeof reasoning_content === 'string' && reasoning_content.trim() ? { reasoning_content } : {}),
+      tool_calls: pairs.map(({ id, name, args }) => ({
+        id, type: 'function', function: { name, arguments: stripImages(args) },
+      })),
     });
-    for (const id of ids) {
-      const result = results.get(id) as TurnToolMessage;
-      output.push({
-        role: 'tool',
-        tool_call_id: id,
-        content: sanitizeToolContent(names.get(id) || '', result.content),
-      });
+    for (const { id, name, result } of pairs) {
+      output.push({ role: 'tool', tool_call_id: id, content: sanitizeToolContent(name, result.content) });
     }
-    index = cursor - 1;
   }
   return output;
 }
@@ -104,12 +156,12 @@ export function isTurnToolMessagesPaired(messages: readonly TurnToolMessage[]): 
     if (String(message.role || '') !== 'assistant') return false;
     const calls = toolCallsOf(message);
     if (!calls.length) return false;
-    const ids = calls.map((call) => String(call.id || '')).filter(Boolean);
-    if (!ids.length) return false;
+    const ids = calls.map(call => callId(call.id));
+    if (ids.includes('') || new Set(ids).size !== ids.length) return false;
     const seen = new Set<string>();
     let cursor = index + 1;
     while (cursor < messages.length && String(messages[cursor].role || '') === 'tool') {
-      const id = String(messages[cursor].tool_call_id || '');
+      const id = callId(messages[cursor].tool_call_id);
       if (!ids.includes(id) || seen.has(id)) return false;
       seen.add(id);
       cursor += 1;

@@ -591,7 +591,7 @@ export async function readResponsesSseBody(
 
   return {
     raw: JSON.stringify(data),
-    data,
+    data: { ...data, sourceProvider: 'openai_responses' },
     streamedText,
     streamedThinking,
   };

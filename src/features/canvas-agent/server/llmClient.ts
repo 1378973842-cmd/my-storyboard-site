@@ -1,4 +1,5 @@
 
+import { normalizeOutboundMessages } from '../core/turnToolHistory.js';
 import { askCardMode } from '../core/askCard.js';
 import { allCanvasAITools } from '../tools/skillRegistry.js';
 import { resolveAgentTextModel } from '../core/agentModelOptions.js';
@@ -289,10 +290,11 @@ export const CONTEXT_NOTICE = Object.freeze({
 
 function buildResponsesInput(messages: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
   const input: Array<Record<string, unknown>> = [];
-  for (const message of messages) {
-    const role = message === CONTEXT_NOTICE ? 'developer' : String(message.role || 'user');
+  const history = messages.map(m => m === CONTEXT_NOTICE ? { ...m, role: 'developer' } : m);
+  for (const message of normalizeOutboundMessages(history, 'openai_responses')) {
+    const role = String(message.role || 'user');
     if (role === 'tool') {
-      const callId = String(message.tool_call_id || '');
+      const callId = String(message.tool_call_id || '').trim();
       if (callId) input.push({
         type: 'function_call_output',
         call_id: callId,
@@ -421,6 +423,7 @@ export function normalizeResponsesToolResponse(data: Record<string, unknown>): R
   const rawUsage = data.usage && typeof data.usage === 'object' ? data.usage as Record<string, unknown> : undefined;
   const usage = normalizeResponsesUsage(rawUsage);
   return {
+    sourceProvider: 'openai_responses',
     choices: [{ message, finish_reason: data.error || data.incomplete_details || (data.status && data.status !== 'completed')
       ? 'incomplete' : toolCalls.length ? 'tool_calls' : 'stop' }],
     ...(usage ? { usage } : {}),
@@ -765,10 +768,12 @@ export async function callModel(
   }
   const isAnthropic = isAnthropicTextModel(routedModel);
   const isMoonshot = isMoonshotTextModel(model);
+  // 回退重新进入 callModel，始终从原消息投影；Anthropic 在 toAnthropicRequest 内统一处理。
+  const sourceProvider = isAnthropic ? 'anthropic' : isMoonshot ? 'moonshot' : 'chat_generic';
   const outboundMessages = () => isAnthropic
-    ? messages.map((message) => ({ ...message }))
-    : messages.map((message, index) => {
-      if (index !== 0 || message.role !== 'system' || !Array.isArray(message.content)) return { ...message };
+    ? messages
+    : normalizeOutboundMessages(messages, sourceProvider).map((message, index) => {
+      if (index !== 0 || message.role !== 'system' || !Array.isArray(message.content)) return message;
       const text = (message.content as Array<Record<string, unknown>>)
         .map((part) => String(part.text || ''))
         .filter(Boolean)
@@ -1030,5 +1035,5 @@ export async function callModel(
     const rawDetail = raw.slice(0, 200).trim();
     throw new Error(String(error?.message || `上游接口错误 (${response.status})${rawDetail ? `：${rawDetail}` : ''}`));
   }
-  return tools && body.tools ? data : textOnlyResult(data);
+  return { ...(tools && body.tools ? data : textOnlyResult(data)), sourceProvider };
 }

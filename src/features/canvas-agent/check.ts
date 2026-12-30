@@ -81,7 +81,7 @@ import {
 } from '../../services/runningHubNb3Tools';
 import { sanitizeSvgMarkup } from '../../lib/infiniteCanvas/svgTextEditor';
 import { classifyReactTool, REACT_BREAK_TOOL_NAMES, REACT_CONTINUABLE_TOOL_NAMES } from './core/reactLoopTools';
-import { isTurnToolMessagesPaired, replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup } from './core/turnToolHistory';
+import { isTurnToolMessagesPaired, normalizeOutboundMessages, replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup } from './core/turnToolHistory';
 import { isNodeExplicitlyDeprecated, computeCanvasAutoLayout, estimateNodeSize, positionCreatedNodes, markReplacedNodeDeprecated, resolveLanePosition, shouldDeprecateReplacedNode } from './core/canvasLayout';
 import { assetFrameGeometry, planAssetGroups, type AssetKind, type AssetNode, type CreatedAsset } from './core/assetGrouping';
 import { loadCustomAgentPlaybooks, safeSkillSlug, skillAssistant } from './core/skillAssistant';
@@ -13472,7 +13472,8 @@ try {
         if (withPlan) {
           assert.equal(planNodes().length,1);
           assert.deepEqual([planNodes()[0].id,planNodes()[0].planConfirmed,planNodes()[0].planVersion],[firstId,true,2]);
-          const tools = offered.metadata.turnToolMessages as Array<{content:string;role:string}>;
+          const tools = offered.metadata.turnToolMessages as Array<{content:string;role:string;sourceProvider?:string}>;
+          assert.equal(tools.find(t => t.role === 'assistant')?.sourceProvider, 'moonshot');
           const creation = tools.filter(t=>t.role==='tool').map(t=>JSON.parse(t.content)).find(t=>t.createdNodes);
           assert.match(creation._taskSnapshot.activeSpec,/15s.*9:16/);
           assert.ok(creation._taskSnapshot.assets.some((a:{id:string})=>a.id===pending.taskId.slice(7)));
@@ -20037,8 +20038,11 @@ function runBatchP23Regression(): void {
       if (block.type === 'tool_result' && block.tool_use_id) seenResultIds.push(block.tool_use_id);
     }
   }
-  assert.deepEqual(seenUseIds, ['toolu_dup_1', 'toolu_dup_2']);
-  assert.deepEqual(seenResultIds, ['toolu_dup_1', 'toolu_dup_2']);
+  // P4.1 两批同名调用均有结果，保留两批并对第二批重映射，不能只保留第一批。
+  assert.deepEqual(seenUseIds.slice(0, 2), ['toolu_dup_1', 'toolu_dup_2']);
+  assert.equal(seenUseIds.length, 4);
+  assert.equal(new Set(seenUseIds).size, 4);
+  assert.deepEqual(seenResultIds, seenUseIds);
 
   // (d) llmClient 保缓存禁工具逻辑 & routes 收口轮汇报提示词 + existingToolResultIds 去重保护校验
   const llmClientSrc = readFileSync(path.join(process.cwd(), 'src/features/canvas-agent/server/llmClient.ts'), 'utf8');
@@ -20413,6 +20417,95 @@ async function checkSseCompletionAndTimeout(model: string): Promise<void> {
   console.log('[U7.3.2] SSE 终帧即时释放、心跳 60s 超时、慢思考续期、240s 总限及诊断脱敏通过');
 }
 
+async function checkOutboundHistory(moonshot: string, signal: AbortSignal) {
+  type Msg = Record<string, unknown>;
+  const call = (id: string) => ({ id, type: 'function', function: { name: 'get_node_details', arguments: '{}' } });
+  const result = (id: string, content: string) => ({ role: 'tool', tool_call_id: id, content });
+  const long = '非法 /' + 'x'.repeat(90);
+  const history: Msg[] = [
+    { role: 'user', content: [{ type: 'text', text: '看图' }, { type: 'image_url', image_url: { url: 'https://media.invalid/a.png' } }] },
+    { role: 'assistant', sourceProvider: 'moonshot', reasoning_content: 'private-a', thinking: 'private-b',
+      content: [{ type: 'thinking', thinking: 'private-c' }, { type: 'text', text: '可见正文', encrypted_content: 'private-d' }],
+      tool_calls: [call(' call-0 '), call('missing'), call(long)] },
+    result(long, '结果二'), result('call-0', '结果一'), result('orphan', '孤立'),
+    { role: 'user', content: '继续' },
+    { role: 'assistant', sourceProvider: 'openai_responses', reasoning_content: 'private-e', encrypted_content: 'private-f',
+      tool_calls: [call('call-0'), call(' ok_4 ')] },
+    result('call-0', '结果三'), result('ok_4 ', '结果四'),
+    { role: 'assistant', content: '保留这句', tool_calls: [call('dangling')] },
+    { role: 'user', content: '下一轮' }, result('dangling', '跨轮孤立'),
+  ];
+  const original = JSON.stringify(history);
+  const clean = normalizeOutboundMessages(history, 'chat_generic');
+  const privateFields = /private-|reasoning_content|encrypted_content|thinking|sourceProvider|孤立|missing|dangling/;
+  const responses = buildResponsesToolRequest('sub2api:gpt-6.2-sol', history, []).input as Msg[];
+  const anthropic = (toAnthropicRequest({ messages: history }, false).messages as { content: Msg[] }[]).flatMap(m => m.content);
+  for (const wire of [clean, responses, anthropic]) {
+    const payload = JSON.stringify(wire);
+    assert.doesNotMatch(payload, privateFields);
+    for (const text of ['可见正文', '保留这句', 'media.invalid/a.png', '结果一', '结果二', '结果三', '结果四']) assert.ok(payload.includes(text));
+  }
+  const persisted = JSON.parse(JSON.stringify(sanitizeTurnToolMessages(history)));
+  const replay = storedTurnToolGroup('answer', persisted).messages;
+  assert.deepEqual(replay.filter(m => m.role === 'assistant').map(m => m.sourceProvider), ['moonshot', 'openai_responses']);
+  const kimi = normalizeOutboundMessages(replay, 'moonshot');
+  assert.deepEqual(kimi.filter(m => m.role === 'assistant').map(m => m.reasoning_content), ['private-a', undefined]);
+  assert.doesNotMatch(JSON.stringify(kimi), /sourceProvider|private-[b-f]/);
+  const legacy = replay.map(({ sourceProvider, ...rest }) => rest);
+  assert.doesNotMatch(JSON.stringify(normalizeOutboundMessages(legacy, 'moonshot')), privateFields);
+  console.log('[P4.1] A 厂商隔离、逐跳来源、旧记录保守清洗、正文及图片保留 PASS');
+
+  const ids = clean.flatMap(m => (m.tool_calls as Msg[] || []).map(c => c.id));
+  assert.equal(ids.length, 4);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.ok(ids.every(id => /^[A-Za-z0-9_-]{1,64}$/.test(String(id))));
+  assert.ok(isTurnToolMessagesPaired(clean.filter(m => m.tool_calls || m.role === 'tool')));
+  assert.deepEqual(clean.filter(m => m.role === 'tool').map(m => m.tool_call_id), ids);
+  assert.deepEqual(clean.filter(m => m.role === 'tool').map(m => m.content), ['结果一', '结果二', '结果三', '结果四']);
+  assert.deepEqual(responses.filter(m => m.type === 'function_call').map(m => m.call_id), ids);
+  assert.deepEqual(responses.filter(m => m.type === 'function_call_output').map(m => m.call_id), ids);
+  assert.deepEqual(anthropic.filter(m => m.type === 'tool_use').map(m => m.id), ids);
+  assert.deepEqual(anthropic.filter(m => m.type === 'tool_result').map(m => m.tool_use_id), ids);
+  assert.deepEqual(normalizeOutboundMessages(clean, 'chat_generic'), clean);
+  const ambiguous = [
+    { role: 'assistant', tool_calls: [call('dup'), call(' dup '), call('unique')] },
+    result('dup', '归属未知'), result('unique', '归属明确'),
+  ];
+  for (const safe of [normalizeOutboundMessages(ambiguous, 'moonshot'), sanitizeTurnToolMessages(ambiguous)]) {
+    assert.ok(isTurnToolMessagesPaired(safe));
+    assert.deepEqual(safe.filter(m => m.role === 'tool').map(m => m.content), ['归属明确']);
+    assert.doesNotMatch(JSON.stringify(safe), /dup|归属未知/);
+  }
+  console.log('[P4.1] B 跨轮重复、空白、非法超长 ID、乱序、缺失及孤立结果三协议配对 PASS');
+
+  const fetchBefore = globalThis.fetch;
+  const generic = 'runninghub:google/gemini-3.5-flash';
+  const gpt = 'sub2api:gpt-6.2-sol';
+  try {
+    for (const [primary, backup] of [[moonshot, generic], [generic, moonshot], [moonshot, gpt]]) {
+      process.env.CANVAS_AGENT_FALLBACK_MODEL = backup;
+      const requests: Msg[][] = [];
+      globalThis.fetch = async (_, init) => {
+        const body = JSON.parse(String(init?.body));
+        requests.push(body.input ?? body.messages);
+        if (requests.length === 1) return Response.json({ error: { message: 'offline' } }, { status: 503 });
+        if (body.input) return Response.json({ output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }] });
+        return Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] });
+      };
+      const data = await callModel(primary, history, true, signal);
+      assert.equal(requests.length, 2);
+      assert.equal(data.sourceProvider, backup === moonshot ? 'moonshot' : backup === gpt ? 'openai_responses' : 'chat_generic');
+      assert.deepEqual(requests[primary === moonshot ? 0 : 1], normalizeOutboundMessages(history, 'moonshot'));
+      assert.deepEqual(requests[primary === generic ? 0 : 1], backup === gpt ? responses : clean);
+      assert.equal(JSON.stringify(history), original);
+    }
+  } finally {
+    delete process.env.CANVAS_AGENT_FALLBACK_MODEL;
+    globalThis.fetch = fetchBefore;
+  }
+  console.log('[P4.1] C Mock 503 双向 Chat 及跨 Responses 回退，按实际通道清洗，原消息未改动 PASS');
+}
+
 async function runSub2ApiRegression(): Promise<void> {
   const env = process.env;
   const fetchBefore = globalThis.fetch;
@@ -20467,6 +20560,7 @@ async function runSub2ApiRegression(): Promise<void> {
         const data = await callModel(model, messages, tools, signal, false, allCanvasAITools, '',
           (_, value) => { usage = value; }, true, (delta) => { text += delta; });
         const { url, body } = calls.at(-1)!;
+        assert.equal(data.sourceProvider, 'openai_responses');
         assert.equal(url, 'https://sub2api.invalid/v1/responses');
         assert.equal(body.model, name);
         assert.equal(body.stream, true);
@@ -20626,6 +20720,7 @@ async function runSub2ApiRegression(): Promise<void> {
     process.env.RUNNINGHUB_LLM_API_BASE = 'https://runninghub.invalid';
     process.env.RUNNINGHUB_LLM_API_KEY = 'fixture';
     assert.equal((await sendBudget('runninghub:google/gemini-3.5-flash', true, true, 'high')).reasoning_effort, 'low');
+    await checkOutboundHistory(defaultModel, signal);
     console.log('[U4.5] Kimi 分阶段预算与覆盖优先级、跨通道载荷隔离和实际档位观测通过');
     await callModel(defaultModel, messages, true, signal);
     await callModel(defaultModel, messages, false, signal);

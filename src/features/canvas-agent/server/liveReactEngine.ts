@@ -487,6 +487,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       return {
         role: 'assistant',
         content: deps.visibleText(first),
+        ...(first.sourceProvider ? { sourceProvider: first.sourceProvider } : {}),
         ...(typeof reasoning === 'string' && reasoning.trim() ? { reasoning_content: reasoning } : {}),
         tool_calls: calls.map(call => ({ id: call.id, type: 'function', function: call.function })),
       };

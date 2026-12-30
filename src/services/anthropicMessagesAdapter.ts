@@ -3,6 +3,7 @@
  * 对下游仍返回 OpenAI Chat Completions 形状，registerCanvasAgentRoutes 无需感知。
  */
 import { ProxyAgent, fetch as undiciFetch } from 'undici';
+import { normalizeOutboundMessages } from '../features/canvas-agent/core/turnToolHistory.js';
 
 type AnyRecord = Record<string, unknown>;
 
@@ -67,8 +68,6 @@ function contentBlocks(content: unknown): AnyRecord[] {
 
 function convertMessages(messages: AnyRecord[]): AnyRecord[] {
   const out: AnyRecord[] = [];
-  const seenToolUseIds = new Set<string>();
-  const seenToolResultIds = new Set<string>();
   const push = (role: 'user' | 'assistant', content: AnyRecord[]) => {
     if (!content.length) return;
     const last = out[out.length - 1] as { role?: string; content?: AnyRecord[] } | undefined;
@@ -79,34 +78,23 @@ function convertMessages(messages: AnyRecord[]): AnyRecord[] {
     const role = String(message.role || '');
     if (role === 'system') continue;
     if (role === 'tool') {
-      const toolUseId = String(message.tool_call_id || '').trim();
-      if (toolUseId) {
-        if (seenToolResultIds.has(toolUseId)) continue;
-        seenToolResultIds.add(toolUseId);
-      }
       push('user', [{
         type: 'tool_result',
-        tool_use_id: toolUseId || String(message.tool_call_id || ''),
-        content: String(message.content || ''),
+        tool_use_id: message.tool_call_id,
+        content: Array.isArray(message.content) ? contentBlocks(message.content) : String(message.content ?? ''),
       }]);
       continue;
     }
     if (role === 'assistant') {
-      const blocks: AnyRecord[] = [];
-      if (typeof message.content === 'string' && message.content.trim()) {
-        blocks.push({ type: 'text', text: message.content });
-      }
+      const blocks = contentBlocks(message.content);
       const calls = Array.isArray(message.tool_calls) ? message.tool_calls as AnyRecord[] : [];
       for (const call of calls) {
         const fn = asRecord(call.function);
-        const callId = String(call.id || '').trim() || `toolu_${Math.random().toString(36).slice(2, 10)}`;
-        if (seenToolUseIds.has(callId)) continue;
-        seenToolUseIds.add(callId);
         let input: AnyRecord = {};
         try { input = asRecord(JSON.parse(String(fn.arguments || '{}'))); } catch { input = {}; }
         blocks.push({
           type: 'tool_use',
-          id: callId,
+          id: call.id,
           name: String(fn.name || ''),
           input,
         });
@@ -190,7 +178,7 @@ function mapAnthropicToolChoice(raw: unknown): AnyRecord | undefined {
 }
 
 export function toAnthropicRequest(body: AnyRecord, includeThinking = true): AnyRecord {
-  const messages = Array.isArray(body.messages) ? body.messages as AnyRecord[] : [];
+  const messages = normalizeOutboundMessages(Array.isArray(body.messages) ? body.messages : [], 'anthropic');
   const system = systemBlocks(messages);
   const tools = (Array.isArray(body.tools) ? body.tools as AnyRecord[] : []).map((raw) => {
     const fn = asRecord(raw.function);
