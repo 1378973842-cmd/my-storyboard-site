@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { callModelViaResponses } from '../server/llmClient.js';
+import { callModelViaResponses, reasoningTokenCount } from '../server/llmClient.js';
+import { AGENT_MODEL_OPTIONS } from './agentModelOptions.js';
 import {
   extractTextLlmMessageContent,
   isAnthropicTextModel,
@@ -36,6 +37,22 @@ export type CompactHistorySource = 'none' | 'cache' | 'llm' | 'regex';
 
 export type CompactHistoryMode = 'none' | 'cache' | 'llm-full' | 'llm-rolling' | 'regex';
 
+// 诊断只取已知模型、结束码和计数。缺失用量不能当成零消耗，原始响应不进入日志或 Trace。
+export function summaryMetrics(model: string, maxOutputTokens: number, result?: Record<string, unknown>) {
+  const finish = (result?.choices as { finish_reason?: unknown }[] | undefined)?.[0]?.finish_reason;
+  const usage = (result?.usage ?? {}) as Record<string, unknown>;
+  const output = usage.completion_tokens ?? usage.output_tokens;
+  return {
+    model: AGENT_MODEL_OPTIONS.some(item => item.id === model) || model === 'gemini-3.5-flash' ? model : 'custom',
+    maxOutputTokens,
+    finish_reason: typeof finish === 'string' && finish
+      ? (['stop','length','incomplete','interrupted','content_filter','refusal','tool_calls'].includes(finish) ? finish : 'other')
+      : null,
+    outputTokens: typeof output === 'number' && Number.isSafeInteger(output) && output >= 0 ? output : null,
+    reasoningTokens: reasoningTokenCount(usage),
+  };
+}
+
 export type CompactHistoryLlmResult = CompactedHistory & {
   source: CompactHistorySource;
   mode: CompactHistoryMode;
@@ -47,6 +64,7 @@ export type CompactHistoryLlmResult = CompactedHistory & {
   deferred?: boolean;
   fallbackReason?: string;
   outboundModel?: string;
+  metrics?: ReturnType<typeof summaryMetrics>;
 };
 
 export type CompactResult = CompactHistoryLlmResult;
@@ -319,11 +337,17 @@ export async function compactHistoryWithLlm(
   const hash = computeHistoryHash(older);
   const budgetMs = resolveCompactTimeoutMs(options.timeoutMs);
   let outboundModel: string | undefined;
+  let maxOutputTokens: number | undefined;
+  let summary: Record<string, unknown> | undefined;
+  const observation = () => ({
+    outboundModel: outboundModel && normalizeTextLlmModel(outboundModel),
+    metrics: outboundModel && maxOutputTokens ? summaryMetrics(outboundModel, maxOutputTokens, summary) : undefined,
+  });
   // 不把残句、异常或正则猜测写回缓存，也不据此丢弃当前请求的早期历史。
   const preserveHistory = (fallbackReason?: string): CompactHistoryLlmResult => ({
     kept: [...turns], digest: '', source: 'none', mode: 'none', hash,
     olderCount: older.length, keptCount: turns.length, digestChars: 0,
-    durationMs: elapsed(), fallbackReason, outboundModel,
+    durationMs: elapsed(), fallbackReason, ...observation(),
   });
   const pending = options.pendingCache;
   const cacheHit = options.cached?.hash === hash && options.cached.digest.trim();
@@ -420,23 +444,27 @@ export async function compactHistoryWithLlm(
 
   const timeoutMs = budgetMs - elapsed();
   if (timeoutMs <= 0) return preserveHistory('compact_deadline');
-  outboundModel = normalizeTextLlmModel(targetModel);
+  outboundModel = targetModel;
   try {
     let rawSummary = '';
     if (options.summarizeWithLlm) {
       rawSummary = await options.summarizeWithLlm(llmInput, targetModel, timeoutMs);
     } else if (isSub2ApiTextModel(targetModel)) {
       // Responses 的输出额度同时包含推理和正文。压缩禁用工具，沿用原有超时。
-      const summary = await callModelViaResponses(targetModel, [
+      maxOutputTokens = 4096;
+      summary = await callModelViaResponses(targetModel, [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
-      ], [], false, AbortSignal.timeout(timeoutMs), { reasoningEffort: 'low', maxOutputTokens: 4096 });
+      ], [], false, AbortSignal.timeout(timeoutMs), {
+        reasoningEffort: 'low', maxOutputTokens, onRequestBudget: model => { outboundModel = model; },
+      });
       const choice = (summary.choices as Array<{ finish_reason?: string }>)?.[0];
       if (summary.error || choice?.finish_reason !== 'stop') return preserveHistory('incomplete_summary');
       rawSummary = extractTextLlmMessageContent(targetModel, summary);
     } else {
       const routedModel = normalizeTextLlmModel(targetModel);
       const isMoonshotCompact = isMoonshotTextModel(targetModel);
+      maxOutputTokens = isMoonshotCompact ? 2400 : 1200;
       const response = await postTextLlm(
         routedModel,
         env.apiBase,
@@ -448,7 +476,7 @@ export async function compactHistoryWithLlm(
             { role: 'user', content: userPrompt },
           ],
           stream: false,
-          max_tokens: isMoonshotCompact ? 2400 : 1200,
+          max_tokens: maxOutputTokens,
           ...(isMoonshotCompact ? { reasoning_effort: 'low' } : {}),
           ...(isAnthropicTextModel(routedModel) ? { anthropicThinking: false } : {}),
         },
@@ -456,10 +484,10 @@ export async function compactHistoryWithLlm(
       );
       const rawText = await response.text();
       if (!response.ok) return preserveHistory('compact_http_' + response.status);
-      const parsed = unwrapTextLlmResponseData(parseTextLlmResponseBody(rawText));
-      const choice = (parsed.choices as Array<{ finish_reason?: string }>)?.[0];
-      if (parsed.error || choice?.finish_reason !== 'stop') return preserveHistory('incomplete_summary');
-      rawSummary = extractTextLlmMessageContent(routedModel, parsed);
+      summary = unwrapTextLlmResponseData(parseTextLlmResponseBody(rawText));
+      const choice = (summary.choices as Array<{ finish_reason?: string }>)?.[0];
+      if (summary.error || choice?.finish_reason !== 'stop') return preserveHistory('incomplete_summary');
+      rawSummary = extractTextLlmMessageContent(routedModel, summary);
     }
     const omitted = transcript.omitted || (canRoll && options.cached!.digest.includes(COMPACT_COVERAGE_NOTICE));
     const digest = formatLlmCompactDigest(rawSummary, omitted);
@@ -480,7 +508,7 @@ export async function compactHistoryWithLlm(
       digest,
       source: 'llm',
       mode: canRoll ? 'llm-rolling' : 'llm-full',
-      outboundModel,
+      ...observation(),
       hash,
       olderCount: older.length,
       keptCount: kept.length,
@@ -488,8 +516,7 @@ export async function compactHistoryWithLlm(
       durationMs: elapsed(),
     };
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    console.warn('[canvas-agent] 压缩失败，保留历史');
-    return preserveHistory(reason);
+    const timeout = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+    return preserveHistory(timeout ? 'compact_deadline' : 'compact_error');
   }
 }

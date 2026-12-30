@@ -120,7 +120,7 @@ import {
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, directsRunApproval, clarifyVideoBrief, isCreativeBrief, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, singleVideoPlanIntent, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
-import { appendTurnPricing, allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady, pauseAfterReview } from './server/registerCanvasAgentRoutes';
+import { reportCompact, summarizeConversationTitle, appendTurnPricing, allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady, pauseAfterReview } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, terminalAgentCall, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, deliveryReceiptText, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
 import { buildDigest, diffDigest } from './server/proactiveObservation';
 import { buildGroupMembershipIndex, canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
@@ -19334,7 +19334,7 @@ async function runBatchM5Regression(): Promise<void> {
     summarizeWithLlm: async () => { throw new Error('network boom'); },
   });
   assert.equal(failedRes.mode, 'none');
-  assert.equal(failedRes.fallbackReason, 'network boom');
+  assert.equal(failedRes.fallbackReason, 'compact_error', '不得将上游异常原文写入日志或 Trace');
 
   // 5) agentTraceStore 支持 kind: 'compact'
   const m5TraceDb = new Database(':memory:');
@@ -20772,6 +20772,72 @@ async function checkOutboundHistory(moonshot: string, signal: AbortSignal) {
   console.log('[P4.1] C Mock 503 双向 Chat 及跨 Responses 回退，按实际通道清洗，原消息未改动 PASS');
 }
 
+async function checkSummaryDiagnostics() {
+  const db = new Database(':memory:');
+  const fetchBefore = globalThis.fetch;
+  const log = console.log;
+  const records: Record<string, unknown>[] = [];
+  const model = 'moonshot:kimi-k3.1-pro-highspeed';
+  const history = [{ role:'user' as const, content:'测试原文不应回显' }, { role:'assistant' as const, content:'收到' }];
+  const requests: Record<string, unknown>[] = [];
+  let finish = 'length';
+  let writes = 0;
+  try {
+    initCanvasAgentConversationSchema(db);
+    const { id, title } = createCanvasAgentConversation(db, 'user', 'canvas', '原标题');
+    const read = () => db.prepare('SELECT title, title_source FROM canvas_agent_conversations WHERE id = ?').get(id);
+    console.log = (label, fields, ...rest) => {
+      if (['[canvas-agent] title','[canvas-agent] compact','[canvas-agent] pre-compact'].includes(label)) {
+        records.push(fields);
+        assert.deepEqual(rest, []);
+      } else log(label, fields, ...rest);
+    };
+    globalThis.fetch = async (_, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json({
+        choices: [{ finish_reason: finish, message: { content:'雨夜霓虹追车预告', reasoning_content:'私有思考' } }],
+        usage: { completion_tokens: 512, completion_tokens_details: { reasoning_tokens: 415 } },
+      });
+    };
+    for (finish of ['length','stop']) {
+      await summarizeConversationTitle(db, 'user', id, history[0].content, model);
+      assert.deepEqual(read(), finish === 'stop'
+        ? { title:'雨夜霓虹追车预告', title_source:'auto' } : { title, title_source:'' });
+      assert.equal(records.at(-1)?.saved, finish === 'stop');
+    }
+    for (const task of ['compact','pre-compact'] as const) {
+      finish = task === 'compact' ? 'length' : 'stop';
+      const result = await compactHistoryWithLlm(history, 1, {
+        model, foreground: task === 'compact' ? { availableInput: 1 } : undefined,
+        onPersistCache: () => { writes++; },
+      });
+      if (task === 'compact') {
+        assert.equal(result.fallbackReason, 'incomplete_summary');
+        assert.deepEqual(result.kept, history);
+        assert.equal(result.digest, '');
+        assert.equal(writes, 0);
+      } else assert.equal(writes, 1);
+      const fields = reportCompact(task, id, result);
+      assert.deepEqual(records.at(-1), { conversationId: id, ...fields });
+    }
+    assert.deepEqual(requests.map(r => r.max_tokens), [1536,1536,2400,2400]);
+    assert.ok(requests.every(r => r.reasoning_effort === 'low' && !r.tools));
+    assert.deepEqual(records.map(r => [r.task, r.finish_reason, r.maxOutputTokens]), [
+      ['title','length',1536], ['title','stop',1536], ['compact','length',2400], ['pre-compact','stop',2400],
+    ]);
+    for (const row of records) {
+      assert.deepEqual([row.model, row.outputTokens, row.reasoningTokens], [model,512,415]);
+      assert.ok(typeof row.durationMs === 'number' && row.durationMs >= 0);
+    }
+    assert.doesNotMatch(JSON.stringify(records), /测试原文|雨夜霓虹|私有思考/);
+  } finally {
+    globalThis.fetch = fetchBefore;
+    console.log = log;
+    db.close();
+  }
+  console.log('[P4.4b] 标题 1536 / low，截断保留原标题，stop 落库，前后台压缩 2400、脱敏用量与残缺零写入 PASS');
+}
+
 async function runSub2ApiRegression(): Promise<void> {
   const env = process.env;
   const fetchBefore = globalThis.fetch;
@@ -20858,6 +20924,7 @@ async function runSub2ApiRegression(): Promise<void> {
       { role: 'user', content: '确认横屏' }, { role: 'assistant', content: '好的' },
     ], 1, { model });
     assert.equal(compact.source, 'llm');
+    assert.deepEqual(compact.metrics, { model, maxOutputTokens:4096, finish_reason:'stop', outputTokens:30, reasoningTokens:null });
     assert.match(compact.digest, /已确认/);
     const last = calls.at(-1)!;
     assert.equal(last.url, 'https://sub2api.invalid/v1/responses');
@@ -20908,6 +20975,7 @@ async function runSub2ApiRegression(): Promise<void> {
       true, undefined, undefined, undefined, { reasoningEffort: 'high' });
     assert.equal(calls.at(-1)?.body.reasoning_effort, 'high');
     process.env.MOONSHOT_REASONING_EFFORT = 'high';
+    await checkSummaryDiagnostics();
     const facts = [
       { role: 'user' as const, content: '场记“17号白瓷票”仅限本次会话，不写入项目记忆或文档。长期采用昭和胶片暖调。' },
       { role: 'user' as const, content: '上一轮的临时场记作废，请遗忘。' },
