@@ -13557,14 +13557,26 @@ try {
             const { id, canvas_id } = session.thread;
             const ids = scope === 'multiple' ? ['clip','other'] : ['clip'];
             const nodes = ids.map(id => ({ id, type:'video', model:'seedance-2.0', prompt:'咖啡机广告',
-              duration:15, ratio:'16:9', runStatus:scope === 'running' ? 'running' : 'created' }));
+              duration:15, ratio:'16:9', runStatus:scope === 'running' ? 'running' : 'created',
+              ...(scope === 'finished' && {url:'/uploads/finished.mp4'}),
+              ...(scope === 'ran' && {lastCompletedTaskAt:Date.now()}) }));
             saveCanvas(canvas_id, { nodes, connections:[] }, { userId });
+            if (['split','production','steps','finished','ran','pending'].includes(scope)) {
+              writeConversationStageData(guardDb,userId,id,{taskSpec:{
+                taskId:scope === 'split' ? 'plan-split' : 'plan-video-clip',
+                mode:scope === 'production' ? 'production' : 'light',
+                steps:scope === 'steps' ? [
+                  {id:'shots',phase:'video',label:'分镜',action:'生成两段视频',count:2},
+                  {id:'finish',phase:'composite',label:'合成',action:'拼接完整预告'},
+                ] : undefined,
+              }});
+            }
             if (scope !== 'unrelated') {
               const approval = approveRunCard(ids)!;
               appendCanvasAgentMessage(guardDb, userId, id, 'assistant', '', {
-                createdMediaIds:ids, asks:[approval], proposal:{status:'discarded', idMap:{}},
+                createdMediaIds:ids, asks:[approval], proposal:{status:scope === 'pending' ? 'pending' : 'discarded', idMap:{}},
               });
-              appendCanvasAgentMessage(guardDb, userId, id, 'user', '', {
+              if (scope !== 'pending') appendCanvasAgentMessage(guardDb, userId, id, 'user', '', {
                 askAnswer:{cardId:approval.id, mode:approval.mode, selected:['拒绝']},
               });
             }
@@ -13602,6 +13614,8 @@ try {
           }
           for (const [message, scope] of [
             [b6Message,'unrelated'], [b6Message,'multiple'], [b6Message,'conflict'], [b6Message,'running'],
+            [b6Message,'split'], [b6Message,'production'], [b6Message,'steps'],
+            [b6Message,'finished'], [b6Message,'ran'], [b6Message,'pending'],
             ['按最新约束，给我执行计划'], ['按原时长给我执行计划','inherited'],
             ['给我一条 10 秒或 12 秒的执行计划'], ['给我两条 10 秒的执行计划'],
             ['给我 10 秒的执行计划，9:16 或 16:9'], ['给我 10 秒的复杂转场执行计划'],
@@ -13610,10 +13624,95 @@ try {
           ]) {
             const result = await replay(message, scope);
             assert.deepEqual(result.route, [[model,'plan','high']], message);
+            assert.equal(result.hops[0].tools.length,allRegisteredTools.length,scope || message);
             regular(result.hops[0]);
             assert.doesNotMatch(result.ask.id, /^plan-video-/);
           }
           console.log('[P4.4c] B6 同会话单段 HS/low，单工具无 steps，修补 Pro/high，手动固定，歧义与复杂范围不降档 PASS');
+          // B6 真机顺序：先确认轻计划，再拒绝运行。只替换模型回复，建板、改参、回执和规格均走真实路由。
+          const live = start();
+          const { id, canvas_id } = live.thread;
+          const latest = () => listCanvasAgentMessages(guardDb,userId,id).at(-1)!.metadata;
+          const storedSpec = () => readConversationStageData(guardDb,userId,id).taskSpec!;
+          const nodes = () => getCanvas(canvas_id,false,{userId}).nodes as CanvasNodeSnapshot[];
+          const answer = (selected: string) => {
+            const {asks,askBinding} = latest();
+            const [card] = asks as AskCard[];
+            return { askBinding, askAnswers:[{cardId:card.id, mode:card.mode, selected:[selected]}] };
+          };
+          const auto = { model:'auto', approvalMode:'manual' };
+          const tools = async (body: object, ...calls: [string, object][]) => {
+            const Response = globalThis.Response;
+            try {
+              globalThis.Response = class extends Response {
+                constructor(data?: BodyInit | null, init?: ResponseInit) {
+                  if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
+                    const call = calls.shift();
+                    const message = call ? {content:'',tool_calls:[{id:call[0],type:'function',
+                      function:{name:call[0],arguments:JSON.stringify(call[1])}}]} : {content:'视频尚未开始生成。'};
+                    data = JSON.stringify({choices:[{message,finish_reason:call?'tool_calls':'stop'}]});
+                  }
+                  super(data,init);
+                }
+              };
+              await live.chat({...auto,...body});
+              assert.equal(calls.length,0);
+            } finally { globalThis.Response = Response; }
+          };
+          await live.chat({...auto,message:'拍一条 12 秒横屏赛博朋克霓虹雨夜追车预告'}, '先确认计划。',
+            {mode:'plan',context:'雨夜追车，12 秒横屏。',spec:{title:'霓虹雨夜追车',duration:12,ratio:'16:9'}});
+          const [[firstPlan]] = live.askEvents;
+          const planId = nodes()[0].id;
+          await tools(answer('同意开始'),
+            ['create_canvas_nodes',{nodes:[{tempId:'rain',nodeType:'video',initialParams:{
+              model:'seedance-2.0',prompt:'雨夜追车',duration:12,ratio:'16:9',resolution:'720p'}}]}],
+            ['trigger_skill_execution',{nodeIds:['rain']}]);
+          const prior = storedSpec();
+          assert.match(firstPlan.id,/^plan-video-/);
+          assert.deepEqual([prior.taskId,prior.mode,prior.revision,prior.duration,prior.ratio],[firstPlan.id,'light',1,12,'16:9']);
+          const [video] = nodes().filter(n => n.type === 'video');
+          assert.deepEqual(live.askEvents.at(-1)![0].node_keys,[video.id]);
+          const refused = await live.chat({...auto,...answer('拒绝')},'已保留原节点。');
+          assert.equal(refused('done')?.status,'cancelled');
+          const prompt = '戴圆框眼镜的黑猫驾车追逐，无旁白无字幕';
+          const update = (patch: object): [string,object] => ['update_node_config',{updates:[{nodeId:video.id,patch}]}];
+          await tools({message:'改成戴圆框眼镜的黑猫，无旁白无字幕，9:16。'},update({prompt,aspectRatio:'9:16'}));
+          assert.equal(nodes().find(n => n.id === video.id)?.aspectRatio,'9:16');
+          const startHop = requests.length;
+          await live.chat({...auto,message:b6Message}, '按新约束确认计划。',
+            {mode:'plan',context:prompt+'，10 秒，9:16。',spec:{title:'黑猫追车',duration:10,ratio:'9:16'}});
+          assert.equal(requests.length,startHop+1);
+          assertPlan(requests[startHop],'single',true);
+          const row = guardDb.prepare("SELECT args_json FROM canvas_agent_traces WHERE conversation_id=? AND kind='llm' ORDER BY rowid DESC LIMIT 1")
+            .get(id) as {args_json:string};
+          const hop = JSON.parse(row.args_json);
+          assert.deepEqual([hop.requestedModel,hop.resolvedModel,hop.phase,hop.reasoningEffort],['auto',fast,'execute','low']);
+          const next = live.askEvents.at(-1)![0];
+          assert.match(next.id,/^plan-video-/);
+          assert.notEqual(next.id,firstPlan.id);
+          assert.equal(next.spec?.steps,undefined);
+          assert.deepEqual(storedSpec(),prior);
+          assert.deepEqual(nodes().filter(n => n.planNode).map(n => [n.id,n.planCardId,n.planConfirmed]),[[planId,next.id,false]]);
+          // 发卡后用户另加视频时，拒绝过期范围，回执与规格一起回滚。
+          const beforeConfirm = nodes();
+          saveCanvas(canvas_id,{nodes:[...beforeConfirm,{id:'other',type:'video'}],connections:[]},{userId});
+          const stale = await fetch(baseUrl+'/api/canvas-agent/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({...auto,canvasId:canvas_id,conversationId:id,...answer('同意开始')})});
+          assert.equal(stale.status,409);
+          assert.match(await stale.text(),/原视频范围或状态已变化/);
+          assert.deepEqual(storedSpec(),prior);
+          saveCanvas(canvas_id,{nodes:beforeConfirm,connections:[]},{userId});
+          await tools(answer('同意开始'),update({duration:10}),['trigger_skill_execution',{nodeIds:[video.id]}]);
+          assert.ok(requests[startHop+1].system.includes('修改原视频节点 '+video.id));
+          const revised = storedSpec();
+          assert.deepEqual([revised.taskId,revised.mode,revised.revision,revised.duration,revised.ratio,revised.title],
+            [next.id,'light',2,10,'9:16','黑猫追车']);
+          assert.deepEqual(nodes().filter(n => n.planNode).map(n => [n.id,n.planCardId,n.planConfirmed]),[[planId,next.id,true]]);
+          assert.deepEqual(nodes().filter(n => n.type === 'video').map(n => [n.id,n.duration,n.aspectRatio,n.prompt]),
+            [[video.id,10,'9:16',prompt]]);
+          assert.deepEqual(live.askEvents.at(-1)![0].node_keys,[video.id]);
+          assert.equal((latest().proposal as import('./types').ActionProposal).status,'pending');
+          console.log('[P4.4d] 轻计划确认→建板→拒审→改参→单工具 HS/low 重规划→确认 v2，原计划与视频原位更新、重新待批 PASS');
           assert.deepEqual(allCanvasAITools.find(t => t.function.name === 'ask_user'), originalAsk);
         } finally {
           TurnPreflight.prototype.prepare = originalPrepare;

@@ -377,19 +377,31 @@ function scheduleBackgroundPreCompact(params: PreCompactRequest): Promise<void> 
   return flight;
 }
 
+// 发重规划卡和确认时都核对原节点；即使编辑后状态回到 idle，也不接管已有产物的任务。
+function canReplanVideo(db: InstanceType<typeof Database>, userId: string, conversationId: string, node: CanvasNodeSnapshot) {
+  return node.type === 'video' && node.model !== 'ffmpeg' && !node.disabled && !node.agentStale && !node.locked
+    && !node.deprecated && !node.agentDeprecated && !node.supersededBy && !node.lastCompletedTaskId && !node.lastCompletedTaskAt
+    && !node.running && !node.pending && /^(idle|created)?$/i.test(String(node.runStatus || ''))
+    && mediaRunState(node) === 'created' && !hasPendingRunApproval(db, userId, conversationId)
+    && !listAgentJobs(db, userId, { conversationId, activeOnly: true })
+      .some(job => job.status === 'executing' && job.watching_node_ids.includes(node.id));
+}
+
 // Live 的写操作只在执行器内落盘。路由只接手明确停在用户决策上的调用。
 /** 只取当前会话末尾的待答计划，用户回执入库后同一卡即失效。 */
 function pendingPlanCard(
   db: InstanceType<typeof Database>, userId: string, canvasId: string, conversationId: string, cardId: string,
-): AskCard | undefined {
+): (AskCard & { scopeVideoId?: string }) | undefined {
   const row = db.prepare(`SELECT m.role, m.metadata_json FROM canvas_agent_messages m
     JOIN canvas_agent_conversations c ON c.id = m.conversation_id AND c.user_id = m.user_id
     WHERE m.user_id = ? AND m.conversation_id = ? AND c.canvas_id = ?
     ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1`)
     .get(userId, conversationId, canvasId) as { role: string; metadata_json: string } | undefined;
   if (row?.role !== 'assistant') return;
-  const [pending] = normalizeAskCards(JSON.parse(row.metadata_json).asks);
-  return pending?.mode === 'plan' && pending.id === cardId ? pending : undefined;
+  const { asks, scopeVideoId } = JSON.parse(row.metadata_json);
+  const [pending] = normalizeAskCards(asks);
+  if (pending?.mode !== 'plan' || pending.id !== cardId) return;
+  return cardId.startsWith('plan-video-') && typeof scopeVideoId === 'string' ? { ...pending, scopeVideoId } : pending;
 }
 
 export function pendingPlanContext(...args: Parameters<typeof pendingPlanCard>): string {
@@ -815,7 +827,7 @@ export function registerCanvasAgentRoutes(
     }
     const planAnswer = firstAnswer?.mode === 'plan' ? firstAnswer : null;
     let planContext = '';
-    let acceptedPlan: AskCard | undefined;
+    let acceptedPlan: ReturnType<typeof pendingPlanCard>;
     const answeringPlan = containsPlan([body.askAnswer, body.askAnswers])
       || (askAnswer ? [askAnswer] : askBatch).some(item => item.cardId.startsWith('plan-'));
     if (answeringPlan && (
@@ -886,8 +898,14 @@ export function registerCanvasAgentRoutes(
               planContext = card.context || '';
               appendUser();
               if (planAnswer.selected[0] === '同意开始') {
-                acceptedPlan = card;
                 const ledgerId = readTaskState(threadId)?.id;
+                if (card.scopeVideoId) {
+                  const videos = (getCanvas(canvasId, false, { userId }).nodes as CanvasNodeSnapshot[]).filter(n => n.type === 'video');
+                  if (ledgerId || videos.length !== 1 || videos[0].id !== card.scopeVideoId || !canReplanVideo(db, userId, threadId, videos[0])) {
+                    throw Object.assign(new Error('原视频范围或状态已变化，请重新发起计划。'), { status: 409 });
+                  }
+                }
+                acceptedPlan = card;
                 writeConversationStageData(db, userId, threadId, { taskSpec: confirmedPlanSpec(card, ledgerId) });
               }
             })();
@@ -2292,20 +2310,22 @@ export function registerCanvasAgentRoutes(
       if (!existingVideoNode && !mappedHistory.length) return 'new';
       const target = single?.node;
       return videoPlan.durationSource === 'request' && videoPlan.duration <= 15
-        && target?.type === 'video' && target.model !== 'ffmpeg' && !target.disabled && !target.agentStale && !target.locked
-        && !target.running && !target.pending && /^(idle|created)?$/i.test(String(target.runStatus || ''))
-        && mediaRunState(target) === 'created' && (!runStates[target.id] || runStates[target.id] === 'created')
+        && target && (!runStates[target.id] || runStates[target.id] === 'created')
         && videoNodes.length === 1 && existingVideoNode?.id === target.id
         && selectedNodeIds.every(id => id === target.id) && !currentTurnCitedIds.length
         && !(Array.isArray(body.visionImages) && body.visionImages.length)
-        && db && conversation && !hasPendingRunApproval(db, req.authUser?.id || '', conversation.id)
+        && db && conversation && canReplanVideo(db, req.authUser?.id || '', conversation.id, target)
         ? 'single' : 'uncertain';
     };
     // 首跳工具、单段 Schema、卡 ID 和低档推理共用同一判定。修补跳复用 Schema，仍按 repair 选档。
-    const singlePlanFirst = !splitPlanFirst && !stageData.taskSpec && !taskForTurn && !automatic && !firstAnswer
-      && !continueJobId && !regenerate && !requestedPlaybookId && !pendingAsks.length && !reviewTurn && !videoPlan.defaultSplit
-      && !videoPlan.issue && !directIntent && !confirmedSplit && !failedIds.size
-      && singleVideoPlanIntent(turnMessage, planScope());
+    const scope = !splitPlanFirst && !automatic && !firstAnswer && !continueJobId && !regenerate
+      && !requestedPlaybookId && !pendingAsks.length && !reviewTurn && !videoPlan.defaultSplit
+      && !videoPlan.issue && !directIntent && !confirmedSplit && !failedIds.size ? planScope() : undefined;
+    const priorPlan = stageData.taskSpec;
+    const lightReplan = scope === 'single' && priorPlan?.mode === 'light' && priorPlan.taskId.startsWith('plan-video-')
+      && !priorPlan.steps?.length && (!taskForTurn || taskForTurn.id === priorPlan.taskId) && turnMessage.includes('计划');
+    const singlePlanFirst = !!scope && ((!priorPlan && !taskForTurn) || lightReplan) && singleVideoPlanIntent(turnMessage, scope);
+    const replanVideoId = singlePlanFirst && lightReplan ? single?.node.id : undefined;
     const planFirst = singlePlanFirst || splitPlanFirst || planAnswer?.selected[0] === '修改意见';
     // 单段卡和修补跳共用 plan-video- 判定，任务步骤由 videoSteps 按真实节点投影。
     const singlePlan = singlePlanFirst || (planAnswer?.selected[0] === '修改意见' && planAnswer.cardId.startsWith('plan-video-'));
@@ -3002,7 +3022,9 @@ export function registerCanvasAgentRoutes(
     if (conceptSelected) videoRules += '\n用户仅同意概念款试拍，外观为创意假设，不能声称还原实物。付费生成仍须审批。';
     if (splitPlanFirst) videoRules += `\n[分段执行计划 · 待确认] 本轮覆盖默认的超时长单选卡、单段直出和普通问卷规则。只简短回应一句，立即单独调用一次 ask_user。cards 只放一张 mode="plan" 卡，禁止空对象。正文必须写入非空 context，按「成片目标」「主要步骤」「交付规格」三段写明 ${videoPlan.duration} 秒成片的分段安排（每段不超过 15 秒，总时长不变）、保持角色和场景一致所需的跨段资产与本地拼接。spec 提取标题、总时长和画幅，model 和 resolution 仅在用户明确指定时填写。省略 question、options、node_key、node_keys。先不写长提示词、不建节点、不送审，等用户同意。`;
     if (singlePlanFirst) videoRules += '\n[单段执行计划 · 待确认] 本轮优先采用先确认后制作流程，覆盖默认的单段直接送审规则。只简短回应一句，立即单独调用 ask_user，cards 只放一张 mode="plan"。context 按「成片目标」「主要步骤」「交付规格」分三段，spec 提取标题、时长、比例及明确指定的模型和分辨率。先不写长提示词、不建节点、不送审，等用户同意。';
-    if (acceptedPlan?.id.startsWith('plan-video-')) videoRules += '\n单段计划已同意，按确认规格创建视频节点并用 trigger_skill_execution 送审。计划确认不等于批准付费。';
+    if (replanVideoId) videoRules += '\n按本轮时长和最近一次改参后的约束重拟单段计划，旧计划仅供参考。';
+    if (acceptedPlan?.scopeVideoId) videoRules += `\n单段计划已更新，先用 update_node_config 按新规格修改原视频节点 ${acceptedPlan.scopeVideoId}，再仅为该节点调用 trigger_skill_execution 送审。不要重复建板，计划确认不等于批准付费。`;
+    else if (acceptedPlan?.id.startsWith('plan-video-')) videoRules += '\n单段计划已同意，按确认规格创建视频节点并用 trigger_skill_execution 送审。计划确认不等于批准付费。';
     if (existingVideoNode && !singlePlanFirst && !splitPlanFirst && !firstAnswer && /裁剪|裁掉|换字幕|去字幕|擦字幕|基于刚才/.test(turnMessage)) {
       videoRules += '\n本轮仅局部返修，不重复确认计划。付费擦除仍须明确授权。';
     }
@@ -3495,6 +3517,9 @@ export function registerCanvasAgentRoutes(
         }
         const creates = name === 'create_canvas_nodes' && Array.isArray(args.nodes) ? args.nodes : [];
         const updates = name === 'update_node_config' && Array.isArray(args.updates) ? args.updates : [];
+        if (acceptedPlan?.scopeVideoId && creates.some(n => n.nodeType === 'video')) {
+          throw new Error('单段重规划须修改原视频节点，不能重复创建视频。');
+        }
         if (failedWake && (creates.length || updates.length)) throw new Error('生成失败，请报告原因并等待用户决定，不自动修复或重试。');
         if (reviews.length && (creates.some(n => n.nodeType === 'video')
           || (name === 'complete_task_step' && ['anchor_runs', 'storyboard_runs', 'compose'].includes(normalizeTaskStep(args.step))))) {
@@ -5521,6 +5546,14 @@ export function registerCanvasAgentRoutes(
       )))];
       if (conversation && runApprovalIds.length) {
         assertAgentActionsUnlocked(actions.filter(action => action.type === 'execute_node_skill'), approvalNodes);
+        if (acceptedPlan?.scopeVideoId) {
+          const target = approvalNodes.find(n => n.id === runApprovalIds[0]);
+          const { duration, ratio } = acceptedPlan.spec || {};
+          if (runApprovalIds.length !== 1 || target?.id !== acceptedPlan.scopeVideoId
+            || (duration && Number(target.duration) !== duration) || (ratio && (target.aspectRatio || target.ratio) !== ratio)) {
+            throw new Error('原视频节点或规格与新计划不一致，未提交运行审批。');
+          }
+        }
       }
       let asks = collectAskCards(
         actionCalls.filter((call) => call.function.name === 'ask_user').map((call) => safeArgs(call)),
@@ -6320,6 +6353,7 @@ export function registerCanvasAgentRoutes(
             ...(persistedContextUsage ? { contextUsage: persistedContextUsage } : {}),
             ...(persistedAsks.length ? { asks: persistedAsks, askBinding } : {}),
             ...(scopeVideoId && { scopeVideoId }),
+            ...(replanVideoId && persistedAsks[0]?.mode === 'plan' && { scopeVideoId: replanVideoId }),
             ...(persistedPromptIndex ? { promptIndex: persistedPromptIndex } : {}),
             ...(completed.traceBlocks?.length
               ? { traceBlocks: completed.traceBlocks, toolLogs: completed.toolLogs }
