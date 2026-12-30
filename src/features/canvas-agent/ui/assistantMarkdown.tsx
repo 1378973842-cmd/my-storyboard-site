@@ -91,10 +91,10 @@ function tableCells(line: string): string[] {
   return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim());
 }
 
-function listItem(line: string): { ordered: boolean; text: string } | null {
-  const match = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+(.+)$/.exec(line);
+function listItem(line: string) {
+  const match = /^([ \t]*)(?:[-*+]|(\d{1,9})[.)])[ \t]+(.+)$/.exec(line);
   if (!match) return null;
-  return { ordered: /^\d/.test(line.trim()), text: match[1] };
+  return { ordered: !!match[2], start: Number(match[2]), indent: match[1].length, text: match[3] };
 }
 
 function Heading({ level, body }: { level: number; body: ReactNode }) {
@@ -207,19 +207,28 @@ export function AssistantMarkdown({ text, delivery, ...links }: { text: string; 
     }
     const item = listItem(line);
     if (item) {
-      const items: string[] = [];
+      const items: { text: string; bullets: string[] }[] = [];
       const ordered = item.ordered;
       while (cursor < lines.length) {
         const next = listItem(lines[cursor] ?? '');
-        if (!next || next.ordered !== ordered) break;
-        items.push(next.text);
+        if (!next) {
+          if (!lines[cursor].trim()) { cursor += 1; continue; }
+          break;
+        }
+        if (next.ordered === ordered) items.push({ text:next.text, bullets:[] });
+        else if (ordered && next.indent > item.indent) items[items.length - 1].bullets.push(next.text);
+        else break;
         cursor += 1;
       }
       cursor -= 1;
       const ListTag = ordered ? 'ol' : 'ul';
       push(
-        <ListTag key={index}>
-          {items.map((entry, itemIndex) => <li key={itemIndex}>{inlineNodes(entry, `li${index}-${itemIndex}`)}</li>)}
+        <ListTag key={index} start={ordered && item.start !== 1 ? item.start : undefined}>
+          {items.map(({text, bullets}, i) => <li key={i}>
+            {inlineNodes(text, `li${index}-${i}`)}
+            {bullets.length > 0 && <ul>{bullets.map((bullet, j) =>
+              <li key={j}>{inlineNodes(bullet, `li${index}-${i}-${j}`)}</li>)}</ul>}
+          </li>)}
         </ListTag>,
       );
       continue;

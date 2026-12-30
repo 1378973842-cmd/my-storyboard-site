@@ -1,4 +1,4 @@
-import { videoCapability } from '../../../lib/videoModelCapabilities.js';
+import { VIDEO_MODELS, videoCapability } from '../../../lib/videoModelCapabilities.js';
 export type MediaKind = 'image' | 'video';
 
 export type MediaPrice = {
@@ -227,6 +227,32 @@ export function extractUpstreamCost(payload: unknown): number | null {
   const data = record.data;
   if (data && typeof data === 'object') return extractUpstreamCost(data);
   return null;
+}
+
+/** 只投影公开计价白名单，未知档位不借用相邻价格。 */
+export function mediaPriceSummary(overrides?: MediaPriceTable): string {
+  const prices = publicMediaPrices(VIDEO_MODELS.map(m => m.id), overrides);
+  const rows: string[] = [];
+  for (const [model, price] of Object.entries(prices)) {
+    const parts: string[] = [];
+    for (const field of ['image','videoPerSecond'] as const) {
+      const tiers = new Map<number,string[]>();
+      for (const [tier, usd] of Object.entries(price[field] || {})) {
+        if (!(usd > 0)) continue;
+        const group = tiers.get(usd) || [];
+        group.push(tier === 'default' ? '默认' : tier);
+        tiers.set(usd,group);
+      }
+      for (const [usd, group] of tiers) parts.push(group.join('/') + ' $' + usd + (field === 'image' ? '/张' : '/秒'));
+    }
+    if (price.textToImage) parts.push('纯文生图 $' + price.textToImage + '/张');
+    if (!parts.length) continue;
+    if (price.extraReferenceImageUsd) parts.push('参考图超出' + (price.extraReferenceThreshold ?? 0) + '张的部分每份另计 $' + price.extraReferenceImageUsd + '/张');
+    if (videoCapability(model)?.inputVideoBilledPerSecond) parts.push('含视频参考时暂无预估');
+    if (model === SUBTITLE_ERASE_MODEL) parts.push('按原片全长');
+    rows.push(model + ' ' + parts.join('，'));
+  }
+  return '\n\n[媒体参考价 USD] 仅按下列公开单价和实际秒数、份数估算。未列模型或档位请回答“暂无预估，按实际消耗计费”，禁止猜价。纯询价不启动制作。\n' + rows.join('\n');
 }
 
 export function mediaPricingNote(): string {

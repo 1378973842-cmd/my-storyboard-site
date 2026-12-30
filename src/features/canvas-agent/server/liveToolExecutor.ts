@@ -1136,15 +1136,16 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
     if (autoEdges.length) {
       ops.push({ op: 'add_edges', edges: autoEdges });
     }
+    const plan = conversationPlan(nodes, ctx.conversationId);
+    if (plan?.planConfirmed && !plan.locked) {
+      const changes = planned.map(({target,patch}) => configRevision(target,patch)).filter(Boolean);
+      if (changes.length) ops.push(planRevision(plan,changes.join('；')));
+    }
     const patched = ctx.patchCanvas(ops);
     for (const item of planned) {
       Object.assign(item.target, item.patch);
     }
-    ctx.notifyCanvasMutation(
-      planned.map((item) => item.target),
-      patched.connections,
-      patched.updated_at,
-    );
+    ctx.notifyCanvasMutation(patched.nodes, patched.connections, patched.updated_at);
   }
   return { content: JSON.stringify({ ok: true, idMap: {}, createdNodes: [], updatedNodeIds: planned.map((item) => item.targetId) }) };
 }
@@ -1251,6 +1252,31 @@ export function executionPlanOp(nodes: NodeRow[], conversationId: string, card: 
   return {op:'upsert_node', node:{...node, ...resolveLanePosition({...node,type:'prompt'},nodes)}};
 }
 
+function configRevision(node: NodeRow, patch: NodeRow) {
+  if (!['video','generator','image','imageRepairAgent'].includes(String(node.type))) return '';
+  const changes = Object.keys(patch).filter(k => k !== 'agentRunBaseline' && k !== 'reason' && !isDeepStrictEqual(node[k],patch[k]));
+  if (!changes.length) return '';
+  const specs = { model:'模型', imageModel:'模型', ratio:'画幅', aspectRatio:'画幅', resolution:'分辨率',
+    duration:'时长', count:'份数', generateAudio:'声音', quality:'质量' };
+  const details = Object.entries(specs).flatMap(([key,label]) => {
+    if (!changes.includes(key)) return [];
+    const value = patch[key];
+    const text = typeof value === 'boolean' ? (value ? '开启' : '关闭') : snapshotLabel(String(value ?? ''));
+    if (!text) return [];
+    return [label + ' ' + text + (key === 'duration' && Number(text) > 0 ? ' 秒' : '')];
+  });
+  if (changes.includes('prompt')) details.push('调整提示词');
+  const name = snapshotLabel(patch.title ?? node.title) || (node.type === 'video' ? '视频' : '图片');
+  return '《' + name + '》' + ([...new Set(details)].join('、') || '更新节点配置');
+}
+
+function planRevision(plan: NodeRow, summary: string, outputId?: unknown): CanvasPatchOp {
+  const planVersion = Number(plan.planVersion || 0)+1;
+  const text = String(plan.text || '').split('\n\n最新修订 · v')[0] + '\n\n最新修订 · v' + planVersion + '\n' + summary;
+  return {op:'patch_node', nodeId:String(plan.id), patch:{text, prompt:text, html:'', planVersion,
+    ...(outputId ? {latestOutputId:outputId} : {})}};
+}
+
 // 先投影本次增量，用实际写回的工程和输出命名修订。与成片共用同一次原子写入。
 function withPlanRevision(ctx: LiveToolContext, ops: CanvasPatchOp[], args: NodeRow, projectId?: string) {
   const {nodes} = ctx.readCanvasDoc();
@@ -1273,9 +1299,7 @@ function withPlanRevision(ctx: LiveToolContext, ops: CanvasPatchOp[], args: Node
   const actions = [cut && '裁剪片段', args.eraseSubtitles ? '去字幕' : (clean || args.erasedVideoUrl) && '复用去字幕净片',
     captions.length && '烧录新字幕 ' + captions.length + ' 条', (spec?.keepVideoAudio ?? args.keepVideoAudio) === false ? '关闭原声' : '保留原声',
     '导出《' + compositeTitle(output.title) + '》'].filter(Boolean);
-  const planVersion = Number(plan.planVersion || 0)+1;
-  const text = String(plan.text || '').split('\n\n最新修订 · v')[0] + '\n\n最新修订 · v' + planVersion + '\n' + actions.join('、');
-  ops.push({op:'patch_node', nodeId:String(plan.id), patch:{text, prompt:text, html:'', planVersion, latestOutputId:output.id}});
+  ops.push(planRevision(plan,actions.join('、'),output.id));
   return ops;
 }
 

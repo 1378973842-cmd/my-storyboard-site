@@ -1,7 +1,7 @@
 // 提问走卡片。答案是结构化字段，不进用户消息正文。
 // 审批卡只在跑节点前出现，选项固定两个，一次批准只放行列出的节点各一次。
 
-export const ASK_MODES = ['single', 'multiple', 'upload', 'plan', 'approve_run_node'] as const;
+export const ASK_MODES = ['single', 'multiple', 'upload', 'text', 'plan', 'approve_run_node'] as const;
 const PLAN_CHOICES = ['同意开始', '修改意见', '取消'];
 export type AskMode = (typeof ASK_MODES)[number];
 
@@ -90,7 +90,7 @@ function optionList(value: unknown): AskOption[] {
     }
     // 有的模型不写 type，只给 label/value；有 label/text 就当选项文案。
     if (type && type !== 'text') continue;
-    const label = cardText(raw.label) || cardText(raw.text) || (type === 'text' ? cardText(raw.value) : '');
+    const label = cardText(item) || cardText(raw.label) || cardText(raw.text) || (type === 'text' ? cardText(raw.value) : '');
     if (label) {
       options.push({ type: 'text', label: clampOptionLabel(label) });
     } else if (placeholder) {
@@ -224,6 +224,26 @@ export function normalizePlanSpec(input: unknown): PlanSpec {
   return spec;
 }
 
+// 工具枚举预检、计划混批检查和最终展示共用推断。审批只能由服务端显式签发。
+export function askCardMode(value: unknown, planFirst = false): AskMode | undefined {
+  const raw = record(value);
+  const name = (cardText(raw.mode) || cardText(raw.type)).toLowerCase().replace(/[ -]+/g, '_');
+  switch (name) {
+    case 'execution_plan': case 'confirm_plan': case 'plan': return 'plan';
+    case 'single_choice': case 'radio': case 'confirm': case 'single': return 'single';
+    case 'multi_choice': case 'multiple_choice': case 'checkbox': case 'multi': case 'multiple': return 'multiple';
+    case 'upload_file': case 'file': case 'upload': return 'upload';
+    case 'text': return 'text';
+    case 'approve_run_node': return raw.mode === 'approve_run_node' ? 'approve_run_node' : undefined;
+  }
+  const context = cardText(raw.context) || cardText(raw.content);
+  const question = cardText(raw.question) || cardText(raw.title);
+  if ((context && (raw.spec != null || /成片目标[\s\S]*主要步骤/.test(context)))
+    || (planFirst && (context || question))) return 'plan';
+  if (optionList(raw.options).some(item => item.type === 'text')) return 'single';
+  if (question) return 'text';
+}
+
 function hasRunTarget(raw: Record<string, unknown>): boolean {
   const specified = (key: unknown) => key != null && (typeof key !== 'string' || key.trim() !== '');
   return specified(raw.node_key)
@@ -234,7 +254,7 @@ function hasRunTarget(raw: Record<string, unknown>): boolean {
 export function readPlanCard(input: unknown): { plan?: AskCard; issue?: string } {
   const list = cardList(input);
   const raw = record(list[0]);
-  if (list.length !== 1 || String(raw.mode || '').trim() !== 'plan') {
+  if (list.length !== 1 || askCardMode(raw) !== 'plan') {
     return { issue: 'cards 必须且只能包含一张 mode=plan 的卡片' };
   }
   if (hasRunTarget(raw) || hasRunTarget(record(input))) {
@@ -256,10 +276,9 @@ export function readPlanCard(input: unknown): { plan?: AskCard; issue?: string }
 
 function oneCard(value: unknown, index: number): AskCard | null {
   const raw = record(value);
-  const mode = raw.mode === 'multi' ? 'multiple'
-    : raw.mode == null && raw.type === 'upload' ? 'upload' : cardText(raw.mode);
+  const mode = askCardMode(raw);
   if (mode === 'plan') return readPlanCard(raw).plan ?? null;
-  if (mode !== 'single' && mode !== 'multiple' && mode !== 'upload' && mode !== 'approve_run_node') return null;
+  if (!mode) return null;
   // 有的模型把问题写在 title 而不是 question。
   const question = (cardText(raw.question) || cardText(raw.title))
     // 方案/方向/分镜在卡片上方，模型常误写成「以下方案」。
@@ -272,7 +291,11 @@ function oneCard(value: unknown, index: number): AskCard | null {
       options: [{ type: 'input', placeholder }],
     };
   }
-  if (!question) return null;
+  if (mode === 'text') return question ? {
+    id: cardText(raw.id) || `ask-${index}`, mode, question,
+    options: [{ type:'input', placeholder:cardText(raw.placeholder) || '请输入你的想法' }],
+  } : null;
+  if (!question && (raw.mode != null || raw.question != null || raw.title != null)) return null;
   const nodeKey = String(raw.node_key || '').trim();
   const context = String(raw.context || raw.lead || raw.导语 || '').trim();
   const nodeKeys = Array.isArray(raw.node_keys)
@@ -301,7 +324,7 @@ function oneCard(value: unknown, index: number): AskCard | null {
   return {
     id: String(raw.id || `ask-${index}`).trim() || `ask-${index}`,
     mode,
-    question,
+    question: question || '请选择',
     options,
     ...(nodeKey ? { node_key: nodeKey } : {}),
     ...(nodeKeys.length ? { node_keys: nodeKeys } : {}),
@@ -312,7 +335,7 @@ function oneCard(value: unknown, index: number): AskCard | null {
 export function containsPlan(input: unknown): boolean {
   const raw = record(input);
   if (Array.isArray(input)) return input.some(containsPlan);
-  return String(raw.mode || '').trim() === 'plan'
+  return askCardMode(raw) === 'plan'
     || (Array.isArray(raw.cards) && raw.cards.some(containsPlan))
     || (Array.isArray(raw.asks) && raw.asks.some(containsPlan));
 }
@@ -330,12 +353,20 @@ function cardList(input: unknown): unknown[] {
           : [];
 }
 
+/** 只补齐计划轮的缺省模式，保留原始字段供批次校验，不能洗掉非法目标或混排。 */
+export function applyPlanHint(input: unknown) {
+  for (const item of cardList(input)) {
+    const raw = record(item);
+    if (askCardMode(raw, true) === 'plan') raw.mode = 'plan';
+  }
+}
+
 /** 仅描述无有效卡片的首个问题，不回显模型提供的文案。 */
 export function emptyAskIssue(input: unknown): string {
   const cards = cardList(input);
   if (!cards.length) return 'cards 不能为空，至少需要一张卡片';
   const raw = record(cards[0]);
-  if (!['single', 'multi', 'multiple'].includes(cardText(raw.mode))) return '首张卡片缺少有效 mode';
+  if (!['single', 'multiple'].includes(askCardMode(raw) || '')) return 'cards 中缺少有效问题或计划正文';
   if (!cardText(raw.question) && !cardText(raw.title)) return '首张选择卡缺少非空 question';
   return '首张选择卡的 options 缺少有效文字选项（type=text，label 非空）';
 }
@@ -559,7 +590,7 @@ export function parseAskAnswer(value: unknown): AskAnswer | null {
     if (choice === '修改意见' ? !input : raw.input !== undefined) return null;
     return { cardId, mode, selected: [choice], ...(input ? { input } : {}) };
   }
-  if (mode !== 'single' && mode !== 'multiple' && mode !== 'upload' && mode !== 'approve_run_node') return null;
+  if (mode !== 'single' && mode !== 'multiple' && mode !== 'upload' && mode !== 'text' && mode !== 'approve_run_node') return null;
   const selected = Array.isArray(raw.selected)
     ? raw.selected.map((item) => String(item || '').trim()).filter(Boolean)
     : [];
@@ -576,7 +607,7 @@ export function parseAskAnswer(value: unknown): AskAnswer | null {
     return { cardId, mode, selected, ...(question ? { question } : {}) };
   }
   if (mode === 'single' && selected.length > 1) return null;
-  if (mode === 'upload' && selected.length) return null;
+  if ((mode === 'upload' || mode === 'text') && selected.length) return null;
   const uploads = Array.isArray(raw.uploads) ? raw.uploads.flatMap(item => {
     const { id, title } = record(item);
     if (typeof id !== 'string' || !/^img_[\w-]+$/.test(id)) return [];

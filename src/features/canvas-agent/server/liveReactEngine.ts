@@ -50,11 +50,40 @@ export type RoundFeedback = { hasImages: boolean; failed: boolean; repairPlan?: 
 const multiShotPlan = /分镜|多镜|多段|多场|多集|跨镜|长篇|长片|拆段|策划|规划|方案|剧本|脚本|(?:[两二三四五六七八九十2-9]|\d{2,})\s*个?镜头/;
 
 const videoInquiry = /请问|咨询|只问|询价|问价|多少钱|(?:要|需|花|付)多少|多少(?:元|积分|费用)|(?:价格|费用|成本)(?:是|大概|要)?多少|怎么(?:拍|做|生成|制作|收费|计费)|如何|需要什么(?:条件|准备|素材)|(?:不要|别|禁止|无需|不用|不)\s*(?:再|直接)?(?:新建|创建|建|添加)(?:任何)?(?:视频|画布|计划)?节点/;
-const complexVideo = /镜头\s*[一二三四五六七八九十\d](?!致|直|镜到底)|第\s*[一二三四五六七八九十\d]+\s*镜|(?:多|两|[二三四五六七八九十2-9]|\d{2,})\s*(?:位|个?(?:角色|人物|主体))|多人|群像|(?:造型|角色|人物|主体)(?:保持)?一致/;
+const complexVideo = /镜头\s*[一二三四五六七八九十\d](?!致|直|镜到底)|第\s*[一二三四五六七八九十\d]+\s*镜|(?:多|两|[二三四五六七八九十2-9]|\d{2,})\s*(?:位|个?(?:角色|人物|主体))|双人|两人|二人|多人|群像|(?:造型|角色|人物|主体)(?:保持)?一致/;
+
+const priceInquiry = /价格|费用|预算|多少钱|成本|报价|询价|要花多少|怎么收费|怎么计费|单价/;
+export function wantsPriceSummary(text: string, phase: string) {
+  return phase === 'qa' || priceInquiry.test(text);
+}
+
+// “预算 20 美元，直接拍”仍是制作请求；“做 45 秒视频多少钱”即使没问号也只询价。
+export function priceOnlyIntent(text: string) {
+  if (!priceInquiry.test(text)) return false;
+  if (/多少钱|花多少|怎么收费|怎么计费|询价|报价|(?:费用|价格|预算|成本|单价).{0,6}(?:多少|几何|怎么算|[?？])/.test(text)) return true;
+  return !/(?:预算|成本|费用|价格)[^，。；\n]{0,8}[\d$￥¥]|[低高]成本|直接(?:开)?(?:生成|拍|制作)|控制在/.test(text);
+}
+
+export function needsProductPhoto(text: string) {
+  return /我家(?:的)?(?:新出|新款|新品|产品|商品)|我(?:的|们(?:公司)?的?|司的?)(?:新出|新款|新品|产品|商品)|自家(?:的)?(?:新品|产品|商品)|这款(?:商品|产品)/.test(text)
+    && /拍|做|制作|生成|出片|广告|宣传片|短片|视频|主图|海报|商品图/.test(text)
+    && !videoInquiry.test(text) && !/只(?:写|给|聊)|先(?:问|报价)|(?:不(?:要|用)?|别)(?:做|生成|拍)|只要(?:文案|提示词)|按概念款试拍/.test(text)
+    && !priceOnlyIntent(text);
+}
+
+// 只判断首跳是否缺少创作主体，长时长本身不是分镜要求。
+export function clarifyVideoBrief(text: string) {
+  if (priceOnlyIntent(text) || videoInquiry.test(text) || complexVideo.test(text) || multiShotPlan.test(text)
+    || /参考图|素材|上传|验收|审片|核验|返修|失败|排查|重做|剪辑|换字幕|裁剪|拼接|导出|\{\{/.test(text)) return false;
+  if (!/广告|宣传片|短片|视频|预告|动画|短剧|成片/.test(text)) return false;
+  if (/高级一点|高级点|随便|帮我想想|没有想法|你来定|还没想好/.test(text)) return true;
+  const subject = text.replace(/\d+\s*(?:秒|分钟|s\b|[:：]\d+|p\b)|[\s，。！、,!]|帮我|我想|给我|请|想要|来|制作|生成|做|拍|一个|一条|一支|一段|个|高端|高级|国风|中国风|新中式|电影感|竖屏|横屏|品牌|产品|宣传片|广告片?|短片|视频|预告片?|动画|短剧|成片|的/gi,'');
+  return !subject;
+}
 
 // 首跳只确认单条成片意图，未写齐规格也可以先出短计划。局部剪辑、审片与分镜沿用原路由。
 export function singleVideoPlanIntent(text: string) {
-  if (videoInquiry.test(text) || complexVideo.test(text)) return false;
+  if (priceOnlyIntent(text) || videoInquiry.test(text) || complexVideo.test(text) || clarifyVideoBrief(text)) return false;
   if (multiShotPlan.test(text) || /剪辑|裁剪|裁掉|换字幕|改字幕|擦字幕|去字幕|导出|拼接|重做|重跑|返修|复核|审片|质检|验收|基于(?:刚才|已有|现有)|只写|提示词|怎么做|如何|不生成|(?:不要|不做|不用|别|无需)\s*(?:再|直接)?(?:做|生成|制作|拍|视频)|(?:[两二三四五六七八九十2-9]|\d{2,})\s*(条|支|段)/.test(text)) return false;
   return /(?:做|生成|创作|制作|拍|直出|想要|需要|来)\s*(?:(?:一|1)\s*(?:条|支|个|段))?[^，。；\n]{0,46}(?:视频|短片|预告|动画|短剧|成片)|^\s*\d+\s*(?:秒|s\b).{0,32}(?:视频|动画|短片|预告|短剧)/i.test(text);
 }
@@ -89,6 +118,7 @@ export function resolveTurnReasoningEffort(input: {
   planning?: boolean;
   singleShotModel?: VideoCapability;
   singleVideoPlan?: boolean;
+  clarifyFirst?: boolean;
   hasExistingVideo?: boolean;
   confirmed?: boolean;
   reviewTurn?: boolean;
@@ -107,8 +137,10 @@ export function resolveTurnReasoningEffort(input: {
     return { phase: 'repair', effort: 'high' } as const;
   }
   if (input.reviewTurn || input.hasImages) return { phase: 'visual_qa', effort: 'high' } as const;
+  if (!input.confirmed && priceOnlyIntent(text)) return { phase:'qa', effort:'low' } as const;
   if (!input.confirmed && !input.planning && videoInquiry.test(text) && /视频|预告|短片|动画|短剧|成片/.test(text)) return { phase:'qa', effort:'low' } as const;
-  if (!input.confirmed && complexVideo.test(text) && /镜头|第.{1,4}镜|视频|预告|短片|动画|短剧|成片/.test(text)) return { phase:'plan', effort:'high' } as const;
+  if (!input.confirmed && complexVideo.test(text) && /镜头|第.{1,4}镜|视频|预告|短片|动画|短剧|成片|秒|对决|广告/.test(text)) return { phase:'plan', effort:'high' } as const;
+  if (!input.confirmed && !input.hasExistingVideo && (input.clarifyFirst ?? clarifyVideoBrief(text))) return { phase:'execute', effort:'low' } as const;
   if (input.singleVideoPlan && !input.planning) return { phase:'execute', effort:'low' } as const;
   if (input.confirmed || /^(?:继续|接着做|确认|好的?|同意开始|下一步)[。！!]*$/.test(text)) {
     return { phase: 'execute', effort: 'low' } as const;
@@ -157,6 +189,7 @@ export type LiveReactDeps = {
   guardUnexecutedClaims?: boolean;
   guardUnfulfilledNarration?: boolean;
   canRequestTools?: () => boolean;
+  planFirst?: boolean;
   /** 自动验收时读取同轮逐图更新的状态，不复用开场时的待验列表。 */
   autoReferenceReview?: {
     rows: readonly { id: string; status: string }[];
@@ -451,7 +484,8 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         ? '提问卡生成失败：重试时未单独返回有效提问卡，请重试。'
         : '运行审批失败：重试时未单独返回有效的 trigger_skill_execution，请重试。');
     }
-    const planIssue = issue || (rejectedPlans > 0 && !plan && calls.length ? '纠正计划时只能重新提交执行计划' : undefined);
+    const emptyPlan = deps.planFirst && !plan && calls.some(c => c.function.name === 'ask_user' && !validAskCount(JSON.parse(c.function.arguments)));
+    const planIssue = issue || (emptyPlan ? '计划正文 context 不能为空' : undefined) || (rejectedPlans > 0 && !plan && calls.length ? '纠正计划时只能重新提交执行计划' : undefined);
     if (planIssue) {
       // 先挡住整批，连只读工具也不派发。每个调用都要有对应的 tool 结果。
       deps.onBatchChecked?.(calls, planIssue);
@@ -463,7 +497,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       const correction = [assistantToolMessage(), ...calls.map(call => ({ role: 'tool', tool_call_id: call.id, content }))];
       rejectedPlans += 1;
       usedActionRounds += 1;
-      if (hardLimit || rejectedPlans >= 3 || usedActionRounds >= 5 || round === maxRounds - 1) {
+      if (hardLimit || rejectedPlans >= 2 || usedActionRounds >= 5 || round === maxRounds - 1) {
         if (!hardLimit) closingCorrection = correction;
         budgetReason = '执行计划未能提交，已停止重试，被拦截的整批工具均未执行。';
         stopReason = 'budget';
@@ -482,6 +516,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       const failure = askIssue ? '提问卡生成失败' : '运行审批失败';
       usedActionRounds += 1;
       if (repairingDecision || hardLimit || usedActionRounds >= 5 || round === maxRounds - 1 || deps.canRequestTools?.() === false) {
+        if (askIssue) failBatch('提问卡生成失败，请直接告诉我需要确认的内容，或重新发送本次需求。');
         failBatch(failure + '：' + problem + '，已停止自动重试，请重试。');
       }
       deps.onBatchChecked?.(calls, problem);

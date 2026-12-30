@@ -232,7 +232,7 @@ export function pendingAskDock(
   const latest = newestFirst.find((m) => m.asks?.some(card => card.mode !== 'approve_run_node'));
   const unanswered = (latest?.asks || []).filter(card => !answers[`${latest?.id}:${card.id}`]);
   const plan = unanswered.find(card => card.mode === 'plan');
-  const questions = unanswered.filter(card => card.mode === 'single' || card.mode === 'multiple' || card.mode === 'upload');
+  const questions = unanswered.filter(card => card.mode === 'single' || card.mode === 'multiple' || card.mode === 'upload' || card.mode === 'text');
   const batch = newestFirst.find((m) => m.asks?.some((card) => card.mode === 'approve_run_node'));
   const approvals = (batch?.asks || []).filter((card) =>
     card.mode === 'approve_run_node' && !answers[`${batch?.id}:${card.id}`]);

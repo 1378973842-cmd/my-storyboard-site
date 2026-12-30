@@ -8,7 +8,8 @@ import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
 
 import { replayTurnToolHistory, sanitizeTurnToolMessages, storedTurnToolGroup, type TurnToolMessage } from '../core/turnToolHistory.js';
 import { availableInputBudget, modelContextProfile, realInputTokens, referenceImageVersion, reviewStamp, TurnPreflight, type VisionInput } from './visionPreflight.js';
-import { checkPlanBatch, validAskCount, isLiveStopTool, liveToolFailure, resolveTurnReasoningEffort, singleVideoPlanIntent, runLiveReactEngine, type RoundFeedback } from './liveReactEngine.js';
+import { mediaPriceSummary } from '../core/mediaPricing.js';
+import { checkPlanBatch, clarifyVideoBrief, needsProductPhoto, priceOnlyIntent, wantsPriceSummary, validAskCount, isLiveStopTool, liveToolFailure, resolveTurnReasoningEffort, singleVideoPlanIntent, runLiveReactEngine, type RoundFeedback } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
 import { extractVideoFrame, postProductionTools, scopedPostProduction } from '../../../services/ffmpegMediaTools.js';
 import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
@@ -24,7 +25,7 @@ import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
 
 
 
-import { resolveTaskTitle, stepPhase, askUploadReferences, collectAskCards, containsPlan, formatAskAnswerForLlm, normalizeAskCards, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
+import { applyPlanHint, resolveTaskTitle, stepPhase, askUploadReferences, collectAskCards, containsPlan, formatAskAnswerForLlm, normalizeAskCards, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
 import { actionReasonText, interpretCanvasProposalText, listedNodeIds, normalizeCanvasActions, recoverCanvasProposalSummary, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
 import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { mediaRunState, parseRunStates } from '../core/effectLedger.js';
@@ -392,6 +393,11 @@ function pendingPlanCard(
 
 export function pendingPlanContext(...args: Parameters<typeof pendingPlanCard>): string {
   return pendingPlanCard(...args)?.context || '';
+}
+
+// Claude 的缓存前缀独立存放，只追加到最后一条动态系统消息。
+export function appendTurnPricing(system: Record<string,unknown>, text: string, phase: string) {
+  if (wantsPriceSummary(text,phase)) system.content = String(system.content) + mediaPriceSummary();
 }
 
 export function liveDecisionCalls(calls: ToolCall[], stoppedForDecision: boolean): ToolCall[] {
@@ -1281,6 +1287,38 @@ export function registerCanvasAgentRoutes(
     const pendingAsks = db && conversation
       ? pendingAskQuestions(db, req.authUser?.id || '', conversation.id)
       : [];
+    // 实拍与概念款须由用户选择。在建任务、调模型和自动送审前就截住“直接生成”。
+    const productAnswer = firstAnswer?.cardId.startsWith('product-photo-') ? firstAnswer : undefined;
+    const concept = '先按概念款试拍';
+    const productQuestion = '请用回形针上传产品实拍图，或选择概念款';
+    const awaitingProduct = pendingAsks.includes(productQuestion);
+    const productRequest = !firstAnswer && (needsProductPhoto(message)
+      || (awaitingProduct && /^(?:直接|继续|马上|现在)?(?:开)?(?:生成|开拍|制作|做吧)[。！!]*$/.test(message)));
+    if (db && conversation && !continueJobId && !message.startsWith('[[自动]]')
+      && (productRequest || (productAnswer && !productAnswer.selected.includes(concept)))) {
+      const attached = Array.isArray(body.visionImages) && body.visionImages.some(url =>
+        typeof url === 'string' && extractNodeImageUrl({url}));
+      const pictured = [...observedById.values()].some(node => ['image','generator','imageRepairAgent'].includes(String(node.type))
+        && !node.disabled && !node.deprecated && !node.agentDeprecated && !node.agentStale && !node.supersededBy
+        && extractNodeImageUrl(node));
+      if (productAnswer?.skipped || (!attached && !pictured)) {
+        const userId = req.authUser?.id || '';
+        const skip = productAnswer?.skipped;
+        const text = skip ? '已暂停制作，等你提供商品实拍图或确认概念款。'
+          : '为避免拍错商品外观，请上传实拍图；也可以先按概念款试拍。';
+        const asks: AskCard[] = skip ? [] : [{id:'product-photo-' + turnId, mode:'single',
+          question:productQuestion,
+          options:[{type:'text',label:concept},{type:'input',placeholder:'可补充产品细节'}]}];
+        assistantRowId = appendCanvasAgentMessage(db,userId,conversation.id,'assistant',text,skip ? {} : {asks,askBinding});
+        if (jobId) transitionAgentJob(db,userId,jobId,skip ? 'finish' : 'ask',{result:{asks:asks.length}});
+        if (turnId) finishAgentTurn(db,turnId,{status:'ok',replyChars:text.length,proposalActions:0});
+        streamText(res,text);
+        if (asks.length) sendEvent(res,{type:'ask',asks});
+        sendEvent(res,{type:'done'});
+        res.end();
+        return;
+      }
+    }
     const turnStateText = turnStatePrefix({
       cancelled: Boolean(cancelMarker),
       pendingAsks,
@@ -1306,14 +1344,15 @@ export function registerCanvasAgentRoutes(
       ? { ...(taskBefore.facts || {}) }
       : { ...stageData.facts };
     let gateStage = taskBefore ? TASK_STAGE[taskBefore.current] : stageData.stage;
+    const quoteOnly = !firstAnswer && !continueJobId && !turnMessage.startsWith('[[自动]]') && priceOnlyIntent(turnMessage);
     const directIntent = !isSelfCheckRuntime
       && !requestedPlaybookId
       && !askAnswer
       && !askBatch.length
       && !continueJobId
       && !/\[\[自动\]\]/.test(turnMessage)
-      && /优化|润色|改写|重写|提示词|prompt|文案|咨询|分析|只输出|不要.*视频|不.*视频/i.test(turnMessage)
-      && !/继续|接着|下一步|按刚才|按上面|生成视频|建.*视频|分镜/i.test(turnMessage);
+      && (quoteOnly || (/优化|润色|改写|重写|提示词|prompt|文案|咨询|分析|只输出|不要.*视频|不.*视频/i.test(turnMessage)
+        && !/继续|接着|下一步|按刚才|按上面|生成视频|建.*视频|分镜/i.test(turnMessage)));
     const storedSkill = String(storedStage.playbookId || stageData.playbookId || taskBefore?.skill || '').trim();
     const requestedIsNonProduction = Boolean(requestedPlaybookId) && !isProductionPlaybook(requestedPlaybookId);
     const hasProductionWorkflowBeforeTurn = !directIntent && Boolean(taskBefore || explicitProductionSkill);
@@ -2218,13 +2257,28 @@ export function registerCanvasAgentRoutes(
       : '';
     const confirmedSplit = Boolean(!taskCancelled && snapshot?.directNodes && snapshot.progress.status !== 'completed'
       && snapshot.progress.steps.some(step => stepPhase(step) === 'composite'));
-    const splitInstruction = confirmedSplit || automatic || firstAnswer || continueJobId || taskForTurn
+    const clarifyFirst = !stageData.taskSpec && !taskForTurn && !automatic && !firstAnswer && !confirmedSplit
+      && !continueJobId && !existingVideoNode && !reviewTurn && !failedIds.size && !pendingAsks.length
+      && !requestedPlaybookId && !directIntent && !(Array.isArray(body.selectedNodeIds) && body.selectedNodeIds.length) && !mappedHistory.length
+      && !(Array.isArray(body.visionImages) && body.visionImages.length) && clarifyVideoBrief(turnMessage);
+    const splitInstruction = quoteOnly || clarifyFirst || confirmedSplit || automatic || firstAnswer || continueJobId || taskForTurn
       || requestedPlaybookId || directIntent || pendingAsks.length ? '' : splitPlanInstruction(turnMessage, videoPlan);
     const splitPlanFirst = Boolean(splitInstruction);
     // 首跳只展示计划工具；已有模型直接返回建节点时仍按原有校验和审批流程执行。
     const singlePlanFirst = !splitPlanFirst && !stageData.taskSpec && !taskForTurn && !automatic && !firstAnswer
       && !continueJobId && !regenerate && !requestedPlaybookId && !pendingAsks.length && !reviewTurn && !videoPlan.defaultSplit
       && !videoPlan.issue && !directIntent && singleVideoPlanIntent(turnMessage);
+    const planFirst = singlePlanFirst || splitPlanFirst || planAnswer?.selected[0] === '修改意见';
+    const turnCalls = (result: Record<string,unknown>) => {
+      const calls = parseToolCalls(result);
+      if (planFirst) for (const call of calls) {
+        if (call.function.name !== 'ask_user' || toolArgsIssue(call)) continue;
+        const args = safeArgs(call);
+        applyPlanHint(args);
+        call.function.arguments = JSON.stringify(args);
+      }
+      return calls;
+    };
     const MAX_TURN_TOOL_CALLS = 5;
     const READ_ONLY_TOOL_NAMES = new Set([
       'read_task_artifact', 'read_skill_file', 'load_skill', 'get_node_details', 'view_image',
@@ -2254,7 +2308,7 @@ export function registerCanvasAgentRoutes(
       const allTurnTools = [...allCanvasAITools, ...runtimeInspectionTools, ...(postToolsEnabled ? postProductionTools : [])];
       const opening = turnMessages.at(-1) === initial;
       const turnTools = reviewOnly ? allTurnTools.filter(tool => REVIEW_ONLY_TOOLS.has(tool.function.name))
-        : feedback?.repairAsk || (opening && singlePlanFirst) || splitPlanFirst || feedback?.repairPlan
+        : feedback?.repairAsk || (opening && (singlePlanFirst || clarifyFirst)) || splitPlanFirst || feedback?.repairPlan
         ? allCanvasAITools.filter(tool => tool.function.name === 'ask_user')
         : feedback?.repairTrigger
         ? allCanvasAITools.filter(tool => tool.function.name === 'trigger_skill_execution')
@@ -2310,6 +2364,7 @@ export function registerCanvasAgentRoutes(
         message: opening && !automatic ? turnMessage : '',
         planning: opening && (revising || explicitProductionSkill || splitPlanFirst),
         singleVideoPlan: opening && singlePlanFirst,
+        clarifyFirst: opening && clarifyFirst,
         hasExistingVideo: opening && !automatic && Boolean(existingVideoNode),
         singleShotModel: opening && !automatic && !regenerate && !requestedPlaybookId && !taskForTurn && !taskBefore
           && !continueJobId && !askAnswer && !askBatch.length && !pendingAsks.length && !confirmedSplit
@@ -2322,6 +2377,7 @@ export function registerCanvasAgentRoutes(
           && (currentTurnCitedIds.length > 0 || (Array.isArray(body.visionImages) && body.visionImages.length > 0) || /验收|看图|检查|质检|对比/.test(turnMessage))),
         failed: feedback?.failed || (opening && failedIds.size > 0),
       });
+      if (opening && !llmTraceRound) appendTurnPricing(systemMessages.at(-1)!,turnMessage,budget.phase);
       let requestModel = modelArg;
       let reasoningEffort: string | null = null;
       let visionStartMs = 0;
@@ -2456,13 +2512,14 @@ export function registerCanvasAgentRoutes(
       }
       return invokeModel(useTools, includeThinking).then((result) => {
         if (!useTools) return result;
-        const kept = parseToolCalls(result);
+        const kept = turnCalls(result);
         const readOnlyRound = kept.length > 0
           && kept.every((call) => READ_ONLY_TOOL_NAMES.has(call.function.name));
         if (!readOnlyRound) usedToolCalls += 1;
         // 实际 ReAct 请求等整批预检通过后再收口，避免错误计划卡封死纠偏轮。
         if (isSelfCheckRuntime && kept.some(terminalAgentCall)
-          && !checkPlanBatch(kept).issue) terminalToolSeen = true;
+          && !checkPlanBatch(kept).issue
+          && kept.every(c => c.function.name !== 'ask_user' || validAskCount(safeArgs(c)))) terminalToolSeen = true;
         console.log('[canvas-agent] react budget', {
           used: usedToolCalls,
           max: MAX_TURN_TOOL_CALLS,
@@ -2841,7 +2898,7 @@ export function registerCanvasAgentRoutes(
       return activeMediaIds.has(id) && ['generator', 'image', 'imageRepairAgent', 'audio'].includes(node.type) ? [node] : [];
     });
     // 单段出计划这一跳无需加载含“单段直接送审”的制作细则。
-    let videoRules = singlePlanFirst ? '' : videoStrategyRules(
+    let videoRules = quoteOnly || singlePlanFirst || clarifyFirst ? '' : videoStrategyRules(
       turnMessage, Boolean(workflowActiveForPrompt || existingVideoNode || videoPlan.selected || pendingPlanVideo || spec?.duration || splitPlanFirst || confirmedSplit),
       askAnswer ? [askAnswer] : askBatch, history,
     );
@@ -2855,7 +2912,7 @@ export function registerCanvasAgentRoutes(
     // 上轮普通询问的答复可以交付；拒审、取消、跳过或要求重做均不代表接受成品。
     const answers = askAnswer ? [askAnswer] : askBatch;
     const answerText = answers.flatMap(a => [...a.selected, a.input || '']).join(' ');
-    const accepting = answers.length > 0 && !uploadRefs && !single?.versionChanged
+    const accepting = !productAnswer && answers.length > 0 && !uploadRefs && !single?.versionChanged
       && answers.every(a => !a.skipped && (a.mode === 'single' || a.mode === 'multiple'))
       && !deliveryBlocked(answerText, true);
     const eligible = !taskCancelled && single?.ready && snapshot.progress.status !== 'completed' && !cancelMarker
@@ -2874,12 +2931,15 @@ export function registerCanvasAgentRoutes(
       videoRules += '\n仅在正式交付时，在最终正文为每个交付物附 [作品标题](对应地址)，检查、待修或失败时不附。地址：' + targets.join('、');
     }
     if (handoff) videoRules += `\n正式交付时在最终正文中附一次 [作品标题](${handoff})，标题用实际作品名。只检查、待修或失败时不要附交付链接。`;
+    if (quoteOnly) videoRules += '\n本轮仅询价。按已知档位、总秒数和数量直接报价，不发计划卡、不建节点、不送审。';
+    if (clarifyFirst) videoRules += '\n本轮需求主体还不明确。只简短回应一句并立即调用 ask_user，用一张轻量选择卡澄清品牌、产品或故事主体，允许自由填写。暂不写计划、建节点或送审。';
+    if (productAnswer?.selected.includes(concept)) videoRules += '\n用户仅同意概念款试拍，外观为创意假设，不能声称还原实物。付费生成仍须审批。';
     if (singlePlanFirst) videoRules += '\n[单段执行计划 · 待确认] 本轮优先采用先确认后制作流程，覆盖默认的单段直接送审规则。只简短回应一句，立即单独调用 ask_user，cards 只放一张 mode="plan"。context 按「成片目标」「主要步骤」「交付规格」分三段，spec 提取标题、时长、比例及明确指定的模型和分辨率。先不写长提示词、不建节点、不送审，等用户同意。';
     if (acceptedPlan?.id.startsWith('plan-video-')) videoRules += '\n单段计划已同意，按确认规格创建视频节点并用 trigger_skill_execution 送审。计划确认不等于批准付费。';
     if (existingVideoNode && !singlePlanFirst && !splitPlanFirst && !firstAnswer && /裁剪|裁掉|换字幕|去字幕|擦字幕|基于刚才/.test(turnMessage)) {
       videoRules += '\n本轮仅局部返修，不重复确认计划。付费擦除仍须明确授权。';
     }
-    if (!singlePlanFirst && (videoRules || existingVideoNode || single?.node.type === 'video')) videoRules += '\n视频生成或导出只代表产物就绪。交付前对当前输出调用 view_video 核验，不得以链接或生成成功代替审片。';
+    if (!quoteOnly && !clarifyFirst && !singlePlanFirst && (videoRules || existingVideoNode || single?.node.type === 'video')) videoRules += '\n视频生成或导出只代表产物就绪。交付前对当前输出调用 view_video 核验，不得以链接或生成成功代替审片。';
     const dynamicSystemSuffix = `${isSelfCheckRuntime ? '' : availableSkillsXml}${selectionText}${canvasIndexText}${turnGroups.context}${selectedSkillHint}${nonProductionSkillHint}${cancelMarkerText}${canvasObservationText}${affectedDownstreamText}${liveStageText}${turnStateText}${liveStageAnchor}${liveStageRuleForPrompt}${liveStylePreflightRule}${livePendingVideoRule}${liveReviewRule}${liveAnchorLock}${earlierText}${recovery}${highWatermarkNotice}${refsStatsNotice}${taskStateForPrompt}${liveCurrentVideoContext}${liveVideoEditRule}${productionPlanKnowledge ? `\n\n[production_plan_knowledge]\n${productionPlanKnowledge}` : ''}${coreSkillKnowledge ? `\n\n[skill_knowledge]\n${coreSkillKnowledge}` : ''}${liveStageSpec}${videoRules}${workspaceSignals}\n\n${contextForPrompt}`;
     const isAnthropicModel = isAnthropicTextModel(model);
     const anthropicCacheControl = {
@@ -3143,7 +3203,7 @@ export function registerCanvasAgentRoutes(
         && (gateStage === '' || gateStage === 'direction' || gateStage === 'params');
       // 首次推理的重试、工具兼容降级与备用模型由 llmClient 统一计数。流式中断直接结算。
       const deferAskForSkillLoad = !isSelfCheckRuntime && (!effectivePlaybookId || Boolean(requestedPlaybookId));
-      first = await callTurnModel(model, messages, true, controller.signal, singlePlanFirst || splitPlanFirst || (forceAsk && !deferAskForSkillLoad));
+      first = await callTurnModel(model, messages, true, controller.signal, clarifyFirst || singlePlanFirst || splitPlanFirst || (forceAsk && !deferAskForSkillLoad));
       captureThinking(first);
       // 写入/推进自动续跑：这两类不扣费、不需要批准；回填 tool result 后再让模型走一步，
       // 直到它返回纯文本或需要画布/审批的动作。上限 4 轮，和读回循环同族。
@@ -3427,6 +3487,7 @@ export function registerCanvasAgentRoutes(
       const liveHistoryStart = messages.length;
       if (!isSelfCheckRuntime) {
         const liveResult = await runLiveReactEngine({
+          planFirst,
           revisingPlan: planAnswer?.selected[0] === '修改意见',
           userMessage: message,
           first,
@@ -3436,7 +3497,7 @@ export function registerCanvasAgentRoutes(
           autoReferenceReview: autoReview ? { rows: reviews, videoAction: autoReview.videoAction, reviewOnly } : undefined,
           callTurnModel: (nextMessages, useTools, signal, includeThinking, feedback) =>
             callTurnModel(model, nextMessages, useTools, signal, false, includeThinking, feedback),
-          parseToolCalls,
+          parseToolCalls: turnCalls,
           visibleText: (result) => extractTextLlmMessageContent(model, result),
           captureThinking,
           onBatchChecked: (calls, issue, terminalFailure) => {
@@ -3606,8 +3667,8 @@ export function registerCanvasAgentRoutes(
         }
       }
       const decisionCalls = liveEngineHandled
-        ? liveDecisionCalls(parseToolCalls(first), terminalToolSeen)
-        : parseToolCalls(first);
+        ? liveDecisionCalls(turnCalls(first), terminalToolSeen)
+        : turnCalls(first);
       const { plan: planCard, issue: planIssue } = checkPlanBatch(decisionCalls);
       let toolArgNotice = planIssue || '';
       const parsedCalls = planIssue ? [] : decisionCalls;

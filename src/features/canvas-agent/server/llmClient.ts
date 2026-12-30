@@ -1,4 +1,5 @@
 
+import { askCardMode } from '../core/askCard.js';
 import { allCanvasAITools } from '../tools/skillRegistry.js';
 import { resolveAgentTextModel } from '../core/agentModelOptions.js';
 import { augmentChatCompletionsBody, isAnthropicTextModel, isApimartTextModel, isMoonshotTextModel, isSub2ApiTextModel, normalizeTextLlmModel, parseTextLlmResponseBody, postApimartResponses, postTextLlm, resolveSub2ApiReasoningEffort, resolveTextLlmEnv, textLlmConfigError } from '../../../services/canvasTextLlmBridge.js';
@@ -224,10 +225,8 @@ export function toolEnumsIssue(call: ToolCall): string {
   };
   if (call.function.name === 'ask_user') {
     const cards = Array.isArray(args.cards) ? args.cards : [];
-    for (const [index, raw] of cards.entries()) {
-      const issue = allow(`cards[${index}].mode`, (raw as Record<string, unknown>)?.mode, ['single', 'multiple', 'multi', 'upload', 'plan']);
-      if (issue) return issue;
-    }
+    // 无内容的行由卡片预检处理，不能因别名丢掉整批有效问题。
+    if (cards.some(card => askCardMode(card) === 'approve_run_node')) return '运行审批卡仅允许服务端签发。';
   }
   if (call.function.name === 'confirm_character_anchor') {
     return allow('kind', args.kind, ['reference', 'three-view'])

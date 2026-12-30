@@ -42,7 +42,7 @@ import { assertNoExecutionCycle, sortBatchExecutions } from './core/executionOrd
 import { buildChronologicalHistory, streamCanvasAgent } from './core/agentService';
 import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
-import { ASK_MODES, displaySteps, resolveTaskTitle, stepPhase, askUploadReferences, type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseAskAnswers, parseInlineAskCards, withRunApproval } from './core/askCard';
+import { applyPlanHint, ASK_MODES, displaySteps, resolveTaskTitle, stepPhase, askUploadReferences, type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseAskAnswers, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
 import { actionsReleasedForApproval, approvedSubset, deliveryConfigDigest, expectedApprovalEdit, matchesApprovalEdit, restoreRunScope, runScopeDigest, runScopeMatches } from './core/runApproval';
 import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettlement';
@@ -56,7 +56,7 @@ import { calculateLlmCost } from './core/llmPricing';
 import { countAnthropicCacheBreakpoints, postAnthropicMessages, toAnthropicRequest } from '../../services/anthropicMessagesAdapter';
 import {
   calculateMediaCost, estimateBatchRunCost, estimateNodeRunCost, isIntegratedMediaModel,
-  publicMediaPrices, type RunCostInput,
+  publicMediaPrices, mediaPriceSummary, type RunCostInput,
 } from './core/mediaPricing';
 import { coerceReferenceImageModel } from './core/referencePrompt';
 import {
@@ -118,9 +118,9 @@ import {
   formatTaskSpecContext, referenceReviewRules, resolveTurnGroups,
 } from './server/turnContextBuilder';
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
-import { LIVE_DISPATCH_TOOL_NAMES, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, singleVideoPlanIntent, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
+import { LIVE_DISPATCH_TOOL_NAMES, clarifyVideoBrief, needsProductPhoto, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, singleVideoPlanIntent, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
-import { allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady, pauseAfterReview } from './server/registerCanvasAgentRoutes';
+import { appendTurnPricing, allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady, pauseAfterReview } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, terminalAgentCall, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, deliveryReceiptText, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
 import { buildDigest, diffDigest } from './server/proactiveObservation';
 import { buildGroupMembershipIndex, canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
@@ -649,6 +649,27 @@ async function checkPlanApproval() {
   const ask = (cards: unknown[]) => ({ id: 'ask-plan', type: 'function' as const,
     function: { name: 'ask_user', arguments: JSON.stringify({ cards }) } });
   assert.equal(toolEnumsIssue(ask([plan])), '');
+  for (const [mode, expected] of Object.entries({
+    execution_plan:'plan',confirm_plan:'plan',single_choice:'single',radio:'single',confirm:'single',
+    multi_choice:'multiple',checkbox:'multiple',upload_file:'upload',file:'upload',
+  })) {
+    const raw = {mode, question:'选方向', context:'短片', options:['夜景','日景']};
+    assert.equal(normalizeAskCards(raw)[0]?.mode,expected);
+    assert.equal(toolEnumsIssue(ask([raw])), '');
+  }
+  const [free] = normalizeAskCards({question:'希望突出什么产品？'});
+  assert.equal(free.mode,'text');
+  assert.deepEqual(pendingAskDock([{id:'q',asks:[free]}],{}).questions,[free]);
+  assert.equal(parseAskAnswer({cardId:free.id,mode:free.mode,input:'瓷器'})?.input,'瓷器');
+  assert.equal(normalizeAskCards({question:'风格',options:['国风','写实']})[0]?.mode,'single');
+  assert.equal(normalizeAskCards({context:'短片',spec:{duration:12}})[0]?.mode,'plan');
+  assert.equal(normalizeAskCards({context:'成片目标：茶广告。主要步骤：拍摄茶园。'})[0]?.mode,'plan');
+  const hinted = {cards:[{content:'夜雨单段预告'}]};
+  applyPlanHint(hinted);
+  assert.equal(normalizeAskCards(hinted)[0]?.mode,'plan');
+  assert.deepEqual(normalizeAskCards({mode:'confirm_plan',context:'确认',node_keys:['v']}),[]);
+  assert.deepEqual(normalizeAskCards({cards:[{context:'计划',spec:{}},{question:'继续？'}]}),[]);
+  console.log('[P3.5a] 卡片别名、计划推断、自由输入与待答重放、禁止计划混批 PASS');
   // U5.10：提问卡复用聊天落板引用，不借用审批 node_keys。
   const [upload] = normalizeAskCards({ mode: 'upload', question: '请上传群像图', required: true, placeholder: '补充角色说明' });
   assert.equal(toolEnumsIssue(ask([upload])), '');
@@ -731,7 +752,7 @@ async function checkPlanApproval() {
     });
     assert.equal(result.executedToolThisTurn, false);
     assert.equal(result.messages.length, 0, '不持久化被拒批次的原始参数');
-    assert.equal(retries, repeat ? 2 : issue ? 1 : 0);
+    assert.equal(retries, issue ? 1 : 0);
     assert.equal(terminalToolSeen, !repeat);
     assert.equal(result.stopReason, repeat ? 'budget' : 'ask');
     if (!repeat) assert.deepEqual(parseToolCalls(result.first), [ask([plan])]);
@@ -2735,6 +2756,13 @@ const markdownSample = renderToStaticMarkup(createElement(AssistantMarkdown, {
 assert.match(markdownSample, /<h3>分镜<\/h3>/);
 assert.match(markdownSample, /<strong>俯冲<\/strong>/);
 assert.match(markdownSample, /<li>睁眼<\/li>/);
+{
+  const render = (text:string) => renderToStaticMarkup(createElement(AssistantMarkdown,{text}));
+  assert.match(render('1. 初稿\n\n   - 改模型\n   - 调时长\n\n2. 交付'),
+    /<ol><li>初稿<ul><li>改模型<\/li><li>调时长<\/li><\/ul><\/li><li>交付<\/li><\/ol>/);
+  assert.match(render('1. 初稿\n- 明细\n2. 交付'),/<ol start="2"><li>交付/);
+  console.log('[P3.5a] Markdown 子列表与独立列表续号 PASS');
+}
 assert.match(markdownSample, /<blockquote>停在这里<\/blockquote>/);
 assert.match(markdownSample, /<th>镜<\/th>/);
 assert.match(markdownSample, /<td>0-3<\/td>/);
@@ -13011,13 +13039,75 @@ try {
         } else {
           assert.ok(!events.some(e => e.type === 'done'));
           assert.equal(events.at(-1)?.type, 'error');
-          assert.match(events.at(-1).error, trigger === 'blocked' ? /运行审批被拦截/ : trigger ? /运行审批失败.*nodeIds/ : /提问卡生成失败.*question/);
+          assert.match(events.at(-1).error, trigger === 'blocked' ? /运行审批被拦截/ : trigger ? /运行审批失败.*nodeIds/ : /提问卡生成失败/);
+          if (!trigger) assert.doesNotMatch(JSON.stringify([events,meta]),/缺少有效 mode|缺少非空 question|已停止自动重试/);
           assert.equal(meta.error, events.at(-1).error);
           assert.equal(turn.error, meta.error);
           assert.equal(job?.error, meta.error);
           assert.equal(logs[0].label, meta.error);
           assert.ok(events.some(e => e.log?.name === name && e.log.state === 'failed' && e.log.label === meta.error));
         }
+      }
+      async function checkFirstCards() {
+        const board = createCanvas({title:'新品实拍'}, {userId});
+        const thread = createCanvasAgentConversation(guardDb,userId,board.id,'实拍选择');
+        const message = '请为我家新出的茶拍一条15秒广告，直接开生成，不要背景音乐';
+        const { chat } = mediaFixture(board,thread);
+        const last = () => listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!.metadata;
+        const llms = () => guardDb.prepare("SELECT args_json FROM canvas_agent_traces WHERE conversation_id=? AND kind='llm'")
+          .all(thread.id) as {args_json:string}[];
+        await chat({message,approvalMode:'auto'});
+        const meta = last();
+        const asks = meta.asks as AskCard[];
+        assert.equal(asks.length,1);
+        const [product] = asks;
+        assert.equal(product.mode,'single');
+        assert.match(product.question,/实拍图/);
+        const concept = '先按概念款试拍';
+        assert.ok(product.options.some(o=>o.type==='text' && o.label===concept));
+        assert.equal(llms().length,0);
+        assert.equal(getCanvas(board.id,false,{userId}).nodes.length,0);
+        assert.ok(!meta.proposal);
+        const markup = renderToStaticMarkup(createElement(AskPager,{cards:asks,onSubmit(){},onUpload:async()=>[]}));
+        assert.match(markup,/上传图片/);
+        assert.match(markup,/先按概念款试拍/);
+        await chat({askBinding:meta.askBinding,askAnswers:[{cardId:product.id,mode:'single',selected:[concept]}]},
+          '已选择概念款，明确外观后再审批。');
+        assert.equal(llms().length,1);
+        assert.ok(!(last().asks as AskCard[] | undefined)?.length);
+        await chat({message:'我家新出的果汁，帮我做30秒广告，预算20美元'});
+        const blocked = last();
+        const card = (blocked.asks as AskCard[])[0];
+        assert.match(card.id,/^product-photo-/);
+        await chat({askBinding:blocked.askBinding,askAnswers:[{cardId:card.id,mode:'single',selected:[],skipped:true}]});
+        assert.equal(llms().length,1);
+        assert.equal(getCanvas(board.id,false,{userId}).nodes.length,0);
+        saveCanvas(board.id,{nodes:[{id:'img_product',type:'image',url:'/uploads/canvas/tea.png'}],connections:[]},{userId});
+        await chat({message},'按已有参考图准备。');
+        assert.equal(llms().length,2);
+        const quote = createCanvas({title:'询价'}, {userId});
+        const quoteSession = createCanvasAgentConversation(guardDb,userId,quote.id,'询价');
+        await mediaFixture(quote,quoteSession).chat({message:'做一条45秒广告片多少钱'},'按秒估算。');
+        const pricing = guardDb.prepare("SELECT args_json FROM canvas_agent_traces WHERE conversation_id=? AND kind='llm'")
+          .all(quoteSession.id) as {args_json:string}[];
+        assert.equal(pricing.length,1);
+        assert.equal(JSON.parse(pricing[0].args_json).phase,'qa');
+        assert.equal(getCanvas(quote.id,false,{userId}).nodes.length,0);
+        const fresh = async (text:string, question:Record<string,unknown>, expected:string) => {
+          const canvas = createCanvas({title:text},{userId});
+          const session = createCanvasAgentConversation(guardDb,userId,canvas.id,text);
+          await mediaFixture(canvas,session).chat({message:text,model:'moonshot:kimi-k3.1-pro'},'先确认一下。',question);
+          const row = listCanvasAgentMessages(guardDb,userId,session.id).at(-1)!;
+          assert.equal((row.metadata.asks as AskCard[])[0]?.mode,expected);
+          const traces = guardDb.prepare("SELECT args_json FROM canvas_agent_traces WHERE conversation_id=? AND kind='llm'")
+            .all(session.id) as {args_json:string}[];
+          assert.equal(traces.length,1);
+          assert.equal(JSON.parse(traces[0].args_json).reasoningEffort,'low');
+        };
+        await fresh('帮我做一条45秒国风广告片，高级一点',{question:'主推什么产品？',options:['茶叶','瓷器']},'single');
+        await fresh('拍一条15秒雨夜悬疑短片',{context:'在雨夜便利店拍摄一段悬疑预告。'},'plan');
+        await fresh('先问我这次的设计需求',{question:'什么风格？'},'text');
+        console.log('[P3.5a] 实际路由缺 mode 一跳成卡，实拍缺图 0 模型 0 建板，概念款和已有参考图放行 PASS');
       }
       async function checkApprovalProgress(withPlan = false) {
         const board = createCanvas({title:'待批视频'}, {userId});
@@ -13186,6 +13276,7 @@ try {
         assert.equal(process.env.TEXT_LLM_PROVIDER, 'fake');
         process.chdir(guardRoot);
         process.argv = argv.filter(arg => !arg.includes('check.ts'));
+        await checkFirstCards();
         await checkApprovalProgress();
         await checkApprovalProgress(true);
         for (const bad of [empty, incomplete]) await run([bad, { cards: [upload] }], true);
@@ -17935,6 +18026,35 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
   await stale(() => patchCanvas(canvasId, [{ op:'remove_node', nodeId:projectId }], { userId }));
   assert.deepEqual(ffmpegQueueSnapshot('compose'), { active:0, pending:0, limit:1 });
   console.log('[P1.1b] 工程、视频、音轨换版及删除绑定/工程 409、取消与坏媒体回滚、跨用户视频/音轨/路径 403，文件及归属无残留');
+  {
+    const userId = 'user-guard-1';
+    const id = createCanvas({title:'改参计划'}, {userId}).id;
+    const thread = createCanvasAgentConversation(db,userId,id,'计划滚动');
+    const {run,ctx,nodes} = timelineToolRunner(projectRoot,db,userId,id,thread.id);
+    const plan = {id:'p',type:'text',title:'执行计划',text:'原计划',conversationId:thread.id,planNode:true,planConfirmed:true,planVersion:1};
+    const video = {id:'v',type:'video',title:'预告',model:'hailuo-h3',duration:5,ratio:'16:9'};
+    const image = {id:'g',type:'generator',title:'包装',resolution:'1k'};
+    const save = (extra:object) => saveCanvas(id,{nodes:[video,image,{...plan,...extra}],connections:[]},{userId});
+    save({});
+    let pushed: string[] = [];
+    ctx.notifyCanvasMutation = rows => { pushed = rows.map(n=>String(n.id)); };
+    const change = () => run({updates:[{nodeId:'v',patch:{ratio:'9:16',model:'seedance-2.0',duration:10}},
+      {nodeId:'g',patch:{resolution:'2k'}}]},'update_node_config');
+    assert.ok((await change()).ok);
+    assert.deepEqual(pushed.sort(),['g','p','v']);
+    const revision = () => nodes().find(n=>n.id==='p')!;
+    assert.equal(revision().planVersion,2);
+    const body = String(revision().text);
+    for (const part of ['原计划','最新修订 · v2','9:16','seedance-2.0','10 秒','包装','2k']) assert.ok(body.includes(part),part);
+    await change();
+    assert.equal(revision().planVersion,2);
+    for (const extra of [{locked:true},{planConfirmed:false},{conversationId:'other'}]) {
+      save(extra);
+      assert.ok((await change()).ok);
+      assert.equal(revision().text,'原计划');
+    }
+    console.log('[P3.5a] 视频图片改参同步唯一计划修订，未确认、跨会话、锁定及重复写入保护 PASS');
+  }
   await checkTimelineAgent(projectRoot, db, base, spec, [source, track]);
   await checkTimelineButton();
 }
@@ -19623,6 +19743,42 @@ function roundOneInputs() {
 function checkTurnReasoning() {
   const budget = (input: Partial<Parameters<typeof resolveTurnReasoningEffort>[0]>) =>
     resolveTurnReasoningEffort({ useTools: true, ...input });
+  const vague = '帮我做一条45秒国风广告片，高级一点，帮我想想';
+  for (const text of [vague,'做个45秒国风广告','做一支45秒国风广告片']) {
+    assert.ok(clarifyVideoBrief(text),text);
+    assert.deepEqual(budget({message:text,planning:true}),{phase:'execute',effort:'low'});
+  }
+  for (const extra of [{reviewTurn:true},{failed:true},{hasExistingVideo:true}]) {
+    assert.equal(budget({message:vague,planning:true,...extra}).effort,'high');
+  }
+  const duel = '20 秒双人武侠竹林对决，白衣剑客和黑衣刀客先对峙再交手';
+  assert.deepEqual(budget({message:duel}),{phase:'plan',effort:'high'});
+  assert.deepEqual(budget({message:duel+'，高级一点'}),{phase:'plan',effort:'high'});
+  for (const name of ['我家新出的茶','我的产品','我司新品','自家产品','这款商品']) {
+    assert.ok(needsProductPhoto(name+'，做个广告，直接开生成'));
+    assert.equal(needsProductPhoto('请问'+name+'拍广告多少钱？'),false);
+  }
+  for (const message of ['做一条视频的价格','做一条45秒广告片多少钱']) {
+    assert.equal(singleVideoPlanIntent(message),false);
+    assert.deepEqual(budget({message}),{phase:'qa',effort:'low'});
+  }
+  for (const [text,phase] of [['请问怎么收费','qa'],['预算和成本','plan']]) {
+    const system = {content:'动态后缀'};
+    appendTurnPricing(system,text,phase);
+    assert.match(system.content,/动态后缀[\s\S]*媒体参考价 USD/);
+    assert.match(system.content,/volc-subtitle-erase-pro .*\$0\.002\/秒/);
+    assert.match(system.content,/seedance-2\.0 .*\$0\.1\/秒/);
+    assert.match(system.content,/hailuo-h3 .*768p \$0\.077.*2k \$0\.12.*5张.*\$0\.04/);
+    assert.match(system.content,/暂无预估，按实际消耗计费/);
+    assert.doesNotMatch(system.content,/happywan-prime.*\$/i);
+  }
+  const custom = mediaPriceSummary({'seedance-2.0':{videoPerSecond:{'720p':0.123,'4k':NaN}}});
+  assert.match(custom,/seedance-2.0 720p \$0\.123\/秒/);
+  assert.doesNotMatch(custom,/NaN|seedance-2.0 默认/);
+  const ordinary = {content:'动态后缀'};
+  appendTurnPricing(ordinary,'制作预告','execute');
+  assert.equal(ordinary.content,'动态后缀');
+  console.log('[P3.5a] 模糊广告 low，双人武侠 plan/high，咨询注入真实价目与未定价保护 PASS');
   assert.deepEqual(budget({ message: '策划一个 45 秒短片，先出三张参考图' }), { phase: 'plan', effort: 'high' });
   const shot = '用 Seedance 2.0 生成单镜视频，橘猫跳上窗台，5秒 16:9 720p';
   const singleShotModel = storyboardVideoPlan('', '', shot).model;
