@@ -22,6 +22,7 @@ import { computeCanvasAutoLayout, markReplacedNodeDeprecated, positionCreatedNod
 import { planAssetGroups, type AssetNode, type CreatedAsset } from '../core/assetGrouping.js';
 import { validateLibraryAssetId, validateLibraryAssetSource } from '../core/assetImport.js';
 import type { CanvasNodeLike } from '../core/declaredNodes.js';
+import { resolveCanvasNodeId } from '../core/proposal.js';
 import { IMMUTABLE_NODE_MEDIA_FIELDS, UPDATE_PARAM_KEYS, type AgentPlaybook } from '../tools/skillRegistry.js';
 import type { LiveToolCall, LiveToolOutcome } from './liveReactEngine.js';
 import { referenceImageVersion, type VisionInput } from './visionPreflight.js';
@@ -810,10 +811,11 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     }
     return { raw, params, replacedId };
   });
+  const batchNow = Date.now();
   for (const { raw, params } of requests) {
     if (String(params.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
     const type = String(raw.nodeType || 'image');
-    const id = `${type === 'video' ? 'vid' : type === 'generator' ? 'gen' : 'img'}_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;
+    const id = `${type === 'video' ? 'vid' : type === 'generator' ? 'gen' : 'img'}_${Math.random().toString(16).slice(2, 15)}_${batchNow}`;
     const node: Record<string, unknown> = { ...params, id, type, title: creationTitle(type, params, raw.assetKind, raw.tempId), w: Number(params.w) || 260 };
     if (type === 'video') syncVideoRatioFields(node);
     const normalizedModel = normalizeCreatedNodeModel(type, params.model);
@@ -908,16 +910,16 @@ async function connectWorkflowEdgesHandler(ctx: LiveToolContext, args: Record<st
   const connections = [...existing];
   const ids = new Set(nodes.map((node) => String(node.id || '')));
   const newEdges: Array<Record<string, unknown>> = [];
-  const edges = objectArgs(args, 'edges');
-  for (const raw of edges) {
-    const key = String(raw.targetNodeId || '');
-    assertAgentNodeUnlocked(nodes.find(node => node.id === (ctx.turnIdMap[key] || key)), '修改入边');
-  }
-  for (const raw of edges) {
-    const from = ctx.turnIdMap[String(raw.sourceNodeId || '')] || String(raw.sourceNodeId || '');
-    const to = ctx.turnIdMap[String(raw.targetNodeId || '')] || String(raw.targetNodeId || '');
-    if (!ids.has(from)) throw missingNode(from, nodes);
-    if (!ids.has(to)) throw missingNode(to, nodes);
+  const endpoint = (value: unknown) => {
+    const raw = String(value || '');
+    const target = resolveCanvasNodeId(raw, ids, ctx.turnIdMap);
+    if (!target) throw missingNode(raw, nodes);
+    return target.nodeId;
+  };
+  for (const raw of objectArgs(args, 'edges')) {
+    const from = endpoint(raw.sourceNodeId);
+    const to = endpoint(raw.targetNodeId);
+    assertAgentNodeUnlocked(nodes.find(node => node.id === to), '修改入边');
     if (!connections.some((edge) => edge.from === from && edge.to === to)) {
       const edge = { id: nextRuntimeId('c'), from, to };
       connections.push(edge);
@@ -1064,10 +1066,12 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
     }
   }
   const planned: Array<{ target: Record<string, unknown>; targetId: string; patch: Record<string, unknown> }> = [];
+  const ids = new Set(nodes.map(node => String(node.id || '')));
   for (const raw of objectArgs(args, 'updates')) {
-    const resolvedId = ctx.turnIdMap[String(raw.nodeId || '')] || String(raw.nodeId || '');
-    const target = nodes.find((node) => String(node.id || '') === resolvedId);
-    if (!target) throw missingNode(resolvedId, nodes);
+    const rawId = String(raw.nodeId || '');
+    const resolved = resolveCanvasNodeId(rawId, ids, ctx.turnIdMap);
+    const target = resolved && nodes.find(node => node.id === resolved.nodeId);
+    if (!target) throw missingNode(rawId, nodes);
     assertAgentNodeUnlocked(target, '原地改参或改名');
     const targetId = String(target.id || '');
     const runStatus = String(target.runStatus || '').toLowerCase();

@@ -26,7 +26,7 @@ import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
 
 
 import { applyPlanHint, resolveTaskTitle, stepPhase, askUploadReferences, collectAskCards, containsPlan, formatAskAnswerForLlm, normalizeAskCards, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
-import { actionReasonText, interpretCanvasProposalText, listedNodeIds, normalizeCanvasActions, recoverCanvasProposalSummary, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
+import { actionReasonText, interpretCanvasProposalText, listedNodeIds, resolveCanvasNodeId, normalizeCanvasActions, recoverCanvasProposalSummary, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
 import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { mediaRunState, parseRunStates } from '../core/effectLedger.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
@@ -3288,6 +3288,18 @@ export function registerCanvasAgentRoutes(
       };
       let lastNonEmptyContent = extractTextLlmMessageContent(model, first).trim();
       const turnIdMap: Record<string, string> = {};
+      // 同批建节点尚未执行时，只接受精确的 tempId，不让临时别名参与随机前缀匹配。
+      const batchTempIds = (batch: readonly { function: ToolCall['function'] }[]) => {
+        const ids = new Set<string>();
+        for (const call of batch) {
+          if (call.function.name !== 'create_canvas_nodes') continue;
+          const { nodes } = safeArgs(call as ToolCall);
+          if (Array.isArray(nodes)) for (const node of nodes) {
+            if (node?.tempId) ids.add(String(node.tempId));
+          }
+        }
+        return ids;
+      };
       const liveCreatedNodeIds: string[] = [];
       // 本地合成只关联会话进度，不进入新建节点的付费审批队列。
       const compositeIds = new Set<string>();
@@ -3461,8 +3473,10 @@ export function registerCanvasAgentRoutes(
           if (automatic && creates.length && !reviews.some(r => r.status === 'rework' && !canRepairReference(r, nodes, doc.connections))) {
             throw new Error('自动验收不重复建图，明确违规且未锁无已生效下游时原地修参。');
           }
+          const known = new Set(nodes.map(node => node.id));
           for (const update of updates) {
-            const id = turnIdMap[update.nodeId] || update.nodeId;
+            const id = resolveCanvasNodeId(String(update.nodeId || ''), known, turnIdMap)?.nodeId;
+            if (!id) throw new Error('返修目标不存在或不唯一，请核对画布节点。');
             const ref = reviews.find(r => r.id === id);
             if (!ref) {
               if (automatic && pendingIds.length && !reviews.every(r => r.status === 'ok')) throw new Error('联合验收期间仅可修正本批违规图。');
@@ -3526,6 +3540,14 @@ export function registerCanvasAgentRoutes(
           messages,
           contextRemaining: () => contextRemaining,
           canRequestTools: () => !terminalToolSeen && usedToolCalls < MAX_TURN_TOOL_CALLS,
+          validateTriggerTargets: (ids, batch) => {
+            const known = new Set(readCanvasNodes().map(n => String(n.id || '')).filter(Boolean));
+            const pending = batchTempIds(batch);
+            const missing = ids.find(id => !pending.has(id) && !resolveCanvasNodeId(id, known, turnIdMap));
+            if (!missing) return;
+            const candidates = [...known].reverse().slice(0, 8).map(id => id.slice(0, 96));
+            return `nodeIds 中的目标不存在或不唯一：${missing.slice(0, 96)}。当前画布节点候选：${candidates.join('、') || '无'}`;
+          },
           autoReferenceReview: autoReview ? { rows: reviews, videoAction: autoReview.videoAction, reviewOnly } : undefined,
           callTurnModel: (nextMessages, useTools, signal, includeThinking, feedback) =>
             callTurnModel(model, nextMessages, useTools, signal, false, includeThinking, feedback),
@@ -3712,15 +3734,7 @@ export function registerCanvasAgentRoutes(
       } catch {
         // 画布读取失败时保留原有 effectedNodes 校验。
       }
-      const tempNodeIds = new Set<string>();
-      for (const call of parsedCalls) {
-        if (call.function.name !== 'create_canvas_nodes') continue;
-        const nodes = Array.isArray(safeArgs(call).nodes) ? safeArgs(call).nodes as unknown[] : [];
-        for (const raw of nodes) {
-          const id = String((raw as Record<string, unknown>)?.tempId || '');
-          if (id) tempNodeIds.add(id);
-        }
-      }
+      const tempNodeIds = batchTempIds(parsedCalls);
       const nodeRefIssue = (call: ToolCall): string => {
         const args = safeArgs(call);
         const allNodes = readCanvasNodes() as unknown as Array<Record<string, unknown>>;
@@ -3790,7 +3804,20 @@ export function registerCanvasAgentRoutes(
           const updates = Array.isArray(args.updates) ? args.updates : [];
           for (const raw of updates) ids.push(String((raw as Record<string, unknown>)?.nodeId || ''));
         } else if (call.function.name === 'trigger_skill_execution') {
-          for (const id of listedNodeIds(args)) ids.push(turnIdMap[id] || id);
+          // 内联创建已完成，重新用当前画布校验。动作和审批卡必须取同一组真实 ID。
+          const known = new Set(allNodes.map(node => String(node.id || '')).filter(Boolean));
+          const requested = listedNodeIds(args);
+          for (const raw of requested) {
+            if (tempNodeIds.has(raw)) { ids.push(raw); continue; }
+            const resolved = resolveCanvasNodeId(raw, known, turnIdMap);
+            if (!resolved) return `运行审批目标不存在或不唯一：${raw.slice(0, 96)}。请核对画布节点。`;
+            ids.push(resolved.nodeId);
+          }
+          if (ids.some((id, index) => id !== requested[index])) {
+            delete args.nodeId;
+            args.nodeIds = [...new Set(ids.slice(0, 20))];
+            call.function.arguments = JSON.stringify(args);
+          }
         }
         for (const id of ids) {
           if (!id || knownNodeIds.has(id) || tempNodeIds.has(id)) continue;
@@ -5606,8 +5633,10 @@ export function registerCanvasAgentRoutes(
       const blockedTriggers = new Set<string>();
       let runBlocked = '';
       for (const call of pendingTriggers.values()) {
-        const targets = new Set(listedNodeIds(safeArgs(call)).slice(0, 20).map(id => turnIdMap[id] || id));
-        const count = calls.some(accepted => accepted.id === call.id) && !guardNotice && !duplicateRunNotice && !shortYesBlocked
+        // Trace 保留模型原参，结算以最终通过校验的执行参数为准。
+        const accepted = calls.find(candidate => candidate.id === call.id);
+        const targets = new Set(accepted ? listedNodeIds(safeArgs(accepted)).slice(0, 20) : []);
+        const count = accepted && !guardNotice && !duplicateRunNotice && !shortYesBlocked
           ? runApprovalIds.filter(id => targets.has(id)).length : 0;
         if (count) {
           settleTrigger(call, count);
@@ -5645,7 +5674,9 @@ export function registerCanvasAgentRoutes(
         // 已流出的正文优先。非流式回复或空正文兜底由轮末统一推送。
         persistedText = rejectedRunReply(execution.state.content, safeFirstText);
       } else if (toolArgNotice && !calls.length) {
-        persistedText = '本轮工具参数校验未通过，已停止自动重试。请调整描述后重试。';
+        persistedText = liveCreatedNodeIds.length && blockedTriggers.size
+          ? '运行审批未发出。已保存的节点仍在画布上，可直接回复「继续发起审批」。'
+          : '本轮工具参数校验未通过。请调整描述后重试。';
         streamText(res, persistedText);
       } else if (guardNotice) {
         persistedText = '本轮操作被安全护栏拦截，画布内容未被破坏。请调整后重试。';

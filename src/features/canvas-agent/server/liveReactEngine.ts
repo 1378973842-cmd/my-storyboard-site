@@ -184,6 +184,7 @@ export type LiveReactDeps = {
   closingPrompt: string | ((waitingApproval: boolean) => string);
   pendingRunCount?: () => number;
   canRepairRunApproval?: () => boolean;
+  validateTriggerTargets?: (nodeIds: string[], batch: LiveToolCall[]) => string | undefined;
   userMessage?: string;
   isProductionWorkflow?: boolean | (() => boolean);
   guardUnexecutedClaims?: boolean;
@@ -408,6 +409,8 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
   let executedToolThisTurn = false;
   let mutatedThisTurn = false;
   let preparedNodes = false;
+  const runFailure = (reason: string) => '运行审批失败：' + reason
+    + (preparedNodes ? '本轮已保存的节点仍在画布上，可直接回复「继续发起审批」。' : '请核对画布节点后重新发起审批。');
   let closingText = '';
   let stopReason: LiveReactResult['stopReason'] = 'none';
   let truncatedRetried = false;
@@ -455,7 +458,9 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     // 在拆分停机、并发和写入工具前检查整批，不能先落板再发现后面的连线残缺。
     if (finishReason === 'interrupted' || finishReason === 'incomplete'
       || (finishReason === 'length' && calls.length)) {
-      failBatch('模型输出中断或被截断，本批工具未执行，请重试。');
+      failBatch(repairingDecision === 'trigger_skill_execution'
+        ? runFailure('已重试 1 次，模型输出中断或被截断，未提交审批。')
+        : '模型输出中断或被截断，本批工具未执行，请重试。');
     }
     const rawCalls = choice?.message?.tool_calls;
     if ((rawCalls && rawCalls.length !== calls.length) || calls.some((call) => {
@@ -466,7 +471,9 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         return true;
       }
     })) {
-      failBatch('模型工具调用参数不完整，本批工具未执行，请重试。');
+      failBatch(repairingDecision === 'trigger_skill_execution'
+        ? runFailure('已重试 1 次，工具参数仍不完整，未提交审批。')
+        : '模型工具调用参数不完整，本批工具未执行，请重试。');
     }
     const hardLimit = (deps.contextRemaining?.() ?? 1) <= 0.10;
     const assistantToolMessage = () => {
@@ -482,7 +489,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     if (repairingDecision && (calls.length !== 1 || calls[0].function.name !== repairingDecision || plan || issue)) {
       failBatch(repairingDecision === 'ask_user'
         ? '提问卡生成失败：重试时未单独返回有效提问卡，请重试。'
-        : '运行审批失败：重试时未单独返回有效的 trigger_skill_execution，请重试。');
+        : runFailure('已重试 1 次，仍未单独返回有效的 trigger_skill_execution。'));
     }
     const emptyPlan = deps.planFirst && !plan && calls.some(c => c.function.name === 'ask_user' && !validAskCount(JSON.parse(c.function.arguments)));
     const planIssue = issue || (emptyPlan ? '计划正文 context 不能为空' : undefined) || (rejectedPlans > 0 && !plan && calls.length ? '纠正计划时只能重新提交执行计划' : undefined);
@@ -509,26 +516,30 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
     if (deps.revisingPlan && !plan && !rejectedPlans) failBatch('修改意见后仅可重新提交执行计划，本批工具未执行。');
     // 决策工具在拆分停机与内联工具之前整批预检。纠偏只占用本轮剩余预算，不写入跨轮历史。
     const askIssue = !plan && invalidAskIssue(calls);
-    const missingTargets = calls.some(call => call.function.name === 'trigger_skill_execution'
-      && !listedNodeIds(JSON.parse(call.function.arguments)).length);
-    if (askIssue || missingTargets) {
-      const problem = askIssue || 'trigger_skill_execution 缺少有效目标，nodeIds 至少需要一个非空节点 ID';
-      const failure = askIssue ? '提问卡生成失败' : '运行审批失败';
+    const targets = calls.filter(call => call.function.name === 'trigger_skill_execution')
+      .map(call => listedNodeIds(JSON.parse(call.function.arguments)));
+    const problem = askIssue || (targets.some(ids => !ids.length)
+      ? 'trigger_skill_execution 缺少有效目标，nodeIds 至少需要一个非空节点 ID'
+      : targets.length ? deps.validateTriggerTargets?.(targets.flat(), calls) : undefined);
+    if (problem) {
       usedActionRounds += 1;
       if (repairingDecision || hardLimit || usedActionRounds >= 5 || round === maxRounds - 1 || deps.canRequestTools?.() === false) {
         if (askIssue) failBatch('提问卡生成失败，请直接告诉我需要确认的内容，或重新发送本次需求。');
-        failBatch(failure + '：' + problem + '，已停止自动重试，请重试。');
+        failBatch(runFailure(repairingDecision
+          ? '已重试 1 次，仍无法唯一确认 nodeIds 中的审批目标。'
+          : '无法唯一确认 nodeIds 中的审批目标，本轮预算不足，未重试。'));
       }
       deps.onBatchChecked?.(calls, problem);
       const content = JSON.stringify({
         status: 'error', code: askIssue ? 'INVALID_ASK_CARDS' : 'INVALID_RUN_TARGETS',
         error: problem + (askIssue ? ASK_REPAIR_GUIDE
-          : '。本批工具均未执行。只重提一次 trigger_skill_execution，格式 {"nodeIds":["已落板的真实节点ID"]}，禁止虚构 ID。'),
+          : '。本批工具均未执行。只重提一次 trigger_skill_execution，格式 {"nodeIds":["已落板的真实节点ID"]}，仅修正原目标，禁止扩大范围或虚构 ID。'),
       });
       const correction = [assistantToolMessage(), ...calls.map(call => ({ role: 'tool', tool_call_id: call.id, content }))];
       repairingDecision = askIssue ? 'ask_user' : 'trigger_skill_execution';
       if (!await requestNext({ hasImages: false, failed: true, ...(askIssue ? { repairAsk: true } : { repairTrigger: true }) }, correction)) {
-        throw new Error(failure + '：本轮上下文预算不足，请重试。');
+        throw new Error(askIssue ? '提问卡生成失败：本轮上下文预算不足，请重试。'
+          : runFailure('本轮上下文预算不足，未重试。'));
       }
       continue;
     }
@@ -541,13 +552,13 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       if (preparedNodes && !pending.length && finishReason !== 'length' && deps.guardUnexecutedClaims !== false
         && directsRunApproval(candidateText, deps.userMessage) && deps.canRepairRunApproval?.() !== false) {
         if (hardLimit || usedActionRounds >= 5 || round === maxRounds - 1 || deps.canRequestTools?.() === false) {
-          failBatch('运行审批未发出：本轮预算不足，请重新提请审批。');
+          failBatch(runFailure('本轮预算不足，未重试。'));
         }
         repairingDecision = 'trigger_skill_execution';
         if (!await requestNext({ hasImages: false, failed: true, repairTrigger: true }, [
           { role: 'assistant', content: candidateText },
           { role: 'user', content: '本轮节点已更新，但尚未发出审批卡。只调用一次 trigger_skill_execution，用 nodeIds 列出本次要求送审的全部真实节点 ID。整批送审时须包含未改动的镜头。不得扩大范围、重复改参或直接运行。' },
-        ])) throw new Error('运行审批未发出：本轮上下文预算不足，请重新提请审批。');
+        ])) throw new Error(runFailure('本轮上下文预算不足，未重试。'));
         continue;
       }
       if (hardLimit) {

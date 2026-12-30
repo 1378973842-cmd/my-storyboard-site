@@ -68,6 +68,29 @@ export function listedRecords(value: unknown): Record<string, unknown>[] {
   return [];
 }
 
+/** 只容忍时间戳抄错。别名必须指向当前画布，随机段和类型必须完整匹配。 */
+export function resolveCanvasNodeId(
+  rawId: string, knownIds: ReadonlySet<string>, aliasMap: Readonly<Record<string, string>>,
+): { nodeId: string; fuzzyResolved: boolean } | undefined {
+  const id = rawId.trim();
+  if (!id) return;
+  if (Object.hasOwn(aliasMap, id)) {
+    const nodeId = aliasMap[id];
+    return knownIds.has(nodeId) ? { nodeId, fuzzyResolved: false } : undefined;
+  }
+  if (knownIds.has(id)) return { nodeId: id, fuzzyResolved: false };
+  const match = /^((?:gen|vid|img)_[0-9a-f]{8,}_)\d{10,}$/.exec(id);
+  if (!match) return;
+  const prefix = match[1];
+  let unique: string | undefined;
+  for (const candidate of knownIds) {
+    if (!candidate.startsWith(prefix) || !/^\d{10,}$/.test(candidate.slice(prefix.length))) continue;
+    if (unique) return;
+    unique = candidate;
+  }
+  return unique ? { nodeId: unique, fuzzyResolved: true } : undefined;
+}
+
 export function listedNodeIds(args: Record<string, unknown>): string[] {
   const raw = Array.isArray(args.nodeIds)
     ? args.nodeIds

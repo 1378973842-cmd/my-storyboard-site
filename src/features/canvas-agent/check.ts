@@ -43,7 +43,7 @@ import { buildChronologicalHistory, streamCanvasAgent } from './core/agentServic
 import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
 import { applyPlanHint, ASK_MODES, displaySteps, resolveTaskTitle, stepPhase, askUploadReferences, type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseAskAnswers, parseInlineAskCards, withRunApproval } from './core/askCard';
-import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
+import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, resolveCanvasNodeId, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
 import { actionsReleasedForApproval, approvedSubset, deliveryConfigDigest, expectedApprovalEdit, matchesApprovalEdit, restoreRunScope, runScopeDigest, runScopeMatches } from './core/runApproval';
 import { applyRunCardSettlement, settleRunCardAnswer } from './core/runCardSettlement';
 import { turnStatePrefix } from './core/turnState';
@@ -809,6 +809,34 @@ async function checkPlanApproval() {
     }), /提问卡生成失败/);
   }
   const runDeps = { ...retryDeps, first: response([create, trigger]) };
+  // 已有一跳落盘。失败重提只占剩余预算，绝不再次执行创建。
+  for (const budget of [true, false]) {
+    let hops = 0;
+    let writes = 0;
+    const fake = 'gen_fffffffffffff_1798608927855';
+    await assert.rejects(runLiveReactEngine({
+      ...retryDeps, first: response([create]), messages: [], canRequestTools: () => budget,
+      executeTool: async call => {
+        assert.equal(call.function.name, 'create_canvas_nodes');
+        writes++;
+        return { content: '{"ok":true}' };
+      },
+      validateTriggerTargets(ids) {
+        assert.deepEqual(ids, [fake]);
+        return 'nodeIds 目标不存在。当前画布节点候选：gen1';
+      },
+      async callTurnModel(history, useTools, _signal, _thinking, feedback) {
+        assert.ok(useTools && ++hops <= 2);
+        if (hops === 2) {
+          assert.ok(feedback?.repairTrigger);
+          assert.match(String(history.at(-1)?.content), /INVALID_RUN_TARGETS.*候选：gen1/);
+        }
+        return response([{ ...trigger, function: { ...trigger.function, arguments: JSON.stringify({ nodeIds: [fake] }) } }]);
+      },
+    }), budget ? /已重试 1 次.*已保存.*继续发起审批/ : /预算不足，未重试.*已保存.*继续发起审批/);
+    assert.deepEqual([writes, hops], [1, budget ? 2 : 1]);
+  }
+  console.log('[P3.5c] 非法审批目标最多纠偏一次、零预算不追推、保留已落盘节点提示 PASS');
   const repairedRun = await runLiveReactEngine({
     ...runDeps,
     async callTurnModel(history, useTools, _signal, _thinking, feedback) {
@@ -10406,6 +10434,66 @@ async function checkTextNodeTruth() {
 await checkTextNodeTruth();
 console.log('[U6.1] 文本详情、分页、搜索、改稿同步与媒体自动连线隔离通过');
 
+// P3.5c：C4 的黑衣刀客时间戳被误抄为同批白衣剑客的尾号。
+const c4Actual = 'gen_326fcbaaea0ba_1798608927856';
+const c4Typo = 'gen_326fcbaaea0ba_1798608927855';
+const c4Other = 'gen_326fcbaaea0ba_1798608927857';
+{
+  const ids = new Set([c4Actual, c4Actual + 'x', 'vid_326fcbaaea0ba_1798608927855']);
+  assert.deepEqual(resolveCanvasNodeId(c4Typo, ids, {}), { nodeId: c4Actual, fuzzyResolved: true });
+  assert.deepEqual(resolveCanvasNodeId(c4Typo, ids, { [c4Typo]: c4Actual }), { nodeId: c4Actual, fuzzyResolved: false });
+  for (const bad of ['gen_326fcbaaea0ba_123', 'gen_fffffffffffff_1798608927855', 'gen_326fcbaaea0ba_1798608927855x']) {
+    assert.equal(resolveCanvasNodeId(bad, ids, {}), undefined);
+  }
+  ids.add(c4Other);
+  assert.equal(resolveCanvasNodeId(c4Typo, ids, {}), undefined);
+  assert.deepEqual(resolveCanvasNodeId(c4Actual, ids, {}), { nodeId: c4Actual, fuzzyResolved: false });
+  const nodes = [{ id: c4Actual, type: 'generator', title: '黑衣刀客', locked: false },
+    { id: 'ref', type: 'generator', title: '白衣剑客', locked: false }];
+  const writes: CanvasPatchOp[] = [];
+  const ctx = {
+    ...(liveToolSanitizerContext as unknown as Record<string, unknown>),
+    turnIdMap: {}, liveCreatedNodeIds: [],
+    readCanvasDoc: () => ({ nodes, connections: [] }),
+    patchCanvas(ops: CanvasPatchOp[]) {
+      writes.push(...ops);
+      return { updated_at: 1, nodes, connections: [] };
+    },
+  } as unknown as Parameters<typeof executeLiveTool>[1];
+  const run = (name: string, args: object) => executeLiveTool({
+    id: name, function: { name, arguments: JSON.stringify(args) },
+  }, ctx);
+  const update = () => run('update_node_config', { updates: [{ nodeId: c4Typo, patch: { title: '黑衣刀客定妆' } }] });
+  const connect = (sourceNodeId: string, targetNodeId: string) =>
+    run('connect_workflow_edges', { edges: [{ sourceNodeId, targetNodeId }] });
+  await update();
+  assert.ok(writes[0].op === 'patch_node' && writes[0].nodeId === c4Actual);
+  await connect(c4Typo, 'ref');
+  await connect('ref', c4Typo);
+  assert.deepEqual(writes.flatMap(op => op.op === 'add_edges' ? op.edges.map(e => [e.from, e.to]) : []),
+    [[c4Actual, 'ref'], ['ref', c4Actual]]);
+  nodes[0].locked = true;
+  await assert.rejects(update(), /节点已锁定/);
+  await assert.rejects(connect('ref', c4Typo), /节点已锁定/);
+  nodes[0].locked = false;
+  nodes.push({ ...nodes[0], id: c4Other });
+  await assert.rejects(update(), /节点不存在/);
+  await assert.rejects(connect(c4Typo, 'ref'), /节点不存在/);
+  assert.equal(writes.length, 3);
+  const now = Date.now;
+  let tick = now();
+  try {
+    Date.now = () => ++tick;
+    const created = await run('create_canvas_nodes', { nodes: ['white', 'black', 'forest'].map(tempId =>
+      ({ tempId, nodeType: 'generator', initialParams: { prompt: tempId } })) });
+    const keys = Object.values<string>(JSON.parse(created.content).idMap);
+    assert.equal(new Set(keys).size, 3);
+    assert.equal(new Set(keys.map(id => id.split('_').at(-1))).size, 1);
+    assert.ok(keys.every(id => /^gen_[0-9a-f]+_\d{13}$/.test(id)));
+  } finally { Date.now = now; }
+  console.log('[P3.5c] C4 改参及连线两端归一、锁定保护、歧义拒绝、同批三节点同时间戳 PASS');
+}
+
 // Batch 1：走真实工具入口，使用内存画布。
 async function checkBatchOneGuards() {
   const source = { id: 'gen_abc_584', title: '苏烬', type: 'generator' };
@@ -13013,12 +13101,13 @@ try {
       const upload = { mode: 'upload', question: '请上传群像图', required: true };
       const empty = { cards: [] };
       const incomplete = { cards: [{ mode: 'single' }] };
-      async function run(rounds: object[], success: boolean, stream = true, trigger?: 'ready' | 'invalid' | 'blocked') {
+      async function run(rounds: object[], success: boolean, stream = true, trigger?: 'ready' | 'invalid' | 'blocked',
+        readyIds = ['gen1']) {
         const board = createCanvas({ title: '提问纠偏' }, { userId });
         const name = trigger ? 'trigger_skill_execution' : 'ask_user';
         if (trigger) {
           saveCanvas(board.id, { nodes: [
-            { id: 'gen1', type: 'generator', prompt: '一只猫' },
+            ...readyIds.map(id => ({ id, type: 'generator', prompt: '一只猫' })),
             { id: 'off', type: 'video', prompt: '窗下的猫', disabled: true },
           ], connections: [] }, { userId });
         }
@@ -13062,13 +13151,14 @@ try {
         assert.equal(llms.length, rounds.length);
         assert.deepEqual(decisions.map(row => JSON.parse(row.args_json)), rounds);
         assert.deepEqual(decisions.map(row => JSON.parse(row.result_summary)[trigger ? 'validTargetCount' : 'validCardCount']),
-          rounds.map((_, i) => Number(success && i === rounds.length - 1)));
+          rounds.map((_, i) => success && i === rounds.length - 1 ? readyIds.length : 0));
         assert.ok(llms.every(row => success ? Number.isFinite(JSON.parse(row.args_json).firstAskMs)
           : JSON.parse(row.args_json).firstAskMs === null));
         assert.doesNotMatch(JSON.stringify([events, meta]), /未收到执行结果/);
         if (rounds.length > 1) {
           assert.ok(events.some(e => e.log?.id === (trigger ? 'trigger-1' : 'ask-1') && e.log.state === 'dismissed'));
           assert.match(decisions[0].error, trigger ? /nodeIds/ : /cards|question/);
+          if (trigger) assert.equal(JSON.parse(llms[1].args_json).phase, 'repair');
         }
         assert.equal(turn.status, success ? 'ok' : 'error');
         assert.equal(job?.status, success ? 'waiting_approval' : 'failed');
@@ -13085,7 +13175,9 @@ try {
           assert.deepEqual(asks[0].asks, meta.asks);
           if (trigger) {
             assert.equal(asks[0].asks[0].mode, 'approve_run_node');
-            assert.deepEqual(asks[0].asks[0].node_keys, ['gen1']);
+            assert.deepEqual(asks[0].asks[0].node_keys, readyIds);
+            const proposal = events.find(e => e.type === 'proposal').proposal;
+            assert.deepEqual(proposal.actions.map((a: { nodeId: string }) => a.nodeId), readyIds);
           } else assert.deepEqual(asks[0].asks.map(({ mode, question, required }: AskCard) => ({ mode, question, required })), [upload]);
         } else {
           assert.ok(!events.some(e => e.type === 'done'));
@@ -13407,6 +13499,16 @@ try {
         await run([{ nodeIds: [] }, { nodeIds: ['gen1'] }], true, true, 'ready');
         await run([{}, { nodeIds: ['  '] }], false, true, 'invalid');
         await run([{ nodeIds: ['off'] }], false, true, 'blocked');
+        const white = 'gen_a972482d56802_1798608927855';
+        const forest = 'gen_7a4af3c2ae7b8_1798608927856';
+        await run([{ nodeIds: [white, c4Typo, forest] }], true, true, 'ready', [white, c4Actual, forest]);
+        await run([{ nodeId: c4Typo }], true, true, 'ready', [c4Actual]);
+        const forged = { nodeIds: ['gen_fffffffffffff_1798608927855'] };
+        await run([forged, { nodeIds: [c4Actual] }], true, true, 'ready', [c4Actual]);
+        await run([forged, forged], false, true, 'invalid', [c4Actual]);
+        const ambiguous = { nodeIds: [c4Typo] };
+        await run([ambiguous, ambiguous], false, true, 'invalid', [c4Actual, c4Other]);
+        console.log('[P3.5c] C4 原始三目标审批卡与提案真实 ID、非法 ID 一次修正、二次失败与歧义零审批 PASS');
         console.log('[U7.4a] 空运行目标纠偏、连续无效失败、全量过滤拦截、决策 Trace 与历史状态通过');
         await checkReissue(false);
         await checkReissue(true);
