@@ -18607,7 +18607,26 @@ async function checkAudioTranscription(projectRoot: string, db: InstanceType<typ
   assert.deepEqual(parseVerboseTranscript({language:'zh',segments:[{ ...verbose.segments[0], words }]}),parsed);
   assert.throws(() => parseVerboseTranscript({text:'没有时间信息'}), {status:502});
   const [line] = buildCaptionsFromTranscript(parsed.segments, { timeOffsetSec:1 });
-  assert.deepEqual([line.text,line.startSec,line.endSec],['微风。',1.125,1.75]);
+  assert.deepEqual([line.text,line.startSec,line.endSec],['微风。',1.125,2]);
+  const tail = parseVerboseTranscript({segments:[{text:'微风',start:0,end:1,words:[
+    words[0], {word:'风',start:0.76,end:1.01}, {word:'异常',start:0.9,end:2}, {word:'空',start:1,end:1.01},
+  ]}]},1);
+  assert.deepEqual(tail.wordLines,['微@0.125-0.375 风@0.76-1']);
+  assert.equal(buildCaptionsFromTranscript(tail.segments)[0].endSec,1);
+  const slice = 1.2 - 1.0;
+  const precise = parseVerboseTranscript({words:[{word:'尾',start:0.1,end:0.2}]},slice);
+  assert.deepEqual(precise.segments[0].words,[{word:'尾',startSec:0.1,endSec:slice}]);
+  assert.equal(buildCaptionsFromTranscript(precise.segments)[0].endSec,slice);
+  const noWords = parseVerboseTranscript({segments:[{text:'整句',start:0,end:1.01}]},1);
+  assert.deepEqual(noWords.segments,[{text:'整句',startSec:0,endSec:1}]);
+  assert.throws(() => parseVerboseTranscript({segments:[{text:'异常',start:0,end:1.5}]},1),{status:502});
+  const edge = parseVerboseTranscript({segments:[{text:'后',start:1,end:2},{text:'尾。',start:0,end:1}],
+    words:[{word:'尾',start:0.8,end:1.2},{word:'后',start:1.4,end:1.8}]},2);
+  assert.deepEqual(edge.wordLines,['尾@0.8-1.2','后@1.4-1.8']);
+  assert.deepEqual(buildCaptionsFromTranscript(edge.segments).map(c => [c.startSec,c.endSec]),[[0.8,1],[1.4,2]]);
+  const adjacent = buildCaptionsFromTranscript([...parsed.segments, {text:'下一句',startSec:0.9,endSec:1.5}]);
+  assert.deepEqual(adjacent.map(c => [c.startSec,c.endSec]),[[0.125,0.9],[0.9,1.5]]);
+  console.log('[P5.1a P2-04] 尾词钳制、浮点切片、无词越界、句末中点、相邻字幕零重叠 PASS');
   assert.equal(buildCaptionsFromTranscript([{text:'边界',startSec:0.1,endSec:1}],{timeOffsetSec:0.2})[0].startSec,0.3);
   const long = '风'.repeat(180) + '，' + '雨'.repeat(170);
   for (const withWords of [true,false]) {
@@ -18616,7 +18635,7 @@ async function checkAudioTranscription(projectRoot: string, db: InstanceType<typ
       {text:'错',startSec:-1,endSec:0},{text:'错',startSec:2,endSec:1}]);
     assert.equal(captions.map(c => c.text).join(''),long);
     assert.ok(captions.every(c => [...c.text].length <= 300));
-    assert.deepEqual(captions.map(c => [c.startSec,c.endSec]),withWords ? [[0.1,1],[1.5,2]] : [[0,3],[0,3]]);
+    assert.deepEqual(captions.map(c => [c.startSec,c.endSec]),withWords ? [[0.1,1],[1.5,2.25]] : [[0,3],[0,3]]);
   }
 
   const projectId = 'speech', canvasId = createCanvas({title:'离线字幕'}, {userId}).id;
@@ -18669,6 +18688,45 @@ async function checkAudioTranscription(projectRoot: string, db: InstanceType<typ
     assert.equal(calls,1);
     assert.deepEqual(result.captions,[line]);
     assert.deepEqual(result.wordLines,['微@1.125-1.375 风@1.5-1.75']);
+
+    // 净片 B 完全没有音轨。摘要随画面节点，只有读取原片 A 才能送出带信号的 WAV。
+    const board = createCanvas({title:'净片转写'}, {userId}).id;
+    const original = {id:'A',type:'video',url:source};
+    const version = timeline.timelineSourceVersion(original);
+    const clean = {id:'B',type:'video',model:'volc-subtitle-erase-pro',url:silentVideo,
+      originalVideoNodeId:original.id,originalVideoVersion:version};
+    const project = (id:string, ids:string[]) => ({id,type:'timeline',revision:1,
+      timelineSpec:timeline.normalizeTimelineSpec({schemaVersion:1,clips:ids.map((sourceNodeId,i) =>
+        ({clipId:'cut'+i,sourceNodeId,inSec:0,outSec:1}))})});
+    const erased = project('clean',['B']), repeated = project('repeat',['B','A','B']);
+    const legacy = {...project('legacy',['A']),reusedPicture:{sourceId:original.id,version,url:silentVideo}};
+    saveCanvas(board,{nodes:[original,clean,erased,repeated,legacy],connections:[]},{userId});
+    const forProject = (p:typeof erased, urls:string[]) => ({...request,canvasId:board,projectId:p.id,
+      expectedVideoDigest:timeline.computeTimelineExportDigest({...p.timelineSpec,audioTracks:[]},urls)});
+    const cleanRequest = forProject(erased,[silentVideo]);
+    const cleanResult = await transcribeCanvasTimeline(cleanRequest,mock);
+    assert.ok(cleanResult.loudness.hasSignal && cleanResult.hasSpeech);
+    assert.deepEqual(cleanResult.captions,[{...line,startSec:0.125,endSec:1}]);
+    assert.deepEqual((await transcribeCanvasTimeline(forProject(legacy,[source]),mock)).captions,cleanResult.captions);
+    const repeat = await transcribeCanvasTimeline({...forProject(repeated,[silentVideo,source,silentVideo]),clipId:'cut2'},mock);
+    assert.deepEqual(repeat.captions,[{...line,startSec:2.125,endSec:3}]);
+    assert.equal(calls,4);
+    await assert.rejects(transcribeCanvasTimeline(forProject(repeated,[source,silentVideo,silentVideo]),mock),{status:409});
+    await assert.rejects(transcribeCanvasTimeline(forProject(erased,[source]),mock),{status:409});
+    changeOwner.run('user-guard-2',source);
+    try { await assert.rejects(transcribeCanvasTimeline(cleanRequest,mock),{status:403}); }
+    finally { changeOwner.run(userId,source); }
+    // 转写期间换画面触发 baseline 复核，随后携带旧摘要重试也必须被拒。
+    await assert.rejects(transcribeCanvasTimeline(cleanRequest,async () => {
+      patchCanvas(board,[{op:'patch_node',nodeId:'B',patch:{url:source}}],{userId});
+      return verbose;
+    }),{status:409});
+    await assert.rejects(transcribeCanvasTimeline(cleanRequest,mock),{status:409});
+    patchCanvas(board,[{op:'patch_node',nodeId:'B',patch:{url:silentVideo}},
+      {op:'patch_node',nodeId:'A',patch:{version:2}}],{userId});
+    await assert.rejects(transcribeCanvasTimeline(cleanRequest,mock),{status:409});
+    assert.equal(calls,4);
+    console.log('[P5.1a P1-02] 普通、净片原声、旧版复用、重复剪入、换源及 stale digest 409 PASS');
     const music = await transcribeCanvasTimeline({...request,clipId:'talk'},async()=>({segments:[],words:[]}));
     assert.ok(music.configured && music.loudness.hasSignal && !music.hasSpeech && !music.captions.length);
     const abort = new AbortController();
@@ -18743,7 +18801,7 @@ async function checkAudioTranscription(projectRoot: string, db: InstanceType<typ
       assert.deepEqual(voice.audioWindow, {startSec:0.5,endSec:1.5,limited:false});
       assert.deepEqual(voice.wordLines, ['微@0.625-0.875 风@1-1.25']);
       assert.deepEqual(voice.segments, [{startSec:0.5,endSec:1.5,text:'微风。'}]);
-      assert.deepEqual(voice.captions, [{...line,startSec:0.625,endSec:1.25}]);
+      assert.deepEqual(voice.captions, [{...line,startSec:0.625,endSec:1.5}]);
       ctx.transcriber = async () => ({segments:[],words:[]});
       const music = await view(2,range);
       assert.ok(music.configured && music.audioLoudness.hasSignal && !music.hasSpeech && !music.wordLines.length);

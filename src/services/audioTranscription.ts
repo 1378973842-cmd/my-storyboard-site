@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { mediaDeadline, runFfmpegTask, runMediaProcess } from '../features/canvas-agent/server/mediaTaskQueue.js';
-import { buildTimelineTimecodeMap, computeTimelineExportDigest, normalizeTimelineCaptions, type TimelineCaption } from '../lib/timelineSpec.js';
+import { buildTimelineTimecodeMap, computeTimelineExportDigest, normalizeTimelineCaptions, timelineSourceUrl, type TimelineCaption } from '../lib/timelineSpec.js';
 import { FFMPEG, FFPROBE, LOCAL_MEDIA_ARGS, probeTimelineDuration, resolveUploadsMediaPath } from './ffmpegMediaTools.js';
 import { readTimelineSnapshot } from './timelineExport.js';
 
@@ -69,8 +69,11 @@ function shiftedTime(time: number, offset: number) {
 }
 function parseWords(list: unknown, duration: number): TranscriptWord[] {
   if (!Array.isArray(list)) return [];
-  return list.filter(w => text(w?.word) && validRange(w.start, w.end) && w.end <= duration)
-    .map(w => ({ word: text(w.word), startSec: w.start, endSec: w.end })).sort(ordered);
+  // ASR 末词可能略超切片，裁到实际边界后仍须有正时长。
+  return list.filter(w => text(w?.word) && Number.isFinite(w.start) && Number.isFinite(w.end)
+      && w.start >= -1e-6 && w.start < duration + 1e-6 && w.end <= duration + 0.15)
+    .map(w => ({ word: text(w.word), startSec: Math.max(0, w.start), endSec: Math.min(duration, w.end) }))
+    .filter(w => validRange(w.startSec, w.endSec)).sort(ordered);
 }
 
 function wordLines(segments: TranscriptSegment[]) {
@@ -86,14 +89,18 @@ export function parseVerboseTranscript(payload: unknown, duration = Infinity) {
   const words = parseWords(data.words, duration);
   const raw = Array.isArray(data.segments) ? data.segments : [];
   const segments: TranscriptSegment[] = [];
-  for (const item of raw) {
-    if (!text(item?.text) || !validRange(item.start, item.end)) continue;
+  // 闭区间的公共端点只归前句，避免下一句再次使用同一尾词的起点。
+  const assigned = new Set<TranscriptWord>();
+  const sentences = raw.filter(item => text(item?.text) && validRange(item.start, item.end) && item.start < duration)
+    .sort((a, b) => a.start - b.start);
+  for (const item of sentences) {
     const nested = parseWords(item.words, duration);
     const matched = nested.length ? nested : words.filter(w => {
       const middle = (w.startSec + w.endSec) / 2;
-      return middle >= item.start && middle < item.end;
+      return middle >= item.start - 1e-6 && middle <= item.end + 1e-6 && !assigned.has(w);
     });
-    if (item.start >= duration || (item.end > duration && !matched.length)) continue;
+    if (item.end > duration + 0.25 && !matched.length) continue;
+    if (!nested.length) matched.forEach(w => assigned.add(w));
     segments.push({ text: text(item.text), startSec: item.start, endSec: Math.min(duration, item.end),
       ...(matched.length ? { words: matched } : {}) });
   }
@@ -102,7 +109,6 @@ export function parseVerboseTranscript(payload: unknown, duration = Infinity) {
       startSec: words[0].startSec, endSec: words.at(-1)!.endSec, words });
   }
   if (!segments.length && (text(data.text) || raw.length || (Array.isArray(data.words) && data.words.length))) return invalid();
-  segments.sort(ordered);
   return { segments, wordLines: wordLines(segments), language: text(data.language) || undefined, hasSpeech: !!segments.length };
 }
 
@@ -110,6 +116,8 @@ export function parseVerboseTranscript(payload: unknown, duration = Infinity) {
 export function buildCaptionsFromTranscript(segments: readonly TranscriptSegment[], { timeOffsetSec = 0 } = {}): TimelineCaption[] {
   if (!Number.isFinite(timeOffsetSec)) fail(400, '字幕时间偏移无效');
   const captions: TimelineCaption[] = [];
+  // 零偏移保留已钳制的精确边界，避免把 1.2 - 1.0 再向上舍入为 0.2。
+  const shift = (t: number) => timeOffsetSec === 0 ? t : shiftedTime(t, timeOffsetSec);
   function append(line: string, start: number, end: number) {
     const chars = [...line.trim()];
     while (chars.length) {
@@ -119,15 +127,17 @@ export function buildCaptionsFromTranscript(segments: readonly TranscriptSegment
       }
       const value = chars.splice(0, size).join('').trim();
       if (value) captions.push({ id: 'asr-' + (captions.length + 1), text: value,
-        startSec: shiftedTime(start, timeOffsetSec), endSec: shiftedTime(end, timeOffsetSec) });
+        startSec: shift(start), endSec: shift(end) });
     }
   }
   for (const segment of segments) {
     const line = text(segment.text);
     if (!line || !validRange(segment.startSec, segment.endSec)) continue;
-    const words = (segment.words || []).filter(w => text(w.word) && validRange(w.startSec, w.endSec)).sort(ordered);
+    const words = (segment.words || []).filter(w => text(w.word) && validRange(w.startSec, w.endSec)
+      && w.startSec < segment.endSec && w.endSec > segment.startSec).sort(ordered);
     if (!words.length) { append(line, segment.startSec, segment.endSec); continue; }
-    const end = words.at(-1)!.endSec;
+    // 句末已受切片和成片上限约束，末词之后最多留 250ms 阅读时间。
+    const end = Math.min(segment.endSec, shiftedTime(words.at(-1)!.endSec, 0.25));
     if ([...line].length <= 300) { append(line, words[0].startSec, end); continue; }
     // 用原文中的词起点保留标点、空格和大小写。无法对齐时保留整句首尾。
     let cursor = 0;
@@ -140,14 +150,22 @@ export function buildCaptionsFromTranscript(segments: readonly TranscriptSegment
     let first = 0, start = 0;
     for (let i = 1; i < words.length; i++) {
       if ([...line.slice(start, offsets[i + 1])].length > 300 || /[。！？.!?]\s*$/u.test(line.slice(start, offsets[i]))) {
-        append(line.slice(start, offsets[i]), words[first].startSec, words[i - 1].endSec);
+        append(line.slice(start, offsets[i]), words[first].startSec, Math.min(segment.endSec, words[i - 1].endSec));
         first = i;
         start = offsets[i];
       }
     }
     append(line.slice(start), words[first].startSec, end);
   }
-  return normalizeTimelineCaptions(captions);
+  // 按实际字幕起点截尾。无词时码的长句可能分成多行，共用同一时间窗。
+  const lines = normalizeTimelineCaptions(captions);
+  let nextStart = Infinity;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const next = lines[i + 1];
+    if (next && next.startSec > lines[i].startSec) nextStart = next.startSec;
+    lines[i].endSec = Math.min(lines[i].endSec, nextStart);
+  }
+  return lines;
 }
 
 export type Transcriber = (wav: Blob, signal: AbortSignal) => Promise<unknown>;
@@ -298,10 +316,13 @@ export async function transcribeCanvasTimeline(request: TranscriptionRequest, tr
   try {
     signal.throwIfAborted();
     // 与导出共用归属、锁、源文件及版本检查。请求体不能指定媒体路径。
-    const { project, spec, videoList, baseline } = readTimelineSnapshot(request);
+    const { project, spec, videoList, baseline, nodes } = readTimelineSnapshot(request);
+    // 与编辑器按剪入顺序核对当前节点 URL；净片只供画面，探测和转写仍读原片。
+    const byId = new Map(nodes.map(node => [node.id, node]));
+    const digestUrls = spec.clips.map(c => timelineSourceUrl(byId.get(c.sourceNodeId)));
     const urls = videoList.map(v => v.sourceVideoPath);
     if (expectedRevision !== project.revision || (expectedVideoDigest !== undefined
-      && expectedVideoDigest !== computeTimelineExportDigest({ ...spec, audioTracks: [] }, urls))) {
+      && expectedVideoDigest !== computeTimelineExportDigest({ ...spec, audioTracks: [] }, digestUrls))) {
       fail(409, '工程或视频素材已变化，请重新打开时间线');
     }
     if (spec.clips.length > 64) fail(413, '单次分析的工程最多支持 64 个视频片段');
