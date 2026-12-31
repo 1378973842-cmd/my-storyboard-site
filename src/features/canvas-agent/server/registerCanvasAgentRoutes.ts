@@ -29,6 +29,7 @@ import { applyPlanHint, resolveTaskTitle, stepPhase, askUploadReferences, collec
 import { actionReasonText, interpretCanvasProposalText, listedNodeIds, resolveCanvasNodeId, normalizeCanvasActions, recoverCanvasProposalSummary, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
 import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { mediaRunState, parseRunStates } from '../core/effectLedger.js';
+import { deliveryConfigDigest } from '../core/runApproval.js';
 import { canvasAgentStagePrefix } from '../core/stageLedger.js';
 import { serializeWorkspaceDifferences } from '../core/contextSerializer.js';
 import { workspaceBodyReader, completeTaskStep as completeStep, ensureTask as ensureLedger, nextActionForStep, readRefsArtifactStats, readTaskArtifact, readTaskState, reopenTaskStep as reopenStep, setTaskCursor, setTaskNextAction as saveNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, AgentWorkspaceWrites, TASK_STAGE, TASK_STEPS, type TaskArtifactKind, type TaskState, type TaskStep } from './taskLedger.js';
@@ -377,14 +378,31 @@ function scheduleBackgroundPreCompact(params: PreCompactRequest): Promise<void> 
   return flight;
 }
 
-// 发重规划卡和确认时都核对原节点；即使编辑后状态回到 idle，也不接管已有产物的任务。
-function canReplanVideo(db: InstanceType<typeof Database>, userId: string, conversationId: string, node: CanvasNodeSnapshot) {
-  return node.type === 'video' && node.model !== 'ffmpeg' && !node.disabled && !node.agentStale && !node.locked
+// 即使编辑后状态回到 idle，也不接管已有产物的任务。
+function isUnrunMedia(node: CanvasNodeSnapshot) {
+  return (node.type === 'generator' || node.type === 'video') && node.model !== 'ffmpeg' && !node.disabled && !node.agentStale && !node.locked
     && !node.deprecated && !node.agentDeprecated && !node.supersededBy && !node.lastCompletedTaskId && !node.lastCompletedTaskAt
     && !node.running && !node.pending && /^(idle|created)?$/i.test(String(node.runStatus || ''))
-    && mediaRunState(node) === 'created' && !hasPendingRunApproval(db, userId, conversationId)
+    && mediaRunState(node) === 'created';
+}
+
+function canReplanVideo(db: InstanceType<typeof Database>, userId: string, conversationId: string, node: CanvasNodeSnapshot) {
+  return node.type === 'video' && isUnrunMedia(node) && !hasPendingRunApproval(db, userId, conversationId)
     && !listAgentJobs(db, userId, { conversationId, activeOnly: true })
       .some(job => job.status === 'executing' && job.watching_node_ids.includes(node.id));
+}
+
+// 只认紧邻上一轮结算过的拒绝。ask-run 是复用的卡 ID，必须回查回执绑定的原消息和提案。
+function justRejectedTargets(history: ReturnType<typeof listCanvasAgentMessages>) {
+  const [offer, reply, last] = history.slice(-3);
+  if (last?.role !== 'assistant' || last.metadata.error || last.metadata.asks || last.metadata.proposal
+    || reply?.role !== 'user' || offer?.role !== 'assistant' || reply.metadata.answeredMessageId !== offer.id) return [];
+  const answer = parseAskAnswer(reply.metadata.askAnswer) || parseAskAnswers(reply.metadata.askAnswers)[0];
+  if (answer?.mode !== 'approve_run_node' || answer.selected[0] !== '拒绝') return [];
+  const { asks, proposal, askBinding } = offer.metadata as { asks?: AskCard[]; proposal?: ActionProposal; askBinding?: { jobId: string } };
+  if (proposal?.status !== 'discarded' || !proposal.actions?.length || !askBinding?.jobId || proposal.jobId !== askBinding.jobId) return [];
+  const card = asks?.find(c => c.mode === answer.mode && c.id === answer.cardId);
+  return (card?.node_keys || []).filter(id => proposal.actions.some(a => a.type === 'execute_node_skill' && a.nodeId === id));
 }
 
 // Live 的写操作只在执行器内落盘。路由只接手明确停在用户决策上的调用。
@@ -544,8 +562,7 @@ export function planOpeningText(state: ExecutionTrace, modelText: string, replan
 
 function pendingGenerationReply(text: string, subject = '本次任务') {
   const body = text.trim();
-  if (/(?:尚未|还未|还没有|未)(?:开始生成|提交生成)[。！!]*$/.test(body)
-    || body.endsWith('尚未开始生成，确认后再发起生成。')) return body;
+  if (/(?:尚未|还未|还没有|未)(?:开始生成|提交生成)|确认后(?:我)?再发起(?:运行)?审批/.test(body)) return body;
   return [body, subject + '尚未开始生成，确认后再发起生成。'].filter(Boolean).join('\n\n');
 }
 
@@ -2392,9 +2409,8 @@ export function registerCanvasAgentRoutes(
       // 只认本轮已流出的正文。用户要求送审或修正错误 ID 本身都不是审批引导。
       const hasLead = feedback?.repairTrigger && directsRunApproval(execution.state.content);
       if (hasLead) {
-        // 补发工具会把引导移入 traceBlocks，先补齐状态，避免结算时重播整段引导。
-        approvalLead = editReply(execution.state.content.trim());
-        streamText(res, approvalLead);
+        // 先保留已流出的引导，结算时再决定是否需要未生成提示。
+        approvalLead = execution.state.content.trim();
       }
       const live = conversation ? readTaskState(conversation.id) : null;
       const stage = live?.current || taskForTurn?.current || '';
@@ -3038,6 +3054,15 @@ export function registerCanvasAgentRoutes(
       && !/(?:不要|不用|不需要|无需|不必|暂不|别|跳过|取消|拒绝)[^，,。；;！？\n]*计划/.test(turnMessage)) {
       videoRules += '\n仅当用户本轮明确要求出执行计划时，覆盖默认的「≤15 秒不发计划卡」规则。先核对需求，有参考图先看图，随后必须单独调用 ask_user(mode="plan") 提交一张完整执行计划确认卡，context 包含成片目标、主要步骤和交付规格。不能只回复正文。先不建节点、不送审，等待用户确认。';
     }
+    const segmentSpec = acceptedPlan?.spec || spec;
+    if (!quoteOnly && !singlePlanFirst && !clarifyFirst && (splitPlanFirst || confirmedSplit || videoPlan.defaultSplit
+        || selectedPlaybook?.videoShape === 'multi' || (segmentSpec?.duration || 0) > 15
+        || segmentSpec?.steps?.some(step => stepPhase(step) === 'composite'))) {
+      // 普通分段轮未必显式加载剧情技能，只取同一份锚点准则，覆盖默认策略对单段出现场景的限制。
+      const book = requestedPlaybookId === 'canvas-video-piece' ? playbookText : readPlaybookText?.('canvas-video-piece');
+      const anchors = book?.match(/<!-- segment-anchors -->([\s\S]*?)<!-- \/segment-anchors -->/)?.[1].trim();
+      if (anchors) videoRules += '\n[多段锚点，优先于 video_strategy 第 11 条]\n' + anchors;
+    }
     if (replanVideoId) videoRules += '\n按本轮时长和最近一次改参后的约束重拟单段计划，旧计划仅供参考。';
     if (acceptedPlan?.scopeVideoId) videoRules += `\n单段计划已更新，先用 update_node_config 按新规格修改原视频节点 ${acceptedPlan.scopeVideoId}，再仅为该节点调用 trigger_skill_execution 送审。不要重复建板，计划确认不等于批准付费。`;
     else if (acceptedPlan?.id.startsWith('plan-video-')) videoRules += '\n单段计划已同意，按确认规格创建视频节点并用 trigger_skill_execution 送审。计划确认不等于批准付费。';
@@ -3492,6 +3517,12 @@ export function registerCanvasAgentRoutes(
       let repairId = '';
       let repairReason = '';
       let updatedPlanVideo = false;
+      // 用户本轮的改参由工具成功写回且生成参数实际变化来确认。询问、暂缓及自动模式均不补卡。
+      const rejectedTargets = holdCancelledRuns && body.approvalMode === 'manual' && message
+        && !automatic && !continueJobId && !regenerate && !cancelMarker && !pendingAsks.length && !quoteOnly
+        && !/[?？]|是否|能否|怎么|如何|(?:别|不|无需|暂缓|禁止)[^，,。；;！？\n]*?(?:审批|送审|生成|运行|弹卡|改动|修改)/.test(message)
+        ? justRejectedTargets(storedMessages) : [];
+      const revisedTargets = new Set<string>();
       const viewedByRound = new Map<number, Set<string>>();
       let eraseAttempted = false;
       let compositeFailed = false;
@@ -3587,7 +3618,15 @@ export function registerCanvasAgentRoutes(
         if ((name === 'update_node_config' || name === 'update_node_params') && !liveToolFailure(outcome.content)) {
           const ids = JSON.parse(outcome.content).updatedNodeIds || [];
           if (acceptedPlan?.scopeVideoId && ids.includes(acceptedPlan.scopeVideoId)) updatedPlanVideo = true;
-          for (const node of readCanvasNodes()) if (ids.includes(node.id)) notePendingEdit(node);
+          for (const node of readCanvasNodes() as CanvasNodeSnapshot[]) {
+            if (!ids.includes(node.id)) continue;
+            notePendingEdit(node);
+            if (name !== 'update_node_config' || !rejectedTargets.includes(node.id)) continue;
+            const before = observedById.get(node.id) as CanvasNodeSnapshot | undefined;
+            if (before && isUnrunMedia(before) && isUnrunMedia(node) && (!runStates[node.id] || runStates[node.id] === 'created')
+              && deliveryConfigDigest(before) !== deliveryConfigDigest(node)) revisedTargets.add(node.id);
+            else revisedTargets.delete(node.id);
+          }
           if (singleRevision) for (const node of snapshot.directNodes || snapshot.productionNodes || []) {
             if (node.type === 'video' && node.model !== 'ffmpeg' && ids.includes(node.id)) revisedVideoIds.add(node.id);
           }
@@ -5521,6 +5560,7 @@ export function registerCanvasAgentRoutes(
           console.warn('[canvas-agent] direct canvas write failed:', error instanceof Error ? error.message : String(error));
         }
       }
+      let revisedTarget: string | undefined;
       if (liveEngineHandled) {
         actions = actions
           .filter((action) => action.type !== 'create_node' && action.type !== 'connect_nodes' && action.type !== 'update_node_params')
@@ -5528,11 +5568,14 @@ export function registerCanvasAgentRoutes(
             ? { ...action, nodeId: turnIdMap[action.nodeId] || action.nodeId }
             : action);
         if (!actionCalls.some(call => call.function.name === 'ask_user')) {
-          // 已确认的重规划只补原视频的待审动作。未改参时也必须有明确时长，规格由下方统一核对。
-          const nodeId = acceptedPlan?.scopeVideoId;
-          if (nodeId && (updatedPlanVideo || acceptedPlan.spec?.duration) && !terminalToolSeen
-              && !actions.length && !runCardPending && !duplicateRunNotice && !toolArgNotice && !guardNotice
-              && !execution.state.toolLogs?.some(log => log.state === 'failed')
+          const canOffer = !runCardPending && !duplicateRunNotice && !toolArgNotice && !guardNotice
+            && !execution.state.toolLogs?.some(log => log.state === 'failed');
+          if (canOffer && revisedTargets.size === 1 && !liveCreatedNodeIds.length && !repairId && !questionOnlyTurn && !stageGate.blocked) {
+            [revisedTarget] = revisedTargets;
+          }
+          // 改参只提新卡，不沿用旧授权。已确认重规划仍只补原视频，规格由下方统一核对。
+          const nodeId = revisedTarget || (updatedPlanVideo || acceptedPlan?.spec?.duration ? acceptedPlan?.scopeVideoId : undefined);
+          if (canOffer && nodeId && !terminalToolSeen && !actions.length
               && (first.choices as { finish_reason?: string }[])?.[0]?.finish_reason === 'stop') {
             actions.push({ type: 'execute_node_skill', nodeId });
             filterDuplicateRuns();
@@ -5545,10 +5588,10 @@ export function registerCanvasAgentRoutes(
           }
         }
       }
-      // 旧批次的运行请求不能因改参、自动唤醒或模型主动补卡而复活。新建节点仍走原审批链。
+      // 只豁免本轮实际改参的原目标，不恢复旧批次的其他节点。新卡仍须通过下方审批校验。
       if (holdCancelledRuns) {
         const previous = new Set((single ? [single.node] : snapshot.directNodes || snapshot.productionNodes || []).map(n => n.id));
-        const kept = actions.filter(a => a.type !== 'execute_node_skill' || !previous.has(a.nodeId));
+        const kept = actions.filter(a => a.type !== 'execute_node_skill' || !previous.has(a.nodeId) || a.nodeId === revisedTarget);
         if (kept.length < actions.length) batchNotice = '上一批运行审批已取消。如需重新送审，请在手动审批模式下明确提出。';
         actions = kept;
       }
@@ -6292,7 +6335,7 @@ export function registerCanvasAgentRoutes(
         persistedText = finalTraceContent(persistedText, execution.state.traceBlocks);
       }
       if (rejectedRunCard) persistedText = pendingGenerationReply(persistedText);
-      else if (!compositeIds.size) persistedText = editReply(persistedText);
+      else if (!compositeIds.size && !persistedAsks.some(card => card.mode === 'approve_run_node')) persistedText = editReply(persistedText);
       // 所有退出路径的兜底：streamText 内部统一去重，这里只负责空正文提示。
       if (!persistedText.trim() && !(res.locals as Record<string, unknown>).__agentTextStreamed) {
         persistedText = '这一轮没有生成正文；请查看工具明细，或继续下一步。';

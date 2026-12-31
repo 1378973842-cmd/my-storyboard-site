@@ -46,6 +46,8 @@ export async function readLlmResponseBody(
   }
   let content = '';
   let reasoning = '';
+  let refusal = '';
+  let streamError: unknown;
   let finishReason: unknown = '';
   let receivedDone = false;
   let usage: unknown;
@@ -61,6 +63,7 @@ export async function readLlmResponseBody(
       progressed = JSON.stringify(chunk.usage) !== JSON.stringify(usage);
       usage = chunk.usage;
     }
+    if (chunk.error) streamError = chunk.error;
     const nativeType = String(chunk.type || '');
     if (nativeType === 'message_stop') receivedDone = true;
     if (nativeType === 'content_block_delta') {
@@ -85,6 +88,7 @@ export async function readLlmResponseBody(
       progressed = true;
     }
     const delta = (choice.delta || choice.message || {}) as Record<string, unknown>;
+    if (typeof delta.refusal === 'string') refusal += delta.refusal;
     if (typeof delta.content === 'string') {
       if (delta.content) progressed = true;
       content += delta.content;
@@ -134,6 +138,7 @@ export async function readLlmResponseBody(
     snapshot: () => ({ receivedDone, finishReason, calls: [...toolCalls.values()].map(call => call.function) }),
   });
   const message: Record<string, unknown> = { role: 'assistant', content };
+  if (refusal) message.refusal = refusal;
   if (reasoning) message.reasoning_content = reasoning;
   if (toolCalls.size) message.tool_calls = [...toolCalls.entries()].sort((a, b) => a[0] - b[0]).map(([, call]) => ({
     id: call.id || `call-${Math.random().toString(36).slice(2, 8)}`,
@@ -144,6 +149,7 @@ export async function readLlmResponseBody(
   if (toolCalls.size && diagnostics.damaged) finishReason = 'interrupted';
   const data = {
     choices: [{ message, finish_reason: finishReason || (receivedDone ? 'stop' : 'interrupted') }],
+    ...(streamError ? { error: streamError } : {}),
     ...(usage ? { usage } : {}),
   };
   return { raw: JSON.stringify(data), data };
@@ -977,10 +983,14 @@ export async function callModel(
       signal.removeEventListener('abort', onAbort);
     }
     if (!emittedOutput && remaining > 0 && retryWithoutTools(body, response.status, raw, 'chat')) continue;
-    const attemptFinish = String((Array.isArray(data.choices) ? (data.choices[0] as { finish_reason?: unknown })?.finish_reason : '') || '');
-    const refusalText = `${raw}\n${String((data.error as { message?: unknown } | undefined)?.message || '')}`;
-    const refused = attemptFinish === 'refusal'
-      || /REFUSAL|blocked by the model safety system/i.test(refusalText);
+    const choice = Array.isArray(data.choices) ? data.choices[0] : undefined;
+    const attemptFinish = String(choice?.finish_reason || '');
+    // 成功响应的正文、推理和工具参数都可能提到 refusal，只有上游拒绝信号才是错误。
+    const refusal = choice?.message?.refusal;
+    const errorText = data.error ? JSON.stringify(data.error) : response.ok ? '' : raw;
+    const refused = attemptFinish === 'refusal' || attemptFinish === 'content_filter'
+      || (typeof refusal === 'string' && Boolean(refusal.trim()))
+      || /REFUSAL|blocked by the model safety system/i.test(errorText);
     const malformed = attemptFinish === 'malformed_function_call'
       || /request parameters are not supported by this model/i.test(raw);
     const transient = !response.ok && (

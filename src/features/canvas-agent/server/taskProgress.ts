@@ -122,8 +122,9 @@ function mediaSubject(node: CanvasNodeSnapshot) {
 function mediaAction(subject: string, nodes: CanvasNodeSnapshot[]) {
   const specs = progressMediaSpec(nodes).split(' · ');
   // 按完整数值和单位比较，避免将 110 秒或 1.5 秒误判为 10 秒或 5 秒。
-  const durations = new Set(Array.from(subject.matchAll(/(\d+(?:\.\d+)?)\s*(?:秒|s\b)/gi), m => Number(m[1]) + ' 秒'));
-  return progressText([subject, ...specs.filter(field => field && !durations.has(field))].join(' · '));
+  const mentioned = new Set(Array.from(subject.matchAll(/(\d+(?:\.\d+)?)\s*(?:秒|s\b)/gi), m => Number(m[1]) + ' 秒'));
+  for (const [, w, h] of subject.matchAll(/(\d+)\s*[:：]\s*(\d+)/g)) mentioned.add(w + ':' + h);
+  return progressText([subject, ...specs.filter(field => field && !mentioned.has(field))].join(' · '));
 }
 
 function displayProgress(plan: Plan, chain: DisplayStep[], nodes: CanvasNodeSnapshot[], running: boolean,

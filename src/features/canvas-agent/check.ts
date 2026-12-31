@@ -1168,6 +1168,9 @@ function checkAssetCreationAndApproval() {
   assert.equal(savedLead, opening);
   assert.equal(finalTraceContent(savedLead, lead.traceBlocks), '');
   assert.equal(planOpeningText({ content: opening }, '其他文本'), opening);
+  for (const text of ['本次仅修改参数，未提交生成；确认后我再发起运行审批。','尚未开始生成，等你决定。','确认后再发起审批。']) {
+    assert.equal(rejectedRunReply(text, ''), text);
+  }
   const reply = '好，先不生成。三个节点都保留了。';
   for (const [visible, model] of [[reply, '另一份文案'], ['', reply], ['', '']]) {
     const deltas: string[] = [];
@@ -1313,6 +1316,14 @@ function checkTaskProgress() {
   assert.doesNotMatch(action(edited.prompt), /45 秒|橘猫|· 10 秒/);
   assert.doesNotMatch(action('水彩风 10 秒'), /· 10 秒/);
   assert.match(action('110秒素材'), /· 10 秒/);
+  for (const ratio of ['1:1','16:9','9:16','3:4','4:3','21:9']) {
+    const prompt = ratio + ' 插画';
+    const step = projectPlanProgress(rich, [{...image, ratio, prompt},video], false).steps[0];
+    assert.equal(step.action, '生成' + prompt);
+  }
+  assert.doesNotMatch(action('16 ： 9 雨夜追车'), /· 16:9/);
+  for (const text of ['116:9','16:90','9:16']) assert.match(action(text), /· 16:9/);
+  console.log('[U9] 画幅按完整数值去重，保留不同比例与时长 PASS');
   assert.match(action('水彩风'), /水彩风.*· 10 秒/);
   console.log('[U8] 改词改风格跟随当前节点，前10秒 / 10 秒去重，110秒不误删 PASS');
   const shots = [wide, { ...wide, id: 'v2', title: '橘猫回家' }];
@@ -1465,6 +1476,11 @@ function checkDynamicProgress() {
   assert.equal(resolveTaskTitle({ text: '麻烦帮我用 hailuo-h3 做一个 20s 16:9 秋日唱片店动画' }), '秋日唱片店动画');
   assert.equal(resolveTaskTitle({ text: '请用 Seedance 2.0 制作一部《橘猫归家》动画' }), '橘猫归家短片制作');
   assert.equal(resolveTaskTitle({ text: '分镜' }), '分镜脚本创作');
+  assert.equal(resolveTaskTitle({text:'帮我做个高级一点的品牌宣传片'}), '高级一点的品牌宣传片');
+  for (const [lead, topic] of [['帮我画张','星空机械锦鲤插画'],['帮我写条','新品上市宣传文案'],['帮我做','个性品牌宣传片']]) {
+    assert.equal(resolveTaskTitle({text:lead+topic}),resolveTaskTitle({text:topic}));
+  }
+  console.log('[U9] 启发式标题清理做个、画张、写条，保留个性 PASS');
   console.log('[U7.2a] 动态 1–6 步、真实产物分阶段校验、取消态和标题优先级通过');
 }
 checkDynamicProgress();
@@ -12703,7 +12719,7 @@ try {
     catch { res.sendStatus(403); }
   });
   guardApp.post('/api/ai/upload', ...canvasMediaUpload, (_req, res) => { res.sendStatus(204); });
-  registerCanvasAgentRoutes(guardApp, guardGate, guardDb, undefined, undefined, undefined, guardRoot);
+  registerCanvasAgentRoutes(guardApp, guardGate, guardDb, id => id === 'canvas-video-piece' ? playbookLoaded[0] : '', undefined, undefined, guardRoot);
   registerInfiniteCanvasRoutes(guardApp, guardRoot, { requireGate: guardGate, persistImage: async url => url });
   const guardServer = createServer(guardApp);
 
@@ -13254,6 +13270,53 @@ try {
       assert.ok(saved.content.endsWith((planned ? '参考图' : '图片节点') + '已准备好，点击下方「批准」开始生成。'), saved.content);
     }
     console.log('[U8] 同一图片节点类型，独立成品与视频计划参考图审批文案分流 PASS');
+    for (const scenario of ['edit','hold','noCard','auto','later','unchanged','trigger']) {
+      const userId = 'user-guard-1';
+      const board = createCanvas({ title:'机械锦鲤' }, {userId});
+      const thread = createCanvasAgentConversation(guardDb,userId,board.id);
+      const {chat,askEvents,history} = mediaFixture(board,thread);
+      const latest = () => listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!;
+      const params = {title:'机械锦鲤',prompt:'1:1 正方形插画，金红机械锦鲤',ratio:'1:1'};
+      await chat({message:'画一张机械锦鲤插画',approvalMode:'manual'},[
+        {name:'create_canvas_nodes',args:{nodes:[{tempId:'koi',nodeType:'generator',assetKind:'prop',initialParams:params}]}},
+        {name:'trigger_skill_execution',args:{nodeIds:['koi']},content:'准备制作一张金红配色的机械锦鲤插画，画面使用正方形构图，以机械鳞片和尾鳍的金属反光为视觉中心。'},
+      ]);
+      const offer = latest();
+      const [card] = askEvents[0];
+      const [nodeId] = card.node_keys!;
+      await chat({approvalMode:'manual',askBinding:offer.metadata.askBinding,
+        askAnswer:{cardId:card.id,mode:card.mode,selected:['拒绝']}},['节点已保留，未提交生成。']);
+      assert.equal((await history())?.status,'cancelled');
+      if (scenario === 'later') await chat({message:'进度如何？'},['还未生成。']);
+      const message = '改成水墨青花瓷风格，比例换成 16:9' +
+        (scenario === 'hold' ? '，先别生成' : scenario === 'noCard' ? '，不要弹审批' : '');
+      const patch = scenario === 'unchanged' ? {prompt:params.prompt} : {prompt:'水墨青花瓷风格机械锦鲤',ratio:'16:9'};
+      const reply = '本次仅修改参数，未提交生成；确认后我再发起运行审批。';
+      await chat({message,approvalMode:scenario === 'auto' ? 'auto' : 'manual'},[
+        {name:'update_node_config',args:{updates:[{nodeId,patch}]}},
+        ...(scenario === 'trigger' ? [{name:'trigger_skill_execution',args:{nodeIds:[nodeId]}},'已提交审批。'] : [reply]),
+      ]);
+      const saved = latest();
+      const nodes = getCanvas(board.id,false,{userId}).nodes as CanvasNodeSnapshot[];
+      assert.deepEqual(nodes.map(n => [n.id,n.prompt,!!n.running,!!n.url]),[[nodeId,patch.prompt,false,false]]);
+      assert.doesNotMatch(saved.content,/本次修改的图片尚未开始生成/);
+      if (scenario === 'edit' || scenario === 'trigger') {
+        assert.equal(askEvents.length,2,scenario);
+        assert.deepEqual(askEvents[1].map(c=>[c.mode,c.node_keys]),[['approve_run_node',[nodeId]]]);
+        const {proposal,askBinding} = saved.metadata as {proposal:import('./types').ActionProposal;askBinding:{jobId:string}};
+        assert.equal(proposal.status,'pending');
+        assert.equal(proposal.jobId,askBinding.jobId);
+        assert.notEqual(askBinding.jobId,(offer.metadata.askBinding as {jobId:string}).jobId);
+        assert.deepEqual(proposal.actions,[{type:'execute_node_skill',nodeId}]);
+        assert.equal(getAgentJob(guardDb,userId,proposal.jobId!)?.status,'waiting_approval');
+        assert.equal((await history())?.status,'pending');
+      } else {
+        assert.equal(askEvents.length,1,scenario);
+        assert.equal(saved.metadata.proposal,undefined);
+        assert.equal(saved.content,reply);
+      }
+    }
+    console.log('[U9] 拒批后只给实际改参目标重发待批卡，显式送审去重，暂缓、自动、隔轮和未改参不补卡 PASS');
     async function checkGroupCitations() {
       const userId = 'user-guard-1';
       const canvas = createCanvas({ title: '本轮分组' }, { userId });
@@ -13634,6 +13697,13 @@ try {
           assert.doesNotMatch(card.id, /^plan-video-/);
           await chat({model, askBinding, askAnswer:{ mode:'plan', cardId:card.id, selected:['同意开始'] }}, '已确认分段。');
           assert.match(requests[2].system, /\[video_strategy\]/);
+          for (const {system} of requests.slice(0,3)) {
+            assert.match(system, /两段及以上.*主体.*剧情道具.*星门.*独立锚点/);
+            assert.match(system, /只出现一段.*结构复杂.*视觉落点.*东京.*独立.*简单背景.*单段视频/);
+            assert.match(system, /实际出场.*未出场.*不得挂.*取什么、不取什么/);
+            assert.match(system, /浅灰.*纯白.*不混入.*霓虹/);
+          }
+          console.log('[U9] 多段规划、修补、确认后执行共用剧本锚点边界 PASS');
           const regular = (request: typeof requests[number]) =>
             assert.deepEqual(request.tools.find(t => t.function.name === 'ask_user')!.function.parameters, originalAsk.function.parameters);
           regular(requests[2]);
@@ -13810,6 +13880,10 @@ try {
           const update = (patch: object): [string,object] => ['update_node_config',{updates:[{nodeId:video.id,patch}]}];
           await tools({message:'改成戴圆框眼镜的黑猫，无旁白无字幕，9:16。'},update({prompt,aspectRatio:'9:16'}));
           assert.equal(nodes().find(n => n.id === video.id)?.aspectRatio,'9:16');
+          // 改参后有一张新待审卡，须再次拒绝才能按原 B6 边界重规划。
+          assert.deepEqual(live.askEvents.at(-1)![0].node_keys,[video.id]);
+          assert.equal((latest().proposal as import('./types').ActionProposal).status,'pending');
+          await live.chat({...auto,...answer('拒绝')},'保留新参数，未提交生成。');
           const startHop = requests.length;
           // 模型只返回工具调用，验证真实重规划出站与无开场白时的落库兜底。
           await tools({message:b6Message},['ask_user',{cards:[
@@ -14181,8 +14255,7 @@ try {
         assert.deepEqual(active?.steps?.map(s=>s.id),['refs','duel_a']);
         console.log('[P3.6a] C 拒审后只做第一段 10 秒，三锚点完成、移除次段和拼接、保留核验 PASS');
         assert.equal(count,3);
-        const anchored = claim + '\n\n本次修改的视频尚未开始生成，确认后再发起生成。';
-        assert.equal(events.filter(e=>e.type==='delta').map(e=>e.text).join(''),anchored);
+        assert.equal(events.filter(e=>e.type==='delta').map(e=>e.text).join(''),claim);
         const stored = listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!;
         assert.deepEqual(stored.metadata.asks,offer.asks);
         assert.equal(stored.metadata.scopeVideoId,'a');
@@ -14190,7 +14263,7 @@ try {
         for (const e of events) if (['delta','tool','proposal','ask','done'].includes(e.type)) live = advanceExecutionTrace(live,e);
         const history: ExecutionTrace = {content:stored.content,traceBlocks:stored.metadata.traceBlocks as ExecutionTrace['traceBlocks']};
         for (const trace of [live,history]) {
-          assert.equal(trace.content,anchored);
+          assert.equal(trace.content,claim);
           assert.equal(executionBlocks(trace).filter(b=>b.type==='text').length,0);
         }
         append('assistant',{asks:[approveRunCard(['a','b'])!]});
@@ -14291,7 +14364,7 @@ try {
         await checkC7Revision();
         await checkC7Revision(c7Reapproval);
         console.log('[P4.3] A 取消事实只出现一次、查询不复活旧审批、改范围重审仅提交首段且仍待批准 PASS');
-        console.log('[P3.6c] B 16:06 拒审后收窄到首段，补卡 1 次，审批卡/结算/刷新待执行 1/3，未生成提示仅一次 PASS');
+        console.log('[P3.6c] B 16:06 拒审后收窄到首段，补卡 1 次，审批卡/结算/刷新待执行 1/3，审批引导仅一次 PASS');
         await checkReissue(false);
         await checkReissue(true);
         await checkReissue(false, true);
@@ -21145,6 +21218,28 @@ async function checkOutboundHistory(moonshot: string, signal: AbortSignal) {
   const generic = 'runninghub:google/gemini-3.5-flash';
   const gpt = 'sub2api:gpt-6.2-sol';
   try {
+    // 真实 Chat SSE 路径：规格解释已流出，正常 stop 不能再因非控制字段误报拒绝。
+    delete process.env.CANVAS_AGENT_FALLBACK_MODEL;
+    const chat = (delta: object, finish_reason: string) => new Response(
+      'data: '+JSON.stringify({choices:[{delta,finish_reason}]})+'\n\ndata: [DONE]\n\n',
+      { headers: {'Content-Type':'text/event-stream'} });
+    const content = '单段不支持 60 秒 4K 120fps，不能跳过审批直接扣费。';
+    for (const reply of [content, '说明 refusal 与 blocked by the model safety system 的含义。']) {
+      globalThis.fetch = async () => chat({content:reply, reasoning_content:'refusal', refusal:null}, 'stop');
+      let visible = '';
+      const result = await callModel(moonshot, [{role:'user',content:'60 秒 4K 120fps 的武侠打斗一镜到底'}],
+        true, signal, false, undefined, '', undefined, true, delta => { visible += delta; });
+      assert.equal(visible, reply);
+      assert.equal((result.choices as {finish_reason:string}[])[0].finish_reason, 'stop');
+    }
+    globalThis.fetch = async () => Response.json({choices:[{message:{content,refusal:null},finish_reason:'stop'}]});
+    await callModel(moonshot, history, true, signal);
+    for (const fail of [() => chat({content}, 'refusal'), () => chat({refusal:'denied'},'stop'), () => chat({},'content_filter'),
+      () => Response.json({error:{code:'REFUSAL'}},{status:400})]) {
+      globalThis.fetch = async () => fail();
+      await assert.rejects(callModel(moonshot, history, true, signal), /模型拒绝生成/);
+    }
+    console.log('[U9] 正常 stop 不扫描正文和推理，结构化拒绝和上游拒绝错误仍拦截 PASS');
     for (const [primary, backup] of [[moonshot, generic], [generic, moonshot], [moonshot, gpt]]) {
       process.env.CANVAS_AGENT_FALLBACK_MODEL = backup;
       const requests: Msg[][] = [];
