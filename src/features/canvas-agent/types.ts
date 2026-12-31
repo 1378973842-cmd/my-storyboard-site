@@ -243,6 +243,8 @@ export type AgentStoredMessage = {
   content: string;
   metadata: {
     completedProgress?: TaskProgress;
+    cancelledProgress?: TaskProgress;
+    answeredMessageId?: string;
     deliveredMediaIds?: string[];
     createdMediaIds?: string[];
     proposal?: ActionProposal;

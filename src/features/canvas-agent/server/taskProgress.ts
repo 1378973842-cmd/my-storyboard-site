@@ -114,22 +114,37 @@ type Evidence = {
   deliveries?: Map<string, MediaVersion>;
 };
 
+// 仅用于任务卡展示。标题可能仍是初稿，优先取已落板的当前提示词短摘，沿用摘要脱敏。
+function mediaSubject(node: CanvasNodeSnapshot) {
+  return Array.from(progressText(String(node.prompt || ''))).slice(0, 20).join('');
+}
+
+function mediaAction(subject: string, nodes: CanvasNodeSnapshot[]) {
+  const specs = progressMediaSpec(nodes).split(' · ');
+  // 按完整数值和单位比较，避免将 110 秒或 1.5 秒误判为 10 秒或 5 秒。
+  const durations = new Set(Array.from(subject.matchAll(/(\d+(?:\.\d+)?)\s*(?:秒|s\b)/gi), m => Number(m[1]) + ' 秒'));
+  return progressText([subject, ...specs.filter(field => field && !durations.has(field))].join(' · '));
+}
+
 function displayProgress(plan: Plan, chain: DisplayStep[], nodes: CanvasNodeSnapshot[], running: boolean,
   evidence: Evidence, delivered?: MediaVersion): TaskProgress {
   const last = chain.at(-1)!;
   const steps = chain.map(step => {
     const { phase } = step;
     let done: boolean;
+    let action = step.action;
     if (phase === 'draft' || phase === 'storyboard') {
       done = evidence.written?.(phase) === true;
     } else if (phase === 'composite') {
       done = sameMediaVersion(latestComposite(nodes), delivered);
     } else {
       const batch = phaseNodes(chain, step, nodes);
+      const subject = batch.length === 1 && (step.count ?? 1) === 1 && mediaSubject(batch[0]);
+      if (subject) action = mediaAction('生成' + subject, batch);
       done = batch.length >= (step.count ?? 1) && batch.every(node => !node.pending && hasProduct(node)
         && (step !== last || sameMediaVersion(mediaVersion(node), evidence.deliveries?.get(node.id) || delivered)));
     }
-    return { ...step, done };
+    return { ...step, action, done };
   });
   const fallback = last.phase === 'draft' ? '故事剧本创作' : last.phase === 'storyboard' ? '分镜脚本创作'
     : ['generator', 'character', 'scene', 'prop'].includes(last.phase) ? '创意图片制作' : '动画短片制作';
@@ -179,11 +194,12 @@ export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], run
     const batch = active.filter(n => n.type === kind && n.model !== 'ffmpeg');
     if (!descriptions.length && !spec.steps?.some(step => step.id === kind) && !(hasPlan && batch.length)) continue;
     const label = kind === 'generator' ? '参考素材' : composite ? '分段生成' : '视频成片';
-    const detail = progressMediaSpec(batch);
+    const subject = batch.length === 1 && mediaSubject(batch[0]);
     const name = batch.length === 1 ? progressText(String(batch[0].floatTitle || batch[0].title || batch[0].name || '')) : '';
     const requested = progressText(descriptions.join('、'));
     const verify = kind === 'video' && !composite ? '核验时长和声音' : '';
-    const action = progressText([requested || '生成' + (name || label), detail, verify].filter(Boolean).join(' · '));
+    const summary = mediaAction(subject ? '生成' + subject : requested || '生成' + (name || label), batch);
+    const action = progressText([summary, verify].filter(Boolean).join(' · '));
     steps.push({ id: kind, label, action, done: batch.length >= Math.max(1, descriptions.length) && batch.every(hasProduct) });
   }
   if (composite) {
@@ -198,7 +214,8 @@ export function projectPlanProgress(plan: Plan, nodes: CanvasNodeSnapshot[], run
     const copy = spec.steps?.find(item => item.id === step.id);
     if (!copy) continue;
     step.label = progressText(copy.label) || step.label;
-    step.action = progressText(copy.action) || step.action;
+    const batch = active.filter(n => n.type === step.id && n.model !== 'ffmpeg');
+    if (batch.length !== 1 || !mediaSubject(batch[0])) step.action = progressText(copy.action) || step.action;
   }
   return {
     taskId: plan.id, title: resolveTaskTitle({ title: spec.title, text: plan.title, context: plan.context,
@@ -337,7 +354,18 @@ function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Th
 export function readConversationProgress(
   db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean,
 ): TaskProgress | undefined {
-  return readProgressSnapshot(db, userId, thread, running)?.progress;
+  const progress = readProgressSnapshot(db, userId, thread, running)?.progress;
+  if (progress?.status !== 'cancelled') return progress;
+  // 展示可复用本批拒审快照；新落板或新审批隔开历史批次。执行判断仍使用 readProgressSnapshot。
+  const row = db.prepare(`
+    SELECT json_extract(metadata_json,'$.cancelledProgress') AS frozen FROM canvas_agent_messages
+    WHERE user_id=? AND conversation_id=? AND role='assistant' AND (
+      json_type(metadata_json,'$.cancelledProgress')='object' OR json_array_length(metadata_json,'$.createdMediaIds')>0
+      OR EXISTS (SELECT 1 FROM json_each(metadata_json,'$.asks') WHERE json_extract(value,'$.mode')='approve_run_node'))
+    ORDER BY rowid DESC LIMIT 1
+  `).get(userId, thread.id) as { frozen?: string } | undefined;
+  const saved: TaskProgress | undefined = row?.frozen ? JSON.parse(row.frozen) : undefined;
+  return saved?.taskId === progress.taskId && saved.status === 'cancelled' && saved.steps?.length ? saved : progress;
 }
 
 export type SingleMedia = {
@@ -372,7 +400,7 @@ function videoSteps(node: CanvasNodeSnapshot, title: string, ready: boolean, del
   const ratio = progressAspectRatio(node);
   const spec = progressMediaSpec([node]);
   return [
-    { id:'prep', label:'镜头设计', action:(ratio ? '按 ' + ratio + ' 构图，设计' : '设计') + '「' + title + '」的运镜',
+    { id:'prep', label:'镜头设计', action:(ratio ? '按 ' + ratio + ' 构图，设计' : '设计') + '「' + (mediaSubject(node) || title) + '」的运镜',
       done:typeof node.prompt === 'string' && !!node.prompt.trim() },
     { id:'video', label:waiting ? '待批准生成' : '生成视频',
       action:spec ? '按设定生成 · ' + spec : '制作「' + title + '」', done:ready },
@@ -483,11 +511,11 @@ function singleMediaProgress(
   // 询问发出后用户可能已在画布重跑。不能用旧答复确认另一版成品。
   const versionChanged = !!seen && seen.seq > batch.seq && !current;
   const name = directTitle(node, thread);
-  const detail = video ? '' : progressMediaSpec([node]);
+  const subject = !video && mediaSubject(node);
   const { title, steps } = composite
     ? editProgress(node, canvas.nodes as CanvasNodeSnapshot[], ready, complete, !!proof?.heard)
     : { title:name, steps:video ? videoSteps(node, name, ready, complete, waiting) : [
-      { id:'generator', label:'生成图片', action:detail ? '按设定生成 · ' + detail : '制作「' + name + '」', done:ready },
+      { id:'generator', label:'生成图片', action:mediaAction(subject ? '生成' + subject : '制作「' + name + '」', [node]), done:ready },
       { id:'deliver', label:'交付成品', action:'核对画面细节并交付图片', done:delivered },
     ] };
   return {
@@ -516,7 +544,7 @@ function singleVideoPlan(plan: Plan, nodes: CanvasNodeSnapshot[], id: string) {
   const target = nodes.find(n => n.type === 'video' && n.id === id);
   const label = video && (video.count ?? 1) === 1 ? video.label : '视频成片';
   const title = target && progressText(String(target.floatTitle || target.title || target.name || ''));
-  const action = progressText(['生成' + (title || label).slice(0, 16), target && progressMediaSpec([target])].filter(Boolean).join(' · '));
+  const action = mediaAction('生成' + (title || label).slice(0, 16), target ? [target] : []);
   const steps = chain.filter(s => s.phase !== 'video' && s.phase !== 'composite');
   if (!chain.length && nodes.some(n => n.type === 'generator')) {
     steps.push({ id: 'generator', phase: 'generator', label: '参考素材', action: '准备参考图' });

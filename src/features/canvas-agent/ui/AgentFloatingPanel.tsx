@@ -102,7 +102,7 @@ import type { CanvasNodeSnapshot } from '../types';
 import { AskCardView } from './AskCardView';
 import { buildAutoWakeSuffix, evaluateAutoWake, watchManualApprovalTarget } from '../core/autoWake';
 import { deliveredVersions, generatedImageResults, mediaRunState, mergeEffectedNodes, type DeliveredVersion } from '../core/effectLedger';
-import { advanceExecutionTrace, buildDisplayTurns, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, placeProgress, progressCardKey, restoreProgressCards, type ProgressCard, nodeAlreadyRunForApproval, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
+import { waitForApprovalPreview, advanceExecutionTrace, buildDisplayTurns, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, placeProgress, progressCardKey, restoreProgressCards, type ProgressCard, nodeAlreadyRunForApproval, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
 import { EffectLabels, GeneratedImageStrip, SparkleGlyph, ThinkingFold } from './TurnLabels';
@@ -1640,7 +1640,7 @@ export function AgentFloatingPanel({
       const answers = batch.length ? batch : answer ? [answer] : [];
       if (!answers.length) return;
       answers.forEach((item) => {
-        const askMessageId = askMessageIds.get(item.cardId);
+        const askMessageId = message.metadata?.answeredMessageId || askMessageIds.get(item.cardId);
         restoredAnswers[askMessageId ? `${askMessageId}:${item.cardId}` : item.cardId] = item;
       });
       restoredHistory.push({
@@ -2120,6 +2120,14 @@ export function AgentFloatingPanel({
   );
   // 提案可能并行执行，且写回可能晚于 SSE 结束。
   const pendingCanvasRef = useRef<{ assistantId: string; ready: Promise<void> } | null>(null);
+  // 只延后可见挂载。审批绑定、busy 与过期校验仍由真实的画布同步控制。
+  const [approvalWait, setApprovalWait] = useState<typeof pendingCanvasRef.current>(null);
+  useEffect(() => {
+    if (!approvalWait) return;
+    return waitForApprovalPreview(approvalWait.ready, () => {
+      setApprovalWait(current => current === approvalWait ? null : current);
+    });
+  }, [approvalWait]);
   const applyingRef = useRef(0);
   const [applyingCount, setApplyingCount] = useState(0);
   const applyProposal = useCallback(async (...args: Parameters<typeof applyProposalImpl>) => {
@@ -2256,8 +2264,8 @@ export function AgentFloatingPanel({
   const nodeCount = localId ? localRunCards[localId].node_keys?.length : dock.nodeCount;
   const hasRunApproval = approvals.length > 0;
   const askBatch = plan || questions.length ? questionId : '';
-  const approvalBatch = !plan && hasRunApproval ? approvalId : '';
-  const pricingKey = visible && approvalBatch ? `${activeCanvasId}:${approvalBatch}` : '';
+  const approvalBatch = !plan && hasRunApproval && approvalWait?.assistantId !== approvalId ? approvalId : '';
+  const pricingKey = visible && !plan && hasRunApproval ? `${activeCanvasId}:${approvalId}` : '';
   const [pricing, setPricing] = useState<{ key: string; table: MediaPriceTable }>();
   useEffect(() => {
     setPricing(undefined);
@@ -2479,7 +2487,9 @@ export function AgentFloatingPanel({
             ? { ...card, node_keys: card.node_keys.map((id) => idMap[id] || id) }
             : card
         ));
+        const pending = pendingCanvasRef.current;
         if (mappedAsks.some((card) => card.mode === 'approve_run_node')) {
+          setApprovalWait(pending?.assistantId === assistantId ? pending : null);
           replaceRunApproval(assistantId);
         }
         setMessages((items) => items.map((item) => (
@@ -2492,12 +2502,12 @@ export function AgentFloatingPanel({
         )));
         const remember = () => {
           if (streamId !== undefined && activeStreamIdRef.current !== streamId) return;
-          for (const card of mappedAsks) {
-            if (card.mode === 'approve_run_node') rememberRunScope(assistantId, card);
-          }
+          const cards = mappedAsks.filter(card => card.mode === 'approve_run_node');
+          if (!cards.length) return;
+          const snapshot = getCanvasSnapshot();
+          for (const card of cards) rememberRunScope(assistantId, card, snapshot);
         };
-        const pending = pendingCanvasRef.current;
-        if (pending?.assistantId === assistantId) void pending.ready.then(remember);
+        if (pending?.assistantId === assistantId) void pending.ready.then(remember, () => {});
         else remember();
       } else if (event.type === 'canvas_mutated') {
         // 聊天回执可能只有部分节点字段。等待画布 SSE 或补拉合并，期间沿用落板保护，禁止抢先过期或批准。
@@ -4222,10 +4232,11 @@ export function AgentFloatingPanel({
   };
 
   const approvalCollapsed = collapsedApprovalId === approvalId;
+  const renderSnapshot = portalRoot && visible ? getCanvasSnapshot() : null;
   const previews = useMemo(() => {
-    if (!visible || !approvals.length) return undefined;
+    if (!approvalBatch || !renderSnapshot || renderSnapshot.canvasId !== activeCanvasId) return undefined;
     const ids = approvals.flatMap(card => card.node_keys || []);
-    const { nodes, connections } = getCanvasSnapshot();
+    const { nodes, connections } = renderSnapshot;
     const previews = approvalNodePreviews(ids, nodes, connections);
     // 其他类型沿用旧预览，生图不能用历史 node.size 覆盖本次任务的尺寸。
     const ratios = new Map([
@@ -4248,7 +4259,7 @@ export function AgentFloatingPanel({
       });
     }
     return previews;
-  }, [visible, approvals, activeCanvasId, canvasMutationRevision, saveState, applyingCount, savingEdit]);
+  }, [visible, portalRoot, approvalBatch, approvals, activeCanvasId, canvasMutationRevision, saveState, applyingCount, savingEdit]);
 
   // 运行审批期间允许继续追问，普通提问卡仍需先答完。
   useEffect(() => {
@@ -4305,8 +4316,12 @@ export function AgentFloatingPanel({
     };
   }, [open, visible, showComposer, portalRoot]);
 
-  if (!portalRoot || !visible) return null;
-  const renderSnapshot = getCanvasSnapshot();
+  if (!portalRoot || !renderSnapshot) return null;
+  // 超时仍可用同条建板日志的标题占位，不能拿它代替审批范围或参数。
+  const approvalLabels = approvalBatch ? Object.fromEntries(
+    messages.find(m => m.id === approvalBatch)?.toolLogs?.flatMap(log =>
+      log.nodes?.map(node => [node.id, node.title]) || []) || [],
+  ) : undefined;
   const renderNodes = renderSnapshot.nodes;
   const selectionEpoch = sessionEpochRef.current;
   const [ghost] = selectedNodeIds && showComposer && !composerFocused && !pendingAttach && !pendingGuide
@@ -4789,7 +4804,9 @@ export function AgentFloatingPanel({
                 const latestAssistantId = [...messages].reverse().find(m => m.role === 'assistant')?.id;
                 const imageResults = generatedImageResults(messages, renderSnapshot.canvasId === activeCanvasId ? renderNodes : []);
                 const renderPart = (message: ChatTurn) => {
-                  const generated = imageResults.get(message.id);
+                  const declined = message.asks?.some(card => card.mode === 'approve_run_node'
+                    && askAnswers[`${message.id}:${card.id}`]?.selected[0] === '拒绝');
+                  const generated = !declined && imageResults.get(message.id);
                   const isLatestAssistant = message.role === 'assistant' && message.id === latestAssistantId;
                   const isActiveStreamingMessage = Boolean(streaming && isLatestAssistant);
                   const blocks = executionBlocks(message);
@@ -5025,8 +5042,8 @@ export function AgentFloatingPanel({
                           </ul>
                         </details>
                       ) : null}
-                      {progressCards.filter(card => owns(card.messageId)).map(({ progress }) => (
-                        <TaskProgressCard key={progressCardKey(progress)} progress={progress} running={progress === taskProgress && progressRunning} />
+                      {progressCards.filter(card => owns(card.messageId)).map(({ messageId, progress }) => (
+                        <TaskProgressCard key={messageId + ':' + progressCardKey(progress)} progress={progress} running={progress === taskProgress && progressRunning} />
                       ))}
                     </Fragment>
                   );
@@ -5304,7 +5321,7 @@ export function AgentFloatingPanel({
                   <AskPager key={questionId} cards={questions} onUpload={importMediaFilesForAgent} onSubmit={(answers) => submitAsks(questionId, answers)} />
                 </div>
               ) : null}
-              {!plan && approvals.length ? (
+              {approvalBatch ? (
                 <div className="canvas-agent-ask-dock canvas-agent-run-approval" onWheel={handleMessageWheel}>
                   <div className="canvas-agent-ask-dock-head">
                     <span>运行审批待确认 · {nodeCount} 个节点{saveState === 'conflict' ? ' · 请先解决画布冲突' : saveState === 'error' ? ' · 请先保存画布' : ''}</span>
@@ -5322,6 +5339,7 @@ export function AgentFloatingPanel({
                         key={`${approvalId}:${card.id}`}
                         card={card}
                         previews={previews}
+                        nodeLabels={approvalLabels}
                         prices={pricing?.key === pricingKey ? pricing.table : undefined}
                         onLocateNode={id => locateCanvasNode(id, true)}
                         onEdit={(id, key, value) => editRunParameter(card, id, key, value)}

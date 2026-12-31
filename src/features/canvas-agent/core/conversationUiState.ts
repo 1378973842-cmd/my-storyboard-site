@@ -38,17 +38,19 @@ export function mergeTaskProgress(current?: TaskProgress, incoming?: TaskProgres
 
 export type ProgressCard = { messageId: string; progress: TaskProgress };
 
-/** 未完成的卡随回复下移，即使 meta 重放同一份快照。完成后固定在首次交付的回复。 */
+/** 活跃卡随回复下移。取消是独立的历史记录，同一节点重新送审时另起一张。 */
 export function placeProgress(cards: ProgressCard[], messageId: string, incoming: TaskProgress) {
   if (!messageId || !incoming.steps.length) return cards;
   const key = progressCardKey(incoming);
-  const previous = cards.find(card => progressCardKey(card.progress) === key);
+  const previous = cards.find(card => card.progress.status !== 'cancelled' && progressCardKey(card.progress) === key);
+  if (incoming.status === 'cancelled' && !previous && cards.some(card =>
+    card.progress.status === 'cancelled' && card.progress.taskId === incoming.taskId)) return cards;
   const progress = mergeTaskProgress(previous?.progress, incoming);
   if (!progress || (previous && incoming.updatedAt < previous.progress.updatedAt)) return cards;
   const archived = progress.status === 'completed' && previous?.progress.status === 'completed';
   const anchor = archived ? previous.messageId : messageId;
   if (progress === previous?.progress && previous.messageId === anchor) return cards;
-  return [...cards.filter(card => card !== previous && card.progress.status === 'completed'),
+  return [...cards.filter(card => card !== previous && (card.progress.status === 'completed' || card.progress.status === 'cancelled')),
     { messageId: anchor, progress }];
 }
 
@@ -57,6 +59,10 @@ export function restoreProgressCards(messages: AgentStoredMessage[], current?: T
   const assistants = messages.filter(message => message.role === 'assistant');
   const archived = new Map<string, ProgressCard>();
   for (const message of assistants) {
+    const cancelled = message.metadata?.cancelledProgress;
+    if (cancelled?.status === 'cancelled' && cancelled.steps?.length) {
+      archived.set('cancelled:' + message.id, { messageId: message.id, progress: cancelled });
+    }
     const saved = message.metadata?.completedProgress;
     if (saved?.status !== 'completed' || !saved.steps?.length) continue;
     // 旧卡尚无版本字段，只有同条消息已保存的正式视频回执可以补齐，不能猜成当前版本。
@@ -224,6 +230,20 @@ export function finalTraceContent(text: string, blocks: AgentTraceBlock[] = []) 
     if (result === lead || result.startsWith(lead + '\n')) result = result.slice(lead.length).trimStart();
   }
   return result;
+}
+
+/** 等待节点可预览，仅影响挂载。超时不解除画布同步锁，也不替代真实审批凭据。 */
+export function waitForApprovalPreview(ready: Promise<void>, reveal: () => void, timeoutMs = 1400) {
+  let active = true;
+  const finish = () => {
+    if (!active) return;
+    active = false;
+    clearTimeout(timer);
+    reveal();
+  };
+  const timer = setTimeout(finish, timeoutMs);
+  void ready.then(finish, finish);
+  return () => { active = false; clearTimeout(timer); };
 }
 
 export function runApprovalBusy(streaming: boolean, applying: number, saveState: string): boolean {

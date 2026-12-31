@@ -520,12 +520,13 @@ export function planVideoApprovals(
   };
 }
 
-export function approvalRunTail(ids: readonly string[], nodes: readonly CanvasNodeLike[]): string {
+export function approvalRunTail(ids: readonly string[], nodes: readonly CanvasNodeLike[], standaloneImage = false): string {
   if (!ids.length) return '';
   const types = new Map(nodes.map(node => [node.id, node.type]));
   const count = ids.length;
   const suffix = '已准备好，点击下方「批准」开始生成。';
   if (ids.every(id => ['generator', 'image'].includes(String(types.get(id))))) {
+    if (standaloneImage && count === 1) return '图片节点' + suffix;
     return (count === 1 ? '参考图' : `${count} 张参考图`) + suffix;
   }
   if (ids.every(id => types.get(id) === 'video')) return (count === 1 ? '视频' : `${count} 条视频`) + suffix;
@@ -1055,6 +1056,15 @@ export function registerCanvasAgentRoutes(
         const running = event.type !== 'done' && !planAnswer?.selected.includes('取消')
           && askAnswer?.mode !== 'approve_run_node';
         const taskProgress = readConversationProgress(db, req.authUser?.id || '', conversation, running);
+        // 只在用户实际拒绝的回复上保存展示快照。重审同一节点仍须重新校验实时状态。
+        if (event.type === 'done' && assistantRowId && taskProgress?.status === 'cancelled'
+          && firstAnswer?.mode === 'approve_run_node' && firstAnswer.selected[0] === '拒绝') {
+          try {
+            db.prepare(`UPDATE canvas_agent_messages SET metadata_json=json_set(metadata_json,'$.cancelledProgress',json(?))
+              WHERE id=? AND conversation_id=? AND user_id=? AND role='assistant'`)
+              .run(JSON.stringify(taskProgress), assistantRowId, conversation.id, req.authUser?.id || '');
+          } catch { console.warn('[canvas-agent] 取消任务卡归档失败'); }
+        }
         // 只在首次完成时归档到产生交付的回复。下一轮 meta/done 重放不能搬走旧卡。
         if (taskProgress?.status === 'completed') {
           const key = progressCardKey(taskProgress);
@@ -5878,7 +5888,11 @@ export function registerCanvasAgentRoutes(
           && asks.some(card => card.mode === 'approve_run_node')) {
           explanation = approvalLead;
         } else if (skipRedundantApprovalFollowup) {
-          const approvalTail = approvalRunTail(runApprovalIds, approvalNodes);
+          const standaloneImage = !automatic && !isProductionWorkflow() && !acceptedPlan && !stageData.taskSpec
+            && !confirmedSplit && !snapshot?.directNodes && !approvalNodes.some(n => n.type === 'video'
+              && (liveCreatedNodeIds.includes(n.id) || approvalDoc.connections.some(edge =>
+                edge.to === n.id && runApprovalIds.includes(String(edge.from)))));
+          const approvalTail = approvalRunTail(runApprovalIds, approvalNodes, standaloneImage);
           const baseText = bodyLead.trim()
             ? (priorTurnNarrative.includes(bodyLead.trim()) ? priorTurnNarrative : `${priorTurnNarrative}\n\n${bodyLead.trim()}`)
             : priorTurnNarrative;

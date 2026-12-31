@@ -40,7 +40,7 @@ import { formatNineGridRefLooksForPhaseA } from '../../services/canvasNineGridBr
 import { checkCanvasContentFidelity } from '../../services/canvasContentFidelity';
 import { assertNoExecutionCycle, sortBatchExecutions } from './core/executionOrder';
 import { buildChronologicalHistory, streamCanvasAgent } from './core/agentService';
-import { advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
+import { waitForApprovalPreview, advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
 import { applyPlanHint, ASK_MODES, displaySteps, resolveTaskTitle, stepPhase, askUploadReferences, type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseAskAnswers, parseInlineAskCards, withRunApproval } from './core/askCard';
 import { actionDisplayLabel, actionProposalNeedsApproval, derivedStepTitle, interpretCanvasProposalText, listedNodeIds, listedRecords, normalizeCanvasActions, openBatchProgress, partialBatchUpdate, pendingExecutionFeedback, proposalWaitsForClick, recoverCanvasProposalSummary, resolveCanvasNodeId, settleBatchProposal, stripCreatesOnShortYes, unknownCanvasActionMessage } from './core/proposal';
@@ -1192,7 +1192,8 @@ function checkAssetCreationAndApproval() {
     [['0', '2'], '2 个节点已准备好，点击下方「批准」开始运行。'],
     [['4'], '1 个节点已准备好，点击下方「批准」开始运行。'],
   ] as const) assert.equal(approvalRunTail(ids, nodes), text);
-  assert.match(liveRouteSource, /const approvalTail = approvalRunTail\(runApprovalIds, approvalNodes\)/);
+  assert.equal(approvalRunTail(['0'], nodes, true), '图片节点已准备好，点击下方「批准」开始生成。');
+  assert.match(liveRouteSource, /const approvalTail = approvalRunTail\(runApprovalIds, approvalNodes, standaloneImage\)/);
   console.log('[U4.6] asset checks, rejection and approval copy: ok');
 }
 checkAssetCreationAndApproval();
@@ -1261,6 +1262,18 @@ function checkTaskProgress() {
   assert.deepEqual(placeProgress(cards, 'reply3', {...next, taskId:'replacement'}).map(c => c.progress.taskId),
     [completed.taskId, 'replacement']);
   console.log('[P3.6a] B 相同快照跨轮下移、单活替换、刷新与历史归档 PASS');
+  const cancelled = { ...next, status: 'cancelled' as const };
+  const frozen = placeProgress(cards, 'reject', cancelled);
+  const changed = { ...cancelled, title: '后续新文案', updatedAt: cancelled.updatedAt + 1 };
+  assert.deepEqual(placeProgress(frozen, 'later', changed), frozen);
+  const resumed = placeProgress(frozen, 'resubmit', { ...changed, status: 'pending' });
+  assert.deepEqual(resumed.map(c => c.messageId), ['reply1', 'reject', 'resubmit']);
+  const cancelHistory = [tail[0], { ...tail[1], id:'reject', metadata:{cancelledProgress:cancelled} },
+    { ...tail[2], id:'resubmit' }];
+  assert.deepEqual(restoreProgressCards(cancelHistory, changed), frozen);
+  assert.deepEqual(restoreProgressCards(cancelHistory, { ...changed, status:'pending' }), resumed);
+  assert.equal(placeProgress(resumed, 'later', { ...active, taskId:'new-plan' })[1].progress, cancelled);
+  console.log('[U8 C5] 拒审卡保留原文与原轮次，同节点重审和新任务各自独立，刷新一致 PASS');
   const pending = mergeTaskProgress(project(4, true), project(4))!;
   assert.equal(pending.status, 'pending');
   assert.equal(mergeTaskProgress(pending, undefined), pending);
@@ -1294,6 +1307,14 @@ function checkTaskProgress() {
     ['定妆', '绘制橘猫', true], ['成片', '制作 45 秒短片', false],
   ]);
   const wide = { ...video, aspectRatio: '16:9', resolution: '1080p', generateAudio: false };
+  const edited = { ...wide, prompt: '前10秒黑猫戴圆框眼镜，复古胶片风', duration: 10 };
+  const action = (prompt: string) => projectPlanProgress(rich, [image, { ...edited, prompt }], false).steps[1].action;
+  assert.match(action(edited.prompt), /黑猫戴圆框眼镜，复古胶片风.*16:9.*1080p/);
+  assert.doesNotMatch(action(edited.prompt), /45 秒|橘猫|· 10 秒/);
+  assert.doesNotMatch(action('水彩风 10 秒'), /· 10 秒/);
+  assert.match(action('110秒素材'), /· 10 秒/);
+  assert.match(action('水彩风'), /水彩风.*· 10 秒/);
+  console.log('[U8] 改词改风格跟随当前节点，前10秒 / 10 秒去重，110秒不误删 PASS');
   const shots = [wide, { ...wide, id: 'v2', title: '橘猫回家' }];
   const film = projectTaskProgress({ ...createdTask, goal: '拼接交付成片' }, { running: true, nodes: shots });
   assert.match(film.steps[1].action, /2 段视频.*16:9.*1080p.*关闭声音.*橘猫回家/);
@@ -6317,11 +6338,11 @@ async function checkCanvasSaveRecovery() {
     rememberRunScope('previous',card);
     function receive(event){
       if(event.type==='ask'){
-        const mappedAsks=[card];
+        const mappedAsks=[card], pending=pendingCanvasRef.current;
         ${engineSlice(approvalPanelSource, '        const remember = () => {', "      } else if (event.type === 'artifacts_updated')")}
       }
     }
-    return {receive, busy:applyingRef, scopes:runScopeRef.current};
+    return {receive, busy:applyingRef, scopes:runScopeRef.current, pending:pendingCanvasRef};
   `);
   for (const chatFirst of [true,false]) {
     const board = make();
@@ -6329,6 +6350,9 @@ async function checkCanvasSaveRecovery() {
     if (!chatFirst) board.ops(delta);
     ui.receive({type:'canvas_mutated',updated_at:2,nodes:[{id:'new',prompt:'不可信'}]});
     ui.receive({type:'ask'});
+    const shown: string[] = [];
+    waitForApprovalPreview(ui.pending.current.ready, () => shown.push(board.state().nodes[1]?.prompt));
+    assert.deepEqual(shown, []);
     if (chatFirst) {
       assert.equal(ui.busy.current, 1);
       assert.equal(ui.scopes.has('reply:run'), false);
@@ -6337,6 +6361,7 @@ async function checkCanvasSaveRecovery() {
     }
     await flush();
     assert.equal(ui.busy.current, 0);
+    assert.deepEqual(shown, ['原稿']);
     assert.equal(board.state().nodes[1].prompt, '原稿');
     for (const key of ['previous:run','reply:run']) {
       assert.equal(runScopeMatches(ui.scopes.get(key), board.state().nodes, ['new']), true);
@@ -6347,6 +6372,22 @@ async function checkCanvasSaveRecovery() {
     assert.equal(board.state().base.nodes.length, 2);
     assert.equal(board.state().base.updated_at, 2);
   }
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  let mounts = 0;
+  const cancel = waitForApprovalPreview(blocked, () => mounts++);
+  cancel();
+  await new Promise<void>(resolve => waitForApprovalPreview(blocked, () => { mounts++; resolve(); }, 0));
+  assert.equal(mounts, 1);
+  assert.ok(runApprovalBusy(false, 1, 'clean'), '展示超时不能解锁审批');
+  release();
+  await flush();
+  assert.equal(mounts, 1, '迟到的落板或已卸载的批次不应重复挂载');
+  assert.match(approvalPanelSource, /setApprovalWait\(pending\?\.assistantId === assistantId \? pending : null\)/);
+  assert.match(approvalPanelSource, /approvalWait\?\.assistantId !== approvalId/);
+  assert.match(approvalPanelSource, /\{approvalBatch \? \([\s\S]*?nodeLabels=\{approvalLabels\}/);
+  assert.doesNotMatch(engineSlice(approvalPanelSource, 'const previews = useMemo(', 'return previews;'), /getCanvasSnapshot\(/);
+  console.log('[U8] 画布与审批两种到达顺序、仅挂载一次、超时仍保留 busy、复用快照 PASS');
   const paired = make();
   const notice = panel(paired.observeCanvasMutation, paired.state, runScopeMatches, runScopeDigest);
   for (const updated_at of [2,3]) notice.receive({type:'canvas_mutated',updated_at,nodes:[{id:'new'}]});
@@ -7448,6 +7489,11 @@ async function checkApprovalPreviewsAndBatch() {
     model: 'gpt-image-2', ratio: '16:9', resolution: '1K', size: '1024x1024' };
   const previews = mod.exports.approvalNodePreviews(['vid_a', 'ref_a'], [video, ref],
     [{ id: 'link', from: ref.id, to: video.id }]);
+  const placeholder = renderToStaticMarkup(createElement(AskCardView, {
+    card: approveRunCard(['ref_a'])!, previews: new Map(), nodeLabels: { ref_a:'小狐狸' }, onSubmit() {},
+  }));
+  assert.match(placeholder, /小狐狸/);
+  assert.doesNotMatch(placeholder, /暂无节点预览/);
   const html = renderToStaticMarkup(createElement(AskCardView, {
     card: approveRunCard(['vid_a', 'ref_a'])!, previews, onSubmit() {},
   }));
@@ -13133,7 +13179,7 @@ try {
       };
       const askEvents: AskCard[][] = [];
       return { history, chat, askEvents };
-      type Hop = string | { name: string; args: object };
+      type Hop = string | { name: string; args: object; content?: string };
       async function chat(body: Record<string, unknown>, fixture: string | Hop[] = '', question?: Record<string, unknown> | Record<string, unknown>[]) {
         let attempt = 0;
         const original = globalThis.Response, argv = process.argv, cwd = process.cwd();
@@ -13152,7 +13198,7 @@ try {
                 if (typeof hop === 'string') choice.message.content = hop;
                 else {
                   choice.finish_reason = 'tool_calls';
-                  choice.message = { content: '', tool_calls: [{ id: 'step-' + attempt, type: 'function',
+                  choice.message = { content: hop.content || '', tool_calls: [{ id: 'step-' + attempt, type: 'function',
                     function: { name: hop.name, arguments: JSON.stringify(hop.args) } }] };
                 }
                 if (question) {
@@ -13186,6 +13232,28 @@ try {
         }
       }
     }
+    for (const planned of [false, true]) {
+      const userId = 'user-guard-1';
+      const board = createCanvas({ title:'头像' }, {userId});
+      const thread = createCanvasAgentConversation(guardDb, userId, board.id, '头像');
+      if (planned) writeConversationStageData(guardDb, userId, thread.id, {
+        taskSpec:{taskId:'plan-film', mode:'light', duration:10, steps:[
+          {id:'ref', phase:'generator', label:'角色', action:'绘制参考图'},
+          {id:'film', phase:'video', label:'短片', action:'拍摄短片'},
+        ]},
+      });
+      const fixture = mediaFixture(board, thread);
+      await fixture.chat({message: planned ? '制作角色参考图' : '画一张复古胶片风宇航员柴犬头像', approvalMode:'manual'}, [
+        {name:'create_canvas_nodes',args:{nodes:[{tempId:'dog',nodeType:'generator',assetKind:'character',
+          initialParams:{title:'宇航员柴犬',prompt:'复古胶片风宇航员柴犬',ratio:'1:1'}}]}},
+        {name:'trigger_skill_execution',args:{nodeIds:['dog']},
+          content:'将制作一张方形的复古胶片风宇航员柴犬头像，保留头盔反光中的蓝色地球，使用柔和暖色光。'},
+      ]);
+      const saved = listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!;
+      assert.equal(fixture.askEvents.at(-1)?.[0].mode, 'approve_run_node');
+      assert.ok(saved.content.endsWith((planned ? '参考图' : '图片节点') + '已准备好，点击下方「批准」开始生成。'), saved.content);
+    }
+    console.log('[U8] 同一图片节点类型，独立成品与视频计划参考图审批文案分流 PASS');
     async function checkGroupCitations() {
       const userId = 'user-guard-1';
       const canvas = createCanvas({ title: '本轮分组' }, { userId });
@@ -14101,7 +14169,7 @@ try {
         assert.deepEqual(events.filter(e=>e.type==='proposal').map(e=>e.proposal.actions),[[{type:'execute_node_skill',nodeId:'a'}]]);
         const fresh = snapshot();
         assert.deepEqual(fresh.progress.steps.map(s=>[s.id,s.done]),[['refs',true],['duel_a',false],['deliver',false]]);
-        assert.match(fresh.progress.steps[1].action,/10 秒/);
+        assert.match(fresh.progress.steps[1].action,/黄昏残阳.*10 秒/);
         assert.deepEqual(offer.taskProgress.steps,fresh.progress.steps);
         assert.deepEqual(events.at(-1).taskProgress,fresh.progress);
         assert.equal(fresh.progress.status,'pending');
@@ -14449,6 +14517,19 @@ try {
       const current = readProgressSnapshot(guardDb, userId, thread, true);
       assert.deepEqual(current?.progress, cancelled);
       assert.equal(current?.directNodes?.[0].prompt, clip.prompt);
+      const archived = listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)!;
+      assert.deepEqual(archived.metadata.cancelledProgress, cancelled);
+      clip.prompt = '冷色调水彩';
+      save();
+      assert.deepEqual(await history(), cancelled, '改词不能改写已拒绝的任务卡');
+      offer();
+      const revised = await history();
+      assert.equal(revised?.status, 'pending');
+      assert.match(revised!.steps[0].action, /冷色调水彩/);
+      assert.doesNotMatch(revised!.steps[0].action, /暖色调/);
+      const replay = restoreProgressCards(listCanvasAgentMessages(guardDb, userId, thread.id), revised);
+      assert.deepEqual(replay.map(c => c.progress), [cancelled, revised]);
+      assert.equal(replay[0].messageId, archived.id);
       for (const choice of ['已过期', '先改提示词', '批准']) {
         offer();
         answer(choice);
@@ -14995,6 +15076,8 @@ try {
       assert.deepEqual(read(), first);
       ask('plan-cancel-revision', '取消版', ['无效']);
       await answer('plan-cancel-revision', '取消');
+      const cancelledPlan = listCanvasAgentMessages(guardDb, userId, thread.id).slice(-3);
+      assert.equal(cancelledPlan[1].metadata.answeredMessageId, cancelledPlan[0].id);
       assert.deepEqual(read(), first);
       ask('plan-edit', '未确认风格', []);
       await answer('plan-edit', '修改意见');
@@ -15002,6 +15085,9 @@ try {
       ask('plan-next', '线描冷调。', ['禁霓虹', '不加字幕']);
       assert.deepEqual(read(), first);
       await answer('plan-next', '同意开始');
+      const history = listCanvasAgentMessages(guardDb, userId, thread.id);
+      assert.deepEqual(history.filter(m => cancelledPlan.some(old => old.id === m.id)), cancelledPlan);
+      assert.match(approvalPanelSource, /message\.metadata\?\.answeredMessageId \|\| askMessageIds\.get/);
       const revised = read()!;
       assert.equal(revised.revision, 2);
       assert.equal(revised.styleSentence, '线描冷调。');
