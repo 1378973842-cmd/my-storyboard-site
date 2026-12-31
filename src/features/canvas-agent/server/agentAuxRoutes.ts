@@ -693,6 +693,7 @@ function summarizeAgentTraceTurns(rows: AgentTraceRow[]) {
         const failedIds: string[] = [];
         const pendingIds: string[] = [];
         const watchingNodeIds = pruneDeletedWatchTargets(db, job, nodes);
+        if (!watchingNodeIds.length) return res.json({ needsWakeup: false, hasActiveWorkflow });
         for (const nodeId of watchingNodeIds) {
           const node = nodes.find((item) => String(item.id || '') === nodeId);
           if (!node || node.running || /^(running|queued|pending)$/i.test(String(node.runStatus || ''))) {

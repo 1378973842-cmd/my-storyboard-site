@@ -3425,6 +3425,28 @@ assert.equal(evaluateAutoWake({ ...wakeInput, watchedIds: ['gone'], fallbackIds:
 assert.equal(evaluateAutoWake({ ...wakeInput, nodes: [
   ...wakeNodes.slice(1), { id: 'a', type: 'generator', runStatus: 'running', url: '/old.png' },
 ] }).action, 'wait');
+// U11a：退休对象不参与终态、计数、签名和兜底，仍有效的失败必须保留。
+{
+  const next = { id: 'next', type: 'video', url: '/next.mp4', runStatus: 'done' };
+  for (const type of ['generator', 'video']) for (const runStatus of ['done', 'failed']) {
+    for (const flags of [{ deprecated: true }, { agentDeprecated: true }, { supersededBy: next.id }, { agentLifecycle: 'discarded' }]) {
+      const old = { id: 'old', type, runStatus, url: '/old', ...flags };
+      const watch = { ...wakeInput, nodes: [old, next], watchedIds: [old.id], fallbackIds: [next.id] };
+      assert.equal(evaluateAutoWake(watch).reason, 'no-targets');
+      assert.equal(evaluateAutoWake({ ...watch, watchedIds: [], fallbackIds: [old.id] }).reason, 'no-targets');
+      const ready = evaluateAutoWake({ ...watch, watchedIds: [old.id, next.id] });
+      assert.equal(ready.action, 'wake');
+      assert.equal(ready.signature, next.id);
+      assert.deepEqual(ready.done, [next.id]);
+      assert.deepEqual(ready.failed, []);
+      assert.deepEqual(referenceBatchIds(watch.nodes, [old.id]), []);
+    }
+    if (runStatus === 'failed') assert.deepEqual(evaluateAutoWake({
+      ...wakeInput, nodes: [{ id: 'a', type, runStatus }], watchedIds: ['a'],
+    }).failed, ['a']);
+  }
+  console.log('[U11a] 在线废弃图片/视频、失效批次、有效兄弟节点与失败通知 PASS');
+}
 // U4.3：两名主体共用旧角色槽时也必须逐 ID 收到真实整图、提交结论。
 function checkReferenceBatch() {
   const refs = ['女孩', '橘猫', '便利店'].map((title, i) => ({
@@ -11140,6 +11162,44 @@ for (const [model, duration] of [['seedance-2.5-global', 30], ['happywan-prime',
   }
 }
 
+// U11a：替换入口、写回前二次检查和历史产物重跑均不能绕开在途保护。
+{
+  const old = { id: 'old', type: 'video', url: '/previous.mp4', runStatus: '', running: false };
+  const writes: CanvasPatchOp[] = [];
+  const replace = () => executeLiveTool({
+    id: 'replace', type: 'function', function: { name: 'create_canvas_nodes', arguments: JSON.stringify({ nodes: [
+      { nodeType: 'video', initialParams: { prompt: '独立版本' } },
+      { nodeType: 'video', initialParams: { replacesNodeId: 'video:old', prompt: '替换版本' } },
+    ] }) },
+  }, {
+    ...(liveToolSanitizerContext as unknown as Record<string, unknown>), turnIdMap: {}, liveCreatedNodeIds: [],
+    readCanvasDoc: () => ({ nodes: [old], connections: [] }),
+    patchCanvas: (ops: CanvasPatchOp[]) => {
+      assertAgentCanvasWrite([old], ops);
+      writes.push(...ops);
+      return { updated_at: 1, nodes: [], connections: [] };
+    },
+  } as never);
+  const blocked = /正在后台生成中.*replacesNodeId.*独立版本.*等待生成完成/;
+  for (old.runStatus of ['running', 'queued', 'pending', '']) {
+    old.running = !old.runStatus;
+    await assert.rejects(replace(), blocked);
+    assert.throws(() => assertAgentCanvasWrite([old], [
+      { op: 'upsert_node', node: { id: 'new', type: 'video', replacesNodeId: old.id } },
+    ]), blocked);
+    assert.equal(writes.length, 0);
+  }
+  old.running = false;
+  for (old.runStatus of ['done', 'error']) {
+    writes.length = 0;
+    await replace();
+    const patch = writes.find(op => op.op === 'patch_node' && op.nodeId === old.id);
+    assert.ok(patch?.op === 'patch_node' && patch.patch.deprecated && patch.patch.supersededBy);
+    assert.ok(writes.some(op => op.op === 'upsert_node' && op.node.id === patch.patch.supersededBy));
+  }
+  console.log('[U11a] 在途替换拦截、批次零写入、终态替换及写入复核 PASS');
+}
+
 // ---- 运行态硬锁：生成中的节点禁止 update_node_config ----
 const runningNode = { id: 'running-node', type: 'generator', runStatus: 'running', prompt: '原始提示词' };
 let runningPatchCalled = false;
@@ -12938,6 +12998,128 @@ try {
     await checkResourceIsolation();
     await checkTimelineExport(guardRoot, guardDb, baseUrl);
 
+    // U11a：暂停假模型响应体，让第二个 HTTP 请求确实撞上第一轮，避免定时猜测。
+    async function checkMidrunGuards() {
+      const userId = 'user-guard-1';
+      const canvasId = createCanvas({ title: '插话与迟到回包' }, { userId }).id;
+      const thread = createCanvasAgentConversation(guardDb, userId, canvasId, '插话');
+      const conversationId = thread.id;
+      const other = createCanvasAgentConversation(guardDb, userId, canvasId, '别的会话');
+      const render = { id: 'render', type: 'video', runStatus: 'running' };
+      saveCanvas(canvasId, { nodes: [render], connections: [] }, { userId });
+      const post = (route: string, body: object) => fetch(baseUrl + '/api/canvas-agent/' + route, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const chat = (message: string, extra = {}) => post('chat', { canvasId, conversationId, message, ...extra });
+      const rows = () => listCanvasAgentMessages(guardDb, userId, conversationId);
+      const counts = () => ['messages', 'jobs', 'turns'].map(name =>
+        guardDb.prepare('SELECT count(*) FROM canvas_agent_' + name + ' WHERE conversation_id=?').pluck().get(conversationId));
+      const ok = async (id = conversationId) => {
+        const res = await chat('你好', { conversationId: id });
+        assert.equal(res.status, 200);
+        assert.match(await res.text(), /"type":"done"/);
+      };
+      const original = globalThis.Response;
+      for (const end of ['ok', 'cancel', 'error']) {
+        let resume!: () => void;
+        const held = new Promise<void>(resolve => { resume = resolve; });
+        let intercepted = false;
+        let failRetries = false;
+        globalThis.Response = class extends original {
+          constructor(data?: BodyInit | null, init?: ResponseInit) {
+            super(data, init);
+            if ((intercepted && !failRetries) || typeof data !== 'string' || !data.includes('"Fixture provider response."')) return;
+            intercepted = true;
+            this.text = async () => {
+              await held;
+              if (end !== 'ok') throw new Error('U11a fixture interruption');
+              return super.text();
+            };
+          }
+        };
+        try {
+          const first = await chat('聊聊构图');
+          assert.equal(first.status, 200);
+          const current = guardDb.prepare("SELECT id,job_id FROM canvas_agent_turns WHERE conversation_id=? AND status='running'")
+            .get(conversationId) as { id: string; job_id: string };
+          assert.ok(current && intercepted);
+          const before = counts();
+          const busy = await chat('并发请求不得落盘');
+          assert.equal(busy.status, 409);
+          assert.deepEqual(await busy.json(), {
+            error: 'CONVERSATION_BUSY', code: 'CONVERSATION_BUSY', activeTurnId: current.id,
+            message: '当前会话已有正在进行的回复，请稍候或停止后再发送',
+          });
+          assert.deepEqual(counts(), before);
+          await ok(other.id);
+          if (end === 'cancel') {
+            const cancel = await post('conversations/' + conversationId + '/cancel', { jobId: current.job_id, turnId: current.id });
+            assert.equal(cancel.status, 200);
+            await cancel.text();
+          }
+          failRetries = end === 'error';
+          resume();
+          const result = await first.text();
+          if (end === 'ok') assert.match(result, /"type":"done"/);
+          if (end === 'error') assert.match(result, /"type":"error"/);
+          assert.equal(guardDb.prepare('SELECT status FROM canvas_agent_turns WHERE id=?').pluck().get(current.id),
+            end === 'cancel' ? 'aborted' : end);
+        } finally {
+          resume();
+          globalThis.Response = original;
+        }
+        await ok();
+      }
+      assert.ok(!rows().some(m => m.content.includes('并发请求不得落盘')));
+      console.log('[U11a] 同会话 409 零增写、跨会话并发、正常/取消/异常释放、后台渲染可插话 PASS');
+
+      const retired = [
+        { id: 'old_img', type: 'generator', deprecated: true },
+        { id: 'old_vid', type: 'video', supersededBy: 'next' },
+        { id: 'old_role', type: 'generator', agentLifecycle: 'discarded' },
+        { id: 'old_clip', type: 'video', agentDeprecated: true },
+      ].map(n => ({ ...n, title: '主角三视图', runStatus: 'done', url: '/old' }));
+      const next = { id: 'next', type: 'video', url: '/next.mp4', runStatus: 'done' };
+      saveCanvas(canvasId, { nodes: [...retired, next], connections: [] }, { userId });
+      const obsolete = [...retired.map(n => n.id), 'removed'];
+      const watcher = createAgentJob(guardDb, { userId, canvasId, conversationId, request: {} });
+      const pending = async () => {
+        const res = await fetch(baseUrl + '/api/canvas-agent/conversations/' + conversationId + '/pending-wakeup');
+        assert.equal(res.status, 200);
+        return await res.json() as { needsWakeup: boolean; completedIds?: string[] };
+      };
+      setAgentJobWatchingNodeIds(guardDb, userId, watcher.id, obsolete);
+      assert.equal((await pending()).needsWakeup, false);
+      assert.deepEqual(getAgentJob(guardDb, userId, watcher.id)?.watching_node_ids, []);
+      const late = '[[自动]] ' + retired.map(n => '已生成：主角三视图（id=' + n.id + '，type=' + n.type + '）').join('；')
+        + '；生成失败：已删（id=removed，type=video）';
+      const before = counts();
+      const skipped = await chat(late);
+      assert.equal(skipped.status, 200);
+      assert.deepEqual((await skipped.text()).trim().split('\n').filter(line => line.startsWith('data:'))
+        .map(line => JSON.parse(line.slice(5))), [{ type: 'done' }]);
+      assert.deepEqual(counts(), before);
+      setAgentJobWatchingNodeIds(guardDb, userId, watcher.id, [...obsolete, next.id]);
+      const ready = await pending();
+      assert.equal(ready.needsWakeup, true);
+      assert.deepEqual(ready.completedIds, [next.id]);
+      assert.deepEqual(getAgentJob(guardDb, userId, watcher.id)?.watching_node_ids, [next.id]);
+      ensureTask(conversationId, { goal: '拍摄短片', canvasId, skill: 'ai-short-drama-production' });
+      guardDb.prepare('UPDATE canvas_agent_conversations SET agent_effected_nodes=? WHERE id=?')
+        .run(JSON.stringify([{ id: 'old_role', nodeType: 'generator', label: '主角三视图' }]), conversationId);
+      assert.equal(readConversationEffected(guardDb, userId, conversationId)[0]?.id, 'old_role');
+      const mixed = await chat(late + '；已生成：新版（id=next，type=video）', {
+        runStates: { old_img: 'generated', old_role: 'generated', next: 'generated' },
+      });
+      assert.equal(mixed.status, 200);
+      assert.match(await mixed.text(), /"type":"done"/);
+      assert.equal(rows().filter(m => m.role === 'user').at(-1)?.content, '[[自动]] 已生成：新版（id=next，type=video）');
+      assert.equal(readConversationStageData(guardDb, userId, conversationId).facts.character_anchor, undefined);
+      assert.equal((await pending()).needsWakeup, false);
+      console.log('[U11a] 刷新清理、全失效通知零开销、混批审片和旧角色锚点过滤 PASS');
+    }
+    await checkMidrunGuards();
+
     async function checkTurnSettlement() {
       const { activeTurnControllers } = await import('./server/agentTurnStore');
       const userId = 'user-guard-1';
@@ -14553,7 +14735,7 @@ try {
     }
     await checkAskRecovery();
     // P1.1.2：真实路由 + 本地 PNG + 假模型，覆盖自动验收、混合越界调用及刷新回读。
-    async function checkStillWake(skill: boolean) {
+    async function checkStillWake(skill: boolean, lateFailures = false) {
       const userId = 'user-guard-1';
       const canvas = createCanvas({ title: '静帧核验' }, { userId });
       const goal = skill ? '只交付角色定妆图与分镜静帧，完成两张后暂停等我改版，分镜等我单独通知。' : '只做一张窗边静帧';
@@ -14563,6 +14745,10 @@ try {
       const nodes: CanvasNodeSnapshot[] = [];
       const save = () => saveCanvas(canvas.id, { nodes, connections: [] }, { userId });
       const original = globalThis.Response, argv = process.argv, cwd = process.cwd();
+      if (lateFailures) nodes.push(
+        { id: 'old_image', type: 'generator', runStatus: 'failed', agentDeprecated: true },
+        { id: 'old_video', type: 'video', runStatus: 'failed', supersededBy: 'shot' },
+      );
       async function wake(request: string, ids: string[], rework = false) {
         appendCanvasAgentMessage(guardDb, userId, thread.id, 'user', request);
         const card = approveRunCard(ids)!;
@@ -14571,7 +14757,7 @@ try {
           askAnswer: { cardId: card.id, mode: card.mode, selected: ['批准'] },
         });
         const job = createAgentJob(guardDb, { userId, conversationId: thread.id, canvasId: canvas.id, request: {} });
-        setAgentJobWatchingNodeIds(guardDb, userId, job.id, ids);
+        setAgentJobWatchingNodeIds(guardDb, userId, job.id, lateFailures ? [...ids, 'old_image', 'old_video'] : ids);
         for (const id of ids) {
           const url = '/uploads/canvas/' + id + '.png';
           await sharp({ create: { width: 96, height: 54, channels: 3, background: '#246980' } })
@@ -14609,8 +14795,10 @@ try {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ canvasId: canvas.id, conversationId: thread.id, approvalMode: 'manual', model: 'moonshot:kimi-k3.1-pro',
             message: '[[自动]] ' + ids.map(id => '已生成：静帧（id=' + id + '，type=generator）').join('；')
-              + buildAutoWakeSuffix({ hasFailed: false, isWorkflowWakeup: skill }),
-            runStates: Object.fromEntries(ids.map(id => [id, 'generated'])) }),
+              + (lateFailures ? '；生成失败：旧图（id=old_image，type=generator）；生成失败：旧片（id=old_video，type=video）' : '')
+              + buildAutoWakeSuffix({ hasFailed: lateFailures, isWorkflowWakeup: skill }),
+            runStates: { ...Object.fromEntries(ids.map(id => [id, 'generated'])),
+              ...(lateFailures ? { old_image: 'failed', old_video: 'failed' } : {}) } }),
         });
         const events = (await response.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
         assert.deepEqual(events.filter(e => ['error', 'proposal', 'ask'].includes(e.type)), []);
@@ -14690,6 +14878,8 @@ try {
     }
     await checkStillWake(false);
     await checkStillWake(true);
+    await checkStillWake(false, true);
+    console.log('[U11a] 旧图和旧视频失败不阻断新版正式交付及回执 PASS');
     async function checkCompositeDelivery() {
       const userId = 'user-guard-1';
       const canvas = createCanvas({ title: '江南灯笼' }, { userId });

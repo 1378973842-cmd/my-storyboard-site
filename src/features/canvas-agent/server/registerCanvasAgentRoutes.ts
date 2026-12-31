@@ -1,7 +1,7 @@
 import type { Express, RequestHandler } from 'express';
 import path from 'node:path';
 import type { DeliveredVersion } from '../core/effectLedger.js';
-import { referenceBatchIds, readyVideoWake, type VideoWave } from '../core/autoWake.js';
+import { isActiveWatchNode, referenceBatchIds, readyVideoWake, type VideoWave } from '../core/autoWake.js';
 import type Database from 'better-sqlite3';
 import { anchorToolMedia, extractNodeImageUrl, extractVideoFramesForVision, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, runtimeInspectionTools } from './mediaInspector.js';
 import { markReplacedNodeDeprecated } from '../core/canvasLayout.js';
@@ -47,10 +47,10 @@ import { turnStatePrefix } from '../core/turnState.js';
 import type { ActionProposal, AIToolDefinition, CanvasAction, CanvasNodeSnapshot } from '../types.js';
 import { appendCanvasAgentMessage, settleAskReply, discardPendingRunProposals, getOwnedCanvasAgentConversation, initCanvasAgentConversationSchema, listCanvasAgentMessages, hasPendingRunApproval, pendingAskQuestions, hasConversationAskHistory, takeConversationCancelMarker, readConversationCompactCache, readConversationEffected, readConversationStage, readConversationStageData, writeConversationCompactCache, writeConversationStageData, recordConversationCitations, takeConversationChangelog, resolveCanvasAgentConversation, setAutoCanvasAgentConversationTitle, type CanvasAgentConversation } from './conversationStore.js';
 import { initCanvasAgentLlmUsageSchema, initCanvasMediaUsageSchema, recordLlmUsage } from './llmUsageStore.js';
-import { AssetSpecError, authorizeEraseTurn, eraseApprovalCard, assertCreationSpec, AgentCanvasWrites, assertLedgerWriteAllowed, creationTitle, executeLiveTool, executionPlanOp, recentVideoReviews, groupedCreationOps, hasChangedRunConfig, productionDisplaySpec, productionDisplaySteps, type VideoReview, type LiveToolContext } from './liveToolExecutor.js';
+import { AssetSpecError, assertAgentReplacementAllowed, authorizeEraseTurn, eraseApprovalCard, assertCreationSpec, AgentCanvasWrites, assertLedgerWriteAllowed, creationTitle, executeLiveTool, executionPlanOp, recentVideoReviews, groupedCreationOps, hasChangedRunConfig, productionDisplaySpec, productionDisplaySteps, type VideoReview, type LiveToolContext } from './liveToolExecutor.js';
 import { initCanvasAgentTraceSchema, recordAgentTrace, turnLatency, updateVisibleTimings, type AgentTraceInput } from './agentTraceStore.js';
 import { createAgentJob, getAgentJob, initCanvasAgentJobSchema, latestWatchingJob, pruneDeletedWatchTargets, listAgentJobs, setAgentJobWatchingNodeIds, transitionAgentJob } from './agentJobStore.js';
-import { activeTurnControllers, countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn } from './agentTurnStore.js';
+import { activeTurnControllers, countTurnsSince, finishAgentTurn, initCanvasAgentTurnSchema, overDailyQuota, startAgentTurn, tryAcquireConversationTurn } from './agentTurnStore.js';
 import { deleteAgentMemory, initCanvasAgentMemorySchema, listScopedAgentMemory, upsertAgentMemory } from './agentMemoryStore.js';
 import { compactHistoryWithLlm, resolveCompactKeep, summaryMetrics, type CompactResult, type HistoryTurn } from '../core/history.js';
 import { resolveAgentTextModel } from '../core/agentModelOptions.js';
@@ -718,6 +718,7 @@ type ChatLifecycle = {
   jobId?: string;
   conversationId?: string;
   turnId?: string;
+  turnLock?: { activeTurnId: string; release: () => void };
   stopHeartbeat?: () => void;
   idle?: () => void;
 };
@@ -773,6 +774,7 @@ function withChatLifecycle(
         if (!res.writableEnded) res.end();
       }
     } finally {
+      state.turnLock?.release();
       if (state.turnId) activeTurnControllers.delete(state.turnId);
       if (state.controller.signal.aborted && !res.destroyed && !res.writableEnded) res.end();
       res.off('close', disconnect);
@@ -833,7 +835,7 @@ export function registerCanvasAgentRoutes(
     const askBatch = parseAskAnswers(body.askAnswers);
     const askAnswer = askBatch.length ? null : parseAskAnswer(body.askAnswer);
     const uploadRefs = askUploadReferences(askAnswer ? [askAnswer] : askBatch);
-    const message = askBatch.length || askAnswer ? '' : String(body.message || '').trim();
+    let message = askBatch.length || askAnswer ? '' : String(body.message || '').trim();
     const continueJobId = String(body.continueJobId || '').trim();
     const regenerate = body.regenerate === true;
     const requestedPlaybookId = typeof body.playbookId === 'string' ? body.playbookId.trim() : '';
@@ -856,11 +858,8 @@ export function registerCanvasAgentRoutes(
     if (!message && !requestedPlaybookId && !askAnswer && !askBatch.length && !continueJobId) {
       return res.status(400).json({ error: '缺少消息内容' });
     }
-    // 继续下一步：这一轮没有用户原话，给模型一句明确的续跑指令。
-    const turnMessage = message || uploadRefs
-      || (continueJobId
-        ? '（继续）上一批结构已经落板。如果还差结构步骤就继续提交；不要提交运行；没有可做的就只回复完成。'
-        : '');
+    const automatic = message.startsWith('[[自动]]');
+    let wakeResults = automatic ? [...message.matchAll(/(已生成|生成失败)：(.*?)（id=([^，）]+)，type=([^）]*)）/gs)] : [];
     let conversation: CanvasAgentConversation | null = null;
     let currentUserMessageId = '';
     let citedNodes: string[] = [];
@@ -883,6 +882,32 @@ export function registerCanvasAgentRoutes(
           : resolveCanvasAgentConversation(db, userId, canvasId, threadId, message);
         if (!conversation || conversation.canvas_id !== canvasId) {
           return res.status(409).json({ error: '卡片已失效或不属于这张画布，请刷新会话。' });
+        }
+        const lock = tryAcquireConversationTurn(userId, conversation.id);
+        if (!lock.acquired) return res.status(409).json({
+          error: 'CONVERSATION_BUSY', code: 'CONVERSATION_BUSY', activeTurnId: lock.activeTurnId,
+          message: '当前会话已有正在进行的回复，请稍候或停止后再发送',
+        });
+        lifecycle.turnLock = lock;
+
+        // 先按授权画布核验通知，再写历史。混合批次只让有效条目进入模型和作业。
+        let reviewOf: string | undefined;
+        if (automatic) {
+          const nodes = getCanvas(canvasId, true, { userId }).nodes as CanvasNodeSnapshot[];
+          const live = new Set(nodes.filter(isActiveWatchNode).map(n => n.id));
+          const watched = latestWatchingJob(db, userId, conversation.id);
+          const ids = watched ? pruneDeletedWatchTargets(db, watched, nodes) : [];
+          const last = wakeResults.at(-1);
+          wakeResults = wakeResults.filter(m => live.has(m[3]));
+          if (!wakeResults.length) {
+            res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-transform');
+            writeEvent(res, { type: 'done' });
+            return res.end();
+          }
+          const suffix = last ? message.slice(last.index! + last[0].length) : '';
+          message = '[[自动]] ' + wakeResults.map(m => m[0]).join('；') + suffix;
+          if (ids.length && ids.every(id => wakeResults.some(m => m[3] === id))) reviewOf = watched?.id;
         }
         // 重试只重新生成，不再写一条重复的用户消息。
         if (!regenerate) {
@@ -954,17 +979,6 @@ export function registerCanvasAgentRoutes(
           jobId = lifecycle.jobId = resumedJob.id;
         } else {
           // 一轮 Agent 任务从请求进来的这一秒开始记账。之后关页面、断线都不影响这行。
-          const watched = message.startsWith('[[自动]]')
-            ? latestWatchingJob(db, req.authUser?.id || '', conversation.id) : null;
-          // 在消息截短前匹配整批节点，把核验轮次绑定到具体作业。
-          const mentions = (id: string) => message.includes(`（id=${id}，type=`);
-          let liveIds = watched?.watching_node_ids || [];
-          if (watched && !liveIds.every(mentions)) {
-            const nodes = getCanvas(canvasId, true, { userId }).nodes;
-            if (Array.isArray(nodes)) liveIds = pruneDeletedWatchTargets(db, watched, nodes);
-          }
-          const reviewOf = watched && liveIds.length && liveIds.every(mentions)
-            ? watched.id : undefined;
           const job = createAgentJob(db, {
             userId: req.authUser?.id || '',
             canvasId,
@@ -993,6 +1007,11 @@ export function registerCanvasAgentRoutes(
       }
     }
 
+    // 继续下一步：这一轮没有用户原话，给模型一句明确的续跑指令。
+    const turnMessage = message || uploadRefs
+      || (continueJobId
+        ? '（继续）上一批结构已经落板。如果还差结构步骤就继续提交；不要提交运行；没有可做的就只回复完成。'
+        : '');
     lifecycle.conversationId = conversation?.id;
     res.status(200);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1028,6 +1047,7 @@ export function registerCanvasAgentRoutes(
     const contextModel = resolveTurnModel(model, { phase: 'qa', effort: 'low' });
     const turnId = db && conversation
       ? startAgentTurn(db, {
+        turnId: lifecycle.turnLock?.activeTurnId,
         userId: req.authUser?.id || '',
         canvasId: conversation.canvas_id,
         conversationId: conversation.id,
@@ -1426,12 +1446,17 @@ export function registerCanvasAgentRoutes(
       Object.assign(gateFacts, patch);
     };
     // 客户端每轮都带节点状态：已生成的锚点图直接补锚点，别等自动通知被卡住。
+    const activeWatchId = (id: string) => isActiveWatchNode(observedById.get(id));
     const runStates = parseRunStates(body.runStates);
+    if (automatic) {
+      effectedNodes = effectedNodes.filter(node => activeWatchId(node.id));
+      for (const id of Object.keys(runStates)) if (!activeWatchId(id)) delete runStates[id];
+    }
     // 生成完成通知里带节点 id/type：按标题把三视图/对手/场景补成锚点，
     // 别因为模型没调 confirm_character_anchor 又把同一张卡问一遍。
     const anchorRoleFor = (nodeId: string, label: string) => {
       const node = observedById.get(nodeId);
-      if (!node || !['generator', 'image'].includes(String(node.type || node.nodeType))) return '';
+      if (!isActiveWatchNode(node) || !['generator', 'image'].includes(String(node.type || node.nodeType))) return '';
       const role = generatorAnchorRole(node, label, gateFacts, isCombatBeforeTurn);
       return role === 'character' ? 'protagonist' : role;
     };
@@ -1439,9 +1464,9 @@ export function registerCanvasAgentRoutes(
     const autoAnchorIds = new Set<string>();
     const detectedAnchors: { protagonist?: string; opponent?: string; scene?: string } = {};
     if (hasProductionWorkflowBeforeTurn) {
-      if (turnMessage.startsWith('[[自动]]')) {
-        for (const match of turnMessage.matchAll(/已生成：(.+?)（id=([\w-]+)，type=([\w-]+)）/g)) {
-          const [, title, nodeId, nodeType] = match;
+      if (automatic) {
+        for (const [, result, title, nodeId, nodeType] of wakeResults) {
+          if (result !== '已生成') continue;
           if (nodeType !== 'generator' && nodeType !== 'image') continue;
           if (autoAnchorIds.has(nodeId)) continue;
           const role = anchorRoleFor(nodeId, title);
@@ -2131,7 +2156,7 @@ export function registerCanvasAgentRoutes(
         const liveCanvas = openingCanvas(conversation.canvas_id);
         const liveNodes = Array.isArray(liveCanvas.nodes) ? liveCanvas.nodes as Array<Record<string, unknown>> : [];
         const reconciled = reconcileRealCanvasAnchors(
-          liveNodes,
+          liveNodes.filter(isActiveWatchNode),
           effectedNodes,
           (taskForTurn?.facts || gateFacts) as Record<string, unknown>,
           runStates,
@@ -2161,8 +2186,7 @@ export function registerCanvasAgentRoutes(
     const recordedNodeIds = new Set<string>();
     const snapshot = db && conversation
       ? readProgressSnapshot(db, req.authUser?.id || '', conversation, false, stageData.taskSpec, true, recordedNodeIds) : undefined;
-    const automatic = turnMessage.startsWith('[[自动]]');
-    const wakeResults = automatic ? [...turnMessage.matchAll(/(已生成|生成失败)：(.+?)（id=([\w-]+)，type=([\w-]+)）/g)] : [];
+    wakeResults = wakeResults.filter(m => activeWatchId(m[3]));
     const failedIds = new Set(wakeResults.filter(m => m[1] === '生成失败').map(m => m[3]));
     const taskCancelled = snapshot?.progress.status === 'cancelled';
     const paused = taskCancelled || Boolean(cancelMarker);
@@ -2180,7 +2204,7 @@ export function registerCanvasAgentRoutes(
     const reviewNodes = [...observedById.values()] as CanvasNodeSnapshot[];
     const wakeIds = wakeResults.map(m => m[3]);
     const watch = automatic && db && conversation ? latestWatchingJob(db, req.authUser?.id || '', conversation.id) : null;
-    const watchedIds = watch?.watching_node_ids || [];
+    const watchedIds = (watch?.watching_node_ids || []).filter(activeWatchId);
     const videoTaskId = reviewTask || conversation?.id || '';
     const priorWave = stageData.facts.videoWave as VideoWave | undefined;
     const wave: VideoWave = !paused && priorWave?.taskId === videoTaskId && Array.isArray(priorWave.deferred)
@@ -2195,7 +2219,7 @@ export function registerCanvasAgentRoutes(
       ...(taskForTurn && conversation ? [...anchorIds, ...declaredNodeIds(readTaskArtifact(conversation.id, 'anchors'))] : []),
       ...taskImages.map(n => n.id), ...savedRows.map(row => row.id),
     ];
-    for (const id of batchIds) if (automatic && runStates[id] === 'failed') failedIds.add(id);
+    for (const id of batchIds) if (automatic && activeWatchId(id) && runStates[id] === 'failed') failedIds.add(id);
     const reviews = referenceReviews(reviewNodes, batchIds, savedRows, editedOutputs, failedIds);
     if (automatic) for (const row of reviews) if (row.status === 'failed') failedIds.add(row.id);
     const saveReviews = () => {
@@ -2793,6 +2817,7 @@ export function registerCanvasAgentRoutes(
             const id = String(liveFacts[key] || '').split(':').pop() || '';
             if (!id) continue;
             const node = nodeById.get(id);
+            if (!isActiveWatchNode(node)) continue;
             const url = extractNodeImageUrl(node);
             const roleName = key === 'character_anchor'
               ? (combatAnchorMode ? '主角锚点' : '角色锚点')
@@ -3022,7 +3047,7 @@ export function registerCanvasAgentRoutes(
     const mediaIds = new Set([...activeMediaIds, ...currentTurnCitedIds, ...selectedNodeIds, ...taskNodes.map(n => n.id)]);
     const deliveryMedia = [...mediaIds].flatMap(id => {
       const node = observedById.get(id) as CanvasNodeSnapshot | undefined;
-      if (!node || failedIds.has(id) || editedOutputs.has(id) || !currentMediaReady(node) || hasChangedRunConfig(node)) return [];
+      if (!isActiveWatchNode(node) || failedIds.has(id) || editedOutputs.has(id) || !currentMediaReady(node) || hasChangedRunConfig(node)) return [];
       if (node.type === 'video') return [node];
       return activeMediaIds.has(id) && ['generator', 'image', 'imageRepairAgent', 'audio'].includes(node.type) ? [node] : [];
     });
@@ -3043,7 +3068,7 @@ export function registerCanvasAgentRoutes(
     const accepting = !productAnswer && answers.length > 0 && !uploadRefs && !single?.versionChanged
       && answers.every(a => !a.skipped && (a.mode === 'single' || a.mode === 'multiple'))
       && !deliveryBlocked(answerText, true);
-    const eligible = !paused && single?.ready && snapshot.progress.status !== 'completed'
+    const eligible = !paused && single?.ready && activeWatchId(single.node.id) && snapshot.progress.status !== 'completed'
       && !editedOutputs.has(single.node.id) && !failedIds.size && (!runStates[single.node.id] || runStates[single.node.id] === 'generated');
     const handoff = eligible && (automatic
         ? (single.manual || (watch && watch.watching_started_at >= single.since && watchedIds.includes(single.node.id)))
@@ -5430,6 +5455,7 @@ export function registerCanvasAgentRoutes(
             delete node.locked;
             const oldId = String(params.replacesNodeId || '').split(':').pop() || '';
             const oldNode = oldId ? existingNodes.find((n) => String(n.id || '') === oldId) : undefined;
+            if (oldNode) assertAgentReplacementAllowed(oldNode, liveToolContext);
             const position = !isSelfCheckRuntime
               ? resolveCleanNodePosition(node, existingNodes, layoutConnections)
               : (action.position
@@ -6369,7 +6395,9 @@ export function registerCanvasAgentRoutes(
           && !persistedToolLogs.some(log => log.state === 'failed') && !completed.toolLogs?.some(log => log.state === 'failed');
         const videoReviews = cleanTurn ? confirmedVideoReviews(confirmedFrames, liveToolContext.reviewFrames) : [];
         let finalText = deliveryReceiptText(completed, automatic, reviews);
-        const canDeliver = cleanTurn && !paused && !waiting && !failedIds.size && !rejectedRunCard
+        // 工具执行期间旧失败可能已被替代，结算时只让仍有效的失败阻断交付。
+        const activeFailure = failedIds.size > 0 && readCanvasNodes().some(n => failedIds.has(String(n.id)) && isActiveWatchNode(n));
+        const canDeliver = cleanTurn && !paused && !waiting && !activeFailure && !rejectedRunCard
           && (!answers.length || accepting) && getAgentJob(db, userId, jobId)?.status === 'running';
         // 本轮唤醒的图须实际送检并登记通过。同批旧图仅沿用仍匹配当前版本的验收记录。
         const publishStills = (ids: string[]) => {
@@ -6399,7 +6427,7 @@ export function registerCanvasAgentRoutes(
           // 同一批交付物必须全部有正式胶囊，核验期间任一输出或配置改变都不发回执。
           const versions = snapshot.deliveryVersions;
           const fresh = readProgressSnapshot(db, userId, conversation, false);
-          if (fresh?.progress.taskId === snapshot.progress.taskId && fresh.progress.status !== 'cancelled'
+          if (versions.every(v => activeWatchId(v.id)) && fresh?.progress.taskId === snapshot.progress.taskId && fresh.progress.status !== 'cancelled'
             && fresh.deliveryVersions?.length === versions.length && versions.every((v, index) =>
               !editedOutputs.has(v.id) && sameMediaVersion(v, fresh.deliveryVersions?.[index]))) {
             if (snapshot.stills && !fresh.stills) finalText = '';

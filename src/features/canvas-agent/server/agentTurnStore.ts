@@ -48,6 +48,23 @@ export function initCanvasAgentTurnSchema(db: InstanceType<typeof Database>): vo
 // 与持久化的 turn 主键一一对应，显式停止只中止这一条请求。
 export const activeTurnControllers = new Map<string, AbortController>();
 
+// 进程内按会话互斥。先预留真实 turn 主键，拿到锁后才允许写消息和作业。
+const conversationTurns = new Map<string, string>();
+
+export function tryAcquireConversationTurn(userId: string, conversationId: string) {
+  const key = JSON.stringify([userId, conversationId]);
+  const activeTurnId = conversationTurns.get(key);
+  if (activeTurnId) return { activeTurnId, acquired: false as const };
+  const id = uuidv4();
+  conversationTurns.set(key, id);
+  return {
+    activeTurnId: id, acquired: true as const,
+    release() {
+      if (conversationTurns.get(key) === id) conversationTurns.delete(key);
+    },
+  };
+}
+
 export function startAgentTurn(
   db: InstanceType<typeof Database>,
   input: {
@@ -57,9 +74,10 @@ export function startAgentTurn(
     jobId: string;
     model: string;
     playbookId?: string;
+    turnId?: string;
   },
 ): string {
-  const id = uuidv4();
+  const id = input.turnId ?? uuidv4();
   db.prepare(
     `INSERT INTO canvas_agent_turns (
        id, user_id, canvas_id, conversation_id, job_id, model, playbook_id,

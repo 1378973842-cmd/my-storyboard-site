@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { isActiveWatchNode } from '../core/autoWake.js';
 import { finishAgentTurn } from './agentTurnStore.js';
 import { v4 as uuidv4 } from "uuid";
 import { remainingRunNodes, type AgentRunRecovery } from "../core/jobPlan";
@@ -200,9 +201,9 @@ export function latestWatchingJob(
 
 /** 不改监听起点，否则旧回执会被当成新批次。保留空批次作为边界，避免唤回更旧的任务。 */
 export function pruneDeletedWatchTargets(
-  db: InstanceType<typeof Database>, job: AgentJob, nodes: readonly { id?: unknown }[],
+  db: InstanceType<typeof Database>, job: AgentJob, nodes: readonly Record<string, unknown>[],
 ) {
-  const live = new Set(nodes.map(n => n.id));
+  const live = new Set(nodes.filter(isActiveWatchNode).map(n => n.id));
   const ids = job.watching_node_ids.filter(id => live.has(id));
   if (ids.length !== job.watching_node_ids.length) {
     db.prepare("UPDATE canvas_agent_jobs SET watching_node_ids=? WHERE id=? AND user_id=? AND watching_node_ids=?")

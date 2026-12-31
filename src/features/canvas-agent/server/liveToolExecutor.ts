@@ -1,6 +1,7 @@
 import { displaySteps, resolveTaskTitle, STEP_GUIDE, type AskCard, type AskAnswer, type DisplayStep } from '../core/askCard.js';
 import { SUBTITLE_ERASE_MODEL, type RunEstimate } from '../core/mediaPricing.js';
 import { skipTextAutoEdge } from '../core/referencePrompt.js';
+import { shouldBlockDuplicateRun } from '../core/runProposal.js';
 import { assertAgentNodeUnlocked, assertAgentPatchAllowed } from '../core/operatingModel.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -127,6 +128,17 @@ function objectArgs(args: Record<string, unknown>, key: string): Array<Record<st
   return Array.isArray(value) ? value.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object') : [];
 }
 
+// 新建替代版本也要遵守在途保护。异步校验后，写入层再按最新节点实态核对一次。
+export function assertAgentReplacementAllowed(node: Record<string, unknown> | undefined, ctx?: LiveToolContext) {
+  if (!node) return;
+  assertAgentNodeUnlocked(node, '替换或标废');
+  const executing = ctx?.db && listAgentJobs(ctx.db, ctx.userId, { conversationId: ctx.conversationId, activeOnly: true })
+    .some(job => job.status === 'executing' && job.watching_node_ids.includes(String(node.id)));
+  if (shouldBlockDuplicateRun({ runStatus: String(node.runStatus || ''), isExecutingJob: node.running === true || executing })) {
+    throw new CanvasWriteConflict(`「${node.title || node.id}」正在后台生成中，禁止通过 replacesNodeId 直接替换。请不传 replacesNodeId 新建独立版本节点，或等待生成完成后再替换。`);
+  }
+}
+
 // 只用于 Agent 的增量写入。手工操作及已提交任务的异步回填走各自的保存路径。
 export function assertAgentCanvasWrite(nodes: Record<string, unknown>[], ops: CanvasPatchOp[]): void {
   const byId = new Map(nodes.map(node => [String(node.id), node]));
@@ -137,7 +149,7 @@ export function assertAgentCanvasWrite(nodes: Record<string, unknown>[], ops: Ca
       if (Object.hasOwn(op.node, 'locked')) throw new Error('只有画布用户可以锁定或解锁节点。');
       assertAgentNodeUnlocked(byId.get(String(op.node.id).trim()), '覆盖');
       const oldId = String(op.node.replacesNodeId || '').trim().split(':').pop();
-      if (oldId) assertAgentNodeUnlocked(byId.get(oldId), '替换或标废');
+      if (oldId) assertAgentReplacementAllowed(byId.get(oldId));
     } else if (op.op === 'sync_timeline_inputs') {
       assertAgentNodeUnlocked(byId.get(op.nodeId), '修改工程入边');
     } else if (op.op === 'add_edges') {
@@ -869,7 +881,7 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     if (replacedId) {
       const replaced = nodes.find(node => node.id === replacedId);
       if (!replaced) throw missingNode(replacedId, nodes);
-      assertAgentNodeUnlocked(replaced, '替换或标废');
+      assertAgentReplacementAllowed(replaced, ctx);
       if (ctx.turnIdMap[key]) params.replacesNodeId = replacedId;
     }
     return { raw, params, replacedId };

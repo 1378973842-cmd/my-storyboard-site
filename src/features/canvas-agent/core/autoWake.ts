@@ -33,6 +33,11 @@ export function watchManualApprovalTarget(
   return true;
 }
 
+/** 先判断监听资格，再区分在途、成功和失败。失败本身仍需通知用户。 */
+export function isActiveWatchNode<T extends Record<string, unknown>>(node: T | null | undefined): node is T {
+  return !!node && !node.deprecated && !node.agentDeprecated && !node.supersededBy && node.agentLifecycle !== 'discarded';
+}
+
 function mediaState(node: CanvasNodeSnapshot | undefined): 'created' | 'generated' | 'failed' {
   if (!node) return 'created';
   const record = node as unknown as Record<string, unknown>;
@@ -71,7 +76,7 @@ export function readyVideoWake(
   if (!signature || signature === wave.signature) return [];
   const candidates = wave.deferred.flatMap(({ id, upstream }) => {
     const target = nodes.find(n => n.id === id);
-    if (!target || target.type !== 'video' || target.locked || target.agentStale || changed(target)
+    if (!isActiveWatchNode(target) || target.type !== 'video' || target.locked || target.agentStale || changed(target)
       || mediaState(target) !== 'created' || /^(done|expired|cancelled|canceled)$/i.test(String(target.runStatus))) return [];
     const sources = videoDependencyIds(target, edges);
     return upstream.some(source => completed.includes(source) && sources.includes(source)) ? [id] : [];
@@ -82,7 +87,7 @@ export function readyVideoWake(
 /** 以任务和本批唤醒的真实 ID 取并集，同角色的不同资产不能互相覆盖。 */
 export function referenceBatchIds(nodes: readonly CanvasNodeSnapshot[], ids: readonly string[]): string[] {
   const active = new Set(nodes.filter(n => ['generator', 'image'].includes(n.type)
-    && !n.deprecated && !n.supersededBy && !n.disabled).map(n => n.id));
+    && isActiveWatchNode(n) && !n.disabled).map(n => n.id));
   return [...new Set(ids)].filter(id => active.has(id));
 }
 
@@ -91,10 +96,10 @@ export function referenceBatchIds(nodes: readonly CanvasNodeSnapshot[], ids: rea
  * 同一个 batch signature 已唤醒过时返回 wait，避免重复 [[自动]]。
  */
 export function evaluateAutoWake(input: AutoWakeInput): AutoWakeDecision {
-  const nodeById = new Map(input.nodes.map((node) => [String(node.id || ''), node]));
+  const nodeById = new Map(input.nodes.filter(isActiveWatchNode).map((node) => [String(node.id || ''), node]));
   const watched = [...new Set(input.watchedIds)];
   const fallback = [...new Set(input.fallbackIds)].filter((id) => nodeById.has(id));
-  // 已删除的监听对象不再阻塞同批任务。整批消失时也不能接管无关的备用目标。
+  // 已删除或已退休的监听对象不再阻塞同批任务。整批消失时也不能接管无关的备用目标。
   const targets = watched.length ? watched.filter(id => nodeById.has(id)) : fallback;
   const signature = [...targets].sort().join(',');
   if (!targets.length) return { action: 'wait', reason: 'no-targets', targets, done: [], failed: [], waiting: 0, signature };
