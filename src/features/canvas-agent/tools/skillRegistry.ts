@@ -609,7 +609,7 @@ export const agentPlaybooks: AgentPlaybook[] = [
   {
     id: 'basic-video-production',
     title: '通用视频制作编排',
-    when: '仅限明确立项、交付剧本分镜文档、多集或分钟级复杂工程、显式重型专项制作；普通短片及补参考图不加载',
+    when: '明确立项、交付剧本分镜文档、多集或分钟级复杂工程、显式重型专项制作，以及已有成片局部返修、时间线热替换。普通短片新作及补参考图不加载',
     path: 'prompts/production-orchestration.md',
     videoShape: 'multi',
     hiddenInPicker: true,
@@ -618,7 +618,7 @@ export const agentPlaybooks: AgentPlaybook[] = [
       { path: 'prompts/production-draft.md', when: '定稿、规划、入口与下一步', needsRead: true, use: 'draft' },
       { path: 'prompts/production-anchors.md', when: '锚点生成、制作前置与执行纪律', needsRead: true, use: 'anchors' },
       { path: 'prompts/production-storyboard.md', when: '分镜、批次、尾帧与审核', needsRead: true, use: 'storyboard' },
-      { path: 'prompts/production-audit.md', when: '中途反悔、状态纪律与导演回复', needsRead: true, use: 'audit' },
+      { path: 'prompts/production-audit.md', when: '中途反悔、成片局部返修、时间线热替换、状态纪律与导演回复', needsRead: true, use: 'audit' },
     ],
   },
   {

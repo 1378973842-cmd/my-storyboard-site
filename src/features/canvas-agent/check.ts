@@ -17905,6 +17905,52 @@ function runBatchM3Regression(): void {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
+function checkPostProductionGuidance() {
+  const root = process.cwd();
+  const production = 'basic-video-production', director = 'sd25-pe-shot-director';
+  assert.equal(agentPlaybooks.length, 8);
+  for (const [id, file] of [[production, 'production-audit.md'], [director, 'skill-sd25-pe.templates.md']]) {
+    const book = agentPlaybooks.find(item => item.id === id);
+    const entry = book?.knowledgeFiles?.find(item => item.path === 'prompts/' + file);
+    assert.equal(entry?.needsRead, true, file);
+    assert.ok(!readPlaybookKnowledge(root, id).includes(file), file);
+    if (id === production) {
+      for (const when of [book?.when, entry?.when]) assert.match(when ?? '', /成片局部返修.*时间线热替换/);
+    }
+  }
+
+  const main = readRegisteredPlaybookText(root, production);
+  assert.ok(main.length < 12000);
+  assert.match(main, /production-audit\.md.*成片局部返修.*时间码热替换.*边界抽帧/);
+  const audit = readPlaybookSkillFile(root, production, 'production-audit.md');
+  for (const doc of [main, audit]) {
+    assert.doesNotMatch(doc, /repaint|韩立|short menu of common edits/);
+  }
+  assert.match(audit, /已有成片的五级导演微创返修决策树/);
+  assert.deepEqual([...audit.matchAll(/^- \*\*(L[1-5])（/gm)].map(m => m[1]), ['L1','L2','L3','L4','L5']);
+  for (const rule of [/get_node_details.*timelineSpec.*revision.*timecodeMap.*clipId.*sourceNodeId/,
+    /时间线合成工具.*projectNodeId.*expectedRevision.*timelinePatch.*save_project.*export.*严禁.*timelineSpec/,
+    /replace_clip.*clipId.*混音.*偏移/, /replace_range.*等时长.*allowDurationChange: true/,
+    /extract_video_frames.*frames="at_sec".*boundary="at".*boundary="before".*严格早于.*frames="last"/,
+    /409.*重读工程/, /startTime.*audioOffsetSec/, /不支持自动闪避/,
+    /view_video\(atSec=\[\.\.\.\]\).*质检禁止.*extract_video_frames/]) assert.match(audit, rule);
+
+  const prompt = readRegisteredPlaybookText(root, director);
+  assert.doesNotMatch(prompt, /seedance-2\.0|hailuo-h3|暂未向底层传递独立首尾帧|无独立 2\.5 硬件生成分支/);
+  assert.match(prompt, /Seedance 2\.5 .*2\.6 Flash Global.*auto .*reference .*edit .*extend.*智能时长.*参考视频/);
+  assert.match(prompt, /Kling 4\.5 Preview.*first_frame.*last_frame.*180s.*即梦网页端/);
+  const templates = readPlaybookSkillFile(root, director, 'skill-sd25-pe.templates.md');
+  for (const rule of [/≤ 20s.*1–5 张.*6–8 张.*稳定性下降/, /1\.8, 30\.2.*≤ 30\.2s.*0\.1s.*帧级/,
+    /一步多改.*用户明确.*单瑕疵/, /3D 空间视角重构/, /红框内.*红色箭头指向.*定位点处/,
+    /无缝衔接@视频1与@视频2.*不修改两段原视频/, /去 BGM.*保留对话人声.*原字幕.*实听实看/,
+    /全程禁止出现任何文字字幕、标语、水印、logo，全程无背景音乐BGM/,
+    /延长.*≤ 30s.*4–30s.*禁止硬切/, /接缝边界.*boundary="before".*boundary="at".*Seedance.*Kling/]) {
+    assert.match(templates, rule);
+  }
+  console.log('[P5.2b] 按需读取、五级返修、等时热替换、精确接缝、Seedance 编辑与 Kling 首尾帧 PASS');
+}
+checkPostProductionGuidance();
+
 function checkTimelinePatches() {
   const mix = { volume:0.6, decibel:-3, fadeInSec:0.2, fadeOutSec:0.25, audioOffsetSec:-0.3 };
   const spec = timeline.normalizeTimelineSpec({

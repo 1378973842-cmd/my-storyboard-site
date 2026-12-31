@@ -44,7 +44,7 @@ When you create image, video or generator nodes, propose running them in the sam
 | 定稿 / 规划 / 入口 | `production-draft.md` | 对白保真、draft/index 落盘、规划核对、下一步循环 |
 | 锚点 / 制作前置 | `production-anchors.md` | 锚点生成纪律、动作前置条件、执行纪律、工具调用 |
 | 分镜 / 批次 / 交付 | `production-storyboard.md` | 三级入口、分镜摘要、批次对账、视频提示词结构、尾帧接力、审核降级 |
-| 审核 / 状态 / 导演回复 | `production-audit.md` | 中途反悔、真值边界、外部素材、记忆、状态纪律 XV、导演级回复 |
+| 审核 / 状态 / 导演回复 | `production-audit.md` | 成片局部返修、时间码热替换、边界抽帧、中途反悔、真值边界、外部素材、记忆、状态纪律 XV、导演级回复 |
 | 分镜格式 | `production-storyboard-spec.md` | 分镜结构、字段、时长与切分边界 |
 
 ## 核心纪律：Continue vs Stop
