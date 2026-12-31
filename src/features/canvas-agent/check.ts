@@ -16198,6 +16198,70 @@ function checkAssetGrouping() {
     assert.deepEqual(planAssetGroups(kept, [fresh]).slice(0, kept.length), kept);
   }
   console.log('[U10a] 茶杯视频归组、同槽替换、废片清理与受保护组 PASS');
+  // U10c：22:16 玻璃茶杯在框外，酒红围巾版通过视频引用回到原制作组。
+  {
+    const key = 'shot:雨夜便利店治愈短片';
+    const glass = make('cup3', { type: 'video', title: '透明玻璃茶杯版', agentGroupKey: key });
+    const exports = [
+      make('cut1', { type: 'video', model: 'ffmpeg' }),
+      make('cut2', { type: 'video', model: 'ffmpeg', sourceTimelineId: 'tl2', agentAssetKind: 'shot', agentGroupKey: 'shot' }),
+    ];
+    const board = [...oldBoard, glass, ...exports];
+    const scarf = make('scarf', { type: 'video', title: '酒红围巾版', omniReferenceTaskType: 'edit',
+      referenceVideoNodeIds: [glass.id] });
+    const expected = ['entry', 'coffee', glass.id, scarf.id];
+    const joined = planAssetGroups(board, [scarf]);
+    assert.deepEqual(frames(joined).map(n => [n.id, n.name, n.items]), [[groupId, tea.groupLabel, expected]]);
+    assert.equal(byId(joined, scarf.id).agentGroupKey, key);
+    assert.ok(!byId(joined, glass.id).deprecated && !byId(joined, glass.id).supersededBy);
+    assert.deepEqual(byId(joined, 'cup1'), byId(oldBoard, 'cup1'));
+    for (const output of exports) assert.deepEqual(byId(joined, output.id), output);
+    const stale = board.map(n => n.id === groupId ? { ...n, items: [...(n.items as string[]), 'cut2'] } : n);
+    assert.deepEqual(byId(planAssetGroups(stale, [scarf]), groupId).items, expected);
+    // 真实入口同时传入引用列表和自动连线，不能重复计数或标废母版。
+    const ops = groupedCreationOps(board, [scarf], [{}], [{ from: glass.id, to: scarf.id }]);
+    assert.deepEqual(ops.flatMap(op => op.op === 'patch_node' && op.nodeId === groupId ? [op.patch.items] : []), [expected]);
+    assert.ok(!ops.some(op => op.op === 'upsert_node' && op.node.type === 'group'));
+
+    // 即使触及默认 shot 组，成片也不能参与散落候选。单独的时间线标记同样优先于分类提示。
+    const ordinary = { ...scarf, omniReferenceTaskType: 'reference' };
+    const plain = planAssetGroups(board, [ordinary, make('next', { type: 'video' })]);
+    assert.deepEqual(frames(plain).map(n => n.items), [byId(oldBoard, groupId).items, [scarf.id, 'next']]);
+    const timelineOnly = make('render', { ...tea, sourceTimelineId: 'tl3' });
+    const classified = planAssetGroups(oldBoard, [...exports, timelineOnly]);
+    assert.deepEqual(byId(classified, groupId), byId(oldBoard, groupId));
+    assert.deepEqual(byId(classified, 'grp_cut1').items, ['cut1', 'cut2', 'render']);
+    for (const n of [...exports, timelineOnly]) assert.equal(byId(classified, n.id).agentAssetKind, 'delivery');
+
+    const other = make('other', { type: 'video', agentGroupKey: 'shot:另一组' });
+    for (const second of [other, { ...other, type: 'image', mediaKind: 'video' }, { ...other, type: 'image', url: '/uploads/clip.mp4' }]) {
+      const ambiguous = planAssetGroups([...board, second], [scarf], () => [second.id]);
+      assert.equal(byId(ambiguous, scarf.id).agentGroupKey, 'shot');
+      assert.deepEqual(frames(ambiguous), frames(oldBoard));
+    }
+    const explicit = planAssetGroups(board, [{ ...scarf, groupLabel: '独立制作' }]);
+    assert.equal(byId(explicit, scarf.id).agentGroupKey, 'shot:独立制作');
+    const replacing = planAssetGroups(board, [{ ...scarf, replacesNodeId: 'cup2' }]);
+    assert.deepEqual(frames(replacing), frames(oldBoard));
+    const edgeEdit = make('edit', { type: 'video', referenceTaskType: 'edit' });
+    const ownerOnly = oldBoard.map(n => n.id === 'coffee' ? { ...n, agentGroupKey: undefined } : n);
+    for (const sourceBoard of [ownerOnly, ownerOnly.map(n => n.id === 'coffee' ? { ...n, type: 'image', url: '/uploads/shot.mp4' } : n)]) {
+      const viaEdge = planAssetGroups([...sourceBoard, ref], [edgeEdit], () => ['coffee', ref.id]);
+      assert.deepEqual(byId(viaEdge, groupId).items, ['entry', 'coffee', edgeEdit.id]);
+    }
+    const mixed = planAssetGroups([ref], [{ ...video, assetKind: 'delivery' }], () => [ref.id]);
+    const edited = planAssetGroups(mixed, [edgeEdit], () => [video.id]);
+    assert.deepEqual(frames(edited).map(n => n.items), [[ref.id, video.id, edgeEdit.id]]);
+
+    for (const kept of [...manualBoards, ...['coffee', 'entry', groupId].flatMap(id =>
+      [{ locked: true }, { agentGroupOptOut: true }].map(change => oldBoard.map(n => n.id === id ? { ...n, ...change } : n))),
+      [...oldBoard, make('duplicate', { type: 'group', items: ['coffee'] })]]) {
+      const result = planAssetGroups(kept, [edgeEdit], () => ['coffee']);
+      assert.deepEqual(result.slice(0, kept.length), kept);
+      assert.notEqual(byId(result, edgeEdit.id).agentGroupKey, key);
+    }
+    console.log('[U10c] 成片隔离、酒红围巾版归组、唯一视频引用与受保护框 PASS');
+  }
   const firstShot = planAssetGroups([], [make('s1', shot)]);
   const scenes = planAssetGroups(firstShot, [make('s2', shot), make('s3', { type: 'video' }),
     make('s4', { type: 'video', groupLabel: '  ' }), make('s5', { ...shot, groupLabel: '雨'.repeat(100) }),

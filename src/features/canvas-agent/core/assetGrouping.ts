@@ -1,4 +1,5 @@
 import type { CanvasNodeSnapshot } from '../types.js';
+import { timelineSourceKind } from '../../../lib/timelineSpec.js';
 import { estimateNodeSize, isImageAsset, isNodeExplicitlyDeprecated, isPlanText, LAYOUT_GAP_X, LAYOUT_GAP_Y, LAYOUT_SAFE } from './canvasLayout.js';
 
 const LABELS = {
@@ -39,7 +40,13 @@ function inferKind(node: AssetNode): AssetKind | undefined {
   return node.type === 'video' ? 'shot' : undefined;
 }
 
+function isTimelineDelivery(node: AssetNode) {
+  return (node.model === 'ffmpeg' || !!node.sourceTimelineId) && timelineSourceKind(node) === 'video';
+}
+
 function groupSpec(node: CreatedAsset): GroupSpec | undefined {
+  // 时间线导出优先于标题推断及旧画布残留的 shot 标签。
+  if (isTimelineDelivery(node)) return { kind: 'delivery', key: 'delivery', label: LABELS.delivery };
   const custom = cleanLabel(node.groupLabel);
   const kind = node.assetKind ?? (custom ? 'shot' : node.agentAssetKind ?? inferKind(node));
   if (!kind || !Object.hasOwn(LABELS, kind)) return;
@@ -150,9 +157,40 @@ export function planAssetGroups(
     for (const id of frame.items as string[]) {
       const n = board.get(replacements.get(id) ?? id);
       if (!n || n.locked || n.agentGroupOptOut || owners.get(n.id) !== frame.id || isContainer(n)) return;
+      if (frame.agentGroup?.kind === 'shot' && isTimelineDelivery(n)) continue;
       if (movable(n)) members.push(n);
     }
     return members;
+  };
+  // 编辑版只继承制作组，不占用参考源的替换槽位。列表与入边可能指向同一视频。
+  const editGroup = (node: CreatedAsset, sources: Set<string>): GroupSpec | undefined => {
+    if (node.type !== 'video' || isTimelineDelivery(node) || cleanLabel(node.groupLabel) || node.replacesNodeId
+      || (node.omniReferenceTaskType !== 'edit' && node.referenceTaskType !== 'edit')) return;
+    // 上传视频可能是 image 节点，按时间线的媒体类型识别入边。
+    const ids = new Set([...sources].filter(id => timelineSourceKind(board.get(id)) === 'video'));
+    if (Array.isArray(node.referenceVideoNodeIds)) {
+      for (const id of node.referenceVideoNodeIds) if (typeof id === 'string' && id) ids.add(id);
+    }
+    if (ids.size !== 1) return;
+    const source = board.get([...ids][0]);
+    if (!source || timelineSourceKind(source) !== 'video' || !movable(source) || isTimelineDelivery(source)) return;
+
+    const owner = owners.get(source.id);
+    const frame = owner === undefined
+      ? containers.find(n => n.agentGroup && n.agentGroup.key === source.agentGroupKey)
+      : board.get(owner);
+    if (owner !== undefined && !frame) return; // 多重归属或缺失框
+    const key = frame ? frame.agentGroup?.key : source.agentGroupKey;
+    if (typeof key !== 'string' || !key) return;
+    if (frame) {
+      const meta = frame.agentGroup;
+      if (!meta || !acceptsGroup(frame, meta) || !managedMembers(frame)) return;
+      // 单图与视频共用的制作框保留原 key，不另建交付组。
+      if (meta.kind === 'delivery' && key.startsWith('production:')) return meta;
+      if (meta.kind !== 'shot') return;
+    }
+    const spec = groupSpec({ id: source.id, type: 'video', assetKind: 'shot', agentGroupKey: key });
+    return spec?.key === key ? spec : undefined;
   };
   const touched = new Map<string, GroupSpec>();
   const candidates = new Map<string, AssetNode[]>();
@@ -196,13 +234,15 @@ export function planAssetGroups(
     const sources = new Set(isImageAsset(node) || node.type === 'video' ? sourcesOf?.(node) : []);
     for (const id of sources) {
       const owner = owners.get(id);
-      if (owner && isImageAsset(board.get(id))) reservedFrames.add(owner);
+      const ref = board.get(id);
+      if (owner && isImageAsset(ref) && timelineSourceKind(ref) !== 'video') reservedFrames.add(owner);
     }
-    const spec = !isContainer(node) && movable(node) && !owners.has(node.id) && groupSpec(input);
+    const spec = !isContainer(node) && movable(node) && !owners.has(node.id)
+      && (editGroup(input, sources) ?? groupSpec(input));
     if (spec) {
       node.agentAssetKind = spec.kind;
       node.agentGroupKey = spec.key;
-      if (sourcesOf && singleVideo && node.type === 'video' && spec.kind === 'delivery') {
+      if (sourcesOf && singleVideo && node.type === 'video' && spec.key === 'delivery') {
         const images = [...existing, ...created].filter(n =>
           sources.has(n.id) && ['image', 'generator', 'imageRepairAgent'].includes(n.type));
         const ref = images[0];
@@ -234,7 +274,8 @@ export function planAssetGroups(
   }
   for (const node of board.values()) {
     if (isContainer(node) || !movable(node) || owners.has(node.id)) continue;
-    const key = groupSpec(node)?.key;
+    const key = node.type === 'video' && !isTimelineDelivery(node) && node.agentGroupKey?.startsWith('production:')
+      ? node.agentGroupKey : groupSpec(node)?.key;
     if (!key || !touched.has(key)) continue;
     if (!candidates.has(key)) candidates.set(key, []);
     candidates.get(key)!.push(node);
