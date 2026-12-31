@@ -12,10 +12,11 @@ import { detectMedia } from '../../../services/mediaSafety.js';
 import { getAssetLibrary, addAssetItem, addAssetItemFromBuffer } from '../../../services/assetLibraryStore.js';
 import { readCanvasSnapshot, type CanvasPatchOp } from '../../../services/infiniteCanvasStore.js';
 import { readCustomSkillText } from '../../../services/infiniteCanvasRoutes.js';
-import { checkedUploadPath, probeLocalVideo, discardDerivedVideo, extractVideoFrame, compositeVideos, registerDerivedFile, scopedPostProduction,
+import { checkedUploadPath, probeLocalVideo, probeTimelineDuration, discardDerivedVideo, extractVideoFrame, frameSelection, compositeVideos, registerDerivedFile, scopedPostProduction,
   type PrepareVideoTracks } from '../../../services/ffmpegMediaTools.js';
 import { exportCanvasTimeline } from '../../../services/timelineExport.js';
-import { originalVideoId, timelineSourceVersion, currentTimelineOutput, normalizeTimelineCaptions, normalizeTimelineSpec, reviseTimeline, timelineSourceKind, timelineSourceUrl, type TimelineProject, type TimelineSpec } from '../../../lib/timelineSpec.js';
+import { originalVideoId, timelineSourceVersion, currentTimelineOutput, normalizeTimelineCaptions, normalizeTimelineSpec,
+  patchTimelineSpec, type TimelinePatch, reviseTimeline, timelineSourceKind, timelineSourceUrl, type TimelineProject, type TimelineSpec } from '../../../lib/timelineSpec.js';
 import { videoCapability, videoIssue } from '../../../lib/videoModelCapabilities.js';
 import { groundedSearch } from '../core/groundedSearch.js';
 import { computeCanvasAutoLayout, markReplacedNodeDeprecated, positionCreatedNodes, resolveLanePosition } from '../core/canvasLayout.js';
@@ -1213,14 +1214,13 @@ async function extractVideoFramesHandler(ctx: LiveToolContext, args: Record<stri
   const frame = await extractVideoFrame({
     ...scopedPostProduction(ctx.visionRoot, ctx),
     sourceVideoPath: String(args.sourceVideoPath || ''),
-    frames: args.frames === 'first' || args.frames === 'index' ? args.frames : 'last',
-    frameIndex: Number(args.frameIndex) || 0,
+    ...frameSelection(args),
   });
   const media = { imageUrl: frame.imageUrl, url: frame.imageUrl, width: frame.width, height: frame.height };
   const node: Record<string, unknown> = {
     id: nextRuntimeId('img'),
     type: 'image',
-    title: `尾帧参考 · ${String(args.sourceVideoPath || '').split('/').pop() || 'video'}`,
+    title: frame.title,
     runStatus: 'done',
     model: 'ffmpeg',
     ...media,
@@ -1313,13 +1313,48 @@ function compositeTitle(value: unknown) {
   return typeof value === 'string' ? Array.from(value.trim()).slice(0,80).join('') : '';
 }
 
-function draftTimelineProject(ctx: LiveToolContext, args: Record<string, unknown>, projectNodeId: string) {
+function timelineBase(ctx: LiveToolContext, args: Record<string, unknown>, projectNodeId: string) {
   const { nodes, connections } = readCanvasDoc(ctx);
   const byId = new Map(nodes.map(n => [n.id, n]));
   const old = byId.get(projectNodeId) as (TimelineProject & { locked?: boolean }) | undefined;
   if (projectNodeId && old?.type !== 'timeline') throw Object.assign(new Error('剪辑工程不存在'), { status:404 });
   if (old?.locked === true) throw new CanvasWriteConflict('剪辑工程已锁定，不能修改。');
   if (old && args.expectedRevision !== old.revision) throw new CanvasWriteConflict('请先读取工程，按当前版本传 expectedRevision。');
+  return { nodes, connections, byId, old };
+}
+
+async function materializeTimelinePatch(ctx: LiveToolContext, args: Record<string, unknown>, projectNodeId: string) {
+  const { old, byId } = timelineBase(ctx, args, projectNodeId);
+  if (!old) throw new Error('timelinePatch 需要 projectNodeId');
+  const patch = args.timelinePatch as TimelinePatch;
+  if (patch?.mode !== 'replace_clip' && patch?.mode !== 'replace_range') throw new Error('timelinePatch.mode 无效');
+  if (typeof patch.sourceNodeId !== 'string' || !patch.sourceNodeId.trim()) throw new Error('timelinePatch 需要 sourceNodeId');
+  const sourceNodeId = ctx.turnIdMap[patch.sourceNodeId] || patch.sourceNodeId;
+  // 整段替换可以修复已失效的旧源；区间替换才需要旧时间轴上每个源的实长。
+  const ids = new Set([sourceNodeId]);
+  if (patch.mode === 'replace_range') old.timelineSpec.clips.forEach(c => ids.add(c.sourceNodeId));
+  const lengths = new Map<string, number>(), versions = new Map<string, string>();
+  const durations = new Map<string, number>();
+  for (const id of ids) {
+    const node = byId.get(id);
+    const url = timelineSourceUrl(node);
+    if (!node || !url || timelineSourceKind(node) !== 'video' || node.sourceTimelineId === projectNodeId) {
+      throw new Error('替换素材不存在、类型不符或引用了自己的成片：' + id);
+    }
+    versions.set(id, timelineSourceVersion(node));
+    if (!durations.has(url)) durations.set(url, await probeTimelineDuration(ctx.visionRoot, url, ctx));
+    lengths.set(id, durations.get(url)!);
+  }
+  const latest = new Map(readCanvasDoc(ctx).nodes.map(n => [n.id, n]));
+  for (const [id, version] of versions) {
+    if (timelineSourceVersion(latest.get(id)) !== version) throw new CanvasWriteConflict('探测期间素材已变化，请重新读取工程。');
+  }
+  return patchTimelineSpec(old.timelineSpec, { ...patch, sourceNodeId }, lengths);
+}
+
+function draftTimelineProject(ctx: LiveToolContext, args: Record<string, unknown>, projectNodeId: string) {
+  // 局部替换的异步探测结束后，再按当前工程复核锁和版本。
+  const { nodes, connections, byId, old } = timelineBase(ctx, args, projectNodeId);
   const spec = normalizeTimelineSpec(args.timelineSpec);
   for (const item of [...spec.clips, ...spec.audioTracks]) {
     if ('sourcePath' in item && item.sourcePath) {
@@ -1636,11 +1671,20 @@ async function runComposite(ctx: LiveToolContext, args: Record<string, unknown>,
   if ((args.mode === 'save_project' || args.mode === 'export') && args.mode !== operation) {
     throw new Error('composite_video 的 mode 与 operation 冲突，请只传 operation。');
   }
+  if (args.timelinePatch !== undefined) {
+    if (operation !== 'save_project' && operation !== 'export') throw new Error('timelinePatch 仅支持 save_project 或 export');
+    if (args.timelineSpec !== undefined) throw new Error('timelinePatch 与 timelineSpec 不能同时传入');
+    if (typeof args.projectNodeId !== 'string' || !args.projectNodeId.trim()) throw new Error('timelinePatch 需要 projectNodeId');
+  }
   if (operation === 'save_project' || operation === 'export') {
     const rawId = String(args.projectNodeId ?? '').trim();
     if (args.projectNodeId !== undefined && !rawId) throw new Error('projectNodeId 不能为空');
     const id = ctx.turnIdMap[rawId] || rawId;
     if (operation === 'export' && !ctx.db) throw Object.assign(new Error('缺少媒体授权上下文'), { status:403 });
+    if (args.timelinePatch !== undefined) {
+      const timelineSpec = await materializeTimelinePatch(ctx, args, id);
+      args = { ...args, timelineSpec };
+    }
     if (operation === 'save_project') {
       const saved = saveTimelineProject(ctx, args, id);
       const reader = createTimelineReader(readCanvasDoc(ctx).nodes, ctx.visionRoot, ctx);

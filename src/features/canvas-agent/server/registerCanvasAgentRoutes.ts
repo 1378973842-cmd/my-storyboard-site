@@ -11,7 +11,7 @@ import { availableInputBudget, modelContextProfile, realInputTokens, referenceIm
 import { mediaPriceSummary } from '../core/mediaPricing.js';
 import { checkPlanBatch, clarifyVideoBrief, directsRunApproval, expectsPlanCard, isCreativeBrief, priceOnlyIntent, wantsPriceSummary, validAskCount, isLiveStopTool, liveToolFailure, resolveTurnReasoningEffort, singleVideoPlanIntent, runLiveReactEngine, type RoundFeedback } from './liveReactEngine.js';
 import { specForStage } from './specs/index.js';
-import { extractVideoFrame, postProductionTools, scopedPostProduction } from '../../../services/ffmpegMediaTools.js';
+import { extractVideoFrame, frameSelection, postProductionTools, scopedPostProduction } from '../../../services/ffmpegMediaTools.js';
 import { affectedDownstream, buildDigest, diffDigest, readDigest, writeDigest } from './proactiveObservation.js';
 import { extractTextLlmMessageContent, isAnthropicTextModel } from '../../../services/canvasTextLlmBridge.js';
 import { canvasEventBus } from '../../../services/canvasEventBus.js';
@@ -4370,11 +4370,10 @@ export function registerCanvasAgentRoutes(
             const sourcePath = String(args.sourceVideoPath || '');
             const frame = await extractVideoFrame({
               ...scopedPostProduction(visionRoot, mediaAccess), sourceVideoPath:sourcePath,
-              frames:args.frames === 'first' || args.frames === 'index' ? args.frames : 'last',
-              frameIndex:Number(args.frameIndex) || 0,
+              ...frameSelection(args),
             });
             const result = { imageUrl:frame.imageUrl, width:frame.width, height:frame.height };
-            const title = `尾帧参考 · ${sourcePath.split('/').pop() || 'video'}`;
+            const title = frame.title;
             const sourceNode = liveNodes.find((node) => String(node.url || node.previewUrl || '') === sourcePath)
               || liveNodes.find((node) => String(node.id || '').length > 0);
             const realId = reuseNode ? reuseNodeId : `img_${Math.random().toString(16).slice(2, 15)}_${Date.now()}`;

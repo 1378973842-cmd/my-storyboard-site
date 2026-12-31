@@ -170,7 +170,6 @@ const COMPLETED_TOOL_STATIC_LABELS: Record<string, string> = {
   extract_video_frames: '已抽取视频帧',
   composite_video: '已合成视频',
   edit_video: '已剪辑视频',
-  edit_video_v4: '已剪辑视频',
   edit_audio: '已处理音频',
   ask_user: '向你确认决策',
   ask_user_choice: '向你确认决策',

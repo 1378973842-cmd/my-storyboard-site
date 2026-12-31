@@ -17905,7 +17905,63 @@ function runBatchM3Regression(): void {
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
 
+function checkTimelinePatches() {
+  const mix = { volume:0.6, decibel:-3, fadeInSec:0.2, fadeOutSec:0.25, audioOffsetSec:-0.3 };
+  const spec = timeline.normalizeTimelineSpec({
+    schemaVersion:1, width:640, height:360, fps:30, keepVideoAudio:false,
+    clips:[{ clipId:'patch-1', sourceNodeId:'v', inSec:-6, outSec:-2, ...mix },
+      { clipId:'second', sourceNodeId:'v', inSec:1, outSec:5, ...mix, audioOffsetSec:0.1 }],
+    audioTracks:[{ trackId:'bg', sourceNodeId:'music', role:'bgm', startTime:0.5, volume:0.2 }],
+    captions:[{ id:'manual', text:'保留', startSec:5, endSec:6 }],
+  });
+  const snapshot = structuredClone(spec);
+  const lengths = new Map([['v',10],['new',4]]);
+  const [first, second] = spec.clips;
+  assert.deepEqual(timeline.buildTimelineTimecodeMap(spec,lengths).map(r => r.clipId),[first.clipId,second.clipId]);
+  assert.equal(timeline.resolveOutputTimeToSource(spec,4,lengths)?.clipId,second.clipId);
+  const whole = { mode:'replace_clip', clipId:'second', sourceNodeId:'new' } as const;
+  const replace = (patch:timeline.TimelinePatch) => timeline.patchTimelineSpec(spec,patch,lengths);
+  assert.deepEqual(replace(whole), { ...spec, clips:[first,
+    { ...mix, audioOffsetSec:0.1, clipId:'second', sourceNodeId:'new', inSec:0 }] });
+  assert.deepEqual(replace({ ...whole, inSec:1, outSec:3, volume:0, audioOffsetSec:0 }).clips[1],
+    { ...second, sourceNodeId:'new', outSec:3, volume:0, audioOffsetSec:0 });
+  assert.throws(() => replace({ ...whole, clipId:'missing' }),/clipId.*missing/);
+  const range = (outputStartSec:number, outputEndSec:number) => ({
+    mode:'replace_range' as const, sourceNodeId:'new', outputStartSec, outputEndSec, outSec:outputEndSec-outputStartSec,
+  });
+  const mid = replace({ ...range(1,3), volume:0.4, audioOffsetSec:0.5 });
+  const [before, inserted, after] = mid.clips;
+  const { fadeOutSec, ...left } = first, { fadeInSec, ...right } = first;
+  assert.deepEqual(mid,{ ...spec, clips:[
+    { ...left, outSec:5 },
+    { clipId:inserted.clipId, sourceNodeId:'new', inSec:0, outSec:2, volume:0.4, audioOffsetSec:0.5 },
+    { ...right, clipId:after.clipId, inSec:7, outSec:8 }, second,
+  ] });
+  assert.equal(new Set(mid.clips.map(c => c.clipId)).size,4);
+  assert.equal(before.clipId,first.clipId);
+  const spans = (from:number, to:number) => timeline.buildTimelineTimecodeMap(replace(range(from,to)),lengths)
+    .map(r => [r.sourceNodeId,r.sourceInSec,r.sourceOutSec]);
+  assert.deepEqual(spans(0,1),[['new',0,1],['v',5,8],['v',1,5]]);
+  assert.deepEqual(spans(7,8),[['v',4,8],['v',1,4],['new',0,1]]);
+  assert.deepEqual(spans(3,5),[['v',4,7],['new',0,2],['v',2,5]]);
+  assert.deepEqual(spans(0,4),[['new',0,4],['v',1,5]]);
+  assert.deepEqual(replace(range(4,8)).clips[0],first);
+  assert.deepEqual(replace(range(0.01,3.99)).clips.map(c => c.sourceNodeId),['new','v']);
+  for (const [from,to] of [[-1,1],[1,1],[2,1],[7,9]]) {
+    assert.throws(() => replace({ ...range(from,to), outSec:1 }),/output/);
+  }
+  const tooLong = { ...range(1,3), outSec:undefined };
+  assert.throws(() => replace(tooLong),/outSec.*allowDurationChange: true/);
+  assert.doesNotThrow(() => timeline.patchTimelineSpec(spec,tooLong,lengths,2.05));
+  const longer = replace({ ...tooLong, allowDurationChange:true });
+  assert.equal(timeline.buildTimelineTimecodeMap(longer,lengths).at(-1)?.outputEndSec,10);
+  assert.deepEqual([longer.audioTracks,longer.captions],[spec.audioTracks,spec.captions]);
+  assert.deepEqual(spec,snapshot);
+  console.log('[P5.2a] clipId 精准定位、负裁切、跨段/碎帧、混音与偏移、等时保护及显式变长 PASS');
+}
+
 function checkCaptionContract() {
+  checkTimelinePatches();
   const clips = [{ clipId:'a', sourceNodeId:'one', inSec:0.5, outSec:1.5 },
     { clipId:'b', sourceNodeId:'two', inSec:1, outSec:2 }];
   const base = timeline.normalizeTimelineSpec({ schemaVersion:1, clips });
@@ -17930,13 +17986,13 @@ function checkCaptionContract() {
   assert.equal(escaped.match(/^Style:/gm)?.length, 4);
   const map = timeline.buildTimelineTimecodeMap(base);
   assert.deepEqual(map, [
-    { index:0, sourceNodeId:'one', outputStartSec:0, outputEndSec:1, sourceInSec:0.5, sourceOutSec:1.5, durationSec:1 },
-    { index:1, sourceNodeId:'two', outputStartSec:1, outputEndSec:2, sourceInSec:1, sourceOutSec:2, durationSec:1 },
+    { index:0, clipId:'a', sourceNodeId:'one', outputStartSec:0, outputEndSec:1, sourceInSec:0.5, sourceOutSec:1.5, durationSec:1 },
+    { index:1, clipId:'b', sourceNodeId:'two', outputStartSec:1, outputEndSec:2, sourceInSec:1, sourceOutSec:2, durationSec:1 },
   ]);
   const at = (sec: number) => timeline.resolveOutputTimeToSource(base, sec);
-  assert.deepEqual(at(0), { index:0, sourceNodeId:'one', sourceTimeSec:0.5 });
-  assert.deepEqual(at(0.75), { index:0, sourceNodeId:'one', sourceTimeSec:1.25 });
-  assert.deepEqual(at(1), { index:1, sourceNodeId:'two', sourceTimeSec:1 });
+  assert.deepEqual(at(0), { index:0, clipId:'a', sourceNodeId:'one', sourceTimeSec:0.5 });
+  assert.deepEqual(at(0.75), { index:0, clipId:'a', sourceNodeId:'one', sourceTimeSec:1.25 });
+  assert.deepEqual(at(1), { index:1, clipId:'b', sourceNodeId:'two', sourceTimeSec:1 });
   assert.equal(at(1.75)?.sourceTimeSec, 1.75);
   for (const t of [-0.01, 2, 10, NaN, Infinity]) assert.equal(at(t), null);
   const decimal = { ...base, clips:[0.1,0.2,1/30].map((outSec,i) =>
@@ -18916,6 +18972,101 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
   inspect(bgmOnly.videoUrl, 96, 64, '30/1');
   console.log('[P1.1b] 8s + 2s 混音、限幅后 MP4', seconds, 's, AAC, 128x72 @25');
 
+  async function checkTimelinePatchTools() {
+    const colors = '/uploads/canvas/boundary.mp4', privateUrl = '/uploads/canvas/private-cut.mp4';
+    // 每帧亮度唯一，相邻帧相差至少 47；用源文件逐帧解码后的像素作基准。
+    execFileSync(ffmpeg,['-v','error','-f','lavfi','-i',
+      'nullsrc=s=96x64:r=30:d=6,geq=lum=16+mod(N*47\\,210):cb=128:cr=128',
+      '-c:v','libx264','-crf','0','-pix_fmt','yuv420p',file(colors)]);
+    recordFileOwnership(db,colors,userId);
+    writeFileSync(file(privateUrl),readFileSync(file(video)));
+    recordFileOwnership(db,privateUrl,other);
+    const canvasId = createCanvas({ title:'局部返修' },{ userId }).id;
+    const thread = createCanvasAgentConversation(db,userId,canvasId,'局部返修');
+    saveCanvas(canvasId,{ nodes:[
+      { id:'head', type:'video', url:video }, { id:'tail', type:'video', url:video },
+      { id:'colors', type:'video', url:colors, duration:999 }, { id:'private', type:'video', url:privateUrl },
+      { id:'music', type:'audio', url:audio },
+    ], connections:[] },{ userId });
+    const { read, nodes, run } = timelineToolRunner(projectRoot,db,userId,canvasId,thread.id);
+    const rgb = (url:string) => execFileSync(ffmpeg,
+      ['-v','error','-i',file(url),'-pix_fmt','rgb24','-f','rawvideo','pipe:1'],{ maxBuffer:5*1024*1024 });
+    const frames = rgb(colors), size = 96*64*3;
+    assert.equal(frames.length,180*size);
+    assert.equal(new Set(Array.from({ length:180 },(_,i) => frames[i*size])).size,180);
+    const extract = (args:object) => run({ sourceVideoPath:colors, ...args },'extract_video_frames');
+    for (const [args,index,title] of [
+      [{ frames:'first' },0,'首帧参考'], [{ frames:'last' },179,'尾帧参考'],
+      [{ frames:'index', frameIndex:47 },47,'定格帧参考'],
+      [{ frames:'at_sec', atSec:5, boundary:'at' },150,'定格帧参考'],
+      [{ frames:'at_sec', atSec:5, boundary:'before' },149,'定格帧参考'],
+      [{ frames:'at_sec', atSec:5.01 },151,'定格帧参考'],
+    ] as const) {
+      const image = await extract(args);
+      assert.equal(nodes().find(n => n.id === image.nodeId)?.title,title+' · boundary.mp4');
+      assert.ok(rgb(image.imageUrl).equals(frames.subarray(index*size,(index+1)*size)), '抽帧序号应为 '+index);
+    }
+    const beforeErrors = read();
+    for (const bad of [{},{ atSec:-1 },{ atSec:0, boundary:'before' },{ atSec:5, boundary:'invalid' }]) {
+      await assert.rejects(extract({ frames:'at_sec', ...bad }),/atSec|boundary/);
+    }
+    assert.deepEqual(read(),beforeErrors);
+    console.log('[P5.2a] FFmpeg 180 帧 RGB 逐像素核对 first=0 last=179 index=47 5s at=150 before=149 5.01s=151 PASS');
+
+    const spec = timeline.normalizeTimelineSpec({
+      schemaVersion:1, width:320, height:180, fps:25, keepVideoAudio:false,
+      clips:[{ clipId:'a', sourceNodeId:'head', inSec:0, outSec:1, volume:0.6, audioOffsetSec:-0.1 },
+        { clipId:'b', sourceNodeId:'tail', inSec:1, outSec:2, fadeInSec:0.2 }],
+      audioTracks:[{ trackId:'bg', role:'bgm', sourceNodeId:'music', startTime:0, volume:0.3 }],
+      captions:[{ id:'cap', text:'保留字幕', startSec:0.5, endSec:1.5 }],
+    });
+    const { projectNodeId, revision } = await run({ operation:'save_project', timelineSpec:spec });
+    assert.equal(revision,1);
+    const project = () => read().nodes.find(n => (n as timeline.TimelineProject).id === projectNodeId) as timeline.TimelineProject;
+    const inputs = () => (read().connections as {from:string;to:string}[]).filter(e => e.to === projectNodeId).map(e => e.from).sort();
+    const lock = (locked:boolean) => patchCanvas(canvasId,[{op:'patch_node',nodeId:projectNodeId,patch:{locked}}],{userId});
+    const update = { projectNodeId, expectedRevision:1, timelinePatch:{ mode:'replace_clip', clipId:'a', sourceNodeId:'colors', inSec:-1 } };
+    for (const operation of ['save_project','export']) {
+      const args = { operation, ...update }, before = read();
+      await assert.rejects(run({ ...args, expectedRevision:undefined }),{status:409});
+      await assert.rejects(run({ ...args, expectedRevision:2 }),{status:409});
+      await assert.rejects(run({ ...args, timelineSpec:spec }),/不能同时/);
+      await assert.rejects(run({ ...args, projectNodeId:undefined }),/projectNodeId/);
+      await assert.rejects(run({ ...args, timelinePatch:{ ...update.timelinePatch, sourceNodeId:'private' } }),{status:403});
+      assert.deepEqual(read(),before);
+      lock(true);
+      const locked = read();
+      await assert.rejects(run(args),{status:409});
+      assert.deepEqual(read(),locked);
+      lock(false);
+    }
+    await assert.rejects(run(update),/仅支持/);
+    assert.deepEqual(inputs(),['head','music','tail']);
+    const saved = await run({ operation:'save_project', ...update });
+    assert.deepEqual([saved.revision, project().revision, saved.timecodeMap[0].sourceInSec],[2,2,5]);
+    assert.deepEqual(project().timelineSpec,{ ...spec, clips:[
+      { clipId:'a', sourceNodeId:'colors', inSec:-1, volume:0.6, audioOffsetSec:-0.1 }, spec.clips[1],
+    ] });
+    assert.deepEqual(inputs(),['colors','music','tail']);
+    const render = { operation:'export', projectNodeId, expectedRevision:2,
+      timelinePatch:{ mode:'replace_range', outputStartSec:0, outputEndSec:1, sourceNodeId:'head', outSec:1 } };
+    const pending = read();
+    await assert.rejects(run({ ...render, timelinePatch:{ ...render.timelinePatch, outSec:2 } }),/allowDurationChange/);
+    assert.deepEqual(read(),pending);
+    const exported = await run(render);
+    assert.deepEqual([exported.revision,exported.exportedRevision,project().revision,project().outputNodeId],[3,3,3,exported.outputNodeId]);
+    const clipId = project().timelineSpec.clips[0].clipId;
+    assert.ok(clipId && clipId !== 'a');
+    assert.deepEqual(project().timelineSpec,{ ...spec, clips:[
+      { clipId, sourceNodeId:'head', inSec:0, outSec:1, volume:1 }, spec.clips[1],
+    ] });
+    assert.deepEqual(inputs(),['head','music','tail']);
+    inspect(exported.videoUrl,320,180,'25/1');
+    await assert.rejects(run(render),{status:409});
+    console.log('[P5.2a] save_project → export v1→2→3，入边/音轨/字幕/画幅保留，互斥、归属 403、版本/锁 409 PASS');
+  }
+  await checkTimelinePatchTools();
+
   async function checkCaptionRoundTrip(second:string, plain:string, spec:timeline.TimelineSpec,
     frame:(url:string, sec:number) => Buffer, scratch:string) {
     const canvasId = createCanvas({ title:'字幕精修' }, { userId }).id;
@@ -18974,7 +19125,7 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
     assert.deepEqual(current.timecodeMap, timeline.buildTimelineTimecodeMap(manual.timelineSpec,lengths));
     assert.deepEqual(current.timecodeMap.map(r => [r.outputStartSec,r.outputEndSec]), [[0,1.5],[1.5,2.5]]);
     const hit = timeline.resolveOutputTimeToSource(current.timelineSpec,1.75,lengths);
-    assert.deepEqual(hit,{index:1,sourceNodeId:'two',sourceTimeSec:1.25});
+    assert.deepEqual(hit,{index:1,clipId:'b',sourceNodeId:'two',sourceTimeSec:1.25});
 
     // 5：仅纠正第一条错字，保留用户裁切、第二条位置及 BGM。保存不触碰旧成片。
     const save = (expectedRevision:number, timelineSpec:unknown) =>

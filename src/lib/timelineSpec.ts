@@ -203,13 +203,13 @@ export function buildTimelineTimecodeMap(spec: TimelineSpec, sourceDurations?: R
     const decimal = Number(n.toFixed(9));
     return Math.abs(decimal - n) <= Number.EPSILON * Math.max(1, Math.abs(n)) * 4 ? decimal : n;
   };
-  return normalizeTimelineSpec(spec).clips.map(({ sourceNodeId, inSec, outSec }, index) => {
+  return normalizeTimelineSpec(spec).clips.map(({ clipId, sourceNodeId, inSec, outSec }, index) => {
     const { start, end } = timelineSourceRange(inSec, outSec, sourceDurations?.get(sourceNodeId));
     const durationSec = seconds(end - start);
     if (durationSec < 1 / (spec.fps ?? 30) - 1e-8) invalid('clips[' + index + '].duration');
     const outputStartSec = cursor;
     cursor = seconds(cursor + durationSec);
-    return { index, sourceNodeId, outputStartSec, outputEndSec: cursor, sourceInSec: start, sourceOutSec: end, durationSec };
+    return { index, clipId, sourceNodeId, outputStartSec, outputEndSec: cursor, sourceInSec: start, sourceOutSec: end, durationSec };
   });
 }
 
@@ -217,8 +217,79 @@ export function resolveOutputTimeToSource(spec: TimelineSpec, outputSec: number,
   if (!Number.isFinite(outputSec) || outputSec < 0) return null;
   const hit = buildTimelineTimecodeMap(spec, sourceDurations)
     .find(row => outputSec >= row.outputStartSec && outputSec < row.outputEndSec);
-  return hit ? { index: hit.index, sourceNodeId: hit.sourceNodeId,
+  return hit ? { index: hit.index, clipId: hit.clipId, sourceNodeId: hit.sourceNodeId,
     sourceTimeSec: hit.sourceInSec + (outputSec - hit.outputStartSec) } : null;
+}
+
+export type TimelinePatch = Mix & {
+  sourceNodeId: string; inSec?: number; outSec?: number; audioOffsetSec?: number;
+} & (
+  | { mode: 'replace_clip'; clipId: string }
+  | { mode: 'replace_range'; outputStartSec: number; outputEndSec: number; allowDurationChange?: boolean }
+);
+
+/** 只修改视频轨。成片轴上的音轨和字幕保留绝对时间，即使明确允许改变时长也不自动平移。 */
+export function patchTimelineSpec(spec: TimelineSpec, patch: TimelinePatch,
+  sourceDurations: ReadonlyMap<string, number>, replacementDuration?: number): TimelineSpec {
+  const current = normalizeTimelineSpec(spec);
+  if (patch?.mode !== 'replace_clip' && patch?.mode !== 'replace_range') invalid('timelinePatch.mode');
+  const keys = patch.mode === 'replace_clip' ? ['clipId'] : ['outputStartSec', 'outputEndSec', 'allowDurationChange'];
+  fields(patch, ['mode', 'sourceNodeId', 'inSec', 'outSec', 'audioOffsetSec', ...mixKeys, ...keys], 'timelinePatch');
+  const target = patch.mode === 'replace_clip' ? id(patch.clipId, 'timelinePatch.clipId') : undefined;
+  if (target && !current.clips.some(c => c.clipId === target)) invalid('找不到 clipId ' + target);
+
+  const sourceNodeId = id(patch.sourceNodeId, 'timelinePatch.sourceNodeId');
+  const inSec = patch.inSec === undefined ? 0 : num(patch.inSec, 'timelinePatch.inSec');
+  const outSec = patch.outSec;
+  range(inSec, outSec, 'timelinePatch.outSec');
+  const { start, end } = timelineSourceRange(inSec, outSec, replacementDuration ?? sourceDurations.get(sourceNodeId));
+  const fps = current.fps ?? 30, minFrame = 1 / fps - 1e-8;
+  if (end - start < minFrame) invalid('替换素材裁切后不足一帧');
+  const replacement: Omit<TimelineClip, 'clipId'> = { sourceNodeId, inSec, outSec };
+  for (const key of [...mixKeys, 'audioOffsetSec'] as const) {
+    if (patch[key] !== undefined) replacement[key] = patch[key];
+  }
+  if (patch.mode === 'replace_clip') {
+    const clips = current.clips.map(c => c.clipId === target ? { ...c, ...replacement } : c);
+    return normalizeTimelineSpec({ ...current, clips });
+  }
+
+  const rows = buildTimelineTimecodeMap(current, sourceDurations);
+  const total = rows.at(-1)?.outputEndSec ?? 0;
+  const from = num(patch.outputStartSec, 'timelinePatch.outputStartSec', 0, total);
+  const to = num(patch.outputEndSec, 'timelinePatch.outputEndSec', 0, total);
+  if (to <= from) invalid('outputEndSec 须大于 outputStartSec');
+  if (patch.allowDurationChange !== undefined && typeof patch.allowDurationChange !== 'boolean') invalid('allowDurationChange');
+  if (!patch.allowDurationChange && Math.abs((end - start) - (to - from)) > Math.max(0.05, 1.5 / fps) + Number.EPSILON * Math.max(1, end, to) * 4) {
+    invalid('替换时长不匹配，请裁剪 outSec 匹配目标区间时长，或显式传 allowDurationChange: true');
+  }
+
+  // 半开区间 [from, to) 只可能在首尾各留下一个残段。保留所有旧 ID，避免复用刚被移除的 ID。
+  const first = rows.findIndex(r => r.outputEndSec > from);
+  const last = rows.findIndex(r => r.outputEndSec >= to);
+  const left = rows[first], right = rows[last];
+  const used = new Set(current.clips.map(c => c.clipId));
+  let serial = 0;
+  const nextId = () => {
+    let value: string;
+    do { value = 'patch-' + ++serial; } while (used.has(value));
+    used.add(value);
+    return value;
+  };
+  const clips = current.clips.slice(0, first);
+  if (from - left.outputStartSec >= minFrame) {
+    const before = { ...current.clips[first], outSec: left.sourceInSec + (from - left.outputStartSec) };
+    delete before.fadeOutSec;
+    clips.push(before);
+  }
+  clips.push({ clipId: nextId(), ...replacement });
+  if (right.outputEndSec - to >= minFrame) {
+    const after = { ...current.clips[last], clipId: nextId(),
+      inSec: right.sourceInSec + (to - right.outputStartSec), outSec: right.sourceOutSec };
+    delete after.fadeInSec;
+    clips.push(after);
+  }
+  return normalizeTimelineSpec({ ...current, clips: clips.concat(current.clips.slice(last + 1)) });
 }
 
 export function validateTimelineSpec(value: unknown): boolean {

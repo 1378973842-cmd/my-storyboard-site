@@ -207,9 +207,50 @@ type ExtractOptions = {
   projectRoot: string;
   access: MediaAccess;
   sourceVideoPath: string;
-  frames?: 'last' | 'first' | 'index';
+  frames?: 'last' | 'first' | 'index' | 'at_sec';
   frameIndex?: number;
+  atSec?: number;
+  boundary?: 'at' | 'before';
 };
+
+// 两条工具入口统一解析，不能把定点抽帧静默降级为尾帧。
+export function frameSelection(args: Record<string, unknown>): Pick<ExtractOptions, 'frames' | 'frameIndex' | 'atSec' | 'boundary'> {
+  const frames = args.frames === 'first' || args.frames === 'index' || args.frames === 'at_sec' ? args.frames : 'last';
+  if (frames !== 'at_sec') return { frames, frameIndex: Number(args.frameIndex) || 0 };
+  if (typeof args.atSec !== 'number' || !Number.isFinite(args.atSec) || args.atSec < 0) throw new Error('at_sec 需要非负秒数 atSec');
+  if (args.boundary !== undefined && args.boundary !== 'at' && args.boundary !== 'before') throw new Error('boundary 仅支持 at 或 before');
+  return { frames, atSec: args.atSec, boundary: args.boundary === 'before' ? 'before' : 'at' };
+}
+
+/** 按解码后的显示顺序选帧。用整数时间戳与流时基换算，避免平均帧率和小数秒舍入误判切点。 */
+async function locateFrame(input: string, atSec: number | undefined, before: boolean, signal: AbortSignal) {
+  const stdout = await runMediaProcess(FFPROBE, [
+    '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'frame=best_effort_timestamp:stream=time_base,start_pts',
+    '-of', 'json', ...LOCAL_MEDIA_ARGS, input,
+  ], 120_000, signal);
+  const { frames, streams } = JSON.parse(stdout) as {
+    frames: { best_effort_timestamp?: number }[];
+    streams: { time_base: string; start_pts?: number }[];
+  };
+  if (!frames?.length) throw new Error('未探测到可解码的视频帧');
+  if (atSec === undefined) return frames.length - 1;
+  const [num, den] = streams[0].time_base.split('/').map(Number);
+  const origin = streams[0].start_pts ?? frames[0].best_effort_timestamp;
+  if (!(num > 0 && den > 0) || !Number.isSafeInteger(origin)) throw new Error('无法确定视频时间基准');
+  let index = -1;
+  for (const [i, frame] of frames.entries()) {
+    const pts = frame.best_effort_timestamp;
+    if (!Number.isSafeInteger(pts)) throw new Error('缺少可靠的帧时间戳');
+    const time = (pts! - origin!) * num / den;
+    if (time >= atSec) {
+      if (!before) return i;
+      break;
+    }
+    index = i;
+  }
+  if (before && index >= 0) return index;
+  throw new Error('指定边界没有可用帧，请核对 atSec 和 boundary');
+}
 
 export function extractVideoFrame(params: ExtractOptions) {
   const signal = mediaDeadline(params.access.signal, 180_000);
@@ -220,27 +261,39 @@ async function extractVideoFrameUnlocked(params: ExtractOptions, signal: AbortSi
   const input = resolveUploadsMediaPath(params.projectRoot, params.sourceVideoPath, params.access);
   await assertFfmpegAvailable(signal);
   const info = await probe(input, signal);
-  const mode = params.frames || 'last';
-  const index = Math.max(0, Math.floor(Number(params.frameIndex) || 0));
-  const ext = 'png';
-  const filename = outputName('frame', ext);
+  const { frames: mode, frameIndex, atSec, boundary } = frameSelection(params);
+  let index = mode === 'first' ? 0 : Math.max(0, Math.floor(frameIndex || 0));
+  let tailFallback = false;
+  if (mode === 'last' || mode === 'at_sec') {
+    try {
+      index = await locateFrame(input, atSec, boundary === 'before', signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (mode !== 'last') throw error;
+      // 帧表过大或不可读时，解码尾窗至 EOF，单图覆盖保留最后一帧。
+      tailFallback = true;
+    }
+  }
+  const filename = outputName('frame', 'png');
   const output = path.join(outDir(params.projectRoot), filename);
   const args = ['-y', ...LOCAL_MEDIA_ARGS];
-  if (mode === 'last') {
-    args.push('-sseof', '-0.1', '-i', input, '-frames:v', '1', '-q:v', '2');
-  } else if (mode === 'first') {
-    args.push('-i', input, '-frames:v', '1', '-q:v', '2');
-  } else {
-    args.push('-i', input, '-vf', `select=eq(n\\,${index})`, '-vsync', '0', '-frames:v', '1', '-q:v', '2');
+  if (tailFallback) args.push('-ss', String(Math.max(0, info.duration - 1)));
+  args.push('-i', input, '-map', '0:v:0');
+  if (tailFallback) args.push('-vsync', '0', '-update', '1');
+  else {
+    if (index) args.push('-vf', `select=eq(n\\,${index})`, '-vsync', '0');
+    args.push('-frames:v', '1');
   }
-  args.push(output);
+  args.push('-q:v', '2', output);
+  const label = mode === 'first' ? '首帧参考' : mode === 'last' ? '尾帧参考' : '定格帧参考';
+  const title = label + ' · ' + (params.sourceVideoPath.split('/').pop() || 'video');
   const imageUrl = `/uploads/canvas/${filename}`;
   try {
     await runMediaProcess(FFMPEG, args, 180_000, signal);
     signal.throwIfAborted();
     if (!statSync(output).size) throw new Error('未提取到可用帧');
     registerDerivedFile(imageUrl, params.access);
-    return { imageUrl, width: info.width, height: info.height, filePath: output };
+    return { imageUrl, width: info.width, height: info.height, filePath: output, title };
   } catch (error) {
     rmSync(output, { force: true });
     throw error;
@@ -572,12 +625,14 @@ export const postProductionTools = [
     type: 'function' as const,
     function: {
       name: 'extract_video_frames',
-      description: '仅用于多段视频续拍时提取首/尾帧并在画布新建参考图节点；禁止在视频质检、看片评价时调用（质检只用 view_video 或 frame_grid，不得往画布新增图片节点）。',
+      description: '用于续拍或局部返修时提取边界帧并在画布新建参考图节点；禁止在视频质检、看片评价时调用（质检只用 view_video 或 frame_grid，不得往画布新增图片节点）。',
       parameters: {
         type: 'object',
         properties: {
           sourceVideoPath: { type: 'string', description: '/uploads/... video path' },
-          frames: { type: 'string', enum: ['last', 'first', 'index'] },
+          frames: { type: 'string', enum: ['last', 'first', 'index', 'at_sec'] },
+          atSec: { type: 'number', minimum: 0, description: 'at_sec 必填，源视频内部秒数' },
+          boundary: { type: 'string', enum: ['at', 'before'], default: 'at', description: 'at 取时间戳大于等于 atSec 的第一帧，before 取严格早于 atSec 的最后一帧' },
           frameIndex: { type: 'number' },
         },
         required: ['sourceVideoPath'],
@@ -588,7 +643,7 @@ export const postProductionTools = [
     type: 'function' as const,
     function: {
       name: 'composite_video',
-      description: '默认免费本地剪辑。eraseSubtitles=true 优先复用同版净片，只有经用户授权才会将缺少净片的原片发往 RunningHub 付费擦除。legacy 传 videoList；save_project 保存工程后可继续检查或 export；export 按 projectNodeId 导出，若同时传 timelineSpec 则先保存。',
+      description: '默认免费本地剪辑。eraseSubtitles=true 优先复用同版净片，只有经用户授权才会将缺少净片的原片发往 RunningHub 付费擦除。legacy 传 videoList；save_project 保存工程后可继续检查或 export；export 按 projectNodeId 导出，可附完整 timelineSpec 或局部 timelinePatch，成功后原子写回。',
       parameters: {
         type: 'object',
         properties: {
@@ -602,6 +657,20 @@ export const postProductionTools = [
           expectedRevision: { type: 'integer', minimum: 1 },
           title: { type: 'string' },
           width: { type: 'integer' }, height: { type: 'integer' }, fps: { type: 'number' },
+          timelinePatch: {
+            type: 'object',
+            description: '仅 save_project/export 更新已有工程。必传 projectNodeId 和当前 expectedRevision，与 timelineSpec 互斥。replace_clip 按 clipId 整段替换，保留未指定的混音及原声偏移。replace_range 按成片半开区间替换，默认等时长。原音轨和字幕保持成片轴绝对时间。',
+            properties: {
+              mode: { type: 'string', enum: ['replace_clip', 'replace_range'] },
+              clipId: { type: 'string', description: 'replace_clip 必填' },
+              outputStartSec: { type: 'number', minimum: 0, description: 'replace_range 必填，含起点' },
+              outputEndSec: { type: 'number', minimum: 0, description: 'replace_range 必填，不含终点' },
+              allowDurationChange: { type: 'boolean', default: false, description: '仅 replace_range，允许变长或缩短' },
+              sourceNodeId: { type: 'string' }, inSec: { type: 'number', default: 0 }, outSec: { type: 'number' },
+              audioOffsetSec: { type: 'number' }, volume: { type: 'number', minimum: 0 }, decibel: { type: 'number', minimum: -60, maximum: 20 },
+              fadeInSec: { type: 'number', minimum: 0 }, fadeOutSec: { type: 'number', minimum: 0 },
+            }, required: ['mode', 'sourceNodeId'],
+          },
           timelineSpec: {
             type: 'object', description: '完整工程。clips 顺序为剪入顺序，允许重复使用素材；负出入点相对片尾。',
             properties: {
