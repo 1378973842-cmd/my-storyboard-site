@@ -100,8 +100,8 @@ export function videoIssue(c: VideoCapability, p: VideoOptions, counts?: { image
   }
   const resolution = p.resolution ?? c.defaultResolution;
   if (!c.resolutions.includes(resolution)) return `${c.label} 分辨率仅支持 ${c.resolutions.join(' / ')}`;
-  const duration = p.duration ?? 5;
-  if (String(duration) !== c.smart && (!Number.isInteger(Number(duration)) || Number(duration) < c.min || Number(duration) > c.max))
+  const duration = String(p.duration ?? 5);
+  if (duration !== c.smart && (!Number.isInteger(Number(duration)) || Number(duration) < c.min || Number(duration) > c.max))
     return `${c.label} 时长须为 ${c.min}–${c.max} 秒${c.smart ? ' 或智能' : ''}`;
   const mode = c.family === 'happywan' ? p.referenceTaskType : p.omniReferenceTaskType;
   if (mode && !c.modes?.includes(mode)) return '不支持当前视频任务模式';
@@ -119,9 +119,10 @@ export function videoIssue(c: VideoCapability, p: VideoOptions, counts?: { image
   return '';
 }
 
-export function clipDurationIssue(c: VideoCapability, seconds: number[], kind: string) {
+export function clipDurationIssue(c: VideoCapability, seconds: number[], kind: string, mode?: string) {
   if (!c.maxTotalSeconds) return '';
-  const min = c.minClipSeconds ?? 0;
+  const editVideo = c.family === 'seedance' && mode === 'edit' && (kind === '视频' || kind === 'video');
+  const min = editVideo ? 4 : c.minClipSeconds ?? 0;
   if (seconds.some(n => !Number.isFinite(n) || n <= 0 || n < min || n > c.maxTotalSeconds!))
     return `请检查参考${kind}时长，单段${min ? '至少 ' + min + ' 秒，' : ''}最多 ${c.maxTotalSeconds} 秒`;
   return seconds.reduce((a, b) => a + b, 0) > c.maxTotalSeconds ? `参考${kind}总时长不能超过 ${c.maxTotalSeconds} 秒` : '';

@@ -8,14 +8,17 @@ const endpoints: Record<string, [string, string]> = {
 
 export function seedanceGlobal({ model, p, common, images, videoUrls, audioUrls }: VideoJob) {
   const [override, path] = endpoints[model.id];
+  const mode = p.omniReferenceTaskType ?? 'auto';
   return {
     path: process.env[override]?.trim() || path,
     body: {
-      ...common, ratio: p.aspect_ratio ?? 'adaptive', imageUrls: images.map(i => i.url), videoUrls, audioUrls,
+      ...common, duration: mode === 'edit' ? '-1' : common.duration,
+      ratio: mode === 'edit' || mode === 'extend' ? 'adaptive' : p.aspect_ratio ?? 'adaptive',
+      imageUrls: images.map(i => i.url), videoUrls, audioUrls,
       generateAudio: p.generate_audio ?? true, realPersonMode: p.real_person_mode ?? true,
       conversionSlots: p.conversionSlots ?? ['all'], returnLastFrame: p.returnLastFrame ?? false,
       bitrateMode: p.bitrateMode ?? 'standard', seed: p.seed, outputFormat: p.outputFormat ?? 'mp4',
-      omniReferenceTaskType: p.omniReferenceTaskType ?? 'auto',
+      omniReferenceTaskType: mode,
       ...(model.previewUpgrade ? { draft: p.draft ?? false } : {}),
     },
   };

@@ -17,7 +17,7 @@ import { checkedUploadPath, probeLocalVideo, probeTimelineDuration, discardDeriv
 import { exportCanvasTimeline } from '../../../services/timelineExport.js';
 import { originalVideoId, timelineSourceVersion, currentTimelineOutput, normalizeTimelineCaptions, normalizeTimelineSpec,
   patchTimelineSpec, type TimelinePatch, reviseTimeline, timelineSourceKind, timelineSourceUrl, type TimelineProject, type TimelineSpec } from '../../../lib/timelineSpec.js';
-import { videoCapability, videoIssue } from '../../../lib/videoModelCapabilities.js';
+import { clipDurationIssue, videoCapability, videoIssue, type VideoCapability } from '../../../lib/videoModelCapabilities.js';
 import { groundedSearch } from '../core/groundedSearch.js';
 import { computeCanvasAutoLayout, markReplacedNodeDeprecated, positionCreatedNodes, resolveLanePosition } from '../core/canvasLayout.js';
 import { planAssetGroups, type AssetNode, type CreatedAsset } from '../core/assetGrouping.js';
@@ -580,6 +580,64 @@ async function importLibraryAssetNodeHandler(ctx: LiveToolContext, args: Record<
   return { content: JSON.stringify({ ok: true, nodeId: node.id, title: node.title, type: 'image', runStatus: 'done' }) };
 }
 
+function hasVideoEditIntent(prompt: unknown): boolean {
+  const text = String(prompt ?? '').replace(/\s+/g, '');
+  if (/延长|延续|续写|续拍|续接|扩展视频|(?:不|不要|禁止|无需|不得)(?:编辑|替换|删除|去掉|移除)/.test(text)) return false;
+  return /唯一母版|编辑@?(?:原|参考)?视频|原视频[^。！？]{0,80}(?:替换|删除|去掉|移除)/.test(text)
+    || /(?:替换|删除|去掉|移除)[^。！？]{0,80}(?:保持不变|保持原样|完全保持)/.test(text)
+    || /仅做一项局部替换/.test(text) && /完全复刻参考视频/.test(text);
+}
+
+type SeedEditCheck = { cap: VideoCapability; targetId: unknown; refs: NodeRow[] };
+
+// 在临时 ID 和新入边解析后，用合并后的配置判断模式，只将纠偏字段写入本批待提交的对象。
+function normalizeAgentVideo(target: NodeRow, patch: NodeRow, nodes: NodeRow[], connections: NodeRow[], checks: SeedEditCheck[]) {
+  const params = { ...target, ...patch };
+  const cap = videoCapability(params.model);
+  if (!cap || (cap.family !== 'seedance' && cap.family !== 'happywan')) return '';
+  const seed = cap.family === 'seedance';
+  if (seed && params.duration === -1) patch.duration = '-1';
+  const key = seed ? 'omniReferenceTaskType' : 'referenceTaskType';
+  let mode = params[key];
+  const ids = new Set(connections.filter(e => e.to === target.id).map(e => e.from));
+  if (Array.isArray(params.referenceVideoNodeIds)) params.referenceVideoNodeIds.forEach(id => ids.add(id));
+  const refs = nodes.filter(n => ids.has(n.id) && timelineSourceKind(n) === 'video');
+  let warning = '';
+  if ((mode == null || mode === '' || mode === 'auto') && refs.length && hasVideoEditIntent(params.prompt)) {
+    mode = patch[key] = 'edit';
+    warning = cap.label + ' 已根据参考视频和提示词自动切换为编辑模式，并适配画幅与智能时长。';
+  }
+  if (mode === 'edit' || (seed && mode === 'extend')) patch.aspectRatio = patch.ratio = 'adaptive';
+  if (mode === 'edit') {
+    patch.duration = cap.smart;
+    if (seed && refs.length) checks.push({ cap, targetId: target.id, refs });
+  }
+  return warning;
+}
+
+async function checkSeedEditClips(ctx: LiveToolContext, doc: ReturnType<typeof readCanvasDoc>, checks: SeedEditCheck[]) {
+  // 上游节点可能尚未生成。只探测已落地且有归属的素材，不把生成参数 duration 当作实长。
+  const durations = new Map<string, number>();
+  const watched = new Set<unknown>();
+  for (const { cap, targetId, refs } of checks) {
+    watched.add(targetId);
+    const seconds: number[] = [];
+    for (const ref of refs) {
+      watched.add(ref.id);
+      const url = timelineSourceUrl(ref);
+      if (!/^(?:https?:\/\/[^/]+)?\/uploads\//i.test(url)) continue;
+      if (!durations.has(url)) durations.set(url, await probeTimelineDuration(ctx.visionRoot, url, ctx));
+      seconds.push(durations.get(url)!);
+    }
+    const issue = clipDurationIssue(cap, seconds, '视频', 'edit');
+    if (issue) throw new Error(issue);
+  }
+  const inputs = (d: typeof doc) => [d.nodes.filter(n => watched.has(n.id)), d.connections.filter(e => watched.has(e.to))];
+  if (durations.size && !isDeepStrictEqual(inputs(doc), inputs(readCanvasDoc(ctx)))) {
+    throw new CanvasWriteConflict('探测期间视频节点或参考连线已变化，请重新读取画布。');
+  }
+}
+
 function validateAgentVideo(params: Record<string, unknown>) {
   const cap = videoCapability(params.model);
   if (!cap) throw new Error('不支持的视频模型 ' + String(params.model));
@@ -661,7 +719,10 @@ function collectReferencedNodeIds(params: Record<string, unknown>, idMap: Record
       return resolved === key ? token : `{{${resolved}}}`;
     });
   }
-  for (const field of REFERENCE_LISTS) {
+  // 新建视频可直接给出参考视频 ID，沿用同一套临时 ID 解析和连线去重，不开放更新媒体引用。
+  const family = params.type === 'video' ? videoCapability(params.model)?.family : undefined;
+  const lists = family === 'seedance' || family === 'happywan' ? [...REFERENCE_LISTS, 'referenceVideoNodeIds'] : REFERENCE_LISTS;
+  for (const field of lists) {
     const list = params[field];
     if (list === undefined) continue;
     if (!Array.isArray(list) || list.some(id => typeof id !== 'string' || !id.trim())) {
@@ -822,7 +883,6 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
     if (type === 'video') syncVideoRatioFields(node);
     const normalizedModel = normalizeCreatedNodeModel(type, params.model);
     node.model = normalizedModel.model;
-    if (type === 'video') validateAgentVideo(node);
     if (normalizedModel.warning) modelWarnings.set(id, normalizedModel.warning);
     if (raw.tempId) {
       const alias = String(raw.tempId);
@@ -836,9 +896,17 @@ async function createCanvasNodesHandler(ctx: LiveToolContext, args: Record<strin
   }
   const resolvedIdMap = { ...ctx.turnIdMap, ...idMap };
   const autoEdges: Array<Record<string, unknown>> = [];
+  const checks: SeedEditCheck[] = [];
   for (const node of created) {
-    autoEdges.push(...appendAutoReferenceEdges(nodes, connections, String(node.id || ''), node, resolvedIdMap, doc.nodes));
+    const id = String(node.id);
+    autoEdges.push(...appendAutoReferenceEdges(nodes, connections, id, node, resolvedIdMap, doc.nodes));
+    if (node.type === 'video') {
+      const warning = normalizeAgentVideo(node, node, nodes, connections, checks);
+      if (warning) modelWarnings.set(id, [modelWarnings.get(id), warning].filter(Boolean).join('；'));
+      validateAgentVideo(node);
+    }
   }
+  if (checks.length) await checkSeedEditClips(ctx, doc, checks);
   positionCreatedNodes(created, doc.nodes, connections, ctx.resolveCleanNodePosition);
   requests.forEach(({ replacedId }, index) => {
     if (!replacedId) return;
@@ -1055,8 +1123,10 @@ function trackRunConfig(target: Record<string, unknown>, patch: Record<string, u
 }
 
 async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
-  const { nodes, connections: existing } = readCanvasDoc(ctx);
-  const connections = [...existing];
+  const doc = readCanvasDoc(ctx);
+  const { nodes } = doc;
+  const connections = [...doc.connections];
+  const warnings: Array<{ id: string; warning: string }> = [];
   const executingNodeIds = new Set<string>();
   if (ctx.db) {
     try {
@@ -1114,7 +1184,6 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
         patch.model = cap.id;
         if (cap.id !== target.model && !('resolution' in patch)) patch.resolution = cap.defaultResolution;
       }
-      validateAgentVideo({ ...target, ...patch, model: patch.model ?? target.model ?? 'hailuo-h3' });
     }
     if (
       String(target.type || '') === 'image'
@@ -1131,10 +1200,17 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
   }
   if (planned.length) {
     const autoEdges: Array<Record<string, unknown>> = [];
-    for (const item of planned) {
-      autoEdges.push(...appendAutoReferenceEdges(nodes, connections, item.targetId, item.patch, ctx.turnIdMap));
-      trackRunConfig(item.target, item.patch);
+    const checks: SeedEditCheck[] = [];
+    for (const { target, targetId, patch } of planned) {
+      autoEdges.push(...appendAutoReferenceEdges(nodes, connections, targetId, patch, ctx.turnIdMap));
+      if (target.type === 'video') {
+        const warning = normalizeAgentVideo(target, patch, nodes, connections, checks);
+        if (warning) warnings.push({ id: targetId, warning });
+        validateAgentVideo({ ...target, ...patch, model: patch.model ?? target.model ?? 'hailuo-h3' });
+      }
+      trackRunConfig(target, patch);
     }
+    if (checks.length) await checkSeedEditClips(ctx, doc, checks);
     const ops: CanvasPatchOp[] = planned.map((item) => ({
       op: 'patch_node',
       nodeId: item.targetId,
@@ -1154,7 +1230,7 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
     }
     ctx.notifyCanvasMutation(patched.nodes, patched.connections, patched.updated_at);
   }
-  return { content: JSON.stringify({ ok: true, idMap: {}, createdNodes: [], updatedNodeIds: planned.map((item) => item.targetId) }) };
+  return { content: JSON.stringify({ ok: true, idMap: {}, createdNodes: [], updatedNodeIds: planned.map((item) => item.targetId), ...(warnings.length ? { warnings } : {}) }) };
 }
 
 async function arrangeCanvasLayoutHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {

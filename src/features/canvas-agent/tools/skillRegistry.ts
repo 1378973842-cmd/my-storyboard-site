@@ -229,7 +229,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
                 nodeType: { type: 'string', enum: [...AGENT_CREATABLE_NODE_TYPES] },
                 assetKind: { type: 'string', enum: ['character', 'scene', 'prop', 'audio', 'shot', 'delivery'], description: '可选的资产归属类别提示。' },
                 groupLabel: { type: 'string', description: '仅在按场次或段落细分镜头制作组时填写，如「第1场 · 雨夜门口」。' },
-                initialParams: { type: 'object', additionalProperties: true },
+                initialParams: { type: 'object', additionalProperties: true, description: 'Seedance 视频编辑须传 omniReferenceTaskType: "edit"（自动适配 aspectRatio: "adaptive"、duration: "-1"，编辑源视频需 4–30s），HappyWan 视频编辑须传 referenceTaskType: "edit"（自动适配 aspectRatio: "adaptive"、duration: "auto"）。' },
                 position: objectSchema(
                   { x: { type: 'number' }, y: { type: 'number' } },
                   ['x', 'y'],
@@ -275,7 +275,7 @@ export const coreCanvasTools: AIToolDefinition[] = [
             items: objectSchema(
               {
                 nodeId: nodeRef,
-                patch: { type: 'object', additionalProperties: true },
+                patch: { type: 'object', additionalProperties: true, description: 'Seedance 视频编辑须传 omniReferenceTaskType: "edit"（自动适配 aspectRatio: "adaptive"、duration: "-1"，编辑源视频需 4–30s），HappyWan 视频编辑须传 referenceTaskType: "edit"（自动适配 aspectRatio: "adaptive"、duration: "auto"）。' },
               },
               ['nodeId', 'patch'],
             ),

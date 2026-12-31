@@ -19018,6 +19018,86 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
   inspect(bgmOnly.videoUrl, 96, 64, '30/1');
   console.log('[P1.1b] 8s + 2s 混音、限幅后 MP4', seconds, 's, AAC, 128x72 @25');
 
+  async function checkVideoEditModes() {
+    const { clipDurationIssue } = await import('../../lib/videoModelCapabilities.js');
+    const { seedanceGlobal } = await import('../../services/runningHubSeedanceGlobal.js');
+    const seed = videoCapability('seedance-2.5-global')!, wan = videoCapability('happywan-standard')!;
+    const edit = { omniReferenceTaskType:'edit' };
+    for (const duration of [-1, '-1']) assert.equal(videoIssue(seed, { ...edit, duration }), '');
+    assert.match(clipDurationIssue(seed,[3.999],'视频','edit'), /至少 4 秒/);
+    assert.equal(clipDurationIssue(seed,[4,26],'视频','edit'), '');
+    assert.match(clipDurationIssue(seed,[4,27],'视频','edit'), /总时长/);
+    assert.match(clipDurationIssue(seed,[30.01],'视频','edit'), /最多 30 秒/);
+    assert.equal(clipDurationIssue(seed,[2.5],'视频','reference'), '');
+    assert.equal(clipDurationIssue(seed,[2],'音频','edit'), '');
+    assert.equal(clipDurationIssue(wan,[2],'视频','edit'), '');
+    const common = { prompt:'测试', duration:'5', resolution:'720p', watermark:false };
+    for (const [mode,ratio,duration] of [['edit','adaptive','-1'],['extend','adaptive','5'],['reference','16:9','5']]) {
+      const { body } = seedanceGlobal({ model:seed, common, images:[], videoUrls:[video], audioUrls:[],
+        p:{ omniReferenceTaskType:mode, aspect_ratio:'16:9', duration:5 } });
+      assert.deepEqual([body.omniReferenceTaskType,body.ratio,body.duration],[mode,ratio,duration]);
+    }
+
+    const source = '/uploads/canvas/video-edit-4s.mp4';
+    execFileSync(ffmpeg,['-v','error','-f','lavfi','-i','color=s=96x64:r=24:d=4','-c:v','libx264',file(source)]);
+    recordFileOwnership(db,source,userId);
+    const canvasId = createCanvas({title:'视频编辑模式'},{userId}).id;
+    const thread = createCanvasAgentConversation(db,userId,canvasId,'视频编辑模式');
+    saveCanvas(canvasId,{nodes:[
+      {id:'four',type:'video',url:source,duration:1}, {id:'two',type:'video',url:video,duration:30},
+    ],connections:[]},{userId});
+    const { read, nodes, ctx, run } = timelineToolRunner(projectRoot,db,userId,canvasId,thread.id);
+    ctx.turnIdMap = {};
+    const tea = '唯一母版，仅将白色陶瓷咖啡杯替换为透明玻璃茶杯，其他内容完全保持';
+    const create = (tempId:string, params:object) => ({ tempId, nodeType:'video',
+      initialParams:{ model:seed.id, aspectRatio:'16:9', duration:5, prompt:'参考构图生成新镜头', ...params } });
+    const refs = { referenceVideoNodeIds:['four'] };
+    const result = await run({ nodes:[
+      create('explicit',{ ...refs,...edit }), create('smart',{ duration:-1 }),
+      create('tea',{ ...refs,prompt:tea,model:'seedance-2.5',resolution:'480p' }),
+      create('local',{ prompt:'参考视频 {{four}}，仅做一项局部替换：白瓷杯换成玻璃杯。除此之外完全复刻参考视频。' }),
+      create('ordinary',{ prompt:'参考 {{four}} 的构图和节奏生成新镜头' }),
+      create('reference',{ ...refs,prompt:tea,omniReferenceTaskType:'reference' }),
+      create('longer',{ ...refs,prompt:'唯一母版，向后延长五秒，续写剧情' }),
+      create('extend',{ ...refs,omniReferenceTaskType:'extend',prompt:tea }),
+      create('noVideo',{ prompt:tea }),
+      create('negative',{ ...refs,prompt:'不编辑视频，只参考它的构图生成新镜头' }),
+      create('wan',{ model:wan.id,referenceTaskType:'edit',referenceVideoNodeIds:['two'] }),
+      create('wanAuto',{ ...refs,model:wan.id,referenceTaskType:'auto',prompt:'编辑@视频1' }),
+      create('short',{ referenceVideoNodeIds:['two'],omniReferenceTaskType:'reference' }),
+    ] },'create_canvas_nodes');
+    const id = (key:string) => result.idMap[key];
+    const config = (key:string) => {
+      const n: Record<string, unknown> = nodes().find(n => n.id === id(key))!;
+      assert.equal(videoIssue(videoCapability(n.model)!,n),'',key);
+      return [n.omniReferenceTaskType ?? n.referenceTaskType,n.aspectRatio,n.ratio,n.duration];
+    };
+    const corrected = ['edit','adaptive','adaptive','-1'];
+    for (const key of ['explicit','tea','local']) assert.deepEqual(config(key),corrected);
+    for (const key of ['wan','wanAuto']) assert.deepEqual(config(key),['edit','adaptive','adaptive','auto']);
+    for (const key of ['ordinary','longer','noVideo','negative']) assert.deepEqual(config(key),[undefined,'16:9','16:9',5]);
+    assert.deepEqual(config('reference'),['reference','16:9','16:9',5]);
+    assert.deepEqual(config('extend'),['extend','adaptive','adaptive',5]);
+    assert.deepEqual(config('smart'),[undefined,'16:9','16:9','-1']);
+    assert.match(result.warnings.find((w:{id:string}) => w.id === id('tea')).warning,/规范为.*自动切换为编辑模式/);
+    const update = (key:string,patch:object) => run({ updates:[{ nodeId:id(key),patch }] },'update_node_config');
+    const changed = await update('ordinary',{prompt:'原视频中移除路人',omniReferenceTaskType:'auto'});
+    assert.match(changed.warnings[0].warning,/自动切换为编辑模式/);
+    assert.deepEqual(config('ordinary'),corrected);
+    await update('reference',{...edit,ratio:'9:16',duration:5});
+    assert.deepEqual(config('reference'),corrected);
+    await update('wan',{duration:5,aspectRatio:'16:9'});
+    assert.deepEqual(config('wan'),['edit','adaptive','adaptive','auto']);
+    const before = read();
+    await assert.rejects(update('short',edit),/至少 4 秒/);
+    await assert.rejects(run({ nodes:[create('unused',{}),create('blocked',{prompt:tea,referenceVideoNodeIds:['two']})] },
+      'create_canvas_nodes'),/至少 4 秒/);
+    assert.deepEqual(read(),before);
+    assert.equal(ctx.turnIdMap.unused,undefined);
+    console.log('[P5.2c] 茶杯返修、显式/推断编辑、普通参考与延长、智能时长、2s/4s 实长、拒绝整批写入、RunningHub 请求体 PASS');
+  }
+  await checkVideoEditModes();
+
   async function checkTimelinePatchTools() {
     const colors = '/uploads/canvas/boundary.mp4', privateUrl = '/uploads/canvas/private-cut.mp4';
     // 每帧亮度唯一，相邻帧相差至少 47；用源文件逐帧解码后的像素作基准。
