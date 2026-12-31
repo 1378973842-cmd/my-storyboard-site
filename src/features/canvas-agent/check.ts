@@ -783,6 +783,18 @@ async function checkPlanApproval() {
     captureThinking: () => {}, visibleText: () => '', closingPrompt: '', hadToolExecution: () => false,
     executeTool: async () => assert.fail('纠偏期间不得执行同批写操作'),
   };
+  const emptyPlan = await runLiveReactEngine({
+    ...retryDeps, planIntent: true, first: response([ask([{}])]),
+    async callTurnModel(history, useTools, _signal, _thinking, feedback) {
+      assert.ok(useTools && feedback?.failed && feedback.repairPlan && !feedback.repairAsk);
+      const failure = JSON.parse(String(history.at(-1)?.content));
+      assert.equal(failure.code, 'INVALID_PLAN_BATCH');
+      assert.match(failure.error, /"mode":"plan".*"context".*"spec"/);
+      return response([ask([plan])]);
+    },
+  });
+  assert.equal(emptyPlan.stopReason, 'ask');
+  assert.equal(emptyPlan.usedActionRounds, 1);
   const broken = { id:'broken', function:{name:'ask_user', arguments:'{"cards":['} };
   const noRepair = async () => assert.fail('混批或预算不足时禁止重试');
   for (const batch of [[create, broken], [broken, trigger], [broken, { id:'missing', function:{name:'',arguments:'{}'} }]]) {
@@ -809,7 +821,7 @@ async function checkPlanApproval() {
         assert.equal(msg.role, 'tool');
         const failure = JSON.parse(String(msg.content));
         assert.equal(failure.code, 'INVALID_ASK_CARDS');
-        assert.match(failure.error, /options.*upload.*single.*multiple.*multi/);
+        assert.match(failure.error, /options.*upload.*single.*multiple.*multi.*"mode":"plan".*"context".*"spec"/);
       }
       return response([ask([{ mode: 'upload', required: true }])]);
     },
@@ -909,7 +921,7 @@ async function checkPlanApproval() {
     assert.equal(result.stopReason, 'none');
   }
   const route = readFileSync('src/features/canvas-agent/server/registerCanvasAgentRoutes.ts', 'utf8');
-  assert.match(route, /splitPlanFirst \|\| feedback\?\.repairPlan\s*\? allCanvasAITools\.filter\(tool => tool\.function\.name === 'ask_user'\)/);
+  assert.match(route, /const projectPlan = .*feedback\?\.repairPlan;[^]*?\|\| projectPlan\s*\? allCanvasAITools\.filter\(tool => tool\.function\.name === 'ask_user'\)/);
   assert.match(route, /onBatchChecked:[^]*?if \(issue\)[^]*?state: 'dismissed'[^]*?return;\s*\}\s*if \(calls\.some[^\n]*terminalToolSeen = true/);
   assert.doesNotMatch(route, /if \(kept\.some[^\n]*terminalToolSeen = true/);
   assert.match(readFileSync('src/features/canvas-agent/server/liveReactEngine.ts', 'utf8'), /deps\.maxToolRounds \?\? 12/);
@@ -1168,7 +1180,7 @@ function checkAssetCreationAndApproval() {
   assert.equal(savedLead, opening);
   assert.equal(finalTraceContent(savedLead, lead.traceBlocks), '');
   assert.equal(planOpeningText({ content: opening }, '其他文本'), opening);
-  for (const text of ['本次仅修改参数，未提交生成；确认后我再发起运行审批。','尚未开始生成，等你决定。','确认后再发起审批。']) {
+  for (const text of ['本次仅修改参数，未提交生成；确认后我再发起运行审批。','尚未开始生成，等你决定。','确认后再发起审批。','好的，本次未生成，原节点保持不变。']) {
     assert.equal(rejectedRunReply(text, ''), text);
   }
   const reply = '好，先不生成。三个节点都保留了。';
@@ -13674,6 +13686,20 @@ try {
             .map(n => n.type).sort(), ['image', 'text']);
           await start().chat({ model, message: '参考这张图，不要出执行计划，只分析画面。' }, '仅分析画面。');
           assert.ok(!requests.at(-1)!.system.includes('覆盖默认的「≤15 秒不发计划卡」'));
+          assert.ok(requests.at(-1)!.tools.length > 1);
+          await start().chat({ model, message: '拍一条 10 秒横屏雨夜短片，不要出执行计划。' }, '好的。');
+          assert.ok(requests.at(-1)!.tools.length > 1);
+          assert.doesNotMatch(requests.at(-1)!.system, /单段执行计划 · 待确认/);
+          const cited = start();
+          saveCanvas(cited.thread.canvas_id, { nodes: [{ id: kitId, type:'image', url }], connections: [] }, { userId });
+          await cited.chat({ model:'auto', message:'{{img_kit}} 拍一条 10 秒竖屏产品短片，先出执行计划。' }, [
+            { name:'view_image', args:{nodeIds:[kitId], detail:'high'} },
+            { name:'ask_user', args:{cards:[{}]} },
+            { name:'ask_user', args:{cards:[kit]} },
+          ]);
+          for (const hop of requests.slice(-3,-1)) assert.ok(hop.tools.some(t => t.function.name === 'view_image'));
+          assertPlan(requests.at(-1)!, 'split', false);
+          assert.deepEqual(cited.askEvents[0][0].spec, kit.spec);
           requests.length = 0;
           console.log('[P4.5 A] 带图计划两跳 Pro/high，保留看图工具，单张计划卡 SSE 与落库一致，拒计划无覆盖 PASS');
           const { chat, thread } = start();
@@ -13707,6 +13733,49 @@ try {
           const regular = (request: typeof requests[number]) =>
             assert.deepEqual(request.tools.find(t => t.function.name === 'ask_user')!.function.parameters, originalAsk.function.parameters);
           regular(requests[2]);
+          // U9 真机原话，第一跳 JSON 可解析但 cards 只有空对象。两跳均截取真实出站 Schema。
+          for (const {message, context, spec} of [
+            {
+              message: '帮我规划一条 30 秒的 16:9 电影感科幻短片：冷峻女宇航员「林岚」和一只会发光的机械小狐狸，在红色火星遗迹里发现古代星门，穿过去来到暴雨霓虹的赛博东京街头。要有角色一致性，先出执行计划。',
+              context: '成片目标：林岚与机械狐狸穿越星门。主要步骤：固定角色，火星与东京各拍一段后拼接。交付规格：30 秒横屏。',
+              spec: { title:'火星星门', duration:30, ratio:'16:9', steps:[
+                {id:'shots', phase:'video', label:'拍摄', action:'拍摄火星与东京两段', count:2},
+                {id:'join', phase:'composite', label:'拼接', action:'在星门穿越处拼接两段'},
+              ] },
+            },
+            {
+              message: '帮我规划一条 15 秒 9:16 治愈系夜宵拉面馆短片：要有温暖的中文男声旁白（大概 25–30 字）、轻柔吉他 BGM，以及吸溜拉面和汤锅沸腾的环境音，先出执行计划。',
+              context: '成片目标：夜宵拉面馆。主要步骤：中文男声旁白配轻柔吉他、吸面和汤锅声。交付规格：15 秒竖屏。',
+              spec: { title:'夜宵拉面馆', duration:15, ratio:'9:16', steps:[
+                {id:'film', phase:'video', label:'短片', action:'制作有旁白和环境音的拉面馆短片', count:1},
+              ] },
+            },
+          ]) {
+            const session = start(), offset = requests.length;
+            await session.chat({model:'auto', message}, '先确认计划。', [{}, {mode:'plan', context, spec}]);
+            const hops = requests.slice(offset);
+            assert.equal(hops.length, 2);
+            assertPlan(hops[0], 'split', true);
+            assertPlan(hops[1], 'split', false);
+            const rows = guardDb.prepare('SELECT kind,name,ok,args_json,result_summary FROM canvas_agent_traces WHERE conversation_id=? ORDER BY seq')
+              .all(session.thread.id) as {kind:string; name:string; ok:number; args_json:string; result_summary:string}[];
+            assert.deepEqual(rows.map(r => [r.name, r.ok]), [[model,1],['ask_user',0],[model,1],['ask_user',1]]);
+            assert.deepEqual(JSON.parse(rows[1].args_json), {cards:[{}]});
+            assert.deepEqual(rows.filter(r => r.kind === 'tool').map(r => JSON.parse(r.result_summary).validCardCount), [0,1]);
+            assert.deepEqual(rows.filter(r => r.kind === 'llm').map(r => {
+              const hop = JSON.parse(r.args_json);
+              return [hop.requestedModel, hop.resolvedModel, hop.phase, hop.reasoningEffort];
+            }), [['auto',model,'plan','high'], ['auto',model,'repair','high']]);
+            const saved = listCanvasAgentMessages(guardDb, userId, session.thread.id).at(-1)!.metadata;
+            assert.ok(saved.askBinding && !saved.error && !saved.proposal);
+            assert.deepEqual(session.askEvents, [saved.asks]);
+            assert.deepEqual(session.askEvents[0].map(c => [c.mode, c.context, c.spec]), [['plan', context, spec]]);
+          }
+          // 仅首跳阶段标识为 plan，没有显式“执行计划”时，首跳不裁工具，空卡仍走计划修补。
+          await start().chat({model:'auto', message:'帮我规划一条 20 秒双人竹林对决短片。'}, '先确认安排。', [{}, plan]);
+          assert.ok(requests.at(-2)!.tools.length > 1);
+          assertPlan(requests.at(-1)!, 'split', false);
+          console.log('[U9b] 火星星门、夜宵拉面馆首跳与空卡纠偏均为专用计划 Schema，Pro/high，单卡完整规格落库 PASS');
           const single = start();
           const offset = requests.length;
           const spec = { title:'雨夜悬疑', duration:10, ratio:'9:16' };
@@ -13736,7 +13805,7 @@ try {
           await start().chat({model, message:'做个45秒国风广告片，高级一点'}, '先确认主体。', {question:'产品是什么？'});
           assert.equal(requests.at(-1)!.tools.length, 1);
           regular(requests.at(-1)!);
-          // B6：普通问卷首跳空卡，repairAsk 单独重提合法计划，不能被当成错误工具。
+          // 显式请求计划的新会话走专用投影，普通问卷的 repairAsk 仍能接收独立合法计划。
           const b6Message = '按最新三条约束，给我出一条 10 秒的执行计划。';
           const b6 = start();
           const before = requests.length;
@@ -13745,14 +13814,19 @@ try {
             [{}, {mode:'plan', title:'黑猫咖啡机开场', question:'执行计划', context, options:[]}]);
           const hops = requests.slice(before);
           assert.equal(hops.length, 2);
-          assert.ok(hops[0].tools.length > 1);
-          assert.deepEqual(hops[1].tools.map(t => t.function.name), ['ask_user']);
-          hops.forEach(regular);
+          hops.forEach(hop => assertPlan(hop, 'split', false));
+          const ordinary = start();
+          await ordinary.chat({model:'auto', message:'先问我需要确认的内容。'}, '请确认。', [{}, {mode:'plan', context}]);
+          const retry = requests.slice(-2);
+          assert.ok(retry[0].tools.length > 1);
+          assert.deepEqual(retry[1].tools.map(t => t.function.name), ['ask_user']);
+          retry.forEach(regular);
+          assert.equal(ordinary.askEvents[0][0].mode, 'plan');
           const saved = listCanvasAgentMessages(guardDb,userId,b6.thread.id).at(-1)!.metadata;
           assert.ok(saved.askBinding && !saved.error && !saved.proposal);
           assert.deepEqual(b6.askEvents, [saved.asks]);
           assert.deepEqual(b6.askEvents[0].map(c => [c.mode, c.context]), [['plan', context]]);
-          console.log('[P4.3c] B6 普通空卡修补后仅发一张计划卡，SSE 与落库一致，实拍限定描述通过');
+          console.log('[P4.3c] B6 和普通空卡修补后仅发一张计划卡，SSE 与落库一致，实拍限定描述通过');
           // 同一句话只有在本会话有单视频证据时才收窄。保留拒审和后续更新的真实消息结构。
           const replay = async (message: string, scope = 'single', requestedModel = 'auto', retry = false) => {
             const session = start();

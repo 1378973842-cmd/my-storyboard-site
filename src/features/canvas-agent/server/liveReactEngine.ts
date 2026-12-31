@@ -86,6 +86,12 @@ const additionalWork = /(?:再|另|又|同时)\s*(?:做|生成|制作|拍|出)|�
 const complexShot = /拆|转场|拼接|合成|剪辑|连续|分别|复杂|群像|一致性|配音/;
 const multipleOutputs = /(?:[两二三四五六七八九十2-9]|\d{2,})\s*(?:个?(?:镜|段|场|视频)|条|支)/;
 const asksForPlan = (text: string) => text.includes('计划');
+
+// plan 档也用于先问参考素材等任务。未要求计划的附加操作仍用普通问卷纠偏。
+export function expectsPlanCard(text: string, planPhase = false) {
+  return text.includes('执行计划') || (planPhase && (asksForPlan(text) || !additionalWork.test(text)));
+}
+
 function shotSpecs(text: string) {
   return {
     times: text.match(/[-\d.]+\s*(?:秒|s\b|分钟)/gi) ?? [],
@@ -221,6 +227,8 @@ export type LiveReactDeps = {
   guardUnfulfilledNarration?: boolean;
   canRequestTools?: () => boolean;
   planFirst?: boolean;
+  /** 常规规划或看图后提交计划，仅用于空卡纠偏，不限制首跳工具。 */
+  planIntent?: boolean;
   /** 自动验收时读取同轮逐图更新的状态，不复用开场时的待验列表。 */
   autoReferenceReview?: {
     rows: readonly { id: string; status: string }[];
@@ -278,10 +286,12 @@ function invalidAskIssue(calls: LiveToolCall[]): string | undefined {
   }
 }
 
+const PLAN_EXAMPLE = '计划示例（按实际需求填写，不照抄规格）：'
+  + '{"cards":[{"mode":"plan","context":"成片目标：海上日出。主要步骤：从暗到明。交付规格：10 秒横屏。","spec":{"title":"海上日出","duration":10,"ratio":"16:9"}}]}。';
 const ASK_REPAIR_GUIDE = '。本批工具均未执行。只重提一次 ask_user，cards 非空。上传示例：'
   + '{"cards":[{"mode":"upload","question":"请上传参考图","placeholder":"补充说明","required":true}]}。'
   + '单选示例：{"cards":[{"mode":"single","question":"选择画风","options":[{"type":"text","label":"写实"},{"type":"input"}]}]}。'
-  + '多选用 mode="multiple"（兼容 multi），同样需要 question 和文字选项。';
+  + '多选用 mode="multiple"（兼容 multi），同样需要 question 和文字选项。' + PLAN_EXAMPLE;
 
 /** 当前注册的 38 个工具必须全部在这张派发表中有明确归属。 */
 export const LIVE_DISPATCH_TOOL_NAMES = new Set([
@@ -545,7 +555,8 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
         ? '提问卡生成失败：重试时未单独返回有效提问卡，请重试。'
         : runFailure('已重试 1 次，仍未单独返回有效的 trigger_skill_execution。'));
     }
-    const emptyPlan = deps.planFirst && !plan && calls.some(c => c.function.name === 'ask_user' && !validAskCount(JSON.parse(c.function.arguments)));
+    const emptyPlan = (deps.planFirst || deps.planIntent) && !plan && !repairingDecision && !repairingAskJson
+      && calls.some(c => c.function.name === 'ask_user' && !validAskCount(JSON.parse(c.function.arguments)));
     const planIssue = issue || (emptyPlan ? '计划正文 context 不能为空' : undefined) || (rejectedPlans > 0 && !plan && calls.length ? '纠正计划时只能重新提交执行计划' : undefined);
     if (planIssue) {
       // 先挡住整批，连只读工具也不派发。每个调用都要有对应的 tool 结果。
@@ -553,7 +564,7 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       console.warn('[canvas-agent] plan batch rejected', { round: round + 1, calls: calls.length, issue: planIssue });
       const content = JSON.stringify({
         status: 'error', code: 'INVALID_PLAN_BATCH',
-        error: planIssue + '。本批工具均未执行。只重提一次 ask_user，cards 仅放一张 mode=plan 卡，正文写在 context（1–4000 字符），省略 node_key 和 node_keys。',
+        error: planIssue + '。本批工具均未执行。只重提一次 ask_user，cards 仅放一张 mode=plan 卡，正文写在 context（1–4000 字符），填写 spec，省略 node_key 和 node_keys。' + PLAN_EXAMPLE,
       });
       const correction = [assistantToolMessage(), ...calls.map(call => ({ role: 'tool', tool_call_id: call.id, content }))];
       rejectedPlans += 1;
