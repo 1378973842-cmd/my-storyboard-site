@@ -40,6 +40,7 @@ import { formatNineGridRefLooksForPhaseA } from '../../services/canvasNineGridBr
 import { checkCanvasContentFidelity } from '../../services/canvasContentFidelity';
 import { assertNoExecutionCycle, sortBatchExecutions } from './core/executionOrder';
 import { buildChronologicalHistory, streamCanvasAgent } from './core/agentService';
+import { composerPlaceholder, firstInQueue, isConversationBusy, nextBusyRetry, nextPanelSend } from './core/conversationUiState';
 import { waitForApprovalPreview, advanceExecutionTrace, approvalOutcomeLabel, savedArtifactCards, executionBlocks, finalTraceContent, type ExecutionTrace } from './core/conversationUiState';
 import { sendEvent, startTurnTrace, streamText } from './server/routeHelpers';
 import { applyPlanHint, ASK_MODES, displaySteps, resolveTaskTitle, stepPhase, askUploadReferences, type AskCard, approveRunCard, collectAskCards, defaultAskAnswer, formatAskAnswerForLlm, isRunApproved, normalizeAskCards, parseAskAnswer, parseAskAnswers, parseInlineAskCards, withRunApproval } from './core/askCard';
@@ -3393,7 +3394,7 @@ assert.equal(evaluateAutoWake(wakeInput).action, 'wait');
   `);
   assert.deepEqual(sendText('用户主动发送'), [false, ['draft.png'], 'draft-skill']);
   for (const call of calls) {
-    const wake = new Function('sendText', 'parts', 'suffix', 'currentMessages', 'messagesRef', 'return ' + call);
+    const wake = new Function('sendText', 'parts', 'suffix', 'currentMessages', 'messagesRef', 'wakeBatch', 'return ' + call);
     assert.deepEqual(wake(sendText, ['已生成'], '', [], { current: [] }), [true, [], '']);
   }
 }
@@ -5595,6 +5596,195 @@ async function checkStreamingComposerActions() {
   console.log('[U7.4.2] stop with draft/attachment, queue, approval labels and terminal Job suppression: ok');
 }
 await checkStreamingComposerActions();
+
+// U11b：回放真实面板回调及请求封装，仅替换 React 调度、网络与画布环境。
+async function checkMidrunQueue() {
+  assert.equal(composerPlaceholder(false, false), '开始你的创作，或者 @ 引用工作流/节点/资源');
+  assert.equal(composerPlaceholder(false, true), '后台生成中，可随时插话补充要求，或 @ 引用节点');
+  assert.equal(composerPlaceholder(true, true), 'Agent 思考中，输入内容将自动排队发送…');
+  assert.equal(composerPlaceholder(true, false), composerPlaceholder(true, true));
+  const state = { streaming: false, stopping: false, priority: false, manualStop: false, queued: 0 };
+  assert.equal(nextPanelSend(state), 'wake');
+  assert.equal(nextPanelSend({ ...state, queued: 2 }), 'queue');
+  assert.equal(nextPanelSend({ ...state, queued: 2, priority: true }), 'priority');
+  for (const queued of [0, 2]) {
+    assert.equal(nextPanelSend({ ...state, queued, manualStop: true }), 'wait');
+    assert.equal(nextPanelSend({ ...state, queued, stopping: true, priority: true }), 'wait');
+  }
+  assert.ok(isConversationBusy({ status: 409, code: 'CONVERSATION_BUSY' }));
+  assert.ok(!isConversationBusy({ status: 400, code: 'CONVERSATION_BUSY' }));
+  assert.ok(!isConversationBusy({ status: 409, code: 'STALE' }));
+  assert.ok(!isConversationBusy(new Error('Agent 请求失败 (409)')));
+  let retry: ReturnType<typeof nextBusyRetry> | undefined;
+  for (const delay of [1000, 2000, 4000, 8000, 16000, null]) {
+    retry = nextBusyRetry(retry, 0);
+    assert.equal(retry.retryAt, delay);
+  }
+
+  const slice = (start: string, end: string) => engineSlice(approvalPanelSource, start, end);
+  const callbacks = [
+    slice('const replaceQueue =', '/** 清空待发送队列'),
+    slice('const beginAgentStream =', '  useEffect(() => {'),
+    slice('const stopStreaming =', 'const enqueueComposerMessage ='),
+    slice('const sendQueuedNow =', 'const toggleFloating ='),
+    slice('const runAutoWakeCheck =', '  useEffect(() => {'),
+    slice('// 刷新/切回会话后只读地问一次服务端', '// 只检查当前批次。'),
+    slice('// 排队项留在原位', '  useLayoutEffect(() => {'),
+  ].join('\n');
+  const { cancelAgentTurn } = await import('./core/agentService');
+  const panel = new Function('deps', `
+    const { streamCanvasAgent,cancelAgentTurn,nextPanelSend,nextBusyRetry,isConversationBusy,firstInQueue,
+      evaluateAutoWake,buildAutoWakeSuffix,mediaRunState,blankSnapshot }=deps;
+    const noop=()=>{}, ref=current=>({current}), useCallback=fn=>fn, effects=[], useEffect=fn=>effects.push(fn);
+    const visible=true, streaming=false, showComposer=true, prioritySendNonce=0, impactChoice=null;
+    const conversationId='chat', conversationIdRef=ref('chat'), hydratedConversationRef=ref('chat'), loadedCanvasIdRef=ref('board');
+    const activeStreamIdRef=ref(0), sessionEpochRef=ref(1), abortRef=ref(null), stopTargetRef=ref(null), startedAt=ref(0);
+    const manualStopRef=ref(false), stoppingRef=ref(null), streamingRef=ref(false), pendingCancelMarkerRef=ref(false);
+    const queuedMessages=[], queuedMessagesRef=ref([]), pendingPrioritySendRef=ref(null), sendingQueueIdRef=ref('');
+    const pendingFeedbackIdRef=ref(''), jobIdRef=ref(''), askHistoryRef=ref([]), historySeqRef=ref(0), messagesRef=ref([]);
+    const modeRef=ref('auto'), sessionPlaybookRef=ref(''), hasActiveWorkflowRef=ref(false), citedNodesRef=ref([]);
+    const title='chat', playbookId='skill', playbookIdRef=ref(playbookId), agentModel='auto', approvalMode='manual';
+    const preferredModel='', proposals=[], agentPlaybooks=[], canvasSkillRegistry=[], revoked=[], composerRef=ref({text:'原稿'});
+    const attachmentsRef=ref([{id:'f',url:'blob:draft',media:'image'}]), composerPlainText=root=>root.text;
+    const revokeAttachmentUrls=files=>revoked.push(...files), replaceComposerText=(root,text)=>root.text=text;
+    const setAttachments=x=>attachmentsRef.current=x, setPlaybookId=x=>playbookIdRef.current=x;
+    const setInput=noop, ensureSkillChip=noop, setMentionQuery=noop, setMenu=noop, closeMentionPreviews=noop;
+    const setFrameBindings=noop, setStreaming=noop, handleAgentEvent=noop, refreshConversations=async()=>{};
+    const setPrioritySendNonce=noop, setQueuedMessages=noop, setActiveJob=noop, setJobNoticeHidden=noop;
+    const jobIdOfProposal=noop, consumeSelection=noop, finishTurn=noop, pendingExecutionFeedback=noop;
+    const uid=x=>x, buildChronologicalHistory=()=>[], serializeCanvasContext=()=>'', setMessages=f=>messagesRef.current=f(messagesRef.current);
+    let error='',notice='',timeout;
+    const setError=x=>error=x, setNotice=x=>notice=x, window={setTimeout:(fn,ms)=>{timeout={fn,ms}},clearTimeout:noop};
+    const getCanvasSnapshot=()=>({...blankSnapshot,canvasId:'board',nodes:[{id:'a',type:'generator',runStatus:'done'}]});
+    const askAnswersRef=ref({}), autoWatchRef=ref(new Set(['a'])), manualWatchRef=ref(new Map()), autoWakeupRef=ref(false);
+    const wakeRetryAtRef=ref(0), checkedWakeupConversationRef=ref(''), anchorWatchRef=ref(false), anchorWatchBaselineRef=ref(new Set());
+    const wokenBatchSignaturesRef=ref(new Set()), pendingWakeupRef=ref(new Set()), approvalId='', approvals=[], localId='';
+    const rememberRunScope=noop,settleManualRunApproval=noop,updateProposal=noop;
+    const getPendingAgentWakeup=async()=>({needsWakeup:true,completedIds:['a'],failedIds:[]});
+    ${esbuildTransformSync(callbacks, { loader:'ts' }).code}
+    return {send:()=>sendText('原稿',[]), run:runAutoWakeCheck, pending:effects[0], drain:effects[1],
+      stop:stopStreaming, now:sendQueuedNow, resume:resumeFollowups, lane:scheduledSend, replaceQueue,
+      start:()=>{beginAgentStream('old');stopTargetRef.current={conversationId,jobId:'job',turnId:'turn'}},
+      retry:()=>wakeRetryAtRef.current=0, queue:()=>queuedMessagesRef.current, draft:composerRef.current,
+      signatures:wokenBatchSignaturesRef.current, watches:autoWatchRef.current, revoked, attachmentsRef,
+      status:()=>({error,notice,timeout,messages:messagesRef.current,checked:checkedWakeupConversationRef.current})};
+  `);
+  const make = () => panel({ streamCanvasAgent,cancelAgentTurn,nextPanelSend,nextBusyRetry,isConversationBusy,
+    firstInQueue,evaluateAutoWake,buildAutoWakeSuffix,mediaRunState,blankSnapshot });
+  const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+  const original = globalThis.fetch;
+  const busy = () => new Response(JSON.stringify({ code: 'CONVERSATION_BUSY', error: 'CONVERSATION_BUSY' }), { status: 409 });
+  const success = () => new Response('data: {"type":"meta"}\n\ndata: {"type":"done"}\n\n');
+  try {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return busy(); };
+    const q = make();
+    await q.send();
+    assert.equal(q.status().error, '');
+    assert.match(q.status().notice, /已加入队列/);
+    assert.deepEqual(q.status().messages, []);
+    const item = q.queue()[0];
+    assert.equal(item.text, '原稿');
+    assert.equal(item.playbookId, 'skill');
+    assert.equal(q.draft.text, '原稿');
+    assert.deepEqual(item.attachments, q.attachmentsRef.current);
+    assert.deepEqual(q.revoked, []);
+    q.run(); q.pending(); q.drain();
+    assert.equal(calls, 1);
+    assert.ok(q.status().timeout.ms > 0);
+    const tail = { ...item, id: 'tail', text: '下一条', attachments: [] };
+    q.replaceQueue([item, tail]);
+    await q.now(item.id);
+    q.drain();
+    await tick();
+    assert.deepEqual(q.queue().map((m: {id:string}) => m.id), [item.id, 'tail']);
+    assert.equal(q.queue()[0].retry.attempts, 2);
+    let acknowledge!: (r: Response) => void;
+    globalThis.fetch = () => new Promise<Response>(resolve => { acknowledge = resolve; });
+    await q.now(item.id);
+    q.drain();
+    assert.equal(q.queue()[0].id, item.id);
+    q.draft.text = '新草稿';
+    acknowledge(success());
+    await tick();
+    assert.deepEqual(q.queue(), [tail]);
+    assert.equal(q.draft.text, '新草稿');
+    assert.equal(q.attachmentsRef.current.length, 1);
+
+    const stopped = make();
+    stopped.replaceQueue([item,tail]);
+    stopped.start();
+    const immediate = stopped.now('tail');
+    assert.equal(stopped.lane(), 'wait');
+    assert.equal(stopped.status().timeout.ms, 2000);
+    acknowledge(new Response('{}'));
+    await immediate;
+    assert.equal(stopped.lane(), 'priority');
+    assert.deepEqual(stopped.queue(), [tail,item]);
+    stopped.start();
+    const timeout = stopped.stop();
+    stopped.status().timeout.fn();
+    await timeout;
+    assert.equal(stopped.lane(), 'wait');
+    stopped.resume();
+    assert.equal(stopped.lane(), 'priority');
+    const paused = make();
+    paused.start();
+    globalThis.fetch = async () => { throw new Error('offline'); };
+    await paused.stop();
+    assert.equal(paused.lane(), 'wait');
+    paused.run(); paused.pending();
+    await tick();
+    assert.equal(paused.status().error, '');
+    globalThis.fetch = async () => success();
+    await paused.send();
+    assert.equal(paused.lane(), 'wake');
+    assert.equal(paused.draft.text, '');
+    assert.equal(paused.attachmentsRef.current.length, 0);
+    assert.equal(paused.revoked.length, 1);
+    const automatic = make();
+    globalThis.fetch = async () => busy();
+    await automatic.send();
+    const originalItem = automatic.queue()[0];
+    originalItem.retry.retryAt = Date.now() - 1;
+    globalThis.fetch = async (_, init) => {
+      const payload = JSON.parse(String(init?.body));
+      assert.equal(payload.message, '原稿');
+      assert.equal(payload.playbookId, 'skill');
+      assert.deepEqual(payload.visionImages, ['blob:draft']);
+      return success();
+    };
+    automatic.drain();
+    await tick();
+    assert.equal(automatic.status().error, '');
+    assert.equal(automatic.queue().length, 0);
+    assert.equal(automatic.revoked.length, 1);
+
+    for (const path of ['run', 'pending']) {
+      const auto = make();
+      globalThis.fetch = async () => busy();
+      auto[path]();
+      await tick();
+      assert.equal(auto.signatures.size, 0);
+      assert.equal(auto.status().checked, '');
+      assert.ok(auto.watches.has('a'));
+      assert.equal(auto.status().error + auto.status().notice, '');
+      assert.deepEqual(auto.queue(), []);
+      globalThis.fetch = async () => success();
+      auto.retry();
+      auto[path]();
+      await tick();
+      assert.ok(auto.signatures.has('a'));
+      if (path === 'run') assert.equal(auto.watches.size, 0);
+      else assert.equal(auto.status().checked, 'chat');
+    }
+    console.log('[U11b] 占位、优先级、取消等待/超时、409 无损重试、在线与补唤醒签名 PASS');
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+await checkMidrunQueue();
+
 
 // 主页 → Agent 一次性交接：不能误消费其它画布，也不能重复消费。
 assert.equal(AGENT_MODEL_STORAGE_KEY, 'canvas-agent:agent-model');

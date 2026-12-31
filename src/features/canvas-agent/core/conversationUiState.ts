@@ -250,6 +250,42 @@ export function runApprovalBusy(streaming: boolean, applying: number, saveState:
   return streaming || applying > 0 || saveState !== 'clean';
 }
 
+export function composerPlaceholder(streaming: boolean, mediaRunning: boolean): string {
+  if (streaming) return 'Agent 思考中，输入内容将自动排队发送…';
+  if (mediaRunning) return '后台生成中，可随时插话补充要求，或 @ 引用节点';
+  return '开始你的创作，或者 @ 引用工作流/节点/资源';
+}
+
+export function nextPanelSend(state: {
+  streaming: boolean; stopping: boolean; manualStop: boolean; priority: boolean; queued: number;
+}) {
+  if (state.streaming || state.stopping || state.manualStop) return 'wait';
+  if (state.priority) return 'priority';
+  return state.queued ? 'queue' : 'wake';
+}
+
+export function isConversationBusy(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if ('status' in error || 'code' in error) {
+    return 'status' in error && error.status === 409 && 'code' in error && error.code === 'CONVERSATION_BUSY';
+  }
+  // agentService 当前只将响应的 error 字段交给 Error，U11a 的 error 与 code 同值。
+  return error instanceof Error && error.message === 'CONVERSATION_BUSY';
+}
+
+export type BusyRetry = { attempts: number; retryAt: number | null };
+
+export function nextBusyRetry(previous: BusyRetry | undefined, now: number): BusyRetry {
+  const attempts = (previous?.attempts ?? 0) + 1;
+  const delay = [1000, 2000, 4000, 8000, 16000][attempts - 1];
+  return { attempts, retryAt: delay ? now + delay : null };
+}
+
+/** 立即发送与忙碌重试都保留消息身份，其余队列项的顺序不变。 */
+export function firstInQueue<T extends { id: string }>(queue: readonly T[], item: T): T[] {
+  return [item, ...queue.filter(other => other.id !== item.id)];
+}
+
 /** 追问不替换运行审批。新批次答完后也不能重新显示旧批次。 */
 export function pendingAskDock(
   messages: readonly Pick<AgentChatMessage, 'id' | 'asks'>[],

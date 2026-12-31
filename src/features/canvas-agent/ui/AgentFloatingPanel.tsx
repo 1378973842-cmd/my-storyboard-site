@@ -100,8 +100,9 @@ import { agentPlaybooks, canvasSkillRegistry } from '../tools/skillRegistry';
 import { AGENT_CREATABLE_NODE_TYPES } from '../types';
 import type { CanvasNodeSnapshot } from '../types';
 import { AskCardView } from './AskCardView';
-import { buildAutoWakeSuffix, evaluateAutoWake, watchManualApprovalTarget } from '../core/autoWake';
+import { buildAutoWakeSuffix, evaluateAutoWake, isActiveWatchNode, watchManualApprovalTarget } from '../core/autoWake';
 import { deliveredVersions, generatedImageResults, mediaRunState, mergeEffectedNodes, type DeliveredVersion } from '../core/effectLedger';
+import { composerPlaceholder, firstInQueue, isConversationBusy, nextBusyRetry, nextPanelSend, type BusyRetry } from '../core/conversationUiState';
 import { waitForApprovalPreview, advanceExecutionTrace, buildDisplayTurns, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, placeProgress, progressCardKey, restoreProgressCards, type ProgressCard, nodeAlreadyRunForApproval, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
@@ -222,6 +223,10 @@ type QueuedFollowupMessage = {
   text: string;
   attachments: ComposerAttachment[];
   playbookId: string;
+  draftText?: string;
+  retry?: BusyRetry;
+  continueJobId?: string;
+  regenerate?: boolean;
 };
 
 function uid(prefix: string): string {
@@ -1184,6 +1189,9 @@ export function AgentFloatingPanel({
   const [prioritySendNonce, setPrioritySendNonce] = useState(0);
   const queuedMessagesRef = useRef<QueuedFollowupMessage[]>([]);
   const pendingPrioritySendRef = useRef<QueuedFollowupMessage | null>(null);
+  const sendingQueueIdRef = useRef('');
+  const stoppingRef = useRef<Promise<void> | null>(null);
+  const wakeRetryAtRef = useRef(0);
   const manualStopRef = useRef(false);
   const streamingRef = useRef(false);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
@@ -1221,22 +1229,33 @@ export function AgentFloatingPanel({
   messagesRef.current = messages;
   askAnswersRef.current = askAnswers;
   attachmentsRef.current = attachments;
-  queuedMessagesRef.current = queuedMessages;
-  streamingRef.current = streaming;
+  const replaceQueue = useCallback((items: QueuedFollowupMessage[]) => {
+    queuedMessagesRef.current = items;
+    setQueuedMessages(items);
+  }, []);
+  const scheduledSend = useCallback(() => nextPanelSend({
+    streaming: streamingRef.current, stopping: !!stoppingRef.current, manualStop: manualStopRef.current,
+    priority: !!pendingPrioritySendRef.current, queued: queuedMessagesRef.current.length,
+  }), []);
+  const resumeFollowups = useCallback(() => {
+    if (!manualStopRef.current) return;
+    manualStopRef.current = false;
+    setPrioritySendNonce(n => n + 1);
+  }, []);
 
   /** 清空待发送队列并释放其中的 blob: 附件，避免跨会话串台与内存泄漏。 */
   const clearQueuedMessages = useCallback(() => {
     queuedMessagesRef.current.forEach((item) => {
       if (item.attachments.length) revokeAttachmentUrls(item.attachments);
     });
-    if (pendingPrioritySendRef.current?.attachments.length) {
-      revokeAttachmentUrls(pendingPrioritySendRef.current.attachments);
-    }
     pendingPrioritySendRef.current = null;
+    stoppingRef.current = null;
+    sendingQueueIdRef.current = '';
+    pendingCancelMarkerRef.current = false;
+    wakeRetryAtRef.current = 0;
     manualStopRef.current = false;
-    queuedMessagesRef.current = [];
-    setQueuedMessages([]);
-  }, []);
+    replaceQueue([]);
+  }, [replaceQueue]);
 
   useLayoutEffect(() => {
     if (!active) {
@@ -1343,9 +1362,7 @@ export function AgentFloatingPanel({
       queuedMessagesRef.current.forEach((item) => {
         if (item.attachments.length) revokeAttachmentUrls(item.attachments);
       });
-      if (pendingPrioritySendRef.current?.attachments.length) {
-        revokeAttachmentUrls(pendingPrioritySendRef.current.attachments);
-      }
+      stoppingRef.current = null;
       pendingPrioritySendRef.current = null;
       queuedMessagesRef.current = [];
       closeMentionPreviews();
@@ -2361,6 +2378,7 @@ export function AgentFloatingPanel({
   const answerLocalRun = useCallback((proposalId: string, answer: AskAnswer, selectedIds: string[]) => {
     const card = localRunCards[proposalId];
     if (!card || approvalBlocked()) return;
+    resumeFollowups();
     setLocalRunCards({});
     const proposal = proposalsRef.current.find((item) => item.id === proposalId);
     if (proposal?.status !== 'pending' && proposal?.status !== 'exec_failed') return;
@@ -2385,7 +2403,7 @@ export function AgentFloatingPanel({
       autoWatchRef.current = new Set(ids);
       wokenBatchSignaturesRef.current.delete([...ids].sort().join(','));
     }, submissionGuard(scope, released, snapshot.canvasId, () => epoch === sessionEpochRef.current));
-  }, [approvalBlocked, discardProposal, localRunCards, updateProposal]);
+  }, [approvalBlocked, discardProposal, localRunCards, resumeFollowups, updateProposal]);
 
   const refreshArtifacts = useCallback(async () => {
     if (!conversationId) {
@@ -2643,6 +2661,8 @@ export function AgentFloatingPanel({
         attachments?: ComposerAttachment[];
         playbookId?: string;
         preserveComposer?: boolean;
+        queued?: QueuedFollowupMessage;
+        wakeBatch?: { done: string[]; accept: () => void };
       },
     ) => {
       const text = raw.trim();
@@ -2652,34 +2672,25 @@ export function AgentFloatingPanel({
         : attachmentsRef.current.slice();
       const sentPlaybookId = options?.playbookId !== undefined ? options.playbookId : playbookId;
       if (streaming || streamingRef.current || (!text && !sentPlaybookId && !continueJobId && !sentAttachments.length)) return;
-      if (sentPlaybookId) {
-        sessionPlaybookRef.current = sentPlaybookId;
-        hasActiveWorkflowRef.current = true;
-      }
-      // 普通追问不结算运行审批。答卡时按提案找到原作业。
-      const previousJob = jobIdRef.current;
-      if (previousJob && previousJob !== continueJobId) {
-        jobIdRef.current = '';
-        const pendingRun = proposalsRef.current.some((proposal) => proposal.status === 'pending'
-          && jobIdOfProposal(proposal) === previousJob
-          && proposal.actions.some((action) => action.type === 'execute_node_skill'));
-        if (!pendingRun) void readAgentJob(previousJob).then(job => {
-          if (job.conversation_id !== conversationIdRef.current || job.result?.superseded
-            || (job.status !== 'running' && job.status !== 'waiting_approval')) return;
-          return ackAgentJob(previousJob, 'finish', { result: { superseded: true } });
-        }).catch(() => { /* 未核实作业仍在等待时不重复结算 */ });
-      }
-      setActiveJob(null);
-      setJobNoticeHidden(false);
-      if (!isFromQueue) {
-        consumeSelection();
-        closeMentionPreviews();
-        setFrameBindings([]);
-        if (composerRef.current) {
-          replaceComposerText(composerRef.current, '');
-          ensureSkillChip(composerRef.current, null);
+      const queued = options?.queued;
+      const wake = options?.wakeBatch;
+      if (wake && scheduledSend() !== 'wake') return;
+      if (!queued && !wake) resumeFollowups();
+      const draftText = queued ? queued.draftText : isFromQueue ? undefined
+        : composerRef.current ? composerPlainText(composerRef.current) : '';
+      if (!wake && !queued && (stoppingRef.current || queuedMessagesRef.current.length)) {
+        const queue = queuedMessagesRef.current;
+        const same = queue.find(item => item.draftText !== undefined && item.draftText === draftText
+          && item.text === text && item.playbookId === sentPlaybookId
+          && item.attachments.length === sentAttachments.length
+          && item.attachments.every((a, i) => a.id === sentAttachments[i].id));
+        if (same) {
+          if (!pendingPrioritySendRef.current) replaceQueue(firstInQueue(queue, { ...same, retry: undefined }));
+        } else {
+          replaceQueue([...queue, { id: uid('queue'), text, attachments: sentAttachments, playbookId: sentPlaybookId,
+            draftText, continueJobId, regenerate }]);
         }
-        setPlaybookId('');
+        return;
       }
       const snapshot = getCanvasSnapshot();
       const contextRatio = Math.min(
@@ -2706,18 +2717,8 @@ export function AgentFloatingPanel({
         createdAt: Date.now(),
         historySeq: historySeqRef.current++,
       };
-      if (title === '探索创作方向' && text) {
-        setTitle(resolveTaskTitle({ text }));
-      }
-      setMessages((items) => (text && !regenerate ? [...items, userMessage, assistantMessage] : [...items, assistantMessage]));
-      if (!isFromQueue) {
-        setInput('');
-        setMentionQuery(null);
-      }
       setError('');
-      setNotice('');
       setMenu('');
-      manualStopRef.current = false;
       // 执行反馈只在同一会话内、刷新前有效。重开会话时 proposal 变为 expired 且 error 被删，失败信息不可恢复。这是已知边界，不是遗漏。
       const feedback = pendingExecutionFeedback(proposals);
       const requestMessages = buildChronologicalHistory(
@@ -2732,8 +2733,64 @@ export function AgentFloatingPanel({
       );
       pendingFeedbackIdRef.current = feedback ? feedback.id : '';
       const pendingCancelMarker = pendingCancelMarkerRef.current;
-      pendingCancelMarkerRef.current = false;
+      sendingQueueIdRef.current = queued?.id || '';
       const { controller, current, onEvent, release } = beginAgentStream(assistantMessage.id);
+      let accepted = false;
+      // 首个 SSE 事件才确认接单（全失效的自动通知可能仅返回 done）。
+      const accept = () => {
+        if (accepted || !current()) return;
+        accepted = true;
+        pendingCancelMarkerRef.current = false;
+        if (queued) {
+          pendingPrioritySendRef.current = null;
+          replaceQueue(queuedMessagesRef.current.filter(item => item.id !== queued.id));
+        }
+        wake?.accept();
+        if (sentPlaybookId) {
+          sessionPlaybookRef.current = sentPlaybookId;
+          hasActiveWorkflowRef.current = true;
+        }
+        // 普通追问不结算运行审批。答卡时按提案找到原作业。
+        const previousJob = jobIdRef.current;
+        if (previousJob && previousJob !== continueJobId) {
+          jobIdRef.current = '';
+          const pendingRun = proposalsRef.current.some((proposal) => proposal.status === 'pending'
+            && jobIdOfProposal(proposal) === previousJob
+            && proposal.actions.some((action) => action.type === 'execute_node_skill'));
+          if (!pendingRun) void readAgentJob(previousJob).then(job => {
+            if (job.conversation_id !== conversationIdRef.current || job.result?.superseded
+              || (job.status !== 'running' && job.status !== 'waiting_approval')) return;
+            return ackAgentJob(previousJob, 'finish', { result: { superseded: true } });
+          }).catch(() => { /* 未核实作业仍在等待时不重复结算 */ });
+        }
+        setActiveJob(null);
+        setJobNoticeHidden(false);
+        // 请求在途时用户可能继续编辑，只清理本次发送的原草稿和附件。
+        const root = composerRef.current;
+        const sameDraft = draftText !== undefined && (!root || composerPlainText(root) === draftText)
+          && playbookIdRef.current === sentPlaybookId
+          && attachmentsRef.current.length === sentAttachments.length
+          && attachmentsRef.current.every((file, i) => file.id === sentAttachments[i].id);
+        if (sameDraft) {
+          consumeSelection();
+          closeMentionPreviews();
+          setFrameBindings([]);
+          if (root) {
+            replaceComposerText(root, '');
+            ensureSkillChip(root, null);
+          }
+          setPlaybookId('');
+          setInput('');
+          setMentionQuery(null);
+          setAttachments([]);
+        }
+        revokeAttachmentUrls(sentAttachments.filter(file =>
+          (sameDraft || !attachmentsRef.current.some(a => a.id === file.id))
+          && !queuedMessagesRef.current.some(item => item.attachments.some(a => a.id === file.id))));
+        if (title === '探索创作方向' && text && !wake) setTitle(resolveTaskTitle({ text }));
+        setNotice('');
+        setMessages(items => text && !regenerate ? [...items, userMessage, assistantMessage] : [...items, assistantMessage]);
+      };
       try {
         await streamCanvasAgent({
           message: text,
@@ -2746,31 +2803,45 @@ export function AgentFloatingPanel({
           approvalMode,
           ...(preferredModel ? { preferredModel } : {}),
           ...(sentAttachments.length ? { attachments: sentAttachments.map((file) => ({ url: file.url, media: file.media })) } : {}),
-          citedNodeIds: citedNodesRef.current,
+          // visionImages 会带上本批已完成的引用，未接单前不改变会话引用。
+          citedNodeIds: wake ? [...new Set([...citedNodesRef.current, ...wake.done])] : citedNodesRef.current,
           ...(continueJobId ? { continueJobId } : {}),
           ...(regenerate ? { regenerate: true } : {}),
           ...(pendingCancelMarker ? { cancelMarker: { reason: 'user' } } : {}),
           signal: controller.signal,
-          onEvent,
+          onEvent: event => {
+            accept();
+            onEvent(event);
+          },
         });
-        if (current() && !controller.signal.aborted && sentAttachments.length) {
-          revokeAttachmentUrls(sentAttachments);
-          if (!isFromQueue) {
-            const sentIds = new Set(sentAttachments.map((file) => file.id));
-            setAttachments((items) => items.filter((file) => !sentIds.has(file.id)));
-          }
-        }
       } catch (streamError) {
-        if (current()) {
-          pendingFeedbackIdRef.current = '';
-          if (isFromQueue && sentAttachments.length) revokeAttachmentUrls(sentAttachments);
-          if (!controller.signal.aborted) {
-            setError(streamError instanceof Error ? streamError.message : String(streamError));
-          }
-          finishTurn(assistantMessage.id);
+        if (!current() || controller.signal.aborted) return;
+        pendingFeedbackIdRef.current = '';
+        if (!accepted && wake) {
+          // 两个唤醒入口共用冷却时间，避免 streaming 复位后立即再次抢占。
+          wakeRetryAtRef.current = Date.now() + 5000;
+          setPrioritySendNonce(n => n + 1);
         }
+        if (!accepted && isConversationBusy(streamError)) {
+          if (wake) return;
+          const item = queued ?? {
+            id: uid('queue'), text, attachments: sentAttachments, playbookId: sentPlaybookId,
+            draftText, continueJobId, regenerate,
+          };
+          const retry = nextBusyRetry(queued?.retry, Date.now());
+          pendingPrioritySendRef.current = null;
+          replaceQueue(firstInQueue(queuedMessagesRef.current, { ...item, retry }));
+          setNotice(retry.retryAt === null
+            ? '会话仍忙，消息已保留，请稍后点击「立即发送」。'
+            : '上一轮回复仍在收尾，已加入队列稍后发送');
+          return;
+        }
+        if (queued) pendingPrioritySendRef.current = null;
+        setError(streamError instanceof Error ? streamError.message : String(streamError));
+        if (accepted) finishTurn(assistantMessage.id);
       } finally {
         release();
+        if (current()) sendingQueueIdRef.current = '';
       }
     },
     [
@@ -2784,6 +2855,9 @@ export function AgentFloatingPanel({
       playbookId,
       preferredModel,
       proposals,
+      replaceQueue,
+      resumeFollowups,
+      scheduledSend,
       streaming,
       title,
     ],
@@ -2817,7 +2891,8 @@ export function AgentFloatingPanel({
   // 批准后盯着运行结果：全部生成完/失败后自动给模型发一条系统通知，
   // 避免模型在图片还没出来时就问「是否满意」。
   const runAutoWakeCheck = useCallback(() => {
-    if ((!autoWatchRef.current.size && !anchorWatchRef.current) || streaming) return;
+    if ((!autoWatchRef.current.size && !anchorWatchRef.current) || streaming
+      || scheduledSend() !== 'wake' || Date.now() < wakeRetryAtRef.current) return;
     const currentMessages = messagesRef.current;
     const currentAnswers = askAnswersRef.current;
     // 还有没答完的提问卡时别插一条自动通知，否则会把新一轮回复怼到用户答题中间。
@@ -2878,38 +2953,6 @@ export function AgentFloatingPanel({
     const manual = manualWatchRef.current;
     const manuallySubmitted = manual.size > 0;
     if (manuallySubmitted && applyingRef.current) return;
-    if (manuallySubmitted && approvalId) {
-      const done = decision.done.filter(id => manual.get(id) === approvalId);
-      const card = approvals[0];
-      const proposal = proposalsRef.current.find(p => localId ? p.id === localId
-        : p.messageId === approvalId && p.actions.some(a => a.type === 'execute_node_skill'));
-      const resolve = (id: string) => lastIdMapRef.current[id] || id;
-      if (done.length && card && !askedRef.current.has(`${approvalId}:${card.id}`) && proposal?.status === 'pending') {
-        const targets = approvalTargetIds(card, card.node_keys?.length ? undefined : proposal, resolve);
-        const remaining = targets.filter(id => live.has(id) && !done.includes(id));
-        if (targets.length && !remaining.length) {
-          settleManualRunApproval(approvalId, card, proposal);
-          if (localId) setLocalRunCards({});
-        } else if (remaining.length < targets.length) {
-          const next = { ...card, node_keys: remaining };
-          const scope = runScopeRef.current.get(`${approvalId}:${card.id}`);
-          // 缩小范围时不能把用户后来改过的参数重新认作原审批内容。
-          if (runScopeMatches(scope, nodes, targets, getCanvasSnapshot().connections)) rememberRunScope(approvalId, next);
-          if (localId) setLocalRunCards({ [localId]: next });
-          else setMessages(items => items.map(m => m.id !== approvalId ? m : {
-            ...m, asks: m.asks?.map(a => a.id === card.id ? next : a),
-          }));
-          updateProposal(proposal.id, { actions: proposal.actions.filter(a =>
-            a.type !== 'execute_node_skill' || !done.includes(resolve(a.nodeId))) });
-          if (!localId) void persistProposalOutcome(proposal.id, { ...diskProposalOutcome(proposal), manualNodeIds: done })
-            .catch(() => setError('剩余审批范围同步失败。'));
-        }
-      }
-    }
-    autoWatchRef.current.clear();
-    manualWatchRef.current.clear();
-    anchorWatchRef.current = false;
-    anchorWatchBaselineRef.current.clear();
     const labelOf = (nodeId: string) => nodes.find((node) => node.id === nodeId)?.title || nodeId;
     const typeOf = (nodeId: string) => String(nodes.find((node) => node.id === nodeId)?.type || '');
     const parts = [
@@ -2917,33 +2960,76 @@ export function AgentFloatingPanel({
       ...decision.failed.map((nodeId) => `生成失败：${labelOf(nodeId)}（id=${nodeId}，type=${typeOf(nodeId)}）`),
     ];
     if (!parts.length) return;
-    // 让下一轮真的能看到生成结果：把这些节点加进本次会话引用，
-    // visionImages 会带上它们，模型才能做画风/比例自查。
-    citedNodesRef.current = [...new Set([...citedNodesRef.current, ...decision.done])];
-    const batchSignature = decision.signature;
+    const wakeBatch = {
+      done: decision.done,
+      accept: () => {
+        if (manuallySubmitted && approvalId) {
+          const done = decision.done.filter(id => manual.get(id) === approvalId);
+          const card = approvals[0];
+          const proposal = proposalsRef.current.find(p => localId ? p.id === localId
+            : p.messageId === approvalId && p.actions.some(a => a.type === 'execute_node_skill'));
+          const resolve = (id: string) => lastIdMapRef.current[id] || id;
+          if (done.length && card && !askedRef.current.has(`${approvalId}:${card.id}`) && proposal?.status === 'pending') {
+            const targets = approvalTargetIds(card, card.node_keys?.length ? undefined : proposal, resolve);
+            const remaining = targets.filter(id => live.has(id) && !done.includes(id));
+            if (targets.length && !remaining.length) {
+              settleManualRunApproval(approvalId, card, proposal);
+              if (localId) setLocalRunCards({});
+            } else if (remaining.length < targets.length) {
+              const next = { ...card, node_keys: remaining };
+              const scope = runScopeRef.current.get(`${approvalId}:${card.id}`);
+              // 缩小范围时不能把用户后来改过的参数重新认作原审批内容。
+              if (runScopeMatches(scope, nodes, targets, getCanvasSnapshot().connections)) rememberRunScope(approvalId, next);
+              if (localId) setLocalRunCards({ [localId]: next });
+              else setMessages(items => items.map(m => m.id !== approvalId ? m : {
+                ...m, asks: m.asks?.map(a => a.id === card.id ? next : a),
+              }));
+              updateProposal(proposal.id, { actions: proposal.actions.filter(a =>
+                a.type !== 'execute_node_skill' || !done.includes(resolve(a.nodeId))) });
+              if (!localId) void persistProposalOutcome(proposal.id, { ...diskProposalOutcome(proposal), manualNodeIds: done })
+                .catch(() => setError('剩余审批范围同步失败。'));
+            }
+          }
+        }
+        // 提交期间可能又登记了其他手动运行的节点，只结算本次监听。
+        for (const id of watched) {
+          autoWatchRef.current.delete(id);
+          manualWatchRef.current.delete(id);
+        }
+        if (!autoWatchRef.current.size) {
+          anchorWatchRef.current = false;
+          anchorWatchBaselineRef.current.clear();
+        }
+        wokenBatchSignaturesRef.current.add(decision.signature);
+      },
+    };
     autoWakeupRef.current = true;
-    if (batchSignature) wokenBatchSignaturesRef.current.add(batchSignature);
     const suffix = manuallySubmitted ? '。用户手动运行了上述节点，请核验并汇报结果，未运行的节点仍需单独审批。' : buildAutoWakeSuffix({
       hasFailed: decision.failed.length > 0,
       isWorkflowWakeup,
     });
     void sendText(`[[自动]] ${parts.join('；')}${suffix}`, currentMessages, undefined, false, {
-      preserveComposer: true, attachments: [], playbookId: '',
+      preserveComposer: true, attachments: [], playbookId: '', wakeBatch,
     }).finally(() => { autoWakeupRef.current = false; });
-  }, [sendText, streaming, approvalId, approvals, localId, rememberRunScope, settleManualRunApproval, updateProposal]);
+  }, [sendText, scheduledSend, streaming, approvalId, approvals, localId, rememberRunScope, settleManualRunApproval, updateProposal]);
 
   useEffect(() => {
     if (!visible) return;
     runAutoWakeCheck();
     const timer = window.setInterval(runAutoWakeCheck, 5000);
     return () => window.clearInterval(timer);
-  }, [canvasMutationRevision, runAutoWakeCheck, visible]);
+  }, [canvasMutationRevision, runAutoWakeCheck, visible, queuedMessages.length, prioritySendNonce]);
 
   // 刷新/切回会话后只读地问一次服务端：生成批次是否已完成但还没审图。
   // 只在非 streaming 时触发，按 conversationId + watchingNodeIds 去重，避免重复补发。
   useEffect(() => {
     if (!visible || !conversationId || streaming || hydratedConversationRef.current !== conversationId) return;
-    if (checkedWakeupConversationRef.current === conversationId) return;
+    if (checkedWakeupConversationRef.current === conversationId || scheduledSend() !== 'wake') return;
+    const delay = wakeRetryAtRef.current - Date.now();
+    if (delay > 0) {
+      const timer = window.setTimeout(() => setPrioritySendNonce(n => n + 1), delay);
+      return () => window.clearTimeout(timer);
+    }
     const currentMessages = messagesRef.current;
     const currentAnswers = askAnswersRef.current;
     const latestAssistant = [...currentMessages].reverse().find((message) => message.role === 'assistant');
@@ -2955,10 +3041,11 @@ export function AgentFloatingPanel({
     let cancelled = false;
     const checkPendingWakeup = async () => {
       const pending = await getPendingAgentWakeup(conversationId);
-      if (cancelled || conversationIdRef.current !== conversationId) return;
-      checkedWakeupConversationRef.current = conversationId;
+      if (cancelled || conversationIdRef.current !== conversationId
+        || scheduledSend() !== 'wake' || Date.now() < wakeRetryAtRef.current) return;
       if (pending.hasActiveWorkflow) hasActiveWorkflowRef.current = true;
       if (!pending.needsWakeup) {
+        checkedWakeupConversationRef.current = conversationId;
         // 重开时可能只完成了前几张；把整批交还现有的画布监听，不能只盯余下的节点。
         if (pending.watchingNodeIds.length && !autoWatchRef.current.size) {
           autoWatchRef.current = new Set(pending.watchingNodeIds);
@@ -2975,8 +3062,14 @@ export function AgentFloatingPanel({
       if (!ids.length) return;
       const signature = `${conversationId}:${[...ids].sort().join(',')}`;
       if (pendingWakeupRef.current.has(signature) || wokenBatchSignaturesRef.current.has([...ids].sort().join(','))) return;
-      pendingWakeupRef.current.add(signature);
-      wokenBatchSignaturesRef.current.add([...ids].sort().join(','));
+      const wakeBatch = {
+        done: pending.completedIds,
+        accept: () => {
+          checkedWakeupConversationRef.current = conversationId;
+          pendingWakeupRef.current.add(signature);
+          wokenBatchSignaturesRef.current.add([...ids].sort().join(','));
+        },
+      };
       const nodes = getCanvasSnapshot().nodes;
       const labelOf = (nodeId: string) => nodes.find((node) => node.id === nodeId)?.title || nodeId;
       const typeOf = (nodeId: string) => String(nodes.find((node) => node.id === nodeId)?.type || '');
@@ -2984,20 +3077,17 @@ export function AgentFloatingPanel({
         ...pending.completedIds.map((nodeId) => `已生成：${labelOf(nodeId)}（id=${nodeId}，type=${typeOf(nodeId)}）`),
         ...pending.failedIds.map((nodeId) => `生成失败：${labelOf(nodeId)}（id=${nodeId}，type=${typeOf(nodeId)}）`),
       ];
-      if (pending.completedIds.length) {
-        citedNodesRef.current = [...new Set([...citedNodesRef.current, ...pending.completedIds])];
-      }
       const suffix = buildAutoWakeSuffix({
         hasFailed: pending.failedIds.length > 0,
         isWorkflowWakeup,
       });
       void sendText(`[[自动]] ${parts.join('；')}${suffix}`, messagesRef.current, undefined, false, {
-        preserveComposer: true, attachments: [], playbookId: '',
+        preserveComposer: true, attachments: [], playbookId: '', wakeBatch,
       });
     };
     void checkPendingWakeup().catch(() => { /* 静默续接失败不影响当前会话 */ });
     return () => { cancelled = true; };
-  }, [conversationId, sendText, streaming, visible]);
+  }, [conversationId, sendText, streaming, visible, scheduledSend, queuedMessages.length, prioritySendNonce]);
 
   // 只检查当前批次。等待工具落板与临时 ID 映射完成，避免把新建中的节点误判为已删除。
   useEffect(() => {
@@ -3033,6 +3123,7 @@ export function AgentFloatingPanel({
     const key = `${messageId}:${answer.cardId}`;
     if (streaming || askedRef.current.has(key) || approvalBlocked() || messageId !== approvalId) return;
     askedRef.current.add(key);
+    resumeFollowups();
     setAskAnswers((current) => ({ ...current, [key]: answer }));
     const card = messages.find((item) => item.id === messageId)?.asks?.find((item) => item.id === answer.cardId);
     const cardNodeKeys = [...(card?.node_keys || [])]
@@ -3195,7 +3286,8 @@ export function AgentFloatingPanel({
     })().catch((streamError) => {
       if (current()) {
         if (!controller.signal.aborted) {
-          setError(streamError instanceof Error ? streamError.message : String(streamError));
+          if (!accepted() && isConversationBusy(streamError)) setNotice('上一轮回复仍在收尾，请稍后再确认。');
+          else setError(streamError instanceof Error ? streamError.message : String(streamError));
           if (!nodesDispatched && !accepted()) {
             if (cardProposal?.status === 'pending') updateProposal(cardProposal.id, { status: 'pending' });
             askedRef.current.delete(key);
@@ -3226,6 +3318,7 @@ export function AgentFloatingPanel({
     messages,
     playbookId,
     preferredModel,
+    resumeFollowups,
     settleManualRunApproval,
     streaming,
   ]);
@@ -3233,6 +3326,7 @@ export function AgentFloatingPanel({
   const submitAsks = useCallback((messageId: string, answers: AskAnswer[]) => {
     const keys = answers.map((answer) => `${messageId}:${answer.cardId}`);
     if (streaming || streamingRef.current || !answers.length || keys.some((key) => askedRef.current.has(key))) return;
+    resumeFollowups();
     keys.forEach((key) => askedRef.current.add(key));
     setAskAnswers((current) => {
       const next = { ...current };
@@ -3283,7 +3377,8 @@ export function AgentFloatingPanel({
     }).catch((streamError) => {
       if (current()) {
         if (!controller.signal.aborted) {
-          setError(streamError instanceof Error ? streamError.message : String(streamError));
+          if (!accepted() && isConversationBusy(streamError)) setNotice('上一轮回复仍在收尾，请稍后再确认。');
+          else setError(streamError instanceof Error ? streamError.message : String(streamError));
           if (accepted()) { finishTurn(assistantMessage.id); return; }
           keys.forEach((key) => askedRef.current.delete(key));
           setAskAnswers((current) => {
@@ -3308,6 +3403,7 @@ export function AgentFloatingPanel({
     messages,
     playbookId,
     preferredModel,
+    resumeFollowups,
     streaming,
   ]);
 
@@ -3450,7 +3546,6 @@ export function AgentFloatingPanel({
           ...(payload.skillId ? { playbookId: payload.skillId } : {}),
         });
       } finally {
-        setAttachments([]);
         setHomeScriptMention(null);
       }
     })();
@@ -3862,24 +3957,37 @@ export function AgentFloatingPanel({
     if (nodeId) locateCanvasNode(nodeId);
   }, []);
 
-  const stopStreaming = useCallback(() => {
+  const stopStreaming = useCallback(async (): Promise<void> => {
+    if (stoppingRef.current) return stoppingRef.current;
     const target = abortRef.current && stopTargetRef.current;
     stopTargetRef.current = null;
     manualStopRef.current = true;
     activeStreamIdRef.current += 1;
     pendingFeedbackIdRef.current = '';
+    sendingQueueIdRef.current = '';
     abortRef.current?.abort();
     abortRef.current = null;
     pendingCancelMarkerRef.current = true;
     streamingRef.current = false;
     setStreaming(false);
-    // 取消要留痕：下一轮读得到，才不会按被取消的旧计划默默续跑。
-    if (target && target.conversationId === conversationIdRef.current) {
-      void cancelAgentTurn(target.conversationId, { jobId: target.jobId, turnId: target.turnId }).catch(() => { /* 留痕失败不阻断本地停止 */ });
+    if (!target || target.conversationId !== conversationIdRef.current) return;
+    let timer: number | undefined;
+    const pending = Promise.race([
+      cancelAgentTurn(target.conversationId, { jobId: target.jobId, turnId: target.turnId }).catch(() => {}),
+      new Promise<void>(resolve => { timer = window.setTimeout(resolve, 2000); }),
+    ]);
+    stoppingRef.current = pending;
+    try {
+      await pending;
+    } finally {
+      window.clearTimeout(timer);
+      if (stoppingRef.current === pending) {
+        stoppingRef.current = null;
+        setPrioritySendNonce(n => n + 1);
+      }
     }
   }, []);
 
-  /** 流式输出期间入队一条待发送消息，保留当前流并清空输入框与草稿附件（不 revoke blob URL）。 */
   const enqueueComposerMessage = useCallback(() => {
     const text = composerMessage();
     const queuedAttachments = attachmentsRef.current.slice();
@@ -3892,9 +4000,7 @@ export function AgentFloatingPanel({
       attachments: queuedAttachments,
       playbookId: queuedPlaybookId,
     };
-    const nextQueue = [...queuedMessagesRef.current, item];
-    queuedMessagesRef.current = nextQueue;
-    setQueuedMessages(nextQueue);
+    replaceQueue([...queuedMessagesRef.current, item]);
     closeMentionPreviews();
     setFrameBindings([]);
     if (composerRef.current) {
@@ -3906,33 +4012,31 @@ export function AgentFloatingPanel({
     setAttachments([]);
     setPlaybookId('');
     setMenu('');
-  }, [composerMessage, consumeSelection]);
+  }, [composerMessage, consumeSelection, replaceQueue]);
 
   const removeQueuedMessage = useCallback((id: string) => {
-    const target = queuedMessagesRef.current.find((item) => item.id === id);
-    if (target?.attachments.length) revokeAttachmentUrls(target.attachments);
-    const nextQueue = queuedMessagesRef.current.filter((item) => item.id !== id);
-    queuedMessagesRef.current = nextQueue;
-    setQueuedMessages(nextQueue);
-  }, []);
-
-  /** 立即插队发送指定队列项：若当前仍在流式生成，先中止当前流并在状态稳定后立即发送。 */
-  const sendQueuedNow = useCallback((id: string) => {
-    const target = queuedMessagesRef.current.find((item) => item.id === id);
+    if (sendingQueueIdRef.current === id) return;
+    const target = queuedMessagesRef.current.find(item => item.id === id);
     if (!target) return;
-    const nextQueue = queuedMessagesRef.current.filter((item) => item.id !== id);
-    queuedMessagesRef.current = nextQueue;
-    setQueuedMessages(nextQueue);
-    if (pendingPrioritySendRef.current?.attachments.length) {
-      revokeAttachmentUrls(pendingPrioritySendRef.current.attachments);
-    }
+    const rest = queuedMessagesRef.current.filter(item => item.id !== id);
+    if (pendingPrioritySendRef.current?.id === id) pendingPrioritySendRef.current = null;
+    revokeAttachmentUrls(target.attachments.filter(file => !attachmentsRef.current.some(a => a.id === file.id)
+      && !rest.some(item => item.attachments.some(a => a.id === file.id))));
+    replaceQueue(rest);
+    if (target.retry) setNotice('');
+  }, [replaceQueue]);
+
+  const sendQueuedNow = useCallback(async (id: string) => {
+    const target = queuedMessagesRef.current.find(item => item.id === id);
+    if (!target || sendingQueueIdRef.current === id) return;
+    const epoch = sessionEpochRef.current;
     pendingPrioritySendRef.current = target;
-    if (streamingRef.current) {
-      stopStreaming();
-    }
+    if (streamingRef.current || stoppingRef.current) await stopStreaming();
+    if (epoch !== sessionEpochRef.current || pendingPrioritySendRef.current !== target) return;
     manualStopRef.current = false;
-    setPrioritySendNonce((value) => value + 1);
-  }, [stopStreaming]);
+    replaceQueue(firstInQueue(queuedMessagesRef.current, target));
+    setPrioritySendNonce(n => n + 1);
+  }, [replaceQueue, stopStreaming]);
 
   const toggleFloating = useCallback(() => {
     if (floating) {
@@ -4271,32 +4375,25 @@ export function AgentFloatingPanel({
     return previews;
   }, [visible, portalRoot, approvalBatch, approvals, activeCanvasId, canvasMutationRevision, saveState, applyingCount, savingEdit]);
 
-  // 运行审批期间允许继续追问，普通提问卡仍需先答完。
+  // 排队项留在原位直到收到首个 SSE，busy 只调整下次尝试时间。
   useEffect(() => {
     if (!visible || streaming) return;
-    const priority = pendingPrioritySendRef.current;
-    if (priority) {
-      pendingPrioritySendRef.current = null;
-      manualStopRef.current = false;
-      void sendText(priority.text, messagesRef.current, undefined, false, {
-        attachments: priority.attachments,
-        playbookId: priority.playbookId,
-        preserveComposer: true,
-      });
-      return;
-    }
-    if (manualStopRef.current) return;
-    if (!queuedMessages.length || !showComposer || Boolean(error) || Boolean(impactChoice?.length)) return;
-    const [next, ...rest] = queuedMessages;
+    const lane = scheduledSend();
+    if (lane !== 'priority' && lane !== 'queue') return;
+    const next = pendingPrioritySendRef.current || queuedMessagesRef.current[0];
     if (!next) return;
-    queuedMessagesRef.current = rest;
-    setQueuedMessages(rest);
-    void sendText(next.text, messagesRef.current, undefined, false, {
-      attachments: next.attachments,
-      playbookId: next.playbookId,
-      preserveComposer: true,
+    if (lane === 'queue') {
+      if (!showComposer || error || impactChoice?.length || next.retry?.retryAt === null) return;
+      const delay = (next.retry?.retryAt ?? 0) - Date.now();
+      if (delay > 0) {
+        const timer = window.setTimeout(() => setPrioritySendNonce(n => n + 1), delay);
+        return () => window.clearTimeout(timer);
+      }
+    }
+    void sendText(next.text, messagesRef.current, next.continueJobId, next.regenerate, {
+      queued: next, attachments: next.attachments, playbookId: next.playbookId, preserveComposer: true,
     });
-  }, [error, showComposer, impactChoice, prioritySendNonce, queuedMessages, sendText, streaming, visible]);
+  }, [error, showComposer, impactChoice, prioritySendNonce, queuedMessages, scheduledSend, sendText, streaming, visible]);
 
   useLayoutEffect(() => {
     if (!open || !visible || !showComposer || !portalRoot) {
@@ -4398,6 +4495,13 @@ export function AgentFloatingPanel({
   const contextRemaining = Math.max(0, Math.min(100, contextUsage?.remainingPercent ?? 100));
   const contextRingRadius = 7;
   const contextRingCircumference = 2 * Math.PI * contextRingRadius;
+  const runningPhase = taskProgress?.status === 'running' ? taskProgress.steps.find(step => !step.done)?.phase : undefined;
+  const mediaRunning = !!activeJob?.recovery?.pendingNodeIds.length
+    || (!!runningPhase && runningPhase !== 'draft' && runningPhase !== 'storyboard')
+    || renderNodes.some(node =>
+      ['video', 'generator', 'image', 'imageRepairAgent', 'audio'].includes(node.type)
+      && isActiveWatchNode(node)
+      && (node.running || /^(running|queued|pending|submitted|processing)$/i.test(String(node.runStatus))));
   const hasDraftToQueue = Boolean(input.trim() || attachments.length > 0);
   const showQueueAction = streaming && hasDraftToQueue;
   const isRightDockedPanel = !floating && !expanded;
@@ -5302,6 +5406,7 @@ export function AgentFloatingPanel({
                             <span className="canvas-agent-queue-actions">
                               <button
                                 type="button"
+                                disabled={sendingQueueIdRef.current === item.id}
                                 aria-label="立即发送"
                                 title="立即发送"
                                 onClick={() => sendQueuedNow(item.id)}
@@ -5310,6 +5415,7 @@ export function AgentFloatingPanel({
                               </button>
                               <button
                                 type="button"
+                                disabled={sendingQueueIdRef.current === item.id}
                                 aria-label="删除此条待发送"
                                 title="删除"
                                 onClick={() => removeQueuedMessage(item.id)}
@@ -5411,7 +5517,9 @@ export function AgentFloatingPanel({
                           type="button"
                           aria-label={`移除 ${file.name}`}
                           onClick={() => {
-                            revokeAttachmentUrls([file]);
+                            if (!queuedMessagesRef.current.some(item => item.attachments.some(a => a.id === file.id))) {
+                              revokeAttachmentUrls([file]);
+                            }
                             setAttachments((items) => items.filter((item) => item.id !== file.id));
                           }}
                         >
@@ -5446,7 +5554,7 @@ export function AgentFloatingPanel({
                     role="textbox"
                     aria-multiline="true"
                     spellCheck={false}
-                    data-placeholder="开始你的创作，或者 @ 引用工作流/节点/资源"
+                    data-placeholder={composerPlaceholder(streaming, mediaRunning)}
                     suppressContentEditableWarning
                     onFocus={() => {
                       setComposerFocused(true);
