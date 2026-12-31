@@ -1159,7 +1159,7 @@ function checkAssetCreationAndApproval() {
   const opening = '我想把黄伞撑开的瞬间，留给小橘猫第一次抬头。';
   assert.equal(planOpeningText({ content: '' }, opening), opening);
   assert.equal(planOpeningText({ content: ' ' }, ''), '制作方案已整理好，请你过目确认后再开始建节点。');
-  assert.match(liveRouteSource, /persistedText = planOpeningText\(execution.state, safeFirstText\)/);
+  assert.equal(planOpeningText({ content: '' }, opening, 'clip'), opening);
   assert.doesNotMatch(liveRouteSource, /请确认执行计划。/);
   // 工具前的开场白已转入 traceBlocks，实时与历史合并后都只出现一遍。
   const lead = advanceExecutionTrace({ content: opening }, { type: 'tool', round: 1,
@@ -13531,6 +13531,15 @@ try {
           assert.equal(node.planCardId, repaired.id);
           assert.equal(node.text, '成片目标\n雨夜悬疑\n\n主要步骤\n雨巷人影逼近，骤暗收尾。\n\n交付规格\n10 秒 · 9:16');
           console.log('[P4.4a] 单段首跳与修补跳省略 steps，缺段回落正常，分段保留完整步骤 Schema PASS');
+          for (const subject of ['自有品牌咖啡机','实体精酿啤酒馆']) {
+            const fresh = start();
+            await fresh.chat({model:'auto',message:`为我的${subject}拍一条 10 秒竖屏宣传短片`}, '先确认外观。',
+              {mode:'single',question:'可以上传实拍图吗？',options:['先按概念款试拍']});
+            assertPlan(requests.at(-1)!, 'single', true);
+            assert.ok(requests.at(-1)!.system.includes('[实拍参考]'));
+            assert.equal(fresh.askEvents[0][0].mode,'single');
+            assert.ok(fresh.askEvents[0][0].id.startsWith('product-photo-'));
+          }
           await start().chat({model, message:'做个45秒国风广告片，高级一点'}, '先确认主体。', {question:'产品是什么？'});
           assert.equal(requests.at(-1)!.tools.length, 1);
           regular(requests.at(-1)!);
@@ -13679,10 +13688,18 @@ try {
           await tools({message:'改成戴圆框眼镜的黑猫，无旁白无字幕，9:16。'},update({prompt,aspectRatio:'9:16'}));
           assert.equal(nodes().find(n => n.id === video.id)?.aspectRatio,'9:16');
           const startHop = requests.length;
-          await live.chat({...auto,message:b6Message}, '按新约束确认计划。',
-            {mode:'plan',context:prompt+'，10 秒，9:16。',spec:{title:'黑猫追车',duration:10,ratio:'9:16'}});
+          // 模型只返回工具调用，验证真实重规划出站与无开场白时的落库兜底。
+          await tools({message:b6Message},['ask_user',{cards:[
+            {mode:'plan',context:prompt+'，10 秒，9:16。',spec:{title:'黑猫追车',duration:10,ratio:'9:16'}}]}]);
           assert.equal(requests.length,startHop+1);
-          assertPlan(requests[startHop],'single',true);
+          assertPlan(requests[startHop],'single',false);
+          assert.doesNotMatch(JSON.stringify(requests[startHop].tools),/anyOf|single|question|options|upload|steps/i);
+          assert.ok(!requests[startHop].system.includes('[实拍参考]'));
+          const storedPlan = listCanvasAgentMessages(guardDb,userId,id).at(-1)!;
+          const traceBlocks = storedPlan.metadata.traceBlocks as ExecutionTrace['traceBlocks'];
+          const opening = executionBlocks({content:storedPlan.content,traceBlocks}).map(b => b.type === 'text' ? b.text : '').join('');
+          assert.equal(opening + storedPlan.content, '新计划已整理好，确认后更新原视频节点。');
+          console.log('[P4.4f] 已绑定视频重规划仅暴露 plan，兜底更新原节点，新会话商品与门店保留实拍询问 PASS');
           const row = guardDb.prepare("SELECT args_json FROM canvas_agent_traces WHERE conversation_id=? AND kind='llm' ORDER BY rowid DESC LIMIT 1")
             .get(id) as {args_json:string};
           const hop = JSON.parse(row.args_json);

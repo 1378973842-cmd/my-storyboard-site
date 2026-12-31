@@ -532,13 +532,13 @@ export function approvalRunTail(ids: readonly string[], nodes: readonly CanvasNo
   return `${count} 个节点已准备好，点击下方「批准」开始运行。`;
 }
 
-export function planOpeningText(state: ExecutionTrace, modelText: string): string {
+export function planOpeningText(state: ExecutionTrace, modelText: string, replanVideoId?: string): string {
   // 工具开始时，已流出的开场白可能已移至工具前的文本块。轮末会统一去重。
   const last = state.traceBlocks?.at(-1);
   const lead = last?.type === 'tools' && last.toolLogs.some(log => log.name === 'ask_user')
     ? state.traceBlocks?.at(-2) : undefined;
   return state.content.trim() || modelText.trim() || (lead?.type === 'text' && lead.text.trim())
-    || '制作方案已整理好，请你过目确认后再开始建节点。';
+    || (replanVideoId ? '新计划已整理好，确认后更新原视频节点。' : '制作方案已整理好，请你过目确认后再开始建节点。');
 }
 
 function pendingGenerationReply(text: string, subject = '本次任务') {
@@ -2334,7 +2334,7 @@ export function registerCanvasAgentRoutes(
       ? !firstAnswer.skipped && !uploadRefs && !conceptSelected
         && ['single', 'multiple', 'text', 'upload'].includes(firstAnswer.mode) && !stageData.taskSpec && !existingVideoNode
       : clarifyFirst || planFirst || explicitProductionSkill || isCreativeBrief(turnMessage);
-    const referenceCheck = briefTurn && !automatic && !continueJobId && !reviewTurn && !directIntent && !quoteOnly
+    const referenceCheck = briefTurn && !replanVideoId && !automatic && !continueJobId && !reviewTurn && !directIntent && !quoteOnly
       && !failedIds.size && !confirmedSplit && !isVideoPromptEditTurn && !singleRevision
       && !(Array.isArray(body.visionImages) && body.visionImages.some(url => typeof url === 'string' && extractNodeImageUrl({ url })))
       && ![...observedById.values()].some(node => ['image','generator','imageRepairAgent'].includes(String(node.type))
@@ -5783,7 +5783,7 @@ export function registerCanvasAgentRoutes(
         // 不采用模型生成的卡 ID，也不把 Markdown 摘要再次拼入聊天正文。
         asks = [{ ...planCard, id: (singlePlan ? 'plan-video-' : 'plan-') + (turnId || crypto.randomUUID()) }];
         syncPlan(asks[0],false);
-        persistedText = planOpeningText(execution.state, safeFirstText);
+        persistedText = planOpeningText(execution.state, safeFirstText, replanVideoId);
         streamText(res, persistedText);
         publishAsks();
       } else if (rejectedRunCard && !actions.length && !asks.length) {
