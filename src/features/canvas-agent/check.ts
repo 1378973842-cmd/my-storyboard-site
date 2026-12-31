@@ -4952,7 +4952,7 @@ async function checkTurnStreaming() {
 await checkTurnStreaming();
 async function checkInterruptedAgentAndRetry() {
   const { cancelAgentTurn } = await import('./core/agentService');
-  const { proposalTimelineStep, retryRunActions } = await import('./ui/proposalOrder');
+  const { proposalTimelineStep, proposalFailure, retryRunActions } = await import('./ui/proposalOrder');
   const original = globalThis.fetch;
   const events: string[] = [];
   const binding = { jobId: 'job-1', turnId: 'turn-1' };
@@ -4986,8 +4986,46 @@ async function checkInterruptedAgentAndRetry() {
     { type: 'create_node', tempId: 'temp', nodeType: 'generator', initialParams: {} },
     ...['temp', 'failed', 'paid', 'busy', 'locked', 'removed'].map(nodeId => ({type: 'execute_node_skill' as const, nodeId})),
   ] };
+  // U10a：提案失败并不等于节点失败。原重审正例保留相同 ID 和动作，但只在节点已可执行时放行。
+  for (const state of [{ runStatus: 'failed' }, { runError: '生成失败' }, { deprecated: true },
+    { agentDeprecated: true }, { supersededBy: 'new' }, { agentLifecycle: 'discarded' }]) {
+    assert.deepEqual(retryRunActions(failed, [{ id: 'failed', type: 'generator', ...state }], {}), []);
+  }
+  const reason = '模型根据提示词将任务识别为视频编辑。请将 ratio 设置为 adaptive、duration 设置为 -1。';
+  const raw = 'RunningHub 任务失败 [1007]：The model identified this task as video editing. | ' + reason;
+  assert.deepEqual(proposalFailure(raw), { summary: reason, detail: raw });
+  assert.equal(proposalFailure('RunningHub 任务失败 [1007] : ' + reason).summary, reason);
+  const renderFailure = (status: 'failed' | 'exec_failed', open: boolean, canRetry = false) =>
+    renderToStaticMarkup(createElement(ProposalPreviewCard, {
+      proposal: { ...failed, title: 'Agent 画布操作建议', summary: '已提交生成', status, error: raw },
+      open, canRetry, onToggle() {}, onApply() {}, onDiscard() {},
+    }));
+  for (const status of ['failed', 'exec_failed'] as const) {
+    const html = renderFailure(status, true);
+    assert.doesNotMatch(html, /已提交生成|Agent 画布操作建议|重试该节点/);
+    assert.match(html, /生成失败|执行失败/);
+    assert.ok(html.includes(reason) && html.includes('<summary>查看详情</summary>') && html.includes(raw));
+    assert.ok(!html.split('<details')[0].includes('RunningHub'));
+    const collapsed = renderFailure(status, false);
+    assert.ok(collapsed.includes(reason) && collapsed.includes('aria-expanded="false"'));
+    assert.doesNotMatch(collapsed, /RunningHub|重试该节点|查看详情/);
+  }
+  assert.match(renderFailure('exec_failed', true, true), /重试该节点/);
+  assert.doesNotMatch(renderFailure('failed', true, true), /重试该节点/);
+  const inspection = JSON.parse(await executeInspectionTool(
+    { function: { name: 'get_node_details', arguments: '{"includeImages":false}' } },
+    [{ id:'v1', type:'video', agentLastError:{ message:raw, at:1 }, runError:'上游失败' },
+      { id:'v2', type:'video', agentLastError:'超时', runError:'  ' },
+      { id:'v3', type:'video', runError:'长'.repeat(500) }], [], process.cwd(),
+  ));
+  assert.equal(inspection.nodes[0].agentLastError, raw);
+  assert.equal(inspection.nodes[0].runError, '上游失败');
+  assert.equal(inspection.nodes[1].agentLastError, '超时');
+  assert.equal(inspection.nodes[1].runError, undefined);
+  assert.equal(inspection.nodes[2].runError, '长'.repeat(400) + '…');
+  console.log('[U10a] 失败详情、双语摘要、历史折叠与原节点重试资格 PASS');
   const actions = retryRunActions(failed, [
-    { id: 'failed', type: 'generator', runStatus: 'failed' }, { id: 'paid', type: 'generator', runStatus: 'done' },
+    { id: 'failed', type: 'generator', runStatus: 'idle' }, { id: 'paid', type: 'generator', runStatus: 'done' },
     { id: 'busy', type: 'generator', runStatus: 'pending' }, { id: 'locked', type: 'generator', locked: true },
   ], { temp: 'unrelated' });
   assert.deepEqual(actions, [{ type: 'execute_node_skill', nodeId: 'failed' }]);
@@ -13153,6 +13191,64 @@ try {
       assert.equal(restored?.title, '雨夜相遇');
       assert.equal(restored?.steps[0].action, '绘制便利店空景');
 
+      // U10a：轻量计划交付两镜后，后续替换和重导独立核验，原归档不随新节点扩张。
+      {
+        const film = createCanvas({ title: '两镜交付后返修' }, { userId: owner });
+        const story = createCanvasAgentConversation(guardDb, owner, film.id, '雨夜便利店');
+        const append = (metadata: Record<string, unknown>) =>
+          appendCanvasAgentMessage(guardDb, owner, story.id, 'assistant', '', metadata);
+        const progress = (running = false) => readProgressSnapshot(guardDb, owner, story, running)!.progress;
+        const original = [
+          {id:'portrait', type:'generator', runStatus:'done', url:'/uploads/portrait.png'},
+          {id:'entry', type:'video', title:'镜头1·推门进店', runStatus:'done', url:'/uploads/entry.mp4'},
+          {id:'coffee', type:'video', title:'镜头2·热咖啡', runStatus:'done', url:'/uploads/coffee.mp4'},
+        ];
+        saveCanvas(film.id, {nodes:original, connections:[]}, {userId:owner});
+        append({ asks: normalizeAskCards({id:'two-shots', mode:'plan', context:'1. 生成角色定妆图\n2. 生成两段视频'}) });
+        appendCanvasAgentMessage(guardDb, owner, story.id, 'user', '', {
+          askAnswer:{cardId:'two-shots', mode:'plan', selected:['同意开始']},
+        });
+        append({createdMediaIds:original.map(n => n.id)});
+        assert.equal(progress().status,'pending');
+        append({videoReviews:original.slice(1).map(n => ({...mediaVersion(n), reviewed:true}))});
+        const completed = progress();
+        assert.equal(completed.status,'completed');
+        assert.deepEqual(completed.steps.map(s => s.done),[true,true,true]);
+        assert.match(completed.steps[1].action,/2 段视频/);
+        append({completedProgress:completed});
+        assert.equal(progress(true).taskId, completed.taskId);
+        const tea = {id:'glass', type:'video', title:'镜头2·玻璃茶杯', prompt:'替换杯子', runStatus:'running'};
+        const exported = {id:'subtitled', type:'video', model:'ffmpeg', title:'茶杯字幕版',
+          runStatus:'done', url:'/uploads/subtitled.mp4'};
+        saveCanvas(film.id, {nodes:[...original, tea, exported], connections:[]}, {userId:owner});
+        appendCanvasAgentMessage(guardDb, owner, story.id, 'user', '把第二镜换成玻璃茶杯', {});
+        append({createdMediaIds:[tea.id], asks:[approveRunCard([tea.id])!]});
+        const repair = progress(true);
+        assert.equal(repair.taskId, 'direct:glass');
+        assert.equal(repair.status,'running');
+        assert.match(repair.title,/玻璃茶杯/);
+        assert.doesNotMatch(JSON.stringify(repair),/推门进店|3 段视频/);
+        const history = () => listCanvasAgentMessages(guardDb, owner, story.id) as AgentStoredMessage[];
+        const archived = restoreProgressCards(history(), repair).find(card => card.progress.taskId === completed.taskId);
+        assert.deepEqual(archived?.progress,completed);
+        append({createdMediaIds:[exported.id]});
+        assert.equal(progress().taskId, 'direct:subtitled');
+        assert.deepEqual(progress().steps.map(s => s.done), [true,false]);
+        const receipt = mediaVersion(exported);
+        append({mediaVersion:receipt, deliveredMediaIds:[exported.id], videoReviews:[{...receipt, reviewed:true}]});
+        assert.equal(progress().status, 'completed');
+        assert.deepEqual(restoreProgressCards(history(), progress())[0].progress, completed);
+        const another = [tea, { ...tea, id:'glass2', title:'补镜' }];
+        saveCanvas(film.id, {nodes:[...original, ...another, exported], connections:[]}, {userId:owner});
+        append({createdMediaIds:another.map(n => n.id)});
+        const nextBatch = progress(true);
+        assert.equal(nextBatch.title,'视频返修');
+        assert.match(nextBatch.steps[0].action,/2 段视频/);
+        assert.doesNotMatch(JSON.stringify(nextBatch),/推门进店|茶杯字幕版|3 段视频/);
+        assert.deepEqual(restoreProgressCards(history(), nextBatch)[0].progress, completed);
+        console.log('[U10a] 已交付 3/3 主计划与单镜返修、工程重导、后续批量返修分别核验 PASS');
+      }
+
       const film = createCanvas({ title: '拼接恢复' }, { userId: owner });
       const series = createCanvasAgentConversation(guardDb, owner, film.id, '雨夜两段');
       const segments = [{ id: 'a', type: 'video', url: '/uploads/a.mp4' }, { id: 'b', type: 'video', url: '/uploads/b.mp4' }];
@@ -16026,6 +16122,36 @@ function checkAssetGrouping() {
   assert.deepEqual(groups([ref, make('other')], [video], [edge, { ...edge, from: 'other' }]), []);
 
   const shot = { type: 'video', groupLabel: '  第1场  \n ·   雨夜门口  ' };
+  // U10a：旧茶杯仍在框内，第二次失败已在框外，新版本沿用同一镜头组。
+  const tea = { type: 'video', assetKind: 'shot' as const, groupLabel: '雨夜便利店治愈短片' };
+  const firstBoard = planAssetGroups([], ['entry', 'coffee', 'cup1'].map(id => make(id, tea)));
+  const groupId = frames(firstBoard)[0].id;
+  const oldBoard = firstBoard.map(n => n.id === 'cup1' ? { ...n, deprecated: true, supersededBy: 'cup2' } : n);
+  oldBoard.push(make('cup2', { ...tea, deprecated: true, supersededBy: 'cup3' }));
+  const replacement = make('cup3', { ...tea, replacesNodeId: 'cup2' });
+  const repaired = planAssetGroups(oldBoard, [replacement]);
+  assert.deepEqual(byId(repaired, groupId).items, ['entry', 'coffee', 'cup3']);
+  assert.equal(byId(repaired, 'cup3').agentGroupKey, 'shot:雨夜便利店治愈短片');
+  assert.deepEqual(byId(repaired, 'cup1'), byId(oldBoard, 'cup1'));
+  const direct = make('glass', { ...tea, replacesNodeId: 'coffee' });
+  const swapped = planAssetGroups(oldBoard, [direct]);
+  assert.deepEqual(byId(swapped, groupId).items, ['entry', 'glass']);
+  assert.deepEqual(byId(planAssetGroups(firstBoard, [{ ...direct, groupLabel: '其他组' }]), groupId), byId(firstBoard, groupId));
+  for (const change of [{locked:true}, {agentGroupOptOut:true}]) {
+    for (const id of ['entry', 'coffee', 'cup1', groupId]) {
+      const kept = oldBoard.map(n => n.id === id ? { ...n, ...change } : n);
+      for (const fresh of [replacement, direct]) assert.deepEqual(planAssetGroups(kept, [fresh]).slice(0, kept.length), kept);
+    }
+  }
+  const manualBoards = [
+    oldBoard.map(n => n.id === groupId ? { ...n, agentGroup:undefined } : n),
+    oldBoard.map(n => n.id === groupId ? { ...n, name:'手动改名' } : n),
+    [...oldBoard, make('other', { type:'group', items:['cup1'] })],
+  ];
+  for (const kept of manualBoards) for (const fresh of [replacement, direct]) {
+    assert.deepEqual(planAssetGroups(kept, [fresh]).slice(0, kept.length), kept);
+  }
+  console.log('[U10a] 茶杯视频归组、同槽替换、废片清理与受保护组 PASS');
   const firstShot = planAssetGroups([], [make('s1', shot)]);
   const scenes = planAssetGroups(firstShot, [make('s2', shot), make('s3', { type: 'video' }),
     make('s4', { type: 'video', groupLabel: '  ' }), make('s5', { ...shot, groupLabel: '雨'.repeat(100) }),

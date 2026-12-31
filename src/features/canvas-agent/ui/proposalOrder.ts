@@ -1,4 +1,5 @@
 import type { ActionProposal, CanvasNodeSnapshot, ProposalStatus } from '../types';
+import { nodeLifecycle } from '../core/operatingModel';
 import { mediaRunState } from '../core/effectLedger';
 import { runNodeIdsOf } from '../core/jobPlan';
 
@@ -10,7 +11,7 @@ export function retryRunActions(
   const ids = runNodeIdsOf(proposal.actions).map(id => proposal.idMap?.[id] || sessionIds[id] || id);
   return [...new Set(ids)].flatMap(nodeId => {
     const node = nodes.find(n => n.id === nodeId);
-    if (!node || node.locked || node.deprecated || node.running
+    if (!node || node.locked || node.supersededBy || node.running || nodeLifecycle(node) === 'discarded'
       || /^(done|running|processing|pending|queued)$/i.test(String(node.runStatus))
       || mediaRunState(node) === 'generated') return [];
     return [{ type: 'execute_node_skill' as const, nodeId }];
@@ -63,6 +64,15 @@ export function sortProposalsForDisplay<T extends { status: ProposalStatus; crea
       return a.index - b.index;
     })
     .map((entry) => entry.item);
+}
+
+/** 仅整理展示文本，原始错误仍供排查和反馈使用。 */
+export function proposalFailure(error = '') {
+  const parts = error.replace(/^\s*(?:[\w.-]+\s*)?(?:任务失败|生成失败|执行失败|请求失败|error)\s*(?:\[[^\]\n]+\])?\s*[:：]\s*/i, '')
+    .split(/[|\r\n]+/).map(part => part.trim()).filter(Boolean);
+  const line = parts.find(part => /\p{Script=Han}/u.test(part)) || parts[0] || '未收到详细错误信息';
+  const summary = line.replace(/^[^\p{Script=Han}]+[.!?]\s+(?=\p{Script=Han})/u, '').replace(/\s+/g, ' ');
+  return { summary: summary.length > 100 ? summary.slice(0, 99) + '…' : summary, detail: error };
 }
 
 /** tier12Index 是排序后、第一和第二档里的序号，从 0 起。第三档永远默认收起。 */

@@ -210,6 +210,7 @@ type ChatTurn = AgentChatMessage & {
   historySeq: number;
   versions?: DeliveredVersion[];
   awaitingReceipt?: boolean;
+  turnDone?: boolean;
   elapsedMs?: number;
   contextRatio?: number;
   reaction?: 'up' | 'down';
@@ -1086,13 +1087,21 @@ export function AgentFloatingPanel({
   }, []);
   const proposalRows = useMemo(() => {
     const sorted = sortProposalsForDisplay(proposals);
+    const latestProposal = Math.max(0, ...proposals.map(p => p.createdAt));
+    const lastSuccess = [...messages].reverse().find(m => m.role === 'assistant' && m.turnDone && !m.asks?.length
+      && (m.content.trim() || m.versions?.length || m.toolLogs?.length)
+      && !m.toolLogs?.some(log => log.state === 'failed' || log.state === 'running'));
     let tier12Index = 0;
     return sorted.map((proposal) => {
-      const index = proposalDisplayTier(proposal.status) < 2 ? tier12Index++ : -1;
-      const open = proposalOpen[proposal.id] ?? proposalDefaultOpen(proposal.status, index);
-      return { proposal, open };
+      const archived = (proposal.status === 'failed' || proposal.status === 'exec_failed')
+        && (latestProposal > proposal.createdAt
+          || (lastSuccess?.id !== proposal.messageId && (lastSuccess?.createdAt ?? 0) > proposal.createdAt));
+      const index = !archived && proposalDisplayTier(proposal.status) < 2 ? tier12Index++ : -1;
+      const openKey = archived ? 'history:' + proposal.id : proposal.id;
+      const open = proposalOpen[openKey] ?? (!archived && proposalDefaultOpen(proposal.status, index));
+      return { proposal, open, openKey, archived };
     });
-  }, [proposalOpen, proposals]);
+  }, [proposalOpen, proposals, messages]);
   useEffect(() => {
     setProposalOpen({});
     setLocalRunCards({});
@@ -1734,6 +1743,7 @@ export function AgentFloatingPanel({
           historySeq,
           elapsedMs: Number(message.metadata?.elapsedMs) || undefined,
           versions: deliveredVersions(message.metadata),
+          turnDone: !message.metadata?.error,
           createdMediaIds: message.metadata?.createdMediaIds?.map(id => message.metadata.proposal?.idMap?.[id] || id),
           thinking: typeof message.metadata?.thinking === 'string' ? message.metadata.thinking : undefined,
           toolLogs: Array.isArray(message.metadata?.toolLogs) ? message.metadata.toolLogs : undefined,
@@ -2454,7 +2464,7 @@ export function AgentFloatingPanel({
           if (item.id !== assistantId) return item;
           const trace = advanceExecutionTrace(item, event);
           const awaitingReceipt = event.type === 'done' && /\]\(\s*(?:canvas:\/\/|\/uploads\/)/.test(trace.content);
-          return { ...item, ...trace, awaitingReceipt };
+          return { ...item, ...trace, awaitingReceipt, turnDone: event.type === 'done' };
         }));
       }
       if (event.type === 'meta') {
@@ -5010,6 +5020,7 @@ export function AgentFloatingPanel({
                   );
                 };
                 const history = proposalRows.filter(({ proposal }) => proposalDisplayTier(proposal.status) === 2);
+                const pastFailures = proposalRows.filter(row => row.archived);
                 return buildDisplayTurns(messages).map(({ head, parts }) => {
                   const owns = (id?: string) => parts.some(part => part.id === id);
                   const historyRows = history.filter(({ proposal }) => owns(proposal.messageId));
@@ -5018,6 +5029,11 @@ export function AgentFloatingPanel({
                       <MessageBubble role={head.role} time={formatTurnTime(head.createdAt)}>
                         {parts.map(renderPart)}
                       </MessageBubble>
+                      {pastFailures.filter(row => owns(row.proposal.messageId)).map(({ proposal, openKey, open }) => (
+                        <ProposalPreviewCard key={proposal.id} proposal={proposal} open={open}
+                          onToggle={() => setProposalOpen(current => ({ ...current, [openKey]: !open }))}
+                          onApply={requestProposalApply} onDiscard={discardProposal} onLocateNode={locateNodeOnCanvas} />
+                      ))}
                       {historyRows.length ? (
                         <details className="canvas-agent-proposal-history">
                           <summary>操作记录 · {historyRows.length} 项</summary>
@@ -5052,16 +5068,11 @@ export function AgentFloatingPanel({
               {(() => {
                 // 只有「还在进行/待处理」的提案展开成卡；已应用/已过期收进一条操作记录，
                 // 同一批节点的重复待批运行只保留最新一张。
-                const activeRows = proposalRows.filter(({ proposal }) => proposalDisplayTier(proposal.status) < 2);
+                const activeRows = proposalRows.filter(({ proposal, archived }) => proposalDisplayTier(proposal.status) < 2
+                  && !(archived && messages.some(m => m.id === proposal.messageId)));
                 const seenRunSignatures = new Set<string>();
                 const visibleActiveRows = activeRows.filter(({ proposal }) => {
                   if (hideRunProposal(proposal, approvals, lastIdMapRef.current)) return false;
-                  if (proposal.status === 'exec_failed') {
-                    const latestAt = Math.max(0, ...proposals.map((item) => Number(item.createdAt) || 0));
-                    const newerExists = latestAt > (Number(proposal.createdAt) || 0);
-                    const targetsGone = !retryRunActions(proposal, renderNodes, lastIdMapRef.current).length;
-                    if (newerExists || targetsGone) return false;
-                  }
                   const runIds = proposal.actions
                     .filter((action) => action.type === 'execute_node_skill')
                     .map((action) => String(action.nodeId || ''));
@@ -5074,7 +5085,7 @@ export function AgentFloatingPanel({
                 });
                 return (
                   <>
-                    {visibleActiveRows.map(({ proposal, open }) => {
+                    {visibleActiveRows.map(({ proposal, open, openKey, archived }) => {
                 let clampLines: string[] = [];
                 try {
                   clampLines = referenceClampLabels(
@@ -5101,12 +5112,14 @@ export function AgentFloatingPanel({
                       open={open}
                       clampLines={clampLines}
                       nodeLabels={nodeLabelsFor(touchedIds)}
+                      canRetry={!archived && proposal.status === 'exec_failed'
+                        && retryRunActions(proposal, renderNodes, lastIdMapRef.current).length > 0}
                       canContinue={Boolean(jobIdOfProposal(proposal))}
                       onContinue={() => continueJob(proposal)}
                       canRollback={proposal.status === 'applied' || proposal.status === 'partial'}
                       rollbackConfirm={rollbackConfirmId === proposal.id}
                       onRollback={() => void requestRollback(proposal)}
-                      onToggle={() => setProposalOpen((current) => ({ ...current, [proposal.id]: !open }))}
+                      onToggle={() => setProposalOpen((current) => ({ ...current, [openKey]: !open }))}
                       onApply={requestProposalApply}
                       onDiscard={discardProposal}
                       onLocateNode={locateNodeOnCanvas}

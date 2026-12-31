@@ -2,7 +2,7 @@ import { motion } from 'motion/react';
 import { Check, Play, Plus, Unplug, X } from 'lucide-react';
 import { actionDisplayLabel, actionReasonText, derivedStepTitle } from '../core/proposal';
 import type { ActionProposal, CanvasAction } from '../types';
-import { proposalTimeLabel } from './proposalOrder';
+import { proposalFailure, proposalTimeLabel } from './proposalOrder';
 
 function ActionIcon({ action }: { action: CanvasAction }) {
   if (action.type === 'create_node') return <Plus aria-hidden="true" />;
@@ -19,6 +19,7 @@ export function ProposalPreviewCard({
   onToggle,
   clampLines,
   nodeLabels,
+  canRetry = false,
   canContinue = false,
   onContinue,
   canRollback = false,
@@ -33,6 +34,7 @@ export function ProposalPreviewCard({
   onToggle?: () => void;
   clampLines?: string[];
   nodeLabels?: Record<string, string>;
+  canRetry?: boolean;
   canContinue?: boolean;
   onContinue?: () => void;
   canRollback?: boolean;
@@ -44,33 +46,31 @@ export function ProposalPreviewCard({
   const runOnly = proposal.actions.length > 0 && proposal.actions.every((action) => action.type === 'execute_node_skill');
   const pending = proposal.status === 'pending' && !runOnly;
   const applying = proposal.status === 'applying';
-  const settled = proposal.status === 'applied' || proposal.status === 'partial' || proposal.status === 'exec_failed';
-  const stepTitle = settled
+  const failure = proposal.status === 'failed' || proposal.status === 'exec_failed' ? proposalFailure(proposal.error) : undefined;
+  const settled = proposal.status === 'applied' || proposal.status === 'partial';
+  const stepTitle = failure ? failure.summary : settled
     ? (derivedStepTitle(proposal.actions, proposal.droppedConnects ?? 0) || proposal.title)
     : proposal.title;
   const timeLabel = proposalTimeLabel(proposal.createdAt);
   const head = (
     <>
       <span className={`canvas-agent-proposal-state is-${proposal.status}`}>
-        {proposal.status === 'partial'
+        {failure ? (proposal.generative || runOnly ? '生成失败' : '执行失败')
+          : proposal.status === 'partial'
           ? '部分完成'
-          : proposal.status === 'exec_failed'
-            ? '已创建，执行失败'
           : proposal.status === 'applied'
             ? '已应用'
           : proposal.status === 'expired'
             ? '已过期'
           : proposal.status === 'discarded'
             ? '已放弃'
-          : proposal.status === 'failed'
-            ? '失败'
           : applying
             ? '应用中'
           : runOnly
             ? '等审批卡'
             : '待确认'}
       </span>
-      <h4>{stepTitle}</h4>
+      <h4 title={failure?.summary}>{stepTitle}</h4>
       {timeLabel ? <time className="canvas-agent-proposal-time" dateTime={new Date(proposal.createdAt).toISOString()}>{timeLabel}</time> : null}
     </>
   );
@@ -93,7 +93,7 @@ export function ProposalPreviewCard({
       </div>
       {open ? (
         <>
-          <p>{proposal.summary}</p>
+          {!failure && <p>{proposal.summary}</p>}
           <div className="canvas-agent-proposal-actions">
             {proposal.actions.slice(0, 6).map((action, index) => {
               const reason = actionReasonText(action);
@@ -125,7 +125,13 @@ export function ProposalPreviewCard({
           {proposal.status === 'partial' && proposal.partialSkipped != null ? (
             <p className="canvas-agent-proposal-error">{proposal.partialSkipped} 个节点被跳过，没有产出。</p>
           ) : null}
-          {proposal.error ? <div className="canvas-agent-proposal-error">{proposal.error}</div> : null}
+          {failure ? failure.detail && (
+            <details className="canvas-agent-failure-detail">
+              <summary>查看详情</summary>
+              {proposal.status === 'exec_failed' && <small>已创建，执行失败</small>}
+              <div>{failure.detail}</div>
+            </details>
+          ) : proposal.error ? <div className="canvas-agent-proposal-error">{proposal.error}</div> : null}
           {pending || applying ? (
             <div className="canvas-agent-proposal-buttons">
               <button type="button" onClick={() => onApply(proposal)} disabled={applying}>
@@ -142,7 +148,7 @@ export function ProposalPreviewCard({
               </button>
             </div>
           ) : null}
-          {proposal.status === 'exec_failed' ? (
+          {proposal.status === 'exec_failed' && canRetry ? (
             <div className="canvas-agent-proposal-buttons">
               <button type="button" onClick={() => onApply(proposal)}>
                 重试该节点

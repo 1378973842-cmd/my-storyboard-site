@@ -908,7 +908,10 @@ export async function executeInspectionTool(
       ...membership.fields(String(n.id)),
       ...workspaceDifference(n, readBody),
       ...(includePrompt ? { prompt: nodeText(nodePromptForRead(n), details ? 6000 : 240) } : {}),
-      agentLastError: nodeText(n.agentLastError, 400), url: sanitizeToolUrl(visibleUrl(summaryUrl, context.access)),
+      agentLastError: nodeText(typeof n.agentLastError === 'object' && n.agentLastError
+        ? (n.agentLastError as { message?: unknown }).message : n.agentLastError, 400),
+      ...(details && typeof n.runError === 'string' && n.runError.trim() ? { runError: nodeText(n.runError.trim(), 400) } : {}),
+      url: sanitizeToolUrl(visibleUrl(summaryUrl, context.access)),
       agentParamClamped: Array.isArray(n.agentParamClamped) ? n.agentParamClamped.slice(0, 8).map(item => ({
         key: nodeText(item?.key, 64), from: nodeText(item?.from, 80), to: nodeText(item?.to, 80), reason: nodeText(item?.reason, 120),
       })) : undefined,

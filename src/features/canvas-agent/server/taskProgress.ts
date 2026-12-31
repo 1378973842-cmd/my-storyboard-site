@@ -264,17 +264,20 @@ function approvalDecision(db: InstanceType<typeof Database>, userId: string, thr
 }
 
 /** 仅查询当前任务范围内的落板和审批记录，不读全会话工具参数或历史正文。 */
-function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Thread, since: number, recordedIds?: Set<string>, after = 0) {
+function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Thread, taskId: string, since: number, recordedIds?: Set<string>, after = 0) {
   const rows = db.prepare(`
     SELECT rowid AS seq, created_at, json_extract(metadata_json,'$.createdMediaIds') AS created, json_extract(metadata_json,'$.asks') AS asks,
       json_extract(metadata_json,'$.proposal.status') AS status, json_extract(metadata_json,'$.proposal.reason') AS reason,
       json_extract(metadata_json,'$.mediaVersions') AS versions,
+      CASE WHEN role='assistant' AND json_extract(metadata_json,'$.completedProgress.taskId')=?
+        THEN json_extract(metadata_json,'$.completedProgress') END AS completed,
       CASE WHEN role='user' THEN content END AS request, json_extract(metadata_json,'$.scopeVideoId') AS scopeVideoId,
       json_extract(metadata_json,'$.proposal.idMap') AS mapping,
       json_extract(metadata_json,'$.mediaVersion') AS version, json_extract(metadata_json,'$.deliveredMediaIds') AS delivered
     FROM canvas_agent_messages WHERE user_id=? AND conversation_id=? AND role IN ('assistant','user') AND created_at>=? AND rowid>?
     ORDER BY rowid
-  `).all(userId, thread.id, since, after) as Array<MediaBatch & {
+  `).all(taskId, userId, thread.id, since, after) as Array<MediaBatch & {
+    completed?: string;
     version?: string; versions?: string; delivered?: string; request: string | null; scopeVideoId?: string;
   }>;
   let offer: MediaBatch | undefined;
@@ -285,6 +288,8 @@ function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Th
   const laterIds = new Set<string>();
   let request = '';
   let lastReplyAt = since;
+  let archivedAt = 0;
+  const followUpBatches = new Map<string, number>();
   for (const row of rows) {
     if (row.request != null) {
       request = row.request;
@@ -298,6 +303,7 @@ function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Th
       ids.delete(id);
       ids.add(id);
       if (scopeVideoId) laterIds.add(id);
+      if (archivedAt) followUpBatches.set(id, row.seq);
       deliveries.delete(id);
       recordedIds?.add(id);
     }
@@ -309,6 +315,7 @@ function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Th
         ids.add(id);
         offeredAt.set(id, row.created_at);
         if (scopeVideoId) laterIds.add(id);
+        if (archivedAt) followUpBatches.set(id, row.seq);
         deliveries.delete(id);
         recordedIds?.add(id);
       }
@@ -329,6 +336,12 @@ function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Th
         for (const v of versions) if (v?.id && ids.has(v.id) && deliveredIds.includes(v.id)) deliveries.set(v.id, v);
       }
     }
+    // 按消息顺序切分，交付同一行的落板仍属于原计划。旧会话可能已用同一 taskId 归档过多次。
+    if (!archivedAt && row.completed) {
+      const saved: TaskProgress = JSON.parse(row.completed);
+      if (saved.status === 'completed' && saved.steps?.every(s => s.done)
+        && saved.steps.some(s => ['video', 'composite', 'generation'].includes(stepPhase(s)))) archivedAt = row.seq;
+    }
   }
   if (!ids.size) return { nodes: [], updatedAt: since, deliveries, cancelled: false, reviewedIds:new Set<string>() };
   const snapshot = readCanvasSnapshot(thread.canvas_id, false, { userId });
@@ -346,7 +359,11 @@ function taskMedia(db: InstanceType<typeof Database>, userId: string, thread: Th
   const composite = latestComposite(nodes);
   const decision = offer && approvalDecision(db, userId, thread, offer, nodes);
   const missing = [...ids].some(id => !byId.has(id) && !nodes.some(n => n.replacesNodeId === id));
-  return { nodes, scopeVideoId, missing, offeredAt, updatedAt: Math.max(since, snapshot.updated_at, decision?.updatedAt || 0, lastReplyAt),
+  // 单镜重试和整片重导可连续发生。只投影最近一批视频，不累加此前的返修版本。
+  const laterVideos = nodes.filter(n => followUpBatches.has(n.id) && n.type === 'video' && !n.agentDeprecated && !n.supersededBy);
+  const latestBatch = laterVideos.reduce((seq, n) => Math.max(seq, followUpBatches.get(n.id)!), 0);
+  const followUp = laterVideos.filter(n => followUpBatches.get(n.id) === latestBatch);
+  return { nodes, scopeVideoId, missing, offeredAt, archivedAt, followUp, updatedAt: Math.max(since, snapshot.updated_at, decision?.updatedAt || 0, lastReplyAt),
     composite, deliveries, reviewedIds, cancelled: !!decision?.cancelled,
     delivered: composite && deliveries.get(composite.id) };
 }
@@ -555,7 +572,8 @@ function singleVideoPlan(plan: Plan, nodes: CanvasNodeSnapshot[], id: string) {
 }
 
 /** 账本和轻量计划共用产物证明，历史恢复与流式事件不得各算一次语义。 */
-function chainSnapshot(thread: Thread, plan: Plan, media: ReturnType<typeof taskMedia>, since: number,
+function chainSnapshot(thread: Thread, plan: Plan, media: Pick<ReturnType<typeof taskMedia>,
+  'nodes' | 'scopeVideoId' | 'composite' | 'delivered' | 'cancelled' | 'deliveries' | 'reviewedIds'>, since: number,
   running: boolean, production: boolean, pendingTarget?: CanvasNodeSnapshot): ProgressSnapshot | undefined {
   const scopeId = pendingTarget?.id || media.scopeVideoId;
   let scopedSteps: DisplayStep[] | undefined;
@@ -596,6 +614,27 @@ function chainSnapshot(thread: Thread, plan: Plan, media: ReturnType<typeof task
     composite: media.composite, ...(chain ? { deliveryVersions: deliveryVersions(chain, media.nodes) } : {}) };
 }
 
+// 已归档的主计划只提供范围边界。返修与重导仍按新版本独立核验，不能借用旧交付回执。
+function followUpProgress(db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean,
+  media: ReturnType<typeof taskMedia>, pendingTarget?: CanvasNodeSnapshot): ProgressSnapshot | undefined {
+  if (!media.archivedAt) return;
+  if (pendingTarget) {
+    const progress = pendingVideoProgress(pendingTarget, thread);
+    if (progress) return { progress, scopedSteps: singleVideoPlan({
+      id: progress.taskId, title: progress.title, context: '', updatedAt: progress.updatedAt,
+    }, [pendingTarget], pendingTarget.id) };
+  }
+  if (!media.followUp?.length) return;
+  const single = singleMediaProgress(db, userId, thread, running, media.archivedAt);
+  if (single?.singleMedia?.node.type === 'video') return single;
+  const nodes = media.followUp;
+  const composite = latestComposite(nodes);
+  return chainSnapshot(thread, {
+    id: 'revision:' + nodes[0].id, title: '视频返修', context: composite ? '拼接成片' : '生成视频',
+    spec: { title: '视频返修' }, updatedAt: media.updatedAt,
+  }, { ...media, nodes, scopeVideoId: undefined, composite, delivered: composite && media.deliveries.get(composite.id) }, 0, running, false);
+}
+
 /** 节点仅供动态上下文使用，不传入 SSE 或历史进度。 */
 export function readProgressSnapshot(
   db: InstanceType<typeof Database>, userId: string, thread: Thread, running: boolean, spec?: TaskSpec, includeReviewNodes = false,
@@ -609,7 +648,9 @@ export function readProgressSnapshot(
       const stored = spec || stage.taskSpec;
       const bound = stored?.mode === 'production' && stored.taskId === state.id ? stored : undefined;
       const since = bound?.afterMessageSeq != null ? Math.max(state.createdAt, bound.updatedAt) : state.createdAt;
-      const media = taskMedia(db, userId, thread, since, recordedIds, bound?.afterMessageSeq);
+      const media = taskMedia(db, userId, thread, state.id, since, recordedIds, bound?.afterMessageSeq);
+      const followUp = followUpProgress(db, userId, thread, running, media, pendingTarget);
+      if (followUp) return followUp;
       const updatedAt = Math.max(state.updatedAt, media.updatedAt, bound?.updatedAt || 0);
       if (displaySteps(bound?.steps)) {
         return chainSnapshot(thread, { id: state.id, context: state.goal, title: state.title, spec: bound, updatedAt },
@@ -684,7 +725,9 @@ export function readProgressSnapshot(
 
     // 单段确认沿用直接送审的三步卡，返修后以新成片为目标，不再复活原计划的生成进度。
     if (plan.id.startsWith('plan-video-')) return direct();
-    const media = taskMedia(db, userId, thread, reply.created_at, recordedIds, reply.seq);
+    const media = taskMedia(db, userId, thread, plan.id, reply.created_at, recordedIds, reply.seq);
+    const followUp = followUpProgress(db, userId, thread, running, media, pendingTarget);
+    if (followUp) return followUp;
     const stored = spec || readConversationStageData(db, userId, thread.id).taskSpec;
     return chainSnapshot(thread, {
       id: plan.id, context: plan.context, title: thread.title, updatedAt: media.updatedAt,

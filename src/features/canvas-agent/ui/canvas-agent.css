@@ -731,6 +731,41 @@ html.canvas-image-edit-open .canvas-agent-layer {
   font-size: 11px;
 }
 
+.canvas-agent-proposal:is(.is-failed, .is-exec_failed) {
+  padding: 12px;
+  outline-color: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.canvas-agent-proposal:is(.is-failed, .is-exec_failed).is-collapsed {
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  background: transparent;
+}
+
+.canvas-agent-proposal:is(.is-failed, .is-exec_failed) h4 {
+  font: inherit;
+  font-size: 12px;
+  letter-spacing: normal;
+}
+
+.canvas-agent-failure-detail {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.canvas-agent-failure-detail summary {
+  cursor: pointer;
+}
+
+.canvas-agent-failure-detail div {
+  margin-top: 4px;
+  white-space: pre-wrap;
+  max-height: 12em;
+  overflow: auto;
+}
+
 .canvas-agent-proposal-buttons {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

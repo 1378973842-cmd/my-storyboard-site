@@ -52,6 +52,14 @@ function movable(node: AssetNode) {
   return !node.locked && !node.agentGroupOptOut && !isNodeExplicitlyDeprecated(node) && !node.supersededBy;
 }
 
+function acceptsGroup(frame: AssetNode, spec: GroupSpec) {
+  const meta = frame.agentGroup;
+  return frame.type === 'group' && movable(frame) && meta?.managed !== false
+    && meta?.key === spec.key && meta.kind === spec.kind && Array.isArray(frame.items)
+    && !!(frame.name || frame.floatTitle)
+    && [frame.name, frame.floatTitle].every(value => value == null || value === meta.label);
+}
+
 function isContainer(node: AssetNode) {
   return ['group', 'imageBatch', 'promptGroup'].includes(node.type);
 }
@@ -135,9 +143,19 @@ export function planAssetGroups(
     // 多重归属时不自动修复，也不允许任何一个框挪动这个成员。
     for (const id of group.items) owners.set(id, owners.has(id) ? '' : group.id);
   }
+  const replacements = new Map<string, string>();
+  // 仅清理托管框里可确认归属的废片。任何受保护、缺失或多重归属的成员都阻止自动重排。
+  const managedMembers = (frame: AssetNode) => {
+    const members: AssetNode[] = [];
+    for (const id of frame.items as string[]) {
+      const n = board.get(replacements.get(id) ?? id);
+      if (!n || n.locked || n.agentGroupOptOut || owners.get(n.id) !== frame.id || isContainer(n)) return;
+      if (movable(n)) members.push(n);
+    }
+    return members;
+  };
   const touched = new Map<string, GroupSpec>();
   const candidates = new Map<string, AssetNode[]>();
-  const replacements = new Map<string, string>();
   const reservedFrames = new Set<string>();
   const singleVideo = created.filter(n => n.type === 'video').length === 1;
   for (const input of created) {
@@ -145,6 +163,21 @@ export function planAssetGroups(
     const { assetKind, groupLabel, ...node } = input;
     const oldId = String(node.replacesNodeId || '').trim().split(':').pop();
     const original = oldId && board.get(oldId);
+    if (original && original.type === 'video' && node.type === 'video'
+      && (owners.has(original.id) || original.locked || original.agentGroupOptOut)) {
+      const owner = owners.get(original.id);
+      const frame = owner && board.get(owner);
+      const spec = groupSpec({ ...input, agentGroupKey: original.agentGroupKey ?? frame?.agentGroup?.key,
+        agentAssetKind: original.agentAssetKind ?? frame?.agentGroup?.kind });
+      if (frame && spec && acceptsGroup(frame, spec) && movable(node) && !original.locked
+        && !original.agentGroupOptOut && !replacements.has(original.id)) {
+        replacements.set(original.id, node.id);
+        reservedFrames.add(frame.id);
+        owners.set(node.id, frame.id);
+      }
+      board.set(node.id, node);
+      continue;
+    }
     if (original && isImageAsset(original) && isImageAsset(node)) {
       // 只有显式替换才继承原槽位。未分组、锁定或归属不唯一时保留返工布局，不按类别另组。
       const owner = owners.get(original.id);
@@ -187,9 +220,14 @@ export function planAssetGroups(
     }
     board.set(node.id, node);
   }
-  // 同一批替换按原成员顺序一次排完。旧图仍在 board 中，作为避让障碍保留。
+  // 同一批替换按原成员顺序一次排完。旧素材仍在 board 中，作为避让障碍保留。
   for (const frame of containers) {
     if (frame.type !== 'group' || !Array.isArray(frame.items) || !frame.items.some(id => replacements.has(id))) continue;
+    if (frame.items.some(id => board.get(replacements.get(id) ?? '')?.type === 'video')) {
+      const members = managedMembers(frame);
+      if (members?.length) layoutFrame(board, frame, members);
+      continue;
+    }
     const members = frame.items.map(id => board.get(replacements.get(id) ?? id)).filter(Boolean);
     if (members.some(n => n.locked || isContainer(n) || owners.get(n.id) !== frame.id)) continue;
     layoutFrame(board, frame, members);
@@ -205,14 +243,9 @@ export function planAssetGroups(
     const loose = candidates.get(spec.key);
     if (!loose?.length) continue;
     for (const frame of containers) {
-      const meta = frame.agentGroup;
-      if (frame.type !== 'group' || reservedFrames.has(frame.id) || !movable(frame) || meta?.key !== spec.key || meta.kind !== spec.kind || meta.managed === false
-        || (!frame.name && !frame.floatTitle)
-        || [frame.name, frame.floatTitle].some(value => value != null && value !== meta.label)
-        || !Array.isArray(frame.items) || frame.items.length >= MAX_ITEMS) continue;
-      const members = frame.items.map(id => board.get(id));
-      if (members.length + loose.length < 2 || members.some(n => !n || !movable(n)
-        || owners.get(n.id) !== frame.id || isContainer(n))) continue;
+      if (reservedFrames.has(frame.id) || !acceptsGroup(frame, spec)) continue;
+      const members = managedMembers(frame);
+      if (!members || members.length >= MAX_ITEMS || members.length + loose.length < 2) continue;
       layoutFrame(board, frame, [...members, ...loose.splice(0, MAX_ITEMS - members.length)]);
       if (!loose.length) break;
     }
