@@ -16000,6 +16000,52 @@ checkAgentFrameMembership();
 
 function checkMeasuredAssetFrames() {
   const fn = (name: string) => engineSlice(engineSource, 'function ' + name + '(', '\n}') + '\n}';
+  // U10b：直接执行画布的尺寸决策、生成中格子和节点外框同步，避免仅验证比例字符串。
+  const videoStage = new Function('nodes', 'patch', `
+    const node = { id:'tea', type:'video', aspectRatio:'adaptive', _baseFrameH:180, ...patch };
+    const connections = nodes.map(n => ({ from:n.id, to:node.id }));
+    const generatorPreviewUrls = n => n.previewRoundUrls || [], generatorPendingList = () => [];
+    const escapeAttr = String, escapeHtml = String, scheduleLinkGeometryRefresh = () => {};
+    const el = { style:{ setProperty(){} }, classList:{ add(){}, remove(){} } };
+    ${['CANVAS_MEDIA_MIN_EDGE','GEN_MATCH_MAX_W','GENERATOR_BASE_W','GENERATOR_MIN_W']
+      .map(name => engineSlice(engineSource, 'const ' + name + ' =', ';') + ';').join('\n')}
+    ${['isGenConsoleNode','isNodeDisabled','isNodeEnabled','nodeCanvasSize','upstreamReferenceNodeSize',
+      'genStageAspectLabelFromNode','aspectLabelToCss','genStageTileAspectCss','renderGenStagePendingTileHtml',
+      'genStageCollapsedDisplayUrl','genStageFindPreviewIndex','outputUrlValue','genStageShowsGrid',
+      'parseAspectRatioParts','canvasFitByMinEdge','canvasFitFromAspect','genStageDisplayWidth',
+      'generatorUiScale','syncGeneratorNodeScale','syncGeneratorNodeFrame'].map(fn).join('\n')}
+    const ar = genStageTileAspectCss(node);
+    const pending = renderGenStagePendingTileHtml({id:'p', stageLabel:'生成中'}, 0, node);
+    syncGeneratorNodeFrame(node, el);
+    return { ar, pending, node };
+  `);
+  const portrait = {id:'portrait', type:'generator', _displayW:496, _displayH:661};
+  const landscape = {nw:854, nh:480};
+  const source = {id:'source', type:'video', _stageAspect:landscape, aspectRatio:'9:16'};
+  for (const refs of [[portrait,source], [source,portrait]]) {
+    const empty = videoStage(refs, {running:true});
+    assert.equal(empty.ar,'854 / 480');
+    assert.match(empty.pending,/--gen-tile-ar:854 \/ 480/);
+    assert.deepEqual([empty.node._displayW,empty.node._displayH,empty.node.aspectRatio],[854,480,'adaptive']);
+  }
+  const result = videoStage([portrait], {previewRoundUrls:['tea.mp4'], _stageAspect:landscape});
+  assert.equal(result.ar,'854 / 480');
+  assert.ok(result.node._displayW > result.node._displayH);
+  assert.equal(videoStage([portrait]).ar,'496 / 661');
+  assert.equal(videoStage([{id:'i', type:'image', url:'girl.png', w:496, h:661}]).ar,'496 / 661');
+  assert.equal(videoStage([]).ar,'16 / 9');
+  assert.equal(videoStage([], {previewRoundUrls:['waiting.mp4']}).ar,'16 / 9');
+  assert.equal(videoStage([portrait, {...source, disabled:true}]).ar, '496 / 661');
+  const video = {id:'v', type:'video'};
+  assert.equal(videoStage([portrait, {...video, _stageAspect:{nw:0,nh:0}, videoWidth:1280, videoHeight:720}]).ar,'1280 / 720');
+  assert.equal(videoStage([{...video, previewRoundUrls:['v.mp4'], history:[{url:'v.mp4', ...landscape}]}]).ar,'854 / 480');
+  assert.equal(videoStage([{...video, aspectRatio:'16:9'}]).ar,'882 / 496');
+  for (const aspectRatio of ['9:16','16:9']) {
+    assert.equal(videoStage([portrait,source], {aspectRatio, _stageAspect:landscape}).ar, aspectRatio.replace(':',' / '));
+  }
+  const manualVideo = videoStage([portrait,source], {_userSized:true, w:520, h:360}).node;
+  assert.deepEqual([manualVideo.w, manualVideo.h, manualVideo.aspectRatio],[520,360,'adaptive']);
+  console.log('[U10b] 茶杯空台、生成中格子与成片 854 / 480，视频优先、图片与无参考回退、固定比例、手动尺寸 PASS');
   const stageSize = new Function('node', `
     const generatorPreviewUrls = () => [], upstreamReferenceNodeSize = () => ({});
     ${engineSlice(engineSource, 'const LEGACY_RATIO_TO_ASPECT =', 'const ASPECT_TO_LEGACY_RATIO')}

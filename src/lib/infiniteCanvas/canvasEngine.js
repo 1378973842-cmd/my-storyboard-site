@@ -4133,13 +4133,31 @@ function firstEnabledImageChildSize(parent){
 function firstEnabledImageChildWidth(parent){
     return firstEnabledImageChildSize(parent).w;
 }
-/** 上游参考图节点画布尺寸；无可用参考返回 {w:0,h:0} */
+/** 自适应视频优先跟随参考视频，其余沿用参考图尺寸；无可用参考返回 {w:0,h:0} */
 function upstreamReferenceNodeSize(gen){
     if(!gen || !isGenConsoleNode(gen)) return {w:0, h:0};
     const ups = connections
         .filter(c => c.to === gen.id)
         .map(c => nodes.find(n => n.id === c.from))
         .filter(Boolean);
+    if(gen.type === 'video' && !genStageAspectLabelFromNode(gen)){
+        const valid = (w, h) => Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0;
+        for(const n of ups){
+            if(n.type !== 'video' || !isNodeEnabled(n)) continue;
+            const {nw, nh} = n._stageAspect || {};
+            if(valid(nw, nh)) return {w:nw, h:nh};
+            if(valid(n.videoWidth, n.videoHeight)) return {w:n.videoWidth, h:n.videoHeight};
+            if(valid(n.naturalWidth, n.naturalHeight)) return {w:n.naturalWidth, h:n.naturalHeight};
+            if(Array.isArray(n.history) && n.history.length){
+                const url = genStageCollapsedDisplayUrl(n, generatorPreviewUrls(n));
+                const item = url && n.history.find(entry => entry?.url === url);
+                if(valid(item?.nw, item?.nh)) return {w:item.nw, h:item.nh};
+            }
+            // 仅有比例标签时按画布标准短边换算，不能把 16:9 当成 16×9 像素。
+            const [w, h] = genStageAspectLabelFromNode(n).split(':').map(Number);
+            if(valid(w, h)) return canvasFitByMinEdge(w, h);
+        }
+    }
     for(const n of ups){
         if(n.type === 'image' && n.url){
             const size = nodeCanvasSize(n);
@@ -27151,8 +27169,10 @@ function genStageThumbHtml(url){
 function genStageTileAspectCss(node){
     const labeled = aspectLabelToCss(genStageAspectLabelFromNode(node));
     if(labeled) return labeled;
-    // 视频 adaptive / keep_ratio：空台跟上游图比例；无上游时 16:9（勿在 label 里假成 16:9，以免结果格错 stamp）
-    if(node?.type === 'video' && !generatorPreviewUrls(node).length){
+    // adaptive / keep_ratio 只推导展示比例，不回写控制台或历史标签。
+    if(node?.type === 'video'){
+        const {nw, nh} = node._stageAspect || {};
+        if(Number.isFinite(nw) && nw > 0 && Number.isFinite(nh) && nh > 0) return `${nw} / ${nh}`;
         const up = upstreamReferenceNodeSize(node);
         if(up.w > 0 && up.h > 0) return `${up.w} / ${up.h}`;
         return '16 / 9';
