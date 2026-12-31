@@ -1,7 +1,10 @@
 import { buildTimelineTimecodeMap, normalizeTimelineSpec, timelineSourceRange,
   type TimelineProject, type TimelineSpec, type TimelineAudioTrack } from '../../lib/timelineSpec';
 
-export type Source = { id: string; kind: 'video' | 'audio'; title: string; url: string };
+export type Source = {
+  id: string; kind: 'video' | 'audio'; title: string; url: string;
+  originalAudioUrl?: string; originalVideoNodeId?: string;
+};
 export type TimelineSession = {
   canvasId: string;
   project: TimelineProject;
@@ -12,6 +15,31 @@ export type TimelineSession = {
 export type Selection = { lane: 'video' | 'audio' | 'caption'; index: number };
 export type Metadata = { duration: number; width?: number; height?: number };
 export type TimeMap = ReturnType<typeof buildTimelineTimecodeMap>;
+export type OriginalAudioTrack = TimelineSpec['clips'][number] & {
+  startTime: number; sourceStartSec: number; sourceEndSec: number;
+};
+
+// 按整条时间轴调度原声，切换画面时保留跨段的 J/L-cut，不写入工程音轨。
+export function previewOriginalAudio(spec: TimelineSpec, rows: TimeMap, sources: ReadonlyMap<string, Source>) {
+  const total = rows.at(-1)?.outputEndSec ?? 0;
+  const muted: boolean[] = [];
+  const tracks: { track: OriginalAudioTrack; url: string; endTime: number }[] = [];
+  for (const row of rows) {
+    const clip = spec.clips[row.index], source = sources.get(row.sourceNodeId);
+    const separate = !!(source?.originalAudioUrl || source?.originalVideoNodeId || clip.audioOffsetSec);
+    muted[row.index] = !spec.keepVideoAudio || separate;
+    if (!separate || !source || spec.keepVideoAudio === false || clip.volume === 0) continue;
+    // 原片缺失或版本已变时静音，不能回退到净片的重编码音轨。
+    if (source.originalVideoNodeId && !source.originalAudioUrl) continue;
+    const startTime = Math.max(0, row.outputStartSec + (clip.audioOffsetSec || 0));
+    if (startTime >= total) continue;
+    tracks.push({
+      track: { ...clip, startTime, sourceStartSec: row.sourceInSec, sourceEndSec: row.sourceOutSec },
+      url: source.originalAudioUrl || source.url, endTime: Math.min(total, startTime + row.durationSec),
+    });
+  }
+  return { muted, tracks };
+}
 
 export function audioSource(t: TimelineAudioTrack, sources: Map<string, Source>) {
   return t.sourcePath || sources.get(t.sourceNodeId!)?.url;

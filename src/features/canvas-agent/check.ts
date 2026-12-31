@@ -11,7 +11,7 @@ import { nextCanvasSaveState, canvasSaveKind } from '../../lib/infiniteCanvas/ca
 import { remoteMutationCandidate } from '../../lib/infiniteCanvas/canvasMutationMerge';
 import { mergeCanvasThreeWay, normalizeNodeStacks } from '../../lib/infiniteCanvas/canvasConflictMerge.js';
 import * as timeline from '../../lib/timelineSpec';
-import { prepareTimeline, stackBlocks } from '../../components/InfiniteCanvas/timelineEditor';
+import { prepareTimeline, previewOriginalAudio, stackBlocks, type Source } from '../../components/InfiniteCanvas/timelineEditor';
 import { TIMELINE_SIZE } from './core/canvasLayout';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -19590,7 +19590,7 @@ async function checkTimelineButton() {
       if(edit){body.edit.onclick();return editor}
       return body.row?.children.at(-1);
     }
-    return {render,events,project,edges:()=>connections,fail:()=>{status=409;localCanvasDirty=true},switchBoard:()=>{canvas.id='other';canvasMediaEpoch++}};
+    return {render,events,project,nodes,edges:()=>connections,fail:()=>{status=409;localCanvasDirty=true},switchBoard:()=>{canvas.id='other';canvasMediaEpoch++}};
   `);
   const ui = harness(timeline);
   const empty = ui.render();
@@ -19658,6 +19658,52 @@ async function checkTimelineButton() {
   board.switchBoard();
   assert.equal(session.read(),null);
   console.log('[P1.2b] 草稿校验与回写、字幕往返、重复素材依赖、撤销快照、保存后导出、锁定/冲突/切板保护通过');
+
+  const preview = harness(timeline);
+  const original = { id:'a', type:'video', history:['/uploads/old.mp4','/uploads/a.mp4'], version:1 };
+  const clean = { id:'b', type:'video', url:'/uploads/b.mp4', model:'volc-subtitle-erase-pro',
+    originalVideoNodeId:'a', originalVideoVersion:timeline.timelineSourceVersion(original) };
+  preview.nodes.push(clean, original);
+  const snapshot = () => new Map<string, Source>(preview.render(true).sources.map((s: Source) => [s.id,s]));
+  const media = snapshot();
+  assert.equal(media.get('b').url,clean.url);
+  assert.equal(media.get('b').originalAudioUrl,'/uploads/a.mp4');
+  const spec = timeline.normalizeTimelineSpec({ schemaVersion:1, keepVideoAudio:true, clips:[
+    { clipId:'plain', sourceNodeId:'v', inSec:0, outSec:2 },
+    { clipId:'clean', sourceNodeId:'b', inSec:1, outSec:3, volume:0.5, decibel:-6, fadeInSec:0.1, fadeOutSec:0.2 },
+    { clipId:'late', sourceNodeId:'v', inSec:2, outSec:4, audioOffsetSec:0.5 },
+    { clipId:'early', sourceNodeId:'v', inSec:-2, audioOffsetSec:-0.5 },
+  ], audioTracks:[{ trackId:'bgm', role:'bgm', sourceNodeId:'music', startTime:0 }] });
+  const before = structuredClone(spec);
+  const rows = timeline.buildTimelineTimecodeMap(spec,new Map([['v',6],['b',4]]));
+  const plan = previewOriginalAudio(spec,rows,media);
+  assert.deepEqual(plan.muted,[false,true,true,true]);
+  assert.deepEqual(plan.tracks.map(({track:t,url,endTime}) =>
+    [t.clipId,url,t.startTime,endTime,t.sourceStartSec,t.sourceEndSec]),[
+    ['clean','/uploads/a.mp4',2,4,1,3],
+    ['late','/uploads/v.mp4',4.5,6.5,2,4],
+    ['early','/uploads/v.mp4',5.5,7.5,4,6],
+  ]);
+  assert.deepEqual(plan.tracks[0].track,{...spec.clips[1],startTime:2,sourceStartSec:1,sourceEndSec:3});
+  assert.deepEqual(spec,before);
+  assert.deepEqual(previewOriginalAudio({...spec,keepVideoAudio:false},rows,media),
+    { muted:[true,true,true,true], tracks:[] });
+  const silent = spec.clips.map(c => ({...c,volume:0}));
+  assert.deepEqual(previewOriginalAudio({...spec,clips:silent},rows,media).tracks,[]);
+  const shifted = spec.clips.map((c,i) => ({...c,audioOffsetSec:[-1,0,4,1][i]}));
+  const bounded = previewOriginalAudio({...spec,clips:shifted},rows,media);
+  assert.deepEqual(bounded.tracks.map(({track,endTime}) => [track.clipId,track.startTime,endTime]),
+    [['plain',0,2],['clean',2,4],['early',7,8]]);
+  original.version++;
+  const stale = snapshot();
+  assert.equal(stale.get('b').originalAudioUrl,undefined);
+  const blocked = previewOriginalAudio(spec,rows,stale);
+  assert.ok(blocked.muted[1] && !blocked.tracks.some(t => t.track.clipId === 'clean'));
+  clean.originalVideoVersion = undefined;
+  assert.equal(snapshot().get('b').originalAudioUrl,'/uploads/a.mp4');
+  preview.nodes.pop();
+  assert.equal(snapshot().get('b').originalAudioUrl,undefined);
+  console.log('[P5.1b P1-03] 普通/净片原声、版本与缺源、正负偏移跨段、边界裁切、混音与静音、工程音轨不变 PASS');
 }
 
 /** 批次 M4 回归：验证 composite_video 5 处 FFmpeg 混音/J-L cut 错位修复与 reuseNodeId 原地更新 */

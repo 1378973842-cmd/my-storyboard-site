@@ -4,7 +4,7 @@ import { ArrowDownToLine, Captions, ChevronLeft, ChevronRight, Clapperboard, Fil
 import { v4 as uuid } from 'uuid';
 import { captionLayout, computeTimelineExportDigest, normalizeTimelineCaptions, normalizeTimelineSpec, type TimelineAudioTrack, type TimelineCaption,
   type TimelineClip, type TimelineSpec } from '../../lib/timelineSpec';
-import { audioSource, clock, prepareTimeline, stackBlocks, type Metadata, type Selection,
+import { audioSource, clock, prepareTimeline, previewOriginalAudio, stackBlocks, type Metadata, type OriginalAudioTrack, type Selection,
   type Source, type TimelineSession, type TimeMap } from './timelineEditor';
 import './timeline-editor.css';
 
@@ -60,7 +60,7 @@ function gain(item: TimelineClip | TimelineAudioTrack, elapsed: number, duration
 }
 
 function AudioPreview({ track, url, duration, time, playing }: {
-  track: TimelineAudioTrack; url: string; duration: number; time: number; playing: boolean;
+  track: TimelineAudioTrack | OriginalAudioTrack; url: string; duration: number; time: number; playing: boolean;
 }) {
   const ref = useRef<HTMLAudioElement>(null);
   const elapsed = time - track.startTime;
@@ -105,6 +105,7 @@ function Preview({ spec, sources, metadata, map, time, playing, setTime, setPlay
 }) {
   const video = useRef<HTMLVideoElement>(null);
   const total = map.at(-1)?.outputEndSec ?? 0;
+  const original = useMemo(() => previewOriginalAudio(spec, map, sources), [spec, map, sources]);
   const row = map.find(m => time < m.outputEndSec) ?? map.at(-1);
   const source = row && sources.get(row.sourceNodeId);
   const first = metadata.get(sources.get(map[0]?.sourceNodeId)?.url);
@@ -149,10 +150,14 @@ function Preview({ spec, sources, metadata, map, time, playing, setTime, setPlay
   return <div className="te-stage">
     {source ? <>
       <div className="te-image" style={{ aspectRatio: width / height, width: 'min(100cqw, ' + width / height * 100 + 'cqh)' }}>
-        <video key={clip.clipId} ref={video} playsInline preload="auto" src={source.url} muted={!spec.keepVideoAudio}
+        <video key={clip.clipId} ref={video} playsInline preload="auto" src={source.url} muted={original.muted[row.index]}
           onError={() => { setPlaying(false); onError('源视频无法播放，请检查素材。'); }} />
         <SubtitleOverlay captions={spec.captions || []} time={time} width={width} height={height} />
       </div>
+      {original.tracks.map(({ track, url, endTime }) => (
+        <AudioPreview key={track.clipId} url={url} track={track} duration={track.sourceEndSec}
+          playing={playing && time < endTime} time={time} />
+      ))}
       {spec.audioTracks.map(t => {
         const url = audioSource(t, sources);
         return url && <AudioPreview key={t.trackId} url={url} track={t} duration={metadata.get(url)?.duration ?? 0}

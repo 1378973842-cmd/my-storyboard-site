@@ -35974,13 +35974,24 @@ function openTimelineEditor(project){
     const owner = captureCanvasOwner();
     const id = project.id, key = owner.canvasId + ':' + id;
     const versions = new Map(), sources = [];
+    const byId = new Map(nodes.map(n => [n.id, n]));
     for(const node of nodes){
         const kind = timelineMediaKind(node);
         if(!['video','audio'].includes(kind)) continue;
         const url = timelineSourceUrl(node);
         if(!url || isMissingAssetUrl(url) || !canConnect(node.id, id)) continue;
         versions.set(node.id, timelineSourceVersion(node));
-        sources.push({id:node.id, kind, title:node.title || node.name || node.id, url});
+        const source = {id:node.id, kind, title:node.title || node.name || node.id, url};
+        if(kind === 'video' && node.originalVideoNodeId){
+            source.originalVideoNodeId = node.originalVideoNodeId;
+            const original = byId.get(node.originalVideoNodeId);
+            if(original && original !== node && timelineMediaKind(original) === 'video' && original.sourceTimelineId !== id
+                && (node.originalVideoVersion === undefined || timelineSourceVersion(original) === node.originalVideoVersion)){
+                const audioUrl = timelineSourceUrl(original);
+                if(audioUrl && !isMissingAssetUrl(audioUrl)) source.originalAudioUrl = audioUrl;
+            }
+        }
+        sources.push(source);
     }
     let revision = project.revision;
     const current = () => ownsCanvas(owner) && nodes.find(n => n.id === id && n.type === 'timeline');
