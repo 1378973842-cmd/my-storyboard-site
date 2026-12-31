@@ -579,12 +579,13 @@ function deliveryConfirmed(text: string) {
 }
 
 /** 只补验本轮用户可见的正文，不把工具回显、思考或历史消息当成交付。 */
-export function deliveryReceiptText(turn: ExecutionTrace, automatic: boolean, reviews: Pick<ReferenceReview, 'status'>[]) {
+export function deliveryReceiptText(turn: ExecutionTrace, automatic: boolean, reviews: Pick<ReferenceReview, 'status'>[], verifiedStills = false) {
   const tail = turn.content;
   const statement = tail.replace(/\[[^\]\n]+\]\([^)]+\)/g, '').trim();
   if (automatic && !statement) return ''; // 自动唤醒只返回孤立预览链接时仍等正式正文。
-  if (pendingReview(statement) || reviews.some(row => row.status === 'rework' || row.status === 'changed' || row.status === 'failed')) return '';
-  if (reviews.some(row => row.status !== 'ok') || !deliveryConfirmed(statement)) return tail;
+  if (deliveryBlocked(statement) || pendingReview(statement)
+    || reviews.some(row => row.status === 'rework' || row.status === 'changed' || row.status === 'failed')) return '';
+  if (reviews.some(row => row.status !== 'ok') || (!(automatic && verifiedStills) && !deliveryConfirmed(statement))) return tail;
   const earlier = turn.traceBlocks?.flatMap(block => block.type === 'text' && block.text.includes('canvas://')
     && !deliveryBlocked(block.text) ? [block.text] : []) || [];
   return [tail, ...earlier].join('\n\n');
@@ -3022,6 +3023,11 @@ export function registerCanvasAgentRoutes(
     if (conceptSelected) videoRules += '\n用户仅同意概念款试拍，外观为创意假设，不能声称还原实物。付费生成仍须审批。';
     if (splitPlanFirst) videoRules += `\n[分段执行计划 · 待确认] 本轮覆盖默认的超时长单选卡、单段直出和普通问卷规则。只简短回应一句，立即单独调用一次 ask_user。cards 只放一张 mode="plan" 卡，禁止空对象。正文必须写入非空 context，按「成片目标」「主要步骤」「交付规格」三段写明 ${videoPlan.duration} 秒成片的分段安排（每段不超过 15 秒，总时长不变）、保持角色和场景一致所需的跨段资产与本地拼接。spec 提取标题、总时长和画幅，model 和 resolution 仅在用户明确指定时填写。省略 question、options、node_key、node_keys。先不写长提示词、不建节点、不送审，等用户同意。`;
     if (singlePlanFirst) videoRules += '\n[单段执行计划 · 待确认] 本轮优先采用先确认后制作流程，覆盖默认的单段直接送审规则。只简短回应一句，立即单独调用 ask_user，cards 只放一张 mode="plan"。context 按「成片目标」「主要步骤」「交付规格」分三段，spec 提取标题、时长、比例及明确指定的模型和分辨率。先不写长提示词、不建节点、不送审，等用户同意。';
+    // 常规路径保留读图工具，只覆盖默认的短视频直出策略。拒绝计划仅约束同一分句。
+    if (!automatic && !firstAnswer && !continueJobId && !planFirst && !quoteOnly && turnMessage.includes('执行计划')
+      && !/(?:不要|不用|不需要|无需|不必|暂不|别|跳过|取消|拒绝)[^，,。；;！？\n]*计划/.test(turnMessage)) {
+      videoRules += '\n仅当用户本轮明确要求出执行计划时，覆盖默认的「≤15 秒不发计划卡」规则。先核对需求，有参考图先看图，随后必须单独调用 ask_user(mode="plan") 提交一张完整执行计划确认卡，context 包含成片目标、主要步骤和交付规格。不能只回复正文。先不建节点、不送审，等待用户确认。';
+    }
     if (replanVideoId) videoRules += '\n按本轮时长和最近一次改参后的约束重拟单段计划，旧计划仅供参考。';
     if (acceptedPlan?.scopeVideoId) videoRules += `\n单段计划已更新，先用 update_node_config 按新规格修改原视频节点 ${acceptedPlan.scopeVideoId}，再仅为该节点调用 trigger_skill_execution 送审。不要重复建板，计划确认不等于批准付费。`;
     else if (acceptedPlan?.id.startsWith('plan-video-')) videoRules += '\n单段计划已同意，按确认规格创建视频节点并用 trigger_skill_execution 送审。计划确认不等于批准付费。';
@@ -6294,10 +6300,18 @@ export function registerCanvasAgentRoutes(
         let finalText = deliveryReceiptText(completed, automatic, reviews);
         const canDeliver = cleanTurn && !paused && !waiting && !failedIds.size && !rejectedRunCard
           && (!answers.length || accepting) && getAgentJob(db, userId, jobId)?.status === 'running';
-        // 本轮真实看图、登记通过且明确交付时，补发缺失的可见胶囊，不能只在元数据里打勾。
+        // 本轮唤醒的图须实际送检并登记通过。同批旧图仅沿用仍匹配当前版本的验收记录。
         const publishStills = (ids: string[]) => {
-          if (!canDeliver || !automatic || !deliveryConfirmed(completed.content) || reviews.some(r => r.status !== 'ok')
-            || !ids.some(id => acceptedImages.has(id) && wakeIds.includes(id))) return;
+          const waking = ids.filter(id => wakeIds.includes(id));
+          if (!canDeliver || !ids.every(id => reviews.some(r => r.id === id && r.status === 'ok'))
+            || !referencesReady(reviews, readCanvasNodes() as CanvasNodeSnapshot[])
+            || (automatic && (!waking.length || !waking.every(id => acceptedImages.has(id))))) {
+            finalText = ''; // 正文自带链接也不能跳过验收
+            return;
+          }
+          if (!automatic) return;
+          finalText = deliveryReceiptText(completed, automatic, reviews, true);
+          if (!finalText) return;
           const links = ids.flatMap(id => {
             const url = `canvas://${activityCanvasId}/${id}`;
             if (formalDelivery(finalText, url)) return [];
@@ -6305,9 +6319,10 @@ export function registerCanvasAgentRoutes(
             return [`[${title}](${url})`];
           });
           if (!links.length) return;
-          persistedText += '\n\n' + links.join('\n\n');
+          const suffix = '\n\n' + links.join('\n\n');
+          persistedText += suffix;
           streamText(res, persistedText);
-          finalText = deliveryReceiptText({ ...completed, content: persistedText }, automatic, reviews);
+          finalText += suffix;
         };
         if (canDeliver && snapshot?.deliveryVersions?.length && !compositeIds.size) {
           // 同一批交付物必须全部有正式胶囊，核验期间任一输出或配置改变都不发回执。
@@ -6316,11 +6331,9 @@ export function registerCanvasAgentRoutes(
           if (fresh?.progress.taskId === snapshot.progress.taskId && fresh.progress.status !== 'cancelled'
             && fresh.deliveryVersions?.length === versions.length && versions.every((v, index) =>
               !editedOutputs.has(v.id) && sameMediaVersion(v, fresh.deliveryVersions?.[index]))) {
-            if (snapshot.stills) {
-              const ids = versions.map(v => v.id);
-              if (!fresh.stills || !ids.every(id => reviews.some(r => r.id === id && r.status === 'ok'))
-                || !referencesReady(reviews, readCanvasNodes() as CanvasNodeSnapshot[])) finalText = '';
-              else publishStills(ids);
+            if (snapshot.stills && !fresh.stills) finalText = '';
+            else if (snapshot.stills || (automatic && versions.every(v => observedById.get(v.id)?.type !== 'video'))) {
+              publishStills(versions.map(v => v.id));
             }
             if (versions.every(v => formalDelivery(finalText, `canvas://${conversation.canvas_id}/${v.id}`))) {
               receipt = { mediaVersion: versions[0], deliveredMediaIds: versions.map(v => v.id),
@@ -6330,7 +6343,7 @@ export function registerCanvasAgentRoutes(
         } else if (cleanTurn && eligible && !compositeIds.size && (handoff || confirmedFrames.size)) {
           const fresh = readProgressSnapshot(db, userId, conversation, false);
           if (fresh?.progress.status !== 'completed' && fresh?.progress.status !== 'cancelled' && getAgentJob(db, userId, jobId)?.status === 'running') {
-            if (handoff && fresh?.singleMedia?.ready && fresh.singleMedia.seq === single.seq
+            if (automatic && handoff && single.node.type !== 'video' && fresh?.singleMedia?.ready && fresh.singleMedia.seq === single.seq
               && single.output === fresh.singleMedia.output && single.config === fresh.singleMedia.config) {
               publishStills([single.node.id]);
             }

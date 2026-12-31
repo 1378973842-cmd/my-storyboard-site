@@ -13133,22 +13133,38 @@ try {
       };
       const askEvents: AskCard[][] = [];
       return { history, chat, askEvents };
-      async function chat(body: Record<string, unknown>, fixture = '', question?: Record<string, unknown> | Record<string, unknown>[]) {
+      type Hop = string | { name: string; args: object };
+      async function chat(body: Record<string, unknown>, fixture: string | Hop[] = '', question?: Record<string, unknown> | Record<string, unknown>[]) {
         let attempt = 0;
-        const original = globalThis.Response;
+        const original = globalThis.Response, argv = process.argv, cwd = process.cwd();
         try {
+          if (Array.isArray(fixture)) {
+            assert.equal(process.env.TEXT_LLM_PROVIDER, 'fake');
+            process.chdir(guardRoot);
+            process.argv = argv.filter(arg => !arg.includes('check.ts'));
+          }
           if (fixture) globalThis.Response = class extends original {
             constructor(data?: BodyInit | null, init?: ResponseInit) {
               if (typeof data === 'string' && data.includes('"Fixture provider response."')) {
                 const response = JSON.parse(data);
                 const choice = response.choices[0];
-                choice.message.content = fixture;
+                const hop = typeof fixture === 'string' ? fixture : fixture[attempt++];
+                if (typeof hop === 'string') choice.message.content = hop;
+                else {
+                  choice.finish_reason = 'tool_calls';
+                  choice.message = { content: '', tool_calls: [{ id: 'step-' + attempt, type: 'function',
+                    function: { name: hop.name, arguments: JSON.stringify(hop.args) } }] };
+                }
                 if (question) {
                   choice.finish_reason = 'tool_calls';
                   choice.message.tool_calls = [{ id: 'ask-keep', type: 'function',
                     function: { name: 'ask_user', arguments: JSON.stringify({ cards: [Array.isArray(question) ? question[attempt++] : question] }) } }];
                 }
-                data = JSON.stringify(response);
+                if (Array.isArray(fixture) && typeof hop === 'string') {
+                  // 纠偏前的正文必须实际流给用户，才会成为可复用的 traceBlocks。
+                  data = 'data: ' + JSON.stringify({ choices: [{ delta: { content: hop }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n';
+                  init = { headers: { 'Content-Type': 'text/event-stream' } };
+                } else data = JSON.stringify(response);
               }
               super(data, init);
             }
@@ -13161,9 +13177,13 @@ try {
           const events = (await response.text()).split('\n').filter(line => line.startsWith('data: '))
             .map(line => JSON.parse(line.slice(6)));
           assert.deepEqual(events.filter(event => event.type === 'error'), []);
+          if (Array.isArray(fixture)) assert.equal(attempt, fixture.length);
           for (const event of events) if (event.type === 'ask') askEvents.push(event.asks);
           return (name: string) => events.find(event => event.type === name)?.taskProgress;
-        } finally { globalThis.Response = original; }
+        } finally {
+          globalThis.Response = original;
+          if (Array.isArray(fixture)) { process.argv = argv; process.chdir(cwd); }
+        }
       }
     }
     async function checkGroupCitations() {
@@ -13490,6 +13510,41 @@ try {
             requests.push({ system, tools: structuredClone(body.tools as Tool[]), effort: body.reasoning_effort });
             return body;
           };
+          const photo = start();
+          const kitId = 'img_kit', url = '/uploads/canvas/kit.png';
+          await sharp({ create: { width: 112, height: 48, channels: 3, background: '#1458ae' } })
+            .png().toFile(path.join(guardRoot, 'public', url));
+          recordFileOwnership(guardDb, url, userId);
+          saveCanvas(photo.thread.canvas_id, { nodes: [{ id: kitId, type: 'image', url }], connections: [] }, { userId });
+          const kit = { mode: 'plan', context: '成片目标：足球装备展示。主要步骤：全套陈列、球鞋特写。交付规格：10 秒竖屏。',
+            spec: { title: '足球装备', duration: 10, ratio: '9:16' } };
+          await photo.chat({ model: 'auto', message: '{{img_kit}} 参考这张图，帮我出一条 10 秒竖屏产品展示视频的执行计划' }, [
+            { name: 'view_image', args: { nodeIds: [kitId], detail: 'high' } },
+            { name: 'ask_user', args: { cards: [kit] } },
+          ]);
+          assert.equal(requests.length, 2);
+          for (const { system, tools } of requests) {
+            assert.ok(['view_image', 'ask_user'].every(name => tools.some(t => t.function.name === name)));
+            assert.match(system, /覆盖默认的「≤15 秒不发计划卡」.*先看图.*ask_user\(mode="plan"\).*不建节点、不送审.*等待用户确认/);
+          }
+          const kitTrace = guardDb.prepare('SELECT kind,name,ok,args_json FROM canvas_agent_traces WHERE conversation_id=? ORDER BY seq')
+            .all(photo.thread.id) as {kind:string; name:string; ok:number; args_json:string}[];
+          assert.deepEqual(kitTrace.map(t => t.name), [model, 'view_image', model, 'ask_user']);
+          assert.ok(kitTrace.every(t => t.ok));
+          for (const t of kitTrace.filter(t => t.kind === 'llm')) {
+            const hop = JSON.parse(t.args_json);
+            assert.deepEqual([hop.requestedModel, hop.resolvedModel, hop.phase, hop.reasoningEffort], ['auto', model, 'visual_qa', 'high']);
+          }
+          const stored = listCanvasAgentMessages(guardDb, userId, photo.thread.id).at(-1)!.metadata;
+          assert.deepEqual(photo.askEvents, [stored.asks]);
+          assert.deepEqual(photo.askEvents[0].map(c => [c.mode, c.context, c.spec]), [['plan', kit.context, kit.spec]]);
+          assert.ok(stored.askBinding && !stored.proposal);
+          assert.deepEqual((getCanvas(photo.thread.canvas_id, false, {userId}).nodes as CanvasNodeSnapshot[])
+            .map(n => n.type).sort(), ['image', 'text']);
+          await start().chat({ model, message: '参考这张图，不要出执行计划，只分析画面。' }, '仅分析画面。');
+          assert.ok(!requests.at(-1)!.system.includes('覆盖默认的「≤15 秒不发计划卡」'));
+          requests.length = 0;
+          console.log('[P4.5 A] 带图计划两跳 Pro/high，保留看图工具，单张计划卡 SSE 与落库一致，拒计划无覆盖 PASS');
           const { chat, thread } = start();
           const plan = { mode:'plan', context:'成片目标：竹林对决。主要步骤：统一双人造型，分两段拍摄。交付规格：20 秒横屏。',
             spec:{ title:'竹林对决', duration:20, ratio:'16:9' } };
@@ -14227,7 +14282,7 @@ try {
         const link = '[窗边守候](canvas://' + canvas.id + '/shot)';
         const lead = skill && ids.includes('shot') ? link + ' 已生成并核验。已停止，未自动返工或重跑，未创建视频。' : '';
         const tail = rework ? '袖口轻微偏差，建议调整，按要求暂停。' : lead ? '已记录验收 ok，待验收项已清零。'
-          : '已通过工具记录验收通过，符合要求。没有视频制作计划，保持停止。';
+          : '已完成画面验收，符合要求，无需返修。';
         let rounds = 0;
         globalThis.Response = class extends original {
           constructor(data?: BodyInit | null, init?: ResponseInit) {
@@ -14672,7 +14727,35 @@ try {
         delivered = await chat({ askBinding: binding, askAnswers: [{ cardId: ask.id, mode: ask.mode, selected: [choice] }] }, reply);
         assert.equal(getAgentJob(guardDb, userId, waitingJob.id)?.status, 'done');
       } else {
-        delivered = await chat(wake, final);
+        // 最终正文自带正确链接，也不能代替本轮真实验收。
+        assert.equal((await chat(wake, final))('done').status, 'pending');
+        assert.equal(listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)!.metadata.deliveredMediaIds, undefined);
+        await sharp({ create: { width: 96, height: 96, channels: 3, background: '#101122' } })
+          .png().toFile(path.join(guardRoot, 'public', url));
+        recordFileOwnership(guardDb, url, userId);
+        save({ title: '赛博朋克黑猫头像', prompt: '黑猫戴圆框眼镜', ratio: '1:1', lastCompletedTaskId: 'cat', lastCompletedTaskAt: Date.now() });
+        const review = (verdict: string, tail: string) => chat({ ...wake, model: 'auto',
+          message: `[[自动]] 已生成：赛博朋克黑猫头像（id=${id}，type=generator）` }, [
+          '已生成并核验。' + handoff,
+          { name: 'view_image', args: { nodeIds: [id], detail: 'normal' } },
+          { name: 'confirm_character_anchor', args: { nodeId: id, kind: 'three-view', role: 'protagonist', review: verdict } },
+          tail,
+        ]);
+        const passed = '已完成画面验收：黑猫、圆框眼镜、1:1 比例与赛博朋克霓虹效果均符合要求，无需返修。';
+        for (const [verdict, tail] of [['rework', passed], ['ok', '需要返修。'], ['ok', '仍待复核。'], ['ok', '暂不交付。']]) {
+          const progress = (await review(verdict, tail + handoff))('done');
+          assert.equal(progress.status, 'pending');
+          assert.deepEqual(progress.steps.map((s: {done:boolean}) => s.done), [true, false]);
+          assert.equal(listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)!.metadata.deliveredMediaIds, undefined);
+        }
+        delivered = await review('ok', passed);
+        const last = listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)!;
+        assert.equal(last.content, passed, '复用前序链接，末跳不重复补发');
+        assert.ok(JSON.stringify(last.metadata.traceBlocks).includes(handoff));
+        assert.deepEqual((last.metadata.toolLogs as import('./types').AgentToolLog[]).map(t => [t.name, t.state]),
+          [['view_image', 'done'], ['confirm_character_anchor', 'done']]);
+        assert.deepEqual(delivered('done').steps.map((s: {done:boolean}) => s.done), [true, true]);
+        console.log('[P4.5 B] 自动唤醒四跳验收复用作品链接，交付 2/2，缺凭据、返修、待复核与暂不交付均拦截 PASS');
       }
       assert.equal(delivered('meta').steps.at(-1).done, false);
       assert.equal(delivered('done').status, 'completed');
