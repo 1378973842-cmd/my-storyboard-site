@@ -7,7 +7,8 @@ import { runVideoAdapter, upgradeVideo } from "./runningHubVideoAdapter.js";
 import { persistVideoOutputs } from "./runningHubVideoResults.js";
 import { v4 as uuidv4 } from "uuid";
 import { extractUpstreamCost, isIntegratedMediaModel } from "../features/canvas-agent/core/mediaPricing.js";
-import { recordMediaUsage } from "../features/canvas-agent/server/llmUsageStore.js";
+import { probeTimelineDuration } from "./ffmpegMediaTools.js";
+import { backfillVideoMediaUsageDuration, recordMediaUsage } from "../features/canvas-agent/server/llmUsageStore.js";
 import {
   isSparkVideo20Model,
   runSparkVideo20Job,
@@ -65,6 +66,7 @@ type CanvasVideoBridgeDeps = {
   projectRoot: string;
   db?: InstanceType<typeof Database>;
   requireGate?: RequestHandler;
+  probeDuration?: typeof probeTimelineDuration;
   /** 可选：登记文件归属 / 写入生成历史 */
   onFramePersisted?: (localUrl: string, userId: string) => void;
   onPersisted?: (localUrl: string, userId: string, meta?: CanvasVideoPersistMeta) => void;
@@ -239,7 +241,8 @@ async function persistVideoResult(
   userId: string, payload: CanvasVideoPayload, deps: CanvasVideoBridgeDeps,
   upstreamUrl: string, response: unknown, upstreamTaskId: string | undefined, taskId: string, createdAt: number,
 ): Promise<CanvasVideoResult> {
-  const resolvedModel = videoCapability(payload.model)!.id;
+  const cap = videoCapability(payload.model)!;
+  const resolvedModel = cap.id;
   const upstreamCostUsd = extractUpstreamCost(response) ?? undefined;
   try {
     if (deps.db && isIntegratedMediaModel(resolvedModel, 'video')) {
@@ -273,6 +276,21 @@ async function persistVideoResult(
     aspect_ratio: payload.aspect_ratio,
     resolution: payload.resolution,
   });
+
+  // 文件归属已登记，沿用时间线的视频轨时长。探测或补账异常不改变生成结果。
+  if (deps.db && userId && cap.smart && String(payload.duration) === cap.smart) {
+    try {
+      const durationSec = await (deps.probeDuration ?? probeTimelineDuration)(
+        deps.projectRoot, localUrl, { db: deps.db, userId },
+      );
+      if (!Number.isFinite(durationSec) || durationSec <= 0) throw new Error("无效的视频时长");
+      backfillVideoMediaUsageDuration(deps.db, {
+        userId, taskId, slotIndex: payload.slotIndex, durationSec, referenceImages: collectUrls(payload.images).length,
+      });
+    } catch (error) {
+      console.warn("[billing] video duration backfill failed:", taskId, error instanceof Error ? error.message : String(error));
+    }
+  }
 
   return {
     videos: [{ url: localUrl, kind: "video" }],

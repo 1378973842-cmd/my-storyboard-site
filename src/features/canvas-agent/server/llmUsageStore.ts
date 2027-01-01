@@ -223,6 +223,9 @@ export function initCanvasMediaUsageSchema(db: InstanceType<typeof Database>): v
   if (!db.prepare("SELECT 1 FROM pragma_table_info('canvas_media_usage') WHERE name='unpriced'").get()) {
     db.exec("ALTER TABLE canvas_media_usage ADD COLUMN unpriced INTEGER NOT NULL DEFAULT 0");
   }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('canvas_media_usage') WHERE name='unit_price'").get()) {
+    db.exec("ALTER TABLE canvas_media_usage ADD COLUMN unit_price REAL NOT NULL DEFAULT 0");
+  }
 }
 
 export function recordMediaUsage(
@@ -249,8 +252,8 @@ export function recordMediaUsage(
   db.prepare(
     `INSERT INTO canvas_media_usage
       (id, user_id, canvas_id, node_id, kind, provider, model, resolution,
-       duration_sec, count, cost_usd, is_estimated, task_id, created_at, unpriced, slot_index)
-     SELECT ?, ?, ?, ?, ?, 'runninghub', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       duration_sec, count, cost_usd, is_estimated, task_id, created_at, unpriced, slot_index, unit_price)
+     SELECT ?, ?, ?, ?, ?, 'runninghub', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
      WHERE ? = '' OR NOT EXISTS (
        SELECT 1 FROM canvas_media_usage WHERE user_id = ? AND task_id = ? AND slot_index = ?
      )`,
@@ -269,8 +272,43 @@ export function recordMediaUsage(
     taskId,
     Date.now(),
     cost.unpriced ? 1 : 0,
-    slotIndex, taskId, input.userId, taskId, slotIndex,
+    slotIndex, cost.unitPrice, taskId, input.userId, taskId, slotIndex,
   );
+}
+
+/** 智能时长只补已有任务的空秒数。保留上游实付金额，恢复轮询时重复调用无效。 */
+export function backfillVideoMediaUsageDuration(
+  db: InstanceType<typeof Database>,
+  input: { userId: string; taskId: string; slotIndex?: number; durationSec: number; referenceImages?: number },
+): void {
+  const { userId, durationSec } = input;
+  const taskId = input.taskId.trim();
+  if (!userId || !taskId || !Number.isFinite(durationSec) || durationSec <= 0) return;
+  const slot = input.slotIndex ?? 0;
+  if (!Number.isSafeInteger(slot) || slot < 0) return;
+  const match = "user_id = ? AND task_id = ? AND slot_index = ? AND kind = 'video' AND duration_sec = 0";
+  db.transaction(() => {
+    // 历史任务可能有同槽位的多条记录，实付与估价必须逐行区分。
+    const rows = db.prepare(`SELECT id, model, resolution, is_estimated, cost_usd, unpriced
+      FROM canvas_media_usage WHERE ${match}`).all(userId, taskId, slot) as Array<{
+      id: string; model: string; resolution: string; is_estimated: number; cost_usd: number; unpriced: number;
+    }>;
+    for (const row of rows) {
+      if (row.is_estimated === 0 && row.cost_usd > 0 && row.unpriced === 0) {
+        db.prepare(`UPDATE canvas_media_usage SET duration_sec = ? WHERE id = ? AND ${match}`)
+          .run(durationSec, row.id, userId, taskId, slot);
+        continue;
+      }
+      const cost = calculateMediaCost({
+        kind: 'video', model: row.model, resolution: row.resolution, durationSec, referenceImages: input.referenceImages,
+      });
+      const priced = Number.isFinite(cost.unitPrice) && cost.unitPrice > 0 && Number.isFinite(cost.costUsd) && !cost.unpriced;
+      db.prepare(`UPDATE canvas_media_usage SET duration_sec = ?, cost_usd = ?, unit_price = ?,
+        is_estimated = ?, unpriced = ? WHERE id = ? AND ${match}`)
+        .run(durationSec, priced ? cost.costUsd : 0, priced ? cost.unitPrice : 0,
+          priced ? 1 : 0, priced ? 0 : 1, row.id, userId, taskId, slot);
+    }
+  }).immediate();
 }
 
 function localDate(ms: number): string {

@@ -643,7 +643,7 @@ export const postProductionTools = [
     type: 'function' as const,
     function: {
       name: 'composite_video',
-      description: '默认免费本地剪辑。eraseSubtitles=true 优先复用同版净片，只有经用户授权才会将缺少净片的原片发往 RunningHub 付费擦除。legacy 传 videoList；save_project 保存工程后可继续检查或 export；export 按 projectNodeId 导出，可附完整 timelineSpec 或局部 timelinePatch，成功后原子写回。',
+      description: '默认免费本地剪辑。eraseSubtitles=true 优先复用同版净片，只有经用户授权才会将缺少净片的原片发往 RunningHub 付费擦除。首次将 2 段及以上画布视频合成正式成片，优先用 operation="export"、完整 timelineSpec 和顶层作品 title 建立可返修工程。已有工程局部返修先读取工程，再传 projectNodeId、expectedRevision 和 timelinePatch 导出，成功后原子写回。save_project 仅保存工程，legacy 传 videoList。',
       parameters: {
         type: 'object',
         properties: {
@@ -672,7 +672,7 @@ export const postProductionTools = [
             }, required: ['mode', 'sourceNodeId'],
           },
           timelineSpec: {
-            type: 'object', description: '完整工程。clips 顺序为剪入顺序，允许重复使用素材；负出入点相对片尾。',
+            type: 'object', description: '完整工程。首次多段导出省略 projectNodeId，用顶层 title 指定整体作品名。clips 顺序为剪入顺序，允许重复使用素材，负出入点相对片尾。',
             properties: {
               schemaVersion: { type: 'integer', minimum: 1, maximum: 1, description: '固定为 1' },
               width: { type: 'integer', minimum: 2, multipleOf: 2 }, height: { type: 'integer', minimum: 2, multipleOf: 2 },
@@ -710,7 +710,7 @@ export const postProductionTools = [
               required: ['sourceVideoPath'],
             },
           },
-          reuseNodeId: { type: 'string', description: 'Existing video node id to update in place instead of creating a new node' },
+          reuseNodeId: { type: 'string', description: '仅 legacy 复用未绑定工程、未锁定且非输入的普通历史成片。保留用户手工命名，来源不明时省略 title。已绑定成片通过 projectNodeId 重导。' },
           keepVideoAudio: { type: 'boolean', description: '是否保留并混入各段视频原声（默认 true；即使传入 audioList 也会保留视频原声并与外挂音轨混音）' },
           audioList: {
             type: 'array',

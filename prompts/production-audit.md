@@ -251,6 +251,11 @@ count 不是段内镜头数。它是同一条提示词再生成几条（1–8，
 
 ## 成片剪辑与声画精修规范
 
+### 首次多段交付与历史成片返修
+
+- 首次将 2 段及以上画布视频合成正式成片，优先传 `operation="export"`、完整 `timelineSpec` 和顶层 `title`，省略 `projectNodeId` 建立可返修的时间线工程。标题使用整体作品名，避免沿用第一段镜头名。
+- 局部返修优先读取已有工程并热替换。历史成片没有工程时，核对真实源节点，按原顺序、混音、偏移和字幕重建独立工程，保留旧成片。仅明确复用未绑定的普通历史成片时使用 `reuseNodeId`，保留用户手工命名。
+
 ### 时间线局部热替换与精确边界抽帧操作规范
 
 - **定位**　先用 `get_node_details` 单查剪辑工程，读取完整 `timelineSpec`、`revision` 与 `timecodeMap`。按成片秒数 t 找到所在行的 `clipId` 和 `sourceNodeId`。源内秒数为 `sourceInSec + (t - outputStartSec)`。跨段时分别换算首尾，出点恰在切口用左段的 `sourceOutSec`。

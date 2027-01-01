@@ -90,7 +90,7 @@ import { allCanvasAITools } from './tools/skillRegistry';
 import { runtimeInspectionTools, executeInspectionTool, videoNodeUrl, extractNodeImageUrl, formatAnchorLedgerMarkdown, generatorAnchorRole, reconcileRealCanvasAnchors, validateImageCrop, aspectRatioLabel, validateSaveAssetNode, resolveLocalMediaPath } from './server/mediaInspector';
 import { getAuditSpec } from './server/specs/index';
 import { groundedSearch } from './core/groundedSearch';
-import { buildAssSubtitleScript, buildCompositeFilterGraph, compositeVideos, postProductionTools, resolveAudioGain } from '../../services/ffmpegMediaTools';
+import { buildAssSubtitleScript, buildCompositeFilterGraph, compositeVideos, postProductionTools, probeTimelineDuration, resolveAudioGain } from '../../services/ffmpegMediaTools';
 import { exportCanvasTimeline } from '../../services/timelineExport';
 import { eraseVideoSubtitles, type EraseRuntime } from '../../services/runninghubSubtitleErase';
 import { buildCaptionsFromTranscript, createTranscriber, parseVerboseTranscript, probeAudioLoudness,
@@ -231,7 +231,7 @@ import { extractPdfText, INVALID_PDF_ERROR, SCANNED_PDF_ERROR, ScriptDocumentErr
 import { writeCanvasTaskResult } from '../../services/canvasTaskWriteback';
 import { initCanvasTaskLedger, readCanvasTask, saveCanvasTask, saveCanvasTaskUpstreamId } from '../../services/canvasTaskLedger';
 import { recoverInterruptedCanvasTasks } from '../../services/canvasVideoBridge';
-import { initCanvasMediaUsageSchema } from './server/llmUsageStore';
+import { backfillVideoMediaUsageDuration, initCanvasMediaUsageSchema, recordMediaUsage } from './server/llmUsageStore';
 import { initCanvasAgentLlmUsageSchema, recordLlmUsage } from './server/llmUsageStore';
 import { createMediaTaskQueue, ffmpegQueueSnapshot } from './server/mediaTaskQueue';
 import { ProposalPreviewCard } from './ui/ProposalPreviewCard';
@@ -19887,6 +19887,99 @@ async function checkAudioTranscription(projectRoot: string, db: InstanceType<typ
   }
 }
 
+/** U11g：模拟已成功的上游查询，经过真实落盘、归属登记及本机视频轨探测。 */
+async function checkSmartVideoUsage(projectRoot: string, sample: string) {
+  const db = new Database(':memory:');
+  const env = process.env, fetchBefore = globalThis.fetch, warn = console.warn;
+  const userId = 'smart-user', slotIndex = 3, host = 'https://mock.invalid';
+  const warnings: string[] = [];
+  try {
+    db.pragma('foreign_keys = OFF');
+    initCanvasGenerationsSchema(db);
+    initCanvasTaskLedger(db);
+    initCanvasMediaUsageSchema(db);
+    initCanvasMediaUsageSchema(db);
+    process.env = { ...env, STORYBOARD_IMAGE_API_KEY: 'test-only', STORYBOARD_IMAGE_API_BASE: host,
+      STORYBOARD_IMAGE_POLL_MS: '1', MEDIA_PRICING_JSON: '{}' };
+    console.warn = (...args) => {
+      if (args[0] === '[billing] video duration backfill failed:') warnings.push(String(args[1]));
+      else warn(...args);
+    };
+    const usage = (id: string) => db.prepare(`SELECT duration_sec, cost_usd, unit_price, is_estimated, unpriced
+      FROM canvas_media_usage WHERE user_id=? AND task_id=? AND slot_index=?`).raw().all(userId, id, slotIndex);
+    let probes = 0;
+    async function finish(id: string, model: string, duration: number | string, fee?: number) {
+      const now = Date.now();
+      saveCanvasTask(db, { id, userId, canvasId:'', nodeId:id, taskType:'canvas-video', status:'running',
+        createdAt:now, updatedAt:now, payload:{ model, duration, slotIndex, resolution:'480p' }, result:null, error:'' });
+      saveCanvasTaskUpstreamId(db, id, 'upstream-' + id, '/saved/query');
+      globalThis.fetch = async url => {
+        if (String(url) === host + '/saved/query') return Response.json({
+          status:'SUCCESS', consumeMoney:fee, results:[{url:host + '/out.mp4'}],
+        });
+        assert.equal(String(url), host + '/out.mp4');
+        assert.equal(usage(id).length, 1, '下载前已保账');
+        return new Response(new Uint8Array(readFileSync(sample)), { headers:{'content-type':'video/mp4'} });
+      };
+      await recoverInterruptedCanvasTasks({
+        db, projectRoot,
+        onPersisted(url, owner, meta) {
+          assert.equal(meta?.duration, duration);
+          recordFileOwnership(db, url, owner);
+        },
+        async probeDuration(root, url, access) {
+          probes++;
+          assert.ok(canAccessUploadPath(db, url, userId));
+          if (id === 'timeout') throw new DOMException('probe timeout', 'TimeoutError');
+          if (id === 'missing') throw new Error('本地媒体不存在');
+          return probeTimelineDuration(root, url, access);
+        },
+      });
+      assert.equal(readCanvasTask(db, id, userId)?.status, 'succeeded');
+    }
+    await finish('smart', 'seedance-2.5-global', '-1');
+    assert.deepEqual(usage('smart'), [[2, 0, 0, 0, 1]]);
+    await finish('charged', 'seedance-2.5-global', -1, 0.29);
+    assert.deepEqual(usage('charged'), [[2, 0.29, 0.29, 0, 0]]);
+    process.env.MEDIA_PRICING_JSON = JSON.stringify({ 'happywan-standard': { videoPerSecond:{ default:0.08 } } });
+    await finish('wan', 'happywan-standard', 'auto');
+    assert.deepEqual(usage('wan'), [[2, 0.16, 0.08, 1, 0]]);
+    await finish('timeout', 'seedance-2.5-global', '-1', 0.37);
+    await finish('missing', 'happywan-standard', 'auto');
+    assert.deepEqual(warnings, ['timeout', 'missing']);
+    assert.deepEqual(usage('timeout'), [[0, 0.37, 0.37, 0, 0]]);
+    assert.deepEqual(usage('missing'), [[0, 0, 0, 0, 1]]);
+    await finish('fixed', 'seedance-2.0', 5);
+    assert.equal(probes, 5);
+    assert.deepEqual(usage('fixed'), [[5, 0.5, 0.1, 1, 0]]);
+
+    const key = { userId, taskId:'fraction', slotIndex };
+    const record = { ...key, kind:'video' as const, model:'seedance-2.0', durationSec:0 };
+    recordMediaUsage(db, record);
+    recordMediaUsage(db, record);
+    for (const durationSec of [0, -1, NaN, Infinity]) backfillVideoMediaUsageDuration(db, { ...key, durationSec });
+    backfillVideoMediaUsageDuration(db, { ...key, userId:'other', durationSec:1 });
+    backfillVideoMediaUsageDuration(db, { ...key, slotIndex:0, durationSec:1 });
+    assert.deepEqual(usage(key.taskId), [[0, 0, 0, 0, 1]]);
+    for (const durationSec of [5.056, 6]) backfillVideoMediaUsageDuration(db, { ...key, durationSec });
+    assert.deepEqual(usage(key.taskId), [[5.056, 0.5056, 0.1, 1, 0]]);
+    assert.equal(db.prepare('SELECT count(*) FROM canvas_media_usage').pluck().get(), 7);
+
+    // 模拟旧版同槽位有两条历史记录，确保实付金额与独立单价都不被估算值覆盖。
+    recordMediaUsage(db, { ...record, taskId:'legacy' });
+    recordMediaUsage(db, { ...record, taskId:'legacy-paid', upstreamCostUsd:0.33 });
+    db.prepare("UPDATE canvas_media_usage SET task_id='legacy', unit_price=0.07 WHERE task_id='legacy-paid'").run();
+    backfillVideoMediaUsageDuration(db, { ...key, taskId:'legacy', durationSec:5 });
+    assert.deepEqual(usage('legacy').sort(), [[5, 0.33, 0.07, 0, 0], [5, 0.5, 0.1, 1, 0]]);
+    console.log('[U11g] 智能时长归属后实测、实付保留、缺价、小数秒、幂等、固定时长与探测失败隔离 PASS');
+  } finally {
+    console.warn = warn;
+    globalThis.fetch = fetchBefore;
+    process.env = env;
+    db.close();
+  }
+}
+
 /** P1.1b：临时画布、内存归属库、真实本机 FFmpeg 与回环 HTTP，不接生成服务。 */
 async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof Database>, base: string) {
   const require = createRequire(import.meta.url);
@@ -19901,6 +19994,7 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
     '-f','lavfi','-i','sine=f=440:r=48000:d=2','-c:v','libx264','-c:a','aac',file(video)]);
   execFileSync(ffmpeg, ['-v','error','-f','lavfi','-i','sine=f=880:r=48000:d=8',file(audio)]);
   for (const url of [video, audio]) recordFileOwnership(db, url, userId);
+  await checkSmartVideoUsage(projectRoot, file(video));
   await checkSeedAudio(projectRoot, db, audio, ffmpeg);
   await checkAudioTranscription(projectRoot, db, base, ffmpeg, video);
   await checkSubtitleErase(projectRoot, db, ffmpeg, ffprobe);
@@ -20218,12 +20312,68 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
     console.log('[P1.2c] 7 组字幕拒收无污染、旧版/锁定 409、调时与样式、清空及旧工程兼容通过');
   }
 
+  async function checkMultiClipProject(second: string) {
+    const canvasId = createCanvas({ title:'多段成片' }, { userId }).id;
+    const thread = createCanvasAgentConversation(db, userId, canvasId, '正式成片');
+    const name = '雪夜面包店的橘猫学徒';
+    saveCanvas(canvasId, { nodes:[
+      { id:'first', type:'video', title:'第一段·牛角包', url:video },
+      { id:'second', type:'video', title:'第二段·推窗', url:second },
+      { id:'revised', type:'video', url:'/uploads/canvas/boundary.mp4' },
+      { id:'plan', type:'text', planNode:true, conversationId:thread.id, planConfirmed:false,
+        text:'成片目标\n制作《' + name + '》\n\n主要步骤\n参考《另一部作品》' },
+    ], connections:[] }, { userId });
+    const { nodes, run } = timelineToolRunner(projectRoot, db, userId, canvasId, thread.id);
+    const node = (id: string) => nodes().find(n => n.id === id)!;
+    const args = { operation:'legacy', width:96, height:64, fps:24,
+      videoList:[{ sourceVideoPath:video }, { sourceVideoPath:second, audioOffsetSec:-0.2 }] };
+    const neutral = await run(args);
+    assert.equal(node(neutral.projectNodeId).title, '成片拼接');
+    assert.equal(node(neutral.nodeId).title, '成片拼接');
+    patchCanvas(canvasId, [{ op:'patch_node', nodeId:'plan', patch:{ planConfirmed:true } }], { userId });
+    const first = await run(args);
+    assert.equal(node(first.projectNodeId).title, name);
+    assert.equal(node(first.nodeId).title, name);
+    assert.equal(node(first.nodeId).sourceTimelineId, first.projectNodeId);
+    const project = () => node(first.projectNodeId) as unknown as timeline.TimelineProject;
+    assert.equal(project().revision, 1);
+    assert.deepEqual(project().timelineSpec.clips.map(c => [c.sourceNodeId, c.audioOffsetSec]),
+      [['first', undefined], ['second', -0.2]]);
+    const updated = await run({ operation:'export', title:'星空蓝莓派版', projectNodeId:first.projectNodeId,
+      expectedRevision:1, timelinePatch:{ mode:'replace_clip', clipId:project().timelineSpec.clips[1].clipId, sourceNodeId:'revised' } });
+    assert.equal(updated.nodeId, first.nodeId);
+    assert.equal(project().revision, 2);
+    assert.equal(project().timelineSpec.clips[1].sourceNodeId, 'revised');
+    assert.equal(project().timelineSpec.clips[1].audioOffsetSec, -0.2);
+    assert.equal(project().title, '星空蓝莓派版');
+    assert.equal(node(first.nodeId).title, '星空蓝莓派版');
+    const named = await run({ ...args, title:' 明确命名 ' });
+    assert.equal(node(named.projectNodeId).title, '明确命名');
+    assert.equal(node(named.nodeId).title, '明确命名');
+
+    const old = await run({ videoList:[args.videoList[0]], width:96, height:64 });
+    assert.equal(old.projectNodeId, undefined);
+    assert.equal(node(old.nodeId).title, '第一段·牛角包｜剪辑版');
+    patchCanvas(canvasId, [{ op:'patch_node', nodeId:old.nodeId, patch:{ title:'用户手工标题' } }], { userId });
+    const reuse = await run({ ...args, reuseNodeId:old.nodeId });
+    assert.equal(reuse.projectNodeId, undefined);
+    assert.equal(reuse.nodeId, old.nodeId);
+    assert.equal(node(old.nodeId).title, '用户手工标题');
+    const adopted = await run({ ...args, reuseNodeId:old.nodeId,
+      videoList:[args.videoList[0], { ...args.videoList[1], startPosition:0.1 }] });
+    assert.ok(adopted.projectNodeId);
+    assert.equal(adopted.nodeId, old.nodeId);
+    assert.equal(node(old.nodeId).title, '用户手工标题');
+    console.log('[U11g] 双段无裁剪自动建工程、计划与显式标题、混音继承、原地换镜及手工标题保护 PASS');
+  }
+
   async function checkBurnedCaptions() {
     const { relative, map } = checkCaptionContract();
     const otherVideo = '/uploads/canvas/second.mp4';
     execFileSync(ffmpeg, ['-v','error','-f','lavfi','-i','color=c=navy:s=96x64:r=24:d=2',
       '-f','lavfi','-i','sine=f=540:r=48000:d=2','-c:v','libx264','-c:a','aac',file(otherVideo)]);
     recordFileOwnership(db, otherVideo, userId);
+    await checkMultiClipProject(otherVideo);
     const captions: timeline.TimelineCaption[] = [
       { id:'t', text:'雨夜归途', style:'title', position:'top', startSec:0.1, endSec:0.5 },
       { id:'c', text:'出发', secondaryText:'Let’s go', style:'bilingual', position:'center', startSec:0.5, endSec:1 },

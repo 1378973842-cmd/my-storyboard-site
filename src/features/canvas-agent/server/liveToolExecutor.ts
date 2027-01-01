@@ -1401,6 +1401,16 @@ function compositeTitle(value: unknown) {
   return typeof value === 'string' ? Array.from(value.trim()).slice(0,80).join('') : '';
 }
 
+// 只从已确认的成片目标取唯一作品名，避免误用步骤、参考片或历次导出标题。
+function multiClipTitle(nodes: NodeRow[], conversationId: string) {
+  const plan = conversationPlan(nodes, conversationId);
+  if (!conversationId || plan?.planConfirmed !== true || typeof plan.text !== 'string') return '成片拼接';
+  const goal = plan.text.split(/\n\s*(?:主要步骤|交付规格|最新修订)/, 1)[0];
+  const names = [...goal.matchAll(/《([^《》\r\n]+)》/g)];
+  if (names.length !== 1 || /(?:参考|借鉴|模仿|致敬)\s*《/.test(goal)) return '成片拼接';
+  return compositeTitle(names[0][1]) || '成片拼接';
+}
+
 function timelineBase(ctx: LiveToolContext, args: Record<string, unknown>, projectNodeId: string) {
   const { nodes, connections } = readCanvasDoc(ctx);
   const byId = new Map(nodes.map(n => [n.id, n]));
@@ -1841,12 +1851,14 @@ async function runComposite(ctx: LiveToolContext, args: Record<string, unknown>,
   const sources = videoList.map(item => matchingSource(item.sourceVideoPath, 'video'));
   const title = compositeTitle(args.title);
   const sourceTitle = compositeTitle(sources[0]?.title);
-  const outputTitle = title || (sourceTitle ? Array.from(sourceTitle).slice(0,76).join('') + '｜剪辑版' : '成片拼接');
+  const outputTitle = title || (videoList.length >= 2 ? multiClipTitle(nodes, ctx.conversationId)
+    : sourceTitle ? Array.from(sourceTitle).slice(0,76).join('') + '｜剪辑版' : '成片拼接');
+  const multiClipProject = videoList.length >= 2 && !resolvedReuseId && sources.every(Boolean);
   const edited = tracks || captions?.length || videoList.some(v => v.startPosition !== 0 || v.endPosition !== undefined);
   if (args.eraseSubtitles === true && !sources.every(Boolean)) {
     throw Object.assign(new Error('该视频不属于当前画布'), {status:403});
   }
-  if (edited && sources.every(Boolean)) {
+  if ((edited || multiClipProject) && sources.every(Boolean)) {
     const timelineSpec = {
       schemaVersion:1, keepVideoAudio, captions,
       width:args.width == null ? undefined : Number(args.width), height:args.height == null ? undefined : Number(args.height),
@@ -1862,7 +1874,9 @@ async function runComposite(ctx: LiveToolContext, args: Record<string, unknown>,
           ...mix, sourceEndSec:mix.sourceEndSec ?? length };
       }),
     };
-    return exportProject(ctx, { title:outputTitle, timelineSpec }, '', tracks, resolvedReuseId || undefined);
+    // 绑定历史成片时只传调用方明确指定的标题，保留原有手工命名。
+    return exportProject(ctx, { timelineSpec, ...(resolvedReuseId && !title ? {} : { title:outputTitle }) },
+      '', tracks, resolvedReuseId || undefined);
   }
   const composite = await compositeVideos({
     ...scopedPostProduction(ctx.visionRoot, ctx), prepareVideoTracks:tracks?.prepare, captions, keepVideoAudio,
