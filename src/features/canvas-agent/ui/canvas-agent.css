@@ -349,11 +349,6 @@ html.canvas-image-edit-open .canvas-agent-layer {
   gap: 7px;
 }
 
-.canvas-agent-message-part + .canvas-agent-message-part {
-  padding-top: 8px;
-  border-top: 1px solid color-mix(in srgb, currentColor 9%, transparent);
-}
-
 .canvas-agent-inline-video {
   display: block;
   width: 100%;

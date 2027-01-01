@@ -126,7 +126,7 @@ import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisi
 import { buildDigest, diffDigest } from './server/proactiveObservation';
 import { buildGroupMembershipIndex, canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
 import { changelogFromActions, effectedFromApply, effectedLine, mediaRunState, mediaStatusLabel, parseRunStates, turnLabelCollapsed } from './core/effectLedger';
-import { buildDisplayTurns, latestActiveConversationError, mergeTaskProgress, placeProgress, restoreProgressCards, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
+import { buildDisplayTurns, findRetrySourceMessage, primaryActionPartId, latestActiveConversationError, mergeTaskProgress, placeProgress, restoreProgressCards, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from './core/conversationUiState';
 import { projectTaskProgress } from './server/taskLedger';
 import { activeTaskSpec, compositeVersion, confirmedPlanSpec, projectPlanProgress, readProgressSnapshot, requestsSingleVideo } from './server/taskProgress';
 import { AGENT_MODEL_OPTIONS, AGENT_MODEL_STORAGE_KEY, DEFAULT_AGENT_MODEL, readStoredAgentModel, writeStoredAgentModel } from './core/agentModelOptions';
@@ -2928,6 +2928,38 @@ function checkDeliveryLinks() {
   assert.match(render('`[示例](canvas://node/film)`'), /<code>\[示例\]/);
 }
 checkDeliveryLinks();
+function checkAssistantActions() {
+  const turn = (role: 'user' | 'assistant', id: string, content: string) => ({ role, id, content, createdAt: 1 });
+  const user = turn('user', 'request', '请交付成片');
+  const waiting = turn('assistant', 'waiting', '已开始生成，完成后检查画面');
+  const final = turn('assistant', 'final', '成片已交付');
+  const empty = turn('assistant', 'tools', '  \n');
+  const answer = { cardId: 'run', mode: 'approve_run_node' as const, selected: ['批准'] };
+  const hidden = [
+    { ...turn('user', 'approve', '批准'), askAnswer: answer },
+    { ...turn('user', 'batch', '已回答'), askAnswers: [answer] },
+    turn('user', 'empty', '  '), turn('user', 'resume', ' （继续） '),
+    turn('user', 'wake', '  [[自动]] 已生成：镜头一'),
+  ];
+  const chain = [user, waiting, ...hidden, final, empty];
+  const groups = buildDisplayTurns(chain);
+  assert.deepEqual(groups.map(g => g.parts.map(m => m.id)), [['request'], ['waiting', 'final', 'tools']]);
+  assert.deepEqual(groups.map(g => primaryActionPartId(g.parts)), [undefined, 'final']);
+  assert.equal(primaryActionPartId([waiting]), 'waiting');
+  assert.equal(primaryActionPartId([waiting, final]), 'final');
+  assert.equal(primaryActionPartId([empty]), undefined);
+  assert.equal(findRetrySourceMessage(chain, chain.indexOf(final)), user);
+  for (const system of hidden) assert.equal(findRetrySourceMessage([user, system, final], 2), user);
+  assert.equal(findRetrySourceMessage([...hidden, final], hidden.length), undefined);
+  assert.equal(findRetrySourceMessage(chain, -1), undefined);
+  const followUp = turn('user', 'revision', '杯子换成玻璃茶杯');
+  const next = [...chain, followUp, turn('assistant', 'revised', '已更新')];
+  assert.equal(findRetrySourceMessage(next, next.length - 1), followUp);
+  assert.equal(buildDisplayTurns(next).length, 4);
+  console.log('[U11d] 连续助手组主操作栏、空尾段回落、跳过答卡和系统通知、真实插话独立分组 PASS');
+}
+checkAssistantActions();
+
 async function checkDisplayTurns() {
   const messages = ['问题一', '先创建', '', '等待运行', '[[自动]] 已生成', '交付', '问题二', '新回复']
     .map((content, historySeq) => ({ content, id: 'm' + historySeq, createdAt: 100, historySeq,
@@ -5466,7 +5498,8 @@ assert.match(approvalRouteSource, /const bodyLead = safeFirstText/);
 assert.match(approvalRouteSource, /explanation = bodyLead/);
 assert.match(approvalPanelSource, /TurnTimeline steps=\{steps\}/);
 assert.match(approvalRouteSource, /if \(!regenerate\) \{/);
-assert.match(approvalPanelSource, /sendText\(previous\.content, messages\.slice\(0, index - 1\), undefined, true\)/);
+assert.match(approvalPanelSource, /findRetrySourceMessage\(messages, index\)[\s\S]*?sendText\(source\.content, messages, undefined, source\.historySeq,/);
+assert.match(approvalPanelSource, /regenerate \? requestMessages\.filter\(item => item\.historySeq < retryBeforeSeq\)/);
 assert.match(approvalRouteSource, /step: \(getAgentJob\(/);
 assert.match(approvalPanelSource, /jobIdOfProposal/);
 assert.match(approvalRouteSource, /\/proposals\/:id\/rollback/);
@@ -5625,6 +5658,7 @@ async function checkMidrunQueue() {
   const callbacks = [
     slice('const replaceQueue =', '/** 清空待发送队列'),
     slice('const beginAgentStream =', '  useEffect(() => {'),
+    slice('const retryFrom =', 'const continueJob ='),
     slice('const stopStreaming =', 'const enqueueComposerMessage ='),
     slice('const sendQueuedNow =', 'const toggleFloating ='),
     slice('const runAutoWakeCheck =', '  useEffect(() => {'),
@@ -5652,7 +5686,10 @@ async function checkMidrunQueue() {
     const setFrameBindings=noop, setStreaming=noop, handleAgentEvent=noop, refreshConversations=async()=>{};
     const setPrioritySendNonce=noop, setQueuedMessages=noop, setActiveJob=noop, setJobNoticeHidden=noop;
     const jobIdOfProposal=noop, consumeSelection=noop, finishTurn=noop, pendingExecutionFeedback=noop;
-    const uid=x=>x, buildChronologicalHistory=()=>[], serializeCanvasContext=()=>'', setMessages=f=>messagesRef.current=f(messagesRef.current);
+    const { messages, buildChronologicalHistory, findRetrySourceMessage }=deps;
+    messagesRef.current=messages;
+    askHistoryRef.current=deps.replies;
+    const uid=x=>x, serializeCanvasContext=()=>'', setMessages=f=>messagesRef.current=f(messagesRef.current);
     let error='',notice='',timeout;
     const setError=x=>error=x, setNotice=x=>notice=x, window={setTimeout:(fn,ms)=>{timeout={fn,ms}},clearTimeout:noop};
     const getCanvasSnapshot=()=>({...blankSnapshot,canvasId:'board',nodes:[{id:'a',type:'generator',runStatus:'done'}]});
@@ -5662,14 +5699,15 @@ async function checkMidrunQueue() {
     const rememberRunScope=noop,settleManualRunApproval=noop,updateProposal=noop;
     const getPendingAgentWakeup=async()=>({needsWakeup:true,completedIds:['a'],failedIds:[]});
     ${esbuildTransformSync(callbacks, { loader:'ts' }).code}
-    return {send:()=>sendText('原稿',[]), run:runAutoWakeCheck, pending:effects[0], drain:effects[1],
+    return {retryFrom, send:()=>sendText('原稿',[]), run:runAutoWakeCheck, pending:effects[0], drain:effects[1],
       stop:stopStreaming, now:sendQueuedNow, resume:resumeFollowups, lane:scheduledSend, replaceQueue,
       start:()=>{beginAgentStream('old');stopTargetRef.current={conversationId,jobId:'job',turnId:'turn'}},
       retry:()=>wakeRetryAtRef.current=0, queue:()=>queuedMessagesRef.current, draft:composerRef.current,
       signatures:wokenBatchSignaturesRef.current, watches:autoWatchRef.current, revoked, attachmentsRef,
       status:()=>({error,notice,timeout,messages:messagesRef.current,checked:checkedWakeupConversationRef.current})};
   `);
-  const make = () => panel({ streamCanvasAgent,cancelAgentTurn,nextPanelSend,nextBusyRetry,isConversationBusy,
+  const make = (messages = [], replies = []) => panel({ messages, replies, buildChronologicalHistory, findRetrySourceMessage,
+    streamCanvasAgent,cancelAgentTurn,nextPanelSend,nextBusyRetry,isConversationBusy,
     firstInQueue,evaluateAutoWake,buildAutoWakeSuffix,mediaRunState,blankSnapshot });
   const tick = () => new Promise<void>(resolve => setImmediate(resolve));
   const original = globalThis.fetch;
@@ -5779,6 +5817,36 @@ async function checkMidrunQueue() {
       else assert.equal(auto.status().checked, 'chat');
     }
     console.log('[U11b] 占位、优先级、取消等待/超时、409 无损重试、在线与补唤醒签名 PASS');
+
+    const request = { id: 'u', role: 'user', content: '原始指令', createdAt: 1, historySeq: 0, playbookId: 'original' };
+    const wake = { ...request, id: 'wake', content: ' [[自动]] 已生成', historySeq: 2 };
+    const final = { ...request, id: 'final', role: 'assistant', content: '成片已交付', historySeq: 3 };
+    const approval = { ...request, id: 'ack', content: '', historySeq: 1, askAnswer: { selected: ['批准'] } };
+    const retries: Record<string, unknown>[] = [];
+    globalThis.fetch = async (_, init) => {
+      retries.push(JSON.parse(String(init?.body)));
+      return retries.length === 1 ? busy() : success();
+    };
+    make([wake, final]).retryFrom('final');
+    assert.equal(retries.length, 0);
+    const replay = make([request, wake, final], [approval]);
+    replay.retryFrom('final');
+    await tick();
+    assert.equal(replay.queue()[0].retryBeforeSeq, 0);
+    await replay.now(replay.queue()[0].id);
+    replay.drain();
+    await tick();
+    assert.equal(retries.length, 2);
+    for (const body of retries) {
+      assert.equal(body.message, request.content);
+      assert.equal(body.regenerate, true);
+      assert.equal(body.playbookId, 'original');
+      assert.deepEqual(body.messages, []);
+      assert.doesNotMatch(JSON.stringify(body), /blob:draft|\[\[自动\]\]/);
+    }
+    assert.equal(replay.draft.text, '原稿');
+    assert.equal(replay.attachmentsRef.current.length, 1);
+    console.log('[U11d] 真实重试入口与 409 回队保留原指令边界，隔离未发草稿和附件 PASS');
   } finally {
     globalThis.fetch = original;
   }

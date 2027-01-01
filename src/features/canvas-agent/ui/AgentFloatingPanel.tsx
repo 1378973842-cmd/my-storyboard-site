@@ -103,7 +103,7 @@ import { AskCardView } from './AskCardView';
 import { buildAutoWakeSuffix, evaluateAutoWake, isActiveWatchNode, watchManualApprovalTarget } from '../core/autoWake';
 import { deliveredVersions, generatedImageResults, mediaRunState, mergeEffectedNodes, type DeliveredVersion } from '../core/effectLedger';
 import { composerPlaceholder, firstInQueue, isConversationBusy, nextBusyRetry, nextPanelSend, type BusyRetry } from '../core/conversationUiState';
-import { waitForApprovalPreview, advanceExecutionTrace, buildDisplayTurns, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, placeProgress, progressCardKey, restoreProgressCards, type ProgressCard, nodeAlreadyRunForApproval, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
+import { waitForApprovalPreview, advanceExecutionTrace, buildDisplayTurns, findRetrySourceMessage, primaryActionPartId, approvalOutcomeLabel, savedArtifactCards, executionBlocks, latestActiveConversationError, placeProgress, progressCardKey, restoreProgressCards, type ProgressCard, nodeAlreadyRunForApproval, pendingAskDock, progressStatus, runApprovalBusy, shouldAutoExpireRunApproval } from '../core/conversationUiState';
 import { replaceNodeTokens } from '../core/displayText';
 import { AskPager } from './AskPager';
 import { EffectLabels, GeneratedImageStrip, SparkleGlyph, ThinkingFold } from './TurnLabels';
@@ -206,6 +206,7 @@ function appliedStageOutcome(playbookId: string, current: ActionProposal) {
 }
 type AgentMode = 'confirm' | 'auto';
 type ChatTurn = AgentChatMessage & {
+  playbookId?: string;
   createdMediaIds?: string[];
   askBinding?: {jobId:string; turnId:string};
   historySeq: number;
@@ -226,7 +227,7 @@ type QueuedFollowupMessage = {
   draftText?: string;
   retry?: BusyRetry;
   continueJobId?: string;
-  regenerate?: boolean;
+  retryBeforeSeq?: number;
 };
 
 function uid(prefix: string): string {
@@ -1767,6 +1768,7 @@ export function AgentFloatingPanel({
           traceBlocks: Array.isArray(message.metadata?.traceBlocks) ? message.metadata.traceBlocks : undefined,
           askBinding: message.metadata?.askBinding,
           asks: Array.isArray(message.metadata?.asks) ? message.metadata.asks : undefined,
+          ...(storedPlaybookId ? { playbookId: storedPlaybookId } : {}),
           ...(storedSkillLabel ? { skillLabel: storedSkillLabel } : {}),
         }];
       }),
@@ -2656,7 +2658,7 @@ export function AgentFloatingPanel({
       raw: string,
       history: ChatTurn[],
       continueJobId?: string,
-      regenerate = false,
+      retryBeforeSeq?: number,
       options?: {
         attachments?: ComposerAttachment[];
         playbookId?: string;
@@ -2672,6 +2674,7 @@ export function AgentFloatingPanel({
         : attachmentsRef.current.slice();
       const sentPlaybookId = options?.playbookId !== undefined ? options.playbookId : playbookId;
       if (streaming || streamingRef.current || (!text && !sentPlaybookId && !continueJobId && !sentAttachments.length)) return;
+      const regenerate = retryBeforeSeq !== undefined;
       const queued = options?.queued;
       const wake = options?.wakeBatch;
       if (wake && scheduledSend() !== 'wake') return;
@@ -2688,7 +2691,7 @@ export function AgentFloatingPanel({
           if (!pendingPrioritySendRef.current) replaceQueue(firstInQueue(queue, { ...same, retry: undefined }));
         } else {
           replaceQueue([...queue, { id: uid('queue'), text, attachments: sentAttachments, playbookId: sentPlaybookId,
-            draftText, continueJobId, regenerate }]);
+            draftText, continueJobId, retryBeforeSeq }]);
         }
         return;
       }
@@ -2705,6 +2708,7 @@ export function AgentFloatingPanel({
         historySeq: historySeqRef.current++,
         contextRatio,
         ...(sentPlaybookId ? {
+          playbookId: sentPlaybookId,
           skillLabel: agentPlaybooks.find((item) => item.id === sentPlaybookId)?.title
             || canvasSkillRegistry.find((item) => item.id === sentPlaybookId)?.name
             || sentPlaybookId,
@@ -2720,7 +2724,7 @@ export function AgentFloatingPanel({
       setError('');
       setMenu('');
       // 执行反馈只在同一会话内、刷新前有效。重开会话时 proposal 变为 expired 且 error 被删，失败信息不可恢复。这是已知边界，不是遗漏。
-      const feedback = pendingExecutionFeedback(proposals);
+      const feedback = regenerate ? undefined : pendingExecutionFeedback(proposals);
       const requestMessages = buildChronologicalHistory(
         feedback ? [...history, {
           id: uid('feedback'),
@@ -2795,7 +2799,8 @@ export function AgentFloatingPanel({
         await streamCanvasAgent({
           message: text,
           model: agentModel,
-          messages: requestMessages,
+          // 回执单独存放，合并历史后再按原指令截断。排队或遇到 409 仍沿用同一边界。
+          messages: regenerate ? requestMessages.filter(item => item.historySeq < retryBeforeSeq) : requestMessages,
           snapshot,
           conversationId: conversationId || undefined,
           playbookId: sentPlaybookId || undefined,
@@ -2826,7 +2831,7 @@ export function AgentFloatingPanel({
           if (wake) return;
           const item = queued ?? {
             id: uid('queue'), text, attachments: sentAttachments, playbookId: sentPlaybookId,
-            draftText, continueJobId, regenerate,
+            draftText, continueJobId, retryBeforeSeq,
           };
           const retry = nextBusyRetry(queued?.retry, Date.now());
           pendingPrioritySendRef.current = null;
@@ -3008,7 +3013,7 @@ export function AgentFloatingPanel({
       hasFailed: decision.failed.length > 0,
       isWorkflowWakeup,
     });
-    void sendText(`[[自动]] ${parts.join('；')}${suffix}`, currentMessages, undefined, false, {
+    void sendText(`[[自动]] ${parts.join('；')}${suffix}`, currentMessages, undefined, undefined, {
       preserveComposer: true, attachments: [], playbookId: '', wakeBatch,
     }).finally(() => { autoWakeupRef.current = false; });
   }, [sendText, scheduledSend, streaming, approvalId, approvals, localId, rememberRunScope, settleManualRunApproval, updateProposal]);
@@ -3081,7 +3086,7 @@ export function AgentFloatingPanel({
         hasFailed: pending.failedIds.length > 0,
         isWorkflowWakeup,
       });
-      void sendText(`[[自动]] ${parts.join('；')}${suffix}`, messagesRef.current, undefined, false, {
+      void sendText(`[[自动]] ${parts.join('；')}${suffix}`, messagesRef.current, undefined, undefined, {
         preserveComposer: true, attachments: [], playbookId: '', wakeBatch,
       });
     };
@@ -3541,7 +3546,7 @@ export function AgentFloatingPanel({
       const missingTokens = nodeTokens.filter((token) => !basePrompt.includes(token));
       const finalPrompt = [missingTokens.join(' '), basePrompt].filter(Boolean).join(' ').trim();
       try {
-        await sendText(finalPrompt, messages, undefined, false, {
+        await sendText(finalPrompt, messages, undefined, undefined, {
           attachments: remainingAttachments,
           ...(payload.skillId ? { playbookId: payload.skillId } : {}),
         });
@@ -3613,7 +3618,7 @@ export function AgentFloatingPanel({
       setPendingAttach(null);
       if (!saved) return setNotice('正文尚未保存成功，请检查画布保存状态后重试。');
       if (stream !== activeStreamIdRef.current || busy()) return setNotice('当前任务已变化，请重新选择创作操作。');
-      void sendText(quickPrompt, messagesRef.current, undefined, false, {
+      void sendText(quickPrompt, messagesRef.current, undefined, undefined, {
         preserveComposer: true, attachments: [], playbookId: '',
       });
     });
@@ -3819,8 +3824,11 @@ export function AgentFloatingPanel({
   const retryFrom = useCallback(
     (assistantId: string) => {
       const index = messages.findIndex((item) => item.id === assistantId);
-      const previous = [...messages.slice(0, index)].reverse().find((item) => item.role === 'user');
-      if (previous) void sendText(previous.content, messages.slice(0, index - 1), undefined, true);
+      const source = findRetrySourceMessage(messages, index);
+      if (!source || (!source.content.trim() && !source.playbookId)) return;
+      void sendText(source.content, messages, undefined, source.historySeq, {
+        preserveComposer: true, attachments: [], playbookId: source.playbookId || '',
+      });
     },
     [messages, sendText],
   );
@@ -4390,7 +4398,7 @@ export function AgentFloatingPanel({
         return () => window.clearTimeout(timer);
       }
     }
-    void sendText(next.text, messagesRef.current, next.continueJobId, next.regenerate, {
+    void sendText(next.text, messagesRef.current, next.continueJobId, next.retryBeforeSeq, {
       queued: next, attachments: next.attachments, playbookId: next.playbookId, preserveComposer: true,
     });
   }, [error, showComposer, impactChoice, prioritySendNonce, queuedMessages, scheduledSend, sendText, streaming, visible]);
@@ -4917,7 +4925,7 @@ export function AgentFloatingPanel({
               {(() => {
                 const latestAssistantId = [...messages].reverse().find(m => m.role === 'assistant')?.id;
                 const imageResults = generatedImageResults(messages, renderSnapshot.canvasId === activeCanvasId ? renderNodes : []);
-                const renderPart = (message: ChatTurn) => {
+                const renderPart = (message: ChatTurn, showActions: boolean) => {
                   const declined = message.asks?.some(card => card.mode === 'approve_run_node'
                     && askAnswers[`${message.id}:${card.id}`]?.selected[0] === '拒绝');
                   const generated = !declined && imageResults.get(message.id);
@@ -5074,7 +5082,7 @@ export function AgentFloatingPanel({
                     <EffectLabels key={item.id} nodes={item.effectedNodes || []} />
                   ))}
                   {generated && <GeneratedImageStrip batch={generated} onLocateNode={locateNodeOnCanvas} />}
-                  {message.role === 'assistant' && message.content ? (
+                  {showActions ? (
                     <div className="canvas-agent-message-tools">
                       <button
                         type="button"
@@ -5126,12 +5134,13 @@ export function AgentFloatingPanel({
                 const history = proposalRows.filter(({ proposal }) => proposalDisplayTier(proposal.status) === 2);
                 const pastFailures = proposalRows.filter(row => row.archived);
                 return buildDisplayTurns(messages).map(({ head, parts }) => {
+                  const actionId = primaryActionPartId(parts);
                   const owns = (id?: string) => parts.some(part => part.id === id);
                   const historyRows = history.filter(({ proposal }) => owns(proposal.messageId));
                   return (
                     <Fragment key={head.id}>
                       <MessageBubble role={head.role} time={formatTurnTime(head.createdAt)}>
-                        {parts.map(renderPart)}
+                        {parts.map(part => renderPart(part, part.id === actionId))}
                       </MessageBubble>
                       {pastFailures.filter(row => owns(row.proposal.messageId)).map(({ proposal, openKey, open }) => (
                         <ProposalPreviewCard key={proposal.id} proposal={proposal} open={open}

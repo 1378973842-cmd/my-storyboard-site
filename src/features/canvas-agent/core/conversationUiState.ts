@@ -2,15 +2,34 @@ import type { AgentChatMessage, AgentStoredMessage, AgentToolLog, AgentTraceBloc
 import type { AskAnswer } from './askCard';
 import { deliveredVersions, mediaRunState } from './effectLedger';
 
+function isHiddenUserMessage(message: AgentChatMessage): boolean {
+  const text = message.content.trim();
+  return Boolean(message.askAnswer || message.askAnswers?.length || text.startsWith('[[自动]]')
+    || text === '（继续）' || (!text && !message.skillLabel));
+}
+
+/** 过程段照常显示，只有最后一段非空助手正文承载操作栏。 */
+export function primaryActionPartId(parts: readonly AgentChatMessage[]): string | undefined {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i];
+    if (part.role === 'assistant' && part.content.trim()) return part.id;
+  }
+}
+
+/** 与显示分组共用用户消息边界，重试不能把自动通知或答卡当成新指令。 */
+export function findRetrySourceMessage<T extends AgentChatMessage>(messages: readonly T[], assistantIndex: number): T | undefined {
+  if (messages[assistantIndex]?.role !== 'assistant') return;
+  for (let i = assistantIndex - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role === 'user' && !isHiddenUserMessage(message)) return message;
+  }
+}
+
 /** 只改变显示分段。确认/审批记录仍由原消息 ID 寻址，自动唤醒不切断当前回复。 */
 export function buildDisplayTurns<T extends AgentChatMessage>(messages: readonly T[]) {
   const turns: Array<{ head: T; parts: T[] }> = [];
   for (const message of messages) {
-    if (message.role === 'user') {
-      const text = message.content.trim();
-      if (message.askAnswer || message.askAnswers?.length || text.startsWith('[[自动]]')
-        || text === '（继续）' || (!text && !message.skillLabel)) continue;
-    }
+    if (message.role === 'user' && isHiddenUserMessage(message)) continue;
     const previous = turns.at(-1);
     if (message.role === 'assistant' && previous?.head.role === 'assistant') {
       previous.parts.push(message);
