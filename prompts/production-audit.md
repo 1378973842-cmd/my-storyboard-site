@@ -257,6 +257,7 @@ count 不是段内镜头数。它是同一条提示词再生成几条（1–8，
 - **提交**　时间线合成工具传 `projectNodeId`、当前 `expectedRevision`、`timelinePatch` 和 `operation: "save_project" | "export"`。严禁与完整 `timelineSpec` 同传。补丁指定新 `sourceNodeId` 和可选的源内 `inSec`、`outSec`。
   - 整段换源用 `mode: "replace_clip"`，按 `clipId` 精确定位重复剪入的那一次。未传的混音与偏移自动保留，核对新段时长。
   - 局部换段用 `mode: "replace_range"`，传成片半开区间 `[outputStartSec, outputEndSec)`，默认等时长保护。补拍偏长先裁 `outSec` 匹配，确需变长或缩短才传 `allowDurationChange: true`。音轨与字幕保持成片轴绝对时间，复核后续同步。
+- **命名**　原地换镜重导时，仅在原工程和成片均为自动生成的版本名且新版画面或主题变化时，传顶层 `title` 同步新版名称。任一标题疑似手工命名或来源不明时，省略 `title` 保留原标题。
 - **取帧**　`sourceVideoPath` 取对应源视频路径。入点用 `extract_video_frames(frames="at_sec", atSec=源内入点, boundary="at")`，出点用 `frames="at_sec", atSec=源内出点, boundary="before"` 取严格早于出点的最后一帧。整条源片末帧用 `frames="last"`。
 - **复核**　遇 409 先重读工程，版本冲突重新定位再提交，锁定则停写。导出后用 `view_video(atSec=[...])` 实看切点两侧和字幕。
 

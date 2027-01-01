@@ -609,7 +609,7 @@ export const agentPlaybooks: AgentPlaybook[] = [
   {
     id: 'basic-video-production',
     title: '通用视频制作编排',
-    when: '明确立项、交付剧本分镜文档、多集或分钟级复杂工程、显式重型专项制作，以及已有成片局部返修、时间线热替换。普通短片新作及补参考图不加载',
+    when: '明确立项、交付剧本分镜文档、多集或分钟级复杂工程、显式重型专项制作，以及已有成片局部返修、时间线热替换（换掉一段、裁掉几秒、重导）。普通短片新作及补参考图不加载',
     path: 'prompts/production-orchestration.md',
     videoShape: 'multi',
     hiddenInPicker: true,
@@ -630,7 +630,7 @@ export const agentPlaybooks: AgentPlaybook[] = [
   {
     id: 'sd25-pe-shot-director',
     title: 'Seedance 2.5 提示词导演',
-    when: '用户要求优化、改写或补全 Seedance 2.5 视频提示词时；只输出干净 Prompt，不创建制作账本或提交生成',
+    when: '优化、改写或补全 Seedance 2.5 视频提示词。换个道具、改颜色、换装可查编辑模板。主技能只输出干净 Prompt，不创建制作账本或提交生成',
     path: 'prompts/skill-sd25-pe-shot-director.md',
     knowledgeFiles: [
       { path: 'prompts/skill-sd25-pe.templates.md', when: '多素材、视频/声音编辑、延长、关键帧/宫格/白模模板', needsRead: true, use: 'templates' },

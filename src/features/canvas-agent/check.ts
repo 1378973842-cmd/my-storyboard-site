@@ -121,7 +121,7 @@ import {
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, directsRunApproval, clarifyVideoBrief, isCreativeBrief, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, singleVideoPlanIntent, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
-import { reportCompact, summarizeConversationTitle, appendTurnPricing, allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady, pauseAfterReview } from './server/registerCanvasAgentRoutes';
+import { revisionSkillHint, reportCompact, summarizeConversationTitle, appendTurnPricing, allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady, pauseAfterReview } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, terminalAgentCall, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, deliveryReceiptText, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
 import { buildDigest, diffDigest } from './server/proactiveObservation';
 import { buildGroupMembershipIndex, canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
@@ -18520,6 +18520,53 @@ function runBatchM3Regression(): void {
   assert.equal(allCanvasAITools.length + runtimeInspectionTools.length + postProductionTools.length, 38);
   assert.equal(LIVE_DISPATCH_TOOL_NAMES.size, 38);
 }
+
+function checkRevisionSkillHints() {
+  const video = { type: 'video', runStatus: 'done', url: '/uploads/film.mp4' };
+  const nodes = new Map<string, Record<string, unknown>>([
+    ['v', video], ['film', { ...video, model: 'ffmpeg', sourceTimelineId: 'timeline' }],
+    ['timeline', { type: 'timeline' }], ['photo', { type: 'image', url: '/uploads/photo.jpg' }],
+    ['old', { ...video, supersededBy: 'v' }], ['pending', { type: 'video', runStatus: 'queued' }],
+  ]);
+  const context = { nodes, sessionIds: ['v'], citedIds: [], history: [] };
+  const audit = 'read_skill_file(skill_name="basic-video-production", relative_path="production-audit.md")';
+  const templates = 'read_skill_file(skill_name="sd25-pe-shot-director", relative_path="skill-sd25-pe.templates.md")';
+  const reads = (text: string, scope: Parameters<typeof revisionSkillHint>[1] = context) =>
+    revisionSkillHint(text, scope).match(/read_skill_file\([^)]+\)/g) || [];
+  const edit = '把镜头2围巾改成酒红色';
+  for (const text of [edit, '杯子换成透明玻璃茶杯', '替换桌上的水杯', '把围巾换掉', '换装', '改颜色',
+    '改一下衣服', '换个视角', '去掉路人', '擦掉角标', '去背景音', '去 BGM', '去BGM', '局部重拍',
+    '替换第二段里的杯子', '把杯子换成透明玻璃茶杯并保留原字幕',
+    '把第二段的杯子换成玻璃杯，字幕留着，再重导']) {
+    assert.deepEqual(reads(text), [audit, templates], text);
+  }
+  for (const text of ['帮我把第二段换掉重导，字幕留着', '裁掉前两秒', '裁剪片尾', '替换第二段', '换字幕',
+    '把第二段换成新视频然后再重导', '去掉前两秒再导出', '不要换装，直接重导', '字幕改成英文', '去掉字幕', '去字幕', '擦字幕', '基于刚才再改一个', '重新导出']) {
+    assert.deepEqual(reads(text), [audit], text);
+  }
+  for (const text of ['', '继续', '基于刚才继续', '（继续）', '[[自动]] 已生成：换个视角', '基于刚才新建一条完整短片计划', '基于刚才重新做一个 15 秒短片',
+    '基于刚才，帮我制定一个新的短片计划', '基于刚才那条，再创作一条新的 15 秒短片',
+     '帮我做一条全新广告，杯子换成玻璃杯', '裁掉两秒多少钱', '换装怎么收费', '只改写提示词，把围巾改成红色',
+    '不要换装', '查看刚才的成片', '这条字幕怎么样', '继续播放']) assert.equal(revisionSkillHint(text, context), '', text);
+  assert.equal(revisionSkillHint(edit, { ...context, reply: true }), '');
+  const unrelated = { ...context, sessionIds: [] };
+  for (const id of ['photo', 'missing', 'old', 'pending']) {
+    assert.equal(revisionSkillHint(edit, { ...unrelated, sessionIds: [id] }), '', id);
+  }
+  assert.equal(revisionSkillHint(edit, unrelated), '');
+  assert.equal(revisionSkillHint(edit, { ...unrelated, citedIds: ['old', 'photo'] }), '');
+  assert.deepEqual(reads(edit, { ...unrelated, citedIds: ['v'] }), [audit, templates]);
+  assert.deepEqual(reads('裁掉两秒', { ...unrelated, citedIds: ['timeline'] }), [audit]);
+  assert.deepEqual(reads(edit, { ...unrelated, history: [{ role: 'assistant', metadata: { deliveredMediaIds: ['film'] } }] }), [audit, templates]);
+
+  const schema = postProductionTools.find(tool => tool.function.name === 'composite_video')!.function.parameters.properties;
+  assert.match(schema.title.description, /原地换镜重导.*原工程和成片均为自动.*画面或主题.*顶层 title.*手工命名或来源不明.*省略 title/);
+  assert.match(schema.timelinePatch.description, /原地换镜重导.*顶层 title/);
+  const guide = readPlaybookSkillFile(process.cwd(), 'basic-video-production', 'production-audit.md');
+  assert.ok(guide.replaceAll('`', '').includes(schema.title.description));
+  console.log('[U11c] 会话产物、显式引用、口语返修按需单/双文件、误触发排除与重导标题引导 PASS');
+}
+checkRevisionSkillHints();
 
 function checkPostProductionGuidance() {
   const root = process.cwd();

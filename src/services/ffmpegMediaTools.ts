@@ -655,11 +655,11 @@ export const postProductionTools = [
           endSec: { type: 'number', description: 'legacy 单段源内裁出秒数。' },
           projectNodeId: { type: 'string', description: '不填则用 timelineSpec 新建工程；更新已有工程须同时传 expectedRevision' },
           expectedRevision: { type: 'integer', minimum: 1 },
-          title: { type: 'string' },
+          title: { type: 'string', description: '原地换镜重导时，仅在原工程和成片均为自动生成的版本名且新版画面或主题变化时，传顶层 title 同步新版名称。任一标题疑似手工命名或来源不明时，省略 title 保留原标题。' },
           width: { type: 'integer' }, height: { type: 'integer' }, fps: { type: 'number' },
           timelinePatch: {
             type: 'object',
-            description: '仅 save_project/export 更新已有工程。必传 projectNodeId 和当前 expectedRevision，与 timelineSpec 互斥。replace_clip 按 clipId 整段替换，保留未指定的混音及原声偏移。replace_range 按成片半开区间替换，默认等时长。原音轨和字幕保持成片轴绝对时间。',
+            description: '仅 save_project/export 更新已有工程。必传 projectNodeId 和当前 expectedRevision，与 timelineSpec 互斥。replace_clip 按 clipId 整段替换，保留未指定的混音及原声偏移。replace_range 按成片半开区间替换，默认等时长。原音轨和字幕保持成片轴绝对时间。原地换镜重导按顶层 title 规则同步名称，不在补丁内传标题。',
             properties: {
               mode: { type: 'string', enum: ['replace_clip', 'replace_range'] },
               clipId: { type: 'string', description: 'replace_clip 必填' },

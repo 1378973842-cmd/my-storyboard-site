@@ -119,6 +119,50 @@ export type VisionPriorityEntry = {
   tier: VisionPriorityTier;
 };
 
+/** 同画布的其他视频不算本会话产物。只对真实返修请求提示按需读取，不预载正文。 */
+export function revisionSkillHint(message: string, context: {
+  reply?: boolean;
+  nodes: ReadonlyMap<string, Record<string, unknown>>;
+  sessionIds: readonly string[];
+  citedIds: readonly string[];
+  history: readonly { role: string; metadata: Record<string, unknown> }[];
+}) {
+  const text = message.replace(/^\[SourceContext\]\s*\{[^\r\n]*\}\s*$/gm, '').replace(/\{\{[^{}]*\}\}|[ \t]+/g, '').trim();
+  if (context.reply || !text || /^(?:\[\[自动\]\]|（继续）)|^(?:请|基于刚才)?(?:继续|接着来|下一步)[吧。！!]*$/.test(text)
+    || priceOnlyIntent(text) || /多少(?:积分|元|钱)|几(?:积分|块钱)/.test(text)) return '';
+  const promptOnly = /提示词|prompt/i.test(text) && !/(?:直接|并|然后)(?:编辑视频|重导|生成视频)/.test(text);
+  const newFilm = /(?:全新|从头|新建|新做|另做|另拍|重做|重新制作|重新拍|重新做|再做|再拍|再创作|新拍).{0,14}(?:整片|整条|整部|视频|短片|广告|故事|计划)/.test(text)
+    || /(?:整片|整部|全片|创作|制作|执行)计划|(?:做|拍|制作|创作|生成|制定|策划).{0,6}新的?.{0,8}(?:视频|短片|广告|计划)/.test(text);
+  if (promptOnly || newFilm) return '';
+
+  const cited = context.citedIds.some(id => {
+    const node = context.nodes.get(id);
+    return isActiveWatchNode(node) && !node.disabled && (node.type === 'video' || node.type === 'timeline');
+  });
+  const hasVideo = (id: string) => {
+    const node = context.nodes.get(id);
+    return isActiveWatchNode(node) && node.type === 'video' && currentMediaReady(node);
+  };
+  if (!cited && !context.sessionIds.some(hasVideo) && !context.history.some(({ role, metadata }) =>
+    role === 'assistant' && Array.isArray(metadata.deliveredMediaIds) && metadata.deliveredMediaIds.some(hasVideo))) return '';
+
+  // 逐分句识别，避免“换掉第二段”误判为换物，也避免“改围巾，字幕保留”漏掉画面编辑。
+  const timeline = /重导|重新导出|再导|裁剪|裁掉|剪掉|换镜|换段|换字幕|改字幕|去字幕|擦字幕|加字幕|调整时间线/;
+  const change = /改成|换成|换掉|替换|改一下|换个|去掉|擦掉|移除|删除|改为|换为|改颜色/;
+  const cutTarget = /字幕|时间线|音轨|转场|时长|(?:前|后|开头|结尾|片头|片尾)[一二两三四五六七八九十\d.]+秒/;
+  const wholeClip = /(?:片段|第[一二三四五六七八九十\d]+[段镜]头?|镜头\d+)(?:给|都)?(?:$|换|改成|替换|去掉|删除|重导|重新导出)/;
+  const visual = /换装|换衣|换物|改色|重拍|补拍|去(?:掉|除)?(?:背景音|配乐|BGM)|(?:BGM|背景音乐?|配乐)去掉|(?:换|改|调).{0,4}(?:视角|机位)|(?:视角|机位)(?:换|改|调)/i;
+  const parts = text.split(/[，,。；;\n]|然后|并且?|再(?=重导|导出|裁掉)/)
+    .filter(part => !/^(?:请)?(?:不要|不用|无需|别|不必|先不)/.test(part));
+  const edit = parts.some(part => visual.test(part) || (change.test(part) && !cutTarget.test(part) && !wholeClip.test(part)));
+  if (!edit && !parts.some(part => timeline.test(part) || change.test(part) || /基于刚才|再改一个|局部返修/.test(part))) return '';
+
+  const audit = 'read_skill_file(skill_name="basic-video-production", relative_path="production-audit.md")';
+  const templates = 'read_skill_file(skill_name="sd25-pe-shot-director", relative_path="skill-sd25-pe.templates.md")';
+  return '\n本轮仅局部返修，不重复确认计划。付费擦除仍须明确授权。先按需读取 ' + audit
+    + (edit ? '，同轮按需读取 ' + templates : '') + '。';
+}
+
 /** 只认本轮正文和随本轮送入的截图，历史引用、工作流阶段均不能替代全片审看指令。 */
 export function shouldAutoExtractVideoFrames(message: string, hasScreenshot: boolean, stage?: string): boolean {
   const legacy = /视频|成片|画面|帧|问题|检查|看下/.test(message) || stage === 'storyboard_runs' || stage === 'compose';
@@ -3105,8 +3149,11 @@ export function registerCanvasAgentRoutes(
     if (replanVideoId) videoRules += '\n按本轮时长和最近一次改参后的约束重拟单段计划，旧计划仅供参考。';
     if (acceptedPlan?.scopeVideoId) videoRules += `\n单段计划已更新，先用 update_node_config 按新规格修改原视频节点 ${acceptedPlan.scopeVideoId}，再仅为该节点调用 trigger_skill_execution 送审。不要重复建板，计划确认不等于批准付费。`;
     else if (acceptedPlan?.id.startsWith('plan-video-')) videoRules += '\n单段计划已同意，按确认规格创建视频节点并用 trigger_skill_execution 送审。计划确认不等于批准付费。';
-    if (existingVideoNode && !singlePlanFirst && !splitPlanFirst && !firstAnswer && /裁剪|裁掉|换字幕|去字幕|擦字幕|基于刚才/.test(turnMessage)) {
-      videoRules += '\n本轮仅局部返修，不重复确认计划。付费擦除仍须明确授权。';
+    if (!planFirst && !clarifyFirst && !nonProductionSkill) {
+      videoRules += revisionSkillHint(message, {
+        reply: Boolean(firstAnswer || continueJobId), nodes: observedById, history: storedMessages, citedIds: [...currentTurnCitedIds, ...selectedNodeIds],
+        sessionIds: [...recordedNodeIds, ...effectedNodes.map(n => n.id), ...taskNodes.map(n => n.id)],
+      });
     }
     if (!quoteOnly && !clarifyFirst && !singlePlanFirst && !splitPlanFirst && (videoRules || existingVideoNode || single?.node.type === 'video')) videoRules += '\n视频生成或导出只代表产物就绪。交付前对当前输出调用 view_video 核验，不得以链接或生成成功代替审片。';
     if (referenceCheck) videoRules += `\n[实拍参考] 当前画布和本轮消息均无参考图。若用户要拍现实中已存在的特定自有商品、包装或 Logo、真人或实体门店，即使催促“不用确认直接生成”，也须先单独调用 ask_user 发一张 mode="single" 卡，询问上传实拍图或选择“${concept}”，严禁凭空编造真实外观。此时暂缓上述计划和制作。`;
