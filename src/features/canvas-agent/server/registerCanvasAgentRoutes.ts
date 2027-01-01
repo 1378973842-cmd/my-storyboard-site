@@ -26,7 +26,7 @@ import { loadCustomAgentPlaybooks } from '../core/skillAssistant.js';
 
 
 import { applyPlanHint, resolveTaskTitle, stepPhase, askUploadReferences, collectAskCards, containsPlan, formatAskAnswerForLlm, normalizeAskCards, parseAskAnswer, parseAskAnswers, type AskCard } from '../core/askCard.js';
-import { actionReasonText, interpretCanvasProposalText, listedNodeIds, resolveCanvasNodeId, normalizeCanvasActions, recoverCanvasProposalSummary, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
+import { actionReasonText, interpretCanvasProposalText, isShortYes, listedNodeIds, resolveCanvasNodeId, normalizeCanvasActions, recoverCanvasProposalSummary, stripCreatesOnShortYes, unknownCanvasActionMessage } from '../core/proposal.js';
 import { assertAgentActionsUnlocked, assertAgentNodeUnlocked, assertCanvasVideoShotTimelines } from '../core/operatingModel.js';
 import { mediaRunState, parseRunStates } from '../core/effectLedger.js';
 import { deliveryConfigDigest } from '../core/runApproval.js';
@@ -936,6 +936,7 @@ export function registerCanvasAgentRoutes(
       return res.status(400).json({ error: '缺少消息内容' });
     }
     const automatic = message.startsWith('[[自动]]');
+    const shortYes = isShortYes(message);
     let wakeResults = automatic ? [...message.matchAll(/(已生成|生成失败)：(.*?)（id=([^，）]+)，type=([^）]*)）/gs)] : [];
     let conversation: CanvasAgentConversation | null = null;
     let currentUserMessageId = '';
@@ -3648,6 +3649,10 @@ export function registerCanvasAgentRoutes(
       const executeLiveInlineTool = async (call: ToolCall) => {
         const name = call.function.name;
         const args = safeArgs(call);
+        // 内联工具会先于提案过滤写画布，不能等到审批阶段再拦新建。
+        if (shortYes && ['create_canvas_nodes', 'import_library_asset_node', 'extract_video_frames', 'composite_video'].includes(name)) {
+          throw new Error('简短确认不能直接新建节点或导出。请明确说明要制作的内容。');
+        }
         if (name === 'composite_video' && compositeFailed) throw new Error('本轮合成已失败，请先核查结果，未自动重试。');
         if (name === 'composite_video' && args.eraseSubtitles === true) {
           if (automatic || regenerate || eraseAttempted) throw new Error('付费字幕擦除禁止自动执行或重复发单，请先核查费用及已有产物。');
@@ -5390,12 +5395,29 @@ export function registerCanvasAgentRoutes(
           duplicateRunNotice = '审批卡仍在等待确认。你可以点「批准」，或在输入框直接说明修改意见。本轮没有重复发运行卡。';
         }
       };
+      // 短句只允许对明确点名的既有草稿整批发新卡。不能把被防重过滤后的子集当成原始请求。
+      const requestedCount = actions.length;
       filterDuplicateRuns();
       const beforeShortYes = actions.length;
-      actions = stripCreatesOnShortYes(actions, message);
+      const canOfferShortRun = () => {
+        if (!shortYes || body.approvalMode === 'auto' || !conversation || runCardPending || pendingAsks.length
+          || !beforeShortYes || requestedCount !== beforeShortYes || toolArgNotice || guardNotice
+          || !actionCalls.length || !actionCalls.every(call => call.function.name === 'trigger_skill_execution')) return false;
+        const current = new Map((readCanvasNodes() as CanvasNodeSnapshot[]).map(node => [node.id, node]));
+        return actions.every(action => {
+          if (action.type !== 'execute_node_skill') return false;
+          const before = observedById.get(action.nodeId) as CanvasNodeSnapshot | undefined;
+          const now = current.get(action.nodeId);
+          return isActiveWatchNode(before) && isUnrunMedia(before) && isActiveWatchNode(now) && isUnrunMedia(now)
+            && (!runStates[action.nodeId] || runStates[action.nodeId] === 'created');
+        });
+      };
+      if (!canOfferShortRun()) actions = stripCreatesOnShortYes(actions, message);
       const shortYesBlocked = beforeShortYes > 0 && actions.length === 0;
       // 阶段 4：批次推导按引用关系算。锚点图没生成完，分镜视频不许先跑。
-      let batchNotice = '';
+      let batchNotice = shortYesBlocked && pendingTriggers.size
+        ? (runCardPending ? '已有运行审批卡，请在卡上确认。' : '简短确认不会直接运行。请在手动审批模式下明确指定要送审的未运行节点。')
+        : '';
       const anchorNodeIds = (combatGateMode
         ? ['character_anchor', 'opponent_anchor', 'scene_anchor']
         : ['character_anchor', 'scene_anchor'])
@@ -5421,7 +5443,7 @@ export function registerCanvasAgentRoutes(
       }
       // 特效打斗：新建了可生成节点就把运行请求一起提出来，用户在卡片上批准；
       // 不要再让用户去画布上点「生成」。
-      if (!shortYesBlocked && !runCardPending) {
+      if (!shortYes && !runCardPending) {
         actions = appendRunProposalForNewGenerativeNodes(effectivePlaybookId || taskForTurn?.skill || '', actions);
         for (const action of actions) {
           if (action.type !== 'create_node' || !action.tempId) continue;
@@ -5463,7 +5485,7 @@ export function registerCanvasAgentRoutes(
         }
       }
       // 本轮新建的生成节点必须提运行，不能被历史未决审批卡（runCardPending）误杀。
-      if (!shortYesBlocked) {
+      if (!shortYes) {
         for (const action of actions) {
           if (action.type !== 'create_node' || !action.tempId) continue;
           if (action.nodeType !== 'generator' && action.nodeType !== 'video') continue;
@@ -5687,7 +5709,7 @@ export function registerCanvasAgentRoutes(
           .map((action) => action.type === 'execute_node_skill'
             ? { ...action, nodeId: turnIdMap[action.nodeId] || action.nodeId }
             : action);
-        if (!actionCalls.some(call => call.function.name === 'ask_user')) {
+        if (!shortYes && !actionCalls.some(call => call.function.name === 'ask_user')) {
           const canOffer = !runCardPending && !duplicateRunNotice && !toolArgNotice && !guardNotice
             && !execution.state.toolLogs?.some(log => log.state === 'failed');
           if (canOffer && revisedTargets.size === 1 && !liveCreatedNodeIds.length && !repairId && !questionOnlyTurn && !stageGate.blocked) {
@@ -5949,7 +5971,7 @@ export function registerCanvasAgentRoutes(
         blockedTriggers.add(call.id);
         settleTrigger(call, 0, runBlocked);
       }
-      if (runBlocked && !actions.length && !asks.length && !stageGate.blocked) {
+      if (runBlocked && !shortYesBlocked && !actions.length && !asks.length && !stageGate.blocked) {
         // 仅阻塞本轮审批，保留未就绪视频依赖的后续唤醒。
         if (db && conversation && nextWave.deferred.length && JSON.stringify(priorWave) !== JSON.stringify(nextWave)) {
           writeConversationStageData(db, req.authUser?.id || '', conversation.id, { facts: { videoWave: nextWave } });

@@ -52,7 +52,7 @@ import { checkStoryboardAgainstDraft } from './core/planCheck';
 import { assembleKnowledgeForTurn, selectKnowledgeForUse } from './core/knowledgeContext';
 import { completeTaskStep, ensureTask, listTaskArtifacts, saveUploadedScript, workspaceBodyReader, readRefsArtifactStats, readTaskArtifact, readTaskArtifactSlice, readTaskState, setTaskCursor, setTaskNextAction, setTaskPreparing, taskStatePrompt, updateTaskFacts, writeTaskArtifact, TASK_STAGE } from './server/taskLedger';
 import { validateLibraryAssetId, validateLibraryAssetSource } from './core/assetImport';
-import { buildAutoWakeSuffix, evaluateAutoWake, referenceBatchIds, watchManualApprovalTarget } from './core/autoWake';
+import { buildAutoWakeSuffix, evaluateAutoWake, isActiveWatchNode, referenceBatchIds, watchManualApprovalTarget } from './core/autoWake';
 import { calculateLlmCost } from './core/llmPricing';
 import { countAnthropicCacheBreakpoints, postAnthropicMessages, toAnthropicRequest } from '../../services/anthropicMessagesAdapter';
 import {
@@ -801,6 +801,17 @@ async function checkPlanApproval() {
   for (const batch of [[create, broken], [broken, trigger], [broken, { id:'missing', function:{name:'',arguments:'{}'} }]]) {
     await assert.rejects(runLiveReactEngine({ ...retryDeps, first:response(batch), callTurnModel:noRepair }), /模型工具调用参数不完整/);
   }
+  // U11f：中断可能留下半截 JSON，也可能刚好在完整工具边界，整批均不可派发。
+  for (const finish_reason of ['server_interrupted', 'upstream_interrupted']) {
+    for (const args of ['{"kind":"anchors","content":"', '{"kind":"anchors","content":"已完成"}']) {
+      const { choices } = response([{ id:'artifact', function:{name:'write_task_artifact', arguments:args} }]);
+      await assert.rejects(runLiveReactEngine({
+        ...retryDeps, first:{choices:[{...choices[0], finish_reason}]}, callTurnModel:noRepair,
+        onToolStart:()=>assert.fail('中断批次不可启动工具'),
+      }), { message:'模型响应被服务端中断，本批工具未执行，请重试。' });
+    }
+  }
+  console.log('[U11f] server_interrupted 和其他上游中断先于参数校验，整批未执行 PASS');
   const brokenAsk = { ...retryDeps, first:response([broken]) };
   await assert.rejects(runLiveReactEngine({ ...brokenAsk, canRequestTools:()=>false, callTurnModel:noRepair }), /模型工具调用参数不完整/);
   await assert.rejects(runLiveReactEngine({ ...brokenAsk, callTurnModel:async()=>response([create]) }), /提问卡生成失败/);
@@ -5637,6 +5648,36 @@ async function checkStreamingComposerActions() {
   console.log('[U7.4.2] stop with draft/attachment, queue, approval labels and terminal Job suppression: ok');
 }
 await checkStreamingComposerActions();
+
+function checkMediaRunningEvidence() {
+  // 复跑面板的实际判断。error 终帧清空 activeJob 后，旧卡仍可能是 running、0/6。
+  const code = engineSlice(approvalPanelSource, 'const contextRingRadius =', 'const hasDraftToQueue =');
+  const evaluate = new Function('isActiveWatchNode', 'renderNodes', 'activeJob', 'taskProgress',
+    code + '\nreturn mediaRunning;');
+  const progress = {status:'running', steps:['character','prop','scene','video','video','composite']
+    .map(phase => ({phase, done:false}))};
+  const running = (nodes: object[], job: object | null = null) => evaluate(isActiveWatchNode, nodes, job, progress);
+  const draft = {id:'fox',type:'generator'};
+  assert.equal(running([draft]), false);
+  assert.equal(composerPlaceholder(false, running([draft])), '开始你的创作，或者 @ 引用工作流/节点/资源');
+  assert.equal(running([], {recovery:{pendingNodeIds:[]}}), false);
+  assert.equal(running([], {recovery:{pendingNodeIds:['fox']}}), true);
+  assert.equal(running([{...draft,running:true}]), true);
+  for (const runStatus of ['running','queued','pending','submitted','processing']) {
+    assert.equal(running([{id:'shot',type:'video',runStatus}]), true);
+  }
+  for (const node of [{deprecated:true},{agentDeprecated:true},{supersededBy:'new'},{agentLifecycle:'discarded'},{type:'text'}]) {
+    assert.equal(running([{...draft,running:true,...node}]), false);
+  }
+  const automatic = new Function('approvalMode', 'approvalModeRef', 'event',
+    engineSlice(approvalPanelSource, 'const autoApproveGenerated =', 'if (autoApproveGenerated)') + 'return autoApproveGenerated;');
+  const event = {proposal:{actions:[{type:'execute_node_skill',nodeId:'fox'}]}};
+  assert.equal(automatic('manual',{current:'auto'},event), false);
+  assert.equal(automatic('auto',{current:'manual'},event), false);
+  assert.equal(automatic('auto',{current:'auto'},event), true);
+  console.log('[U11f] 0/6 残留进度不冒充媒体任务，真实任务可见，手动送审途中切换模式仍需确认 PASS');
+}
+checkMediaRunningEvidence();
 
 // U11b：回放真实面板回调及请求封装，仅替换 React 调度、网络与画布环境。
 async function checkMidrunQueue() {
@@ -13946,6 +13987,59 @@ try {
       console.log('[U11e] 隔三轮问答改参仅重发独立审批，旧授权无效，后续审批、运行与交付阻断旧目标 PASS');
     }
     await checkDelayedRunApproval();
+    async function checkShortRunApproval() {
+      const userId = 'user-guard-1';
+      for (const scenario of ['manual','default','auto','locked','completed','retired','queued','create','createAuto']) {
+        const board = createCanvas({title:'阁楼里的怀表'}, {userId});
+        const thread = createCanvasAgentConversation(guardDb,userId,board.id);
+        const {chat,askEvents} = mediaFixture(board,thread);
+        const nodeIds = ['gen_fox','gen_watch','gen_attic'];
+        const nodes = nodeIds.map((id,i) => ({
+          id, type:'generator', model:'nano-banana-pro', agentAssetKind:['character','prop','scene'][i],
+          prompt:['圆眼镜小红狐狸','停走的金色怀表','夕阳阁楼工作台'][i],
+        }));
+        const overrides: Record<string, object> = {locked:{locked:true},completed:{runStatus:'done',url:'/watch.png'},
+          retired:{supersededBy:'new'},queued:{runStatus:'queued'}};
+        Object.assign(nodes[1],overrides[scenario]);
+        const create = scenario.startsWith('create');
+        saveCanvas(board.id,{nodes:create ? [] : nodes, connections:[]},{userId});
+        const readNodes = () => getCanvas(board.id,false,{userId}).nodes as CanvasNodeSnapshot[];
+        const before = readNodes();
+        const approvalMode = scenario === 'default' ? undefined : scenario === 'auto' || scenario === 'createAuto' ? 'auto' : 'manual';
+        const allowed = scenario === 'manual' || scenario === 'default';
+        await chat({message:create ? '好的' : '继续',approvalMode}, create ? [
+          {name:'create_canvas_nodes',args:{nodes:[{tempId:'new',nodeType:'generator',initialParams:{prompt:'小狐狸'}}]}},
+          '请明确说明需要制作的内容。',
+        ] : [
+          {name:'get_node_details',args:{nodeIds,includeImages:false},
+            content:allowed ? '继续按已确认方案准备，先提交三张参考图的运行审批；通过后再核验画面，视频生成会另行提批。' : ''},
+          {name:'trigger_skill_execution',args:{nodeIds}},
+        ]);
+        const saved = listCanvasAgentMessages(guardDb,userId,thread.id).at(-1)!;
+        const proposal = saved.metadata.proposal as import('./types').ActionProposal | undefined;
+        assert.deepEqual(readNodes(),before,scenario);
+        const logs = saved.metadata.toolLogs as import('./types').AgentToolLog[];
+        assert.ok(logs.some(log => log.name === (create ? 'create_canvas_nodes' : 'trigger_skill_execution')
+          && log.state === (allowed ? 'done' : 'failed')),scenario);
+        if (!allowed) {
+          assert.equal(askEvents.length,0,scenario);
+          assert.equal(proposal,undefined,scenario);
+          assert.equal(hasPendingRunApproval(guardDb,userId,thread.id),false,scenario);
+          continue;
+        }
+        assert.deepEqual(askEvents.map(cards=>cards.map(card=>[card.mode,card.node_keys])),[[['approve_run_node',nodeIds]]]);
+        assert.deepEqual(saved.metadata.asks,askEvents[0]);
+        assert.ok(proposal?.requiresApproval && proposal.jobId);
+        assert.equal(proposal.status,'pending');
+        assert.deepEqual(proposal.actions,nodeIds.map(nodeId=>({type:'execute_node_skill',nodeId})));
+        const job = getAgentJob(guardDb,userId,proposal.jobId);
+        assert.equal(job?.status,'waiting_approval');
+        assert.deepEqual(job?.watching_node_ids,[]);
+        assert.ok(readNodes().every(n => !n.running && mediaRunState(n) === 'created'));
+      }
+      console.log('[U11f] 继续只为整批既有未运行草稿发手动审批卡，自动、混入无效目标及裸好的新建均拦截 PASS');
+    }
+    await checkShortRunApproval();
     async function checkGroupCitations() {
       const userId = 'user-guard-1';
       const canvas = createCanvas({ title: '本轮分组' }, { userId });

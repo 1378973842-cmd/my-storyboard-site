@@ -502,6 +502,11 @@ export async function runLiveReactEngine(deps: LiveReactDeps): Promise<LiveReact
       throw new Error(message);
     };
     // 在拆分停机、并发和写入工具前检查整批，不能先落板再发现后面的连线残缺。
+    if (finishReason?.toLowerCase().endsWith('_interrupted')) {
+      failBatch(repairingDecision === 'trigger_skill_execution'
+        ? runFailure('模型响应被服务端中断，本批工具未执行，未提交审批。')
+        : '模型响应被服务端中断，本批工具未执行，请重试。');
+    }
     if (finishReason === 'interrupted' || finishReason === 'incomplete'
       || (finishReason === 'length' && calls.length)) {
       failBatch(repairingDecision === 'trigger_skill_execution'

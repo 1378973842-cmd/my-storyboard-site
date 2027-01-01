@@ -2584,7 +2584,8 @@ export function AgentFloatingPanel({
         }
         // 计划回执只确认方案。即使处于自动模式，含运行的提案也必须等用户另行批准。
         if (planReply && event.proposal.actions.some(action => action.type === 'execute_node_skill')) return;
-        const autoApproveGenerated = approvalModeRef.current === 'auto'
+        // 手动发起的请求在流式返回前切到自动模式，也必须等用户点卡。
+        const autoApproveGenerated = approvalMode === 'auto' && approvalModeRef.current === 'auto'
           && event.proposal.actions.some((action) => action.type === 'execute_node_skill');
         if (autoApproveGenerated) {
           void applyRef.current(event.proposal, runNodeIdsOf(event.proposal.actions));
@@ -2623,7 +2624,7 @@ export function AgentFloatingPanel({
         refreshActiveJob();
       }
     },
-    [finishTurn, refreshActiveJob, refreshArtifacts, rememberRunScope, replaceProposals, replaceRunApproval, updateProposal],
+    [approvalMode, finishTurn, refreshActiveJob, refreshArtifacts, rememberRunScope, replaceProposals, replaceRunApproval, updateProposal],
   );
 
   // done/error 立即结束忙碌态。没有终帧的 EOF、断流也由本次请求的 finally 兜底。
@@ -4503,9 +4504,8 @@ export function AgentFloatingPanel({
   const contextRemaining = Math.max(0, Math.min(100, contextUsage?.remainingPercent ?? 100));
   const contextRingRadius = 7;
   const contextRingCircumference = 2 * Math.PI * contextRingRadius;
-  const runningPhase = taskProgress?.status === 'running' ? taskProgress.steps.find(step => !step.done)?.phase : undefined;
+  // SSE 异常结束后进度卡可能保留 running。输入框只认待处理媒体任务和活跃节点。
   const mediaRunning = !!activeJob?.recovery?.pendingNodeIds.length
-    || (!!runningPhase && runningPhase !== 'draft' && runningPhase !== 'storyboard')
     || renderNodes.some(node =>
       ['video', 'generator', 'image', 'imageRepairAgent', 'audio'].includes(node.type)
       && isActiveWatchNode(node)

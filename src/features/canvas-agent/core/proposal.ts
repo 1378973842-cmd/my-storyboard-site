@@ -268,15 +268,16 @@ export function interpretCanvasProposalText(text: string): InterpretedCanvasText
 // 正文点名的短句。长句照常可以新建。
 const SHORT_YES = /^(?:好的|确认|行|继续|嗯)[。.!！]?$/u;
 
-/**
- * 建、连、改提案后直接落板，只有运行等审批卡。所以短句肯定从不发放新建，也不发放运行：
- * 没卡时它没有可批准的东西，有卡时批准只能在卡上点。连着新建节点的边一起拿掉。
- */
+export function isShortYes(message: string): boolean {
+  return SHORT_YES.test(message.trim());
+}
+
+/** 短句默认不建节点、不授权运行。只有服务端核实整批既有草稿后，才可单独提请手动审批。 */
 export function stripCreatesOnShortYes(
   actions: CanvasAction[],
   message: string,
 ): CanvasAction[] {
-  if (!SHORT_YES.test(message.trim())) return actions;
+  if (!isShortYes(message)) return actions;
   const created = new Set(actions.flatMap((action) => (
     action.type === 'create_node' && action.tempId ? [action.tempId] : []
   )));
