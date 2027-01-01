@@ -436,17 +436,42 @@ function canReplanVideo(db: InstanceType<typeof Database>, userId: string, conve
       .some(job => job.status === 'executing' && job.watching_node_ids.includes(node.id));
 }
 
-// 只认紧邻上一轮结算过的拒绝。ask-run 是复用的卡 ID，必须回查回执绑定的原消息和提案。
-function justRejectedTargets(history: ReturnType<typeof listCanvasAgentMessages>) {
-  const [offer, reply, last] = history.slice(-3);
-  if (last?.role !== 'assistant' || last.metadata.error || last.metadata.asks || last.metadata.proposal
-    || reply?.role !== 'user' || offer?.role !== 'assistant' || reply.metadata.answeredMessageId !== offer.id) return [];
-  const answer = parseAskAnswer(reply.metadata.askAnswer) || parseAskAnswers(reply.metadata.askAnswers)[0];
-  if (answer?.mode !== 'approve_run_node' || answer.selected[0] !== '拒绝') return [];
-  const { asks, proposal, askBinding } = offer.metadata as { asks?: AskCard[]; proposal?: ActionProposal; askBinding?: { jobId: string } };
-  if (proposal?.status !== 'discarded' || !proposal.actions?.length || !askBinding?.jobId || proposal.jobId !== askBinding.jobId) return [];
-  const card = asks?.find(c => c.mode === answer.mode && c.id === answer.cardId);
-  return (card?.node_keys || []).filter(id => proposal.actions.some(a => a.type === 'execute_node_skill' && a.nodeId === id));
+// 普通问答不改变最近一次运行决定。旧卡可能复用 ask-run，拒绝回执必须绑定原消息和原作业。
+export function justRejectedTargets(
+  history: ReturnType<typeof listCanvasAgentMessages>, nodes: ReadonlyMap<string, Record<string, unknown>>,
+): string[] {
+  let refusal: { messageId: string; cardId: string } | undefined;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const { id, role, metadata } = history[i];
+    if (role === 'user') {
+      const replies = [parseAskAnswer(metadata.askAnswer), ...parseAskAnswers(metadata.askAnswers)]
+        .filter(answer => answer?.mode === 'approve_run_node');
+      if (!replies.length) continue;
+      const [answer] = replies;
+      if (refusal || replies.length !== 1 || answer?.selected[0] !== '拒绝'
+        || typeof metadata.answeredMessageId !== 'string') return [];
+      refusal = { messageId: metadata.answeredMessageId, cardId: answer.cardId };
+      continue;
+    }
+
+    const { asks, proposal, askBinding } = metadata as { asks?: AskCard[]; proposal?: ActionProposal; askBinding?: { jobId: string } };
+    const card = asks?.find(c => c.mode === 'approve_run_node');
+    if (card) {
+      if (!refusal || refusal.messageId !== id || refusal.cardId !== card.id || !askBinding?.jobId
+        || proposal?.jobId !== askBinding.jobId || proposal.status !== 'discarded' || proposal.reason === '已手动运行') return [];
+      return (card.node_keys || []).filter(key => {
+        const node = nodes.get(key) as CanvasNodeSnapshot | undefined;
+        return isActiveWatchNode(node) && isUnrunMedia(node)
+          && proposal.actions?.some(action => action.type === 'execute_node_skill' && action.nodeId === key);
+      });
+    }
+    // 新落板、提交或交付均截断旧批次，不能越过它们找更早的拒绝。
+    if (metadata.completedProgress || (Array.isArray(metadata.deliveredMediaIds) && metadata.deliveredMediaIds.length)
+      || (Array.isArray(metadata.createdMediaIds) && metadata.createdMediaIds.length)
+      || proposal?.actions?.some(action => action.type === 'execute_node_skill')
+      || (Array.isArray(metadata.toolLogs) && metadata.toolLogs.some(log => log?.name === 'trigger_skill_execution' && log.state === 'done'))) return [];
+  }
+  return [];
 }
 
 // Live 的写操作只在执行器内落盘。路由只接手明确停在用户决策上的调用。
@@ -605,7 +630,15 @@ export function planOpeningText(state: ExecutionTrace, modelText: string, replan
 }
 
 function pendingGenerationReply(text: string, subject = '本次任务') {
-  const body = text.trim();
+  // 仅在无运行卡的兜底中去掉失实指引，保留同句里已完成的修改说明。
+  const original = text.trim();
+  const filtered = original.split(/(?<=[，,。！？!?；;\n])/).filter(part => {
+    const clause = part.replace(/[ \t*「」“”‘’【】"']/g, '');
+    return !directsRunApproval(part)
+      && !/^(?:请|请你|请您)?(?:点[击选]?|按下)(?:下方|下面|这里)的?(?:按钮|确认键)(?:即可|就能|来)?(?:开始|发起|提交)?(?:生成|运行)/.test(clause);
+  }).join('').trim();
+  const body = filtered === original ? original
+    : filtered.replace(/^(?:视频|图片|参考图)已准备好[，,。]?$/, '').replace(/[，,]$/, '。');
   if (/(?:尚未|还未|还没有|未)(?:开始|提交)?生成|确认后(?:我)?再发起(?:运行)?审批/.test(body)) return body;
   return [body, subject + '尚未开始生成，确认后再发起生成。'].filter(Boolean).join('\n\n');
 }
@@ -3604,10 +3637,10 @@ export function registerCanvasAgentRoutes(
       let repairReason = '';
       let updatedPlanVideo = false;
       // 用户本轮的改参由工具成功写回且生成参数实际变化来确认。询问、暂缓及自动模式均不补卡。
-      const rejectedTargets = holdCancelledRuns && body.approvalMode === 'manual' && message
+      const rejectedTargets = holdCancelledRuns && body.approvalMode === 'manual' && message && !firstAnswer
         && !automatic && !continueJobId && !regenerate && !cancelMarker && !pendingAsks.length && !quoteOnly
         && !/[?？]|是否|能否|怎么|如何|(?:别|不|无需|暂缓|禁止)[^，,。；;！？\n]*?(?:审批|送审|生成|运行|弹卡|改动|修改)/.test(message)
-        ? justRejectedTargets(storedMessages) : [];
+        ? justRejectedTargets(storedMessages, observedById) : [];
       const revisedTargets = new Set<string>();
       const viewedByRound = new Map<number, Set<string>>();
       let eraseAttempted = false;
@@ -5791,6 +5824,10 @@ export function registerCanvasAgentRoutes(
           node_keys: runApprovalIds,
         });
       }
+      if (revisedTarget && runApprovalIds.includes(revisedTarget)) {
+        // 改参后独立发卡，回执只能绑定本轮的新提案。
+        asks = asks.map(card => card.mode === 'approve_run_node' ? { ...card, id: `run-approval-${turnId}` } : card);
+      }
       if (repairReason && runApprovalIds.includes(repairId)) {
         asks = asks.map(card => card.mode === 'approve_run_node' ? { ...card, question: repairReason + '。批准重新生成此图？' } : card);
       }
@@ -6421,8 +6458,10 @@ export function registerCanvasAgentRoutes(
       if (!approvalLead || persistedText !== approvalLead || !persistedAsks.some(card => card.mode === 'approve_run_node')) {
         persistedText = finalTraceContent(persistedText, execution.state.traceBlocks);
       }
-      if (rejectedRunCard) persistedText = pendingGenerationReply(persistedText);
-      else if (!compositeIds.size && !persistedAsks.some(card => card.mode === 'approve_run_node')) persistedText = editReply(persistedText);
+      if (!persistedAsks.some(card => card.mode === 'approve_run_node')) {
+        if (rejectedRunCard) persistedText = pendingGenerationReply(persistedText);
+        else if (!compositeIds.size) persistedText = editReply(persistedText);
+      }
       // 所有退出路径的兜底：streamText 内部统一去重，这里只负责空正文提示。
       if (!persistedText.trim() && !(res.locals as Record<string, unknown>).__agentTextStreamed) {
         persistedText = '这一轮没有生成正文；请查看工具明细，或继续下一步。';

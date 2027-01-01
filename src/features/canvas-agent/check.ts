@@ -121,7 +121,7 @@ import {
 import { actionsForTool, extractStreamingToolLabel, extractThinkingPreview, formatCompletedToolLabel, formatFailedToolLabel, SILENT_RETRY_SAFE_TOOLS, toolLogLabel } from './server/routeHelpers';
 import { LIVE_DISPATCH_TOOL_NAMES, directsRunApproval, clarifyVideoBrief, isCreativeBrief, liveToolFailure, hasUnexecutedCanvasActionClaim, isUnfulfilledActionNarration, singleVideoPlanIntent, resolveTurnReasoningEffort, runLiveReactEngine } from './server/liveReactEngine';
 import { batchImages, modelContextProfile, PreflightLimit, realInputTokens, TurnPreflight } from './server/visionPreflight';
-import { revisionSkillHint, reportCompact, summarizeConversationTitle, appendTurnPricing, allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady, pauseAfterReview } from './server/registerCanvasAgentRoutes';
+import { justRejectedTargets, revisionSkillHint, reportCompact, summarizeConversationTitle, appendTurnPricing, allShotsReady, approvalRunTail, planOpeningText, rejectedRunReply, assertLocalComposite, planVideoApprovals, canRepairReference, filterReviewedRuns, recordReferenceReview, referenceReviews, referencesReady, pauseAfterReview } from './server/registerCanvasAgentRoutes';
 import { autoAnchorReviews, resetReboundReviews, filterPersistedRuns, liveDecisionCalls, terminalAgentCall, pendingPlanContext, persistedGenerators, prioritizeVisionNodeIds, readRecoveryJobs, registerCanvasAgentRoutes, shouldAutoExtractVideoFrames, deliveryReceiptText, singleMediaReceipt } from './server/registerCanvasAgentRoutes';
 import { buildDigest, diffDigest } from './server/proactiveObservation';
 import { buildGroupMembershipIndex, canvasIndexContext, compactCanvasIndex, selectionContext } from './core/canvasSelection';
@@ -1184,6 +1184,14 @@ function checkAssetCreationAndApproval() {
   for (const text of ['本次仅修改参数，未提交生成；确认后我再发起运行审批。','尚未开始生成，等你决定。','确认后再发起审批。','好的，本次未生成，原节点保持不变。']) {
     assert.equal(rejectedRunReply(text, ''), text);
   }
+  for (const instruction of ['点击下方「批准」开始生成。','请点击下方批准','点下方按钮开始生成！']) {
+    const result = rejectedRunReply('已保留玻璃茶杯，' + instruction, '');
+    assert.equal(result, '已保留玻璃茶杯。\n\n本次任务尚未开始生成，确认后再发起生成。');
+    assert.equal(rejectedRunReply('尚未开始生成。' + instruction, ''), '尚未开始生成。');
+  }
+  assert.equal(rejectedRunReply('视频已准备好，点击下方「批准」开始生成。',''), '本次任务尚未开始生成，确认后再发起生成。');
+  assert.equal(rejectedRunReply('尚未开始生成。点击下方按钮查看参数。',''), '尚未开始生成。点击下方按钮查看参数。');
+  console.log('[U11e] 无卡失实批准指引清除，保留正常正文 PASS');
   const reply = '好，先不生成。三个节点都保留了。';
   for (const [visible, model] of [[reply, '另一份文案'], ['', reply], ['', '']]) {
     const deltas: string[] = [];
@@ -13842,13 +13850,14 @@ try {
       const reply = '本次仅修改参数，未提交生成；确认后我再发起运行审批。';
       await chat({message,approvalMode:scenario === 'auto' ? 'auto' : 'manual'},[
         {name:'update_node_config',args:{updates:[{nodeId,patch}]}},
-        ...(scenario === 'trigger' ? [{name:'trigger_skill_execution',args:{nodeIds:[nodeId]}},'已提交审批。'] : [reply]),
+        ...(scenario === 'trigger' ? [{name:'trigger_skill_execution',args:{nodeIds:[nodeId]}},'已提交审批。']
+          : [scenario === 'noCard' ? reply + '请点击下方批准。' : reply]),
       ]);
       const saved = latest();
       const nodes = getCanvas(board.id,false,{userId}).nodes as CanvasNodeSnapshot[];
       assert.deepEqual(nodes.map(n => [n.id,n.prompt,!!n.running,!!n.url]),[[nodeId,patch.prompt,false,false]]);
       assert.doesNotMatch(saved.content,/本次修改的图片尚未开始生成/);
-      if (scenario === 'edit' || scenario === 'trigger') {
+      if (scenario === 'edit' || scenario === 'trigger' || scenario === 'later') {
         assert.equal(askEvents.length,2,scenario);
         assert.deepEqual(askEvents[1].map(c=>[c.mode,c.node_keys]),[['approve_run_node',[nodeId]]]);
         const {proposal,askBinding} = saved.metadata as {proposal:import('./types').ActionProposal;askBinding:{jobId:string}};
@@ -13864,7 +13873,79 @@ try {
         assert.equal(saved.content,reply);
       }
     }
-    console.log('[U9] 拒批后只给实际改参目标重发待批卡，显式送审去重，暂缓、自动、隔轮和未改参不补卡 PASS');
+    console.log('[U9] 拒批后只给实际改参目标重发待批卡，显式送审去重，隔轮改参可补卡，暂缓、自动和未改参不补卡 PASS');
+    async function checkDelayedRunApproval() {
+      // U11e：复现 12:48 的未运行草稿。旧卡拒绝后隔三轮问答，模型只改参、口头引导批准。
+      const userId = 'user-guard-1';
+      const board = createCanvas({ title:'雨夜便利店' }, {userId});
+      const thread = createCanvasAgentConversation(guardDb,userId,board.id);
+      const {chat,askEvents,history} = mediaFixture(board,thread);
+      const messages = () => listCanvasAgentMessages(guardDb,userId,thread.id);
+      const source = {id:'vid_wine',type:'video',runStatus:'done',url:'/fixtures/wine.mp4'};
+      const draft = {id:'vid_scarf',type:'video',title:'镜头2·墨绿围巾玻璃茶杯版',prompt:'参考 {{vid_wine}}，围巾改成墨绿色',
+        model:'seedance-2.5-global',omniReferenceTaskType:'edit',referenceVideoNodeIds:[source.id],
+        aspectRatio:'adaptive',ratio:'adaptive',duration:'-1',resolution:'480p'};
+      saveCanvas(board.id,{nodes:[source,draft],connections:[{id:'edge',from:source.id,to:draft.id}]},{userId});
+      const jobId = createAgentJob(guardDb,{userId,canvasId:board.id,conversationId:thread.id,request:{}}).id;
+      transitionAgentJob(guardDb,userId,jobId,'start');
+      const turnId = startAgentTurn(guardDb,{userId,canvasId:board.id,conversationId:thread.id,jobId,model:'fake'});
+      const card = approveRunCard([draft.id])!;
+      const actions = [{type:'execute_node_skill',nodeId:draft.id}];
+      const old = appendCanvasAgentMessage(guardDb,userId,thread.id,'assistant','待确认',{
+        createdMediaIds:[draft.id],asks:[card],askBinding:{jobId,turnId},proposal:{id:'old-scarf',jobId,status:'pending',actions},
+      });
+      transitionAgentJob(guardDb,userId,jobId,'ask',{result:{asks:1,proposalId:'old-scarf'}});
+      finishAgentTurn(guardDb,turnId,{status:'ok'});
+      const manual = {approvalMode:'manual'};
+      await chat({...manual,askBinding:{jobId,turnId},askAnswer:{cardId:card.id,mode:card.mode,selected:['拒绝']}},['未生成，保留草稿。']);
+      for (const message of ['目前画布有几个节点了','你觉得目前脚本有问题吗','怎么样']) {
+        await chat({...manual,message},['两个节点，脚本可以保留。']);
+      }
+      assert.equal((await history())?.status,'cancelled');
+      const before = messages();
+      const nodes = new Map([[draft.id,draft]]);
+      assert.deepEqual(justRejectedTargets(before,nodes),[draft.id]);
+      for (const patch of [{locked:true},{running:true},{runStatus:'queued'},{lastCompletedTaskId:'ran'},{url:'/made.mp4'}]) {
+        assert.deepEqual(justRejectedTargets(before,new Map([[draft.id,{...draft,...patch}]])),[]);
+      }
+      for (const metadata of [
+        {asks:[card]}, {createdMediaIds:['other']}, {deliveredMediaIds:['film']}, {completedProgress:{status:'completed'}},
+        {proposal:{status:'applied',actions}}, {toolLogs:[{name:'trigger_skill_execution',state:'done'}]},
+      ]) {
+        assert.deepEqual(justRejectedTargets([...before,{...before.at(-1)!,id:'new',metadata}],nodes),[]);
+      }
+      const answer = before.find(m => m.metadata.answeredMessageId === old)!;
+      const approved = {answeredMessageId:old,askAnswers:[{cardId:card.id,mode:card.mode,selected:['批准']}]};
+      assert.deepEqual(justRejectedTargets([...before,{...answer,id:'new-approval',metadata:approved}],nodes),[]);
+      const mismatched = {...answer,metadata:{...answer.metadata,answeredMessageId:'another'}};
+      assert.deepEqual(justRejectedTargets(before.map(m=>m.id===answer.id ? mismatched : m),nodes),[]);
+      const patch = {title:'镜头2·浅灰围巾玻璃茶杯版',prompt:'参考 {{vid_wine}}，仅将围巾改成浅灰色，玻璃茶杯保持原样'};
+      const claim = '视频已准备好，点击下方「批准」开始生成。';
+      await chat({...manual,message:'把镜头2的围巾改成浅灰色'},[
+        {name:'update_node_config',args:{updates:[{nodeId:draft.id,patch}]}},claim,
+      ]);
+      const saved = messages().at(-1)!;
+      const {proposal,askBinding} = saved.metadata as {proposal:import('./types').ActionProposal;askBinding:{jobId:string;turnId:string}};
+      assert.equal(askEvents.length,1);
+      assert.deepEqual(askEvents[0].map(c=>[c.mode,c.node_keys]),[['approve_run_node',[draft.id]]]);
+      assert.notEqual(askEvents[0][0].id,card.id);
+      assert.deepEqual(saved.metadata.asks,askEvents[0]);
+      assert.notEqual(proposal.id,'old-scarf');
+      assert.notEqual(askBinding.turnId,turnId);
+      assert.notEqual(askBinding.jobId,jobId);
+      assert.equal(proposal.jobId,askBinding.jobId);
+      assert.deepEqual(proposal.actions,actions);
+      assert.equal(proposal.status,'pending');
+      assert.equal(proposal.requiresApproval,true);
+      assert.equal(getAgentJob(guardDb,userId,askBinding.jobId)?.status,'waiting_approval');
+      assert.equal((messages().find(m=>m.id===old)!.metadata.proposal as {status:string}).status,'discarded');
+      assert.deepEqual(justRejectedTargets(messages(),nodes),[]);
+      const updated = (getCanvas(board.id,false,{userId}).nodes as CanvasNodeSnapshot[]).find(n=>n.id===draft.id)!;
+      assert.deepEqual([updated.title,updated.prompt,mediaRunState(updated),!!updated.running],[patch.title,patch.prompt,'created',false]);
+      assert.doesNotMatch(saved.content,/尚未开始生成，确认后再发起生成/);
+      console.log('[U11e] 隔三轮问答改参仅重发独立审批，旧授权无效，后续审批、运行与交付阻断旧目标 PASS');
+    }
+    await checkDelayedRunApproval();
     async function checkGroupCitations() {
       const userId = 'user-guard-1';
       const canvas = createCanvas({ title: '本轮分组' }, { userId });
