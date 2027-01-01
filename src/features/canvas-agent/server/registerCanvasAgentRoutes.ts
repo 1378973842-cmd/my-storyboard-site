@@ -629,7 +629,11 @@ export function planOpeningText(state: ExecutionTrace, modelText: string, replan
     || (replanVideoId ? '新计划已整理好，确认后更新原视频节点。' : '制作方案已整理好，请你过目确认后再开始建节点。');
 }
 
-function pendingGenerationReply(text: string, subject = '本次任务') {
+function isTitleOnlyPatch(patch: unknown) {
+  return !!patch && typeof patch === 'object' && Object.keys(patch).length === 1 && Object.hasOwn(patch, 'title');
+}
+
+function stripMissingRunApproval(text: string) {
   // 仅在无运行卡的兜底中去掉失实指引，保留同句里已完成的修改说明。
   const original = text.trim();
   const filtered = original.split(/(?<=[，,。！？!?；;\n])/).filter(part => {
@@ -637,8 +641,12 @@ function pendingGenerationReply(text: string, subject = '本次任务') {
     return !directsRunApproval(part)
       && !/^(?:请|请你|请您)?(?:点[击选]?|按下)(?:下方|下面|这里)的?(?:按钮|确认键)(?:即可|就能|来)?(?:开始|发起|提交)?(?:生成|运行)/.test(clause);
   }).join('').trim();
-  const body = filtered === original ? original
+  return filtered === original ? original
     : filtered.replace(/^(?:视频|图片|参考图)已准备好[，,。]?$/, '').replace(/[，,]$/, '。');
+}
+
+function pendingGenerationReply(text: string, subject = '本次任务') {
+  const body = stripMissingRunApproval(text);
   if (/(?:尚未|还未|还没有|未)(?:开始|提交)?生成|确认后(?:我)?再发起(?:运行)?审批/.test(body)) return body;
   return [body, subject + '尚未开始生成，确认后再发起生成。'].filter(Boolean).join('\n\n');
 }
@@ -2490,12 +2498,22 @@ export function registerCanvasAgentRoutes(
     const execution = startTurnTrace(res);
     let approvalLead = '';
     const editedKinds = new Set<string>();
-    const notePendingEdit = (node: Record<string, unknown>) => {
-      if (automatic || node.running || /^(running|queued|submitted|processing)$/i.test(String(node.runStatus))) return;
-      if (node.type === 'video' || node.type === 'generator') editedKinds.add(node.type === 'video' ? '视频' : '图片');
+    let renamedMedia = false;
+    const notePendingEdit = (node: Record<string, unknown>, hasParams: boolean) => {
+      if (node.type !== 'video' && node.type !== 'generator') return false;
+      if (!hasParams || (node.type === 'video' && node.model === 'ffmpeg')) {
+        renamedMedia = true;
+        return false;
+      }
+      if (!automatic && !node.running && !/^(running|queued|submitted|processing)$/i.test(String(node.runStatus))) {
+        editedKinds.add(node.type === 'video' ? '视频' : '图片');
+      }
+      return true;
     };
+    // 纯改名只清理无卡的批准指引，不追加待生成说明。
     const editReply = (text: string) => editedKinds.size
-      ? pendingGenerationReply(text, '本次修改的' + [...editedKinds].join('和')) : text;
+      ? pendingGenerationReply(text, '本次修改的' + [...editedKinds].join('和'))
+      : renamedMedia ? stripMissingRunApproval(text) : text;
     let liveThinkingStreamed = false;
     let openingPlanPhase = false;
     const callTurnModel = (
@@ -3740,19 +3758,24 @@ export function registerCanvasAgentRoutes(
         controller.signal.throwIfAborted();
         const outcome = await executeLiveTool(call as unknown as Parameters<typeof executeLiveTool>[0], liveToolContext);
         if ((name === 'update_node_config' || name === 'update_node_params') && !liveToolFailure(outcome.content)) {
-          const ids = JSON.parse(outcome.content).updatedNodeIds || [];
-          if (acceptedPlan?.scopeVideoId && ids.includes(acceptedPlan.scopeVideoId)) updatedPlanVideo = true;
+          // 回执按节点去重。按原始 patch 解析实际写入的 ID，同一节点混有改参时不能被改名掩盖。
+          const written = new Set<string>(JSON.parse(outcome.content).updatedNodeIds || []);
+          const configIds = new Set<string>();
+          for (const update of Array.isArray(args.updates) ? args.updates : []) {
+            if (!update || isTitleOnlyPatch(update.patch)) continue;
+            const id = resolveCanvasNodeId(String(update.nodeId || ''), written, turnIdMap)?.nodeId;
+            if (id) configIds.add(id);
+          }
           for (const node of readCanvasNodes() as CanvasNodeSnapshot[]) {
-            if (!ids.includes(node.id)) continue;
-            notePendingEdit(node);
+            if (!written.has(node.id) || !notePendingEdit(node, configIds.has(node.id))) continue;
+            if (acceptedPlan?.scopeVideoId === node.id) updatedPlanVideo = true;
+            if (singleRevision && node.type === 'video'
+              && (snapshot.directNodes || snapshot.productionNodes || []).some(n => n.id === node.id)) revisedVideoIds.add(node.id);
             if (name !== 'update_node_config' || !rejectedTargets.includes(node.id)) continue;
             const before = observedById.get(node.id) as CanvasNodeSnapshot | undefined;
             if (before && isUnrunMedia(before) && isUnrunMedia(node) && (!runStates[node.id] || runStates[node.id] === 'created')
               && deliveryConfigDigest(before) !== deliveryConfigDigest(node)) revisedTargets.add(node.id);
             else revisedTargets.delete(node.id);
-          }
-          if (singleRevision) for (const node of snapshot.directNodes || snapshot.productionNodes || []) {
-            if (node.type === 'video' && node.model !== 'ffmpeg' && ids.includes(node.id)) revisedVideoIds.add(node.id);
           }
         }
         if (name === 'composite_video' && args.operation !== 'save_project') {
@@ -5525,7 +5548,7 @@ export function registerCanvasAgentRoutes(
           const existingConnections = Array.isArray(doc.connections) ? doc.connections as Array<Record<string, unknown>> : [];
           const idMap: Record<string, string> = {};
           const created: Array<Record<string, unknown>> = [];
-          const updated: Array<Record<string, unknown>> = [];
+          const updated: Array<{ node: Record<string, unknown>; patch?: Record<string, unknown> }> = [];
           const patchOps: CanvasPatchOp[] = [];
           const newEdges: Array<Record<string, unknown>> = [];
           let generatorIndex = existingNodes.filter((n) => String(n.type || '') === 'generator').length;
@@ -5578,7 +5601,7 @@ export function registerCanvasAgentRoutes(
             if (oldId) {
               const deprecated = markReplacedNodeDeprecated(existingNodes, oldId, realId);
               if (deprecated) {
-                updated.push(deprecated);
+                updated.push({ node: deprecated });
                 patchOps.push({
                   op: 'patch_node',
                   nodeId: String(deprecated.id || ''),
@@ -5612,7 +5635,7 @@ export function registerCanvasAgentRoutes(
             delete patch.type;
             delete patch.nodeId;
             Object.assign(target, patch);
-            updated.push(target);
+            updated.push({ node: target, patch });
             patchOps.push({ op: 'patch_node', nodeId: String(target.id || ''), patch });
           }
           patchOps.push(...groupedCreationOps(existingNodes.slice(0, originalCount), created,
@@ -5637,7 +5660,9 @@ export function registerCanvasAgentRoutes(
             connections: patched.connections,
             updated_at: patched.updated_at,
           });
-          updated.forEach(notePendingEdit);
+          for (const { node, patch } of updated) {
+            if (patch) notePendingEdit(node, !isTitleOnlyPatch(patch));
+          }
           directWriteSummary = [
             created.length ? `已直接创建 ${created.length} 个节点` : '',
             updated.length ? `已直接更新 ${updated.length} 个节点配置` : '',

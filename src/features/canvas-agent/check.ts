@@ -13987,6 +13987,70 @@ try {
       console.log('[U11e] 隔三轮问答改参仅重发独立审批，旧授权无效，后续审批、运行与交付阻断旧目标 PASS');
     }
     await checkDelayedRunApproval();
+    // U11i：走真实聊天路由，回读落盘标题、最终正文和审批记录。
+    async function checkMediaRenameReply() {
+      const userId = 'user-guard-1';
+      const board = createCanvas({ title:'雪夜面包店' }, { userId });
+      const thread = createCanvasAgentConversation(guardDb, userId, board.id);
+      const { chat, askEvents, history } = mediaFixture(board, thread);
+      const latest = () => listCanvasAgentMessages(guardDb, userId, thread.id).at(-1)!;
+      const read = () => getCanvas(board.id, false, { userId }).nodes as CanvasNodeSnapshot[];
+      const film = { id:'vid_original', type:'video', model:'ffmpeg', title:'第一段·橘猫端出牛角包｜剪辑版',
+        runStatus:'done', url:'/fixtures/original.mp4' };
+      const video = { id:'vid_cat', type:'video', model:'hailuo-h3', prompt:'橘猫推窗', duration:5 };
+      const image = { id:'gen_cat', type:'generator', model:'nano-banana-pro', prompt:'橘猫定妆' };
+      const manual = { approvalMode:'manual' };
+      const update = (nodeId:string, patch:object) => ({ nodeId, patch });
+      const edit = async (message:string, updates:object[], reply:string, expected = reply) => {
+        const count = askEvents.length;
+        await chat({ ...manual, message }, [{ name:'update_node_config', args:{ updates } }, reply]);
+        const saved = latest();
+        assert.equal(saved.content, expected, message);
+        assert.equal(askEvents.length, count);
+        assert.equal(saved.metadata.proposal, undefined);
+        assert.equal(hasPendingRunApproval(guardDb, userId, thread.id), false);
+      };
+      saveCanvas(board.id, { nodes:[film, { ...video, runStatus:'done', url:'/fixtures/cat.mp4' },
+        { ...image, runStatus:'done', url:'/fixtures/cat.png' }], connections:[] }, { userId });
+      const title = '雪夜面包店的橘猫学徒·原版';
+      await edit('把最早的牛角包成片改名为《' + title + '》', [update(film.id, { title })],
+        '已改名为《' + title + '》，视频内容不变。');
+      assert.equal(read().find(n => n.id === film.id)?.title, title);
+      await edit('把视频和定妆图分别改名', [update(video.id, { title:'推窗' }), update(image.id, { title:'学徒' })],
+        '已分别改名为推窗和学徒。');
+      assert.deepEqual(read().map(n => n.title), [title, '推窗', '学徒']);
+      await edit('视频只改名，图片改提示词', [update(video.id, { title:'初雪' }), update(image.id, { prompt:'围裙橘猫' })],
+        '已修改。', '已修改。\n\n本次修改的图片尚未开始生成，确认后再发起生成。');
+      await edit('视频改提示词并改名', [update(video.id, { prompt:'橘猫打开木窗' }), update(video.id, { title:'木窗' })],
+        '已修改。', '已修改。\n\n本次修改的视频尚未开始生成，确认后再发起生成。');
+
+      // 拒批后仅改草稿标题不补卡；再改真实参数时，保留独立补卡且不运行。
+      for (const draft of [image, video]) {
+        const id = 'draft_' + draft.type;
+        saveCanvas(board.id, { nodes:[{ ...draft, id }], connections:[] }, { userId });
+        appendCanvasAgentMessage(guardDb, userId, thread.id, 'assistant', '已创建草稿。', { createdMediaIds:[id] });
+        await chat({ ...manual, message:'提交草稿运行审批' }, [
+          { name:'trigger_skill_execution', args:{ nodeIds:[id] } }, '草稿已提交审批。',
+        ]);
+        const [card] = askEvents.at(-1)!;
+        assert.deepEqual(card.node_keys, [id]);
+        await chat({ ...manual, askBinding:latest().metadata.askBinding,
+          askAnswer:{ cardId:card.id, mode:card.mode, selected:['拒绝'] } }, ['已保留草稿。']);
+        assert.equal((await history())?.status, 'cancelled');
+        await edit('只改草稿标题', [update(id, { title:'雪夜草稿' })], '标题已改。请点击下方批准。', '标题已改。');
+        assert.equal(read()[0].title, '雪夜草稿');
+        const count = askEvents.length;
+        await chat({ ...manual, message:'把提示词改成橘猫推开木窗' }, [
+          { name:'update_node_config', args:{ updates:[update(id, { prompt:'橘猫推开木窗' })] } }, '已修改。',
+        ]);
+        assert.equal(askEvents.length, count + 1);
+        assert.deepEqual(askEvents[count].map(c => [c.mode, c.node_keys]), [['approve_run_node', [id]]]);
+        assert.notEqual(askEvents[count][0].id, card.id);
+        assert.ok(read().every(n => !n.running && !n.url));
+      }
+      console.log('[U11i] FFmpeg 和普通媒体纯改名、混批改参提示、拒批草稿改名免补卡与真实改参独立补卡 PASS');
+    }
+    await checkMediaRenameReply();
     async function checkShortRunApproval() {
       const userId = 'user-guard-1';
       for (const scenario of ['manual','default','auto','locked','completed','retired','queued','create','createAuto']) {
