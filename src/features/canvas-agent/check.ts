@@ -20365,6 +20365,48 @@ async function checkTimelineExport(projectRoot: string, db: InstanceType<typeof 
     assert.equal(adopted.nodeId, old.nodeId);
     assert.equal(node(old.nodeId).title, '用户手工标题');
     console.log('[U11g] 双段无裁剪自动建工程、计划与显式标题、混音继承、原地换镜及手工标题保护 PASS');
+
+    // U11h：分别回读普通成片和绑定工程的成片，只有目标标题可以变化。
+    const legacy = await run({ videoList:[args.videoList[0]], width:96, height:64 });
+    const update = (nodeId:string, patch:object) => run({ updates:[{ nodeId, patch }] }, 'update_node_config');
+    const rename = async (nodeId:string, title:string, expected:string) => {
+      const before = nodes();
+      const result = await update(nodeId, { title });
+      assert.equal(result.ok, true);
+      assert.deepEqual(result.updatedNodeIds, [nodeId]);
+      assert.deepEqual(nodes(), before.map(n => n.id === nodeId ? { ...n, title:expected } : n));
+    };
+    await rename(legacy.nodeId, '  雪夜面包店的橘猫学徒｜正式成片  ', '雪夜面包店的橘猫学徒｜正式成片');
+    await rename(adopted.nodeId, '片'.repeat(79) + '🐈尾', '片'.repeat(79) + '🐈');
+    assert.equal(node(adopted.nodeId).sourceTimelineId, adopted.projectNodeId);
+
+    const before = nodes();
+    for (const title of ['', '   ', null, 123]) {
+      await assert.rejects(update(legacy.nodeId, { title }), /成片标题必须是非空字符串/);
+    }
+    for (const patch of [{ prompt:'改画面' }, { duration:5 }, { model:'hailuo-h3' }, { model:'unknown-model' },
+      { title:'混改', resolution:'480p' }, { title:'混改', url:second }, { title:'混改', type:'video' }]) {
+      await assert.rejects(update(legacy.nodeId, patch), /FFmpeg 成片仅允许单独修改 title/);
+    }
+    await assert.rejects(run({ updates:[
+      { nodeId:adopted.nodeId, patch:{ title:'不得部分写入' } },
+      { nodeId:adopted.nodeId, patch:{ generateAudio:false } },
+    ] }, 'update_node_config'), /FFmpeg 成片仅允许单独修改 title/);
+    for (const model of ['ffmpeg', 'unknown-model']) {
+      await assert.rejects(update('first', { model }), /不支持的视频模型/);
+    }
+    assert.deepEqual(nodes(), before);
+
+    const protect = (patch:Record<string, unknown>) =>
+      patchCanvas(canvasId, [{ op:'patch_node', nodeId:legacy.nodeId, patch }], { userId });
+    protect({ runStatus:'running' });
+    const blocked = await update(legacy.nodeId, { title:'生成中改名' });
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.error, /正在生成中/);
+    protect({ runStatus:'done', locked:true });
+    await assert.rejects(update(legacy.nodeId, { title:'锁定后改名' }), /节点已锁定/);
+    assert.equal(node(legacy.nodeId).title, '雪夜面包店的橘猫学徒｜正式成片');
+    console.log('[U11h] FFmpeg 普通与绑定成片纯标题落盘、空标题、锁定、运行态、混改及普通视频模型校验 PASS');
   }
 
   async function checkBurnedCaptions() {

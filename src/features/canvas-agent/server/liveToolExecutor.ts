@@ -1134,6 +1134,10 @@ function trackRunConfig(target: Record<string, unknown>, patch: Record<string, u
   patch.agentRunBaseline = { output, params };
 }
 
+function isFfmpegOutput(node: NodeRow) {
+  return node.type === 'video' && node.model === 'ffmpeg';
+}
+
 async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string, unknown>): Promise<LiveToolOutcome> {
   const doc = readCanvasDoc(ctx);
   const { nodes } = doc;
@@ -1170,6 +1174,14 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
       };
     }
     const patch = { ...((raw.patch && typeof raw.patch === 'object' ? raw.patch : {}) as Record<string, unknown>) };
+    // 成片只允许改名。逐项检查原始键，避免改模型或合并多条更新绕过限制。
+    if (isFfmpegOutput(target)) {
+      if (Object.keys(patch).length !== 1 || !Object.hasOwn(patch, 'title')) {
+        throw new Error('FFmpeg 成片仅允许单独修改 title，修改成片内容请重新导出。');
+      }
+      patch.title = compositeTitle(patch.title);
+      if (!patch.title) throw new Error('成片标题必须是非空字符串。');
+    }
     delete patch.id;
     delete patch.type;
     if (String(patch.prompt || '').includes('__FROM_VIDEO_PROMPT_TAG__')) throw new Error('占位符未解析，拒绝落盘');
@@ -1213,7 +1225,9 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
   if (planned.length) {
     const autoEdges: Array<Record<string, unknown>> = [];
     const checks: SeedEditCheck[] = [];
-    for (const { target, targetId, patch } of planned) {
+    // 成片改名仍参与整批原子写入，不改生成配置、连线或制作计划版本。
+    const configs = planned.filter(({ target }) => !isFfmpegOutput(target));
+    for (const { target, targetId, patch } of configs) {
       autoEdges.push(...appendAutoReferenceEdges(nodes, connections, targetId, patch, ctx.turnIdMap));
       if (target.type === 'video') {
         const warning = normalizeAgentVideo(target, patch, nodes, connections, checks);
@@ -1233,7 +1247,7 @@ async function updateNodeParamsHandler(ctx: LiveToolContext, args: Record<string
     }
     const plan = conversationPlan(nodes, ctx.conversationId);
     if (plan?.planConfirmed && !plan.locked) {
-      const changes = planned.map(({target,patch}) => configRevision(target,patch)).filter(Boolean);
+      const changes = configs.map(({target,patch}) => configRevision(target,patch)).filter(Boolean);
       if (changes.length) ops.push(planRevision(plan,changes.join('；')));
     }
     const patched = ctx.patchCanvas(ops);
